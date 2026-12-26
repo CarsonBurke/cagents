@@ -54,7 +54,7 @@ esac
             Exec=*) printf 'Exec=%s"%s" %%F\n' "$desktop_prefix" "$desktop_exec" ;;
             Icon=*) printf 'Icon=%s\n' "$desktop_id" ;;
             StartupWMClass=*) printf 'StartupWMClass=%s\n' "$desktop_id" ;;
-            MimeType=*) ;;
+            MimeType=* | TryExec=*) ;;
             *) printf '%s\n' "$line" ;;
         esac
     done < "$root/packaging/io.github.cagents.ceditor.desktop"

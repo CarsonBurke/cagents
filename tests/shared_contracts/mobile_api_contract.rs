@@ -91,6 +91,7 @@ fn state() -> ConversationState {
         error: Some("Usage limit reached".into()),
         read_only: Some("Saved history".into()),
         has_earlier: true,
+        has_later: false,
         loading_earlier: false,
         model: Some("opus".into()),
         requests: vec![PendingRequest {
@@ -216,7 +217,23 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "conversation.watch",
-            request(7, Call::WatchConversation { session: session() }),
+            request(
+                7,
+                Call::WatchConversation {
+                    session: session(),
+                    returning: None,
+                },
+            ),
+        ),
+        (
+            "conversation.watch returning",
+            request(
+                7,
+                Call::WatchConversation {
+                    session: session(),
+                    returning: Some(true),
+                },
+            ),
         ),
         (
             "conversation.unwatch",
@@ -247,6 +264,26 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         (
             "conversation.load_earlier",
             request(9, Call::LoadEarlier { session: session() }),
+        ),
+        (
+            "conversation.latest",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: None,
+                },
+            ),
+        ),
+        (
+            "conversation.latest following",
+            request(
+                9,
+                Call::ShowLatest {
+                    session: session(),
+                    following: Some(true),
+                },
+            ),
         ),
         (
             "conversation.send",
@@ -983,6 +1020,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     }),
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1492,6 +1530,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: false,
                     terminal_watchable: true,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1523,6 +1562,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1554,6 +1594,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1568,6 +1609,22 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                 state: ConversationState {
                     activity: Activity::Working,
                     standing: Some(Standing::Stopping),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
+        ),
+        (
+            "event conversation has later",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    has_later: true,
                     ..state()
                 },
                 order: None,
@@ -1602,6 +1659,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: Some(vec![Project {
                     id: "/home/person/cagents/.git".into(),
@@ -1655,6 +1713,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         agent: None,
                         watchable: true,
                         terminal_watchable: false,
+                        saved_request: None,
                     },
                     Session {
                         id: "5c0e9b7a-1d2f-4a3b-8c4d-6e7f8a9b0c1d".into(),
@@ -1686,6 +1745,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         agent: None,
                         watchable: true,
                         terminal_watchable: false,
+                        saved_request: None,
                     },
                 ],
                 projects: None,
@@ -1753,6 +1813,41 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     failure: None,
                     limit: None,
                     active_at: Some(1_700_000_000_000),
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                    saved_request: None,
+                }],
+                projects: None,
+            })),
+        ),
+        (
+            "event sessions with a saved request",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Write the release notes".into()),
+                    project: None,
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: None,
+                    activity: Activity::Waiting,
+                    waiting_for: Some(WaitingFor::Approval),
+                    background: None,
+                    standing: None,
+                    request: None,
+                    saved_request: Some(
+                        "Decide on your computer: Save the command “Release notes”".into(),
+                    ),
+                    exited: false,
+                    failure: None,
+                    limit: None,
+                    active_at: None,
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
@@ -3317,6 +3412,20 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         ],
                         more: true,
                         reading: true,
+                        unsearched: None,
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok saved conversations while what was said is read",
+            server(ServerLine::Ok {
+                id: 69,
+                reply: Reply {
+                    saved: Some(Box::new(SavedConversations {
+                        unsearched: Some(Unsearched::Reading),
+                        ..SavedConversations::default()
                     })),
                     ..Reply::default()
                 },
@@ -3697,6 +3806,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -3902,6 +4012,10 @@ fn a_reader_tolerates_what_a_later_version_adds() {
         welcome.features,
         [Feature::ConversationDetails, Feature::Unknown]
     );
+
+    let saved: SavedConversations =
+        serde_json::from_value(json!({"conversations": [], "unsearched": "asleep"})).unwrap();
+    assert_eq!(saved.unsearched, Some(Unsearched::Unknown));
 
     let item: Item = serde_json::from_value(json!({
         "id": "x", "role": "narrator", "kind": "hologram", "colour": "blue"

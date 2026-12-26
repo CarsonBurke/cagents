@@ -80,7 +80,12 @@ fn copy_action(runtime: &Runtime) -> Action {
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
     let bounds = a11y_nodes(&accessible)
-        .find(|node| node.node().label() == Some("Copy this message"))
+        .find(|node| {
+            matches!(
+                node.node().label(),
+                Some("Copy this message" | "Copy again")
+            )
+        })
         .expect("the context footer retains an accessible Copy action")
         .node()
         .bounds()
@@ -109,7 +114,7 @@ fn copy_action(runtime: &Runtime) -> Action {
     action
 }
 
-fn clipboard(task: Task<Message>, expected: Option<&str>) {
+fn assert_writes_nothing(task: Task<Message>) {
     use iced::futures::StreamExt;
     let executor = tokio::runtime::Builder::new_current_thread()
         .enable_time()
@@ -119,16 +124,9 @@ fn clipboard(task: Task<Message>, expected: Option<&str>) {
         tokio::time::timeout(Duration::from_secs(3), async {
             if let Some(mut effects) = iced::runtime::task::into_stream(task) {
                 while let Some(effect) = effects.next().await {
-                    if let Some(contents) = super::super::tests::clipboard_text(effect) {
-                        assert_eq!(Some(contents.as_str()), expected);
-                        return;
-                    }
+                    assert_eq!(super::super::tests::clipboard_text(effect), None);
                 }
             }
-            assert!(
-                expected.is_none(),
-                "canonical Copy must write the full body"
-            );
         })
         .await
         .expect("context clipboard work must settle");
@@ -192,24 +190,22 @@ fn provider_context_copy_footer_uses_canonical_scope_and_recovers_after_failure(
                 matches!(&action, Action::CopyMessage(actual, row, Some(captured))
                 if *actual == target && row.id == "provider-context" && captured == &source)
             );
-            clipboard(
-                app.handle_chat_ui(Action::CopyMessage(target, "provider-context".into(), None)),
+            assert_writes_nothing(app.handle_chat_ui(Action::CopyMessage(
+                target,
+                "provider-context".into(),
                 None,
-            );
+            )));
             assert_eq!(
                 super::super::tests::copy_refusal(app.chat_runtime_mut(target).unwrap()),
                 Some(chat::TEXT_COPY_UNAVAILABLE)
             );
             let request = text_copy::Request::for_test(handle.clone(), source.clone());
-            clipboard(
-                app.handle_chat_ui(Action::MessageCopied(
-                    target,
-                    "provider-context".into(),
-                    Box::new(request),
-                    Err("canonical context read failed".into()),
-                )),
-                None,
-            );
+            assert_writes_nothing(app.handle_chat_ui(Action::MessageCopied(
+                target,
+                "provider-context".into(),
+                Box::new(request),
+                Err("canonical context read failed".into()),
+            )));
             assert!(!super::super::tests::shows_copied(
                 app.chat_runtime_mut(target).unwrap()
             ));
@@ -233,29 +229,27 @@ fn provider_context_copy_footer_uses_canonical_scope_and_recovers_after_failure(
             // A stale completion reads the item again. No daemon answers
             // here, so that read fails at once instead of waiting for one.
             handle.disconnect_for_test();
-            clipboard(
-                app.handle_chat_ui(Action::MessageCopied(
-                    target,
-                    "provider-context".into(),
-                    Box::new(stale),
-                    Ok(body.into()),
-                )),
-                None,
-            );
+            assert_writes_nothing(app.handle_chat_ui(Action::MessageCopied(
+                target,
+                "provider-context".into(),
+                Box::new(stale),
+                Ok(body.into()),
+            )));
             let Action::CopyMessage(_, _, Some(current)) =
                 copy_action(app.chat_runtime_mut(target).unwrap())
             else {
                 panic!("fresh context Copy must retain canonical authority");
             };
             let request = text_copy::Request::for_test(handle.clone(), current);
-            clipboard(
-                app.handle_chat_ui(Action::MessageCopied(
-                    target,
-                    "provider-context".into(),
-                    Box::new(request),
-                    Ok(body.into()),
-                )),
-                Some(body),
+            let task = app.handle_chat_ui(Action::MessageCopied(
+                target,
+                "provider-context".into(),
+                Box::new(request),
+                Ok(body.into()),
+            ));
+            assert_eq!(
+                super::super::tests::answer_text_write(&mut app, task, Ok(())),
+                body
             );
             assert!(super::super::tests::shows_copied(
                 app.chat_runtime_mut(target).unwrap()
@@ -354,7 +348,7 @@ fn provider_context_find_reveals_selected_scope_and_restores_disclosure() {
         // Find reveals the closed body; the next navigation indexes it through
         // the actual Catalog worker and binds the glyph-level hit.
         preparation::drain_fixture(runtime);
-        drop(app.handle_chat_ui(Action::FindNext(target, true)));
+        drop(find_navigation::step_for_test(&mut app, target, true));
         let task = app.resume_current_find(target, false);
         let reply = find_navigation::finish_indexing_for_test(&mut app, task);
         drop(app.handle_chat_ui(reply));

@@ -122,10 +122,12 @@ fn listing(limit: usize, placed: bool) -> Listing<'static> {
     Listing {
         column: None,
         limit,
+        width: super::super::budget::LINE_WIDTH,
         program: "cagents",
         project: None,
         all: false,
         placed,
+        non_git: NonGitContext::None,
         current: None,
         holders: &NOBODY,
         holders_unavailable: None,
@@ -229,6 +231,261 @@ fn rows_name_every_fact_a_card_carries() {
     detached.pinned = false;
     let cells = row(&detached, None, None, Some(Path::new("/repo")), NOW);
     assert_eq!([&cells[0], &cells[9]], ["(detached)", ".worktrees/login"]);
+}
+
+#[test]
+fn board_human_shows_unpushed_and_unpulled_pull_request_state() {
+    use cagents::work::HeadComparison;
+
+    let mut unpushed_open = card("local-ahead", Column::InReview);
+    unpushed_open.head_comparison = Some(HeadComparison {
+        unpushed: Some(true),
+        unpulled: None,
+    });
+    let mut unpulled_open = card("remote-ahead", Column::InReview);
+    unpulled_open.pull_request.as_mut().unwrap().number = 43;
+    unpulled_open.head_comparison = Some(HeadComparison {
+        unpushed: Some(false),
+        unpulled: Some(true),
+    });
+    let mut diverged = card("diverged", Column::InReview);
+    diverged.pull_request.as_mut().unwrap().number = 44;
+    diverged.head_comparison = Some(HeadComparison {
+        unpushed: Some(true),
+        unpulled: Some(true),
+    });
+    let mut merged_ahead = card("merged-ahead", Column::InReview);
+    merged_ahead.pull_request.as_mut().unwrap().number = 45;
+    merged_ahead.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    merged_ahead.pull_request.as_mut().unwrap().checks = None;
+    merged_ahead.pull_request.as_mut().unwrap().review = None;
+    merged_ahead
+        .pull_request
+        .as_mut()
+        .unwrap()
+        .contains_local_head = false;
+    let mut merged_clean = card("merged-clean", Column::Landed);
+    merged_clean.pull_request.as_mut().unwrap().number = 46;
+    merged_clean.pull_request.as_mut().unwrap().state = PullRequestState::Merged;
+    merged_clean.pull_request.as_mut().unwrap().checks = None;
+    merged_clean.pull_request.as_mut().unwrap().review = None;
+    merged_clean
+        .pull_request
+        .as_mut()
+        .unwrap()
+        .contains_local_head = true;
+
+    let board = board(
+        vec![project("repo")],
+        vec![
+            unpushed_open,
+            unpulled_open,
+            diverged,
+            merged_ahead,
+            merged_clean,
+        ],
+    );
+    let human = board_human(&board, &listing(DEFAULT_LIMIT, false), NOW);
+    let line_for = |number: &str| human.lines().find(|line| line.contains(number)).unwrap();
+    assert!(
+        line_for("#42 ").contains("#42 open, checks fail, approved, unpushed"),
+        "{human}"
+    );
+    assert!(!line_for("#42 ").contains("unpulled"), "{human}");
+    assert!(
+        line_for("#43 ").contains("#43 open, checks fail, approved, unpulled"),
+        "{human}"
+    );
+    assert!(!line_for("#43 ").contains("unpushed"), "{human}");
+    assert!(
+        line_for("#44 ").contains("#44 open, checks fail, approved, unpushed, unpulled"),
+        "{human}"
+    );
+    assert!(line_for("#45 ").contains("#45 merged, unpushed"), "{human}");
+    assert!(line_for("#46 ").contains("#46 merged"), "{human}");
+    assert!(!line_for("#46 ").contains("unpushed"), "{human}");
+}
+
+#[test]
+fn board_human_fits_twenty_long_worktree_rows_within_width() {
+    use cagents::work::HeadComparison;
+
+    let items: Vec<Item> = (0..20)
+        .map(|index| {
+            let mut entry = card(
+                &format!("feat/morning-review-very-long-branch-name-{index:02}"),
+                Column::InReview,
+            );
+            entry.dirty = Some(Dirty {
+                paths: 0,
+                conflicted: 0,
+                newest_modified_at_unix_ms: None,
+            });
+            entry.worktree = Some(Worktree {
+                path: format!("/repo/.worktrees/morning-review-very-long-directory-{index:02}")
+                    .into(),
+                primary: false,
+                locked: false,
+                created_at_unix_ms: None,
+            });
+            let pull_request = entry.pull_request.as_mut().unwrap();
+            pull_request.number = 1000 + index;
+            pull_request.checks = Some(Checks {
+                passed: 3,
+                failed: 0,
+                pending: 0,
+                ..Default::default()
+            });
+            pull_request.review = None;
+            entry.head_comparison = Some(HeadComparison {
+                unpushed: Some(true),
+                unpulled: None,
+            });
+            entry
+        })
+        .collect();
+    let board = board(vec![project("repo")], items);
+
+    let human = board_human(&board, &listing(0, false), NOW);
+    let table_lines: Vec<&str> = human
+        .lines()
+        .skip_while(|line| !line.starts_with("CARD"))
+        .take_while(|line| !line.starts_with("(project"))
+        .collect();
+    assert_eq!(table_lines.len(), 21, "{human}");
+    assert!(
+        table_lines
+            .iter()
+            .all(|line| unicode_width::UnicodeWidthStr::width(*line) <= 120),
+        "{human}"
+    );
+    for (index, row) in table_lines[1..].iter().enumerate() {
+        assert!(
+            row.contains(&format!("#{} open, checks pass, unpushed", 1000 + index)),
+            "{row}"
+        );
+        assert!(row.ends_with(&format!("-{index:02}")), "{row}");
+    }
+
+    let wide = board_human(
+        &board,
+        &Listing {
+            width: 240,
+            ..listing(0, false)
+        },
+        NOW,
+    );
+    assert!(!wide.contains('…'), "{wide}");
+    assert!(
+        wide.contains("feat/morning-review-very-long-branch-name-19"),
+        "{wide}"
+    );
+}
+
+#[test]
+fn conflicting_pull_requests_say_so_in_rows_and_json() {
+    let mut conflicting = item();
+    conflicting.pull_request.as_mut().unwrap().mergeable = Some(false);
+    assert_eq!(
+        row(&conflicting, None, None, Some(Path::new("/repo")), NOW)[5],
+        "#42 open, conflicts, checks fail, approved"
+    );
+    assert_eq!(
+        card_json(
+            &conflicting,
+            None,
+            None,
+            Some("origin/main"),
+            Detail::Sparse,
+            NOW
+        )["pull_request"]["conflicts"],
+        true
+    );
+    assert_eq!(
+        card_json(
+            &conflicting,
+            None,
+            None,
+            Some("origin/main"),
+            Detail::Complete,
+            NOW
+        )["pull_request"]["conflicts"],
+        true
+    );
+
+    let mut draft = conflicting.clone();
+    draft.pull_request.as_mut().unwrap().draft = true;
+    assert_eq!(
+        row(&draft, None, None, Some(Path::new("/repo")), NOW)[5],
+        "#42 draft, conflicts, checks fail, approved"
+    );
+    assert_eq!(
+        card_json(&draft, None, None, Some("origin/main"), Detail::Sparse, NOW)["pull_request"]["conflicts"],
+        true
+    );
+
+    // Clean or unknown open pull requests omit conflicts in sparse JSON;
+    // complete JSON reports false when clean and null while unknown.
+    for (mergeable, complete_expected) in [(Some(true), json!(false)), (None, Value::Null)] {
+        let mut clean = item();
+        clean.pull_request.as_mut().unwrap().mergeable = mergeable;
+        assert_eq!(
+            row(&clean, None, None, Some(Path::new("/repo")), NOW)[5],
+            "#42 open, checks fail, approved"
+        );
+        assert_eq!(
+            card_json(&clean, None, None, Some("origin/main"), Detail::Sparse, NOW)["pull_request"]
+                .get("conflicts"),
+            None
+        );
+        assert_eq!(
+            card_json(
+                &clean,
+                None,
+                None,
+                Some("origin/main"),
+                Detail::Complete,
+                NOW
+            )["pull_request"]["conflicts"],
+            complete_expected
+        );
+    }
+
+    // Closed or merged pull requests never report active merge conflicts.
+    for (state, label) in [
+        (PullRequestState::Closed, "closed"),
+        (PullRequestState::Merged, "merged"),
+    ] {
+        let mut finished = conflicting.clone();
+        finished.pull_request.as_mut().unwrap().state = state;
+        assert_eq!(
+            row(&finished, None, None, Some(Path::new("/repo")), NOW)[5],
+            format!("#42 {label}, checks fail, approved")
+        );
+        assert_eq!(
+            card_json(
+                &finished,
+                None,
+                None,
+                Some("origin/main"),
+                Detail::Sparse,
+                NOW
+            )["pull_request"]
+                .get("conflicts"),
+            None
+        );
+        assert_eq!(
+            card_json(
+                &finished,
+                None,
+                None,
+                Some("origin/main"),
+                Detail::Complete,
+                NOW
+            )["pull_request"]["conflicts"],
+            false
+        );
+    }
 }
 
 #[test]
@@ -751,6 +1008,10 @@ fn a_listing_says_which_problems_went_back_or_need_the_user() {
     assert_eq!(json["cards"][1].get("sent_back"), None);
     let selected = board_json(&board, &Scope::All, &told, &["sent_back".into()], NOW);
     assert_eq!(selected["cards"][1], json!({ "sent_back": null }));
+    // `--fields` takes every name a card reports.
+    for field in json["cards"][0].as_object().unwrap().keys() {
+        assert!(FIELDS.contains(&field.as_str()), "{field}");
+    }
 }
 
 /// The listing's own options carry into its hints: the device, the
@@ -764,7 +1025,7 @@ fn hints_extend_the_command_that_listed_the_board() {
     let board = board(vec![project("repo")], items);
     let named = Listing {
         program: "cagents --device fw16",
-        project: Some("'my repo'"),
+        project: Some("my repo"),
         column: Some(Column::InProgress),
         ..listing(DEFAULT_LIMIT, false)
     };
@@ -786,6 +1047,186 @@ fn hints_extend_the_command_that_listed_the_board() {
         "`cagents --device fw16 work rm CARD --project 'my repo' --dry-run` \
                  shows what removing a landed worktree loses"
     ));
+}
+
+#[test]
+fn unplaced_board_hints_name_the_project_where_follow_ups_need_it() {
+    let landed_card = |project: &cagents::work::Project, branch: &str| {
+        let mut item = card(branch, Column::Landed);
+        item.project = project.repository.clone();
+        item.project_name = project.name.clone();
+        item.worktree = Some(Worktree {
+            path: project
+                .root
+                .as_deref()
+                .unwrap_or(project.repository.as_path())
+                .join(".worktrees")
+                .join(branch),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: None,
+        });
+        item
+    };
+
+    // Outside a project with only one open project, `work show` works without
+    // `--project`, but `work rm --landed` refuses to run unscoped.
+    let spaced = project("my repo");
+    let one_project = board(
+        vec![spaced.clone()],
+        vec![
+            landed_card(&spaced, "done-1"),
+            landed_card(&spaced, "done-2"),
+        ],
+    );
+    let human = board_human(&one_project, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD` shows one and who worked on it; \
+                 `cagents work rm --landed --project 'my repo' --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // With `--all`, both `work show` and `work rm --landed` carry `--project`.
+    let all = Listing {
+        all: true,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    let human = board_human(&one_project, &all, NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project 'my repo'` shows one and who worked on it; \
+                 `cagents work rm --landed --project 'my repo' --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // Outside a project with multiple open projects where only one has cards,
+    // `show`, `rm CARD`, and `rm --landed` all name that project.
+    let repo = project("repo");
+    let other = project("other");
+    let one_landed = board(
+        vec![repo.clone(), other.clone()],
+        vec![landed_card(&repo, "done-1")],
+    );
+    let human = board_human(&one_landed, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project repo` shows one and who worked on it; \
+                 `cagents work rm CARD --project repo --dry-run` \
+                 shows what removing a landed worktree loses"
+        ),
+        "{human}"
+    );
+
+    let several_landed = board(
+        vec![repo.clone(), other],
+        vec![landed_card(&repo, "done-1"), landed_card(&repo, "done-2")],
+    );
+    let human = board_human(&several_landed, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project repo` shows one and who worked on it; \
+                 `cagents work rm --landed --project repo --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // When two open projects share a name, disambiguate with the checkout path,
+    // falling back to the repository path when there is no checkout root.
+    let mut first = project("repo");
+    first.repository = "/a/repo/.git".into();
+    first.root = Some("/a/repo".into());
+    let mut second = project("Repo");
+    second.repository = "/b/repo/.git".into();
+    second.root = Some("/b/repo".into());
+    let duplicate_names = board(
+        vec![first.clone(), second.clone()],
+        vec![landed_card(&first, "done-1"), landed_card(&first, "done-2")],
+    );
+    let human = board_human(&duplicate_names, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project /a/repo` shows one and who worked on it; \
+                 `cagents work rm --landed --project /a/repo --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    let mut bare_first = first;
+    bare_first.root = None;
+    let duplicate_bare = board(
+        vec![bare_first.clone(), second],
+        vec![
+            landed_card(&bare_first, "done-1"),
+            landed_card(&bare_first, "done-2"),
+        ],
+    );
+    let human = board_human(&duplicate_bare, &listing(DEFAULT_LIMIT, false), NOW);
+    assert!(
+        human.ends_with(
+            "hint: `cagents work show CARD --project /a/repo/.git` shows one and who worked on it; \
+                 `cagents work rm --landed --project /a/repo/.git --dry-run` \
+                 shows which landed worktrees can all go"
+        ),
+        "{human}"
+    );
+
+    // Project names starting with `-` use `=` so clap does not read a flag,
+    // including when shell-quoted for spaces or carried from `--project`.
+    for (name, expected_flag) in [
+        ("-repo", "--project=-repo"),
+        ("-my repo", "--project='-my repo'"),
+    ] {
+        let dashed = project(name);
+        let dashed_board = board(
+            vec![dashed.clone()],
+            vec![
+                landed_card(&dashed, "done-1"),
+                landed_card(&dashed, "done-2"),
+            ],
+        );
+        let human = board_human(&dashed_board, &listing(DEFAULT_LIMIT, false), NOW);
+        assert!(
+            human.ends_with(&format!(
+                "hint: `cagents work show CARD` shows one and who worked on it; \
+                     `cagents work rm --landed {expected_flag} --dry-run` \
+                     shows which landed worktrees can all go"
+            )),
+            "{human}"
+        );
+
+        let mut paged_items: Vec<Item> = (0..12)
+            .map(|index| {
+                let mut item = card(&format!("work-{index}"), Column::InProgress);
+                item.project = dashed.repository.clone();
+                item.project_name = dashed.name.clone();
+                item
+            })
+            .collect();
+        paged_items.push(landed_card(&dashed, "done-1"));
+        paged_items.push(landed_card(&dashed, "done-2"));
+        let paged_board = board(vec![dashed], paged_items);
+        let explicit = Listing {
+            project: Some(name),
+            ..listing(DEFAULT_LIMIT, false)
+        };
+        let human = board_human(&paged_board, &explicit, NOW);
+        assert!(
+            human.ends_with(&format!(
+                "hint: `cagents work {expected_flag} --column in-progress --limit 0` lists the rest; \
+                     `cagents work show CARD {expected_flag}` shows one and who worked on it; \
+                     `cagents work rm --landed {expected_flag} --dry-run` \
+                     shows which landed worktrees can all go"
+            )),
+            "{human}"
+        );
+    }
 }
 
 /// The current directory is placed as the daemon places a session's: a
@@ -883,7 +1324,12 @@ fn work_show_takes_one_pull_request_or_card() {
     let Ok(Cli {
         command:
             TopCommand::Work {
-                command: Some(WorkCommand::Show { subject, project }),
+                command:
+                    Some(WorkCommand::Show {
+                        subject,
+                        project,
+                        limit,
+                    }),
                 ..
             },
         ..
@@ -893,6 +1339,19 @@ fn work_show_takes_one_pull_request_or_card() {
     };
     assert_eq!(subject, "#7");
     assert_eq!(project, Some("app".into()));
+    assert_eq!(limit, None);
+    let Ok(Cli {
+        command:
+            TopCommand::Work {
+                command: Some(WorkCommand::Show { limit, .. }),
+                ..
+            },
+        ..
+    }) = parse(&["show", "7", "--limit", "0"])
+    else {
+        panic!("`work show --limit` should parse");
+    };
+    assert_eq!(limit, Some(0));
     // An unquoted `#7` never arrives, as a shell reads it as a comment, so
     // the refusal says what does.
     let error = parse(&["show"]).unwrap_err().to_string();
@@ -965,12 +1424,82 @@ fn a_removal_says_where_its_snapshot_can_be_restored() {
         deleted_branch: None,
         branch_error: None,
     };
-    let restore = format!(
-        "Removed /repo/.worktrees/login\n\
-         Unsaved work is in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
-        super::super::format::program()
+    let unsaved = Verdict::Unsaved {
+        uncommitted: true,
+        unreachable: false,
+        beyond_snapshot: false,
+    };
+    for (verdict, held) in [
+        (unsaved, "Unsaved work is"),
+        (Verdict::Landed, "Commits it had moved away from are"),
+    ] {
+        let restore = format!(
+            "Removed /repo/.worktrees/login\n\
+             {held} in {SNAPSHOT}; bring the worktree back with `{} work restore 1`",
+            super::super::format::program()
+        );
+        assert_eq!(removed_human(&removed("/repo/.git"), &verdict), restore);
+    }
+}
+
+/// The plan names the open candidates filed from the worktree it would remove,
+/// and says nothing where there are none.
+#[test]
+fn a_removal_plan_names_the_open_candidates_of_its_worktree() {
+    use cagents::{
+        candidates::{Candidate, CandidateId, State},
+        worktree_content::{Inspection, Verdict},
+    };
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "login".into(),
+        inspection: Inspection {
+            path: "/repo/.worktrees/login".into(),
+            branch: Some("login".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("token".into()),
+        },
+        merged_pull_request: None,
+    };
+    let candidate = |title: &str, worktree: &str| Candidate {
+        id: CandidateId::new_v4(),
+        title: title.into(),
+        description: String::new(),
+        project: "/repo/.git".into(),
+        worktree: worktree.into(),
+        branch: "login".into(),
+        base_branch: "refs/heads/main".into(),
+        author: None,
+        created_ms: NOW,
+        updated_ms: NOW,
+        state: State::Open,
+        channel: None,
+        last_viewed_ms: None,
+        worktree_gone: false,
+        session_ended: false,
+    };
+    let open = vec![
+        candidate("Fix the login", "/repo/.worktrees/login"),
+        candidate("Elsewhere", "/repo/.worktrees/login-2"),
+    ];
+    let titles = filed_from(open, &plan.inspection.path);
+    let described = plan_human(&plan, &titles);
+    assert!(
+        described.contains("The candidate “Fix the login” is still open in this worktree."),
+        "{described}"
     );
-    assert_eq!(removed_human(&removed("/repo/.git")), restore);
+    assert!(!plan_human(&plan, &[]).contains("candidate"));
 }
 
 #[test]
@@ -1010,6 +1539,7 @@ fn many_snapshots_list_in_a_bounded_page() {
         snapshots.clone(),
         None,
         "cagents work snapshots --project notes",
+        super::super::budget::LINE_WIDTH,
         1_800_000_000_000,
     );
     let lines: Vec<&str> = output.human.lines().collect();
@@ -1030,7 +1560,13 @@ fn many_snapshots_list_in_a_bounded_page() {
     assert_eq!(output.data["snapshots"][59]["refname"], "stash@{59}");
     assert!(output.data.get("omitted").is_none());
 
-    let output = snapshots_output(snapshots, Some(5), "cagents work snapshots", 0);
+    let output = snapshots_output(
+        snapshots,
+        Some(5),
+        "cagents work snapshots",
+        super::super::budget::LINE_WIDTH,
+        0,
+    );
     assert_eq!(output.data["snapshots"].as_array().unwrap().len(), 5);
     assert_eq!(output.data["snapshots"][0]["refname"], "stash@{0}");
     assert_eq!(output.data["omitted"], 55);
@@ -1080,7 +1616,7 @@ fn local_user_context() -> ServiceRequestContext {
     }
 }
 
-pub(super) fn hosted_agent_context() -> ServiceRequestContext {
+fn hosted_agent_context() -> ServiceRequestContext {
     ServiceRequestContext {
         authority: Authority::session("test-token".into()),
         person_in_shell: Some(false),
@@ -1151,20 +1687,46 @@ fn work_setup_cli_shows_trusts_and_prepares_worktree_config() {
     assert!(untrusted.human.contains("cagents work setup trust"));
     std::fs::remove_file(linked.join(".env")).unwrap();
 
-    // Hosted agent sessions cannot grant trust.
-    let agent_trust = match execute_with_context(
-        WorkCommand::Setup {
-            command: WorkSetupCommand::Trust {
-                project: Some(primary.clone()),
-                fingerprint: Some(fingerprint.clone()),
-            },
-        },
-        &hosted,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("hosted agent must not grant worktree setup trust"),
+    // An agent's approval is the daemon's to allow and record: this command
+    // asks it with the exact plan, and records nothing itself either way.
+    let trust = || WorkSetupCommand::Trust {
+        project: Some(primary.clone()),
+        fingerprint: Some(fingerprint.clone()),
     };
-    assert_eq!(agent_trust.kind, "work_setup_user_only");
+    let still_untrusted = || {
+        let shown = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Show {
+                    project: Some(primary.clone()),
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(shown.data["trusted"], false);
+    };
+    let refused = setup_with(trust(), &hosted, |_| {
+        Err(AppError::new("protocol", "its approvals are limited"))
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.message, "its approvals are limited");
+    still_untrusted();
+    let approved = setup_with(trust(), &hosted, |request| {
+        let TrustRequest::Trust {
+            primary: asked,
+            plan,
+        } = request
+        else {
+            panic!("expected an approval");
+        };
+        assert_eq!(asked, &primary);
+        assert_eq!(plan.fingerprint, fingerprint);
+        Ok(TrustReply::Trusted)
+    })
+    .unwrap();
+    assert_eq!(approved.data["trusted"], true);
+    still_untrusted();
 
     // Mismatched fingerprint is refused.
     let wrong_fp = match execute_with_context(
@@ -1320,7 +1882,7 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
     // A failing command returns work_setup_failed and preserves the worktree and copies.
     std::fs::write(
         primary.join(".cagents/worktree.toml"),
-        "copy = [\".env\"]\nsetup = \"echo boom >&2; exit 7\"\n",
+        "copy = [\".env\"]\nsetup = \"seq 1 30; echo boom >&2; exit 7\"\n",
     )
     .unwrap();
     execute_with_context(
@@ -1347,23 +1909,41 @@ fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failu
         Ok(_) => panic!("failing setup command must return error"),
     };
     assert_eq!(failed.kind, "work_setup_failed");
-    assert!(failed.message.contains("boom"));
+    assert!(failed.message.ends_with("\n29\n30\nstderr:\nboom"));
+    assert!(
+        failed
+            .message
+            .contains("\nstdout, its last 20 lines:\n11\n")
+    );
+    let details = failed.details.as_ref().unwrap();
+    assert_eq!(details["exit_code"], 7);
+    assert_eq!(details["stderr"], "boom\n");
+    assert!(details["stdout"].as_str().unwrap().starts_with("1\n2\n"));
     assert!(linked.join(".env").exists());
 
     // Untrust revokes recorded trust, is idempotent, and blocks subsequent runs.
+    // For an agent it asks the daemon, and changes nothing itself.
     let scoped = hosted_agent_context();
-    let scoped_err = match execute_with_context(
-        WorkCommand::Setup {
-            command: WorkSetupCommand::Untrust {
-                project: Some(primary.clone()),
-            },
-        },
-        &scoped,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("hosted session must not untrust worktree setup"),
+    let untrust = || WorkSetupCommand::Untrust {
+        project: Some(primary.clone()),
     };
-    assert_eq!(scoped_err.kind, "work_setup_user_only");
+    let refused = setup_with(untrust(), &scoped, |_| {
+        Err(AppError::new("protocol", "its approvals are limited"))
+    })
+    .err()
+    .unwrap();
+    assert_eq!(refused.message, "its approvals are limited");
+    let asked = setup_with(untrust(), &scoped, |request| {
+        assert_eq!(
+            request,
+            &TrustRequest::Untrust {
+                primary: primary.clone()
+            }
+        );
+        Ok(TrustReply::Untrusted { revoked: true })
+    })
+    .unwrap();
+    assert_eq!(asked.data["revoked"], json!(true));
 
     let revoked = execute_with_context(
         WorkCommand::Setup {
@@ -1506,4 +2086,481 @@ fn work_setup_init_grammar_and_end_to_end_dry_run_write_and_force() {
     assert_eq!(shown.data["configured"], json!(true));
     assert_eq!(shown.data["requires_trust"], json!(true));
     assert_eq!(shown.data["trusted"], json!(false));
+}
+
+#[test]
+fn work_rm_preview_and_dry_run_report_host_plan_blocker() {
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "feat/metrics-export".into(),
+        inspection: cagents::worktree_content::Inspection {
+            path: "/repo/.worktrees/feat-metrics-export".into(),
+            branch: Some("feat/metrics-export".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("tok-1".into()),
+        },
+        merged_pull_request: None,
+    };
+    let base_args = |dry_run: bool, yes: bool| RemoveArgs {
+        item: Some("feat/metrics-export".into()),
+        landed: false,
+        project: None,
+        snapshot: false,
+        discard: false,
+        delete_branch: false,
+        dry_run,
+        fetch: false,
+        token: None,
+        yes,
+    };
+
+    let host_blocker = "A chat is running in this worktree (7584e428, metrics). \
+        Close it with `cagents agent close 99998888`, then try again.";
+
+    // Without --yes: refuses with the daemon's exact blocker message instead of
+    // prompting the user to pass --yes.
+    let preview = match decide_removal(&plan, Some(host_blocker), &base_args(false, false), None) {
+        Err(error) => error,
+        Ok(_) => panic!("blocked preview must be refused"),
+    };
+    assert_eq!(preview.kind, "work_removal_refused");
+    assert!(
+        preview.message.contains(host_blocker),
+        "{}",
+        preview.message
+    );
+    assert!(
+        !preview.message.contains("Pass --yes"),
+        "{}",
+        preview.message
+    );
+
+    // With --dry-run: succeeds and includes the daemon's blocker in both human
+    // output and `plan.blocker` JSON.
+    let PlanDecision::DryRun(dry_run) =
+        decide_removal(&plan, Some(host_blocker), &base_args(true, false), None).unwrap()
+    else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        dry_run.human.contains(&format!("Blocked: {host_blocker}")),
+        "{}",
+        dry_run.human
+    );
+    assert_eq!(dry_run.data["plan"]["blocker"], host_blocker);
+
+    // With --dry-run from inside the worktree when the daemon only saw this
+    // CLI process itself: warns about the shell without duplicating our own PID.
+    let self_pid_blocker = format!(
+        "cagents (process {}) is using this worktree; close it and retry",
+        std::process::id()
+    );
+    let PlanDecision::DryRun(inside) = decide_removal(
+        &plan,
+        Some(&self_pid_blocker),
+        &base_args(true, false),
+        Some(Path::new("/repo/.worktrees/feat-metrics-export/src")),
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        inside
+            .human
+            .contains("This shell is inside the worktree; leave it before removing."),
+        "{}",
+        inside.human
+    );
+    assert!(!inside.human.contains("Blocked:"), "{}", inside.human);
+    assert!(
+        inside.data["plan"].get("blocker").is_none(),
+        "{}",
+        inside.data
+    );
+
+    // With --dry-run from inside the worktree when another blocker is present:
+    // keeps both the blocker and the shell warning.
+    let PlanDecision::DryRun(inside_blocked) = decide_removal(
+        &plan,
+        Some(host_blocker),
+        &base_args(true, false),
+        Some(Path::new("/repo/.worktrees/feat-metrics-export/src")),
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        inside_blocked
+            .human
+            .contains(&format!("Blocked: {host_blocker}")),
+        "{}",
+        inside_blocked.human
+    );
+    assert!(
+        inside_blocked
+            .human
+            .contains("This shell is inside the worktree; leave it before removing."),
+        "{}",
+        inside_blocked.human
+    );
+    assert_eq!(inside_blocked.data["plan"]["blocker"], host_blocker);
+
+    // Unblocked plan omits `blocker` in JSON, prompts for --yes on preview,
+    // and proceeds when confirmed with --yes.
+    let PlanDecision::DryRun(clean_dry_run) =
+        decide_removal(&plan, None, &base_args(true, false), None).unwrap()
+    else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        clean_dry_run.data["plan"].get("blocker").is_none(),
+        "{}",
+        clean_dry_run.data
+    );
+    assert!(
+        !clean_dry_run.human.contains("Blocked:"),
+        "{}",
+        clean_dry_run.human
+    );
+
+    let unconfirmed = match decide_removal(&plan, None, &base_args(false, false), None) {
+        Err(error) => error,
+        Ok(_) => panic!("unconfirmed removal must require --yes"),
+    };
+    assert_eq!(unconfirmed.kind, "work_removal_unconfirmed");
+    assert!(
+        unconfirmed
+            .message
+            .contains("Pass --yes to remove it, or --dry-run to only see this plan"),
+        "{}",
+        unconfirmed.message
+    );
+    let PlanDecision::Proceed { keep, token } =
+        decide_removal(&plan, None, &base_args(false, true), None).unwrap()
+    else {
+        panic!("confirmed removal must proceed");
+    };
+    assert_eq!((keep, token), (Keep::Nothing, "tok-1".to_owned()));
+}
+
+#[test]
+fn work_rm_blocker_request_falls_back_cleanly_on_older_daemon() {
+    use cagents::{
+        model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
+        terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
+            ServerMessage, ServerResponse,
+            capabilities::{Capabilities, Capability},
+            named::{Frame, NamedEnvelope, Operation},
+            read_frame, write_frame,
+        },
+    };
+    use std::{io::Read, os::unix::net::UnixStream, thread};
+
+    let plan = RemovalPlan {
+        project: "/repo/.git".into(),
+        project_name: "repo".into(),
+        item: "feat/metrics-export".into(),
+        inspection: cagents::worktree_content::Inspection {
+            path: "/repo/.worktrees/feat-metrics-export".into(),
+            branch: Some("feat/metrics-export".into()),
+            head: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            verdict: Verdict::CommitsKept,
+            landed_in: None,
+            staged: 0,
+            modified: 0,
+            untracked: 0,
+            untracked_bytes: 0,
+            filtered: Vec::new(),
+            nested: Vec::new(),
+            ignored: Vec::new(),
+            ignored_total: 0,
+            token: Some("tok-1".into()),
+        },
+        merged_pull_request: None,
+    };
+    let dry_run_args = RemoveArgs {
+        item: Some("feat/metrics-export".into()),
+        landed: false,
+        project: None,
+        snapshot: false,
+        discard: false,
+        delete_branch: false,
+        dry_run: true,
+        fetch: false,
+        token: None,
+        yes: false,
+    };
+    let request = RemovalBlocker {
+        scope: Scope::Project("/repo/.git".into()),
+        item: "feat/metrics-export".into(),
+    };
+
+    // 1. An older daemon that does not advertise `worktree.removal_blocker.v1`
+    // never receives the named frame; the client returns `Ok(None)` and
+    // `work rm --dry-run` renders the plan without a blocker.
+    let (stream, mut daemon) = UnixStream::pair().unwrap();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let older_peer = thread::spawn(move || {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof,
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        let without = Capabilities::supported().without(Capability::WorktreeRemovalBlocker);
+        write_frame(&mut daemon, &without.with_frame(welcome)).unwrap();
+        assert_eq!(daemon.read_to_end(&mut Vec::new()).unwrap(), 0);
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let older_reply = client
+        .removal_blocker(request.clone(), Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(older_reply, None);
+    drop(client);
+    older_peer.join().unwrap();
+
+    let PlanDecision::DryRun(older_dry_run) =
+        decide_removal(&plan, older_reply.flatten().as_deref(), &dry_run_args, None).unwrap()
+    else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(!older_dry_run.human.contains("Blocked:"));
+    assert!(older_dry_run.data["plan"].get("blocker").is_none());
+
+    // 2. A daemon that advertises `worktree.removal_blocker.v1` receives the
+    // request and returns `Ok(Some(Some(blocker)))`.
+    let (stream, mut daemon) = UnixStream::pair().unwrap();
+    daemon
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let expected_request = request.clone();
+    let host_blocker = "A chat is running in this worktree (7584e428, metrics). \
+        Close it with `cagents agent close 99998888`, then try again.";
+    let current_peer = thread::spawn(move || {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("session"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        };
+        let connect: ClientEnvelope = read_frame(&mut daemon).unwrap().unwrap();
+        let welcome = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(connect.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        let with = Capabilities::only(Capability::WorktreeRemovalBlocker);
+        write_frame(&mut daemon, &with.with_frame(welcome)).unwrap();
+        let Some(Frame::Named(named)) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut daemon, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+        else {
+            panic!("expected worktree.removal_blocker.v1 named request");
+        };
+        assert_eq!(named.capability(), Some(RemovalBlocker::CAPABILITY));
+        assert_eq!(
+            named.decode_payload::<RemovalBlocker>().unwrap(),
+            expected_request
+        );
+        let reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            named.request_id,
+            proof,
+            RemovalBlocker::CAPABILITY,
+            Some(host_blocker.to_owned()),
+        )
+        .unwrap();
+        write_frame(&mut daemon, &reply.wire()).unwrap();
+    });
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let current_reply = client
+        .removal_blocker(request, Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(current_reply, Some(Some(host_blocker.to_owned())));
+    drop(client);
+    current_peer.join().unwrap();
+
+    let PlanDecision::DryRun(current_dry_run) = decide_removal(
+        &plan,
+        current_reply.flatten().as_deref(),
+        &dry_run_args,
+        None,
+    )
+    .unwrap() else {
+        panic!("expected DryRun outcome");
+    };
+    assert!(
+        current_dry_run
+            .human
+            .contains(&format!("Blocked: {host_blocker}")),
+        "{}",
+        current_dry_run.human
+    );
+    assert_eq!(current_dry_run.data["plan"]["blocker"], host_blocker);
+}
+
+#[test]
+fn classify_directory_distinguishes_git_projects_open_folders_and_folder_only_workspaces() {
+    let root = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(root.path()).unwrap();
+    let repository = root.join("app/.git");
+    std::fs::create_dir_all(&repository).unwrap();
+    std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    let notes = root.join("notes");
+    let docs = root.join("docs");
+    std::fs::create_dir_all(notes.join("drafts")).unwrap();
+    std::fs::create_dir_all(&docs).unwrap();
+    let open = |path: &Path, name: &str, kind| cagents::workspace_model::ModelProject {
+        repository: path.to_owned(),
+        name: name.into(),
+        kind,
+        ordinal: 0,
+    };
+
+    let mixed = [
+        open(&repository, "app", cagents::model::ProjectKind::Git),
+        open(&notes, "notes", cagents::model::ProjectKind::Folder),
+    ];
+    assert_eq!(
+        classify_directory(&root.join("app/src"), &mixed),
+        CurrentScope::Git(repository)
+    );
+    assert_eq!(
+        classify_directory(&notes.join("drafts"), &mixed),
+        CurrentScope::Folder("notes".into())
+    );
+    assert_eq!(classify_directory(&root, &mixed), CurrentScope::Unplaced);
+
+    let single_folder = [open(&notes, "notes", cagents::model::ProjectKind::Folder)];
+    assert_eq!(
+        classify_directory(&notes, &single_folder),
+        CurrentScope::Folder("notes".into())
+    );
+    assert_eq!(
+        classify_directory(&root, &single_folder),
+        CurrentScope::Folder("notes".into())
+    );
+
+    let two_folders = [
+        open(&notes, "notes", cagents::model::ProjectKind::Folder),
+        open(&docs, "docs", cagents::model::ProjectKind::Folder),
+    ];
+    assert_eq!(
+        classify_directory(&notes, &two_folders),
+        CurrentScope::Folder("notes".into())
+    );
+    assert_eq!(
+        classify_directory(&root, &two_folders),
+        CurrentScope::OnlyFolders
+    );
+
+    assert_eq!(classify_directory(&root, &[]), CurrentScope::Unplaced);
+}
+
+#[test]
+fn board_human_explains_non_git_folder_projects_without_breaking_git_empty_states() {
+    let empty_workspace = board(Vec::new(), Vec::new());
+    let in_folder = Listing {
+        non_git: NonGitContext::Folder("notes"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &in_folder, NOW),
+        "Project notes is not a Git repository, so it has no work board."
+    );
+    // Even with --column, a non-Git folder with no Git projects explains why.
+    let in_folder_column = Listing {
+        column: Some(Column::Active),
+        non_git: NonGitContext::Folder("notes"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &in_folder_column, NOW),
+        "Project notes is not a Git repository, so it has no work board."
+    );
+    // Folder names are sanitized like Git project names.
+    let multiline_folder = Listing {
+        non_git: NonGitContext::Folder("notes\nnext"),
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &multiline_folder, NOW),
+        "Project notes next is not a Git repository, so it has no work board."
+    );
+
+    // When other Git projects exist (and are empty), include the --all hint.
+    let empty_git = board(vec![project("repo")], Vec::new());
+    assert_eq!(
+        board_human(&empty_git, &in_folder, NOW),
+        "Project notes is not a Git repository, so it has no work board.\n\
+         hint: `cagents work --all` lists every project"
+    );
+
+    // When another Git project has cards, keep widening and note why the folder has none.
+    let populated_git = board(
+        vec![project("repo")],
+        vec![card("feat/login", Column::Active)],
+    );
+    let widened = board_human(&populated_git, &in_folder, NOW);
+    assert!(widened.contains("ACTIVE (1)"), "{widened}");
+    assert!(
+        widened.contains(
+            "Project notes is not a Git repository, so it has no work board; showing other open projects."
+        ),
+        "{widened}"
+    );
+    assert!(widened.contains("(project repo at /repo)"), "{widened}");
+
+    // Multiple open plain folders and zero Git projects say so clearly.
+    let only_folders = Listing {
+        non_git: NonGitContext::OnlyFolders,
+        ..listing(DEFAULT_LIMIT, false)
+    };
+    assert_eq!(
+        board_human(&empty_workspace, &only_folders, NOW),
+        "None of the open projects are Git repositories, so there is no work board."
+    );
+
+    // JSON output stays backwards-compatible regardless of NonGitContext.
+    assert_eq!(
+        board_json(&empty_workspace, &Scope::All, &in_folder, &[], NOW),
+        board_json(
+            &empty_workspace,
+            &Scope::All,
+            &listing(DEFAULT_LIMIT, false),
+            &[],
+            NOW
+        )
+    );
 }

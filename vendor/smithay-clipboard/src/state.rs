@@ -135,20 +135,20 @@ impl<T: 'static + Clone> State<T> {
 
     /// Store selection for the given target.
     ///
-    /// Selection source is only created when `Some(())` is returned.
-    pub fn store_selection(&mut self, ty: Target, contents: Box<dyn AsMimeTypes>) -> Option<()> {
-        let latest = self.latest_seat.as_ref()?;
-        let seat = self.seats.get_mut(latest)?;
+    /// Selection source is only created when `Ok(())` is returned.
+    pub fn store_selection(&mut self, ty: Target, contents: Box<dyn AsMimeTypes>) -> Result<()> {
+        let latest = self.latest_seat.as_ref().ok_or_else(unfocused)?;
+        let seat = self.seats.get_mut(latest).ok_or_else(unfocused)?;
 
         if !seat.has_focus {
-            return None;
+            return Err(unfocused());
         }
 
         match ty {
             Target::Clipboard => {
-                let mgr = self.data_device_manager_state.as_ref()?;
+                let mgr = self.data_device_manager_state.as_ref().ok_or_else(unsupported)?;
                 // Selection devices are gone while the seat has no keyboard.
-                let device = seat.data_device.as_ref()?;
+                let device = seat.data_device.as_ref().ok_or_else(unfocused)?;
                 let mime_types = contents.available();
                 self.data_selection_content = contents;
                 let source = mgr.create_copy_paste_source(&self.queue_handle, mime_types.iter());
@@ -157,8 +157,8 @@ impl<T: 'static + Clone> State<T> {
                 self.data_sources.push(source);
             },
             Target::Primary => {
-                let mgr = self.primary_selection_manager_state.as_ref()?;
-                let device = seat.primary_device.as_ref()?;
+                let mgr = self.primary_selection_manager_state.as_ref().ok_or_else(unsupported)?;
+                let device = seat.primary_device.as_ref().ok_or_else(unfocused)?;
                 let mime_types = contents.available();
                 self.primary_selection_content = contents;
                 let source = mgr.create_selection_source(&self.queue_handle, mime_types.iter());
@@ -168,7 +168,7 @@ impl<T: 'static + Clone> State<T> {
             },
         }
 
-        Some(())
+        Ok(())
     }
 
     /// Load data for the given target.
@@ -215,7 +215,7 @@ impl<T: 'static + Clone> State<T> {
             .ok_or_else(|| Error::new(ErrorKind::Other, "active seat lost"))?;
 
         if !seat.has_focus {
-            return Err(Error::new(ErrorKind::NotConnected, "client doesn't have focus"));
+            return Err(unfocused());
         }
 
         match ty {
@@ -784,6 +784,14 @@ impl Drop for ClipboardSeatState {
             }
         }
     }
+}
+
+fn unfocused() -> Error {
+    Error::new(ErrorKind::NotConnected, "client doesn't have focus")
+}
+
+fn unsupported() -> Error {
+    Error::new(ErrorKind::Unsupported, "compositor doesn't support this selection")
 }
 
 pub(crate) unsafe fn set_non_blocking(raw_fd: RawFd) -> std::io::Result<()> {

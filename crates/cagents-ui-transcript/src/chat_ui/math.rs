@@ -17,7 +17,7 @@
 //! it has made it. Until then a raster of the same formula at another size or
 //! color stands in, so a theme or zoom change does not blank the formulas on
 //! screen. Rasters are kept up to a byte budget, least recently drawn first
-//! out.
+//! out, but those on screen stay even when they alone are over it.
 //!
 //! A formula RaTeX cannot parse, or one needing a glyph KaTeX's fonts do not
 //! have, is not typeset: the parser shows its source as code instead, so
@@ -31,6 +31,7 @@ use ratex_types::path_command::PathCommand;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 /// A formula's em as a multiple of the text's around it.
 ///
@@ -38,6 +39,10 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 /// sans-serif interface font's; KaTeX sets math 1.21 times the size of the
 /// text around it so the two read as one size, and this does the same.
 pub const SCALE: f32 = 1.2;
+
+/// The smallest scale a display formula shrinks to before scrolling
+/// horizontally instead of becoming too small to read.
+pub const DISPLAY_MIN_SCALE: f32 = 0.75;
 
 /// Sources longer than this are shown as written rather than typeset.
 const MAX_SOURCE: usize = 4096;
@@ -127,6 +132,32 @@ impl Formula {
         self.width * SCALE
     }
 
+    /// How much the formula scales down to fit inside `room` pixels when the
+    /// surrounding text is `text_size` pixels tall.
+    ///
+    /// Inline formulas scale as far as needed to stay in their line; display
+    /// formulas clamp at [`DISPLAY_MIN_SCALE`] and scroll horizontally when
+    /// they are still wider than `room`.
+    pub fn fit_scale(&self, room: f32, text_size: f32) -> f32 {
+        let natural = self.advance() * text_size;
+        if natural > room && room > 0.0 && room.is_finite() {
+            let fit = room / natural;
+            if self.display {
+                fit.max(DISPLAY_MIN_SCALE)
+            } else {
+                fit
+            }
+        } else {
+            1.0
+        }
+    }
+
+    /// The width the formula occupies in pixels inside `room`, matching
+    /// [`Self::fit_scale`].
+    pub fn fitted_width(&self, room: f32, text_size: f32) -> f32 {
+        self.advance() * text_size * self.fit_scale(room, text_size)
+    }
+
     /// The line height, relative to the text's size, that a line holding
     /// this formula needs so that the formula stays inside it, given the
     /// paragraph's own relative line height.
@@ -137,10 +168,17 @@ impl Formula {
     /// a little taller than it needs to be. Display math is given half an em
     /// of room above and below as well.
     pub fn line_height(&self, line: f32) -> f32 {
+        self.line_height_scaled(line, 1.0)
+    }
+
+    /// [`Self::line_height`] when the formula is drawn at `scale` (from
+    /// [`Self::fit_scale`]).
+    pub fn line_height_scaled(&self, line: f32, scale: f32) -> f32 {
         const ASCENT: f32 = 0.85;
         const DESCENT: f32 = 0.2;
-        let over = (self.height * SCALE - ASCENT)
-            .max(self.depth * SCALE - DESCENT)
+        let scaled = SCALE * scale;
+        let over = (self.height * scaled - ASCENT)
+            .max(self.depth * scaled - DESCENT)
             .max(0.0);
         let margin = if self.display { 1.0 } else { 0.0 };
         line.max(ASCENT + DESCENT + 2.0 * over + margin)
@@ -435,11 +473,7 @@ pub fn draw(
     clip: Rectangle,
 ) {
     let natural = text_size * SCALE;
-    let fit = if formula.width * natural > room && room > 0.0 {
-        room / (formula.width * natural)
-    } else {
-        1.0
-    };
+    let fit = formula.fit_scale(room, text_size);
     let em = natural * fit;
     // Nothing is rasterized for a formula out of sight.
     let reach = em * 0.5;
@@ -481,6 +515,12 @@ pub fn draw(
     );
 }
 
+/// Tells the rasterizer that the frame drawn at `now` begins, so that it keeps
+/// what the frame draws. Every formula in view may say so of one frame.
+pub fn frame(now: Instant) {
+    lock(&RASTERS.state).begin_frame(now);
+}
+
 /// Increments each time the rasterizer has made rasters, which drawing them
 /// may now show.
 pub fn rendered() -> tokio::sync::watch::Receiver<u64> {
@@ -518,7 +558,12 @@ struct RasterState {
     latest: HashMap<u64, Key>,
     bytes: usize,
     clock: u64,
-    queued: HashSet<Key>,
+    /// The frame being drawn, by the time it is drawn at.
+    frame: Option<Instant>,
+    /// The clock as the frame before that one began, and as that one did.
+    frames_began: [u64; 2],
+    /// When each raster in `queue` was last asked for.
+    queued: HashMap<Key, u64>,
     /// Newest last: what was asked for last is on screen now.
     queue: Vec<(Key, Arc<Formula>)>,
     worker: bool,
@@ -544,7 +589,7 @@ impl Rasters {
             *used = clock;
             return Some(raster.clone());
         }
-        if !state.failed.contains(&key) && state.queued.insert(key) {
+        if !state.failed.contains(&key) && state.queued.insert(key, clock).is_none() {
             state.queue.push((key, formula.clone()));
             // The rasterizer serves what is on screen: a long scroll leaves
             // a backlog that no longer is, so the oldest requests go first.
@@ -585,14 +630,12 @@ impl Rasters {
                 .ok()
                 .flatten();
             let mut state = lock(&rasters.state);
-            state.queued.remove(&key);
+            let asked = state.queued.remove(&key).unwrap_or_default();
             match raster {
                 Some(raster) => {
                     let bytes = raster.width as usize * raster.height as usize * 4;
-                    state.clock += 1;
-                    let clock = state.clock;
                     state.bytes += bytes;
-                    state.made.insert(key, (Arc::new(raster), clock));
+                    state.made.insert(key, (Arc::new(raster), asked));
                     state.latest.insert(key.formula, key);
                     if state.bytes > RASTER_BYTES {
                         state.evict();
@@ -622,12 +665,23 @@ impl Rasters {
 }
 
 impl RasterState {
+    fn begin_frame(&mut self, now: Instant) {
+        if self.frame.replace(now) != Some(now) {
+            self.frames_began = [self.frames_began[1], self.clock];
+        }
+    }
+
     /// Drops the least recently drawn rasters until a quarter of the budget
-    /// is free.
+    /// is free, or only what is on screen is left: dropped, that would be
+    /// made again at once, in place of something else on screen.
     fn evict(&mut self) {
+        // The current frame may not have drawn all of its formulas yet, so
+        // those of the frame before count as on screen too.
+        let [on_screen_since, _] = self.frames_began;
         let mut ages = self
             .made
             .iter()
+            .filter(|(_, (_, used))| *used <= on_screen_since)
             .map(|(key, (_, used))| (*used, *key))
             .collect::<Vec<_>>();
         ages.sort_unstable_by_key(|(used, _)| *used);
@@ -977,7 +1031,7 @@ mod tests {
     #[test]
     #[ignore = "performance measurement; run with --ignored --nocapture"]
     fn measure_formula_costs() {
-        use std::time::{Duration, Instant};
+        use std::time::Duration;
         const CORPUS: [&str; 8] = [
             r"E = mc^2",
             r"a_t \sim \pi_\Phi(\mathcal{H}_{1:t})",
@@ -1068,6 +1122,58 @@ mod tests {
     }
 
     #[test]
+    fn rasters_on_screen_stay_when_they_alone_are_over_the_budget() {
+        // Three of these are the whole budget.
+        const BYTES: usize = 4096 * 1024 * 4;
+        fn key(formula: u64) -> Key {
+            Key {
+                formula,
+                quarter_ppem: 68,
+                color: [255; 4],
+            }
+        }
+        fn make(state: &mut RasterState, formula: u64) {
+            state.clock += 1;
+            let raster = Raster {
+                handle: cosmic::iced::advanced::image::Handle::from_rgba(1, 1, vec![0; 4]),
+                width: 4096,
+                height: 1024,
+                pad: 0.0,
+                quarter_ppem: 68,
+            };
+            state.bytes += BYTES;
+            state
+                .made
+                .insert(key(formula), (Arc::new(raster), state.clock));
+        }
+        fn kept(state: &RasterState) -> Vec<u64> {
+            let mut kept: Vec<_> = state.made.keys().map(|key| key.formula).collect();
+            kept.sort_unstable();
+            kept
+        }
+        let start = Instant::now();
+        let at = |frame: u64| start + std::time::Duration::from_millis(frame);
+        let mut state = RasterState::default();
+        state.begin_frame(at(0));
+        make(&mut state, 0);
+        state.begin_frame(at(1));
+        for formula in 1..=3 {
+            make(&mut state, formula);
+        }
+        // A frame that has yet to draw what the one before it did, as each
+        // of its formulas says it begins.
+        state.begin_frame(at(2));
+        state.begin_frame(at(2));
+        state.evict();
+        assert_eq!(kept(&state), [1, 2, 3], "only what scrolled away went");
+        assert_eq!(state.bytes, 3 * BYTES);
+        // That frame drew none of them, so they are off screen in the next.
+        state.begin_frame(at(3));
+        state.evict();
+        assert_eq!(kept(&state), [2, 3], "down to three quarters");
+    }
+
+    #[test]
     fn a_formula_too_large_to_rasterize_at_its_size_is_made_smaller() {
         let formula =
             typeset(r"\begin{pmatrix} 1 & 2 \\ 3 & 4 \end{pmatrix}", true).expect("typesets");
@@ -1098,5 +1204,48 @@ mod tests {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn display_math_clamps_scale_floor_while_inline_math_scales_to_fit() {
+        let wide = r"\sum_{i=1}^{n} a_i x^i + \sum_{j=1}^{m} b_j y^j + \sum_{k=1}^{p} c_k z^k = \int_0^\infty f(t)\,dt";
+        let display = typeset(wide, true).expect("display typesets");
+        let inline = typeset(wide, false).expect("inline typesets");
+        let text_size = 14.0;
+        let natural = display.advance() * text_size;
+
+        // Regime 1: plenty of room -> unscaled.
+        assert_eq!(display.fit_scale(natural + 40.0, text_size), 1.0);
+        assert!((display.fitted_width(natural + 40.0, text_size) - natural).abs() < 0.01);
+
+        // Regime 2: mild overflow (between DISPLAY_MIN_SCALE and 1.0) -> scales to fit room.
+        let mild_room = natural * 0.85;
+        assert!((display.fit_scale(mild_room, text_size) - 0.85).abs() < 1e-4);
+        assert!((display.fitted_width(mild_room, text_size) - mild_room).abs() < 0.1);
+
+        // Regime 3: severe overflow -> display clamps at DISPLAY_MIN_SCALE so it scrolls;
+        // inline continues to scale down to fit its line.
+        let narrow_room = natural * 0.4;
+        assert_eq!(display.fit_scale(narrow_room, text_size), DISPLAY_MIN_SCALE);
+        assert!(
+            display.fitted_width(narrow_room, text_size) > narrow_room,
+            "clamped display formula should overflow narrow_room so it scrolls horizontally"
+        );
+        assert!(
+            (inline.fit_scale(narrow_room, text_size)
+                - (narrow_room / (inline.advance() * text_size)))
+                .abs()
+                < 1e-4
+        );
+
+        // Non-finite room (e.g. inside an unbounded horizontal scrollable) stays unscaled.
+        assert_eq!(display.fit_scale(f32::INFINITY, text_size), 1.0);
+
+        // Scaled line height matches unscaled at 1.0 and never exceeds unscaled below 1.0.
+        assert_eq!(
+            display.line_height_scaled(1.3, 1.0),
+            display.line_height(1.3)
+        );
+        assert!(display.line_height_scaled(1.3, DISPLAY_MIN_SCALE) <= display.line_height(1.3));
     }
 }

@@ -40,7 +40,8 @@ mod send {
         repository::{
             RepositoryReply, RepositoryRequest,
             editor_file::{
-                FileWriteOutcome, FileWriteRequest, MAX_EDITABLE_FILE_BYTES, SaveExpectation,
+                FileReadReply, FileReadRequest, FileWriteOutcome, FileWriteRequest,
+                MAX_EDITABLE_FILE_BYTES, SaveExpectation,
             },
         },
     };
@@ -81,6 +82,9 @@ mod send {
                 .map_err(|error| known(error.to_string()))?;
             ask(Operation::Repository(encoded)).map_err(editor_save_failure)?
         } else if multipart {
+            if request.unless_read_only && is_read_only(&request, &mut ask)? {
+                return Ok(FileWriteOutcome::ReadOnly);
+            }
             send_parts(request, ask)?
         } else {
             return Err(known(format!(
@@ -109,6 +113,40 @@ mod send {
             })
             .sum::<usize>()
             + 2
+    }
+
+    /// Whether the permissions of the file `request` replaces let nobody write
+    /// it. The parts of a save can't carry that question, so it is asked just
+    /// before them.
+    fn is_read_only(
+        request: &FileWriteRequest,
+        ask: &mut impl FnMut(Operation) -> Result<Reply, ControlError>,
+    ) -> Result<bool, FileSaveFailure> {
+        let read = RepositoryRequest::ReadFile(FileReadRequest {
+            worktree: request.worktree.clone(),
+            path: request.path.clone(),
+            offset: 0,
+            expected: None,
+        });
+        let encoded = serde_json::to_string(&read).map_err(|error| known(error.to_string()))?;
+        let reply =
+            ask(Operation::Repository(encoded)).map_err(|error| known(reader_message(error)))?;
+        let Reply::Repository(encoded) = reply else {
+            return Err(known("The device answered with something else.".into()));
+        };
+        serde_json::from_str::<RepositoryReply>(&encoded)
+            .map_err(|error| error.to_string())
+            .and_then(RepositoryReply::into_file_part)
+            .map(|part| {
+                matches!(
+                    part,
+                    FileReadReply::Part {
+                        read_only: true,
+                        ..
+                    }
+                )
+            })
+            .map_err(known)
     }
 
     fn send_parts(
@@ -199,6 +237,8 @@ mod receive {
                     revision: start.revision,
                     content_hash: start.content_hash,
                 },
+                // Asked before the first part was sent.
+                unless_read_only: false,
                 content,
             })
         }

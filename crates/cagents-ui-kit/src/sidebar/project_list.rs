@@ -215,6 +215,7 @@ impl SidebarProjectsProps {
             device: self.device.as_deref(),
             primary: false,
             known_pull_request: false,
+            unborn: false,
             steward: self.steward_queue,
         }
     }
@@ -376,12 +377,20 @@ pub(super) fn view_inner<'a>(
     ));
     content = content.width(Length::Fill).height(Length::Fill);
 
+    // The search field answers its own Escape. From any other control here,
+    // one that nothing else wants closes the field as well.
+    let search_open = !compact && !modal_open && state.nav.controls_expanded;
     design::docked_primary_layer(
         crate::interaction::layer(
-            widget::container(content)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into(),
+            crate::interaction::focused_unclaimed_key(
+                widget::container(content)
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+                move |event| {
+                    (search_open && crate::interaction::is_plain_escape(event))
+                        .then_some(SidebarAction::ToggleControls)
+                },
+            ),
             // The pane's fill sets it apart from the content, as the
             // inspector's does, so its edge draws no rule at rest.
             widget::container(resize_handle(
@@ -914,6 +923,11 @@ pub fn publish_branch_focus_id(key: &ActiveWorktreeKey) -> Id {
     publish_branch_focus_id_for(PanelScope::Standalone, key)
 }
 
+/// The header's Push, or Publish while the branch has no upstream.
+pub fn push_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
+    scope.entity("panel.push", key.worktree_id)
+}
+
 /// The header's Pull or Fetch.
 pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.pull", key.worktree_id)
@@ -1226,6 +1240,18 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     let mut column =
         widget::column::with_capacity(rows).spacing(if compact { space::XS } else { space::S });
     let mut ids = Vec::with_capacity(rows);
+    // Once a project is read again, its Try again hands on to its heading.
+    let read_again = projects
+        .iter()
+        .map(|project| {
+            let chrome = &project.project.chrome;
+            let failed = !compact && project.project.read_failure().is_some();
+            (
+                failed.then(|| chrome.retry_id.clone()),
+                chrome.open_id.clone(),
+            )
+        })
+        .collect();
     let rows = if query.is_empty() {
         props.interleave_unavailable(
             &projects,
@@ -1293,7 +1319,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .into();
     }
     project_scroll(
-        widget::container(column)
+        widget::container(crate::interaction::focus_fallbacks(column, read_again))
             .padding(RowGrid::list_padding(compact))
             .width(Length::Fill)
             .into(),
@@ -1766,6 +1792,7 @@ impl RowGrid {
                 RowKind::Child => sidebar_button_style(selected),
             })
             .selected(selected)
+            .current(selected)
             .padding([0.0, self.gutter()])
             .width(Length::Fill)
             .height(self.height())
@@ -1929,6 +1956,20 @@ pub(super) fn project_identity_row(
         tip.push_str(line);
     }
     grid.mount(crate::interaction::tooltip(control, tip))
+}
+
+/// A project's heading `row`, saying whether the project is open where
+/// pressing it folds the project.
+fn folding_heading(
+    row: Element<'static, SidebarAction>,
+    folds: bool,
+    expanded: bool,
+) -> Element<'static, SidebarAction> {
+    if folds {
+        crate::interaction::expanded(row, expanded)
+    } else {
+        row
+    }
 }
 
 pub(super) fn row_open(current: navigation::Current<'_>) -> SidebarAction {
@@ -2598,8 +2639,7 @@ pub(super) fn worktree_group_row(
     let background = folded.and_then(|row| nav.row_background(row));
     let scheduled = folded.and_then(|row| nav.row_schedule(row));
     let mut name = format!(
-        "{} Worktrees ({count}){}",
-        if expanded { "Collapse" } else { "Expand" },
+        "Worktrees ({count}){}",
         match Unfinished::news(unfinished, attention) {
             news if news.is_empty() => news,
             news => format!(", {news}"),
@@ -2664,16 +2704,22 @@ pub(super) fn worktree_group_row(
                 .center_y(Length::Fill),
         )
     };
+    let tip = format!("{} {name}", if expanded { "Collapse" } else { "Expand" });
     let control = grid
         .control(content, false)
         .id(worktree_group_focus_id(project.id))
-        .name(name.clone())
+        .name(name)
         .on_press_maybe(gated(
             SidebarAction::ToggleWorktrees(project.id),
             modal_open,
         ));
     RowInteraction::worktree_disclosure(
-        grid.mount(crate::interaction::tooltip(control, name)),
+        // Its name and whether it is open say what the tip does.
+        grid.mount(crate::interaction::tooltip_described(
+            crate::interaction::expanded(control, expanded),
+            tip,
+            "",
+        )),
         project.id,
         !modal_open,
     )
@@ -2876,6 +2922,8 @@ pub(super) fn project_view<'a>(
         };
         folded_contents(entity.channels.len(), others, noun)
     });
+    let listed = nav.listed_under(entity);
+    let heading_folds = navigation::heading_folds(entity, listed);
     let project_identity = project_identity_row(
         entity,
         selection == Some(SidebarSelection::Project(project_id)),
@@ -2884,7 +2932,7 @@ pub(super) fn project_view<'a>(
         &nav.query,
         ProjectIdentityDetails {
             contents: contents.as_deref(),
-            listed: nav.listed_under(entity),
+            listed,
             scheduled,
             attention: header_attention,
             unfinished,
@@ -2892,11 +2940,13 @@ pub(super) fn project_view<'a>(
             name_edge: project.name_edge,
         },
     );
+    let project_identity = folding_heading(project_identity, heading_folds, expanded);
 
     // A search shows what it finds whether or not the project is folded, so
-    // folding would do nothing but surprise the person once it ends.
+    // folding would do nothing but surprise the person once it ends. Where
+    // the heading folds too, Tab stops at the heading alone.
     let disclosure: Element<'static, SidebarAction> = if has_children && !nav.has_search_query() {
-        icon_action(
+        crate::ui_controls::icon_button(
             if expanded {
                 Icon::ChevronDown
             } else {
@@ -2907,9 +2957,11 @@ pub(super) fn project_view<'a>(
             } else {
                 chrome.expand_name.to_string()
             },
-            gated(SidebarAction::ToggleProject(project_id), modal_open),
-            chrome.toggle_id.clone(),
         )
+        .on_press_maybe(gated(SidebarAction::ToggleProject(project_id), modal_open))
+        .id(chrome.toggle_id.clone())
+        .tab_stop(!heading_folds)
+        .into()
     } else {
         cosmic::iced::widget::Space::new()
             .width(Length::Fixed(ICON_CONTROL_SIZE))
@@ -3387,7 +3439,11 @@ fn compact_project<'a>(
         None
     };
     let header = project_menu(
-        compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
+        folding_heading(
+            compact_project_identity(entity, selected, modal_open, nav, badge, speaks_for),
+            navigation::heading_folds(entity, nav.listed_under(entity)),
+            expanded,
+        ),
         project,
         modal_open,
     );
@@ -3858,6 +3914,16 @@ pub fn attention_indicator<Message: Clone + 'static>(
     attention_status(summary, StatusTooltip::Mark, FailureWord::Hidden).map(|status| status.element)
 }
 
+/// Like [`attention_indicator`], for a single pane (such as a workspace tab or
+/// add-to-workspace row): uses concise pane wording (`"Unread"`, `"Working"`)
+/// instead of counted aggregate wording (`"1 unread chat"`).
+pub fn pane_attention_indicator<Message: Clone + 'static>(
+    summary: AttentionSummary,
+) -> Option<Element<'static, Message>> {
+    attention_status(summary, StatusTooltip::PaneMark, FailureWord::Hidden)
+        .map(|status| status.element)
+}
+
 /// A folded project header's state at its end: as [`attention_indicator`],
 /// but with unread news standing for work in progress beside it; see
 /// [`AttentionSummary::folded_header_state`].
@@ -3871,6 +3937,7 @@ fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static
 pub(super) enum StatusTooltip {
     Row,
     Mark,
+    PaneMark,
 }
 
 /// Whether a failure's mark has its word, such as "crashed", before it. A
@@ -3970,8 +4037,12 @@ fn status_of<Message: Clone + 'static>(
                 let tip = match failure {
                     _ if !alone => Cow::Owned(summary.description()),
                     Some(failure) => Cow::Borrowed(failure.label()),
-                    None => Cow::Borrowed(state.look().label),
+                    None => Cow::Borrowed(summary.label(state)),
                 };
+                crate::interaction::tooltip(indicator, tip)
+            }
+            StatusTooltip::PaneMark => {
+                let tip = Cow::Owned(summary.pane_description());
                 crate::interaction::tooltip(indicator, tip)
             }
         },
@@ -4242,13 +4313,15 @@ pub(super) fn channel_view(
             inert,
         ));
     let action = row_quick_delete(
-        crate::interaction::tooltip(
+        crate::interaction::tooltip_described(
             action,
             rail_tooltip(
                 &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
                 deletion,
                 compact,
             ),
+            // The name says all the tip does; so for a pane's row too.
+            "",
         ),
         &channel.delete_name,
         gated(
@@ -4373,6 +4446,30 @@ fn unfinished_words(words: &str) -> Element<'static, SidebarAction> {
     )
 }
 
+/// Leading glyph for an unchanneled pane row: its provider mark where known,
+/// drawn with the same box and ink as a channel row, else its pane icon.
+fn pane_glyph(card: &SidebarCard, ink: RowInk, compact: bool) -> Element<'static, SidebarAction> {
+    if let Some(provider) = card.provider {
+        let mut members = members::Members::default();
+        members.add_lead(members::Member::Agent(
+            provider,
+            crate::agent::standing::Standing::Idle,
+        ));
+        if let Some(mark) = members::view(
+            &members,
+            if compact {
+                members::Ground::Rail
+            } else {
+                members::Ground::Row
+            },
+            ink,
+        ) {
+            return mark;
+        }
+    }
+    child_glyph(card.icon(), GlyphTone::Ink(ink), compact)
+}
+
 /// One pane the Attention list names on its own row: its kind, its title and
 /// the checkout it runs in, and its news in the indicator slot. Opening it
 /// goes to that checkout, focuses the pane and reads it.
@@ -4388,7 +4485,7 @@ pub(super) fn card_view(
     let listing = nav.card_listing(card);
     let ink = RowInk::Full.listed(listing);
     let checkout = card.checkout(project);
-    let glyph = child_glyph(card.icon(), GlyphTone::Ink(ink), compact);
+    let glyph = pane_glyph(card, ink, compact);
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
@@ -4437,6 +4534,14 @@ pub(super) fn card_view(
         || card.title.clone(),
         |checkout| format!("{} · {checkout}", card.title),
     );
+    if let Some(provider) = card
+        .provider
+        .map(crate::agent::Provider::label)
+        .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+    {
+        tip.push_str(" · ");
+        tip.push_str(provider);
+    }
     if !told.is_empty() {
         tip.push('\n');
         tip.push_str(&told);
@@ -4465,7 +4570,7 @@ pub(super) fn card_view(
         ));
     RowInteraction::selectable(
         grid.mount(card_context_controls(
-            crate::interaction::tooltip(control, tip),
+            crate::interaction::tooltip_described(control, tip, ""),
             card.id,
             modal_open,
             unfinished.is_some_and(|left| left.settles),
@@ -4587,8 +4692,7 @@ pub(super) fn in_progress_section(
     // agents, as its accessible name does, rather than the rows below it.
     let agents: usize = rows.iter().map(|row| row.attention().in_progress()).sum();
     let name = format!(
-        "{} Working, {agents} agent{} working",
-        if collapsed { "Expand" } else { "Collapse" },
+        "Working, {agents} agent{} working",
         if agents == 1 { "" } else { "s" }
     );
     let grid = RowGrid::child(compact);
@@ -4629,14 +4733,20 @@ pub(super) fn in_progress_section(
                 .center_y(Length::Fill),
         )
     };
+    let tip = format!("{} {name}", if collapsed { "Expand" } else { "Collapse" });
     let header = grid
         .control(content, false)
         .id(in_progress_focus_id())
-        .name(name.clone())
+        .name(name)
         .on_press_maybe(gated(SidebarAction::ToggleInProgress, modal_open));
     let mut column = widget::column::with_capacity(1 + if collapsed { 0 } else { count })
         .width(Length::Fill)
-        .push(grid.mount(crate::interaction::tooltip(header, name)));
+        // Its name and whether it is open say what the tip does.
+        .push(grid.mount(crate::interaction::tooltip_described(
+            crate::interaction::expanded(header, !collapsed),
+            tip,
+            "",
+        )));
     if !collapsed {
         for row in rows {
             column = column.push(in_progress_row(
@@ -4668,27 +4778,67 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
-    let (kind, title, icon, attention, selected, id, action) = match row.item {
-        InProgressItem::Channel(channel) => (
-            "channel",
-            &channel.title,
-            Icon::Channel,
-            channel.attention,
-            channel.selected,
-            channel.open_id.clone(),
-            row_open(navigation::Current::Channel(row.project, channel)),
-        ),
-        InProgressItem::Card(card) => (
-            "pane",
-            &card.title,
-            card.icon(),
-            card.attention,
-            drawn_followed_card == Some(card.id),
-            card.open_id.clone(),
-            row_open(navigation::Current::Card(row.project, card)),
-        ),
-    };
-    let glyph = child_glyph(icon, GlyphTone::Ink(RowInk::Full), compact);
+    let (kind, title, glyph, tip_header, members_tip, tip_news, attention, selected, id, action) =
+        match row.item {
+            InProgressItem::Channel(channel) => {
+                let glyph = members::view(
+                    &channel.members,
+                    if compact {
+                        members::Ground::Rail
+                    } else {
+                        members::Ground::Row
+                    },
+                    RowInk::Full,
+                )
+                .unwrap_or_else(|| {
+                    child_glyph(Icon::Channel, GlyphTone::Ink(RowInk::Full), compact)
+                });
+                let (members_tip, tip_news) = if channel.members.is_empty() {
+                    (None, channel.attention.description())
+                } else {
+                    let described = channel.members.summary();
+                    (
+                        Some(channel.members.description()),
+                        channel.attention.without(described).description(),
+                    )
+                };
+                (
+                    "channel",
+                    &channel.title,
+                    glyph,
+                    format!("{} · {place}", channel.title),
+                    members_tip,
+                    tip_news,
+                    channel.attention,
+                    channel.selected,
+                    channel.open_id.clone(),
+                    row_open(navigation::Current::Channel(row.project, channel)),
+                )
+            }
+            InProgressItem::Card(card) => {
+                let mut tip_header = format!("{} · {place}", card.title);
+                if let Some(provider) = card
+                    .provider
+                    .map(crate::agent::Provider::label)
+                    .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+                {
+                    tip_header.push_str(" · ");
+                    tip_header.push_str(provider);
+                }
+                (
+                    "pane",
+                    &card.title,
+                    pane_glyph(card, RowInk::Full, compact),
+                    tip_header,
+                    None,
+                    card.attention.description(),
+                    card.attention,
+                    drawn_followed_card == Some(card.id),
+                    card.open_id.clone(),
+                    row_open(navigation::Current::Card(row.project, card)),
+                )
+            }
+        };
     let content = if compact {
         grid.rail(glyph, rail::Badges::attention(attention))
     } else {
@@ -4711,9 +4861,17 @@ fn in_progress_row(
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
         .on_press_maybe(gated(action, modal_open));
-    let tip = format!("{title} · {place}\n{news}");
+    let mut tip = tip_header;
+    if let Some(members) = members_tip {
+        tip.push('\n');
+        tip.push_str(&members);
+    }
+    if !tip_news.is_empty() {
+        tip.push('\n');
+        tip.push_str(&tip_news);
+    }
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
-    let control = grid.mount(crate::interaction::tooltip(control, tip));
+    let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
     let control = match row.item {
         InProgressItem::Channel(channel) => channel_context_controls(
             control,
@@ -5078,6 +5236,8 @@ pub struct WorktreeIndicators<'a> {
     pub dirty: Option<&'a str>,
     /// The count that label states.
     pub dirty_count: Option<u64>,
+    /// How many paths are unresolved conflicts.
+    pub conflicted: u64,
     pub pull_request: Option<&'a SidebarPullRequest>,
     pub pending_checks: bool,
 }
@@ -5091,6 +5251,10 @@ pub fn worktree_indicators(worktree: &SidebarWorktree) -> WorktreeIndicators<'_>
             .as_ref()
             .filter(|dirty| dirty.is_dirty())
             .map(dirty_count),
+        conflicted: worktree
+            .dirty
+            .as_ref()
+            .map_or(0, |dirty| u64::from(dirty.conflicted)),
         pull_request,
         pending_checks: pull_request.is_some_and(SidebarPullRequest::has_pending_checks),
     }
@@ -5285,7 +5449,11 @@ pub(super) fn worktree_view(
             tooltip.push_str(&line);
         }
     }
-    let action = crate::interaction::tooltip(action, rail_tooltip(&tooltip, deletion, compact));
+    let action = crate::interaction::tooltip_described(
+        action,
+        rail_tooltip(&tooltip, deletion, compact),
+        chrome.description.to_string(),
+    );
     let action = if quick_delete {
         row_quick_delete(
             action,
@@ -5318,6 +5486,7 @@ pub(super) fn worktree_view(
             ProjectMenus {
                 primary,
                 known_pull_request: worktree.pull_request().is_some(),
+                unborn: worktree.unborn,
                 ..menus
             },
             selection_count,

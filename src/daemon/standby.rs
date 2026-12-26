@@ -49,6 +49,11 @@ const DESCRIPTOR_LIMIT: usize = 1 + STANDBY_RECEIPT_DESCRIPTORS;
 enum Activation {
     Fresh,
     Lease,
+    /// The update killed the service that had the lease. `ended` names the
+    /// conversations that ended with it.
+    AfterKill {
+        ended: std::path::PathBuf,
+    },
     Checkpoint,
     #[cfg(target_os = "macos")]
     ReadyCheckpoint,
@@ -76,7 +81,7 @@ impl Activation {
         #[cfg(target_os = "macos")]
         match self {
             Self::Fresh => 0,
-            Self::Lease => 1,
+            Self::Lease | Self::AfterKill { .. } => 1,
             Self::Checkpoint | Self::ReadyCheckpoint | Self::HeldSourceReturn => DESCRIPTOR_LIMIT,
         }
     }
@@ -261,7 +266,8 @@ impl Parked {
             .stderr(Stdio::null())
             .process_group(0)
             .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
-            .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV);
+            .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+            .env_remove(crate::instance::UI_LAUNCH_FROM_APP_ENV);
         crate::install_guard::sanitize_child_environment(&mut command);
         command.env_remove(LOCAL_PREVIOUS_CURRENT);
         if let Some(expected) = previous_current {
@@ -554,6 +560,24 @@ impl Parked {
         self.wait_for_activation(timeout, overdue)
     }
 
+    /// Starts serving in place of a service that was killed.
+    pub(crate) fn activate_after_kill(
+        &mut self,
+        lease: &LeaseHandoff,
+        ended: &Path,
+        timeout: Duration,
+        overdue: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.check_running()?;
+        self.transferred = true;
+        self.channel.write_all(&[0])?;
+        let request = Activation::AfterKill {
+            ended: ended.to_owned(),
+        };
+        send(&self.channel, &request, &[lease.descriptor()])?;
+        self.wait_for_activation(timeout, overdue)
+    }
+
     fn wait_for_activation(&mut self, timeout: Duration, overdue: impl FnOnce()) -> io::Result<()> {
         let result = wait_for_start(&self.channel, timeout, overdue);
         if let Err(error) = &result
@@ -561,8 +585,8 @@ impl Parked {
                 .get_ref()
                 .is_some_and(|cause| cause.is::<AdmissionRejected>())
         {
-            // The reject is sent before the daemon can open the store or
-            // publish ownership. Settle that exact child before rolling back.
+            // It never served. End that exact child before anything goes
+            // back, since it may have the store open.
             let child = self.child.as_mut().unwrap();
             let _ = child.kill();
             if let Err(error) = child.wait() {
@@ -594,6 +618,7 @@ impl Drop for Parked {
 #[cfg(feature = "host")]
 pub struct Activated {
     channel: UnixStream,
+    ended: Option<std::path::PathBuf>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     publication: Option<crate::update::LocalPublication>,
     #[cfg(target_os = "macos")]
@@ -617,6 +642,12 @@ impl Activated {
         let _ = stream
             .write_all(&[3])
             .and_then(|()| send(stream, &reason, &[]));
+    }
+
+    /// Names the conversations that ended with the service this one follows,
+    /// if an update killed that one. The update can still go back to it.
+    pub fn ended(&self) -> Option<&Path> {
+        self.ended.as_deref()
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -759,7 +790,7 @@ pub unsafe fn await_activation() -> io::Result<Activated> {
                 "A held Ready return requires the account publication fence",
             ));
         }
-        install_darwin_activation(&control, request, descriptors)?
+        install_darwin_activation(&control, &request, descriptors)?
     };
     // SAFETY: the inherited authority readers run immediately afterward in
     // this same thread, consuming their normal authenticated descriptors.
@@ -777,6 +808,10 @@ pub unsafe fn await_activation() -> io::Result<Activated> {
     }
     Ok(Activated {
         channel: control,
+        ended: match request {
+            Activation::AfterKill { ended } => Some(ended),
+            _ => None,
+        },
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         publication,
         #[cfg(target_os = "macos")]
@@ -791,7 +826,7 @@ pub unsafe fn await_activation() -> io::Result<Activated> {
 #[cfg(all(feature = "host", target_os = "macos"))]
 fn install_darwin_activation(
     control: &UnixStream,
-    request: Activation,
+    request: &Activation,
     descriptors: Vec<OwnedFd>,
 ) -> io::Result<Option<crate::upgrade::recovery::ReadyAdmission>> {
     use crate::upgrade::recovery::{Authority, accept_ready_authority, accept_standby_authority};
@@ -800,7 +835,7 @@ fn install_darwin_activation(
     let lease = descriptors
         .next()
         .ok_or_else(|| io::Error::other("Darwin standby requires a runtime lease transfer"))?;
-    let ready = if request == Activation::HeldSourceReturn {
+    let ready = if *request == Activation::HeldSourceReturn {
         let (returning, _): (crate::update::HeldSourceReturn, _) = receive_json_with_fds_until(
             control,
             Instant::now() + TRANSFER_TIMEOUT,
@@ -840,7 +875,7 @@ fn install_darwin_activation(
             .try_into()
             .map_err(|_| io::Error::other("Checkpoint transfer has incomplete custody"))?;
         let daemon = File::from(lease.try_clone()?);
-        if request == Activation::ReadyCheckpoint {
+        if *request == Activation::ReadyCheckpoint {
             Some(accept_ready_authority(authority, files, daemon)?)
         } else {
             accept_standby_authority(authority, files, daemon)?;
@@ -1056,8 +1091,27 @@ mod tests {
     }
 
     #[test]
+    fn after_kill_activation_carries_the_lease_and_ended_note() {
+        let (worker, daemon) = UnixStream::pair().unwrap();
+        let lease = tempfile::tempfile().unwrap();
+        let ended = std::path::PathBuf::from("/fixture/hosted.json");
+        send(
+            &worker,
+            &Activation::AfterKill {
+                ended: ended.clone(),
+            },
+            &[lease.as_fd()],
+        )
+        .unwrap();
+        let (request, rights) = receive_activation(&daemon).unwrap();
+        assert_eq!(request, Activation::AfterKill { ended });
+        assert_eq!(rights.len(), 1);
+    }
+
+    #[test]
     fn a_truncated_refusal_reason_does_not_turn_refusal_into_transport_loss() {
         let (worker, mut daemon) = UnixStream::pair().unwrap();
+        crate::descriptor::keep_options_after_shutdown(worker.as_fd()).unwrap();
         daemon.write_all(&[3]).unwrap();
         drop(daemon);
         let error = wait_for_start(&worker, TRANSFER_TIMEOUT, || {}).unwrap_err();
@@ -1067,6 +1121,7 @@ mod tests {
     #[test]
     fn a_daemon_admission_refusal_has_a_typed_acknowledgement() {
         let (worker, mut daemon) = UnixStream::pair().unwrap();
+        crate::descriptor::keep_options_after_shutdown(worker.as_fd()).unwrap();
         daemon.write_all(&[3]).unwrap();
         send(&daemon, &"cannot acquire the launch fence", &[]).unwrap();
         let error = wait_for_start(&worker, TRANSFER_TIMEOUT, || {}).unwrap_err();

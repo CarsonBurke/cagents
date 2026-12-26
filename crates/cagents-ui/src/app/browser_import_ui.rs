@@ -534,23 +534,27 @@ mod tests {
             widget::Id::new("dialog.browser-import.filter"),
             event.clone(),
         );
-        assert!(captured, "the actual focused COSMIC input captures Escape");
-        assert!(messages.is_empty());
+        assert!(captured, "the dialog takes Escape ahead of its field");
+        assert!(matches!(messages.as_slice(), [Message::EscapeDialog]));
+        for message in messages {
+            drop(app.update(message));
+        }
         drop(app.update(Message::KeyEvent { event, captured }));
         assert!(!app.browser_import.open());
 
         drop(app.update(Message::BrowserImport(Action::Open)));
         app.browser_import.phase = Phase::Selection;
         app.dialogs.transient_work_close = Some(window::Id::unique());
-        drop(app.update(Message::KeyEvent {
-            event: dialog_ui::tests::key_press(keyboard::key::Named::Escape),
-            captured: true,
-        }));
+        drop(dialog_ui::tests::press(
+            &mut app,
+            widget::Id::new(TRANSIENT_CLOSE_CANCEL),
+            dialog_ui::tests::key_press(keyboard::key::Named::Escape),
+        ));
         assert!(
             app.browser_import.open(),
             "an obscured import must not consume the upper owner's Escape"
         );
-        assert!(app.dialogs.transient_work_close.is_some());
+        assert!(app.dialogs.transient_work_close.is_none());
     }
 
     #[test]
@@ -1007,7 +1011,7 @@ impl Cagents {
                 return task;
             }
             self.focus_after_dialog()
-        } else if (opens || step != before) && self.browser_import_on_top() {
+        } else if (opens || step != before) && self.top_modal() == Some(ModalLayer::BrowserImport) {
             iced::widget::operation::focus(self.browser_import.focus()).map(cosmic::Action::App)
         } else {
             return task;
@@ -1376,12 +1380,6 @@ impl Cagents {
             _ => {}
         }
         Task::none()
-    }
-
-    // Match the owners drawn above this surface in App::dialog. Captured
-    // Escape from its focused filter still belongs to this visible dialog.
-    pub(super) fn browser_import_on_top(&self) -> bool {
-        self.top_modal() == Some(super::overlay_stack::ModalLayer::BrowserImport)
     }
 
     fn notify_browser_import_offered(&self) {

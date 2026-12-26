@@ -17,6 +17,7 @@
 //! the computer the window runs on.
 use super::*;
 use std::{
+    fs::File,
     os::unix::{ffi::OsStrExt, fs::FileTypeExt},
     path::{Path, PathBuf},
     process::Command,
@@ -142,8 +143,11 @@ fn enable(unit: &Path, resume_sessions: Option<bool>) -> Result<CommandOutput, A
         UnitFile::Ours(contents) => Some(contents),
         UnitFile::Absent => None,
     };
-    let program = stable_program()?;
-    let contents = render(&program)?;
+    let launch = stable_program()?;
+    let contents = render(&launch)?;
+    if let Launch::Starter(starter) = &launch {
+        ensure_starter(starter)?;
+    }
     // Saved before the unit, so a settings file it cannot save leaves the
     // unit as it was. The setting stands on its own, so a unit that then
     // fails leaves it saved, as the error says.
@@ -206,18 +210,23 @@ fn write_unit(unit: &Path, contents: &str) -> Result<(), AppError> {
             format!("Cannot create {}: {error}", parent.display()),
         )
     })?;
-    // Written whole, then renamed into place, so the user manager never reads
-    // half a unit.
+    // Written whole, synced, then renamed into place and synced, so the user
+    // manager never reads half a unit and a power cut does not lose it.
     let staged = parent.join(format!(".{UNIT}.{}", std::process::id()));
-    std::fs::write(&staged, contents)
-        .and_then(|()| std::fs::rename(&staged, unit))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&staged);
-            AppError::new(
-                "daemon_boot",
-                format!("Cannot write {}: {error}", unit.display()),
-            )
-        })
+    let write = || -> std::io::Result<()> {
+        let mut file = File::create(&staged)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&staged, unit)?;
+        File::open(parent)?.sync_all()
+    };
+    write().map_err(|error| {
+        let _ = std::fs::remove_file(&staged);
+        AppError::new(
+            "daemon_boot",
+            format!("Cannot write {}: {error}", unit.display()),
+        )
+    })
 }
 
 /// The fragment the active manager resolves for this name. A shell's
@@ -511,8 +520,8 @@ fn status_output(unit: &Path, status: &Status) -> CommandOutput {
 fn human(status: &Status) -> String {
     let mut lines = starting(status);
     lines.push(match &status.resume_sessions {
-        Ok(true) => "Stopped chats and agents resume when this computer starts.".to_owned(),
-        Ok(false) => "Stopped chats and agents stay stopped when this computer starts; `cagents daemon boot enable --resume-sessions` resumes them.".to_owned(),
+        Ok(true) => "Stopped chats and agents resume when this computer starts; agent apps in terminals, such as Claude Code, don't.".to_owned(),
+        Ok(false) => "Stopped chats and agents stay stopped when this computer starts, except agents cut off in a task they were given, which go on by themselves; `cagents daemon boot enable --resume-sessions` resumes the others.".to_owned(),
         Err(error) => format!("Whether stopped chats and agents resume when this computer starts is unknown: {error}"),
     });
     lines.join("\n")
@@ -570,7 +579,59 @@ fn starting(status: &Status) -> Vec<String> {
     lines
 }
 
-/// The unit that runs `program daemon start` at boot.
+/// How the unit starts the daemon: through an installation's `start` script
+/// (which falls back to `previous` if `current` cannot run at all), or
+/// directly through a package's `cagents` binary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Launch {
+    Starter(PathBuf),
+    Direct(PathBuf),
+}
+
+impl Launch {
+    fn executable(&self) -> &Path {
+        match self {
+            Self::Starter(path) | Self::Direct(path) => path,
+        }
+    }
+
+    fn arguments(&self) -> &'static str {
+        match self {
+            Self::Starter(_) => "cagents daemon start",
+            Self::Direct(_) => "daemon start",
+        }
+    }
+}
+
+/// Ensures `PREFIX/start` exists before enabling a unit that runs it.
+fn ensure_starter(starter: &Path) -> Result<(), AppError> {
+    let prefix = starter.parent().ok_or_else(|| {
+        AppError::new(
+            "daemon_boot",
+            format!("Cannot find installation root for {}", starter.display()),
+        )
+    })?;
+    let install = cagents::install::Install::at(prefix).map_err(|error| {
+        AppError::new(
+            "daemon_boot",
+            format!("Cannot read installation at {}: {error}", prefix.display()),
+        )
+    })?;
+    let lock = install.lock().map_err(|error| {
+        AppError::new(
+            "daemon_boot",
+            format!("Cannot lock installation at {}: {error}", prefix.display()),
+        )
+    })?;
+    install.write_starter(&lock).map_err(|error| {
+        AppError::new(
+            "daemon_boot",
+            format!("Cannot write {}: {error}", starter.display()),
+        )
+    })
+}
+
+/// The unit that starts the daemon at boot.
 ///
 /// `daemon start` returns once the daemon serves, leaving the daemon running
 /// in its own session, so the unit is a oneshot that stays active. Stopping
@@ -581,7 +642,8 @@ fn starting(status: &Status) -> Vec<String> {
 /// `daemon start` bounds its own wait, which an interrupted update's recovery
 /// lengthens with each session it restores, so systemd adds no second limit.
 /// A removed package or installation skips the unit rather than failing it.
-fn render(program: &Path) -> Result<String, AppError> {
+fn render(launch: &Launch) -> Result<String, AppError> {
+    let program = launch.executable();
     let Some(text) = program.to_str().filter(|text| !text.contains(['\n', '\r'])) else {
         return Err(AppError::new(
             "daemon_boot",
@@ -602,7 +664,7 @@ ConditionFileIsExecutable={condition}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart={program} daemon start
+ExecStart={program} {arguments}
 # The daemon then takes a graphical login's display and agent variables from
 # the user manager for each terminal, rather than keeping these from boot.
 Environment={at_boot}=1
@@ -614,6 +676,7 @@ WantedBy=default.target
 ",
         condition = text.replace('%', "%%"),
         program = systemd_executable(text),
+        arguments = launch.arguments(),
         at_boot = cagents::instance::DAEMON_AT_BOOT_ENV,
     ))
 }
@@ -639,7 +702,9 @@ fn program_of(unit: &str) -> Option<PathBuf> {
     let line = unit
         .lines()
         .find_map(|line| line.strip_prefix("ExecStart="))?;
-    let program = line.strip_suffix(" daemon start")?;
+    let program = line
+        .strip_suffix(" cagents daemon start")
+        .or_else(|| line.strip_suffix(" daemon start"))?;
     let program = program
         .strip_prefix('"')
         .and_then(|quoted| quoted.strip_suffix('"'))
@@ -653,11 +718,11 @@ fn program_of(unit: &str) -> Option<PathBuf> {
     Some(PathBuf::from(program))
 }
 
-/// The `cagents` the unit should run: a name for this executable that an
-/// update keeps pointing at the installed version, such as an installation's
-/// `current/bin/cagents` or a package's `/usr/bin/cagents`, rather than this
-/// version's own file, which a later update removes.
-fn stable_program() -> Result<PathBuf, AppError> {
+/// How the unit should start this `cagents`: an installation's `start` script
+/// (which runs `current`, or `previous` if `current` cannot run at all), or a
+/// package's stable `/usr/bin/cagents`, rather than a version's own file which
+/// a later update removes.
+fn stable_program() -> Result<Launch, AppError> {
     let current = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|error| {
@@ -700,9 +765,10 @@ fn installation_root(current: &Path, is_root: impl Fn(&Path) -> bool) -> Option<
         .then_some(root)
 }
 
-/// The stable name for `current`, this executable's real path:
-/// - within an installation, its `current/bin/cagents`, which every update
-///   repoints, whatever prefix it was installed to;
+/// The stable launch for `current`, this executable's real path:
+/// - within an installation whose `current/bin/cagents` resolves to `current`,
+///   its `start` script so boot falls back to `previous` when `current` cannot
+///   run at all;
 /// - otherwise the first absolute `candidate` that is `current` by another
 ///   name, as a package's `/usr/bin/cagents` link is;
 /// - otherwise `current` itself, unless it is inside an installation, whose
@@ -712,18 +778,20 @@ fn choose_program(
     candidates: &[PathBuf],
     resolve: impl Fn(&Path) -> Option<PathBuf>,
     is_root: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> Option<Launch> {
     let root = installation_root(current, is_root);
-    root.map(|root| root.join("current/bin/cagents"))
-        .into_iter()
-        .chain(
-            candidates
-                .iter()
-                .filter(|candidate| candidate.is_absolute())
-                .cloned(),
-        )
+    if let Some(root) = root
+        && resolve(&root.join("current/bin/cagents")).as_deref() == Some(current)
+    {
+        return Some(Launch::Starter(root.join("start")));
+    }
+    candidates
+        .iter()
+        .filter(|candidate| candidate.is_absolute())
         .find(|candidate| resolve(candidate).as_deref() == Some(current))
+        .cloned()
         .or_else(|| root.is_none().then(|| current.to_owned()))
+        .map(Launch::Direct)
 }
 
 /// Where the user manager reads a user's own units.
@@ -807,19 +875,17 @@ mod tests {
 
     #[test]
     fn the_unit_starts_the_daemon_once_and_never_stops_it() {
-        let unit = render(Path::new(
-            "/home/someone/.local/share/cagents-install/current/bin/cagents",
-        ))
-        .unwrap();
+        let starter = Path::new("/home/someone/.local/share/cagents-install/start");
+        let unit = render(&Launch::Starter(starter.to_owned())).unwrap();
         assert_eq!(unit.lines().next(), Some(HEADER));
         assert!(
             unit.contains(
-                "ExecStart=/home/someone/.local/share/cagents-install/current/bin/cagents daemon start\n"
+                "ExecStart=/home/someone/.local/share/cagents-install/start cagents daemon start\n"
             ),
             "{unit}"
         );
         for line in [
-            "ConditionFileIsExecutable=/home/someone/.local/share/cagents-install/current/bin/cagents",
+            "ConditionFileIsExecutable=/home/someone/.local/share/cagents-install/start",
             "Type=oneshot",
             "RemainAfterExit=yes",
             "KillMode=process",
@@ -830,19 +896,26 @@ mod tests {
         ] {
             assert!(unit.lines().any(|l| l == line), "{line} in {unit}");
         }
-        assert_eq!(
-            program_of(&unit).as_deref(),
-            Some(Path::new(
-                "/home/someone/.local/share/cagents-install/current/bin/cagents"
-            ))
-        );
+        assert_eq!(program_of(&unit).as_deref(), Some(starter));
         assert!(matches!(classify(unit), UnitFile::Ours(_)));
+
+        let direct = Path::new("/usr/bin/cagents");
+        let direct_unit = render(&Launch::Direct(direct.to_owned())).unwrap();
+        assert!(
+            direct_unit.contains("ExecStart=/usr/bin/cagents daemon start\n"),
+            "{direct_unit}"
+        );
+        assert!(
+            direct_unit.contains("ConditionFileIsExecutable=/usr/bin/cagents\n"),
+            "{direct_unit}"
+        );
+        assert_eq!(program_of(&direct_unit).as_deref(), Some(direct));
     }
 
     #[test]
     fn a_path_systemd_would_split_or_expand_is_quoted_and_read_back() {
         let program = Path::new("/home/some one/100%/$HOME/$$/cagents");
-        let unit = render(program).unwrap();
+        let unit = render(&Launch::Direct(program.to_owned())).unwrap();
         assert!(
             unit.contains(r#"ExecStart="/home/some one/100%%/$HOME/$$/cagents" daemon start"#),
             "{unit}"
@@ -854,12 +927,23 @@ mod tests {
             "{unit}"
         );
         assert_eq!(program_of(&unit).as_deref(), Some(program));
-        assert!(render(Path::new("/home/u/a\nb/cagents")).is_err());
+
+        let starter = Path::new("/home/some one/100%/$HOME/$$/start");
+        let starter_unit = render(&Launch::Starter(starter.to_owned())).unwrap();
+        assert!(
+            starter_unit.contains(
+                r#"ExecStart="/home/some one/100%%/$HOME/$$/start" cagents daemon start"#
+            ),
+            "{starter_unit}"
+        );
+        assert_eq!(program_of(&starter_unit).as_deref(), Some(starter));
+
+        assert!(render(&Launch::Direct(PathBuf::from("/home/u/a\nb/cagents"))).is_err());
         use std::os::unix::ffi::OsStrExt;
         assert!(
-            render(Path::new(std::ffi::OsStr::from_bytes(
+            render(&Launch::Direct(PathBuf::from(std::ffi::OsStr::from_bytes(
                 b"/home/\xff/cagents"
-            )))
+            ))))
             .is_err()
         );
     }
@@ -1117,9 +1201,9 @@ esac
     }
 
     #[test]
-    fn an_installation_runs_its_current_link_whatever_its_prefix() {
+    fn an_installation_runs_its_starter_script_whatever_its_prefix() {
         let current = Path::new("/opt/tools/cagents/versions/0.2.4/bin/cagents");
-        let stable = PathBuf::from("/opt/tools/cagents/current/bin/cagents");
+        let starter = PathBuf::from("/opt/tools/cagents/start");
         let link = PathBuf::from("/home/u/.local/bin/cagents");
         let is_root = |root: &Path| root == Path::new("/opt/tools/cagents");
         let resolve = |path: &Path| match path.to_str() {
@@ -1131,7 +1215,7 @@ esac
         };
         assert_eq!(
             choose_program(current, &[link.clone()], resolve, is_root),
-            Some(stable)
+            Some(Launch::Starter(starter))
         );
         // Not the version `current` points at: only another name will do,
         // never this version's own file, which a later update removes.
@@ -1139,7 +1223,7 @@ esac
         let resolve_older = |path: &Path| (path == link).then(|| older.to_owned());
         assert_eq!(
             choose_program(older, &[link.clone()], resolve_older, is_root),
-            Some(link)
+            Some(Launch::Direct(link))
         );
         assert_eq!(
             choose_program(
@@ -1154,8 +1238,27 @@ esac
         let built = Path::new("/src/versions/x/bin/cagents");
         assert_eq!(
             choose_program(built, &[], |_| None, |_| false),
-            Some(built.to_owned())
+            Some(Launch::Direct(built.to_owned()))
         );
+    }
+
+    #[test]
+    fn enabling_writes_the_starter_script_if_absent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = tempfile::tempdir().unwrap();
+        let prefix = directory.path().join("install");
+        let versions = prefix.join("versions");
+        std::fs::create_dir_all(&versions).unwrap();
+        for private in [&prefix, &versions] {
+            std::fs::set_permissions(private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        std::fs::write(prefix.join(INSTALL_ROOT_MARKER), "cagents install root\n").unwrap();
+        let starter = prefix.join("start");
+        assert!(!starter.exists());
+        ensure_starter(&starter).unwrap();
+        let mode = std::fs::metadata(&starter).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 
     #[test]
@@ -1173,12 +1276,12 @@ esac
                 resolve,
                 |_| false
             ),
-            Some(PathBuf::from("/usr/bin/cagents"))
+            Some(Launch::Direct(PathBuf::from("/usr/bin/cagents")))
         );
         let direct = Path::new("/usr/bin/cagents");
         assert_eq!(
             choose_program(direct, &[], |_| None, |_| false),
-            Some(direct.to_owned())
+            Some(Launch::Direct(direct.to_owned()))
         );
     }
 
@@ -1225,7 +1328,7 @@ esac
         };
         assert_eq!(
             human(&ready),
-            "The background service starts at boot, before anyone logs in.\nStopped chats and agents resume when this computer starts."
+            "The background service starts at boot, before anyone logs in.\nStopped chats and agents resume when this computer starts; agent apps in terminals, such as Claude Code, don't."
         );
     }
 
@@ -1243,6 +1346,7 @@ esac
         };
         let text = human(&off);
         assert!(text.contains("stay stopped"), "{text}");
+        assert!(text.contains("go on by themselves"), "{text}");
         assert!(
             text.contains("`cagents daemon boot enable --resume-sessions`"),
             "{text}"
@@ -1259,7 +1363,7 @@ esac
             resume_sessions: Ok(true),
             ..off.clone()
         };
-        assert!(human(&foreign).ends_with("resume when this computer starts."));
+        assert!(human(&foreign).contains("resume when this computer starts;"));
         assert_eq!(
             status_output(&unit, &foreign).data["resume_sessions"],
             json!(true)

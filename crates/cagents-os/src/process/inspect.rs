@@ -34,11 +34,17 @@ struct VnodeFdInfoWithPath {
     pvip: libc::vnode_info_path,
 }
 
-/// A process's argument vector and environment, as it was started.
+/// A process's argument vector and environment, as the kernel reads them from
+/// the process's own memory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arguments {
     pub arguments: Vec<Vec<u8>>,
+    /// Empty when the kernel withheld it, and when `rewritten`.
     pub environment: Vec<Vec<u8>>,
+    /// Whether the process wrote over its arguments, as Node does for
+    /// `process.title`. `arguments` is then a name it chose: what it was
+    /// started with is unknown, and nothing may be concluded from its absence.
+    pub rewritten: bool,
 }
 
 impl Arguments {
@@ -229,6 +235,13 @@ fn argument_limit() -> io::Result<usize> {
 /// `KERN_PROCARGS2` is the argument count, the executable's path, NUL
 /// padding, then `argc` NUL-terminated arguments and the NUL-terminated
 /// environment, which ends at an empty entry or the end of the record.
+///
+/// The kernel reads the arguments from the process's own memory. A program
+/// that renames itself, as Node does for `process.title`, writes the name over
+/// them and fills what is left with NULs. The entries then no longer divide
+/// where the arguments ended, so such a record is `rewritten` and has no
+/// environment. An ambiguous record counts as rewritten too. A name that fills
+/// the memory exactly leaves no trace.
 pub fn parse_arguments(record: &[u8]) -> Option<Arguments> {
     let count = usize::try_from(i32::from_ne_bytes(record.get(..4)?.try_into().ok()?)).ok()?;
     let rest = record.get(4..)?;
@@ -251,14 +264,81 @@ pub fn parse_arguments(record: &[u8]) -> Option<Arguments> {
     if arguments.len() != count {
         return None;
     }
-    let environment = entries
+    let mut environment = entries
+        .by_ref()
         .take_while(|entry| !entry.is_empty())
         .map(<[u8]>::to_vec)
-        .collect();
+        .collect::<Vec<_>>();
+    let rewritten = match arguments.split_last() {
+        None => false,
+        // The padding reached the last argument and beyond, or the arguments
+        // ran through the environment into the kernel's strings.
+        Some((last, _)) if last.is_empty() && environment.is_empty() => true,
+        Some((last, _)) if is_kernel_string(last) => true,
+        // The padding ended among the arguments, which then ran on into the
+        // environment.
+        Some((last, before)) if is_variable(last) && before.iter().any(Vec::is_empty) => true,
+        // The padding follows the last argument. After an environment that
+        // really is empty come only the kernel's strings.
+        Some(_) => {
+            environment.is_empty()
+                && entries
+                    .find(|entry| !entry.is_empty())
+                    .is_some_and(|entry| !is_kernel_string(entry))
+        }
+    };
+    if rewritten
+        || environment
+            .first()
+            .is_some_and(|entry| is_kernel_string(entry))
+    {
+        environment.clear();
+    }
     Some(Arguments {
         arguments,
         environment,
+        rewritten,
     })
+}
+
+/// Whether `entry` is one of the strings XNU's `exec_add_apple_strings` puts
+/// in the same memory after the environment, with no empty entry between them
+/// when the environment happens to end aligned. `pfz=` is always the first.
+/// The `Malloc` strings are left out: people set those variables themselves.
+fn is_kernel_string(entry: &[u8]) -> bool {
+    const KEYS: [&[u8]; 17] = [
+        b"executable_path=",
+        b"pfz=",
+        b"stack_guard=",
+        b"malloc_entropy=",
+        b"ptr_munge=",
+        b"main_stack=",
+        b"executable_file=",
+        b"dyld_file=",
+        b"executable_cdhash=",
+        b"executable_boothash=",
+        b"dyld_flags=",
+        b"subsystem_root_path=",
+        b"ptrauth_disabled=",
+        b"th_port=",
+        b"hardened_heap=",
+        b"dyld_hw_tpro=",
+        b"HardenedRuntime=",
+    ];
+    KEYS.iter().any(|key| entry.starts_with(key))
+}
+
+/// Whether `entry` reads as an environment variable.
+fn is_variable(entry: &[u8]) -> bool {
+    entry
+        .iter()
+        .position(|&byte| byte == b'=')
+        .is_some_and(|end| {
+            end > 0
+                && entry[..end]
+                    .iter()
+                    .all(|&byte| byte == b'_' || byte.is_ascii_alphanumeric())
+        })
 }
 
 /// A file one of a process's descriptors names.
@@ -429,6 +509,7 @@ mod tests {
             Some(Arguments {
                 arguments: vec![b"program".to_vec(), Vec::new()],
                 environment: vec![b"A=1".to_vec(), b"B=2".to_vec()],
+                rewritten: false,
             })
         );
         assert_eq!(parse_arguments(&record[..10]), None);
@@ -437,8 +518,62 @@ mod tests {
             Some(Arguments {
                 arguments: Vec::new(),
                 environment: Vec::new(),
+                rewritten: false,
             })
         );
+    }
+
+    /// A record of `count` arguments, whose memory from the first argument on
+    /// holds `memory`.
+    fn record(count: i32, memory: &[u8]) -> Arguments {
+        let mut record = count.to_ne_bytes().to_vec();
+        record.extend_from_slice(b"/opt/bin/node\0\0\0");
+        record.extend_from_slice(memory);
+        parse_arguments(&record).unwrap()
+    }
+
+    #[test]
+    fn a_process_that_wrote_over_its_arguments_shows_neither_them_nor_an_environment() {
+        let cases: [(i32, &[u8]); 5] = [
+            // `node /opt/bin/claude` after `process.title = "claude"`.
+            (2, b"claude\0\0\0\0\0\0\0\0\0HOME=/h\0PATH=/bin\0"),
+            // The same, its environment withheld.
+            (2, b"claude\0\0"),
+            // One argument, and a shorter name.
+            (1, b"claude\0\0\0\0HOME=/h\0PATH=/bin\0"),
+            // Less padding than there were arguments.
+            (4, b"claude\0\0HOME=/h\0PATH=/bin\0TERM=x\0"),
+            // The arguments ran through the whole environment.
+            (3, b"a longer name\0HOME=/h\0pfz=0x0\0stack_guard=0x0\0"),
+        ];
+        for (count, memory) in cases {
+            let read = record(count, memory);
+            assert!(read.rewritten, "{}", String::from_utf8_lossy(memory));
+            assert!(read.environment.is_empty());
+        }
+    }
+
+    #[test]
+    fn ordinary_arguments_are_not_taken_for_a_name() {
+        let cases: [(i32, &[u8]); 5] = [
+            (2, b"node\0server.js\0HOME=/h\0\0\0pfz=0x0\0"),
+            (3, b"node\0\0server.js\0HOME=/h\0"),
+            (2, b"make\0CC=clang\0HOME=/h\0"),
+            // No environment, or one the kernel withheld.
+            (2, b"node\0server.js\0\0\0\0pfz=0x0\0"),
+            (2, b"node\0server.js\0"),
+        ];
+        for (count, memory) in cases {
+            let read = record(count, memory);
+            assert!(!read.rewritten, "{}", String::from_utf8_lossy(memory));
+        }
+    }
+
+    #[test]
+    fn the_kernels_own_strings_are_not_an_environment() {
+        let read = record(1, b"node\0pfz=0x0\0stack_guard=0x0\0malloc_entropy=0x0\0");
+        assert!(!read.rewritten);
+        assert!(read.environment.is_empty());
     }
 
     #[test]

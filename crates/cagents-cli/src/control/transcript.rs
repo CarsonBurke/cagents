@@ -2,7 +2,7 @@
 //! from its provider's saved history, compact by default.
 use super::*;
 use cagents::agent_execution::{
-    Authority, Operation, Reply,
+    Operation, Reply,
     directory::Member,
     transcript::{Content, DEFAULT_LIMIT, Entry, Page, Query, Text, ToolRun, cursor},
 };
@@ -53,10 +53,7 @@ fn page(client: &mut ControlClient, query: &Query) -> Result<Page, AppError> {
 }
 
 fn request(client: &mut ControlClient, query: &Query) -> Result<Reply, ControlError> {
-    client.agent(
-        Authority::from_environment(),
-        Operation::Transcript(query.clone()),
-    )
+    client.agent(effective_authority(), Operation::Transcript(query.clone()))
 }
 
 /// `error` as the command reports it. A daemon still running an earlier build
@@ -391,19 +388,21 @@ fn daemon_mismatch(daemon: &str, command: &str) -> Option<String> {
             .map(|part| part.parse().ok())
             .collect()
     };
-    let remedy = match release(daemon)
-        .zip(release(command))
-        .map(|(daemon, command)| daemon.cmp(&command))
-    {
-        _ if daemon == command => return None,
-        Some(std::cmp::Ordering::Greater) => {
-            "Run the cagents that came with the background service, or update this one"
-        }
-        _ => "Restart cagents so the background service updates, then retry",
-    };
-    Some(format!(
-        "The running cagents background service is version {daemon}, but this command is {command}. {remedy}."
-    ))
+    let state = format!(
+        "The running cagents background service is version {daemon}, but this command is {command}."
+    );
+    Some(
+        match release(daemon)
+            .zip(release(command))
+            .map(|(daemon, command)| daemon.cmp(&command))
+        {
+            _ if daemon == command => return None,
+            Some(std::cmp::Ordering::Greater) => format!(
+                "{state} Run the cagents that came with the background service, or update this one."
+            ),
+            _ => older_service(&state),
+        },
+    )
 }
 
 #[cfg(test)]
@@ -423,7 +422,7 @@ mod tests {
                 daemon_mismatch(daemon, command),
                 Some(format!(
                     "The running cagents background service is version {daemon}, but this command is \
-                    {command}. Restart cagents so the background service updates, then retry."
+                    {command}."
                 ))
             );
         }

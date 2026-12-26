@@ -1,0 +1,124 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatPendingRequests"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatPendingRequestsReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatPendingRequests": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatPendingRequestsReply": {
+      "Struct": [
+        [
+          "requests",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::PendingRequestLine"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PendingFieldAnswer": {
+      "Struct": [
+        [
+          "field",
+          "Str"
+        ],
+        [
+          "values",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PendingQuickAnswer": {
+      "Struct": [
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "action",
+          "Str"
+        ],
+        [
+          "answers",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::PendingFieldAnswer"
+            }
+          }
+        ],
+        [
+          "declines",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PendingRequestKind": {
+      "Enum": [
+        [
+          "Approval",
+          "Unit"
+        ],
+        [
+          "Question",
+          "Unit"
+        ],
+        [
+          "Consent",
+          "Unit"
+        ],
+        [
+          "Plan",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PendingRequestLine": {
+      "Struct": [
+        [
+          "chat_id",
+          "Bytes"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::terminal::ipc::named::PendingRequestKind"
+          }
+        ],
+        [
+          "summary",
+          "Str"
+        ],
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "token",
+          "Str"
+        ],
+        [
+          "quick",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::PendingQuickAnswer"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

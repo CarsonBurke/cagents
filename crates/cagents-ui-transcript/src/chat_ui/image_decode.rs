@@ -29,6 +29,8 @@ pub struct Budget {
     encoded: Arc<tokio::sync::Semaphore>,
     pixels: Arc<tokio::sync::Semaphore>,
     decode: Arc<tokio::sync::Semaphore>,
+    /// Told whenever retained pixels are given back.
+    given_back: Arc<tokio::sync::watch::Sender<()>>,
 }
 impl Budget {
     pub fn new(encoded: usize, pixels: usize) -> Self {
@@ -36,6 +38,24 @@ impl Budget {
             encoded: Arc::new(tokio::sync::Semaphore::new(encoded)),
             pixels: Arc::new(tokio::sync::Semaphore::new(pixels)),
             decode: Arc::new(tokio::sync::Semaphore::new(DECODE_BUDGET)),
+            given_back: Arc::new(tokio::sync::watch::Sender::new(())),
+        }
+    }
+    /// Takes `bytes` of retained pixels, or says what a read waits for.
+    fn retain(&self, bytes: u32) -> Result<Retained, Loaded> {
+        // Heard from before the attempt, so memory given back right after it
+        // isn't missed.
+        let given_back = self.given_back.subscribe();
+        match self.pixels.clone().try_acquire_many_owned(bytes) {
+            Ok(permit) => Ok(Retained {
+                permit,
+                given_back: GivenBack(self.given_back.clone()),
+            }),
+            Err(_) => Err(Loaded::Deferred(Pressure {
+                resource: self.pixels.clone(),
+                permits: bytes,
+                given_back: Some(given_back),
+            })),
         }
     }
     /// Waits for `bytes` of transient decoding memory, such as encoding a
@@ -64,16 +84,48 @@ pub fn budget() -> &'static Budget {
 }
 struct Pixels {
     bytes: Box<[u8]>,
-    _pixels: tokio::sync::OwnedSemaphorePermit,
+    _retained: Retained,
+}
+/// Memory for retained pixels. Its fields drop in order, so those who wait
+/// hear of it once it is free.
+struct Retained {
+    permit: tokio::sync::OwnedSemaphorePermit,
+    given_back: GivenBack,
+}
+impl Retained {
+    /// Gives `excess` bytes back.
+    fn shrink(&mut self, excess: usize) {
+        if excess > 0 {
+            drop(self.permit.split(excess));
+            self.given_back.tell();
+        }
+    }
+}
+struct GivenBack(Arc<tokio::sync::watch::Sender<()>>);
+impl GivenBack {
+    fn tell(&self) {
+        self.0.send_replace(());
+    }
+}
+impl Drop for GivenBack {
+    fn drop(&mut self) {
+        self.tell();
+    }
 }
 /// The exact resource that prevented admission. Waiting does not occupy an
 /// image worker, and only real permit release (including last widget/gallery
 /// owners) can satisfy it. Semaphore admission remains the memory authority.
+///
+/// A wait for retained pixels takes none until all it needs are free. Queued
+/// at the semaphore, a large picture would be handed every byte given back
+/// until it had enough, and keep it from smaller ones that already fit.
 #[derive(Clone)]
 pub struct Pressure {
     resource: Arc<tokio::sync::Semaphore>,
     permits: u32,
-    retained: bool,
+    /// Hears of retained pixels given back since the read was deferred; none
+    /// for transient decoding work.
+    given_back: Option<tokio::sync::watch::Receiver<()>>,
 }
 impl Pressure {
     /// How much more of the budget the deferred read needs than is free now.
@@ -83,18 +135,49 @@ impl Pressure {
     /// Whether the deferred read waits on retained pixels, rather than on
     /// transient decoding work.
     pub fn retained(&self) -> bool {
-        self.retained
+        self.given_back.is_some()
     }
+    /// Waits until the memory is free.
     pub async fn available(&self) {
-        let permit = self.resource.clone().acquire_many_owned(self.permits).await;
-        drop(permit);
+        let Some(mut given_back) = self.given_back.clone() else {
+            let permit = self.resource.clone().acquire_many_owned(self.permits).await;
+            drop(permit);
+            return;
+        };
+        while self.missing() > 0 {
+            some_given_back(&mut given_back).await;
+        }
+    }
+    /// Waits as [`Self::available`] does, but only until some retained pixels
+    /// are given back. If more are still missing then, the wait is returned,
+    /// so that they can be looked for: another read may have taken those
+    /// meant for this one.
+    pub async fn freed(mut self) -> Result<(), Self> {
+        let Some(given_back) = &mut self.given_back else {
+            self.available().await;
+            return Ok(());
+        };
+        if self.resource.available_permits() < self.permits as usize {
+            some_given_back(given_back).await;
+        }
+        if self.missing() == 0 {
+            Ok(())
+        } else {
+            Err(self)
+        }
+    }
+}
+async fn some_given_back(given_back: &mut tokio::sync::watch::Receiver<()>) {
+    if given_back.changed().await.is_err() {
+        // The budget and all its pixels are gone: nothing is left to free.
+        std::future::pending::<()>().await;
     }
 }
 impl PartialEq for Pressure {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.resource, &other.resource)
             && self.permits == other.permits
-            && self.retained == other.retained
+            && self.retained() == other.retained()
     }
 }
 impl Eq for Pressure {}
@@ -102,7 +185,7 @@ impl std::hash::Hash for Pressure {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         Arc::as_ptr(&self.resource).hash(state);
         self.permits.hash(state);
-        self.retained.hash(state);
+        self.retained().hash(state);
     }
 }
 #[cfg(any(test, feature = "test-support"))]
@@ -111,7 +194,7 @@ impl Pressure {
         Self {
             resource,
             permits,
-            retained: false,
+            given_back: None,
         }
     }
 
@@ -120,14 +203,13 @@ impl Pressure {
         Self {
             resource: Arc::new(tokio::sync::Semaphore::new(0)),
             permits,
-            retained: true,
+            given_back: Some(tokio::sync::watch::Sender::new(()).subscribe()),
         }
     }
 }
 fn reserve(
     resource: &Arc<tokio::sync::Semaphore>,
     permits: u32,
-    retained: bool,
 ) -> Result<tokio::sync::OwnedSemaphorePermit, Loaded> {
     resource
         .clone()
@@ -136,7 +218,7 @@ fn reserve(
             Loaded::Deferred(Pressure {
                 resource: resource.clone(),
                 permits,
-                retained,
+                given_back: None,
             })
         })
 }
@@ -188,7 +270,7 @@ impl DecodeAdmission {
         bytes: u32,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, Loaded> {
         match self {
-            Self::Defer => reserve(resource, bytes, false),
+            Self::Defer => reserve(resource, bytes),
             Self::Wait => {
                 iced::futures::executor::block_on(resource.clone().acquire_many_owned(bytes))
                     .map_err(|_| Loaded::Unavailable)
@@ -236,8 +318,8 @@ pub fn decode_handle(
     let retained_pixels = bound.map_or(pixel_count, |(bound_width, bound_height)| {
         pixel_count.min(u64::from(bound_width) * u64::from(bound_height))
     });
-    let mut pixels = match reserve(&budget.pixels, (retained_pixels * 4) as u32, true) {
-        Ok(permit) => permit,
+    let mut retained = match budget.retain((retained_pixels * 4) as u32) {
+        Ok(retained) => retained,
         Err(deferred) => return deferred,
     };
     let orientation = orientation.unwrap_or_else(|| {
@@ -260,15 +342,15 @@ pub fn decode_handle(
         decoded.into_rgba8()
     };
     let (width, height) = rgba.dimensions();
-    let Some(excess) = pixels.num_permits().checked_sub(rgba.len()) else {
+    let Some(excess) = retained.permit.num_permits().checked_sub(rgba.len()) else {
         return Loaded::Unavailable;
     };
     // Renderer clones retain exactly the actual thumbnail allocation, rather
     // than its conservative square admission reservation.
-    drop(pixels.split(excess));
+    retained.shrink(excess);
     let bytes = iced::advanced::graphics::core::Bytes::from_owner(Pixels {
         bytes: rgba.into_raw().into_boxed_slice(),
-        _pixels: pixels,
+        _retained: retained,
     });
     Loaded::Ready(iced::widget::image::Handle::from_rgba(width, height, bytes))
 }
@@ -455,6 +537,48 @@ mod tests {
         assert_eq!(budget.pixels.available_permits(), 128 * 64 * 4);
         drop(retained);
         assert_eq!(budget.pixels.available_permits(), 128 * 128 * 4);
+    }
+
+    /// A large picture that waits holds no memory it can't use yet, so one
+    /// that fits what is free is read although it came later.
+    #[test]
+    fn a_waiting_picture_keeps_no_memory_from_one_that_fits() {
+        use iced::futures::FutureExt;
+        let budget = Budget::new(1024, 12);
+        let read = |width: u32| {
+            let mut bytes = Vec::new();
+            image::write_buffer_with_format(
+                &mut std::io::Cursor::new(&mut bytes),
+                &vec![7; width as usize * 4],
+                width,
+                1,
+                image::ExtendedColorType::Rgba8,
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+            bounded_handle(bytes, &budget)
+        };
+        let shown = read(2);
+        assert!(matches!(shown, Loaded::Ready(_)));
+        let Loaded::Deferred(large) = read(3) else {
+            panic!("only a third of what it needs is free");
+        };
+        let mut available = Box::pin(large.available());
+        assert!((&mut available).now_or_never().is_none());
+        let mut freed = Box::pin(large.clone().freed());
+        assert!((&mut freed).now_or_never().is_none());
+
+        let small = read(1);
+        assert!(matches!(small, Loaded::Ready(_)));
+        drop(small);
+        assert!((&mut available).now_or_never().is_none());
+        let Some(Err(large)) = (&mut freed).now_or_never() else {
+            panic!("it hears that some was given back, and that it lacks more");
+        };
+        assert_eq!(large.missing(), 8);
+        drop(shown);
+        assert!((&mut available).now_or_never().is_some());
+        assert!(matches!(large.freed().now_or_never(), Some(Ok(()))));
     }
 
     #[test]
@@ -676,7 +800,9 @@ mod tests {
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .unwrap();
                 match capacity {
-                    0 => assert!(matches!(loaded, Loaded::Deferred(pressure) if pressure.retained)),
+                    0 => {
+                        assert!(matches!(loaded, Loaded::Deferred(pressure) if pressure.retained()))
+                    }
                     _ => assert!(matches!(loaded, Loaded::Ready(_))),
                 }
             });

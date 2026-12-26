@@ -185,6 +185,7 @@ impl Cagents {
                 ) {
                     eprintln!("redraw scheduling fixture failed: {error}");
                 }
+                self.succession.closes();
                 // Dispose the native surface and renderer before their Wayland
                 // event-loop connection. Immediate global exit races teardown.
                 match self.core.main_window_id() {
@@ -240,6 +241,8 @@ impl Cagents {
             save_health: None,
             restore_warnings: Vec::new(),
             unread_device_layouts: 0,
+            damaged_copy: None,
+            keeps_stopping: false,
             settings_problem: None,
         }
     }

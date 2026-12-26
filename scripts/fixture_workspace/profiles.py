@@ -81,6 +81,9 @@ class Profile:
     # own or sharing one, some titled only by a placeholder.
     busy_worktrees: int = 0
     busy_chats: int = 0
+    # A scene of scenes.py, written out by hand: its projects' worktrees,
+    # channels and conversations replace the ones the counts above would draw.
+    scene: str = ""
     oversized_mib: int = 260
     large_record_mib: int = 31
     large_transcript_mib: int = 220
@@ -219,10 +222,14 @@ PROFILES = {
     ),
 }
 
-# The website's screenshots: the sidebar's states, with every path shown from ~.
+# The website's screenshots: ten projects whose work is written out by hand,
+# and the second computer its device menu lists.
 PROFILES["website"] = dataclasses.replace(
-    PROFILES["sidebar"], name="website", projects_in_home=True,
-    description="The sidebar profile with its projects in HOME, as the website's screenshots show them.")
+    PROFILES["sidebar"], name="website", scene="website", retired_views=0, avatars=0, dirty_worktrees=0, unread=(),
+    description="Ten projects with work written out by hand, as the website's screenshots show them.")
+PROFILES["build-server"] = dataclasses.replace(
+    PROFILES["website"], name="build-server", scene="build-server",
+    description="The website's second computer: conversations of its own and nothing open.")
 
 # One project of hundreds of worktrees whose main checkout every channel works
 # in, as the Worktrees view shows a long-lived project.

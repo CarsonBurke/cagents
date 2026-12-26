@@ -61,6 +61,8 @@ mod tests {
             address: BrowserAddress::location(&blank()),
             typing: None,
             address_error: false,
+            unverified: false,
+            cut_off: false,
             cursor: None,
             load_state: None,
             title: None,

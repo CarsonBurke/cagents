@@ -657,6 +657,12 @@ impl DiffLayout {
         }
     }
 
+    /// The logical height of an unwrapped diff row.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn row_height(&self) -> f32 {
+        self.row_height
+    }
+
     /// Re-lays both layouts with rows of `height`, keeping measured
     /// annotation blocks until they are measured again at the new height.
     pub fn set_row_height(&mut self, height: f32) {

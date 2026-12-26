@@ -1,0 +1,21 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::DaemonShutdownWaiting"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::DaemonShutdownWaitingReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::DaemonShutdownWaiting": "UnitStruct",
+    "cagents::terminal::ipc::named::DaemonShutdownWaitingReply": {
+      "Struct": [
+        [
+          "waiting",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

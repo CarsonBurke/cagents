@@ -1719,7 +1719,9 @@ pub fn settings_update(
         SettingsField::ResumeSessionsAfterReboot => value
             .parse::<bool>()
             .map(|enabled| next.resume_sessions_after_reboot = enabled)
-            .map_err(|_| "Choose whether sessions resume when this computer starts.".to_owned()),
+            .map_err(|_| {
+                "Choose whether chats and agents reopen when this computer starts.".to_owned()
+            }),
         SettingsField::TrustProjectsInChats => value
             .parse::<bool>()
             .map(|enabled| next.trust_projects_in_chats = enabled)
@@ -1845,7 +1847,8 @@ pub fn settings_update(
                     Ok(())
                 }
                 None => Err(
-                    "Choose a preset or configure custom_terminal_theme in settings.toml.".into(),
+                    "Choose one of the listed color themes, or define a custom theme in settings.toml."
+                        .into(),
                 ),
             }
         }
@@ -2043,13 +2046,27 @@ pub fn settings_update(
 pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> {
     let label = field.label();
     Some(match field {
+        SettingsField::UiScale => format!("{label} must be 80%–150%."),
+        SettingsField::TerminalFontSize => format!("{label} must be 8–40 px."),
+        SettingsField::TerminalLineHeight => format!("{label} must be 100%–200%."),
+        SettingsField::TerminalPadding => format!("{label} must be 0–24 px."),
         SettingsField::TerminalScrollSize => format!(
             "{label} must be 1–{} lines.",
             settings::MAX_TERMINAL_SCROLL_SIZE
         ),
+        SettingsField::TerminalScrollSpeed => format!("{label} must be 25%–400%."),
         SettingsField::TerminalScrollbackMib => format!(
             "{label} must be 0–{} MB.",
             grouped_digits(settings::MAX_TERMINAL_SCROLLBACK_MIB)
+        ),
+        SettingsField::DefaultColumnFraction => {
+            "New panes must take 25%–100% of the window.".to_owned()
+        }
+        SettingsField::ChatContentFraction => format!("{label} must be 25%–100%."),
+        SettingsField::InspectorWidth => format!(
+            "{label} must be {:.0}–{:.0} px.",
+            design::INSPECTOR_MIN_WIDTH,
+            design::INSPECTOR_MAX_WIDTH
         ),
         SettingsField::PanesSideBySide => format!(
             "{label} must be {}–{}.",

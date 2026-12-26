@@ -4,7 +4,7 @@
 use cagents::account::{
     Identity, LiveReport, UsageSnapshot, UsageSource, UsageStatus, UsageWindow, codex,
     observations::{CatalogObservation, Entry, Outcome, cli_name},
-    resets::may_act_for,
+    resets::{ConsumeStatus, may_act_for},
     schedule::{self, Millis},
 };
 use cagents::agent::Provider;
@@ -215,6 +215,14 @@ impl ProbeOwner {
             inventory_observed_at,
         } = entry;
         let at = snapshot.observed_at;
+        // A reset used in another window or from a terminal changes its row
+        // in the cache without a new observation of the account.
+        let checked_at = self.full_observed_at;
+        if may_act_for(identity.as_ref(), self.identity())
+            && let Some(current) = &mut self.usage.reading.snapshot
+        {
+            current.retain_later_resets(checked_at, &snapshot, now);
+        }
         let current = self.snapshot();
         let blocks = |seen| seen == at || observed_after(seen, at, now);
         if at > now.saturating_add(schedule::CLOCK_SLACK)
@@ -257,6 +265,7 @@ impl ProbeOwner {
         {
             snapshot.retain_newer_scoped_reset_usage(current, now, |_| true);
             codex::retain_newer_plan(&mut snapshot, current, now);
+            snapshot.retain_later_resets(inventory_observed_at, current, now);
         }
         if same_login && self.profile_pending {
             remove_profile(&mut snapshot);
@@ -370,6 +379,14 @@ impl ProbeOwner {
 
     pub fn refresh_after_reset(&mut self) {
         self.schedule.invalidate();
+    }
+
+    /// Apply the answer to a request to use a reset, sent at `sent_at`, to
+    /// what is known of it. See [`UsageSnapshot::settle_reset`].
+    pub fn settle_reset(&mut self, reset_id: &str, status: ConsumeStatus, sent_at: Millis) {
+        if let Some(snapshot) = &mut self.usage.reading.snapshot {
+            snapshot.settle_reset(reset_id, status, self.full_observed_at, sent_at);
+        }
     }
 
     /// Merge a reset's verified observation while keeping newer live usage.

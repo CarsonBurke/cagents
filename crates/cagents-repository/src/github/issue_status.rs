@@ -106,7 +106,8 @@ pub struct Answer {
     /// For an issue, the merged pull requests linked to it. GitHub doesn't say
     /// that they closed it; only [`Status::Finished`] does.
     pub linked_merged_pull_requests: Vec<PullRequestReference>,
-    /// Whether these two list all of them.
+    /// Whether these two list all of them; false when more pages exist or
+    /// GitHub omitted an unreadable pull request.
     pub open_pull_requests_complete: bool,
 }
 
@@ -366,7 +367,9 @@ fn read_with(
     ask: impl Fn(&[u64], Arc<File>) -> Result<Vec<Result<Answer, String>>, GitHubError>,
     same_account: impl Fn() -> Result<(), String>,
 ) -> Result<Report, String> {
-    repository.validate().map_err(|error| error.to_string())?;
+    repository
+        .validate_plain()
+        .map_err(|error| error.to_string())?;
     let numbers = distinct(numbers)?;
     pr_status::private_directory(root).map_err(|error| error.to_string())?;
     let host = repository.authority();
@@ -507,7 +510,9 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     return Err(error_message(error));
                 }
                 let node = &found[name.as_str()];
-                let mut errors = errors.iter().filter(|error| concerns(error, name));
+                let mut errors = errors.iter().filter(|error| {
+                    concerns(error, name) && !is_omitted_linked_pull_request(error, node)
+                });
                 match errors.next() {
                     Some(error)
                         if node.is_null() && is_absence(error) && errors.all(is_absence) =>
@@ -539,6 +544,29 @@ fn concerns(error: &serde_json::Value, name: &str) -> bool {
 /// that a part of what does is out of sight.
 fn is_absence(error: &serde_json::Value) -> bool {
     error["type"] == "NOT_FOUND" && error["path"].as_array().is_some_and(|path| path.len() == 2)
+}
+
+/// Whether `error`, about `node`, only reports a linked pull request that
+/// GitHub omitted as `null` in `closedByPullRequestsReferences.nodes`.
+fn is_omitted_linked_pull_request(error: &serde_json::Value, node: &serde_json::Value) -> bool {
+    let Some(path) = error["path"].as_array() else {
+        return false;
+    };
+    let Some(index) = path
+        .get(4)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|index| usize::try_from(index).ok())
+    else {
+        return false;
+    };
+    error["type"] != "UNAUTHORIZED"
+        && path[2] == "closedByPullRequestsReferences"
+        && path[3] == "nodes"
+        && node["__typename"] == "Issue"
+        && node["closedByPullRequestsReferences"]["nodes"]
+            .as_array()
+            .and_then(|nodes| nodes.get(index))
+            .is_some_and(serde_json::Value::is_null)
 }
 
 /// `node` as the answer for `number` of the repository named `identity`, or
@@ -576,7 +604,15 @@ fn decode(node: &serde_json::Value, identity: &str, number: u64) -> Option<Answe
             answer.kind = Some(Kind::Issue);
             answer.status = issue_status(node)?;
             let linked = &node["closedByPullRequestsReferences"];
+            let mut omitted_linked = false;
             for pull_request in linked["nodes"].as_array()? {
+                // GitHub returns null for linked pull requests this account
+                // cannot read (such as in an inaccessible repository or
+                // deleted); skip them and mark the linked list incomplete.
+                if pull_request.is_null() {
+                    omitted_linked = true;
+                    continue;
+                }
                 // GitHub lists merged ones too, though asked for no closed ones.
                 let list = match pull_request["state"].as_str()? {
                     "OPEN" => &mut answer.open_pull_requests,
@@ -585,7 +621,8 @@ fn decode(node: &serde_json::Value, identity: &str, number: u64) -> Option<Answe
                 };
                 list.push(reference(pull_request)?);
             }
-            answer.open_pull_requests_complete = !linked["pageInfo"]["hasNextPage"].as_bool()?;
+            let has_next_page = linked["pageInfo"]["hasNextPage"].as_bool()?;
+            answer.open_pull_requests_complete = !has_next_page && !omitted_linked;
         }
         _ => return None,
     }

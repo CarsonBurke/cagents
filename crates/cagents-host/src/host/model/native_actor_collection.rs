@@ -98,7 +98,7 @@ impl Registry {
             rusqlite::TransactionBehavior::Immediate,
         )
         .map_err(|error| error.to_string())?;
-        schema::require_current(&tx)?;
+        schema::require_current_with_cache(&tx, &self.validated_schema_cookie)?;
         if self.saved_session_inventory_sequence()? != sequence {
             return Ok(Vec::new());
         }

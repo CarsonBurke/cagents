@@ -1,5 +1,5 @@
 use super::{
-    Handle, MIN_HANDLE, SharedHost, caller, directory, registry, resolve_id, routing_lineages,
+    Handle, SharedHost, caller, directory, earlier, registry, resolve_id, routing_lineages,
 };
 use crate::{
     agent_execution::{
@@ -7,7 +7,7 @@ use crate::{
     },
     chat::runtime::{CompactionOwner, Handle as Conversation, IdleCompaction, Rejection},
     host::chat::Availability,
-    model::TerminalId,
+    model::{MIN_ID_PREFIX, TerminalId},
 };
 use std::{
     collections::BTreeMap,
@@ -51,21 +51,29 @@ pub(in crate::host::agent_execution) fn compact(
     let live = directory::live_sessions(host);
     let registry = registry(host)?;
     let prefix = name.to_ascii_lowercase();
-    if prefix.len() < MIN_HANDLE {
+    if prefix.len() < MIN_ID_PREFIX {
         return Err(format!(
-            "Name the session by at least {MIN_HANDLE} characters of its ID"
+            "Name the session by at least {MIN_ID_PREFIX} characters of its ID"
         ));
     }
     let (lineage, lineages) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let lineages = routing_lineages(&store, &live, None)?;
-        let lineage = resolve_id(
-            &store,
-            &live,
-            &|id| lineages.get(&id).copied().unwrap_or(Lineage(id)),
-            &prefix,
-        )?
-        .ok_or_else(|| {
+        let find = |handle: &str| {
+            resolve_id(
+                &store,
+                &live,
+                &|id| lineages.get(&id).copied().unwrap_or(Lineage(id)),
+                handle,
+            )
+        };
+        let mut found = find(&prefix)?;
+        if found.is_none()
+            && let Some(first) = earlier(&store, &prefix)?
+        {
+            found = find(&first.to_string())?;
+        }
+        let lineage = found.ok_or_else(|| {
             format!("No session or agent matches {prefix}; list them with `cagents sessions --all`")
         })?;
         (lineage, lineages)
@@ -81,16 +89,42 @@ pub(in crate::host::agent_execution) fn compact(
         .next()
         .ok_or("The session's provider is no longer running")?;
     let target = if let Some(second) = matching.next() {
-        let mut exact = [first, second]
-            .into_iter()
-            .chain(matching)
+        let candidates: Vec<&directory::Live> =
+            [first, second].into_iter().chain(matching).collect();
+        let mut exact = candidates
+            .iter()
+            .copied()
             .filter(|entry| entry.id.to_string().starts_with(&prefix));
         match (exact.next(), exact.next()) {
             (Some(entry), None) => entry,
             _ => {
-                return Err(
-                    "This lineage has multiple live sessions; name the exact session ID".into(),
-                );
+                // If an older pane-less parked half sits alongside a single
+                // running or paned half, prefer that active half instead of
+                // refusing with ambiguity.
+                let active: Vec<&directory::Live> = {
+                    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|entry| {
+                            host.chat_presentation().availability(entry.id) == Availability::Running
+                                || store
+                                    .chat_pane_descriptor(entry.id)
+                                    .ok()
+                                    .flatten()
+                                    .is_some()
+                        })
+                        .collect()
+                };
+                match active.as_slice() {
+                    [only] => *only,
+                    _ => {
+                        return Err(
+                            "This lineage has multiple live sessions; name the exact session ID"
+                                .into(),
+                        );
+                    }
+                }
             }
         }
     } else {
@@ -113,7 +147,7 @@ pub(in crate::host::agent_execution) fn compact(
             provider,
             conversation,
             || {
-                super::super::account_info::Accounts::load(now)
+                super::super::account_info::Accounts::load(host, now)
                     .and_then(|accounts| accounts.of(provider, conversation))
             },
             now,
@@ -372,14 +406,22 @@ impl Handle {
         }
         if availability != Availability::Running {
             let (session, conversation) =
-                match super::super::reopen_parked(host, *session, conversation) {
-                    Ok(Some(reopened)) => reopened,
-                    Ok(None) => {
+                match super::super::reopen_parked_status(host, *session, conversation) {
+                    Ok(super::super::ReopenParked::Reopened(session, conversation)) => {
+                        (session, conversation)
+                    }
+                    Ok(super::super::ReopenParked::Busy) => {
                         return (
                             Ok(Queued),
                             Some(
                                 super::super::now().saturating_add(super::RETRY.as_millis() as u64),
                             ),
+                        );
+                    }
+                    Ok(super::super::ReopenParked::Unavailable) => {
+                        return (
+                            Err("The paused conversation cannot be reopened automatically".into()),
+                            None,
                         );
                     }
                     Err(reason) => return (Err(reason), None),

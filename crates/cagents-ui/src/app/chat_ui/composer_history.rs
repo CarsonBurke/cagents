@@ -1,8 +1,10 @@
 use super::*;
 use crate::model::{RecoveredChatPromptScope, RecoveredChatPrompts};
-use cagents_ui_composer::history::{Draft, History, Prompt, RecoveryChange, RecoverySource, Step};
+use cagents_ui_composer::history::{
+    Draft, History, Prompt, RecoveryChange, RecoverySource, SetAside, Step,
+};
 
-pub(super) type PromptHistory = History<EditorDraft>;
+pub(super) type PromptHistory = History<EditorDraft, Option<composer_note::MaybeSent>>;
 
 /// Native state which the history owner puts aside and restores intact.
 pub(super) struct EditorDraft {
@@ -11,6 +13,18 @@ pub(super) struct EditorDraft {
     detached: Vec<draft_images::Detached>,
     /// The plan it was written about; see [`plan_changes`](super::plan_changes).
     plan: Option<u64>,
+}
+
+/// The lines `offer` has besides those of `placed`, which it holds around
+/// them; `None` when it doesn't hold them all.
+pub(super) fn offer_beyond(placed: &str, offer: &str) -> Option<String> {
+    let placed = placed.split('\n').collect::<Vec<_>>();
+    let offer = offer.split('\n').collect::<Vec<_>>();
+    let same = |pair: &(&&str, &&str)| pair.0 == pair.1;
+    let before = placed.iter().zip(&offer).take_while(same).count();
+    let after = placed.len() - before;
+    let end = offer.len().checked_sub(after)?;
+    (before <= end && placed[before..] == offer[end..]).then(|| offer[before..end].join("\n"))
 }
 
 impl Runtime {
@@ -48,19 +62,48 @@ impl Runtime {
         }
     }
 
+    /// Whether the composer shows a submission that is saved apart from the
+    /// draft, edits included. Only the prompts OMP refused are: another
+    /// provider's side question is saved once editing makes it the draft.
+    fn recalling_saved_submission(&self) -> bool {
+        self.session.launch.provider == Provider::Omp && self.history.recalling_recoverable()
+    }
+
     /// Editing a recalled prompt makes it the draft, and the draft it
-    /// replaces waits in the history until that prompt is sent. A recovered
+    /// replaces waits in the history until that prompt is sent. A saved
     /// submission is separate, so its edits leave the walk and the parked
     /// draft as they are.
     pub(super) fn adopt_recalled_prompt(&mut self) {
-        if !self.history.recalling_recoverable() {
-            self.history.adopt_recalled(|editor| editor.composer.text());
+        if self.recalling_saved_submission() || !self.history.is_browsing() {
+            return;
+        }
+        let sent = self.take_live_maybe_sent();
+        let carried_file = sent
+            .as_ref()
+            .is_some_and(composer_note::MaybeSent::has_files)
+            && self.history.draft().is_some_and(|draft| {
+                draft
+                    .attachments
+                    .iter()
+                    .any(|file| file.reference.is_none() && self.attachments.contains(file))
+            });
+        let Some(adopted) = self
+            .history
+            .adopt_recalled(|editor| editor.composer.text(), sent)
+        else {
+            return;
+        };
+        self.draft_echo = None;
+        if let Some(mark) = adopted.mark.flatten() {
+            self.adopt_maybe_sent(mark);
+        } else if adopted.files_went_along && carried_file {
+            self.adopt_maybe_sent(composer_note::MaybeSent::files_only());
         }
     }
 
     /// Ends a walk whose parked draft is in the composer again, or is given up.
     pub(super) fn end_history_walk(&mut self) {
-        if !self.history.recalling_recoverable() {
+        if !self.recalling_saved_submission() {
             drop(self.history.take_draft());
         }
     }
@@ -72,8 +115,11 @@ impl Runtime {
             return;
         }
         self.restore_unsent_after_recall();
-        while let Some(draft) = self.history.take_set_aside() {
-            self.prepend_to_draft(&draft.text, draft.attachments);
+        self.draft_echo = None;
+        while let Some(SetAside { prompt, mark }) = self.history.take_set_aside() {
+            let mark = mark.filter(|sent| sent.holds(&prompt.text, &prompt.attachments));
+            self.prepend_to_draft(&prompt.text, prompt.attachments);
+            self.merge_maybe_sent(mark);
         }
     }
 
@@ -144,6 +190,62 @@ impl Runtime {
         self.replace_draft(composer);
     }
 
+    /// Gives back what was sent as `text` and came to nothing: to an empty
+    /// composer at once, and otherwise by Up, so it never takes the place of
+    /// what is being written.
+    pub(super) fn give_back(&mut self, text: String) {
+        if self.has_unsent_words_or_attachments()
+            || self.history.is_browsing()
+            || self.composer_awaits_insertion()
+        {
+            self.history.remember_recoverable(text, Vec::new());
+        } else {
+            self.show_refused_prompt(text, Vec::new());
+        }
+    }
+
+    /// Withdraws what [`Self::give_back`] gave back once it needs no sending
+    /// again. One the reader has changed, or is adding to, stays.
+    pub(super) fn withdraw_given_back(&mut self, text: &str) {
+        if self.history.recalling_recoverable() && self.composer_awaits_insertion() {
+            return;
+        }
+        self.keep_recalled_submission();
+        if let Some(draft) = self.history.withdraw_recoverable(text) {
+            self.restore_history_draft(draft);
+        }
+    }
+
+    /// Whether files or spoken words are still on their way into the composer.
+    fn composer_awaits_insertion(&self) -> bool {
+        self.attachment_inserts.count() > 0
+            || self
+                .dictation
+                .as_ref()
+                .is_some_and(dictation::Pane::is_session)
+    }
+
+    /// What of the provider's suggested draft `offer` to put below the draft
+    /// `text`: all of it but what this window put there and is there still.
+    pub(super) fn offer_beyond_draft(&self, offer: &str, text: &str) -> String {
+        self.placed_offer
+            .as_deref()
+            .filter(|placed| text.contains(placed))
+            .and_then(|placed| offer_beyond(placed, offer))
+            .unwrap_or_else(|| offer.to_owned())
+    }
+
+    /// Forgets the suggested draft this window put in the composer once the
+    /// provider offers something else, also while the chat is hidden: the same
+    /// text offered again after that is another offer.
+    pub(super) fn follow_placed_offer(&mut self, snapshot: &Snapshot) {
+        let offer = (self.revealed_draft.as_deref())
+            .or(snapshot.composer.as_deref())
+            .unwrap_or_default();
+        self.placed_offer =
+            (self.placed_offer.take()).filter(|placed| offer_beyond(placed, offer).is_some());
+    }
+
     /// Replaces the unsent draft, including any draft set aside during recall.
     pub(super) fn replace_edited_draft(&mut self, composer: impl Into<quotes::Composer>) {
         self.replace_draft(composer);
@@ -151,7 +253,10 @@ impl Runtime {
     }
 
     pub(super) fn finish_history_walk_after_send(&mut self, sent: &[Attachment]) {
+        self.rest_queue_key();
+        self.placed_offer = None;
         let parked = self.history.finish_send(sent);
+        let kept_files = parked.is_none() && self.live_maybe_sent_files();
         // An empty draft doesn't hold back one that waits.
         if let Some(draft) = parked.filter(|draft| {
             !draft.editor.composer.is_empty()
@@ -159,27 +264,32 @@ impl Runtime {
                 || self.history.set_aside().is_empty()
         }) {
             self.restore_history_draft(draft);
-        } else if let Some(draft) = self.history.take_set_aside() {
-            let mut composer = text_editor::Content::with_text(&draft.text);
+        } else if let Some(SetAside { prompt, mark }) = self.history.take_set_aside() {
+            let mark = mark.filter(|sent| sent.holds(&prompt.text, &prompt.attachments));
+            let mut composer = text_editor::Content::with_text(&prompt.text);
             composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
-            self.merge_attachments(draft.attachments);
+            self.merge_attachments(prompt.attachments);
             self.replace_draft(composer);
+            self.draft_echo = None;
+            self.restore_maybe_sent(kept_files.then(composer_note::MaybeSent::files_only));
+            self.merge_maybe_sent(mark);
         } else {
             self.replace_draft(text_editor::Content::new());
+            self.restore_maybe_sent(kept_files.then(composer_note::MaybeSent::files_only));
+            self.draft_echo = None;
         }
     }
 
     /// Moves to the next sent prompt, or restores the unsent draft after the newest.
     ///
-    /// What a device is still being sent, or didn't receive, has no place in
-    /// a sent prompt, and would be lost with the draft it was going into.
+    /// What a device is still being sent, or didn't receive, files being chosen
+    /// or loading, and words still being heard have no place in a sent prompt,
+    /// and would be lost to the draft they were going into.
     pub(super) fn recall(&mut self, older: bool) {
         let (can_go_older, can_go_newer) = self.history_navigation();
-        if self.attachment_inserts.owes_device() && if older { can_go_older } else { can_go_newer }
-        {
-            self.note_attempt(
-                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
-            );
+        let moves = if older { can_go_older } else { can_go_newer };
+        if moves && let Some(refusal) = self.recall_refusal() {
+            self.note_attempt(refusal);
             return;
         }
         self.keep_recalled_submission();
@@ -202,6 +312,28 @@ impl Runtime {
         }
     }
 
+    /// What is still on its way into the draft, which another message can't
+    /// take the place of until it lands.
+    fn recall_refusal(&self) -> Option<&'static str> {
+        if self.attachment_inserts.owes_device() {
+            Some(
+                "Finish sending this draft's attachments, or discard them, to recall earlier messages.",
+            )
+        } else if self
+            .dictation
+            .as_ref()
+            .is_some_and(dictation::Pane::is_session)
+        {
+            Some("Finish dictating, or discard it, to recall earlier messages.")
+        } else if self.choosing_attachments() {
+            Some("Finish or cancel the file chooser to recall earlier messages.")
+        } else if self.attachment_inserts.count() > 0 {
+            Some("Wait for the attachments to finish loading to recall earlier messages.")
+        } else {
+            None
+        }
+    }
+
     /// Logical line zero is only a candidate for recall. The native editor
     /// resolves its wrapped rows when handling ComposerUp.
     pub(super) fn history_navigation(&self) -> (bool, bool) {
@@ -220,6 +352,12 @@ impl Runtime {
         self.unsent_composer().text()
     }
 
+    pub(in crate::app) fn take_consumed_aside(
+        &mut self,
+    ) -> Vec<cagents_ui_composer::history::Prompt> {
+        self.history.take_consumed_aside()
+    }
+
     /// Everything written here and not sent: the drafts that wait, oldest
     /// first, then the current one.
     pub(super) fn unsent_drafts_text(&self) -> String {
@@ -227,7 +365,7 @@ impl Runtime {
         self.history
             .set_aside()
             .iter()
-            .map(|waiting| waiting.text.as_str())
+            .map(|waiting| waiting.prompt.text.as_str())
             .chain([draft.as_str()])
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()

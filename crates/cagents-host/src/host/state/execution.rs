@@ -29,6 +29,14 @@ const REOPENING_WAITS: [u64; 4] = [15_000, 30_000, 60_000, 120_000];
 #[cfg(test)]
 const REOPENING_WAITS: [u64; 4] = [20; 4];
 
+/// How long, in milliseconds, after one run that was cut off the next goes on.
+/// A computer that has just started would otherwise open every conversation it
+/// was cut off in at once.
+#[cfg(not(test))]
+const BETWEEN_CUT_RUNS: u64 = 5_000;
+#[cfg(test)]
+const BETWEEN_CUT_RUNS: u64 = 20;
+
 /// A run whose conversation could not be opened again yet.
 struct Reopening {
     run: RunId,
@@ -46,6 +54,8 @@ struct LeftAtWork {
     seen: Instant,
     /// The names of those asked to stop.
     stopped: Option<String>,
+    /// Since when neither they nor their agent have worked.
+    quiet: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -62,6 +72,9 @@ struct Inner {
     /// its conversation. Kept apart from `gates`: reopening adopts the
     /// successor under that gate.
     starts: BTreeMap<AgentId, Weak<Mutex<()>>>,
+    /// When the next run that was cut off may go on, in milliseconds since the
+    /// epoch, where one did.
+    next_cut_run: u64,
     /// The latest runs that went out once their agent's conversation was
     /// reopened for them, so a retry or a racing delivery still reports the
     /// reopening. Bounded, and lost with the daemon.
@@ -141,6 +154,25 @@ impl ExecutionCoordination {
         true
     }
 
+    /// Whether a run that was cut off waits because another has only just gone
+    /// on.
+    pub(in crate::host) fn cut_run_waits(&self, now: u64) -> bool {
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A clock that was set back must not keep it waiting.
+        inner
+            .next_cut_run
+            .checked_sub(now)
+            .is_some_and(|left| (1..=BETWEEN_CUT_RUNS).contains(&left))
+    }
+
+    /// A run that was cut off goes on `now`.
+    pub(in crate::host) fn cut_run_goes_on(&self, now: u64) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next_cut_run = now.saturating_add(BETWEEN_CUT_RUNS);
+    }
+
     /// The conversation of `agent` is open again, or need not be.
     pub(in crate::host) fn reopening_ended(&self, agent: AgentId) {
         self.0
@@ -150,16 +182,16 @@ impl ExecutionCoordination {
             .remove(&agent);
     }
 
-    /// When the first conversation that could not be opened is tried again,
-    /// leaving out what was already due at `since`: that was tried then, or
-    /// its run is gone.
+    /// When the first conversation that could not be opened is tried again, or
+    /// the next run that was cut off goes on, leaving out what was already due
+    /// at `since`: that was tried then, or its run is gone.
     pub(in crate::host) fn next_reopening(&self, since: u64) -> Option<u64> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner
             .reopenings
             .values()
             .map(|reopening| reopening.due)
+            .chain([inner.next_cut_run])
             .filter(|due| *due > since)
             .min()
     }
@@ -212,13 +244,53 @@ impl ExecutionCoordination {
             waiting: None,
             seen: now,
             stopped: None,
+            quiet: None,
         });
         left.seen = now;
+        left.quiet = None;
         left.waiting = waiting.then(|| left.waiting.unwrap_or(now));
         (
             now.duration_since(left.since),
             left.waiting.map(|since| now.duration_since(since)),
         )
+    }
+
+    /// Has `run`'s chat stay open for the last report of subagents that may have
+    /// ended before anything saw them outlive the run's turn, unless they were
+    /// seen.
+    pub(in crate::host) fn expect_last_report(&self, run: RunId, now: Instant) {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        inner.left_at_work.entry(run).or_insert(LeftAtWork {
+            since: now,
+            waiting: None,
+            seen: now,
+            stopped: None,
+            quiet: None,
+        });
+    }
+
+    /// Records that `run`'s agent has a turn again, perhaps to read what its
+    /// subagents reported. How long ago they were first seen, or `None` if none
+    /// outlived the run's turn.
+    pub(in crate::host) fn turn_after_work(&self, run: RunId, now: Instant) -> Option<Duration> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = inner.left_at_work.get_mut(&run)?;
+        left.seen = now;
+        left.quiet = None;
+        Some(now.duration_since(left.since))
+    }
+
+    /// For how long both `run`'s subagents and its agent have been done.
+    /// `None` if no subagent outlived the run's turn, or they were stopped and
+    /// have nothing to report.
+    pub(in crate::host) fn quiet_after_work(&self, run: RunId, now: Instant) -> Option<Duration> {
+        let mut inner = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let left = inner.left_at_work.get_mut(&run)?;
+        if left.stopped.is_some() {
+            return None;
+        }
+        left.seen = now;
+        Some(now.duration_since(*left.quiet.get_or_insert(now)))
     }
 
     /// Remembers the names of the subagents of `run` that were asked to stop.
@@ -330,9 +402,9 @@ mod tests {
             );
             let _ = worker_host.rollouts();
             let _ = worker_host.device_stats();
-            let before = worker_host.mail_posted().generation();
+            let before = worker_host.mail_posted().generations().mail;
             worker_host.mail_posted().notify();
-            assert!(worker_host.mail_posted().generation() > before);
+            assert!(worker_host.mail_posted().generations().mail > before);
             worker_host
                 .phone_watch()
                 .report(7, "phone-fingerprint".into(), true);
@@ -362,6 +434,21 @@ mod tests {
         assert!(coordination.reopening_failed(agent, RunId::new(), now));
         coordination.reopening_ended(agent);
         assert_eq!(coordination.next_reopening(0), None);
+    }
+
+    #[test]
+    fn runs_that_were_cut_off_go_on_one_after_another() {
+        let coordination = super::ExecutionCoordination::default();
+        let gap = super::BETWEEN_CUT_RUNS;
+        let now = 1_000_000;
+        assert!(!coordination.cut_run_waits(now));
+        coordination.cut_run_goes_on(now);
+        assert!(coordination.cut_run_waits(now));
+        assert_eq!(coordination.next_reopening(now), Some(now + gap));
+        assert!(!coordination.cut_run_waits(now + gap));
+        assert_eq!(coordination.next_reopening(now + gap), None);
+        // The clock was set back since.
+        assert!(!coordination.cut_run_waits(1));
     }
 
     #[test]
@@ -398,11 +485,64 @@ mod tests {
                 (minutes(at), only_waited.map(minutes))
             );
         }
+        // Its agent may only now be told what they found.
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(80)),
+            Some(minutes(0))
+        );
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(81)),
+            Some(minutes(1))
+        );
+        assert_eq!(
+            execution.turn_after_work(run, start + minutes(85)),
+            Some(minutes(85))
+        );
+        assert_eq!(
+            execution.quiet_after_work(run, start + minutes(90)),
+            Some(minutes(0))
+        );
         execution.stopped_at_work(run, Some("“Server”".into()));
+        assert_eq!(execution.quiet_after_work(run, start + minutes(91)), None);
         assert_eq!(
             execution.none_left_at_work(run).as_deref(),
             Some("“Server”")
         );
         assert_eq!(execution.none_left_at_work(run), None);
+    }
+
+    #[test]
+    fn a_report_that_is_expected_is_waited_for_as_one_of_a_subagent_that_was_seen() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        assert_eq!(execution.quiet_after_work(run, start), None);
+        execution.expect_last_report(run, start);
+        assert_eq!(execution.quiet_after_work(run, start), Some(Duration::ZERO));
+        // Asked for again on every look, it doesn't start over.
+        execution.expect_last_report(run, start + second);
+        assert_eq!(
+            execution.quiet_after_work(run, start + second),
+            Some(second)
+        );
+    }
+
+    /// The turn that reports may never end, so how long it is waited for counts
+    /// from when its subagents were first seen, whatever else goes on.
+    #[test]
+    fn a_report_that_never_ends_is_waited_for_no_longer_than_its_subagents() {
+        let execution = super::ExecutionCoordination::default();
+        let run = RunId::new();
+        let start = Instant::now();
+        let minutes = |minutes: u64| Duration::from_secs(minutes * 60);
+        assert_eq!(execution.turn_after_work(run, start), None);
+        execution.expect_last_report(run, start);
+        for at in (0..=360).step_by(40) {
+            let now = start + minutes(at);
+            assert_eq!(execution.turn_after_work(run, now), Some(minutes(at)));
+            // Another run's subagents have those forgotten that nobody looks at.
+            execution.left_at_work(RunId::new(), false, now + minutes(30));
+        }
     }
 }

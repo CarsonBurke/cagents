@@ -51,6 +51,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ChangePicked { key, .. }
         | A::ChangePage { key, .. }
         | A::OpenCommit { key, .. }
+        | A::CommitCommand { key, .. }
         | A::CloseCommit { key }
         | A::ShowMoreCommitFiles { key, .. }
         | A::OpenCommitFile { key, .. }
@@ -86,6 +87,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ContinueOperation { key, .. }
         | A::SkipOperation { key, .. }
         | A::UndoDiscard { key }
+        | A::DismissDiscardUndo { key, .. }
         | A::CommitMessageChanged { key, .. }
         | A::CommitSubjectEditorCursor { key, .. }
         | A::CommitEditorCursor { key, .. }
@@ -221,9 +223,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::NextFailed
         | A::SetWorktreePanel { .. }
         | A::CancelDiscard
-        | A::DismissDiscardUndo { .. }
         | A::CancelGitConfirmation
-        | A::CancelPublish
+        | A::CancelPublish { .. }
         | A::Resize { .. }
         | A::ResizeFinished => Reach::Window,
     }
@@ -846,7 +847,7 @@ mod tests {
         // The same with the gesture that opens a file in this computer's
         // own application, which places no pane to refuse it later.
         quiet(&mut app);
-        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::CTRL;
+        app.keyboard_modifiers = cosmic::iced::keyboard::Modifiers::COMMAND;
         assert_eq!(
             app.clicked_link_gesture(),
             Some(app.settings.link_open_gesture)
@@ -880,6 +881,7 @@ mod tests {
         })));
         assert!(app.project_ui.modal_open());
         app.project_devices.assign(project, away());
+        app.project_ui.let_deletion_question_be_read();
         drop(app.update(Message::ProjectUi(project_ui::Action::ConfirmDelete)));
         assert!(refused(&app));
         assert!(!app.project_ui.modal_open());
@@ -1167,8 +1169,9 @@ mod tests {
         );
     }
 
-    /// A pane on another device offers its toolbar's shell, editor and
-    /// folder actions disabled, saying why, rather than refusing a click;
+    /// A pane on another device says which at the head of its inspector, and
+    /// offers its menu's shell, editor and folder actions disabled, saying
+    /// why, rather than refusing a click;
     /// a link in it opens no file of this computer's.
     #[test]
     fn a_repository_pane_elsewhere_offers_nothing_of_this_computers() {
@@ -1188,6 +1191,13 @@ mod tests {
                 entry.kind
             );
         }
+        let names = super::super::context_sections::tests::card_names(&app, card);
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with("Another computer, environment, ")),
+            "{names:?}"
+        );
         drop(app.open_document_link(Some(card), "docs/notes.md"));
         assert!(refused(&app));
         assert!(app.pending_panel_open.is_none());
@@ -1238,6 +1248,56 @@ mod tests {
             pane_move_notice(DeviceKey::Primary),
             "This pane runs on refusal-test and stays there. Open a new pane in that channel instead."
         );
+        assert_eq!(computer_name(DeviceKey::Primary), "refusal-test");
+    }
+
+    /// What a device window refuses before any handler runs is said by the
+    /// update that refused it, not by whichever one comes next.
+    #[test]
+    fn a_device_window_says_what_it_refuses_at_once() {
+        if crate::repository_widget::test_support::isolated_test(
+            "app::device_refusals::tests::a_device_window_says_what_it_refuses_at_once",
+        ) {
+            return;
+        }
+        crate::device::save(crate::device::Device {
+            name: "refusal-test".into(),
+            host: "build-host".into(),
+            executable: "cagents".into(),
+        })
+        .unwrap();
+        crate::device::select(Some("refusal-test")).unwrap();
+        let (mut app, here, there) = two_projects();
+        for (message, reason) in [
+            (
+                Message::Sidebar(SidebarAction::NewWorktree {
+                    project_id: there,
+                    repository: "/repo/.git".into(),
+                }),
+                "another computer",
+            ),
+            (
+                Message::ProjectUi(project_ui::Action::Command {
+                    project_id: here,
+                    worktree_id: None,
+                    command: ProjectCommand::Remove,
+                }),
+                "from the device menu",
+            ),
+        ] {
+            quiet(&mut app);
+            drop(app.update(message));
+            assert_eq!(app.status, None, "nothing waits for another update");
+            let said: Vec<_> = app
+                .notices
+                .recent()
+                .map(|entry| entry.notice.message.as_str())
+                .collect();
+            assert!(
+                matches!(said.as_slice(), [only] if only.contains(reason)),
+                "{said:?}"
+            );
+        }
     }
 
     /// A refusal names the device when the window knows its name, and

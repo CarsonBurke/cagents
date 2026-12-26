@@ -225,12 +225,13 @@ pub fn tall_confirmation_surface<'a, M: 'a>(
 /// A question asked in place: `content`, its answers among it, marked as
 /// carrying `id`. Unlike a [`confirmation_surface`] it doesn't hold the
 /// keyboard, so Tab can leave it for what it is about; its opener focuses
-/// according to its policy, and Escape answers it with its dismissal.
+/// according to its policy, and Escape answers it with its dismissal. A double
+/// click on an answer doesn't press what comes back in its place.
 pub fn inline_question<'a, M: 'a>(
     id: widget::Id,
     content: impl Into<Element<'a, M>>,
 ) -> Element<'a, M> {
-    widget::container(content).id(id).into()
+    crate::interaction::closes_whole(id.clone(), widget::container(content).id(id))
 }
 
 /// The closing row every confirmation shares: right-aligned, the dismissal

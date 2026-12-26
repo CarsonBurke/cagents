@@ -1,6 +1,7 @@
-//! The steward queue: branches and pull requests the person marked for an
-//! agent to work through, softly or up to merging them. The queue only keeps
-//! them in order. What runs is an automation of the person's own, started by
+//! The steward queue: branches and pull requests the person, or an agent with
+//! Full approvals, marked for an agent to work through, softly or up to
+//! merging them. The queue only keeps them in order. What runs is an
+//! automation of the person's own, started by
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
 //! each item, in that item's worktree, with a prompt they wrote.
 
@@ -15,8 +16,9 @@ use uuid::Uuid;
 use super::items::ItemRef;
 use crate::{
     github_identity::PullRequestKey,
-    model::AgentId,
-    work::{Item, ItemKey, PullRequestState, branch_display, branch_name},
+    model::{AgentId, TerminalId},
+    prompt_data::{self, Prompt},
+    work::{Forge, Item, ItemKey, Project, PullRequestState, branch_display, branch_name},
 };
 
 /// How many items one request can name.
@@ -95,6 +97,10 @@ pub struct Entry {
     pub mode: Mode,
     pub state: State,
     pub queued_at_unix_ms: u64,
+    /// The session of the agent that queued it, or that said last how far it
+    /// is to be taken. Absent where the person did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_by: Option<TerminalId>,
     /// When its run ended, after which the item no longer changes by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at_unix_ms: Option<u64>,
@@ -142,7 +148,7 @@ pub fn same_pull_request(a: &str, b: &str) -> bool {
 }
 
 /// A request of `steward.queue.v1`, answered with the whole queue. Any
-/// session can read it; only the person changes it.
+/// session can read it; the person and agents with Full approvals change it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
@@ -218,30 +224,44 @@ impl Work {
         }
     }
 
-    /// `prompt` with its placeholders filled in, and nothing else changed. One
-    /// the item has nothing for reads “none”.
+    /// `prompt` with its placeholders filled in, and nothing else in it
+    /// changed. One the item has nothing for reads “none”. The folder and the
+    /// branch, whose names can be anyone's, are named there and follow as
+    /// data, as is an address that isn't plainly a pull request's.
     pub fn prompt(&self, prompt: &str) -> String {
-        let path = |path: &Option<PathBuf>| path.as_ref().map(|path| path.display().to_string());
+        let path = |path: &Path| path.to_string_lossy().into_owned();
+        let address = self
+            .pull_request
+            .as_deref()
+            .and_then(prompt_data::pull_request_address);
+        // In the order of `PLACEHOLDERS`: what stands there, and otherwise
+        // the value it names.
         let values = [
-            path(&self.worktree),
-            self.branch.clone(),
-            self.pull_request.clone(),
-            Some(self.mode.word().to_owned()),
+            (None, "worktree", self.worktree.as_deref().map(path)),
+            (None, "branch", self.branch.clone()),
+            (address, "pull_request", self.pull_request.clone()),
+            (Some(self.mode.word().to_owned()), "mode", None),
         ];
+        let mut named = [false; PLACEHOLDERS.len()];
         let mut filled = String::with_capacity(prompt.len());
         let mut rest = prompt;
-        // One pass, so a branch named like a placeholder stays a name.
         while let Some(at) = rest.find('{') {
             filled.push_str(&rest[..at]);
             rest = &rest[at..];
             match PLACEHOLDERS
                 .iter()
-                .zip(&values)
-                .find(|((name, _), _)| rest.starts_with(name))
+                .position(|(placeholder, _)| rest.starts_with(placeholder))
             {
-                Some(((name, _), value)) => {
-                    filled.push_str(value.as_deref().unwrap_or("none"));
-                    rest = &rest[name.len()..];
+                Some(index) => {
+                    match &values[index] {
+                        (Some(said), ..) => filled.push_str(said),
+                        (None, name, Some(_)) => {
+                            named[index] = true;
+                            filled.push_str(&prompt_data::named(name));
+                        }
+                        (None, _, None) => filled.push_str("none"),
+                    }
+                    rest = &rest[PLACEHOLDERS[index].0.len()..];
                 }
                 None => {
                     filled.push('{');
@@ -250,7 +270,18 @@ impl Work {
             }
         }
         filled.push_str(rest);
-        filled
+        let mut prompt = Prompt::new(filled);
+        if named.contains(&true) {
+            prompt.explain_names();
+            prompt.data(
+                values
+                    .into_iter()
+                    .zip(named)
+                    .filter(|(_, named)| *named)
+                    .filter_map(|((_, name, value), _)| Some((name, value?.into()))),
+            );
+        }
+        prompt.finish()
     }
 
     /// The item in a few words, for a run's history.
@@ -277,12 +308,43 @@ pub fn name(item: &ItemRef) -> String {
     }
 }
 
-/// Whether the pull request that has all of `item`'s work has merged, where
-/// one is known.
-pub fn merged(item: &Item) -> Option<bool> {
-    let whole = ItemRef::of(item).pull_request.is_some();
-    let shown = item.pull_request.as_ref().filter(|_| whole)?;
-    Some(shown.state == PullRequestState::Merged)
+/// What came of the pull request of an entry's work, as far as GitHub was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Landing {
+    Merged,
+    NotMerged,
+    /// None was found from its branch.
+    NoneFound,
+}
+
+/// How long GitHub may take to list a pull request that was just opened.
+const LISTED_WITHIN_MS: u64 = 60 * 1000;
+
+/// What came of the pull request of `item`, which `entry` is about, where that
+/// is known. That none was found is said of a branch once GitHub was read after
+/// its run; without a branch, nothing says which would be its own.
+pub fn landing(entry: &Entry, item: &Item, projects: &[Project]) -> Option<Landing> {
+    if let Some(shown) = &item.pull_request {
+        // One that lacks some of the work doesn't speak for it.
+        ItemRef::of(item).pull_request?;
+        return Some(if shown.state == PullRequestState::Merged {
+            Landing::Merged
+        } else {
+            Landing::NotMerged
+        });
+    }
+    if matches!(item.key, ItemKey::Worktree(_)) {
+        return None;
+    }
+    let finished = entry.finished_at_unix_ms?;
+    let project = projects
+        .iter()
+        .find(|project| project.repository == item.project)?;
+    let Forge::Synced { at_unix_ms, .. } = &project.forge else {
+        return None;
+    };
+    (entry.item.pull_request.is_none() && *at_unix_ms >= finished.saturating_add(LISTED_WITHIN_MS))
+        .then_some(Landing::NoneFound)
 }
 
 /// Whether `entry`'s run ended and it was to be merged.
@@ -290,22 +352,34 @@ pub fn was_to_merge(entry: &Entry) -> bool {
     entry.state == State::Done && entry.mode == Mode::Merge
 }
 
+/// Whether `entry`'s run finished with work left in the background, which its
+/// agent may have been waiting for and which ended with its chat.
+pub fn left_work(entry: &Entry) -> bool {
+    entry.state == State::Done
+        && entry
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with(crate::automations::STOPPED_WITH_IT))
+}
+
 /// An entry's state in a few words, with its place while it waits and whether
 /// something besides its turn keeps it waiting. One that was to be merged says
-/// whether it is, as far as `merged` tells; see [`merged`].
-pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static, str> {
+/// whether it is, as far as `landing` tells.
+pub fn words(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> Cow<'static, str> {
     let label = entry.state.label();
-    if let Some(merged) = merged.filter(|_| was_to_merge(entry)) {
-        return if merged {
-            "Merged".into()
-        } else {
-            format!("{label} · not merged").into()
+    if let Some(landing) = landing.filter(|_| was_to_merge(entry)) {
+        return match landing {
+            Landing::Merged => "Merged".into(),
+            Landing::NotMerged => format!("{label} · not merged").into(),
+            Landing::NoneFound => format!("{label} · no pull request found").into(),
         };
     }
     if entry.state != State::Queued {
-        // Its run has something to say only while it can't go on.
         return if entry.state == State::Running && entry.note.is_some() {
+            // Its run has something to say only while it can't go on.
             format!("{label} · held up").into()
+        } else if left_work(entry) {
+            format!("{label} · background work stopped").into()
         } else {
             label.into()
         };
@@ -328,15 +402,19 @@ pub fn words(queue: &Queue, entry: &Entry, merged: Option<bool>) -> Cow<'static,
 }
 
 /// The same with what it is about, for where nothing beside it says that.
-pub fn line(queue: &Queue, entry: &Entry, merged: Option<bool>) -> String {
-    format!("{}: {}", entry.mode.label(), words(queue, entry, merged))
+pub fn line(queue: &Queue, entry: &Entry, landing: Option<Landing>) -> String {
+    format!("{}: {}", entry.mode.label(), words(queue, entry, landing))
 }
 
-/// Which automation takes, has or had the item, in a sentence, which its state
-/// doesn't say.
-pub fn taken(entry: &Entry, merged: Option<bool>) -> Option<String> {
-    let automation = entry.automation.as_ref().map(|it| it.name.as_str());
-    match (entry.state, automation) {
+/// What an entry's state doesn't say by itself, a sentence each: which
+/// automation takes, has or had it, why it is in that state, and that an agent
+/// put it there.
+pub fn notes(entry: &Entry, landing: Option<Landing>) -> Vec<String> {
+    let automation = entry
+        .automation
+        .as_ref()
+        .map(|it| crate::hidden_text::shown_line(&it.name));
+    let taken = match (entry.state, automation) {
         // The note says what else it waits for.
         (State::Queued, Some(name)) if entry.note.is_some() => {
             Some(format!("“{name}” takes it once it can"))
@@ -353,19 +431,35 @@ pub fn taken(entry: &Entry, merged: Option<bool>) -> Option<String> {
         (State::NeedsMe, Some(name)) if entry.is_held() => {
             Some(format!("“{name}” is working on it and waits for you"))
         }
-        (State::Done, Some(name)) if was_to_merge(entry) && merged == Some(false) => Some(format!(
-            "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
-        )),
+        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NotMerged) => {
+            Some(format!(
+                "“{name}” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
+            ))
+        }
+        (State::Done, Some(name)) if was_to_merge(entry) && landing == Some(Landing::NoneFound) => {
+            Some(format!(
+                "“{name}” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
+            ))
+        }
         (State::NeedsMe | State::Done | State::Failed, Some(name)) => {
             Some(format!("“{name}” worked on it"))
         }
         (_, None) => None,
-    }
+    };
+    let by_agent = entry
+        .queued_by
+        .map(|_| "An agent put it in the queue".to_owned());
+    taken
+        .into_iter()
+        .chain(entry.note.clone())
+        .chain(by_agent)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prompt_data::{HOSTILE, split};
 
     fn work() -> Work {
         Work {
@@ -380,11 +474,64 @@ mod tests {
 
     #[test]
     fn a_prompt_is_the_persons_own_with_its_placeholders_filled_in_once() {
-        assert_eq!(
-            work().prompt("Review {branch} in {worktree} ({pull_request}); {mode}. {other} {"),
-            "Review {mode} in /app/.worktrees/fix (none); merge. {other} {"
+        let asked = "Review {branch} in {worktree} ({pull_request}); {mode}. {other} {";
+        let (words, values) = split(&work().prompt(asked));
+        assert!(
+            words.starts_with("Review <branch> in <worktree> (none); merge. {other} {\n\n"),
+            "{words}"
         );
+        assert_eq!(
+            values,
+            [serde_json::json!({"worktree": "/app/.worktrees/fix", "branch": "{mode}"})]
+        );
+        // Nothing follows a prompt that names nothing of the item.
         assert_eq!(work().prompt("Tidy up"), "Tidy up");
+        let opened = Work {
+            pull_request: Some("https://github.com/Me/App/pull/7".into()),
+            ..work()
+        };
+        assert_eq!(
+            opened.prompt("Take {pull_request} on: {mode}"),
+            "Take https://github.com/Me/App/pull/7 on: merge"
+        );
+    }
+
+    #[test]
+    fn nothing_an_item_is_called_changes_what_its_run_is_told_to_do() {
+        let asked = "Review {branch} in {worktree} ({pull_request}); {mode}.";
+        let told = |name: &str| {
+            let work = Work {
+                worktree: Some(name.into()),
+                branch: Some(name.into()),
+                pull_request: Some(name.into()),
+                ..work()
+            };
+            split(&work.prompt(asked))
+        };
+        let (words, _) = told("fix");
+        for hostile in HOSTILE {
+            let (hostile_words, values) = told(hostile);
+            assert_eq!(hostile_words, words, "{hostile:?}");
+            for name in ["worktree", "branch", "pull_request"] {
+                assert_eq!(values[0][name], **hostile, "{name}");
+            }
+        }
+        // With its pull request known by number, only the names are data.
+        let known = |branch: &str| {
+            let work = Work {
+                branch: Some(branch.into()),
+                pull_request: Some("https://github.com/Me/App/pull/7".into()),
+                ..work()
+            };
+            split(&work.prompt(asked))
+        };
+        let (words, _) = known("fix");
+        assert!(words.contains("(https://github.com/Me/App/pull/7); merge."));
+        for hostile in HOSTILE {
+            let (told, values) = known(hostile);
+            assert_eq!(told, words, "{hostile:?}");
+            assert_eq!(values[0].get("pull_request"), None);
+        }
     }
 
     #[test]

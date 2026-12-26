@@ -22,6 +22,36 @@ fn sign_in_recovery_requires_an_explicit_codex_authentication_failure() {
     assert!(!requires_sign_in(Provider::Omp, "Not logged in"));
 }
 
+/// A first sign-in and a lost one need the same step, but only the words of
+/// the second say that there was one.
+#[test]
+fn a_sign_in_lapsed_only_where_the_failure_speaks_of_one() {
+    for message in [
+        "Your access token could not be refreshed because you have since logged out or signed in to another account. Please sign in again.",
+        "Codex RPC error: refresh token has already been used",
+        "Authentication token expired. Please sign in again.",
+        "Codex: unauthorized\nYour session was revoked.",
+    ] {
+        assert!(requires_sign_in(Provider::Codex, message), "{message}");
+        assert!(sign_in_lapsed(Provider::Codex, message), "{message}");
+    }
+    let acp = format!("{ACP_SIGN_IN_PREFIX}: sign in to Antigravity, then try again.");
+    for (provider, message) in [
+        (
+            Provider::Codex,
+            "Codex is not logged in. Sign in, then send your message again.",
+        ),
+        (
+            Provider::Codex,
+            "Codex: unauthorized\nunexpected status 401 Unauthorized: Missing bearer",
+        ),
+        (Provider::Antigravity, acp.as_str()),
+    ] {
+        assert!(requires_sign_in(provider, message), "{message}");
+        assert!(!sign_in_lapsed(provider, message), "{message}");
+    }
+}
+
 #[test]
 fn an_acp_provider_needs_sign_in_only_for_its_adapter_s_own_words() {
     let failure =

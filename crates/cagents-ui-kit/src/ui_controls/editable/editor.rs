@@ -102,7 +102,11 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     /// since what it edits is the text, not a choice among the suggestions.
     /// See [`super::listbox`].
     pub fn suggestions(mut self, listbox: Id, active: Option<Id>) -> Self {
-        self.suggestions = Some(Combobox { listbox, active });
+        self.suggestions = Some(Combobox {
+            listbox,
+            active,
+            expanded: true,
+        });
         self
     }
     pub fn id(mut self, id: Id) -> Self {
@@ -677,7 +681,10 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         let mut ids = state.lines.borrow_mut();
         ids.resize_with(self.content.line_count(), Id::unique);
         let mut node = Node::new(Role::MultilineTextInput);
-        if let Some(Combobox { listbox, active }) = &self.suggestions {
+        if let Some(Combobox {
+            listbox, active, ..
+        }) = &self.suggestions
+        {
             node.set_controls(vec![A11yId::from(listbox.clone()).into()]);
             if let Some(active) = active {
                 node.set_active_descendant(A11yId::from(active.clone()).into());
@@ -836,6 +843,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
                 shell.request_redraw();
                 return;
             }
+        }
+        if crate::input_trace::resizes_beside(event, layout.bounds(), cursor) {
+            return;
         }
         // An editor that became disabled while focused, such as a message
         // box whose conversation stopped taking messages, lets the focus go:
@@ -1029,9 +1039,11 @@ fn accessible_char_to_raw_byte(
     position_to_byte(ending, extra).map(|offset| raw.len() + offset)
 }
 
-/// A disabled editor as a focus operation meets it. One that moves the
-/// keyboard to another control, such as a shortcut to another pane, ends the
-/// loan of its focus: taking it back would put the keyboard in two places.
+/// A disabled editor as a focus operation meets it. Keyboard traversal passes
+/// it over (`is_focus_stop` is false), while focus aimed at it or another
+/// control still reaches it: moving the keyboard to another control, such as a
+/// shortcut to another pane, ends the loan of its focus so taking it back
+/// would not put the keyboard in two places.
 struct Lender<'a> {
     editor: &'a mut text_editor::State<PlainText>,
     lent: &'a Cell<bool>,
@@ -1047,6 +1059,9 @@ impl cosmic::iced::advanced::widget::operation::Focusable for Lender<'_> {
     fn unfocus(&mut self) {
         self.editor.clear_focus();
         self.lent.set(false);
+    }
+    fn is_focus_stop(&self) -> bool {
+        false
     }
 }
 
@@ -1644,5 +1659,109 @@ mod tests {
             step(&mut enabled, &mut tree, &redraw);
             assert_eq!(focused(&tree), returns);
         }
+    }
+
+    /// Tab and Shift+Tab pass over a disabled editor instead of landing on it,
+    /// losing focus and wrapping back to the first control in the window.
+    #[test]
+    fn disabled_editor_is_passed_over_by_tab_traversal() {
+        use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug)]
+        enum Step {
+            Press,
+            Edit,
+        }
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 240.0));
+        let content = text_editor::Content::new();
+        let before = Id::new("test.editor.tab.before");
+        let editor_id = Id::new("test.editor.tab.disabled");
+        let after = Id::new("test.editor.tab.after");
+        let build = |enabled: bool| -> Element<'_, Step> {
+            let mut editor = TextEditor::new("Message", &content).id(editor_id.clone());
+            if enabled {
+                editor = editor.on_action(|_| Step::Edit);
+            } else {
+                editor = editor.read_only();
+            }
+            widget::column::with_children(vec![
+                widget::button::custom(widget::text("Before"))
+                    .id(before.clone())
+                    .on_press(Step::Press)
+                    .into(),
+                editor.into(),
+                widget::button::custom(widget::text("After"))
+                    .id(after.clone())
+                    .on_press(Step::Press)
+                    .into(),
+            ])
+            .into()
+        };
+        let run = |element: &mut Element<'_, Step>,
+                   tree: &mut Tree,
+                   mut operation: Box<dyn Operation>| {
+            let node = element.as_widget_mut().layout(tree, &renderer, &limits);
+            loop {
+                element.as_widget_mut().operate(
+                    tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        };
+        let focused = |element: &mut Element<'_, Step>, tree: &mut Tree| {
+            let found: Arc<Mutex<Option<Id>>> = Arc::default();
+            let sink = Arc::clone(&found);
+            run(
+                element,
+                tree,
+                Box::new(operation::map(focusable::find_focused(), move |id| {
+                    *sink.lock().unwrap() = Some(id);
+                })),
+            );
+            found.lock().unwrap().clone()
+        };
+
+        let mut view = build(false);
+        let mut tree = Tree::new(&view);
+        for expected in [&before, &after, &before] {
+            run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+            assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
+        }
+        for expected in [&after, &before] {
+            run(&mut view, &mut tree, Box::new(focusable::focus_previous()));
+            assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
+        }
+
+        // Passing over a disabled editor must not record a focus loan that
+        // steals focus when the editor is later enabled.
+        let mut enabled = build(true);
+        tree.diff(enabled.as_widget_mut());
+        let node = enabled
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut messages = Vec::new();
+        enabled.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(cosmic::iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut messages),
+            &Layout::new(&node).bounds(),
+        );
+        assert!(messages.is_empty(), "{messages:?}");
+        assert_eq!(focused(&mut enabled, &mut tree), Some(before.clone()));
     }
 }

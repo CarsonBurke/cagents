@@ -196,8 +196,7 @@ impl Handle {
             written_at_unix_ms: now_unix_ms(),
         };
         let changed = self.store(|store| {
-            let (row, taken_over) = store.keep_conversation(&conversation, running)?;
-            Ok(store.save_work(row, &BTreeMap::new(), &touches)? || taken_over)
+            store.keep_conversation_with_work(&conversation, running, &BTreeMap::new(), &touches)
         });
         if changed == Some(true) {
             self.0.holders.changed.store(true, Ordering::Release);
@@ -505,11 +504,8 @@ fn keep(
         home: conversation.home.clone(),
         directory: conversation.directory.clone(),
     };
-    let (row, taken_over) = work.store(|store| {
-        let kept = store.keep_conversation(&kept, running)?;
-        store.keep_source(kept.0, &source)?;
-        Ok(kept)
-    })?;
+    let (row, taken_over) =
+        work.store(|store| store.keep_conversation_with_source(&kept, running, &source))?;
     if taken_over {
         work.0.holders.changed.store(true, Ordering::Release);
     }

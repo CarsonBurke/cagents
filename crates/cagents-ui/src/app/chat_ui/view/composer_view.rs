@@ -1,15 +1,40 @@
 use super::*;
 
-fn transfer_row(children: Vec<Element<'_, Message>>) -> Element<'_, Message> {
-    widget::row::with_children(children)
+/// Minimum width reserved for an attachment transfer caption beside its
+/// controls before the controls move beneath it.
+const TRANSFER_MIN_LABEL_WIDTH: f32 = 160.0;
+
+fn transfer_row<'a>(
+    label: impl Into<Element<'a, Message>>,
+    controls: impl IntoIterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    crate::ui_controls::labeled_controls(label, controls)
+        .min_label(TRANSFER_MIN_LABEL_WIDTH)
         .spacing(step::GAP_S)
-        .align_y(Alignment::Center)
+        .label_gap(step::GAP_S)
+        .stacked_gap(space::XS)
+        .stacked_align(iced::alignment::Horizontal::Left)
+        .stack_if_shorter()
         .into()
+}
+
+/// The footer's controls for the conversation's account and agent, each absent
+/// where it is hidden or there is nothing to choose.
+#[derive(Default)]
+pub(super) struct SessionControls<'a> {
+    pub(super) account: Option<Element<'a, Message>>,
+    pub(super) model: Option<Element<'a, Message>>,
+    pub(super) permissions: Option<Element<'a, Message>>,
 }
 
 impl Runtime {
     /// The page of history this conversation is waiting on, if any.
-    pub(super) fn paging(&self) -> Option<Page> {
+    pub(in crate::app::chat_ui) fn paging(&self) -> Option<Page> {
+        // What comes before rows kept over a reconnect loads with the place
+        // being looked for.
+        if self.kept_place.is_some() {
+            return self.reaches_history().then_some(Page::Earlier);
+        }
         if !self.can_page() {
             return None;
         }
@@ -22,23 +47,30 @@ impl Runtime {
 
     pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
         self.failed_history_seek()?;
-        let severity = crate::app::NoticeSeverity::Error;
-        let retry = widget::button::text("Retry")
-            .id(card_control_id(self.target.card, "retry-earlier-history"))
-            .name("Retry loading earlier history")
-            .class(crate::app::notice_surface_button())
-            .on_press_maybe(
-                (!transitioning && self.can_retry_history_seek())
-                    .then(|| action(Action::RetryEarlierHistory(self.target))),
-            );
+        let notice = if let Some(reason) = self.history_kept_back() {
+            crate::app::notice_surface(
+                crate::app::NoticeSeverity::Warning,
+                crate::app::notice_body(reason),
+                None,
+            )
+        } else {
+            let retry = widget::button::text("Retry")
+                .id(card_control_id(self.target.card, "retry-earlier-history"))
+                .name("Retry loading earlier history")
+                .class(crate::app::notice_surface_button())
+                .on_press_maybe(
+                    (!transitioning && self.can_retry_history_seek())
+                        .then(|| action(Action::RetryEarlierHistory(self.target))),
+                );
+            crate::app::notice_surface(
+                crate::app::NoticeSeverity::Error,
+                crate::app::notice_body("Could not load earlier history"),
+                Some(retry.into()),
+            )
+        };
         Some(
             widget::container(
-                widget::container(crate::app::notice_surface(
-                    severity,
-                    crate::app::notice_body("Could not load earlier history"),
-                    Some(retry.into()),
-                ))
-                .max_width(super::super::layout::READING_COLUMN),
+                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
             )
             .padding(step::GAP_M)
             .center(Length::Fill)
@@ -57,9 +89,15 @@ impl Runtime {
     ///
     /// The plan is the lead's, so a subagent's transcript doesn't show it;
     /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
         let working = self.plan_shown()?;
-        Some(plan_card(&self.snapshot.plan, working))
+        Some(plan_card_in(
+            &self.snapshot.plan,
+            working,
+            self.plan_collapsed,
+            plan_ceiling(pane_height),
+            Some(Action::TogglePlan(self.target)),
+        ))
     }
 
     /// Whether the pinned plan is drawn, and if so whether the agent is at
@@ -79,7 +117,10 @@ impl Runtime {
         if self.turn_under_way() {
             // A turn being stopped takes nothing steered into it; what is
             // written meanwhile waits for it to stop.
-            match self.snapshot.capabilities.steer && !self.snapshot.stopping() {
+            match self.snapshot.capabilities.steer
+                && !self.snapshot.stopping()
+                && self.stop_on_return.is_none()
+            {
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
                 true if self.resend == Some(PromptMode::Queue) => {
@@ -93,7 +134,7 @@ impl Runtime {
         }
     }
 
-    /// The control that cancels the active turn.
+    /// The control that stops the turn.
     ///
     /// A provider whose interrupt does not spare background subagents takes
     /// them down with the turn. Saying so on the control is not enough for
@@ -121,14 +162,21 @@ impl Runtime {
         } else {
             "without stopping the turn."
         };
+        let others = self.turn_running() && self.waiting_work.outlasts_stop();
+        let (queued, messages) = if others {
+            ("Your queued messages", "your queued messages")
+        } else {
+            ("Queued messages", "queued messages")
+        };
         let queued = match (returns, self.can_send_now()) {
             (true, true) => Some(format!(
-                "Queued messages return to the composer. Send now delivers them {spared}"
+                "{queued} return to the composer. Send now delivers them {spared}"
             )),
-            (true, false) => Some("Queued messages return to the composer.".to_owned()),
-            (false, true) => Some(format!("Send now delivers queued messages {spared}")),
+            (true, false) => Some(format!("{queued} return to the composer.")),
+            (false, true) => Some(format!("Send now delivers {messages} {spared}")),
             (false, false) => None,
         };
+        let others = others.then(|| "What others sent stays queued.".to_owned());
         // Stop leaves the turn's background subagents at work where the
         // provider spares them; each has its own Stop.
         let running_on = self
@@ -146,25 +194,25 @@ impl Runtime {
         });
         // A Stop on its way is not asked for twice: the control says it is
         // under way until the provider has taken it.
-        let stopping = self.commands.stopping();
+        let stopping = self.stopping();
         let tooltip = if stopping {
             crate::interaction::RichTip::new("Stopping…")
         } else if armed {
             crate::interaction::RichTip::new(format!(
-                "Confirm: cancel the active turn and stop {at_stake} background {subagents}"
+                "Confirm: stop the turn and its {at_stake} background {subagents}"
             ))
         } else if at_stake > 0 {
             crate::interaction::RichTip::new(format!(
-                "Cancel active turn and its {at_stake} background {subagents}"
+                "Stop the turn and its {at_stake} background {subagents}"
             ))
         } else if self.turn_running() {
-            crate::interaction::RichTip::new("Cancel active turn")
+            crate::interaction::RichTip::new("Stop the turn")
         } else {
             crate::interaction::RichTip::new("Stop before the turn begins")
                 .note("Unsent messages return to the composer.")
         }
         .shortcut("Escape");
-        let notes = [running_on, queued].into_iter().flatten();
+        let notes = [running_on, queued, others].into_iter().flatten();
         let tooltip = notes
             .filter(|_| !stopping)
             .fold(tooltip, crate::interaction::RichTip::note);
@@ -180,22 +228,47 @@ impl Runtime {
                 .selected(true)
                 .tone(crate::design::Tone::Themed(design::destructive_color));
         }
-        // Disabled while the stop is on its way, it still says so on hover.
+        // Disabled while the stop is on its way, or when the chat cannot be
+        // stopped right now, it still says why on hover and to assistive tools.
         if stopping {
-            let provider = self.session.launch.provider.label();
-            return crate::interaction::disabled_tooltip(
-                control,
-                format!("{provider} is stopping this turn."),
-            );
+            if self.stop_on_return.is_some() && self.disconnected && !self.reconnects_quietly() {
+                control = control.disabled_reason("Will stop this turn once reconnected.");
+            } else {
+                let provider = self.session.launch.provider.label();
+                control = control.disabled_reason(format!("{provider} is stopping this turn."));
+            }
+        } else if !available {
+            control = control.disabled_reason(self.stop_disabled_reason());
         }
         control.into()
     }
 
-    /// Whether the composer is empty and nothing is on its way into it, so
-    /// a message written for the reader would displace nothing of theirs.
+    /// Why Stop cannot be pressed right now when no stop is already on its way.
+    fn stop_disabled_reason(&self) -> Cow<'static, str> {
+        if self.closed_elsewhere {
+            "This chat was closed in another window.".into()
+        } else if self.queued.is_some() {
+            "Your first message is still being sent.".into()
+        } else if self.provider_stopped() {
+            format!("{} isn't running.", self.session.launch.provider.label()).into()
+        } else if self.disconnected && !self.reconnects_quietly() {
+            if self.rejoin.follows() {
+                "Reconnecting to this chat. Stop is available once it's back.".into()
+            } else {
+                "This chat isn't connected. Reconnect to stop this turn.".into()
+            }
+        } else {
+            "This chat isn't ready to stop right now.".into()
+        }
+    }
+
+    /// Whether the composer is empty, nothing is on its way into it and no
+    /// file waits there for its device, so a message written for the reader
+    /// would displace nothing of theirs and take nothing along.
     pub(in crate::app::chat_ui) fn composer_is_untouched(&self) -> bool {
         !self.composer_has_draft()
             && self.attachment_inserts.count() == 0
+            && !self.attachment_inserts.owes_device()
             && !self.choosing_attachments()
     }
 
@@ -229,7 +302,7 @@ impl Runtime {
             };
             widget::container(
                 widget::text(format!(
-                    "Press {again} again to cancel the turn and stop {at_stake} background {subagents}"
+                    "Press {again} again to stop the turn and its {at_stake} background {subagents}"
                 ))
                 .size(design::TEXT_CAPTION)
                 .live(Live::Polite)
@@ -471,13 +544,13 @@ impl Runtime {
         if self.attachment_inserts.transfers.percent().is_none() {
             return Some(caption.into());
         }
-        Some(transfer_row(vec![
-            caption.width(Length::Fill).into(),
-            crate::ui_controls::button::quiet("Cancel")
+        Some(transfer_row(
+            caption.width(Length::Fill),
+            [crate::ui_controls::button::quiet("Cancel")
                 .compact()
                 .on_press(action(Action::CancelAttachmentTransfers(target)))
-                .into(),
-        ]))
+                .into()],
+        ))
     }
 
     fn unsent_attachments_row(&self, target: Target) -> Option<Element<'_, Message>> {
@@ -488,7 +561,7 @@ impl Runtime {
         } else {
             "Retry"
         };
-        Some(transfer_row(vec![
+        let label = widget::row::with_children(vec![
             crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
             design::caption(unsent.caption())
                 .live(Live::Polite)
@@ -496,15 +569,22 @@ impl Runtime {
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into(),
-            crate::ui_controls::button::secondary(again)
-                .compact()
-                .on_press(action(Action::RetryUnsentAttachments(target)))
-                .into(),
-            crate::ui_controls::button::quiet("Discard")
-                .compact()
-                .on_press(action(Action::DiscardUnsentAttachments(target)))
-                .into(),
-        ]))
+        ])
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center);
+        Some(transfer_row(
+            label,
+            [
+                crate::ui_controls::button::secondary(again)
+                    .compact()
+                    .on_press(action(Action::RetryUnsentAttachments(target)))
+                    .into(),
+                crate::ui_controls::button::quiet("Discard")
+                    .compact()
+                    .on_press(action(Action::DiscardUnsentAttachments(target)))
+                    .into(),
+            ],
+        ))
     }
 
     /// The draft's images side by side, large enough to be recognized before
@@ -619,14 +699,7 @@ impl Runtime {
         )
         .on_open(Some(action(Action::ToggleQuote(target, index))))
         .on_history(history(false), history(true));
-        crate::interaction::tooltip_above(
-            tile,
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
-        )
+        crate::interaction::tooltip_above(tile, quote_tip(open))
     }
 
     /// Whether the draft is fixed: while the provider starts or changes
@@ -745,7 +818,7 @@ impl Runtime {
     ) -> Option<(Element<'_, Message>, Option<Element<'_, Message>>)> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let rows = self.composer_action_rows(transitioning);
+        let rows = self.composer_action_rows(transitioning, waiting_for_workspace);
         if rows.is_empty() && !self.composer_menu_searchable() {
             return None;
         }
@@ -763,7 +836,7 @@ impl Runtime {
             let content: Element<'_, Message> = if self.branch_picker {
                 // Until the fork points are listed, the ones shown are the
                 // last listing's, and nothing forks while that is asked.
-                let enabled = self.can_fork(transitioning) && !waiting_for_workspace;
+                let enabled = self.can_fork(transitioning, waiting_for_workspace);
                 let mut choices: Vec<Element<'_, Message>> = Vec::new();
                 let codex = self.session.launch.provider == Provider::Codex;
                 choices.push(design::heading("Fork chat").into());
@@ -819,9 +892,30 @@ impl Runtime {
             } else {
                 self.composer_menu_view(transitioning, waiting_for_workspace)
             };
-            widget::container(content).width(COMPOSER_MENU_WIDTH).into()
+            widget::container(content)
+                .id(card_control_id(target.card, COMPOSER_MENU))
+                .width(COMPOSER_MENU_WIDTH)
+                .into()
         });
         Some((anchor.into(), popup))
+    }
+
+    /// Whether `row` in the `+` menu sits beneath the hairline divider between
+    /// Actions and Commands/Skills.
+    pub(in crate::app::chat_ui) fn composer_menu_row_after_divider(
+        &self,
+        row: usize,
+        transitioning: bool,
+        waiting: bool,
+    ) -> bool {
+        let entries = self.composer_menu(transitioning, waiting);
+        let has_actions = entries
+            .iter()
+            .any(|(entry, _)| matches!(entry, MenuEntry::Row(_)));
+        has_actions
+            && entries
+                .get(row)
+                .is_some_and(|(entry, _)| matches!(entry, MenuEntry::Named(_)))
     }
 
     /// The `+` menu's own list: a search when there are commands or skills
@@ -834,21 +928,35 @@ impl Runtime {
     ) -> Element<'_, Message> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let entries = self.composer_menu(transitioning);
-        // Enter in the search takes the first entry that can be pressed, so
-        // while the search has the keyboard that row shows the key. Once the
-        // keyboard moves into the rows, the row it is on is filled and Enter
-        // takes that one instead; without a search it opens there.
+        let entries = self.composer_menu(transitioning, waiting_for_workspace);
+        let controls = self.composer_menu_controls(&entries);
+        // Enter in the search takes the row it marks, which Up and Down move,
+        // so while the search has the keyboard that row is filled and shows
+        // the key. Once the keyboard moves into the rows, the row it is on is
+        // filled and Enter takes that one instead; without a search it opens
+        // there.
         let searchable = self.composer_menu_searchable();
         let chosen = (searchable && self.composer_search_focused)
-            .then(|| entries.iter().position(|(_, enabled)| *enabled))
+            .then(|| self.composer_menu_choice(&entries, &controls))
             .flatten();
-        let rows: Vec<Element<'_, Message>> = entries
-            .into_iter()
-            .enumerate()
-            .map(|(index, (entry, enabled))| match entry {
+        let marked = chosen.map(|index| controls[index].clone());
+        let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(entries.len() + 1);
+        let mut saw_action = false;
+        let mut divided = false;
+        for (index, ((entry, enabled), control)) in entries.into_iter().zip(controls).enumerate() {
+            let is_named = matches!(entry, MenuEntry::Named(_));
+            if is_named && saw_action && !divided {
+                rows.push(
+                    widget::container(step::hairline_divider())
+                        .padding(iced::Padding::from([space::XS, design::list::INSET]))
+                        .width(Length::Fill)
+                        .into(),
+                );
+                divided = true;
+            }
+            let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
-                    let enabled = enabled && !(waiting_for_workspace && row == ComposerRow::Fork);
+                    saw_action = true;
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
                     let (icon, label, description, name): (_, Cow<'_, str>, Cow<'_, str>, _) =
                         match row {
@@ -888,19 +996,19 @@ impl Runtime {
                                 if wait {
                                     (
                                         Icon::Jump,
-                                        "Reads messages when it's done".into(),
-                                        "Read at its next step".into(),
+                                        "Read at next step".into(),
+                                        "Now waits until turn ends".into(),
                                         Some(
-                                            "Reads messages when it's done. Press to read them at its next step instead",
+                                            "Read at next step. Now waits until the turn ends; press to read messages at its next step",
                                         ),
                                     )
                                 } else {
                                     (
                                         Icon::Jump,
-                                        "Reads messages at its next step".into(),
-                                        "Read when it's done".into(),
+                                        "Wait until turn ends".into(),
+                                        "Now reads at next step".into(),
                                         Some(
-                                            "Reads messages at its next step. Press to read them when it's done instead",
+                                            "Wait until turn ends. Now reads messages at its next step; press to wait until it finishes",
                                         ),
                                     )
                                 }
@@ -915,67 +1023,95 @@ impl Runtime {
                                 Icon::Compress,
                                 "Compact chat".into(),
                                 "Summarize earlier turns".into(),
-                                Some(
-                                    "Compact the chat: summarize earlier turns to free context",
-                                ),
+                                Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
                     let current = RowCurrent::Menu {
                         enter: chosen == Some(index),
                     };
-                    let lead = MenuLead::Column(Some(icon));
-                    let mut button = menu_row(lead, label.clone(), description, None, current)
-                        .id(card_control_id(target.card, row.id()))
-                        .on_press_maybe(pressed);
+                    let mut button = menu_row(
+                        Some(icon),
+                        label.clone(),
+                        description,
+                        crate::ui_controls::FadeEdge::End,
+                        None,
+                        current,
+                    )
+                    .id(control)
+                    .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
-                    button.into()
+                    Element::from(button)
                 }
                 MenuEntry::Named(name) => {
                     let insertion = name.insertion.clone().into_owned();
                     let kind = completion_kind(name.kind);
+                    // Leading `/` already tells a reader a row is a command;
+                    // only skills carry a quiet tag so command descriptions
+                    // keep the room they need.
+                    let badge = (name.kind == completion::Kind::Skill).then_some(kind);
                     menu_row(
-                        MenuLead::Column(None),
+                        None,
                         name.label(),
                         name.description,
-                        Some(kind),
+                        crate::ui_controls::FadeEdge::End,
+                        badge,
                         RowCurrent::Menu {
                             enter: chosen == Some(index),
                         },
                     )
-                        .name(format!("{kind}: {}", name.label()))
-                        .on_press_maybe(
-                            enabled.then(|| action(Action::ComposerName(target, insertion))),
-                        )
-                        .into()
+                    .name(format!("{kind}: {}", name.label()))
+                    .id(control)
+                    .on_press_maybe(
+                        enabled.then(|| action(Action::ComposerName(target, insertion))),
+                    )
+                    .into()
                 }
-            })
-            .collect();
+            };
+            rows.push(crate::ui_controls::listbox::option(
+                row_element,
+                chosen == Some(index),
+            ));
+        }
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
         let list = crate::interaction::overflow_fade_y(
-            widget::scrollable(crate::ui_controls::pointer_moves_focus(
-                widget::column::with_children(rows)
-                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+            widget::scrollable(crate::ui_controls::listbox::listbox(
+                crate::ui_controls::pointer_moves_focus(
+                    widget::column::with_children(rows)
+                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                ),
+                card_option_id(target.card, COMPOSER_OPTIONS),
+                "Actions, commands and skills",
             ))
+            .id(card_control_id(target.card, COMPOSER_ROWS))
             .height(Length::Shrink),
-            design::component_base,
+            design::floating_fill,
         );
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         if searchable {
-            content.push(
-                crate::ui_controls::field::search(
-                    "Search actions, commands and skills",
-                    self.composer_actions_query.as_str(),
-                )
-                .id(card_control_id(target.card, COMPOSER_SEARCH))
-                .width(Length::Fill)
-                .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
-                .on_focus(action(Action::ComposerSearchFocus(target, true)))
-                .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
-                // Enter takes the first match that can be pressed.
-                .on_submit(move |_| action(Action::ComposerActionsSubmit(target)))
-                .into(),
-            );
+            let search = crate::ui_controls::field::search(
+                "Search actions, commands and skills",
+                self.composer_actions_query.as_str(),
+            )
+            .id(card_control_id(target.card, COMPOSER_SEARCH))
+            .width(Length::Fill)
+            .on_input(move |query| action(Action::ComposerActionsQuery(target, query)))
+            .on_focus(action(Action::ComposerSearchFocus(target, true)))
+            .on_unfocus(action(Action::ComposerSearchFocus(target, false)))
+            // The keyboard stays here while the arrows move the mark, so
+            // the search names the marked row to a screen reader.
+            .combobox(card_option_id(target.card, COMPOSER_OPTIONS), marked)
+            .on_submit(move |_| action(Action::ComposerActionsSubmit(target)));
+            content.push(crate::interaction::focused_key(search, move |event| {
+                let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
+                    return None;
+                };
+                match MenuKey::of(key, *modifiers)? {
+                    MenuKey::Down => Some(action(Action::ComposerActionsStep(target, false))),
+                    MenuKey::Up => Some(action(Action::ComposerActionsStep(target, true))),
+                    _ => None,
+                }
+            }));
         }
         if empty {
             content.push(
@@ -1019,15 +1155,14 @@ impl Runtime {
         shortcuts: &crate::settings::KeyboardShortcuts,
         fit: FooterFit,
         status_bar: crate::settings::ComposerStatusBar,
-    ) -> (Vec<Element<'a, Message>>, Vec<Element<'a, Message>>) {
+    ) -> SessionControls<'a> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let mut context: Vec<Element<'a, Message>> = Vec::new();
-        let mut controls: Vec<Element<'a, Message>> = Vec::new();
+        let mut controls = SessionControls::default();
         if (status_bar.account || self.account_picker)
             && let Some(accounts) = accounts
         {
-            context.push(self.account_picker(accounts, transitioning, shortcuts, fit));
+            controls.account = Some(self.account_picker(accounts, transitioning, shortcuts, fit));
         }
         let draft = self.is_draft();
         if (status_bar.model || self.model_picker.is_some())
@@ -1048,19 +1183,29 @@ impl Runtime {
                 own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
                 default_effort,
             );
-            if transitioning {
-                controls.push(bounded(
-                    footer_cell(
+            controls.model = Some(if transitioning {
+                // Named as the picker names it, so it doesn't change for the
+                // moment this takes.
+                if fit == FooterFit::Tight {
+                    let tip = format!("Model: {label}");
+                    crate::interaction::tooltip_above(
+                        footer_cell(
+                            crate::ui_controls::FadeText::caption(without_default(label))
+                                .limit(fit.label_limit())
+                                .least(FOOTER_NAME_LEAST),
+                        ),
+                        tip,
+                    )
+                } else {
+                    let cell = footer_cell(
                         crate::ui_controls::FadeText::caption(label.clone())
                             .limit(fit.label_limit()),
-                    ),
-                    &label,
-                    "Model",
-                    fit.label_limit(),
-                ));
+                    );
+                    bounded(cell, &label, "Model", fit.label_limit())
+                }
             } else {
-                controls.push(self.model_picker(label, offers, default_footer, shortcuts, fit));
-            }
+                self.model_picker(label, offers, default_footer, shortcuts, fit)
+            });
         }
         if (status_bar.permissions || self.permission_picker)
             && !snapshot.capabilities.permission_modes.is_empty()
@@ -1087,13 +1232,23 @@ impl Runtime {
                 None if chosen.is_none() => chat::permission_mode::own(provider).into(),
                 None => "Permissions".into(),
             };
-            let name = if must_choose {
-                "Choose permissions".to_owned()
+            let waits = self.permission_mode_from_next_turn().is_some();
+            let (label, name) = if must_choose {
+                (label, "Choose permissions".to_owned())
+            } else if waits {
+                let now = snapshot.permission_mode.as_deref().map_or_else(
+                    || chat::permission_mode::own(provider).into(),
+                    |now| Cow::Borrowed(chat::permission_mode::label(provider, now)),
+                );
+                let name = format!("Choose permissions, now {now}, next turn {label}");
+                // What a narrow footer cuts off is the name's end.
+                (format!("Next turn: {label}").into(), name)
             } else {
-                format!("Choose permissions, now {label}")
+                let name = format!("Choose permissions, now {label}");
+                (label, name)
             };
-            if transitioning {
-                controls.push(footer_cell(design::caption(label)));
+            controls.permissions = Some(if transitioning {
+                footer_cell(crate::ui_controls::FadeText::caption(label))
             } else {
                 let open = self.permission_picker;
                 let anchor = widget::button::custom(
@@ -1119,17 +1274,19 @@ impl Runtime {
                 .class(crate::ui_controls::control_style(open, None))
                 .padding(CONTROL_PADDING)
                 .on_press(action(Action::PermissionPicker(target, !open)));
-                controls.push(crate::interaction::tooltip_above(
-                    anchor,
-                    crate::workspace_widget::shortcut_tooltip_named(
-                        crate::workspace_widget::GlobalShortcut::ChatPermissions,
-                        shortcuts,
-                        "Choose permissions",
-                    ),
-                ));
-            }
+                let mut tooltip = crate::workspace_widget::shortcut_tooltip_named(
+                    crate::workspace_widget::GlobalShortcut::ChatPermissions,
+                    shortcuts,
+                    "Choose permissions",
+                );
+                if waits {
+                    let now = snapshot.permission_mode.as_deref();
+                    tooltip = tooltip.note(chat::permission_mode::this_turn_keeps(provider, now));
+                }
+                crate::interaction::menu_tooltip_above(anchor, tooltip, open)
+            });
         }
-        (context, controls)
+        controls
     }
 
     /// A draft can explicitly pin its account. Started conversations display
@@ -1157,7 +1314,7 @@ impl Runtime {
                 // Cut to a budget, and left out where the room left would
                 // show only a faded sliver of it.
                 name.limit(fit.label_limit())
-                    .least(ACCOUNT_NAME_LEAST)
+                    .least(FOOTER_NAME_LEAST)
                     .into()
             }
         };
@@ -1166,6 +1323,21 @@ impl Runtime {
         // avatar only repeats the name beside it. An account with no current
         // figure keeps the avatar.
         let gauge = accounts.gauge;
+        let shorter_warning = || -> Option<Element<'a, Message>> {
+            if !named || self.said_out_of_usage().is_some() {
+                return None;
+            }
+            let (words, tone) = gauge?.shorter_warning.as_ref()?;
+            let text =
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+            Some(if fit == FooterFit::Wide {
+                text.into()
+            } else {
+                text.limit(fit.label_limit())
+                    .least(FOOTER_NAME_LEAST)
+                    .into()
+            })
+        };
         let glyph = |passive: bool| -> Element<'a, Message> {
             match gauge {
                 Some(gauge) => {
@@ -1188,29 +1360,24 @@ impl Runtime {
             // Manual choices are made before the first message. Automatic
             // routing can hand off later at a safe idle boundary.
             //
-            // The glyph alone says nothing to a screen reader, so it carries
-            // the figure, and the account's name too wherever the caption
-            // beside it may be cut short or left out.
-            let avatar = match (fit == FooterFit::Wide, gauge) {
-                (true, None) => glyph(true),
-                (true, Some(gauge)) => {
-                    crate::ui_controls::labelled(glyph(true), gauge.label.clone())
-                }
-                (false, None) => crate::ui_controls::labelled(
-                    glyph(true),
-                    format!("Account: {}", accounts.current),
-                ),
-                (false, Some(gauge)) => crate::ui_controls::labelled(
-                    glyph(true),
-                    format!("Account: {}, {}", accounts.current, gauge.label),
-                ),
+            // The glyph says nothing to a screen reader and the name beside
+            // it may be cut short or left out, so the two are one node that
+            // says both, which the tooltip then describes.
+            let words = match gauge {
+                Some(gauge) => format!("Account: {}, {}", accounts.current, gauge.label),
+                None => format!("Account: {}", accounts.current),
             };
             return crate::interaction::tooltip_above(
-                footer_cell(
-                    widget::row::with_children(std::iter::once(avatar).chain(named.then(label)))
-                        .spacing(step::GAP_XS)
-                        .align_y(Alignment::Center),
-                ),
+                footer_cell(crate::ui_controls::labelled(
+                    widget::row::with_children(
+                        std::iter::once(glyph(true))
+                            .chain(named.then(label))
+                            .chain(shorter_warning()),
+                    )
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                    words,
+                )),
                 usage(
                     crate::interaction::RichTip::new(accounts.current.to_owned()).note(
                         if self.session.launch.provider == Provider::Antigravity && !self.is_draft() {
@@ -1244,7 +1411,14 @@ impl Runtime {
                 // The name gives way where the row is short; the chevron
                 // that says this is a picker keeps its place.
                 if named {
-                    crate::ui_controls::trailing(label(), chevron, step::GAP_XS)
+                    let body: Element<'a, Message> = match shorter_warning() {
+                        Some(warning) => widget::row::with_children([label(), warning])
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        None => label(),
+                    };
+                    crate::ui_controls::trailing(body, chevron, step::GAP_XS)
                 } else {
                     chevron
                 },
@@ -1277,16 +1451,13 @@ impl Runtime {
         let tip = if fit == FooterFit::Wide {
             tip
         } else {
-            tip.row(crate::interaction::TipRow::new(
-                "Account",
-                accounts.current.to_owned(),
-            ))
+            tip.row(crate::interaction::TipRow::new("Account", accounts.current.to_owned()).named())
         };
         let tip = match self.rerouted(&accounts) {
             Some(why) => tip.note(why),
             None => tip,
         };
-        let anchor = crate::interaction::tooltip_above(anchor, usage(tip));
+        let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);
         let choices = open.then(|| {
             // Past a handful, the accounts are quicker named than found: a
             // search leads the list, takes the keyboard as it opens, and
@@ -1344,10 +1515,26 @@ impl Runtime {
                     }
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
+                    let mut captions: Vec<Element<'a, Message>> = Vec::new();
                     if !choice.detail.is_empty() {
-                        text.push(
+                        captions.push(
                             design::caption(choice.detail)
                                 .class(choice.tone.text_class())
+                                .into(),
+                        );
+                    }
+                    if let Some(shorter) = choice.shorter {
+                        captions.push(
+                            design::caption(shorter.text.as_str())
+                                .class(shorter.tone.alert_class())
+                                .into(),
+                        );
+                    }
+                    if !captions.is_empty() {
+                        text.push(
+                            widget::row::with_children(captions)
+                                .spacing(space::S)
+                                .wrap()
                                 .into(),
                         );
                     }
@@ -1407,7 +1594,7 @@ impl Runtime {
                             design::scrollbar(),
                         ))
                         .height(Length::Shrink),
-                        design::component_base,
+                        design::floating_fill,
                     ))
                     .max_height(design::MODEL_POPUP_CEILING)
                     .into(),
@@ -1488,12 +1675,12 @@ impl Runtime {
             shortcuts,
             "Choose a model",
         );
-        // The tightest footer shows the provider's icon alone, and says the
-        // model on hover.
-        let named = fit != FooterFit::Tight;
+        // The tightest footer cuts the name to the room it has, so it always
+        // says the whole of it here.
+        let tight = fit == FooterFit::Tight;
         let limit = fit.label_limit();
-        let mut tooltip = if !named || label.chars().count() > limit {
-            tip.row(crate::interaction::TipRow::new("Model", label.to_string()))
+        let mut tooltip = if tight || label.chars().count() > limit {
+            tip.row(crate::interaction::TipRow::new("Model", label.to_string()).named())
         } else {
             tip
         };
@@ -1504,26 +1691,24 @@ impl Runtime {
         {
             tooltip = tooltip.note(format!("{choice} applies from the next turn."));
         }
+        // Cut, "Default (Opus" would spend its room on the word that says
+        // least.
+        let drawn = if tight { without_default(label) } else { label };
         let anchor = widget::button::custom(
-            widget::row::with_children(
-                std::iter::once(
-                    widget::icon(crate::ui_controls::provider_icon(
-                        self.session.launch.provider,
-                    ))
-                    .size(design::COMPACT_ICON_SIZE)
-                    .into(),
-                )
-                .chain(named.then(|| {
-                    crate::ui_controls::FadeText::caption(label)
+            widget::row::with_children([
+                widget::icon(crate::ui_controls::provider_icon(
+                    self.session.launch.provider,
+                ))
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+                crate::ui_controls::trailing(
+                    crate::ui_controls::FadeText::caption(drawn)
                         .limit(limit)
-                        .into()
-                }))
-                .chain(std::iter::once(
-                    widget::icon(Icon::ChevronDown.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into(),
-                )),
-            )
+                        .least(FOOTER_NAME_LEAST),
+                    widget::icon(Icon::ChevronDown.handle()).size(design::COMPACT_ICON_SIZE),
+                    step::GAP_XS,
+                ),
+            ])
             .spacing(step::GAP_XS)
             .align_y(Alignment::Center),
         )
@@ -1535,7 +1720,7 @@ impl Runtime {
         .class(crate::ui_controls::control_style(open, None))
         .padding(CONTROL_PADDING)
         .on_press(action(Action::ModelPicker(target, !open)));
-        let anchor = crate::interaction::tooltip_above(anchor, tooltip);
+        let anchor = crate::interaction::menu_tooltip_above(anchor, tooltip, open);
         crate::ui_controls::popover(
             anchor,
             self.model_search(offers, default_footer),
@@ -1625,7 +1810,10 @@ impl Runtime {
             let default_effort = reasoning_default(&self.snapshot, model, catalog);
             settings.push(
                 widget::container(design::popover_section_label("Reasoning effort"))
-                    .padding([0.0, design::POPOVER_ROW_INSET_X])
+                    .padding(design::with_vertical_rail(iced::Padding::from([
+                        0.0,
+                        design::POPOVER_ROW_INSET_X,
+                    ])))
                     .into(),
             );
             settings.push(reasoning_control(
@@ -1660,7 +1848,10 @@ impl Runtime {
                             action(Action::Command(target, Command::SetFastMode { enabled }))
                         })),
                 )
-                .padding([space::XXS, design::POPOVER_ROW_INSET_X]),
+                .padding(design::with_vertical_rail(iced::Padding::from([
+                    space::XXS,
+                    design::POPOVER_ROW_INSET_X,
+                ]))),
                 fast_mode_tooltip(mode),
             ));
         }
@@ -1670,12 +1861,7 @@ impl Runtime {
             pane.push(
                 widget::column::with_children(settings)
                     .spacing(space::S)
-                    // Align the footer's trailing edge with the model rows above,
-                    // which reserve the vertical scrollbar gutter.
-                    .padding(design::with_vertical_rail(iced::Padding::from([
-                        space::XXS,
-                        0.0,
-                    ])))
+                    .padding(iced::Padding::from([space::XXS, 0.0]))
                     .into(),
             );
         }
@@ -1711,11 +1897,7 @@ pub(super) fn send_changes_control<'a>(
     enter_sends: bool,
     submit: Action,
 ) -> Element<'a, Message> {
-    let chord = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
-    };
+    let chord = send_chord(enter_sends);
     crate::interaction::tooltip_above(
         crate::ui_controls::button::primary("Send changes")
             .compact()
@@ -1723,4 +1905,112 @@ pub(super) fn send_changes_control<'a>(
             .on_press(action(submit)),
         crate::interaction::RichTip::new("Ask for changes to the plan").shortcut(chord),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::test_support::{laid_out, mounted_chat};
+
+    /// On a narrow composer, unsent-attachment recovery buttons stack beneath
+    /// the warning instead of crushing the caption; on a wide composer, they
+    /// stay inline on one row.
+    #[test]
+    fn narrow_unsent_attachments_row_stacks_controls_instead_of_crushing_caption() {
+        let (mut app, target, _handle) = mounted_chat(&[]);
+        app.leave_attachment_unsent(target.card);
+        {
+            let runtime = app.chat_runtime_mut(target).expect("chat runtime");
+            let unsent = runtime
+                .attachment_inserts
+                .unsent
+                .as_mut()
+                .expect("unsent attachment");
+            unsent.reason = "The connection dropped.".into();
+            unsent.send = Some(PromptMode::Send);
+        }
+        let runtime = app.chat_runtime(target).expect("chat runtime");
+        let renderer = crate::app::tests::headless_renderer();
+        let lay_out = |width: f32| {
+            let mut element = runtime
+                .unsent_attachments_row(target)
+                .expect("unsent attachments row");
+            laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0)).1
+        };
+
+        // Narrow 236px composer content width (260px pane minus padding).
+        let narrow = lay_out(236.0);
+        let [narrow_label, narrow_again, narrow_discard] = narrow.children() else {
+            panic!("expected label, Send again, Discard: {narrow:?}");
+        };
+        let [_, narrow_caption] = narrow_label.children() else {
+            panic!("expected icon and caption: {narrow_label:?}");
+        };
+        let narrow_label = narrow_label.bounds();
+        let narrow_caption = narrow_caption.bounds();
+        let narrow_again = narrow_again.bounds();
+        let narrow_discard = narrow_discard.bounds();
+        assert!(
+            narrow_caption.width >= 180.0 && narrow_caption.height > 0.0,
+            "warning caption must stay legible at 236px: {narrow_caption:?}"
+        );
+        assert!(
+            narrow_again.y >= narrow_label.y + narrow_label.height,
+            "Send again stacks beneath warning: label={narrow_label:?}, again={narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_label.y + narrow_label.height,
+            "Discard stacks beneath warning: label={narrow_label:?}, discard={narrow_discard:?}"
+        );
+        assert_eq!(narrow_again.x, 0.0);
+        assert!(
+            narrow_again.x + narrow_again.width <= 236.0 + 0.5,
+            "Send again stays within width: {narrow_again:?}"
+        );
+        assert!(
+            narrow_discard.x >= 0.0 && narrow_discard.x + narrow_discard.width <= 236.0 + 0.5,
+            "Discard stays within width: {narrow_discard:?}"
+        );
+        assert!(
+            narrow_discard.y >= narrow_again.y + narrow_again.height
+                || narrow_discard.x >= narrow_again.x + narrow_again.width,
+            "stacked buttons must not overlap: again={narrow_again:?}, discard={narrow_discard:?}"
+        );
+
+        // Wide 600px composer: warning and buttons stay inline on one row.
+        let wide = lay_out(600.0);
+        let [wide_label, wide_again, wide_discard] = wide.children() else {
+            panic!("expected label, Send again, Discard: {wide:?}");
+        };
+        let wide_label = wide_label.bounds();
+        let wide_again = wide_again.bounds();
+        let wide_discard = wide_discard.bounds();
+        assert!(
+            wide_label.width >= TRANSFER_MIN_LABEL_WIDTH && wide_label.height > 0.0,
+            "{wide_label:?}"
+        );
+        assert!(
+            wide_again.x >= wide_label.x + wide_label.width,
+            "Send again sits beside warning: label={wide_label:?}, again={wide_again:?}"
+        );
+        assert!(
+            wide_discard.x >= wide_again.x + wide_again.width,
+            "Discard sits beside Send again: again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide_discard.x + wide_discard.width <= 600.0 + 0.5,
+            "{wide_discard:?}"
+        );
+        assert!(
+            (wide_label.center_y() - wide_again.center_y()).abs() < 0.5
+                && (wide_again.center_y() - wide_discard.center_y()).abs() < 0.5,
+            "wide row stays vertically centered: label={wide_label:?}, again={wide_again:?}, discard={wide_discard:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
+    }
 }

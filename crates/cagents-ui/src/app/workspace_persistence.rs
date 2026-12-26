@@ -62,17 +62,17 @@ impl Cagents {
 
     /// Saves what was typed outside the chats, when it changed.
     pub(super) fn save_unsent_text_soon(&mut self) -> Task<Message> {
-        if self.unsent_text() == self.durable.unsent_text {
-            Task::none()
-        } else {
+        if self.note_unsent_text() {
             self.save_snapshot_soon()
+        } else {
+            Task::none()
         }
     }
 
     /// As [`Self::save_unsent_text_soon`], but at once: as what was typed is
     /// sent, and once it is answered, so that it doesn't come back.
     pub(super) fn save_unsent_text(&mut self) {
-        if self.unsent_text() != self.durable.unsent_text {
+        if self.note_unsent_text() {
             self.persist();
         }
     }
@@ -96,11 +96,13 @@ impl Cagents {
     /// what that channel's view holds. Such a save publishes as
     /// [`Self::persist`] does.
     pub(super) fn save_snapshot(&mut self) {
-        if self.snapshot_workspace_scope() {
-            self.persist();
-        } else {
-            let _ = self.save_workspace_with_view_publication(|_| {});
-        }
+        let _ = self.save_projected_workspace(false, |app, moved| {
+            if moved {
+                app.reported_title_save.cards.clear();
+                app.reported_title_save.scroll = false;
+                app.publish_view_changes();
+            }
+        });
     }
 
     /// Saves the workspace, leaving reported titles waiting for their deferred save.
@@ -114,13 +116,15 @@ impl Cagents {
         &mut self,
         publish: impl FnOnce(&mut Self),
     ) -> Option<Arc<WorkspaceState>> {
-        self.save_projected_workspace(false, publish)
+        self.save_projected_workspace(false, |app, _| publish(app))
     }
 
+    /// `publish` is told whether taking the strip's order changed a channel's
+    /// panes; see [`Self::snapshot_workspace_scope`].
     pub(super) fn save_projected_workspace(
         &mut self,
         replica: bool,
-        publish: impl FnOnce(&mut Self),
+        publish: impl FnOnce(&mut Self, bool),
     ) -> Option<Arc<WorkspaceState>> {
         self.shared_views.prune_restoration_requests(&self.durable);
         if !self.durable.pending_terminal_creations.is_empty() {
@@ -143,21 +147,22 @@ impl Cagents {
         terminal_output_tests::record_persist();
         let mut phase = WorkspaceProjectionTiming::new(true);
         phase.mark("save_prepare");
-        self.snapshot_workspace_scope();
+        let moved = self.snapshot_workspace_scope();
         phase.mark("save_scope_snapshot");
-        publish(self);
+        publish(self, moved);
         phase.mark("save_publish");
         // Ordered identity work needs its exact complete snapshot now. Scope
         // projection alone is not authority to coalesce these checkpoints.
         tracing::debug!(target: "cagents::workspace_pipeline", stage = "replica_snapshot_policy",
             replica, has_writer = self.session.is_some(),
             adoptions = self.shared_views.adoptions.len(), restorations = self.shared_views.restorations.len(),
-            chat_adoptions = self.shared_views.chat_adoptions.len(), "Considered replica snapshot capture");
+            chat_adoptions = self.shared_views.chat_adoptions.len(),
+            chat_returns = self.shared_views.chat_returns.len(), "Considered replica snapshot capture");
         if replica
             && self.session.is_some()
             && self.shared_views.adoptions.is_empty()
             && self.shared_views.restorations.is_empty()
-            && self.shared_views.chat_adoptions.is_empty()
+            && !self.shared_views.chats_need_recording()
         {
             self.mark_replica_snapshot(Instant::now());
             None
@@ -380,11 +385,12 @@ impl Cagents {
     }
 
     /// Records the conversations shared views re-pointed chat cards to since
-    /// the last save, for the write of the window's state that has to follow:
-    /// storage refuses a write that re-points a chat card unless the change
-    /// is recorded, and that write queues them ahead of itself.
+    /// the last save, and the closed chat or terminal cards that were reopened
+    /// as chats, for the write of the window's state that has to follow:
+    /// storage refuses a write that re-points or reopens a card unless the
+    /// change is recorded, and that write queues them ahead of itself.
     pub(super) fn record_shared_chat_identities(&mut self) {
-        if self.shared_views.chat_adoptions.is_empty() {
+        if !self.shared_views.chats_need_recording() {
             return;
         }
         let Some(writer) = &self.session else {
@@ -392,6 +398,7 @@ impl Cagents {
         };
         let adoptions = std::mem::take(&mut self.shared_views.chat_adoptions);
         writer.stage_chat_adoptions(adoptions.into_values());
+        writer.stage_chat_returns(std::mem::take(&mut self.shared_views.chat_returns));
     }
 
     pub(super) fn commit_chat_session(&mut self, card: CardId, session: crate::chat::Session) {
@@ -793,7 +800,7 @@ impl Cagents {
         let focus = Task::batch([arrived, self.focus_workspace_card(id)]);
         // Attention belongs to the native parent. Reveal its transcript before
         // acknowledging it, but only after navigation has actually succeeded.
-        let (transcript, read) = if self.workspace.focused() == Some(id) {
+        let (transcript, read, written) = if self.workspace.focused() == Some(id) {
             self.input_focus.hover_focus = None;
             let parent = match self.cards.get(&id) {
                 Some(CardRuntime::Chat(runtime)) => Some(runtime.target),
@@ -802,11 +809,14 @@ impl Cagents {
             let transcript = parent.map_or_else(Task::none, |target| {
                 self.handle_chat_ui(chat_ui::Action::SelectSubagent(target, None))
             });
-            (transcript, self.mark_cards_read(vec![id]))
+            // What was written for it in a pane since closed comes with it, by
+            // whichever way the person goes back.
+            let written = self.return_kept_text(id);
+            (transcript, self.mark_cards_read(vec![id]), written)
         } else {
-            (Task::none(), Task::none())
+            (Task::none(), Task::none(), Task::none())
         };
-        Task::batch([scope, focus, transcript, read])
+        Task::batch([scope, focus, transcript, read, written])
     }
 
     /// The user has read `card`'s update.

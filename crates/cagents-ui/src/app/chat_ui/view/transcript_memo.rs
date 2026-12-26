@@ -150,6 +150,9 @@ struct SuffixKey {
     /// How the chat was cut off, and whether the composer leaves room to have
     /// the agent go on, and when the chat runs again by itself.
     cut_off: Option<(cut_off::CutOff, bool, bool, Option<String>)>,
+    /// Whether what the person pressed about one that waits to go on is yet to
+    /// be answered, and why it was refused.
+    cut_off_press: Option<(bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
     queued_hash: Option<u64>,
@@ -210,6 +213,7 @@ struct TranscriptKey {
     figures_version: u64,
     page_previews_version: u64,
     edit_previews_version: u64,
+    model_catalogs_version: u64,
     closing_answer_hash: Option<u64>,
     live_tail: (bool, Option<u64>),
     strip_global: (
@@ -264,6 +268,7 @@ pub(in crate::app::chat_ui) struct TranscriptMemo {
     prose_layout_id: WeakArcIdentity<logical_prose::Layout>,
     prose_layout_had_continuations: bool,
     agent_addresses_id: WeakArcIdentity<BTreeMap<String, String>>,
+    activity_id: WeakArcIdentity<crate::app::chat_activity::Listing>,
     global: Option<GlobalKey>,
     turns: Vec<TurnMemoEntry>,
     item_to_turns: HashMap<usize, Vec<usize>>,
@@ -292,6 +297,7 @@ impl Default for TranscriptMemo {
             prose_layout_id: WeakArcIdentity::default(),
             prose_layout_had_continuations: false,
             agent_addresses_id: WeakArcIdentity::default(),
+            activity_id: WeakArcIdentity::default(),
             global: None,
             turns: Vec::new(),
             item_to_turns: HashMap::new(),
@@ -423,6 +429,9 @@ impl Runtime {
         for agent in &self.snapshot.subagents {
             (&agent.id, &agent.kind, &agent.description, &agent.model).hash(&mut hasher);
             self.hash_agent_state(agent, &mut hasher);
+        }
+        for child in &self.activity.children {
+            (child.agent, &child.name, &child.task).hash(&mut hasher);
         }
         Arc::as_ptr(&self.agent_addresses).hash(&mut hasher);
         hasher.finish()
@@ -813,7 +822,24 @@ impl Runtime {
                 },
             });
         }
-        let empty_state = self.nothing_said().then(|| self.empty_page());
+        let empty_state = self.nothing_said().then(|| {
+            let page = self.empty_page();
+            // When the disconnected recovery notice below already explains how
+            // to continue, omit a second contradictory empty-page caption
+            // ("once Codex connects" / "Send a message to begin").
+            if self.disconnected
+                && !self.reconnects_quietly()
+                && matches!(
+                    page,
+                    super::super::saved_view::EmptyPage::NeedsConnection
+                        | super::super::saved_view::EmptyPage::Unbegun
+                )
+            {
+                super::super::saved_view::EmptyPage::Quiet
+            } else {
+                page
+            }
+        });
         if let Some(page) = empty_state {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -872,20 +898,34 @@ impl Runtime {
         }
         let mut specs = Vec::new();
         let closing_caption_raw = self.closing();
-        let unanswered = self.unanswered().map(|unanswered| {
+        // It says how the last turn ended, and what comes of it.
+        let waits_after_cut = self.cut_off_waits();
+        let cut_off_press = waits_after_cut.then(|| {
             (
-                unanswered,
-                self.can_repeat_unanswered(),
-                self.signed_in_turn == Some(self.snapshot.turn_generation),
+                self.limit_wait.is_changing(),
+                self.limit_wait.refused().map(str::to_owned),
             )
         });
-        let unexplained_failure = self.unexplained_failure().map(|failed| {
-            (
-                failed,
-                self.composer_is_untouched(),
-                self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
-            )
-        });
+        let unanswered = self
+            .unanswered()
+            .filter(|_| !waits_after_cut)
+            .map(|unanswered| {
+                (
+                    unanswered,
+                    self.can_repeat_unanswered(),
+                    self.signed_in_turn == Some(self.snapshot.turn_generation),
+                )
+            });
+        let unexplained_failure =
+            self.unexplained_failure()
+                .filter(|_| !waits_after_cut)
+                .map(|failed| {
+                    (
+                        failed,
+                        self.composer_is_untouched(),
+                        self.finished_stamp.as_ref().map(|stamp| stamp.when.clone()),
+                    )
+                });
         let cut_off = self.cut_off().map(|cut_off| {
             (
                 cut_off,
@@ -894,7 +934,8 @@ impl Runtime {
                 self.runs_again(),
             )
         });
-        let unknown_outcome = (self.finished_outcome() == TurnOutcome::Unknown
+        let unknown_outcome = (!waits_after_cut
+            && self.finished_outcome() == TurnOutcome::Unknown
             && closing_caption_raw.is_some()
             && self.finished_stamp.is_some())
         .then(|| {
@@ -999,7 +1040,7 @@ impl Runtime {
             queued
                 .admission
                 .as_ref()
-                .map(|hold| hold.waiting())
+                .map(|hold| (hold.waiting(), hold.reason()))
                 .hash(&mut hasher);
             self.is_draft().hash(&mut hasher);
             self.snapshot.ready.hash(&mut hasher);
@@ -1082,36 +1123,50 @@ impl Runtime {
             self.thumbnails.version().hash(&mut local_hasher);
         }
         let local_prompts_hash = local_hasher.finish();
-        let closing_activity =
-            self.closing_activity(transitioning, None)
-                .and_then(|(glyph, label)| {
-                    let helpers = self.helpers_shown();
-                    let failed = if helpers {
-                        Vec::new()
-                    } else {
-                        self.snapshot.subagent_activity().failed
-                    };
-                    let has_failure = !failed.is_empty();
-                    let effective_label = if has_failure {
-                        self.conversation_status_with_failures(transitioning, false)
-                            .1
-                    } else {
-                        label
-                    };
-                    let (shown_glyph, shown_label) =
-                        self.closing_line(glyph, effective_label, has_failure, None)?;
-                    let mut hasher = crate::fingerprint::hasher();
-                    helpers.hash(&mut hasher);
-                    self.agents_beside.get().hash(&mut hasher);
-                    self.work_shown(None).hash(&mut hasher);
-                    activity_label(&self.snapshot).hash(&mut hasher);
-                    failed.len().hash(&mut hasher);
-                    for agent in &failed {
-                        (&agent.id, &agent.kind, &agent.description, &agent.detail)
-                            .hash(&mut hasher);
-                    }
-                    Some((shown_glyph, shown_label, hasher.finish()))
-                });
+        let tasks = self.task_lines();
+        let closing_activity = self
+            .closing_activity(transitioning, None)
+            .and_then(|(glyph, label)| {
+                let helpers = self.helpers_shown();
+                let failed = if helpers {
+                    Vec::new()
+                } else {
+                    self.snapshot.subagent_activity().failed
+                };
+                let has_failure = !failed.is_empty();
+                let effective_label = if has_failure {
+                    self.conversation_status_with_failures(transitioning, false)
+                        .1
+                } else {
+                    label
+                };
+                let (shown_glyph, shown_label) =
+                    self.closing_line(glyph, effective_label, has_failure, None)?;
+                let shown_label = self.words_beside(shown_label, &tasks);
+                let mut hasher = crate::fingerprint::hasher();
+                tasks.hash(&mut hasher);
+                self.snapshot.left_running.more.hash(&mut hasher);
+                helpers.hash(&mut hasher);
+                self.agents_beside.get().hash(&mut hasher);
+                self.work_shown(None).hash(&mut hasher);
+                activity_label(&self.snapshot).hash(&mut hasher);
+                self.turn_began.hash(&mut hasher);
+                failed.len().hash(&mut hasher);
+                for agent in &failed {
+                    (&agent.id, &agent.kind, &agent.description, &agent.detail).hash(&mut hasher);
+                }
+                Some((shown_glyph, shown_label, hasher.finish()))
+            })
+            // What was stopped is said even when nothing else goes on.
+            .or_else(|| {
+                (!tasks.is_empty() && !transitioning && self.settled()).then(|| {
+                    (
+                        TurnStateGlyph::Icon(Icon::Ended),
+                        String::new(),
+                        hash_value(&tasks),
+                    )
+                })
+            });
         if closing_activity.is_some() {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -1128,6 +1183,7 @@ impl Runtime {
             unanswered,
             unexplained_failure,
             cut_off,
+            cut_off_press,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
             queued_hash,
@@ -1245,7 +1301,7 @@ impl Runtime {
             self.snapshot.items.len(),
         );
 
-        let key = TranscriptKey {
+        let mut key = TranscriptKey {
             global: global.clone(),
             prefix: prefix_key,
             suffix: suffix_key,
@@ -1275,6 +1331,11 @@ impl Runtime {
             } else {
                 0
             },
+            model_catalogs_version: if memo.turns.iter().any(|turn| turn.has_coordinating) {
+                self.model_catalogs.borrow().version()
+            } else {
+                0
+            },
             closing_answer_hash,
             live_tail,
             strip_global,
@@ -1285,6 +1346,7 @@ impl Runtime {
             && memo.snapshot_id.matches(&self.snapshot)
             && memo.prose_layout_id.matches(&self.prose_layout)
             && memo.agent_addresses_id.matches(&self.agent_addresses)
+            && memo.activity_id.matches(&self.activity)
         {
             #[cfg(test)]
             {
@@ -1306,6 +1368,7 @@ impl Runtime {
             prev_key.is_none() || !memo.prose_layout_id.matches(&self.prose_layout);
         let agent_addresses_changed =
             prev_key.is_none() || !memo.agent_addresses_id.matches(&self.agent_addresses);
+        let activity_changed = prev_key.is_none() || !memo.activity_id.matches(&self.activity);
         let has_continuations = !self.prose_layout.continuations.is_empty();
 
         // Any disclosure/cache/snapshot mutation not accounted for by a synced
@@ -1340,15 +1403,16 @@ impl Runtime {
         let prefix_changed = prev_key.is_none_or(|prev| prev.prefix != key.prefix);
         let suffix_changed = prev_key.is_none_or(|prev| prev.suffix != key.suffix);
 
-        let new_subagents_fp = if rebuild_all || snapshot_changed || agent_addresses_changed {
-            if self.snapshot.subagents.is_empty() {
-                hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
+        let new_subagents_fp =
+            if rebuild_all || snapshot_changed || agent_addresses_changed || activity_changed {
+                if self.snapshot.subagents.is_empty() && self.activity.children.is_empty() {
+                    hash_value(&(Arc::as_ptr(&self.agent_addresses) as usize))
+                } else {
+                    self.subagents_fingerprint()
+                }
             } else {
-                self.subagents_fingerprint()
-            }
-        } else {
-            memo.last_subagents_fp
-        };
+                memo.last_subagents_fp
+            };
 
         if rebuild_all {
             memo.turns.clear();
@@ -1521,7 +1585,7 @@ impl Runtime {
                         text_copy::CopyKey::Item(id) | text_copy::CopyKey::Block(id, _) => {
                             Some(id.as_str())
                         }
-                        text_copy::CopyKey::Failure(_) => None,
+                        text_copy::CopyKey::Failure(_) | text_copy::CopyKey::SideAnswer(_) => None,
                     };
                     if let Some(id) = target_id {
                         for (index, item) in self.snapshot.items.iter().enumerate() {
@@ -1575,6 +1639,13 @@ impl Runtime {
                     }
                 }
             }
+            if prev_key.model_catalogs_version != key.model_catalogs_version {
+                for (turn_index, turn) in memo.turns.iter().enumerate() {
+                    if turn.has_coordinating {
+                        mark(&mut dirty_turns, turn_index);
+                    }
+                }
+            }
 
             dirty_turns.sort_unstable();
             dirty_turns.dedup();
@@ -1586,6 +1657,7 @@ impl Runtime {
                 memo.prose_layout_id.record(&self.prose_layout);
                 memo.prose_layout_had_continuations = has_continuations;
                 memo.agent_addresses_id.record(&self.agent_addresses);
+                memo.activity_id.record(&self.activity);
                 memo.last_subagents_fp = new_subagents_fp;
                 return TranscriptBuild {
                     descriptors: Rc::clone(&memo.descriptors),
@@ -1847,7 +1919,13 @@ impl Runtime {
         memo.prose_layout_id.record(&self.prose_layout);
         memo.prose_layout_had_continuations = has_continuations;
         memo.agent_addresses_id.record(&self.agent_addresses);
+        memo.activity_id.record(&self.activity);
 
+        key.model_catalogs_version = if memo.turns.iter().any(|turn| turn.has_coordinating) {
+            self.model_catalogs.borrow().version()
+        } else {
+            0
+        };
         memo.key = Some(key);
         self.mark_snapshot_synced();
         self.mark_cache_synced();
@@ -2013,6 +2091,7 @@ impl Runtime {
                 })
                 .unwrap_or_else(|| widget::Space::new().into()),
             RowBuild::ClosingActivity => {
+                let tasks = self.task_lines();
                 if let Some((glyph, label)) = self.closing_activity(transitioning, None) {
                     let failure = (!self.helpers_shown())
                         .then(|| self.agent_failure_control())
@@ -2023,10 +2102,21 @@ impl Runtime {
                     } else {
                         label
                     };
-                    self.closing_row(glyph, label, failure, None)
-                        .unwrap_or_else(|| widget::Space::new().into())
-                } else {
+                    if tasks.is_empty() {
+                        self.closing_row(glyph, label, failure, None)
+                    } else {
+                        self.closing_line(glyph, label, failure.is_some(), None)
+                            .map(|(glyph, words)| {
+                                let words = self.words_beside(words, &tasks);
+                                self.closing_tasks_row(glyph, words, failure, tasks)
+                            })
+                    }
+                    .unwrap_or_else(|| widget::Space::new().into())
+                } else if tasks.is_empty() {
                     widget::Space::new().into()
+                } else {
+                    let ended = TurnStateGlyph::Icon(Icon::Ended);
+                    self.closing_tasks_row(ended, String::new(), None, tasks)
                 }
             }
         }
@@ -2132,6 +2222,27 @@ mod tests {
             scans_before,
             "steady idle frames must skip Anchored::layout's full ItemBounds scan"
         );
+    }
+
+    #[test]
+    fn a_pass_that_changes_nothing_keeps_the_fast_path() {
+        fn draw(runtime: &Runtime) -> (usize, usize) {
+            let shortcuts = crate::settings::KeyboardShortcuts::default();
+            let renderer = crate::app::tests::headless_renderer();
+            let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+            let mut element = super::super::tests::view_with(runtime, &shortcuts, 720.0);
+            let mut tree = Tree::new(&element);
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let memo = runtime.transcript_memo.borrow();
+            (memo.turn_rebuilds, memo.fast_hits)
+        }
+        let (mut runtime, _handle) = frame_cost::live_runtime(&seeded_turns(8));
+        let (rebuilds, hits) = draw(&runtime);
+        let snapshot = runtime.snapshot.clone();
+        drop(runtime.prepare_transcript_cache(&snapshot));
+        assert_eq!(draw(&runtime), (rebuilds, hits + 1));
     }
 
     #[test]
@@ -3389,6 +3500,7 @@ mod tests {
                 resets,
                 true,
                 None,
+                MissingCliAction::OpenAccounts,
                 false,
                 false,
                 None,
@@ -3549,6 +3661,31 @@ mod tests {
             1,
             "replacing queued LocalPrompt must invalidate RetainedSubtree"
         );
+
+        // A held message comes to say why it waits, and nothing else moves.
+        let hold = |runtime: &Runtime, reason| {
+            super::super::super::held_first_send::Hold::for_test(runtime.session.clone(), reason)
+        };
+        let waiting = hold(&runtime, None);
+        runtime.queued.as_mut().unwrap().admission = Some(waiting);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        let before = super::transcript_subtree_retained_builds();
+        let explained = hold(&runtime, Some("This channel is taking a while to load."));
+        runtime.queued.as_mut().unwrap().admission = Some(explained);
+        {
+            let mut elem = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+            tree.diff(elem.as_widget_mut());
+            let _ = elem.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        }
+        assert_eq!(
+            super::transcript_subtree_retained_builds() - before,
+            1,
+            "a held message's new reason must invalidate RetainedSubtree"
+        );
     }
 
     #[test]
@@ -3637,5 +3774,52 @@ mod tests {
             "smooth wheel glide must mount earlier turns inside RetainedSubtree, saw: {:?}",
             after_prose.iter().take(6).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn coordinating_turn_hits_fast_path_on_second_frame_with_catalogs() {
+        let items = vec![
+            text_item("p-0", chat::Role::User, "Start neon2", 10_000),
+            tool_item(
+                "t-0",
+                "cagents agent spawn --provider agy --model gemini-4-neon-xhigh --name neon2 'check'",
+                11_000,
+            ),
+            text_item("a-0", chat::Role::Assistant, "Started.", 12_000),
+        ];
+        let (runtime, _handle) = frame_cost::live_runtime(&items);
+        let mut by_provider = std::collections::BTreeMap::new();
+        by_provider.insert(
+            crate::agent::Provider::Antigravity,
+            vec![chat::Model {
+                id: "gemini-4-neon".into(),
+                label: "Gemini 4 Neon".into(),
+                reasoning: vec!["xhigh".into()],
+            }],
+        );
+        runtime
+            .model_catalogs
+            .replace(Arc::new(super::model_picker::ModelCatalogs::new(
+                1,
+                by_provider,
+            )));
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+
+        // Frame 1 populates the coordinating turn and records catalog version 1.
+        let mut elem1 = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        let mut tree = Tree::new(&elem1);
+        let _ = elem1.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 1);
+        assert_eq!(runtime.transcript_memo.borrow().fast_hits, 0);
+
+        // Frame 2 with unchanged catalogs must hit the O(1) fast path without
+        // rebuilding the coordinating turn a second time.
+        let mut elem2 = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        tree.diff(elem2.as_widget_mut());
+        let _ = elem2.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 1);
+        assert_eq!(runtime.transcript_memo.borrow().fast_hits, 1);
     }
 }

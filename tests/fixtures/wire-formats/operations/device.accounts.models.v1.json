@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AccountModels"
+  },
+  "server": "Str",
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::AccountModels": {
+      "Struct": [
+        [
+          "accounts",
+          {
+            "Seq": {
+              "Container": "cagents::account::AccountId"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::ops::Range;
 
-use cosmic::iced::advanced::widget::{Id, operation};
+use cosmic::iced::advanced::widget::{Id, Operation, operation};
 use cosmic::iced::advanced::{Renderer as _, renderer};
 use cosmic::iced::{Border, Color, Point, Rectangle, Size, Vector};
 use cosmic::{Renderer, Theme};
@@ -117,21 +117,47 @@ pub fn enclosing(lines: &[Rectangle]) -> Option<Rectangle> {
     lines.iter().copied().reduce(|all, line| all.union(&line))
 }
 
-/// Outlines the link that has the keyboard, on each of the `lines` it is on.
+/// Highlights the link that has keyboard focus, on each of the `lines` it is
+/// on, using the soft neutral focus fill (and a neutral edge in high contrast).
 pub fn draw_focus(renderer: &mut Renderer, theme: &Theme, lines: &[Rectangle], origin: Vector) {
+    if crate::interaction::pointer_pressed_last() {
+        return;
+    }
+    let hc = theme.cosmic().is_high_contrast;
     for line in lines {
         renderer.fill_quad(
             renderer::Quad {
                 bounds: (*line + origin).expand(design::BORDER_WIDTH),
                 border: Border {
-                    color: design::accent_color(theme),
-                    width: design::BORDER_WIDTH,
+                    color: if hc {
+                        design::focus_edge(theme)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if hc { design::BORDER_WIDTH } else { 0.0 },
                     radius: design::RADIUS_XS.into(),
                 },
                 ..Default::default()
             },
-            Color::TRANSPARENT,
+            design::focus_fill(theme),
         );
+    }
+}
+
+/// Handed to an operation by the link that has the keyboard, under its
+/// identity and right after it reports itself as a control.
+pub(crate) struct FocusedLink;
+
+/// Reports the link `id` to `operation` as a control in `bounds`.
+pub fn operate(
+    operation: &mut dyn Operation,
+    id: &Id,
+    bounds: Rectangle,
+    mut focus: StopFocus<'_>,
+) {
+    operation.focusable(Some(id), bounds, &mut focus);
+    if operation::Focusable::is_focused(&focus) {
+        operation.custom(Some(id), bounds, &mut FocusedLink);
     }
 }
 

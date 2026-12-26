@@ -384,6 +384,37 @@ fn ended_actor_collection_removes_only_unnamed_verified_retirements() {
         .map(|(_, _, actor)| receipts(actor))
         .collect::<Vec<_>>();
 
+    // An archive this version can't decode may name any of them, and a receipt
+    // can hold the last copy of a transcript or of input never sent.
+    use std::os::unix::fs::PermissionsExt;
+    let undecodable = evidence.join("daemon-upgrade.abandoned.json");
+    fs::write(&undecodable, r#"{"version":65535}"#).unwrap();
+    fs::set_permissions(&undecodable, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut pass = retained_actor::EndedActorCollection::default();
+    for _pass in 0..3 {
+        assert_eq!(
+            retained_actor::collect_ended_actors(&host, &model, &mut pass).unwrap(),
+            0
+        );
+    }
+    let census = || {
+        registry
+            .lock()
+            .unwrap()
+            .native_actor_ownerships_in(None, 16, crate::host::model::ActorCensus::Every)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(census(), actors.len(), "every actor's row stays");
+    for ((instance, ending, actor), before) in actors.iter().zip(&before) {
+        assert_eq!(
+            &receipts(actor),
+            before,
+            "{ending:?} actor {instance}: receipts stay"
+        );
+    }
+    fs::remove_file(&undecodable).unwrap();
+
     let mut pass = retained_actor::EndedActorCollection::default();
     assert_eq!(
         retained_actor::collect_ended_actors(&host, &model, &mut pass).unwrap(),

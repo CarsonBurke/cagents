@@ -75,30 +75,55 @@ impl Roots {
         Self::with_temporary_directory(runtime, std::env::temp_dir())
     }
 
-    fn with_temporary_directory(runtime: &Path, temporary_directory: PathBuf) -> Self {
-        let temporary = vec![temporary_directory];
-        #[cfg(target_os = "macos")]
-        let temporary = {
-            let mut roots = temporary;
-            for system_root in [DARWIN_SHORT_TEMP, DARWIN_LEGACY_TEMP] {
-                let root = PathBuf::from(system_root);
-                if !roots.contains(&root) {
-                    roots.push(root);
-                }
-            }
-            roots
-        };
+    /// Allocates in the process's temporary directory, falling back on Darwin
+    /// to `/private/var/tmp` or `/var/tmp` when `TMPDIR` exceeds the Unix
+    /// socket address limit.
+    pub(crate) fn in_temporary_directory() -> Self {
+        Self::in_temporary_directory_at(std::env::temp_dir())
+    }
 
+    fn in_temporary_directory_at(temporary_directory: PathBuf) -> Self {
+        let temporary = Self::temporary_roots(temporary_directory);
+        let id = crate::model::TerminalId::new();
+        let current = temporary
+            .iter()
+            .find(|root| Self::root_fits(root, id))
+            .unwrap_or(&temporary[0])
+            .clone();
+        Self { current, temporary }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn temporary_roots(temporary_directory: PathBuf) -> Vec<PathBuf> {
+        vec![temporary_directory]
+    }
+
+    #[cfg(target_os = "macos")]
+    fn temporary_roots(temporary_directory: PathBuf) -> Vec<PathBuf> {
+        let mut roots = vec![temporary_directory];
+        for system_root in [DARWIN_SHORT_TEMP, DARWIN_LEGACY_TEMP] {
+            let root = PathBuf::from(system_root);
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        roots
+    }
+
+    fn root_fits(root: &Path, id: crate::model::TerminalId) -> bool {
+        root.is_absolute() && owned_listener_path_fits(&Self::endpoint(root, id))
+    }
+
+    fn with_temporary_directory(runtime: &Path, temporary_directory: PathBuf) -> Self {
+        let temporary = Self::temporary_roots(temporary_directory);
         let runtime_root = runtime.join("codex");
         let id = crate::model::TerminalId::new();
-        let fits =
-            |root: &Path| root.is_absolute() && owned_listener_path_fits(&Self::endpoint(root, id));
-        let current = if fits(&runtime_root) {
+        let current = if Self::root_fits(&runtime_root, id) {
             runtime_root
         } else {
             let fallback = temporary
                 .iter()
-                .find(|root| fits(root))
+                .find(|root| Self::root_fits(root, id))
                 .unwrap_or(&temporary[0]);
             tracing::warn!(
                 runtime = %runtime.display(),
@@ -112,6 +137,7 @@ impl Roots {
 
     /// Allocates everything at `root`, as releases before #2436 did. Tests
     /// that model no runtime directory use it.
+    #[cfg(test)]
     pub(crate) fn at(root: PathBuf) -> Self {
         Self {
             current: root.clone(),
@@ -614,6 +640,10 @@ mod tests {
         assert!(restarted.allocates(session.id, endpoint));
         let relative = Roots::with_temporary_directory(&runtime, "temp".into());
         assert_eq!(relative.current, Path::new(DARWIN_SHORT_TEMP));
+        let temp_only = Roots::in_temporary_directory_at(temp);
+        assert_eq!(temp_only.current, Path::new(DARWIN_SHORT_TEMP));
+        let short_temp = Roots::in_temporary_directory_at("/tmp".into());
+        assert_eq!(short_temp.current, Path::new("/tmp"));
 
         let mut legacy = codex(&[], Some("thread"));
         let socket = Roots::endpoint(Path::new(DARWIN_LEGACY_TEMP), legacy.id);

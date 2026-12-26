@@ -70,6 +70,18 @@ class DecisionSheetRoomTest {
     }
 
     @Test
+    fun aRequestTooLongForTheSheetKeepsNearlyHalfOfIt() {
+        // A small phone with large text, where three answers would leave a plan one line.
+        val small = roomFor(616.dp, 360.dp, titleBar, statusBar, 640.dp)
+        assertEquals(Fit.Stacked, small.fit)
+        assertEquals(REQUEST_IN_VIEW, small.keep(noting = false))
+        assertTrue(small.keep(noting = false, crowded = true) > small.limit * 0.4f)
+        // The answers keep their own share, and a note its room.
+        assertTrue(small.keep(noting = false, crowded = true) < small.limit / 2)
+        assertEquals(small.keep(noting = true), small.keep(noting = true, crowded = true))
+    }
+
+    @Test
     fun theAnswersLeaveTheRequestItsShareButStayReachable() {
         // A header and the request's share come first.
         assertEquals(1000 - 120 - 250, answersRoom(most = 1000, header = 120, keep = 250))

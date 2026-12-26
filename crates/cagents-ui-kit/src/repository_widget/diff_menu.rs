@@ -40,8 +40,11 @@ pub fn copy_entries(
 }
 
 /// The menu of `groups` of entries, each choice sent as `on_command` has it.
+/// Space and Delete are shown only while there is a `selection` for them to
+/// stage or revert.
 pub fn text_menu<M: Clone + 'static>(
     groups: Vec<Vec<Entry>>,
+    selection: bool,
     on_command: &dyn Fn(DiffTextCommand) -> M,
 ) -> Vec<menu::Tree<M>> {
     let mut items = Vec::new();
@@ -72,13 +75,17 @@ pub fn text_menu<M: Clone + 'static>(
         let modifiers = Vec::new();
         (KeyBind { modifiers, key }, Choice(command, on_command))
     };
-    let keys = HashMap::from([
-        alone(Key::Character(" ".into()), DiffTextCommand::StageLines),
-        alone(Key::Named(Named::Delete), DiffTextCommand::RevertLines),
+    let mut keys = HashMap::from([
         chord("c", DiffTextCommand::Copy),
         chord("a", DiffTextCommand::SelectAll),
         chord("f", DiffTextCommand::Find),
     ]);
+    if selection {
+        keys.extend([
+            alone(Key::Character(" ".into()), DiffTextCommand::StageLines),
+            alone(Key::Named(Named::Delete), DiffTextCommand::RevertLines),
+        ]);
+    }
     let mut trees = menu::items(&keys, items);
     for (index, label, refusal) in refused {
         trees[index] = refused_entry(label, refusal, None);

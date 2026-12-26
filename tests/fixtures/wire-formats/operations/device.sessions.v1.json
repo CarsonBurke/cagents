@@ -1,0 +1,444 @@
+{
+  "client": {
+    "Container": "cagents::device_trust::directory::Sessions"
+  },
+  "server": {
+    "Container": "cagents::device_trust::directory::SessionsReply"
+  },
+  "containers": {
+    "cagents::device_trust::RelayState": {
+      "Enum": [
+        [
+          "Connecting",
+          "Unit"
+        ],
+        [
+          "Connected",
+          "Unit"
+        ],
+        [
+          "BackingOff",
+          {
+            "Struct": [
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "NeedsUpdate",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_trust::RelayedMail": {
+      "Struct": [
+        [
+          "lineage",
+          "Bytes"
+        ],
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "sender_lineage",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "sender_title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reply_to",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "body",
+          "Str"
+        ],
+        [
+          "waiting_ms",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::DeviceSessions": {
+      "Struct": [
+        [
+          "device",
+          "Str"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::device_trust::RelayState"
+          }
+        ],
+        [
+          "rows",
+          {
+            "Seq": {
+              "Container": "cagents::device_trust::directory::ElsewhereRow"
+            }
+          }
+        ],
+        [
+          "left_out",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::DirectoryRow": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "lineage",
+          "Bytes"
+        ],
+        [
+          "agent",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "run",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "name",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "provider",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "project",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "terminal",
+          "Bool"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::device_trust::directory::RowState"
+          }
+        ],
+        [
+          "owner",
+          {
+            "Container": "cagents::device_trust::directory::RowOwner"
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::ElsewhereRow": {
+      "Struct": [
+        [
+          "row",
+          {
+            "Container": "cagents::device_trust::directory::DirectoryRow"
+          }
+        ],
+        [
+          "yours",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::RelayDirectory": {
+      "Struct": [
+        [
+          "digest",
+          {
+            "Tuple": [
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8",
+              "U8"
+            ]
+          }
+        ],
+        [
+          "rows",
+          {
+            "Seq": {
+              "Container": "cagents::device_trust::directory::DirectoryRow"
+            }
+          }
+        ],
+        [
+          "left_out",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::RelayNews": {
+      "Struct": [
+        [
+          "mail",
+          {
+            "Seq": {
+              "Container": "cagents::device_trust::RelayedMail"
+            }
+          }
+        ],
+        [
+          "directory",
+          {
+            "Option": {
+              "Container": "cagents::device_trust::directory::RelayDirectory"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::RelayWatch": {
+      "Struct": [
+        [
+          "refused",
+          {
+            "Seq": "Bytes"
+          }
+        ],
+        [
+          "seen",
+          {
+            "Option": {
+              "Tuple": [
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8",
+                "U8"
+              ]
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::RowOwner": {
+      "Enum": [
+        [
+          "Person",
+          "Unit"
+        ],
+        [
+          "Yours",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Other",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::RowState": {
+      "Enum": [
+        [
+          "Unknown",
+          "Unit"
+        ],
+        [
+          "Idle",
+          "Unit"
+        ],
+        [
+          "Working",
+          "Unit"
+        ],
+        [
+          "Waiting",
+          "Unit"
+        ],
+        [
+          "Approval",
+          "Unit"
+        ],
+        [
+          "Question",
+          "Unit"
+        ],
+        [
+          "Plan",
+          "Unit"
+        ],
+        [
+          "Background",
+          "Unit"
+        ],
+        [
+          "LeftRunning",
+          "Unit"
+        ],
+        [
+          "Scheduled",
+          "Unit"
+        ],
+        [
+          "Starting",
+          "Unit"
+        ],
+        [
+          "Stopping",
+          "Unit"
+        ],
+        [
+          "Limited",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "Crashed",
+          "Unit"
+        ],
+        [
+          "CutOff",
+          "Unit"
+        ],
+        [
+          "Exited",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::Sessions": {
+      "Enum": [
+        [
+          "Watch",
+          {
+            "Newtype": {
+              "Container": "cagents::device_trust::directory::RelayWatch"
+            }
+          }
+        ],
+        [
+          "Elsewhere",
+          {
+            "Struct": [
+              [
+                "authority",
+                {
+                  "Option": "Str"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::device_trust::directory::SessionsReply": {
+      "Enum": [
+        [
+          "News",
+          {
+            "Newtype": {
+              "Container": "cagents::device_trust::directory::RelayNews"
+            }
+          }
+        ],
+        [
+          "Elsewhere",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::device_trust::directory::DeviceSessions"
+              }
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

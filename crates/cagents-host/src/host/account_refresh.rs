@@ -162,10 +162,13 @@ fn admits_refresh(host: &SharedHost) -> bool {
             .is_ok_and(|active| active.is_empty())
 }
 
+/// Whether agents run here, or a conversation waits for an account with usage
+/// left, which can have no process meanwhile.
 fn hosting_agents(host: &SharedHost) -> bool {
     agent_execution::live_sessions(host)
         .into_iter()
         .any(|session| session.provider.is_some())
+        || agent_execution::continuation::waits_for_usage(host)
 }
 
 /// The accounts routing compares. New work leaves the reader's default once

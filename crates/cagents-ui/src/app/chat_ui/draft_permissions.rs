@@ -372,6 +372,9 @@ pub(super) const CHOOSE_PERMISSION_MODE: &str = "Choose this chat's permissions 
 /// provider has yet to confirm a permission mode chosen in it.
 pub(super) const PERMISSION_BLOCKER: &str =
     "Wait for the permission change to finish, then switch again.";
+/// The same where the change waits for the turn that runs.
+pub(super) const PERMISSION_TURN_BLOCKER: &str =
+    "Wait for this turn to end, so the new permissions apply, then switch again.";
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.

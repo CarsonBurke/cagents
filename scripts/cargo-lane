@@ -2,7 +2,7 @@
 """Run a lane's Cargo command through scripts/cargo-gate, holding the
 workspace's crates to the rule main's build check applies: no warnings.
 
-Usage: scripts/cargo-lane [--allow-warnings] [--gate PATH] [--then COMMAND] SUBCOMMAND [CARGO ARGS...] [-- HARNESS ARGS...]
+Usage: scripts/cargo-lane [--allow-warnings] [--in-order] [--gate PATH] [--then COMMAND] SUBCOMMAND [CARGO ARGS...] [-- HARNESS ARGS...]
 
 Cargo's messages are read as JSON, which the gate relays from the build host
 unchanged, so nothing about what compiles where, or what is fresh, differs
@@ -32,11 +32,16 @@ rule once the first has passed. Both wait once, for one build slot. Test targets
 turn on their dev-dependencies' features for everything in their build, so a
 lane that checks them ends with its libraries and executables alone, as they ship.
 
+Cargo names the test program it starts, and one that failed, on standard error, which
+can overtake what a program printed. With --in-order both go to standard output, in the
+order they were printed, for a log that is read later.
+
 Environment:
   CAGENTS_VENDORED_WARNINGS=1  Show the vendored crates' warnings too
 """
 import os
 from pathlib import Path
+import select
 import shlex
 import signal
 import subprocess
@@ -86,7 +91,24 @@ def plural(count, noun):
     return f"{count} {noun}{'s' * (count != 1)}"
 
 
-def run(command, warnings, show_vendored, tests=None):
+def printed(process):
+    """The lines that PROCESS prints until it ends. What a test left running may keep its output open."""
+    output, line, ended = process.stdout.fileno(), b"", False
+    while True:
+        if select.select([output], [], [], 0 if ended else 1)[0]:
+            if not (read := os.read(output, 1 << 16)):
+                break
+            *lines, line = (line + read).split(b"\n")
+            yield from (one + b"\n" for one in lines)
+        elif ended:
+            break
+        else:
+            ended = process.poll() is not None
+    if line:
+        yield line
+
+
+def run(command, warnings, show_vendored, tests=None, in_order=False):
     """Runs the gate, relaying its output and counting TESTS in it; returns its exit status. Without
     WARNINGS to read from it, the output goes straight out."""
     started = []
@@ -105,16 +127,18 @@ def run(command, warnings, show_vendored, tests=None):
     # The last command may have passed before a signal could stop it.
     if cancelled:
         raise SystemExit(128 + cancelled[0])
-    process = subprocess.Popen(command, stdout=subprocess.PIPE if warnings else None)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE if warnings else None,
+                               stderr=subprocess.STDOUT if warnings and in_order else None)
     started.append(process)
     if not warnings:
         status = process.wait()
         return 128 - status if status < 0 else status
     # Cargo's standard error, with its progress and its own errors, passes
-    # straight through; its standard output carries the messages, and any
-    # line that is not one, such as a test's, goes out byte for byte.
+    # straight through unless its place among the rest matters; its standard output
+    # carries the messages, and any line that is not one, such as a test's, goes out
+    # byte for byte.
     with process:
-        for line in process.stdout:
+        for line in printed(process):
             kind, text = warnings.read(line)
             if kind == cargo_warnings.OUTPUT:
                 sys.stdout.buffer.write(text)
@@ -129,7 +153,7 @@ def run(command, warnings, show_vendored, tests=None):
     return 128 - status if status < 0 else status
 
 
-def lane(gate, arguments, allow_warnings):
+def lane(gate, arguments, allow_warnings, in_order):
     """Runs one Cargo command by the lane's rule; returns the exit status it ends with."""
     gate = [gate, arguments[0]]
     formats, rest = split_format(arguments[1:])
@@ -155,7 +179,7 @@ def lane(gate, arguments, allow_warnings):
     warnings = cargo_warnings.Warnings(packages)
     show_vendored = os.environ.get("CAGENTS_VENDORED_WARNINGS") == "1"
     tests = cargo_tests.Count() if arguments[0] in ("test", "t") else None
-    status = run(command, warnings, show_vendored, tests)
+    status = run(command, warnings, show_vendored, tests, in_order)
     if warnings.vendored and not show_vendored:
         print(f"{PROGRAM}: {plural(len(warnings.vendored), 'warning')} from vendored crates not shown "
               "(CAGENTS_VENDORED_WARNINGS=1 shows them)", file=sys.stderr)
@@ -179,10 +203,12 @@ def main(arguments):
         print(__doc__, end="")
         return 0
     given = arguments
-    allow_warnings, gate, then = False, None, None
-    while arguments[:1] in (["--allow-warnings"], ["--gate"], ["--then"]):
+    allow_warnings, in_order, gate, then = False, False, None, None
+    while arguments[:1] in (["--allow-warnings"], ["--in-order"], ["--gate"], ["--then"]):
         if arguments[0] == "--allow-warnings":
             allow_warnings, arguments = True, arguments[1:]
+        elif arguments[0] == "--in-order":
+            in_order, arguments = True, arguments[1:]
         elif len(arguments) < 2:
             arguments = []
         elif arguments[0] == "--gate":
@@ -197,9 +223,9 @@ def main(arguments):
         # Again, but within the slot, where naming the gate runs both at once.
         os.execv(own, [own, "exec", "--hold", str(HERE / PROGRAM), "--gate", own, *given])
     gate = gate or own
-    status = lane(gate, arguments, allow_warnings)
+    status = lane(gate, arguments, allow_warnings, in_order)
     if status == 0 and then:
-        status = lane(gate, then, allow_warnings)
+        status = lane(gate, then, allow_warnings, in_order)
     return status
 
 

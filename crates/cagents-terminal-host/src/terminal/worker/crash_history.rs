@@ -9,8 +9,6 @@
 //! renderer publishes a fresh baseline after each interval of output, so the
 //! ring only has to hold the output since the last one.
 
-mod boundary;
-
 use std::{
     fs::File,
     io::{self, Read},
@@ -22,24 +20,23 @@ use std::{
     },
 };
 
-use ghostty_vt::{Terminal, screen::Screen};
+use ghostty_vt::Terminal;
 use portable_pty::PtySize;
 
-use super::{PtyMessage, TerminalSize, carry};
-use boundary::Boundary;
+use super::{PtyMessage, TerminalSize, carry, transcript::Printed};
 
 /// PTY output since the current baseline.
 const RING: usize = 1 << 20;
-/// Large enough for a carried screen. A checkpoint uses only
-/// `CHECKPOINT_BUDGET` of it, so its pages are touched only after a planned
-/// carry.
+/// Large enough for a carried screen. A checkpoint rarely uses much more than
+/// `CHECKPOINT_SCROLLBACK` of it, so most of its pages are touched only after
+/// a planned carry.
 const BASELINE: usize = 1 << 20;
 const MAX_CHANGES: usize = 512;
 /// The newest scrollback a checkpoint keeps, and how much parsed output
 /// earns another one. Formatting runs about seven times slower per byte than
 /// parsing, so a 128 KiB screen every 512 KiB costs under a quarter of the
 /// parse work, about 4 ms on fw16 at a time when no output is waiting.
-const CHECKPOINT_BUDGET: usize = 128 << 10;
+const CHECKPOINT_SCROLLBACK: usize = 128 << 10;
 const CHECKPOINT_INTERVAL: usize = 512 << 10;
 /// A checkpoint taken while the reader is further ahead than this could not
 /// last until the next one before the ring overwrote its start.
@@ -153,17 +150,9 @@ impl History {
             OwnedFd::from_raw_fd(fd)
         };
         let file = File::from(fd);
-        file.set_len(size_of::<Mapping>() as u64)?;
+        file.set_len(expected_file_len()?)?;
         let history = Self::map(file)?;
-        history.reset(
-            TerminalSize {
-                columns: size.cols.max(1),
-                rows: size.rows.max(1),
-                cell_width_px: u32::from((size.pixel_width / size.cols.max(1)).max(1)),
-                cell_height_px: u32::from((size.pixel_height / size.rows.max(1)).max(1)),
-            },
-            &[],
-        );
+        history.reset(initial_terminal_size(size), &[]);
         // SAFETY: the fd is live. Seal the size before lending it to a peer.
         if unsafe { libc::fcntl(history.file.as_raw_fd(), libc::F_ADD_SEALS, size_seals()) } < 0 {
             return Err(io::Error::last_os_error());
@@ -171,7 +160,65 @@ impl History {
         Ok(history)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(super) fn create(size: PtySize) -> io::Result<Self> {
+        use std::{
+            collections::hash_map::RandomState, ffi::CString, hash::BuildHasher, os::fd::FromRawFd,
+            sync::atomic::AtomicU64,
+        };
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id() & 0xFFFFF;
+        let mut fd = None;
+        for attempt in 0..64_u64 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let nonce = RandomState::new().hash_one((pid, seq, attempt));
+            // macOS PSHMNAMLEN is 31 bytes; "/cgh" + 5 hex + 16 hex is 25 bytes.
+            let name = CString::new(format!("/cgh{pid:05x}{nonce:016x}"))
+                .expect("hex shm name contains no interior NUL");
+            // SAFETY: `name` is a valid NUL-terminated string. `shm_open` is
+            // variadic on macOS and C promotes `mode_t` (u16) to `c_uint`.
+            let raw = unsafe {
+                libc::shm_open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw >= 0 {
+                // SAFETY: `raw` is a newly created file descriptor we own.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+                // Unlink immediately so the RAM-backed object is reclaimed as
+                // soon as the holder and adopting daemons close their fds.
+                // SAFETY: `name` is the valid NUL-terminated name just created.
+                let _ = unsafe { libc::shm_unlink(name.as_ptr()) };
+                fd = Some(owned);
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(error);
+            }
+        }
+        let fd = fd.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a unique POSIX shared memory name",
+            )
+        })?;
+        // SAFETY: `fd` is a live descriptor we own; mark it close-on-exec
+        // before it can cross any child spawn.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from(fd);
+        file.set_len(expected_file_len()?)?;
+        let history = Self::map(file)?;
+        history.reset(initial_terminal_size(size), &[]);
+        Ok(history)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn create(_size: PtySize) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -185,8 +232,10 @@ impl History {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
+        #[cfg(target_os = "macos")]
+        verify_posix_shm(&fd)?;
         let file = File::from(fd);
-        if file.metadata()?.len() != size_of::<Mapping>() as u64 {
+        if file.metadata()?.len() != expected_file_len()? {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Self::map(file)
@@ -452,7 +501,6 @@ impl History {
     fn replay(
         &self,
         terminal: &mut Terminal<'_>,
-        boundary: &mut Boundary,
     ) -> Result<(usize, TerminalSize, Vec<u8>), String> {
         let written = self.available().ok_or("terminal history is unavailable")?;
         let parsed = self.header().parsed.load(Ordering::Acquire);
@@ -495,11 +543,9 @@ impl History {
         };
         resize(terminal, size)?;
         terminal.vt_write(screen);
-        *boundary = Boundary::default();
-        let mut write = |terminal: &mut Terminal<'_>, from, to| {
+        let write = |terminal: &mut Terminal<'_>, from, to| {
             for bytes in self.ring_slices(from, to) {
                 terminal.vt_write(bytes);
-                boundary.advance(bytes);
             }
         };
         let mut from = origin;
@@ -528,17 +574,94 @@ impl Drop for History {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn initial_terminal_size(size: PtySize) -> TerminalSize {
+    TerminalSize {
+        columns: size.cols.max(1),
+        rows: size.rows.max(1),
+        cell_width_px: u32::from((size.pixel_width / size.cols.max(1)).max(1)),
+        cell_height_px: u32::from((size.pixel_height / size.rows.max(1)).max(1)),
+    }
+}
+
+fn expected_file_len() -> io::Result<u64> {
+    let size = size_of::<Mapping>();
+    #[cfg(target_os = "macos")]
+    {
+        // XNU rounds POSIX shared memory objects up to the system page size
+        // during ftruncate and fixes their size afterwards.
+        // SAFETY: sysconf(_SC_PAGESIZE) takes no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page)
+            .ok()
+            .filter(|&page| page > 0)
+            .ok_or_else(|| io::Error::other("invalid system page size"))?;
+        let rounded = size
+            .checked_next_multiple_of(page)
+            .ok_or_else(|| io::Error::other("terminal history mapping size overflow"))?;
+        u64::try_from(rounded)
+            .map_err(|_| io::Error::other("terminal history mapping size overflow"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        u64::try_from(size).map_err(|_| io::Error::other("terminal history mapping size overflow"))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_posix_shm(fd: &OwnedFd) -> io::Result<()> {
+    // `PROC_PIDFDPSHMINFO` (5) and `PROX_FDTYPE_PSHM` (3) from `<sys/proc_info.h>`.
+    // XNU rejects non-`DTYPE_PSXSHM` descriptors with `EBADF` (`written == 0`);
+    // a sized POSIX shared memory object cannot be resized after `ftruncate`.
+    const PROC_PIDFDPSHMINFO: libc::c_int = 5;
+
+    #[repr(C)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: i64,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    struct PshmFdInfo {
+        pfi: ProcFileInfo,
+        // `struct pshm_info` is 1168 bytes (`vinfo_stat` + `u64` + `MAXPATHLEN`);
+        // leave ample room for the kernel struct while validating `pfi.fi_type`.
+        rest: [u8; 4096],
+    }
+
+    // SAFETY: all-zero bytes are valid for this plain C buffer.
+    let mut info: PshmFdInfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(size_of::<PshmFdInfo>()).expect("buffer fits c_int");
+    // SAFETY: `info` is writable for `size` bytes and `fd` is live.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            std::process::id() as libc::c_int,
+            fd.as_raw_fd(),
+            PROC_PIDFDPSHMINFO,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written < size_of::<ProcFileInfo>() as libc::c_int
+        || info.pfi.fi_type != libc::PROX_FDTYPE_PSHM
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn size_seals() -> libc::c_int {
     libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL
 }
 
-/// The renderer's side of a history: what it has parsed, and when the parser
-/// next reaches a point a checkpoint can start from.
+/// The renderer's side of a history: what it has parsed.
 pub(super) struct Recorder {
     history: Arc<History>,
     offset: usize,
-    boundary: Boundary,
     /// A failed checkpoint waits for this offset before formatting again.
     retry_at: usize,
 }
@@ -549,7 +672,6 @@ impl Recorder {
         Self {
             history,
             offset,
-            boundary: Boundary::default(),
             retry_at: 0,
         }
     }
@@ -559,13 +681,11 @@ impl Recorder {
         history: Arc<History>,
         terminal: &mut Terminal<'_>,
     ) -> Result<(Self, TerminalSize, Vec<u8>), String> {
-        let mut boundary = Boundary::default();
-        let (offset, size, unread) = history.replay(terminal, &mut boundary)?;
+        let (offset, size, unread) = history.replay(terminal)?;
         Ok((
             Self {
                 history,
                 offset,
-                boundary,
                 retry_at: 0,
             },
             size,
@@ -577,10 +697,22 @@ impl Recorder {
         &self.history
     }
 
+    /// What the terminal printed before this, as far back as the ring goes.
+    /// Called only before the reader starts.
+    pub(super) fn printed(&self) -> Printed {
+        let from = self.history.written().saturating_sub(RING);
+        Printed {
+            bytes: self
+                .history
+                .ring_slices(from.min(self.offset), self.offset)
+                .concat(),
+            cut: from > 0,
+        }
+    }
+
     /// Note that the parser has consumed `bytes`.
     pub(super) fn parsed(&mut self, bytes: &[u8]) {
         self.offset += bytes.len();
-        self.boundary.advance(bytes);
         self.history
             .header()
             .parsed
@@ -607,28 +739,70 @@ impl Recorder {
         self.history.invalidate();
     }
 
-    /// Publish a new baseline once enough output has passed since the last
-    /// one, or once something invalidated it. Waits for the parser to be
-    /// idle on the primary screen: formatting the alternate screen would
-    /// leave it, and no format can resume a sequence midway. The format
-    /// places the cursor, which would drop a wrap pending at the last column.
-    pub(super) fn checkpoint(&mut self, terminal: &mut Terminal<'_>, size: TerminalSize) {
+    fn can_checkpoint(terminal: &Terminal<'_>, size: TerminalSize) -> bool {
+        matches!(terminal.at_ground(), Ok(true))
+            && !terminal.has_failed_resize()
+            && terminal.cols().ok() == Some(size.columns)
+            && terminal.rows().ok() == Some(size.rows)
+    }
+
+    /// Publish a fresh baseline right before `CommitAdoption` folds
+    /// `detached_len` bytes into the ring, bypassing `CHECKPOINT_INTERVAL`
+    /// and `CHECKPOINT_MAX_LAG` while keeping the emulator safety guards.
+    pub(super) fn checkpoint_for_adoption(
+        &mut self,
+        terminal: &Terminal<'_>,
+        size: TerminalSize,
+        detached_len: usize,
+    ) {
         let history = &*self.history;
         let invalid = history.header().invalid.load(Ordering::Acquire);
-        if self.offset < self.retry_at
-            || (!invalid && self.offset.saturating_sub(history.origin()) < CHECKPOINT_INTERVAL)
+        let origin = history.origin();
+        let would_overflow = self.offset > origin
+            && history
+                .written()
+                .saturating_sub(origin)
+                .saturating_add(detached_len)
+                > RING;
+        if (!invalid && !would_overflow) || !Self::can_checkpoint(terminal, size) {
+            return;
+        }
+        match carry::checkpoint(terminal, CHECKPOINT_SCROLLBACK, BASELINE) {
+            Ok(screen) => {
+                history.publish(self.offset, size, &screen);
+                self.retry_at = 0;
+            }
+            Err(error) => {
+                tracing::debug!(%error, "adoption terminal history checkpoint was skipped");
+                self.retry_at = self.offset + CHECKPOINT_INTERVAL;
+            }
+        }
+    }
+
+    /// Publish a new baseline once enough output has passed since the last
+    /// one, once the changes to replay on it fill half their table, or once
+    /// something invalidated it. Waits for the parser to be between
+    /// sequences, when a replay has nothing to resume.
+    pub(super) fn checkpoint(&mut self, terminal: &Terminal<'_>, size: TerminalSize) {
+        let history = &*self.history;
+        let due = history.header().invalid.load(Ordering::Acquire)
+            || self.offset.saturating_sub(history.origin()) >= CHECKPOINT_INTERVAL
+            || history.changes(history.current()).load(Ordering::Relaxed) >= MAX_CHANGES / 2;
+        if !due
+            || self.offset < self.retry_at
             || history.written().saturating_sub(self.offset) > CHECKPOINT_MAX_LAG
-            || !self.boundary.idle()
-            || !matches!(terminal.active_screen(), Ok(Screen::Primary))
-            || terminal.has_failed_resize()
-            || terminal.cols().ok() != Some(size.columns)
-            || terminal.rows().ok() != Some(size.rows)
-            || terminal.cursor_x().is_ok_and(|x| x + 1 >= size.columns)
+            || !Self::can_checkpoint(terminal, size)
         {
             return;
         }
-        match carry::screen(terminal, CHECKPOINT_BUDGET) {
-            Ok(screen) => history.publish(self.offset, size, &screen),
+        let started = std::time::Instant::now();
+        match carry::checkpoint(terminal, CHECKPOINT_SCROLLBACK, BASELINE) {
+            Ok(screen) => {
+                history.publish(self.offset, size, &screen);
+                let elapsed_us = started.elapsed().as_micros();
+                let bytes = screen.len();
+                tracing::debug!(elapsed_us, bytes, "terminal history checkpoint was taken");
+            }
             Err(error) => {
                 tracing::debug!(%error, "terminal history checkpoint was skipped");
                 self.retry_at = self.offset + CHECKPOINT_INTERVAL;
@@ -637,5 +811,5 @@ impl Recorder {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;

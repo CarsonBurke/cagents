@@ -3056,5 +3056,30 @@ fn a_pane_switched_between_chat_and_terminal_keeps_its_channels_name() {
         switch(vec![agent.clone()], vec![joining.clone(), agent]),
         ""
     );
+    let mut console = live_source_pane();
+    let CardKind::Terminal(session) = &mut console.kind else {
+        unreachable!()
+    };
+    session.launch.program = "cagents".into();
+    session.launch.arguments = vec![
+        "agent".into(),
+        "console".into(),
+        crate::model::AgentId::new().to_string(),
+    ];
+    session.continuity = crate::model::TerminalContinuity::RelaunchAvailable {
+        recipe: session.launch.clone(),
+        last_exit: None,
+    };
+    assert_eq!(
+        switch(
+            vec![console.clone()],
+            vec![console.clone(), joining.clone()]
+        ),
+        "Fix the parser"
+    );
+    assert_eq!(
+        switch(vec![console.clone()], vec![joining.clone(), console]),
+        ""
+    );
     assert_eq!(switch(vec![terminal.clone()], vec![terminal, joining]), "");
 }

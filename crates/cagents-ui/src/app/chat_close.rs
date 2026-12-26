@@ -9,9 +9,11 @@
 //! that message, which nothing brings back, so those questions are always
 //! asked and open on their dismissal: one whose message is still on its way,
 //! and one whose message couldn't start and is kept unsent in the composer.
-//! Switching a chat to its terminal stops it too, so that asks here as well.
+//! Switching a chat to its terminal stops it too, and so does switching an
+//! agent's terminal to chat, so those ask here as well.
 
 use super::*;
+use crate::{agent::Provider, chat};
 
 const CANCEL: &str = "dialog.chat-close.cancel";
 const CONFIRM: &str = "dialog.chat-close.confirm";
@@ -55,6 +57,14 @@ impl Cagents {
             .chat_close_confirm
             .as_ref()
             .map(|intent| intent.card)
+    }
+
+    /// What the open question asks, of which a close can ask several in turn.
+    pub(super) fn chat_close_asks(&self) -> Option<dialog_ui::Question> {
+        self.dialogs
+            .chat_close_confirm
+            .as_ref()
+            .map(|intent| intent.question)
     }
 
     /// A close the reader asked for, from anywhere a chat pane can be closed.
@@ -109,26 +119,13 @@ impl Cagents {
         if let Some(session) = self.blocked_draft_discard(card) {
             return Some((dialog_ui::Question::DiscardUnsentMessage, session));
         }
-        let Some((session, _)) = self.chat_working_session(card) else {
-            return self.attachments_to_discard(card);
-        };
+        let (session, _) = self.chat_working_session(card)?;
         if self.chat_first_message_on_its_way(card).is_some() {
             Some((dialog_ui::Question::StopSendingFirstMessage, session))
         } else {
             self.asks(QUESTION)
                 .then_some((dialog_ui::Question::StopWorkingChat, session))
-                .or_else(|| self.attachments_to_discard(card))
         }
-    }
-
-    /// The question about attachments the chat's computer didn't receive, for
-    /// a close nothing else asks about. Any other question mentions them.
-    fn attachments_to_discard(&self, card: CardId) -> Option<(dialog_ui::Question, TerminalId)> {
-        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
-            return None;
-        };
-        (!self.chat_close_owned(card) && self.close_loses_attachments(card))
-            .then_some((dialog_ui::Question::DiscardUnsentAttachments, session.id))
     }
 
     pub(super) fn ask_before_chat_close(&mut self, card: CardId) -> Option<Task<Message>> {
@@ -156,8 +153,15 @@ impl Cagents {
     /// daemon hands to its own terminal goes on there; without the daemon it
     /// ends like any other.
     fn chat_switch_would_end(&self, card: CardId) -> Option<TerminalId> {
-        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
-            return None;
+        let session = match &self.card_state(card)?.kind {
+            CardKind::Chat(session) => session,
+            CardKind::Terminal(terminal) => {
+                return self
+                    .terminal_switch_would_end(card)
+                    .is_some()
+                    .then_some(terminal.id);
+            }
+            _ => return None,
         };
         let runtime = match self.cards.get(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
@@ -171,6 +175,26 @@ impl Cagents {
         let connected = runtime.is_some_and(|runtime| runtime.connected());
         self.chat_working_session(card)
             .and_then(|(session, certain)| (certain || !connected).then_some(session))
+    }
+
+    /// What the agent in `card`'s terminal does that switching to chat ends:
+    /// its turn, or what it left running. The terminal stops for its chat,
+    /// except one that is a view of a Codex thread the daemon serves.
+    pub(super) fn terminal_switch_would_end(&self, card: CardId) -> Option<crate::agent::Activity> {
+        let Some(CardKind::Terminal(terminal)) = self.card_state(card).map(|state| &state.kind)
+        else {
+            return None;
+        };
+        terminal.continuity.live_proof()?;
+        let session = chat_ui::conversion(terminal).ok()?;
+        if session.launch.provider == Provider::Codex && chat_ui::codex_cli_view(terminal, &session)
+        {
+            return None;
+        }
+        self.sidebar_state.card_activity(card).filter(|activity| {
+            activity.provider == session.launch.provider
+                && (activity.state.is_unfinished() || activity.state.runs_in_background())
+        })
     }
 
     /// The task holding this switch behind the question, if it must wait for
@@ -200,7 +224,14 @@ impl Cagents {
             state.existence.is_open()
                 && (intent.question != dialog_ui::Question::DiscardUnsentMessage
                     || self.blocked_draft_discard(intent.card) == Some(intent.session))
-                && matches!(&state.kind, CardKind::Chat(session) if session.id == intent.session)
+                && match &state.kind {
+                    CardKind::Chat(session) => session.id == intent.session,
+                    CardKind::Terminal(terminal) => {
+                        intent.question == dialog_ui::Question::SwitchWorkingChat
+                            && terminal.id == intent.session
+                    }
+                    _ => false,
+                }
         })
     }
 
@@ -263,6 +294,9 @@ impl Cagents {
             .filter(|card| self.workspace.order().any(|id| id == *card))
             .unwrap_or(intent.card);
         let _ = self.workspace.focus(card);
+        if self.modal_is_open() {
+            return self.focus_after_dialog();
+        }
         self.focus_pane_keyboard(card)
     }
 
@@ -325,10 +359,6 @@ impl Cagents {
             intent.question
         });
         let discard_draft = question == dialog_ui::Question::DiscardUnsentMessage;
-        let discard_attachments = question == dialog_ui::Question::DiscardUnsentAttachments;
-        let loses_attachments = !discard_attachments
-            && !discard_draft
-            && intent.is_some_and(|intent| self.close_loses_attachments(intent.card));
         // Read as the dialog is drawn, since the turn may end, or stop on a
         // question, while the person decides.
         let working = intent.and_then(|intent| self.chat_working_session(intent.card));
@@ -342,11 +372,6 @@ impl Cagents {
         let verb = if finished { "End" } else { "Stop" };
         let title = if discard_draft {
             "Discard this message?".to_owned()
-        } else if discard_attachments {
-            name.map_or_else(
-                || "Discard attachments?".to_owned(),
-                |name| format!("Discard attachments for \u{201c}{name}\u{201d}?"),
-            )
         } else {
             name.map_or_else(
                 || format!("{verb} this chat?"),
@@ -355,8 +380,6 @@ impl Cagents {
         };
         let body: Cow<'static, str> = if discard_draft {
             "Closing this tab discards your unsent message.".into()
-        } else if discard_attachments {
-            "Closing this chat discards the attachments its computer hasn't received.".into()
         } else if first_message.is_some() {
             "Its first message is still on its way. Closing it stops the chat, discards that message and closes it in every window.".into()
         } else if let Some((sentence, _)) = background {
@@ -381,8 +404,7 @@ impl Cagents {
         let kept = intent
             .filter(|intent| intent.keeps_unsent)
             .and(match question {
-                dialog_ui::Question::StopWorkingChat
-                | dialog_ui::Question::DiscardUnsentAttachments => {
+                dialog_ui::Question::StopWorkingChat => {
                     Some("Unsent and queued messages come back when you reopen this chat in this window.")
                 }
                 dialog_ui::Question::StopSendingFirstMessage => Some(
@@ -397,12 +419,6 @@ impl Cagents {
                     [
                         Some(crate::design::title(title).into()),
                         Some(crate::design::body(body).into()),
-                        loses_attachments.then(|| {
-                            crate::design::body(
-                                "Attachments its computer hasn't received are discarded.",
-                            )
-                            .into()
-                        }),
                         kept.map(|kept| crate::design::body(kept).into()),
                     ]
                     .into_iter()
@@ -416,7 +432,7 @@ impl Cagents {
                         .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
-                    } else if finished || discard_attachments {
+                    } else if finished {
                         "Keep open"
                     } else {
                         "Keep working"
@@ -425,8 +441,6 @@ impl Cagents {
                     .on_press(Message::CancelChatClose),
                     crate::ui_controls::button::destructive(if discard_draft {
                         "Discard"
-                    } else if discard_attachments {
-                        "Discard and close"
                     } else if settled {
                         "Close"
                     } else {
@@ -441,16 +455,47 @@ impl Cagents {
             1.0,
         )
     }
+
     fn chat_switch_dialog(&self, intent: &ChatCloseConfirm) -> Element<'_, Message> {
-        let agent = match self.card_state(intent.card).map(|state| &state.kind) {
+        let kind = self.card_state(intent.card).map(|state| &state.kind);
+        let to_chat = matches!(kind, Some(CardKind::Terminal(_)));
+        // An agent that ended meanwhile may have left no conversation to go on.
+        let ended = matches!(kind, Some(CardKind::Terminal(terminal))
+            if terminal.continuity.live_proof().is_none());
+        let agent = match kind {
             Some(CardKind::Chat(session)) => session.launch.provider.label(),
+            Some(CardKind::Terminal(terminal)) => chat_ui::conversion(terminal)
+                .map_or("The agent", |session| session.launch.provider.label()),
             _ => "The agent",
         };
         // Read as the dialog is drawn, as for a close.
-        let working = self.chat_working_session(intent.card);
-        let background = self.chat_background_sentence(intent.card);
+        let (working, background, waits) = if to_chat {
+            let ends = self.terminal_switch_would_end(intent.card);
+            let state = ends.map(|activity| activity.state);
+            (
+                ends.map(|_| (intent.session, true)),
+                state
+                    .filter(|state| state.runs_in_background())
+                    .map(|state| {
+                        let sentence = self
+                            .sidebar_state
+                            .card_background(intent.card)
+                            .map(|(_, background)| background.clone())
+                            .unwrap_or_default()
+                            .sentence(state, chat::now_ms().unwrap_or_default());
+                        (sentence, !state.is_unfinished())
+                    }),
+                state.is_some_and(crate::agent::ActivityState::waits_on_user),
+            )
+        } else {
+            (
+                self.chat_working_session(intent.card),
+                self.chat_background_sentence(intent.card),
+                self.chat_waits_on_person(intent.card),
+            )
+        };
         let finished = background.as_ref().is_some_and(|(_, finished)| *finished);
-        let body = if self.chat_waits_on_person(intent.card) {
+        let body = if waits {
             format!("{agent} is waiting for your answer. Switching ends this turn.")
         } else if let Some((sentence, _)) = background {
             format!("{sentence}. Switching stops that.")
@@ -466,17 +511,40 @@ impl Cagents {
         dialog_ui::overlay(
             dialog_ui::confirmation_surface(
                 intent.question,
-                widget::column::with_children([
-                    crate::design::title("Switch to the terminal?").into(),
-                    crate::design::body(body).into(),
-                    crate::design::body("The chat carries on in the terminal.").into(),
-                ])
+                widget::column::with_children(
+                    [
+                        Some(
+                            crate::design::title(if to_chat {
+                                "Switch to chat?"
+                            } else {
+                                "Switch to the terminal?"
+                            })
+                            .into(),
+                        ),
+                        Some(crate::design::body(body).into()),
+                        (!ended).then(|| {
+                            crate::design::body(if to_chat {
+                                "The conversation carries on in chat."
+                            } else {
+                                "The chat carries on in the terminal."
+                            })
+                            .into()
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>(),
+                )
                 .spacing(space::M),
                 dialog_ui::confirmation_actions_beside(
                     None,
-                    crate::ui_controls::button::secondary("Stay in chat")
-                        .id(widget::Id::new(CANCEL))
-                        .on_press(Message::CancelChatClose),
+                    crate::ui_controls::button::secondary(if to_chat {
+                        "Stay in terminal"
+                    } else {
+                        "Stay in chat"
+                    })
+                    .id(widget::Id::new(CANCEL))
+                    .on_press(Message::CancelChatClose),
                     crate::ui_controls::button::destructive(if working.is_none() {
                         "Switch"
                     } else if finished {

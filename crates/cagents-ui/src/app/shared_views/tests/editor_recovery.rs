@@ -317,3 +317,44 @@ async fn peer_change_guidance_tracks_save_recovery_without_reopening_a_dismissed
         );
     }
 }
+
+/// The next process shows the shared pane, so it takes only the text of a file
+/// that is still in it, or in a pane of this window's own.
+#[test]
+fn an_update_waits_for_unsaved_text_whose_pane_another_window_took() {
+    for (case, waits) in [
+        ("replaced", true),
+        ("closed", true),
+        ("never shared", false),
+    ] {
+        let (mut app, mut view, pane) = fixture_with_editor(FileState::Clean);
+        let runtime = RepositoryRuntime::dirty_fixture(pane.id);
+        let mut replacement = runtime.descriptor.clone();
+        app.card_state_mut(pane.id).unwrap().kind =
+            CardKind::Repository(runtime.descriptor.clone());
+        app.cards
+            .insert(pane.id, CardRuntime::Repository(Box::new(runtime)));
+        assert_eq!(app.window_update_blocker(), None, "{case}");
+
+        replacement.selected_file = Some("replacement.txt".into());
+        let mut owned = HashSet::new();
+        match case {
+            "replaced" => {
+                view.panes[0].kind = CardKind::Repository(replacement);
+                owned.insert(pane.id);
+            }
+            "closed" => {
+                view.panes.clear();
+                view.retired.push(pane.id);
+            }
+            _ => view.panes.clear(),
+        }
+        let _ = app.project_shared_view(&view, &owned);
+        assert!(editor(&app, pane.id).is_dirty(), "{case}");
+        assert_eq!(app.window_update_blocker().is_some(), waits, "{case}");
+
+        let discard = RepositoryAction::DiscardEdits { card: pane.id };
+        let _ = app.update(Message::Repository(discard));
+        assert_eq!(app.window_update_blocker(), None, "{case}");
+    }
+}

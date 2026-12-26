@@ -578,12 +578,7 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
                 assert_eq!(inserted.title, "Explain the parser");
                 assert!(fixture.app.settings_persistence.save_generation > before_settings);
                 assert_eq!(
-                    fixture
-                        .app
-                        .capture_settings_save()
-                        .unwrap()
-                        .view
-                        .user_titles[&resumed.id],
+                    fixture.app.capture_window_view().user_titles[&resumed.id],
                     "Parser recovery"
                 );
             }
@@ -1136,7 +1131,8 @@ fn a_deferred_reopen_refuses_another_request_and_remains_pending() {
     let refusal = TransientNotice::error(
         Raised::Asked,
         "A chat is already opening. Wait for it to open, then try again.",
-    );
+    )
+    .with_key(NoticeKey::Wait(Wait::Resume));
     fixture.reopen_pane();
     assert_eq!(fixture.app.status.take(), Some(refusal.clone()));
     assert_eq!(fixture.app.recently_closed.len(), 2);

@@ -1,4 +1,4 @@
-use super::{PinnedProcess, Process, Survivor, command_for_display};
+use super::{PinnedProcess, Process, Provider, Survivor, command_for_display};
 use crate::process::table::{self, Record};
 use std::{io, os::unix::ffi::OsStrExt, path::Path};
 
@@ -120,6 +120,65 @@ pub fn listener_providers(
         }
     }
     Ok(candidates)
+}
+
+/// Whether the `provider` that a daemon started with `authority` still runs;
+/// see the Linux scan. The kernel shows an environment it hides as an empty
+/// one, which it does only for the system's own programs.
+pub fn provider_given(provider: Provider, authority: &str) -> Result<bool, String> {
+    use crate::process::inspect;
+
+    let uid = crate::daemon::current_uid();
+    let providers = scan(|record| {
+        let pid = record.bsd.pbsi_pid;
+        if record.bsd.pbsi_status == libc::SZOMB
+            || record.bsd.pbsi_pgid != pid
+            || record.session == Some(pid as i32)
+            || record.bsd.pbsi_ruid != uid
+        {
+            return Ok(None);
+        }
+        let arguments = match inspect::argument_record(pid) {
+            Ok(arguments) => arguments,
+            Err(error) => {
+                let ended = read(pid as i32)
+                    .map_err(|error| read_error(pid as i32, error))?
+                    .is_none_or(|record| record.bsd.pbsi_status == libc::SZOMB);
+                return if ended {
+                    Ok(None)
+                } else {
+                    Err(read_error(pid as i32, error))
+                };
+            }
+        };
+        let invocation =
+            inspect::parse_arguments(&arguments).filter(|invocation| !invocation.rewritten);
+        let Some(invocation) = invocation else {
+            // It wrote over what it was started with. One that lost its
+            // parent, as a provider does with its daemon, may be this one.
+            return if record.bsd.pbsi_ppid == 1 {
+                Err(format!("Process {pid} hides what it was started with"))
+            } else {
+                Ok(None)
+            };
+        };
+        let given = |invocation: &inspect::Arguments| {
+            super::has_authority(invocation.environment.iter().map(Vec::as_slice), authority)
+        };
+        let environment = invocation.environment.iter().map(Vec::as_slice);
+        if !given(&invocation) || super::is_command_of(environment, provider) {
+            return Ok(None);
+        }
+        let leader = record
+            .session
+            .and_then(|session| inspect::argument_record(session as u32).ok())
+            .and_then(|arguments| inspect::parse_arguments(&arguments));
+        if leader.is_some_and(|leader| given(&leader)) {
+            return Ok(None);
+        }
+        Ok(Some(survivor(record, true)))
+    })?;
+    Ok(!providers.is_empty())
 }
 
 fn still_proves(record: &Record, original: &Process, before: Leader) -> Result<bool, String> {

@@ -295,6 +295,12 @@ impl Bridge {
         self.hub().taken_over(browser);
     }
 
+    /// How many times the person took a pane over.
+    #[cfg(test)]
+    pub(in crate::host) fn take_overs(&self) -> u64 {
+        self.hub().epoch()
+    }
+
     fn authorities(&self) -> MutexGuard<'_, HashMap<Grant, Authority>> {
         self.authorities.lock().unwrap_or_else(|p| p.into_inner())
     }

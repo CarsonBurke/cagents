@@ -2,14 +2,15 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{Arc, Condvar, Mutex, OnceLock},
+    time::Instant,
 };
 
 use crate::{
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         EncodedFrame, FrameCodec, FrameError, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse,
-        capabilities::Capabilities, named::NamedEnvelope,
+        ServerEnvelope, ServerEnvelopeRef, ServerMessage, ServerResponse, capabilities::Trailer,
+        named::NamedEnvelope,
     },
 };
 
@@ -52,12 +53,13 @@ pub(crate) struct Outbound {
     payload: Payload,
     encoded_response: Option<Vec<u8>>,
     encoding: Encoding,
+    flushed: Option<crossbeam_channel::Sender<bool>>,
 }
 
 #[derive(Debug)]
 enum Encoding {
     Baseline,
-    Hello(Capabilities, Option<crate::device::DeviceId>),
+    Hello(Trailer),
     Named(Box<NamedEnvelope>),
 }
 
@@ -102,6 +104,7 @@ impl Outbound {
             payload,
             encoded_response: None,
             encoding: Encoding::Baseline,
+            flushed: None,
         }
     }
 
@@ -125,22 +128,35 @@ impl Outbound {
 
     /// This message as `client` receives it: in its envelope version, with a
     /// reply it cannot decode replaced by a refusal. A notification it cannot
-    /// decode is withheld.
+    /// decode is withheld. The reply to a named request reads the same in every
+    /// protocol, and answers in the version it was asked in.
     fn for_older(mut self, client: OlderClient) -> Option<Self> {
+        if let Encoding::Named(reply) = &self.encoding {
+            debug_assert_eq!(reply.version, client.protocol);
+            return Some(self);
+        }
         // Older peers must be checked against the actual response variant.
         // Only this upgrade compatibility path needs to decode a relay payload.
         if let Some(bytes) = self.encoded_response.take() {
             self.payload = Payload::Direct(match postcard::from_bytes(&bytes) {
                 Ok(response) => ServerMessage::Response { response },
-                Err(_) => ServerMessage::Error(client.refusal()),
+                Err(_) => {
+                    if let Some(flushed) = self.flushed.take() {
+                        let _ = flushed.send(false);
+                    }
+                    ServerMessage::Error(client.refusal())
+                }
             });
         }
-        if matches!(self.encoding, Encoding::Named(_)) || !client.admits_message(self.message()) {
+        if !client.admits_message(self.message()) {
             self.request_id?;
             tracing::debug!(
                 protocol = client.protocol,
                 "refusing a reply an older protocol client cannot decode"
             );
+            if let Some(flushed) = self.flushed.take() {
+                let _ = flushed.send(false);
+            }
             self.payload = Payload::Direct(ServerMessage::Error(client.refusal()));
             self.encoded_response = None;
             self.encoding = Encoding::Baseline;
@@ -171,17 +187,26 @@ impl Outbound {
             payload: Payload::Direct(ServerMessage::Response { response }),
             encoded_response,
             encoding: Encoding::Baseline,
+            flushed: None,
         }
     }
 
-    pub(crate) fn with_hello(
-        mut self,
-        answer: Option<(Capabilities, Option<crate::device::DeviceId>)>,
-    ) -> Self {
-        if let Some((capabilities, device_id)) = answer {
-            self.encoding = Encoding::Hello(capabilities, device_id);
+    pub(crate) fn with_hello(mut self, answer: Option<Trailer>) -> Self {
+        if let Some(answer) = answer {
+            self.encoding = Encoding::Hello(answer);
         }
         self
+    }
+
+    pub(crate) fn with_flush_notify(mut self, flushed: crossbeam_channel::Sender<bool>) -> Self {
+        self.flushed = Some(flushed);
+        self
+    }
+
+    pub(crate) fn notify_flushed(self, ok: bool) {
+        if let Some(flushed) = self.flushed {
+            let _ = flushed.send(ok);
+        }
     }
 
     pub(crate) fn named(reply: NamedEnvelope) -> Self {
@@ -196,6 +221,7 @@ impl Outbound {
             }),
             encoded_response: None,
             encoding: Encoding::Named(Box::new(reply)),
+            flushed: None,
         }
     }
 
@@ -204,8 +230,8 @@ impl Outbound {
         codec: &mut FrameCodec,
         writer: &mut impl io::Write,
     ) -> Result<(), String> {
-        let result = if let Encoding::Hello(capabilities, device_id) = self.encoding {
-            codec.write(writer, &capabilities.with_device_id(self.wire(), device_id))
+        let result = if let Encoding::Hello(trailer) = self.encoding {
+            codec.write(writer, &trailer.with_frame(self.wire()))
         } else if let Encoding::Named(reply) = &self.encoding {
             codec.write(writer, &reply.wire())
         } else if let Payload::Shared(publication) = &self.payload
@@ -315,6 +341,7 @@ impl From<ServerEnvelope> for Outbound {
             payload: Payload::Direct(value.message),
             encoded_response: None,
             encoding: Encoding::Baseline,
+            flushed: None,
         }
     }
 }
@@ -557,6 +584,15 @@ impl Pending {
 #[derive(Debug, Default)]
 struct HeldBroadcasts {
     terminals: BTreeSet<TerminalId>,
+    /// Chat-attaching requests hold `ServerMessage::ChatSideAnswer` broadcasts
+    /// until `ServerResponse::ChatAttached` and its extras are queued so
+    /// attaching clients (including older UIs across upgrade) never see a side
+    /// answer ahead of their attach reply.
+    hold_side_answers: bool,
+    /// `(chat_id, answer_id)` pairs already queued through `ReplayHold::push`
+    /// (such as attach extras), skipped when releasing held live broadcasts so
+    /// the same side answer is not delivered twice.
+    sent_side_answers: Vec<(TerminalId, String)>,
     pending: Pending,
 }
 
@@ -571,9 +607,12 @@ impl HeldBroadcasts {
             | ServerMessage::Snapshot { terminal_id, .. }
             | ServerMessage::TerminalObserved { terminal_id, .. }
             | ServerMessage::TerminalWorker { terminal_id, .. } => terminal_id,
+            ServerMessage::ChatSideAnswer { .. } => return self.hold_side_answers,
             // The peer stops reading here. Keep the notice behind any
-            // terminal frames already held for delivery.
-            ServerMessage::HostShuttingDown => return !self.terminals.is_empty(),
+            // frames already held for delivery.
+            ServerMessage::HostShuttingDown => {
+                return !self.terminals.is_empty() || !self.pending.messages.is_empty();
+            }
             _ => return false,
         };
         self.terminals.contains(terminal)
@@ -590,6 +629,18 @@ struct QueueState {
     discarded: VecDeque<Outbound>,
     close_after_drain: bool,
     aborted: bool,
+    /// Nothing is queued any more, while the connection stays open.
+    mute: bool,
+    /// Requests of this connection that were read and not answered yet.
+    in_hand: usize,
+    /// No further request is read: another daemon takes this one's place.
+    parted: bool,
+    /// The client knows the name of the last word.
+    knows_last_word: bool,
+    /// Who says the last word once no request is in hand.
+    last_word: Option<HostSessionProof>,
+    /// The writer has written all it ever will.
+    written: bool,
 }
 
 impl QueueState {
@@ -604,6 +655,11 @@ impl QueueState {
         discarded
     }
 
+    /// Whether the client has everything, or never will.
+    fn is_settled(&self) -> bool {
+        self.written || self.aborted
+    }
+
     /// Messages queued or held, which together are bounded by the capacity.
     fn backlog(&self) -> usize {
         self.ready.messages.len()
@@ -614,20 +670,26 @@ impl QueueState {
     }
 }
 
-/// Keeps an attaching terminal's live broadcasts behind its reply and replay.
-#[must_use = "terminal broadcasts are held only while this lives"]
+/// Keeps live broadcasts behind an attach reply and its replay/extras.
+#[must_use = "live broadcasts are held only while this lives"]
 pub(crate) struct ReplayHold<'a> {
     queue: &'a DeliveryQueue,
 }
 
 impl ReplayHold<'_> {
-    /// Queues a replay frame ahead of the held live messages.
+    /// Queues a replay or post-attach frame ahead of the held live messages.
     pub(crate) fn push(&self, message: impl Into<Outbound>) -> Result<(), DeliveryError> {
+        let message = message.into();
         let mut state = self.queue.lock();
         if state.aborted || state.close_after_drain {
             return Err(DeliveryError::Closed);
         }
-        self.queue.admit(&mut state, message.into())
+        if let Some(held) = state.held.as_mut()
+            && let ServerMessage::ChatSideAnswer { chat_id, answer } = message.message()
+        {
+            held.sent_side_answers.push((*chat_id, answer.id.clone()));
+        }
+        self.queue.admit(&mut state, message)
     }
 }
 
@@ -638,12 +700,27 @@ impl Drop for ReplayHold<'_> {
     }
 }
 
+/// A request that was read and not answered yet. While there is one, its
+/// client isn't told that everything it hasn't heard of was left undone.
+#[derive(Debug)]
+#[must_use = "the request counts as answered once this is dropped"]
+pub(crate) struct InHand(Arc<DeliveryQueue>);
+
+impl Drop for InHand {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.in_hand -= 1;
+        self.0.say_last_word(&mut state);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct DeliveryQueue {
     client_id: ClientId,
     capacity: usize,
     state: Mutex<QueueState>,
     available: Condvar,
+    settled: Condvar,
     /// Set when the client opened the connection at an older protocol that
     /// this daemon serves; every frame it is sent is then adapted to it.
     older: OnceLock<OlderClient>,
@@ -656,6 +733,7 @@ impl DeliveryQueue {
             capacity: capacity.max(1),
             state: Mutex::new(QueueState::default()),
             available: Condvar::new(),
+            settled: Condvar::new(),
             older: OnceLock::new(),
         }
     }
@@ -666,6 +744,13 @@ impl DeliveryQueue {
     /// notice, goes out in this protocol's version.
     pub(crate) fn speak_older(&self, client: OlderClient) {
         let _ = self.older.set(client);
+    }
+
+    /// Sends nothing more by itself, for a client that asks in words of any
+    /// version and can't read this protocol's messages. The connection closes
+    /// with the queue, as every other does.
+    pub(crate) fn mute(&self) {
+        self.lock().mute = true;
     }
 
     /// Enqueues a message without allowing a slow client to apply backpressure
@@ -685,7 +770,7 @@ impl DeliveryQueue {
     pub(crate) fn push(&self, message: impl Into<Outbound>) -> Result<(), DeliveryError> {
         let message = message.into();
         let mut state = self.lock();
-        if state.aborted || state.close_after_drain {
+        if state.aborted || state.close_after_drain || state.mute {
             return Err(DeliveryError::Closed);
         }
         let backlog = state.backlog();
@@ -714,6 +799,21 @@ impl DeliveryQueue {
         ReplayHold { queue: self }
     }
 
+    /// Opens a hold scope for a chat-attaching request, keeping unsolicited
+    /// `ServerMessage::ChatSideAnswer` broadcasts behind `ChatAttached` and
+    /// its post-attach extras.
+    pub(crate) fn chat_attach_hold(&self) -> ReplayHold<'_> {
+        let mut state = self.lock();
+        debug_assert!(state.held.is_none(), "one replay per connection");
+        if !state.aborted && !state.close_after_drain {
+            state.held = Some(HeldBroadcasts {
+                hold_side_answers: true,
+                ..HeldBroadcasts::default()
+            });
+        }
+        ReplayHold { queue: self }
+    }
+
     /// Called under the host lock with attachment, before its replay cut
     /// becomes visible to publishers. Multiple terminals may share a reply.
     pub(crate) fn hold_terminal(&self, terminal: TerminalId) {
@@ -725,8 +825,17 @@ impl DeliveryQueue {
     fn release_hold(&self, state: &mut QueueState) {
         if let Some(held) = state.held.take() {
             // These messages already consumed their queue capacity. Append
-            // them without merging into slots ahead of the replay.
+            // them without merging into slots ahead of the replay, skipping
+            // any side answer already sent in the attach extras.
             for message in held.pending.messages {
+                if let ServerMessage::ChatSideAnswer { chat_id, answer } = message.message()
+                    && held
+                        .sent_side_answers
+                        .iter()
+                        .any(|(sent_chat, sent_id)| sent_chat == chat_id && sent_id == &answer.id)
+                {
+                    continue;
+                }
                 state.ready.enqueue(message);
             }
             self.available.notify_one();
@@ -782,6 +891,7 @@ impl DeliveryQueue {
             version: PROTOCOL_VERSION,
             request_id: None,
             proof,
+            flushed: None,
             payload: Payload::Direct(ServerMessage::Error(ProtocolError::new(
                 ProtocolErrorCode::QueueFull,
                 format!(
@@ -861,6 +971,79 @@ impl DeliveryQueue {
         self.lock().backlog()
     }
 
+    /// Takes a request in hand that was just read, or `None` if this daemon
+    /// is to leave it to the next one.
+    pub(crate) fn take(self: &Arc<Self>) -> Option<InHand> {
+        let mut state = self.lock();
+        if state.parted {
+            return None;
+        }
+        state.in_hand += 1;
+        Some(InHand(Arc::clone(self)))
+    }
+
+    /// The client offered to hear the last word by its name.
+    pub(crate) fn knows_last_word(&self) {
+        self.lock().knows_last_word = true;
+    }
+
+    /// Reads no further request, and closes the connection with the last word
+    /// once no request is in hand. A client that hears it knows that this
+    /// daemon did nothing of what it hadn't answered before.
+    pub(crate) fn part(&self, proof: &HostSessionProof) {
+        let mut state = self.lock();
+        if state.aborted || state.close_after_drain {
+            return;
+        }
+        state.parted = true;
+        if state.mute {
+            // Whoever asks in words of any version asks again when the
+            // connection ends without an answer.
+            state.close_after_drain = true;
+            self.available.notify_all();
+            return;
+        }
+        state.last_word = Some(proof.clone());
+        self.say_last_word(&mut state);
+    }
+
+    fn say_last_word(&self, state: &mut QueueState) {
+        if state.in_hand == 0
+            && !state.close_after_drain
+            && let Some(proof) = state.last_word.take()
+        {
+            let protocol = self
+                .older
+                .get()
+                .map_or(PROTOCOL_VERSION, |client| client.protocol);
+            let by_name = state.knows_last_word.then_some(protocol);
+            let last_word = super::parting::last_word(proof, by_name);
+            state.ready.enqueue(last_word);
+            state.close_after_drain = true;
+            self.available.notify_all();
+        }
+    }
+
+    /// The writer has written all it ever will.
+    pub(crate) fn finish_writing(&self) {
+        self.lock().written = true;
+        self.settled.notify_all();
+    }
+
+    /// Waits until the client has everything queued for it, but only until
+    /// `deadline`. Says whether it does, or never will.
+    pub(crate) fn settled_by(&self, deadline: Instant) -> bool {
+        self.settled
+            .wait_timeout_while(
+                self.lock(),
+                deadline.saturating_duration_since(Instant::now()),
+                |state| !state.is_settled(),
+            )
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0
+            .is_settled()
+    }
+
     pub(crate) fn close_after_drain(&self) {
         let mut state = self.lock();
         self.release_hold(&mut state);
@@ -887,6 +1070,7 @@ impl DeliveryQueue {
         state.aborted = true;
         discarded.append(&mut state.discard());
         self.available.notify_all();
+        self.settled.notify_all();
         // A pop after this returns at once, so nothing is left for it to free.
         drop(state);
         drop(discarded);
@@ -1252,6 +1436,45 @@ mod tests {
             delivered[2].message(),
             ServerMessage::Redraw { generation: 9, .. }
         ));
+    }
+
+    #[test]
+    fn a_named_reply_reaches_an_older_client_as_it_was_asked_for() {
+        use crate::terminal_ipc::{
+            MAX_FRAME_BYTES,
+            capabilities::Capability,
+            named::{Frame, WorkspaceSequenceReply},
+        };
+        let queue = DeliveryQueue::new(1, 4);
+        queue.speak_older(OlderClient::knowing(7, 7, 2));
+        let reply = NamedEnvelope::new(
+            7,
+            3,
+            redraw(TerminalId::new(), 0).proof,
+            Capability::WorkspaceSequenceNamed,
+            WorkspaceSequenceReply {
+                identity: uuid::Uuid::nil(),
+                sequence: 9,
+            },
+        )
+        .unwrap();
+        queue.push(Outbound::named(reply)).unwrap();
+        queue.close_after_drain();
+        let mut bytes = Vec::new();
+        queue
+            .pop()
+            .unwrap()
+            .write(&mut FrameCodec::new(MAX_FRAME_BYTES), &mut bytes)
+            .unwrap();
+        let Some(Frame::Named(reply)) = FrameCodec::new(MAX_FRAME_BYTES)
+            .read_decoding(&mut bytes.as_slice(), Frame::<ServerEnvelope>::decode)
+            .unwrap()
+        else {
+            panic!("a request made by name is answered by name");
+        };
+        assert_eq!((reply.version, reply.request_id), (7, 3));
+        let sequence: WorkspaceSequenceReply = reply.decode_payload().unwrap();
+        assert_eq!(sequence.sequence, 9);
     }
 
     /// What the daemon writes to a CLI from before `ToolStatus::Waiting` is
@@ -1745,6 +1968,59 @@ mod tests {
         assert!(queue.pop().is_none());
     }
 
+    #[test]
+    fn chat_attach_hold_defers_side_answers_behind_reply_and_deduplicates_extras() {
+        let chat_id = TerminalId::new();
+        let queue = DeliveryQueue::new(7, 8);
+        let hold = queue.chat_attach_hold();
+
+        let pre = crate::chat::SideAnswer::answered("pre-attach", "from before attach");
+        let live = crate::chat::SideAnswer::answered("live-race", "arrived during attach");
+        let side_envelope = |answer: &crate::chat::SideAnswer| {
+            let mut envelope = redraw(chat_id, 0);
+            envelope.message = ServerMessage::ChatSideAnswer {
+                chat_id,
+                answer: answer.clone(),
+            };
+            envelope
+        };
+
+        // Live side answers broadcast before ChatAttached must be held.
+        queue.push(side_envelope(&pre)).unwrap();
+        queue.push(side_envelope(&live)).unwrap();
+
+        // The correlated attach reply goes ahead of the held side answers.
+        let mut reply = redraw(chat_id, 0);
+        reply.request_id = Some(42);
+        reply.message = ServerMessage::Response {
+            response: ServerResponse::Accepted,
+        };
+        queue.push(reply).unwrap();
+
+        // Post-attach extras carry `pre` through `hold.push(...)`.
+        hold.push(side_envelope(&pre)).unwrap();
+        drop(hold);
+        queue.close_after_drain();
+
+        let first = queue.pop().unwrap();
+        assert_eq!(first.request_id, Some(42));
+        assert_eq!(
+            queue.pop().unwrap().into_message(),
+            ServerMessage::ChatSideAnswer {
+                chat_id,
+                answer: pre,
+            }
+        );
+        assert_eq!(
+            queue.pop().unwrap().into_message(),
+            ServerMessage::ChatSideAnswer {
+                chat_id,
+                answer: live,
+            }
+        );
+        assert!(queue.pop().is_none());
+    }
+
     /// Pushes come from threads holding the host lock. An overflow discards
     /// a queue that can hold full terminal frames, so the writer frees them.
     #[test]
@@ -1826,6 +2102,34 @@ mod tests {
         assert!(
             queue.pop().is_none(),
             "burst of CandidatesChanged notifications must coalesce into one queued frame"
+        );
+    }
+
+    #[test]
+    fn outbound_flush_notify_reports_ok_err_and_drop_disconnect() {
+        let proof = redraw(TerminalId::new(), 0).proof;
+        for expected in [true, false] {
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let outbound = Outbound::response(
+                &proof,
+                1,
+                crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Accepted),
+            )
+            .with_flush_notify(tx);
+            outbound.notify_flushed(expected);
+            assert_eq!(rx.recv(), Ok(expected));
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let outbound = Outbound::response(
+            &proof,
+            2,
+            crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Accepted),
+        )
+        .with_flush_notify(tx);
+        drop(outbound);
+        assert!(
+            rx.recv().is_err(),
+            "dropping without flushing signals disconnect"
         );
     }
 }

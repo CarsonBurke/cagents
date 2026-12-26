@@ -1,4 +1,4 @@
-mod codex;
+pub(super) mod codex;
 
 use super::{
     Sidecar, Staged, Staging, open_directory, stage_transcript, verify_existing_transcript,

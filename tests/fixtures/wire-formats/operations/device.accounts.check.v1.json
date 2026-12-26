@@ -1,0 +1,58 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AccountCheck"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AccountCheckReply"
+  },
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::AccountCheck": {
+      "Struct": [
+        [
+          "id",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "home",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "force",
+          "Bool"
+        ],
+        [
+          "sign_in",
+          {
+            "Container": "cagents::terminal::ipc::named::SignIn"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AccountCheckReply": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::SignIn": {
+      "Enum": [
+        [
+          "Unknown",
+          "Unit"
+        ],
+        [
+          "Possible",
+          "Unit"
+        ],
+        [
+          "Finished",
+          "Unit"
+        ]
+      ]
+    }
+  }
+}

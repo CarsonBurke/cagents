@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
+use super::{OLDEST_PROTOCOL, ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
 use crate::model::HostSessionProof;
 
 /// Linux AF_UNIX backlog pressure returns EAGAIN without connecting. Retry
@@ -65,12 +65,7 @@ fn owner_ended() -> io::Error {
     )
 }
 
-fn connect_with_deadline(
-    path: &Path,
-    deadline: Instant,
-    cancelled: impl Fn() -> bool,
-    owner_is_known: bool,
-) -> io::Result<UnixStream> {
+fn try_connect_nonblocking(path: &Path) -> io::Result<UnixStream> {
     let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
     address.sun_family = libc::AF_UNIX as _;
     let bytes = path.as_os_str().as_encoded_bytes();
@@ -83,6 +78,37 @@ fn connect_with_deadline(
     for (target, byte) in address.sun_path.iter_mut().zip(bytes) {
         *target = *byte as _;
     }
+    let stream = UnixStream::from(crate::descriptor::unix_socket(libc::SOCK_STREAM, true)?);
+    let fd = stream.as_raw_fd();
+    // SAFETY: address is initialized with its valid length and the
+    // descriptor belongs exclusively to this connection attempt.
+    let result = unsafe {
+        libc::connect(
+            fd,
+            (&address as *const libc::sockaddr_un).cast(),
+            (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as _,
+        )
+    };
+    if result == 0 {
+        stream.set_nonblocking(false)?;
+        return Ok(stream);
+    }
+    Err(io::Error::last_os_error())
+}
+
+fn connect_with_deadline(
+    path: &Path,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    owner_is_known: bool,
+) -> io::Result<UnixStream> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid daemon Unix socket path",
+        ));
+    }
     let refusing_since = Instant::now();
     let mut delay = Duration::from_millis(1);
     loop {
@@ -93,34 +119,23 @@ fn connect_with_deadline(
             ));
         }
         remaining(deadline, "daemon socket connection deadline elapsed")?;
-        let stream = UnixStream::from(crate::descriptor::unix_socket(libc::SOCK_STREAM, true)?);
-        let fd = stream.as_raw_fd();
-        // SAFETY: address is initialized with its valid length and the
-        // descriptor belongs exclusively to this connection attempt.
-        let result = unsafe {
-            libc::connect(
-                fd,
-                (&address as *const libc::sockaddr_un).cast(),
-                (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as _,
-            )
-        };
-        if result == 0 {
-            stream.set_nonblocking(false)?;
-            return Ok(stream);
+        match crate::descriptor::with_socket_address(path, try_connect_nonblocking) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                let refused_by_owner =
+                    owner_is_known && error.kind() == io::ErrorKind::ConnectionRefused;
+                if !matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) && !refused_by_owner
+                    && !crate::descriptor::retry_refusal(&error, refusing_since)
+                {
+                    return Err(error);
+                }
+            }
         }
-        let error = io::Error::last_os_error();
-        let refused_by_owner = owner_is_known && error.kind() == io::ErrorKind::ConnectionRefused;
-        if !matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        ) && !refused_by_owner
-            && !crate::descriptor::retry_refusal(&error, refusing_since)
-        {
-            return Err(error);
-        }
-        // EAGAIN has not queued a connection. Close this attempt before
-        // retrying, preserving bounded descriptor use and the selected endpoint.
-        drop(stream);
+        // EAGAIN has not queued a connection. Retry after a short backoff,
+        // preserving bounded descriptor use and the selected endpoint.
         thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
         delay = (delay * 2).min(Duration::from_millis(20));
     }
@@ -190,6 +205,33 @@ fn remaining(deadline: Instant, message: &'static str) -> io::Result<Duration> {
         return Err(io::Error::new(io::ErrorKind::TimedOut, message));
     }
     Ok(duration)
+}
+
+/// What to do with a service's answer to a greeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Greeting {
+    /// Take it for an answer in this protocol.
+    Answered(u16),
+    /// The service is an older one that this build still speaks with. Greet it
+    /// once more on the same connection, in its own protocol.
+    Again(u16),
+}
+
+impl Greeting {
+    /// Reads the `answer` to the greeting `request_id` in `greeted`. The newer
+    /// side speaks the older one's protocol, so nothing is left to try with a
+    /// newer service, nor with one from before [`OLDEST_PROTOCOL`].
+    pub fn of(answer: &ServerEnvelope, greeted: u16, request_id: u64) -> Self {
+        if !(OLDEST_PROTOCOL..greeted).contains(&answer.version) {
+            Self::Answered(greeted)
+        } else if answer.request_id == Some(request_id) {
+            Self::Again(answer.version)
+        } else {
+            // It came before the greeting was read, such as from a service
+            // that has as many clients as it can take, and closes.
+            Self::Answered(answer.version)
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -342,6 +384,41 @@ mod tests {
                 },
             },
         }
+    }
+
+    /// Only an older service that this build still speaks with is greeted
+    /// again, and only when it answered the greeting itself.
+    #[test]
+    fn an_older_service_in_the_range_is_greeted_again_in_its_own_protocol() {
+        use super::super::OLDEST_PROTOCOL;
+
+        let next = PROTOCOL_VERSION + 1;
+        let answer = |version, request_id| ServerEnvelope {
+            version,
+            request_id,
+            ..connected()
+        };
+        for version in OLDEST_PROTOCOL..next {
+            assert_eq!(
+                Greeting::of(&answer(version, Some(7)), next, 7),
+                Greeting::Again(version)
+            );
+            // The service refused the client before it read the greeting.
+            assert_eq!(
+                Greeting::of(&answer(version, None), next, 7),
+                Greeting::Answered(version)
+            );
+        }
+        for version in [OLDEST_PROTOCOL - 1, next, next + 1] {
+            assert_eq!(
+                Greeting::of(&answer(version, Some(7)), next, 7),
+                Greeting::Answered(next)
+            );
+        }
+        assert_eq!(
+            Greeting::of(&answer(OLDEST_PROTOCOL, Some(7)), OLDEST_PROTOCOL, 7),
+            Greeting::Answered(OLDEST_PROTOCOL)
+        );
     }
 
     #[test]

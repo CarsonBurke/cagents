@@ -879,7 +879,8 @@ fn view_revision_reads_scope_metadata_without_decoding_panes() {
     );
     for (scope, stored_revision) in scopes.into_iter().zip(revisions) {
         assert!(stored_revision > 0);
-        assert!(read(&registry.db, &scope).is_err());
+        assert!(require_readable(&registry.db, &scope).is_err());
+        assert_eq!(read(&registry.db, &scope).unwrap().panes, []);
         assert_eq!(registry.view_revision(&scope).unwrap(), stored_revision);
     }
 }

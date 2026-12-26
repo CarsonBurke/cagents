@@ -19,6 +19,19 @@ done
 [ "$conversation" = 0 ] || printf 'spawn\n' >> "$HOME/../spawns"
 n=0
 held=0
+taking=0
+confirmed='{}'
+lifecycles=0
+# A version that takes messages during a turn.
+if [ -e "$HOME/../takes-steers" ]; then
+  confirmed='{"claude_code_version":"2.1.325"}'
+  lifecycles=1
+fi
+started() {
+  [ "$lifecycles" = 1 ] || return 0
+  id=${frame#*'"uuid":"'}
+  printf '{"type":"command_lifecycle","command_uuid":"%s","state":"started","session_id":"%s"}\n' "${id%%'"'*}" "$session"
+}
 complete() {
   printf '{"type":"assistant","uuid":"message-%s","message":{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"CONSOLE_RESULT_%s"}],"usage":{"input_tokens":7,"output_tokens":3}}}\n' "$n" "$n" "$n"
   printf '{"type":"result","uuid":"result-%s","subtype":"success","is_error":false,"session_id":"%s","usage":{"input_tokens":7,"output_tokens":3}}\n' "$n" "$session"
@@ -46,7 +59,7 @@ while IFS= read -r frame; do
           fi
           ;;
       esac
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{}}}\n' "$id"
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":%s}}\n' "$id" "$confirmed"
       case "$frame" in
         *'"subtype":"interrupt"'*)
           printf '{"type":"control_cancel_request","request_id":"console-approval"}\n'
@@ -55,14 +68,37 @@ while IFS= read -r frame; do
       esac
       ;;
     *'"type":"user"'*)
+      # Takes a message into its turn only once told to, as a provider in the
+      # middle of a step does, and then ends the turn.
+      if [ "$taking" = 1 ]; then
+        taking=0
+        printf '%s\n' "$frame" >> "$HOME/../steered-frames"
+        attempts=0
+        while [ ! -e "$HOME/../steer-release" ]; do
+          attempts=$((attempts + 1))
+          [ "$attempts" -lt 3000 ] || exit 1
+          sleep 0.01
+        done
+        started
+        complete
+        : > "$HOME/../turn-over"
+        continue
+      fi
       n=$((n + 1))
       printf 'prompt\n' >> "$HOME/../prompts"
+      started
       # Records, in order, the turn an update stops, the prompt carrying it
       # on, and each queued prompt.
       case "$frame" in
         *HOLD_FOR_UPDATE*)
           printf 'original\n' >> "$HOME/../order"
           held=1
+          : > "$HOME/../turn-open"
+          continue
+          ;;
+        *HOLD_TAKING_A_MESSAGE*)
+          taking=1
+          printf '{"type":"stream_event","uuid":"taking-%s","event":{"type":"message_start","message":{"id":"taking-%s","usage":{"input_tokens":7}}}}\n' "$n" "$n"
           : > "$HOME/../turn-open"
           continue
           ;;

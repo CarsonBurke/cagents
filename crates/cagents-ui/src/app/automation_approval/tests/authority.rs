@@ -5,8 +5,11 @@ use crate::{
     agent_execution::Authority,
     model::{BootId, HostIncarnation, HostSessionId, HostSessionProof},
     terminal_ipc::{
-        ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode,
-        ServerEnvelope, ServerMessage, ServerResponse, read_frame, write_frame,
+        ClientEnvelope, ClientRequest, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION,
+        ProtocolError, ProtocolErrorCode, ServerEnvelope, ServerMessage, ServerResponse,
+        capabilities::{Capabilities, Capability},
+        named::{AutomationJson, AutomationWithVisibilityReply, Frame, NamedEnvelope},
+        read_frame, write_frame,
     },
 };
 use cosmic::iced::futures::StreamExt;
@@ -36,17 +39,17 @@ fn proof() -> HostSessionProof {
     }
 }
 
+fn envelope(request: &ClientEnvelope, message: ServerMessage) -> ServerEnvelope {
+    ServerEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: Some(request.request_id),
+        proof: proof(),
+        message,
+    }
+}
+
 fn reply(peer: &mut UnixStream, request: &ClientEnvelope, message: ServerMessage) {
-    write_frame(
-        peer,
-        &ServerEnvelope {
-            version: PROTOCOL_VERSION,
-            request_id: Some(request.request_id),
-            proof: proof(),
-            message,
-        },
-    )
-    .unwrap();
+    write_frame(peer, &envelope(request, message)).unwrap();
 }
 
 fn respond(peer: &mut UnixStream, request: &ClientEnvelope, response: Response) {
@@ -131,6 +134,42 @@ fn operation(request: &ClientEnvelope, authority: &Authority) -> Request {
     operation.clone()
 }
 
+/// Answers `expected`, which must come in the form that carries a whole
+/// definition.
+fn answer_json(
+    peer: &mut UnixStream,
+    authority: &Authority,
+    expected: Request,
+    response: Response,
+) {
+    let Some(Frame::Named(request)) = FrameCodec::new(MAX_FRAME_BYTES)
+        .read_decoding(peer, Frame::<ClientEnvelope>::decode)
+        .unwrap()
+    else {
+        panic!("the App must send the named automation request");
+    };
+    assert_eq!(request.proof, proof());
+    assert_eq!(request.capability(), Some(Capability::AutomationJson));
+    let AutomationJson {
+        authority: actual,
+        operation,
+    } = request.decode_payload().unwrap();
+    assert_eq!(
+        &actual, authority,
+        "approval transport must retain inherited scope instead of User"
+    );
+    assert_eq!(operation, expected);
+    let reply = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        request.request_id,
+        proof(),
+        Capability::AutomationJson,
+        AutomationWithVisibilityReply(response),
+    )
+    .unwrap();
+    write_frame(peer, &reply.wire()).unwrap();
+}
+
 fn private_listener() -> UnixListener {
     let socket = crate::terminal::ipc::daemon_socket_path().unwrap();
     assert!(socket.starts_with(PathBuf::from(std::env::var_os(ROOT).unwrap())));
@@ -146,6 +185,17 @@ fn private_listener() -> UnixListener {
 }
 
 fn accept_request(listener: &UnixListener) -> (UnixStream, ClientEnvelope) {
+    let mut peer = accept(listener, None);
+    // A connection that only handshakes would be a separate readiness
+    // probe; readiness hands its connection to the request instead.
+    let request = read_frame::<ClientEnvelope>(&mut peer)
+        .unwrap()
+        .expect("no separate readiness handshake or User fallback");
+    (peer, request)
+}
+
+/// The App's next connection, welcomed by a daemon that has `offered`.
+fn accept(listener: &UnixListener, offered: Option<Capability>) -> UnixStream {
     let deadline = Instant::now() + Duration::from_secs(5);
     let (mut peer, _) = loop {
         match listener.accept() {
@@ -164,8 +214,7 @@ fn accept_request(listener: &UnixListener) -> (UnixStream, ClientEnvelope) {
     let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
     assert!(matches!(hello.request, ClientRequest::Connect { .. }));
     assert!(hello.proof.is_none());
-    reply(
-        &mut peer,
+    let welcome = envelope(
         &hello,
         ServerMessage::Response {
             response: ServerResponse::Connected {
@@ -174,12 +223,12 @@ fn accept_request(listener: &UnixListener) -> (UnixStream, ClientEnvelope) {
             },
         },
     );
-    // A connection that only handshakes would be a separate readiness
-    // probe; readiness hands its connection to the request instead.
-    let request = read_frame::<ClientEnvelope>(&mut peer)
-        .unwrap()
-        .expect("no separate readiness handshake or User fallback");
-    (peer, request)
+    match offered {
+        Some(offered) => write_frame(&mut peer, &Capabilities::only(offered).with_frame(welcome)),
+        None => write_frame(&mut peer, &welcome),
+    }
+    .unwrap();
+    peer
 }
 
 struct Peer {
@@ -263,6 +312,65 @@ impl Peer {
                 read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none(),
                 "no request or User retry after the expected completion"
             );
+            listener
+        });
+        Self {
+            worker: Some(worker),
+        }
+    }
+
+    /// A daemon with [`AutomationJson`]: one read of the owed requests finds
+    /// `proposal`, whose approval, on a connection of its own, is answered
+    /// with `receipt`. Scoped callers are answered too, as `new` does for a
+    /// listing.
+    fn json(
+        proposal: crate::automations::Proposal,
+        receipt: crate::automations::Proposal,
+        authority: Authority,
+    ) -> Self {
+        let listener = private_listener();
+        let worker = thread::spawn(move || {
+            let offered = Some(Capability::AutomationJson);
+            let mut reader = accept(&listener, offered);
+            let listing: ClientEnvelope = read_frame(&mut reader).unwrap().unwrap();
+            assert_eq!(
+                operation(&listing, &authority),
+                Request::PendingProposals {
+                    repository: proposal.definition.agent.target.repository.clone(),
+                    after: None,
+                    limit: PER_PROJECT,
+                }
+            );
+            respond(
+                &mut reader,
+                &listing,
+                Response::Proposals(vec![(&proposal).into()]),
+            );
+            let (id, revision) = (proposal.id, proposal.revision);
+            answer_json(
+                &mut reader,
+                &authority,
+                Request::Proposal { id },
+                Response::Proposal(Box::new(proposal)),
+            );
+            answer_command_listing(&mut reader, &authority);
+            let mut decider = accept(&listener, offered);
+            answer_json(
+                &mut decider,
+                &authority,
+                Request::ResolveProposal {
+                    id,
+                    revision,
+                    approved: true,
+                },
+                Response::Proposal(Box::new(receipt)),
+            );
+            for peer in [&mut decider, &mut reader] {
+                assert!(
+                    read_frame::<ClientEnvelope>(peer).unwrap().is_none(),
+                    "the approval is sent once, and nothing after it"
+                );
+            }
             listener
         });
         Self {
@@ -733,6 +841,67 @@ fn exercise_cache(role: &str) {
     );
 }
 
+/// Reads, opens and approves a request with the settings that only
+/// [`AutomationJson`] carries together. The receipt must have them as well.
+fn exercise_json() {
+    let authority = Authority::from_environment();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    for loses_reuse_time in [false, true] {
+        let (mut app, mut proposal) = reviewing();
+        for definition in [&mut proposal.requested, &mut proposal.definition] {
+            definition.session_mode = SessionMode::Reuse;
+            definition.reuse_minutes = Some(45);
+            definition.visibility = Some(crate::automations::Visibility::Headless);
+            definition.validate().unwrap();
+        }
+        let mut receipt = proposal.clone();
+        receipt.state = ProposalState::Approved {
+            target: uuid::Uuid::new_v4(),
+            revision: 1,
+        };
+        if loses_reuse_time {
+            receipt.requested.reuse_minutes = None;
+            receipt.definition.reuse_minutes = None;
+        }
+        let peer = Peer::json(proposal.clone(), receipt, authority.clone());
+
+        let read = effect(&mut app, &proposal, None);
+        let read = complete(&runtime, read);
+        drop(app.update_automation_approval(read));
+        let reviewed = Proposal::from(proposal.clone());
+        assert_eq!(
+            app.automation_approval.available,
+            std::slice::from_ref(&reviewed)
+        );
+        drop(app.update(Message::AutomationApproval(Action::Open {
+            id: proposal.id,
+            revision: proposal.revision,
+        })));
+        assert_eq!(app.automation_approval.proposal.as_ref(), Some(&reviewed));
+
+        let decision = effect(&mut app, &proposal, Some(true));
+        let decision = complete(&runtime, decision);
+        drop(app.update_automation_approval(decision));
+        assert!(!app.automation_approval.deciding);
+        if loses_reuse_time {
+            assert_eq!(app.automation_approval.proposal.as_ref(), Some(&reviewed));
+            assert_eq!(
+                app.automation_approval.error.as_deref(),
+                Some("The background service did not return the exact resolved approval receipt")
+            );
+        } else {
+            assert_eq!(app.automation_approval.error, None);
+            assert!(!app.automation_approval_open());
+            assert!(app.automation_approval.available.is_empty());
+        }
+        drop(app); // Release the retained approval reader before checking EOF.
+        peer.finished();
+    }
+}
+
 #[test]
 fn owning_app_approval_tasks_preserve_inherited_authority_and_user_flow() {
     if let Some(role) = std::env::var_os(ROLE) {
@@ -741,6 +910,7 @@ fn owning_app_approval_tasks_preserve_inherited_authority_and_user_flow() {
                 .contains(&role.to_str().unwrap())
         );
         exercise_app();
+        exercise_json();
         exercise_cache(role.to_str().unwrap());
         return;
     }

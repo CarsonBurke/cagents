@@ -10,18 +10,20 @@
 use super::{Store, StoreError};
 use crate::chat::{Item, ItemContent};
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// The newest items a read that starts again serves.
 const FIRST_ITEMS: usize = 256;
-/// Changed items remembered between reads; past this many, the next read
-/// starts again from the newest items.
+/// Changed items remembered between reads, besides those a read left waiting;
+/// past this many, the next read starts again from the newest items.
 const REMEMBERED: usize = 4096;
 /// The most of one body served: its start and its end, where a command
 /// prints what it made. The middle of a longer one is left out.
 const BODY_BYTES: usize = 1024 * 1024;
-/// The most of all bodies one read serves; the rest waits for the next.
-const READ_BYTES: usize = 8 * 1024 * 1024;
+/// The most of all bodies one read serves; the rest waits for the next. A
+/// helper's answer has to hold them however much escaping lengthens them.
+const READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// What has changed since the follower last read.
 #[derive(Debug, Default)]
@@ -29,16 +31,29 @@ pub(super) enum Following {
     /// Nothing follows the conversation, so nothing is remembered.
     #[default]
     Not,
-    Changed(HashSet<String>),
+    Changed {
+        ids: HashSet<String>,
+        /// The most of them remembered.
+        most: usize,
+    },
     /// More changed than is remembered.
     Lost,
 }
 
 impl Following {
+    /// Remembers what changes from now on, besides the `ids` that wait to be
+    /// served.
+    fn from(ids: HashSet<String>) -> Self {
+        Self::Changed {
+            most: ids.len() + REMEMBERED,
+            ids,
+        }
+    }
+
     pub(super) fn changed(&mut self, id: &str) {
-        if let Self::Changed(ids) = self {
+        if let Self::Changed { ids, most } = self {
             ids.insert(id.to_owned());
-            if ids.len() > REMEMBERED {
+            if ids.len() > *most {
                 *self = Self::Lost;
             }
         }
@@ -46,7 +61,7 @@ impl Following {
 }
 
 /// One read of what changed in the conversation.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unread {
     /// Changed items, oldest first, with whole bodies up to a bound.
     pub items: Vec<Item>,
@@ -71,7 +86,7 @@ impl Store {
     /// them rather than starting from the newest items.
     pub(in crate::chat::runtime) fn follow(&mut self) {
         if matches!(self.following, Following::Not) {
-            self.following = Following::Changed(HashSet::new());
+            self.following = Following::from(HashSet::new());
         }
     }
 
@@ -88,7 +103,7 @@ impl Store {
         let unread = self
             .read_following(again, &mut budget, &mut remaining)
             .map_err(|error| error.to_string())?;
-        self.following = Following::Changed(remaining);
+        self.following = Following::from(remaining);
         if !unread.items.is_empty() {
             tracing::debug!(
                 items = unread.items.len(),
@@ -99,6 +114,31 @@ impl Store {
             );
         }
         Ok(unread)
+    }
+
+    /// [`Self::unread`], for a follower in another process that `received` so
+    /// many reads. A read is served only once, so one that has received none,
+    /// or that a read never reached, starts over with the whole conversation.
+    pub(in crate::chat::runtime) fn unread_after(
+        &mut self,
+        received: u64,
+        again: &[String],
+    ) -> Result<Unread, String> {
+        if received == 0 || received != self.unread_served {
+            let ids = self.ids().map_err(|error| error.to_string())?;
+            self.following = Following::from(ids);
+        }
+        let unread = self.unread(again)?;
+        self.unread_served = received.saturating_add(1);
+        Ok(unread)
+    }
+
+    fn ids(&self) -> Result<HashSet<String>, StoreError> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT id FROM items")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<HashSet<String>, _>>()?)
     }
 
     fn read_following(
@@ -112,7 +152,7 @@ impl Store {
             ..Unread::default()
         };
         let ids = match &self.following {
-            Following::Changed(changed) => {
+            Following::Changed { ids: changed, .. } => {
                 let mut ordered = Vec::with_capacity(changed.len() + again.len());
                 for id in changed {
                     if let Some(ordinal) = self.ordinal(id)? {
@@ -165,7 +205,7 @@ impl Store {
             }
             // Only the unread portion of the original change set carries
             // over. The caller can ask again for additional items.
-            if !matches!(&self.following, Following::Changed(changed) if !changed.contains(&id)) {
+            if !matches!(&self.following, Following::Changed { ids, .. } if !ids.contains(&id)) {
                 remaining.insert(id);
             }
         }
@@ -540,5 +580,68 @@ mod tests {
                 .iter()
                 .all(|id| rest.items.iter().any(|item| &item.id == id))
         );
+    }
+
+    /// A daemon that takes over a helper has read nothing of what the one
+    /// before it was served.
+    #[test]
+    fn a_new_follower_is_served_the_whole_conversation() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store.follow();
+        let count = REMEMBERED + 1;
+        let item = |index| command(&format!("c{index}"), "", ToolStatus::Succeeded);
+        for index in 0..count {
+            store.apply(Event::Item(item(index))).unwrap();
+        }
+        for _ in 0..2 {
+            let first = store.unread_after(0, &[]).unwrap();
+            assert!(!first.restarted && !first.has_earlier && !first.more);
+            assert_eq!(first.items.len(), count);
+            assert_eq!(first.items[0].id, "c0");
+            assert!(store.unread_after(1, &[]).unwrap().items.is_empty());
+            store.apply(Event::Item(item(7))).unwrap();
+            assert_eq!(ids(&store.unread_after(2, &[]).unwrap()), ["c7"]);
+        }
+    }
+
+    #[test]
+    fn a_follower_that_a_read_never_reached_is_served_it_again() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store.follow();
+        let item = |id| Event::Item(command(id, "", ToolStatus::Succeeded));
+        store.apply(item("a")).unwrap();
+        store.unread_after(0, &[]).unwrap();
+        store.apply(item("b")).unwrap();
+        assert_eq!(ids(&store.unread_after(1, &[]).unwrap()), ["b"]);
+        // Its answer was lost, so the follower still counts one.
+        assert_eq!(ids(&store.unread_after(1, &[]).unwrap()), ["a", "b"]);
+        store.apply(item("c")).unwrap();
+        assert_eq!(ids(&store.unread_after(2, &[]).unwrap()), ["c"]);
+    }
+
+    /// What waits to be served doesn't use up what is remembered besides.
+    #[test]
+    fn a_long_conversation_goes_on_while_it_is_served() {
+        let mut store = Store::at(std::env::temp_dir()).unwrap();
+        store.follow();
+        let big = "x".repeat(BODY_BYTES);
+        let large = READ_BYTES / BODY_BYTES + 1;
+        for index in 0..large {
+            let item = command(&format!("b{index}"), &big, ToolStatus::Succeeded);
+            store.apply(Event::Item(item)).unwrap();
+        }
+        let add = |store: &mut Store, ids: std::ops::Range<usize>| {
+            for index in ids {
+                let item = command(&format!("c{index}"), "", ToolStatus::Succeeded);
+                store.apply(Event::Item(item)).unwrap();
+            }
+        };
+        add(&mut store, 0..REMEMBERED);
+        let first = store.unread_after(0, &[]).unwrap();
+        assert!(first.more);
+        add(&mut store, REMEMBERED..REMEMBERED + 2);
+        let rest = store.unread_after(1, &[]).unwrap();
+        assert!(!rest.more && !rest.restarted && !rest.has_earlier);
+        assert_eq!(first.items.len() + rest.items.len(), large + REMEMBERED + 2);
     }
 }

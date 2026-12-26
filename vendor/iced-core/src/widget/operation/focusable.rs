@@ -23,6 +23,14 @@ pub trait Focusable {
     fn is_focus_stop(&self) -> bool {
         true
     }
+
+    /// Returns whether the widget is a control, which answers keys itself.
+    ///
+    /// Selectable text is not: it holds focus for its selection to be copied,
+    /// and a key pressed over it is not meant for the controls around it.
+    fn is_control(&self) -> bool {
+        true
+    }
 }
 
 /// Whether keyboard traversal counts `state` as a stop: one that accepts focus

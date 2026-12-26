@@ -1,0 +1,116 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::UpdateInterruptionImpact"
+  },
+  "server": {
+    "Option": {
+      "Container": "cagents::terminal::ipc::named::UpdateInterruptionImpactReply"
+    }
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::UpdateInterruptionImpact": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "inventory_generation",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::UpdateInterruptionImpactReply": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::update::impact::SessionImpact"
+          }
+        ],
+        [
+          "paired_input_pending",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::update::impact::Disposition": {
+      "Enum": [
+        [
+          "continues",
+          "Unit"
+        ],
+        [
+          "resumes",
+          "Unit"
+        ],
+        [
+          "waits_for_idle",
+          "Unit"
+        ],
+        [
+          "interrupted",
+          "Unit"
+        ],
+        [
+          "resume_picker",
+          "Unit"
+        ],
+        [
+          "blocked",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::update::impact::SessionImpact": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::update::impact::SessionKind"
+          }
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "identity",
+          "Str"
+        ],
+        [
+          "disposition",
+          {
+            "Container": "cagents::update::impact::Disposition"
+          }
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "interrupted_subagents",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::update::impact::SessionKind": {
+      "Enum": [
+        [
+          "terminal",
+          "Unit"
+        ],
+        [
+          "native_chat",
+          "Unit"
+        ]
+      ]
+    }
+  }
+}

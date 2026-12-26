@@ -227,7 +227,7 @@ pub(super) fn install_fake_with_child(
     let slot: Arc<Mutex<Option<FakeHandle>>> = Arc::new(Mutex::new(None));
     let sink = Arc::clone(&slot);
     let handler = Arc::new(handler);
-    manager.set_transport(Arc::new(move |_spec: &LaunchSpec| {
+    manager.set_transport(transport_factory(move |_| {
         let capabilities = capabilities.clone();
         let handler = Arc::clone(&handler);
         let (mut transport, handle) =
@@ -246,7 +246,7 @@ pub(super) fn install_fake_with_child(
             });
         transport.child = child.lock().expect("child slot").take();
         *sink.lock().expect("transport slot") = Some(handle);
-        Ok(transport)
+        std::future::ready(Ok(transport))
     }));
     slot
 }

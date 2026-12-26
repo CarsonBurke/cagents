@@ -22,6 +22,13 @@ SELECTION = {
     "src/agent_execution.rs": ("Run", "Summary", "Reply"),
 }
 MAX_BYTES = 8 * 1024 * 1024
+# Numbers main took by mistake and gave back before a build that speaks them was
+# released or installed. Main may return from one to the number before it. Its
+# snapshot stays, and no contract takes it again: a development build may still
+# speak it.
+WITHDRAWN = {
+    333: "#11297 raised it for a removal plan's blockers, which can be asked for by name",
+}
 
 
 class ContractError(Exception):
@@ -176,7 +183,7 @@ def compare_base(root, base, current):
     # This also protects the first adoption of the guard, when the base has
     # no snapshot yet. The base is supplied by CI, not read from a head file.
     previous_version = SOURCE.protocol_version(git(root, "show", f"{resolved}:src/terminal/ipc.rs").decode())
-    if current["protocol"] < previous_version:
+    if any(number not in WITHDRAWN for number in range(current["protocol"] + 1, previous_version + 1)):
         raise ContractError("The protocol number cannot move backwards from the comparison base")
     if current["protocol"] == previous_version:
         previous_path = f"{FIXTURES}/{previous_version}.json"
@@ -211,7 +218,9 @@ def main():
         version = current["protocol"]
         if not 0 < version <= 65535:
             raise ContractError("The protocol snapshot requires a nonzero u16 version")
-        if files and version < max(files):
+        if version in WITHDRAWN:
+            raise ContractError(f"Protocol {version} was withdrawn; choose an unused higher PROTOCOL_VERSION")
+        if any(version < number for number in files if number not in WITHDRAWN):
             raise ContractError("The current protocol is older than a recorded snapshot")
         if args.base_ref:
             compare_base(root, args.base_ref, current)

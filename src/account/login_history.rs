@@ -157,8 +157,6 @@ pub(super) fn record(
     entry: &super::observations::Entry,
     now: u64,
 ) -> io::Result<()> {
-    use std::{io::Write, os::unix::fs::PermissionsExt};
-
     let Some(signed_in) = login_state(entry) else {
         return Ok(());
     };
@@ -167,7 +165,10 @@ pub(super) fn record(
     if observed_at_ms > future {
         return Ok(());
     }
-    crate::secure_file::reject_symlink_components(directory)?;
+    crate::secure_file::prepare_private_directory(directory)?;
+    // The usage cache's lock is another directory's, which not everybody who
+    // writes here has to share.
+    let _lock = crate::instance::owned_lock(&directory.join("lock"), libc::LOCK_EX)?;
     let path = record_path(directory, account);
     let home = sha256_hex(key);
     let mut record = match read_record(&path) {
@@ -241,21 +242,14 @@ pub(super) fn record(
             record.events.drain(..record.events.len() - MAX_EVENTS);
         }
     }
-    crate::secure_file::prepare_private_directory(directory)?;
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".history-")
-        .permissions(PermissionsExt::from_mode(0o600))
-        .tempfile_in(directory)?;
-    serde_json::to_writer(&mut temporary, &record).map_err(io::Error::other)?;
-    if temporary.as_file().metadata()?.len() > MAX_BYTES {
+    let bytes = serde_json::to_vec(&record).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Sign-in history is too large",
         ));
     }
-    temporary.flush()?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    crate::secure_file::replace_private_file(&path, &bytes)?;
     Ok(())
 }
 

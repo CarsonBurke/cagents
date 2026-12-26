@@ -11,9 +11,11 @@
 //! one: a file reading `restoring` reports a restore still in progress, and
 //! one reading `retained: DETAIL` reports a restore held for recovery with
 //! that reason (`retained` alone reports a Codex listener timeout).
-//! Removing the file ends it, and the daemon reports ready. No owner is
-//! retained or adopted: only what clients are told and admitted changes. Any
-//! other home, or a home without the marker, is unaffected.
+//! Removing the file ends it, and the daemon reports ready. A daemon that is
+//! still starting goes by its real sessions, and by the file once it has
+//! started. No owner is retained or adopted: only what clients are told and
+//! admitted changes. Any other home, or a home without the marker, is
+//! unaffected.
 //!
 //! A second marker, [`STOPPED_MARKER`], stands in for an update whose restore
 //! stopped a conversation's failed restart: see [`stopped`].

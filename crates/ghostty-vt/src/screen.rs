@@ -3,7 +3,7 @@
 use std::marker::PhantomData;
 
 use crate::{
-    error::{Result, from_result, from_result_with_len},
+    error::{Error, Result, from_result, from_result_with_len},
     ffi,
     style::Style,
 };
@@ -50,6 +50,22 @@ impl GridRef<'_> {
             inner,
             _terminal: PhantomData,
         }
+    }
+
+    /// The cell at `column` of the same row, without finding the row again,
+    /// which walks the history from its start. Only a column up to this one is
+    /// known to be within the row's page, so a later one is an invalid value.
+    pub fn at_column(&self, column: u16) -> Result<Self> {
+        if column > self.inner.x {
+            return Err(Error::InvalidValue);
+        }
+        Ok(Self {
+            inner: ffi::GridRef {
+                x: column,
+                ..self.inner
+            },
+            _terminal: PhantomData,
+        })
     }
 
     /// The row the cell is in.

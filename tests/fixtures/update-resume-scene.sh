@@ -36,18 +36,6 @@ shot() {
     evidence shot "$1"
 }
 
-# The centre of the last OCR line reading exactly $1.
-exact() {
-    evidence drive observe 2>/dev/null | python3 -c 'import re,sys
-want=sys.argv[1]; found=None
-for line in sys.stdin:
- m=re.search(r"\[t\d+\]\s+(\d+),\s+(\d+)\s+(\d+)x(\d+)\s+(.*)$",line)
- if m and m[5].strip()==want:
-  found=tuple(map(int,m.groups()[:4]))
-assert found, f"no {want!r} on screen"
-x,y,w,h=found; print(f"{x+w//2},{y+h//2}")' "$1"
-}
-
 record_update() {
     evidence env python3 - "$fx/home/.config/fixture-update-review.json" "$scene" <<'FIXTURE'
 import json, os, sqlite3, sys, uuid
@@ -169,7 +157,7 @@ shots|continued-shots|rewritten-shots)
         </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/update-resume-relaunch.log" 2>&1 &
     evidence drive wait "$channel_title" --timeout 60 >/dev/null
     sleep 3
-    evidence drive click "$channel_title"
+    evidence drive click "Open channel $channel_title"
     sleep 3
     if [ "$scene" = rewritten-shots ]; then
         shot rewritten-claude-inputs
@@ -177,18 +165,14 @@ shots|continued-shots|rewritten-shots)
     else
         shot update-resume-offer
     fi
-    if [ "$scene" = shots ] && evidence drive observe 2>/dev/null | grep -q 'Resume all'; then
-        # The last Resume belongs to the settings conversation.
-        evidence drive click "$(exact Resume)"
+    if [ "$scene" = shots ] && evidence drive observe 2>/dev/null | grep -q 'Resume every chat listed'; then
+        evidence drive click 'Resume settings'
         sleep 6
         shot update-resume-one-resumed
-        # Its tab, third in the 1500-pixel session; OCR misreads the title.
-        evidence drive click 560,22 >/dev/null
+        evidence drive click 'Chat pane settings' >/dev/null
         sleep 3
         shot update-resume-continued
-        # The offer's close button sits just right of Resume all.
-        all=$(exact 'Resume all')
-        evidence drive click "$((${all%,*} + 68)),${all#*,}"
+        evidence drive click 'Dismiss the offer'
         sleep 2
         shot update-resume-dismissed
     fi

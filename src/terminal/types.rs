@@ -246,6 +246,19 @@ pub struct KeyInput {
     pub unshifted_codepoint: Option<char>,
 }
 
+impl KeyInput {
+    /// Whether pressing it interrupts the program.
+    pub fn is_interrupt(&self) -> bool {
+        matches!(self.action, KeyAction::Press | KeyAction::Repeat)
+            && self.modifiers.control
+            && !self.modifiers.alt
+            && !self.modifiers.super_key
+            && matches!(self.key, TerminalKey::Character('c' | 'C'))
+            // With more text it is ordinary input.
+            && self.text.as_ref().is_none_or(|text| text.chars().nth(1).is_none())
+    }
+}
+
 /// Where pasted text came from, which decides how much of it may act as keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PasteOrigin {

@@ -1136,6 +1136,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                     revision: base,
                     content_hash: Some(*blake3::hash(&bytes).as_bytes()),
                 },
+                unless_read_only: false,
                 content: content.into(),
             })
         };
@@ -1195,6 +1196,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                 worktree: root.clone(),
                 path: path.clone(),
                 expected,
+                unless_read_only: false,
                 content: "a save from before revision checks".into(),
             });
             let error = execute(serde_json::to_string(&legacy).unwrap()).unwrap_err();
@@ -1230,6 +1232,7 @@ fn a_delayed_repository_save_cannot_replace_the_bytes_acknowledged_by_either_edi
                 revision: committed,
                 content_hash: Some(*blake3::hash(b"original").as_bytes()),
             },
+            unless_read_only: false,
             content: "next".into(),
         }))
         else {
@@ -1282,6 +1285,7 @@ fn a_save_does_not_wait_for_a_commit_in_its_worktree() {
                     revision,
                     content_hash: Some(*blake3::hash(&bytes).as_bytes()),
                 },
+                unless_read_only: false,
                 content: "edited".into(),
             }));
             saved.send(reply).unwrap();
@@ -1334,4 +1338,64 @@ fn a_device_reads_what_each_checkout_holds_and_leaves_out_one_it_cannot() {
         .collect::<Vec<_>>();
     assert_eq!(held, [(&changed, 1, true), (&clean, 0, true)]);
     assert!(statuses.iter().all(|(_, status)| status.entries.is_empty()));
+}
+
+/// A window reads what a hook printed from the reply itself.
+#[test]
+fn a_refused_commit_is_answered_with_what_its_hook_said() {
+    use cagents::repository::{CommitOutcome, CommitRequest, MutationFailure};
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let directory = tempfile::tempdir().unwrap();
+    let checkout = directory.path();
+    git_output(checkout, &["init", "-q", "--template="]);
+    for (name, value) in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+        ("core.hooksPath", ".git/hooks"),
+    ] {
+        git_output(checkout, &["config", name, value]);
+    }
+    git_output(checkout, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    fs::write(checkout.join("notes"), b"work\n").unwrap();
+    git_output(checkout, &["add", "notes"]);
+    let hook = checkout.join(".git/hooks/pre-commit");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        "#!/bin/sh\necho lint failed >&2\n\
+         echo from https://user:made-up@example.invalid/a.git >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let reply = repository(
+        RepositoryRequest::Commit {
+            request: CommitRequest {
+                worktree: checkout.to_owned(),
+                message: "second".into(),
+            },
+            amend: false,
+            amends: None,
+            shown: None,
+        },
+        usize::MAX,
+        None,
+    )
+    .unwrap();
+    let outcome = serde_json::from_str::<RepositoryReply>(&reply)
+        .unwrap()
+        .into_commit()
+        .unwrap();
+    let CommitOutcome::NotCreated {
+        failure: MutationFailure::Process(failure),
+    } = outcome
+    else {
+        panic!("expected the hook to refuse the commit: {outcome:?}");
+    };
+    assert_eq!(
+        String::from_utf8(failure.stderr).unwrap(),
+        "lint failed\nfrom https://[redacted]@example.invalid/a.git\n"
+    );
 }

@@ -11,6 +11,7 @@ use cagents::{
     daemon::holder_registry::{Kind, Process, Record},
     device_service::{Operation, Reply},
     model::{LaunchRecipe, TerminalContinuity, TerminalExit, TerminalId, TerminalSession},
+    terminal_ipc::StartupState,
     upgrade::UnreadableProcess,
     workspace_model::{removal::TerminalCleanupAuthority, views::TerminalRemovalBasis},
 };
@@ -65,6 +66,7 @@ impl PrivateDaemon {
         let log = root.path().join("daemon.log");
         let child = Command::new(env!("CARGO_BIN_EXE_cagentsd"))
             .env(cagents::account::probe::login_path::ADOPTED_ENV, "1")
+            .env(cagents::daemon::supervision::SUPERVISOR_ENV, "off")
             .env("HOME", &home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("XDG_STATE_HOME", root.path().join("state"))
@@ -87,7 +89,11 @@ impl PrivateDaemon {
         };
         let deadline = Instant::now() + DEADLINE;
         loop {
-            if ControlClient::connect(&daemon.socket).is_ok() {
+            // It answers before it knows which sessions are there.
+            if ControlClient::connect(&daemon.socket)
+                .and_then(|mut client| client.startup_state())
+                .is_ok_and(|state| state == StartupState::Ready)
+            {
                 return daemon;
             }
             assert!(

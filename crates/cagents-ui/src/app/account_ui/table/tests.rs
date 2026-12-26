@@ -1,22 +1,13 @@
 use super::*;
 
-#[test]
-fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+/// What pressing the button labelled `label` in `login`'s row sends.
+fn pressed_in_row(login: &Login, label: &str) -> Vec<Message> {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
 
-    let key = uuid::Uuid::from_u128(622);
-    let login = Login {
-        phase: LoginPhase::CallbackBlocked,
-        ..Login::new(
-            Provider::Codex,
-            key,
-            "/cagents-fixture/accounts/codex".into(),
-        )
-    };
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
-        login_row(&login),
+        login_row(login),
         iced::Size::new(1_100.0, 100.0),
         Cache::new(),
         &mut renderer,
@@ -32,9 +23,9 @@ fn a_blocked_login_row_sends_use_code_for_its_own_login() {
         .root()
         .iter()
         .chain(tree.children())
-        .find(|node| node.node().label() == Some("Use code"))
+        .find(|node| node.node().label() == Some(label))
         .and_then(|node| node.node().bounds())
-        .expect("the blocked row offers Use code");
+        .expect("the row offers it");
     let point = iced::Point::new(
         ((bounds.x0 + bounds.x1) / 2.0) as f32,
         ((bounds.y0 + bounds.y1) / 2.0) as f32,
@@ -51,9 +42,57 @@ fn a_blocked_login_row_sends_use_code_for_its_own_login() {
         &mut clipboard::Null,
         &mut messages,
     );
+    messages
+}
+
+fn codex_login(phase: LoginPhase) -> Login {
+    Login {
+        phase,
+        ..Login::new(
+            Provider::Codex,
+            uuid::Uuid::from_u128(622),
+            "/cagents-fixture/accounts/codex".into(),
+        )
+    }
+}
+
+#[test]
+fn a_blocked_login_row_sends_use_code_for_its_own_login() {
+    let login = codex_login(LoginPhase::CallbackBlocked);
     assert!(matches!(
-        messages.as_slice(),
-        [Message::AccountUi(Action::UseCodeForBlockedLogin(login))] if *login == key
+        pressed_in_row(&login, "Use code").as_slice(),
+        [Message::AccountUi(Action::UseCodeForBlockedLogin(key))] if *key == login.key
+    ));
+}
+
+#[test]
+fn a_login_row_left_to_the_reader_says_what_to_do_next() {
+    for (phase, caption) in [
+        (
+            LoginPhase::Unconfirmed,
+            "Couldn't check which account signed in.",
+        ),
+        (LoginPhase::SaveFailed, "The account couldn't be saved."),
+    ] {
+        let login = codex_login(phase);
+        assert_eq!(login_caption(&login), caption);
+        assert!(matches!(
+            pressed_in_row(&login, "Try again").as_slice(),
+            [Message::AccountUi(Action::CheckLogin(key))] if *key == login.key
+        ));
+        assert!(matches!(
+            pressed_in_row(&login, "Leave it for later").as_slice(),
+            [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
+        ));
+    }
+    let login = codex_login(LoginPhase::Unfinished);
+    assert_eq!(
+        login_caption(&login),
+        "The sign-in didn't finish. Try again from its tab."
+    );
+    assert!(matches!(
+        pressed_in_row(&login, "Cancel sign-in").as_slice(),
+        [Message::AccountUi(Action::CancelLogin(key))] if *key == login.key
     ));
 }
 
@@ -65,6 +104,7 @@ fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
         home: "/cagents-fixture/accounts/codex/1".into(),
         phase: LoginPhase::Waiting,
         attempts: 0,
+        asked_of: None,
         next_check: 0,
         started_at: 0,
         recovered: false,
@@ -114,16 +154,16 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
         }
     }
     assert_eq!(dropped, Column::DROP_ORDER.to_vec());
-    // The session and week stay, on narrower meters, before they stack.
+    // The week and session stay, on narrower meters, before they stack.
     let narrow = layout(640.0);
-    assert_eq!(narrow.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(narrow.columns, [Column::Weekly, Column::Session]);
     assert_eq!(narrow.meter, NARROW_METER_WIDTH);
     assert!(!narrow.stacked);
     // A narrower meter has no room for when its window resets beside when
     // it runs out.
     assert!(narrow.tight_meters());
     let stacked = layout(520.0);
-    assert_eq!(stacked.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(stacked.columns, [Column::Weekly, Column::Session]);
     assert!(stacked.stacked && !stacked.compact_toolbar);
     assert!(layout(400.0).compact_toolbar);
 }
@@ -157,6 +197,152 @@ fn providers_that_report_no_usage_share_one_compact_list() {
         texts.iter().any(|text| text == "Usage not reported"),
         "{texts:?}"
     );
+}
+
+/// A provider without a heading still has Rename, a project's choice and
+/// failed checks in its row: each shows there as it does in a figured one.
+#[test]
+fn a_provider_that_reports_no_usage_shows_its_rename_project_and_failed_check() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let muse = Account::system(Provider::Muse);
+    let now = app.account_ui.now_ms;
+    let state = app
+        .account_ui
+        .account_mut(&muse.id())
+        .expect("Muse's own login is tracked");
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = Some(UsageSnapshot::state(UsageStatus::Ok, "", now));
+    let project = (
+        crate::model::ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    );
+    let list = |app: &Cagents, width: f32| {
+        let layout = layout(width);
+        assert_eq!(layout.stacked, width < 500.0);
+        rendered_texts(
+            unreported_list(app, &[Provider::Muse], &layout, Some(project))
+                .expect("Muse has a row"),
+            width,
+        )
+    };
+    let shows = |texts: &[String], words: &str| texts.iter().any(|text| text.contains(words));
+    let hint = "Enter to save, Escape to cancel";
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        for absent in ["Fixture", "Muse did not answer", hint, "Try again"] {
+            assert!(!shows(&texts, absent), "{width}: {texts:?}");
+        }
+    }
+
+    app.choose_accounts_for_test(|registry| {
+        registry.set_label(&muse, Some("Personal".into()));
+        registry.set_project_default(Path::new("/fixture"), &muse);
+    });
+    app.account_ui
+        .account_mut(&muse.id())
+        .unwrap()
+        .usage_for_test()
+        .failure = Some("Muse did not answer within 30 seconds".into());
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        for shown in [
+            "Muse · Personal",
+            "Fixture",
+            "Usage not reported",
+            "Check failed: Muse did not answer within 30 seconds",
+            "Try again",
+        ] {
+            assert!(shows(&texts, shown), "{width}, {shown}: {texts:?}");
+        }
+        // There were no figures to show in the first place.
+        assert!(!shows(&texts, "figures"), "{width}: {texts:?}");
+    }
+
+    drop(app.update_account_ui(Action::Rename(muse.id())));
+    for width in [1_200.0, 400.0] {
+        let texts = list(&app, width);
+        assert!(shows(&texts, hint), "{width}: {texts:?}");
+    }
+}
+
+/// A long name shortens in a wide row as in a narrow one: the way to check
+/// again after a failure keeps its room.
+#[test]
+fn a_long_name_leaves_a_provider_without_figures_its_remedy() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let muse = Account::system(Provider::Muse);
+    let state = app
+        .account_ui
+        .account_mut(&muse.id())
+        .expect("Muse's own login is tracked");
+    state.usage_for_test().present = true;
+    state.usage_for_test().snapshot = None;
+    state.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());
+    app.choose_accounts_for_test(|registry| {
+        registry.set_project_default(Path::new("/fixture"), &muse);
+    });
+    let project = (
+        crate::model::ProjectId::new(),
+        "Fixture",
+        Path::new("/fixture"),
+    );
+    let width = 640.0;
+    let layout = layout(width);
+    assert!(!layout.stacked);
+    let mut retry = |name: &str| {
+        app.choose_accounts_for_test(|registry| registry.set_label(&muse, Some(name.into())));
+        let list = unreported_list(&app, &[Provider::Muse], &layout, Some(project))
+            .expect("Muse has a row");
+        accessible(list, iced::Size::new(width, 200.0))
+            .into_iter()
+            .filter(|(label, ..)| label == "Try again")
+            .map(|(_, bounds, _)| bounds)
+            .find(|bounds| bounds.width > 0.0)
+            .expect("the check can be tried again")
+    };
+    // It stands in the same place on every row, as the other accounts' do.
+    let short = retry("Me");
+    assert_eq!(
+        retry("a-very-long-login-name-for-one-person@a-long-domain.example.test"),
+        short
+    );
+}
+
+/// The form an existing home is typed into holds one at a time, so the menu
+/// offers no other while that one is being added, and says why.
+#[test]
+fn a_home_being_added_leaves_the_menus_other_homes_waiting() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let size = iced::Size::new(420.0, 900.0);
+    let unavailable = |app: &Cagents| {
+        accessible(add_menu(&app.account_ui, false), size)
+            .into_iter()
+            .filter(|(_, _, enabled)| !enabled)
+            .map(|(label, ..)| label)
+            .collect::<Vec<_>>()
+    };
+    let waiting = |app: &Cagents| {
+        rendered_texts(add_menu(&app.account_ui, false), size.width)
+            .iter()
+            .filter(|text| *text == "Another home is still being added")
+            .count()
+    };
+    let homes = [
+        "Existing Claude home",
+        "Existing Codex home",
+        "Existing Antigravity home",
+    ];
+    for home in homes {
+        assert!(!unavailable(&app).iter().any(|label| label == home));
+    }
+    assert_eq!(waiting(&app), 0);
+
+    app.account_ui.table.linking = true;
+    for home in homes {
+        assert!(unavailable(&app).iter().any(|label| label == home));
+    }
+    assert_eq!(waiting(&app), homes.len());
 }
 
 #[test]
@@ -194,10 +380,10 @@ fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     assert_eq!(used("Claude and GPT models", true), Some(0.86));
     assert_eq!(used("Claude and GPT models", false), None);
     // No "Model week" column of a pool's figures: they are the pools'
-    // own, under their names.
+    // own, under their names, with Week first.
     assert_eq!(
         shown_columns(&state, &[Provider::Antigravity]),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // A warning from the other pool is not Gemini's.
     let gemini = &snapshot.windows[0];
@@ -229,41 +415,83 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session warns with its reset beside a glyph,
-    // which a screen reader hears in words; the week does nothing of the
-    // kind.
-    let session_meter = |window: &UsageWindow, narrow: bool| {
+    // Without a forecast, a non-lead shorter limit does not get a "Running
+    // low" badge or accessible label even at 5% left; it only colours its own
+    // countdown words. A leading window (such as the week when low, or a
+    // session-only account) carries "Running low" and its reset beside a glyph.
+    let window_meter = |acc: &AccountState, window: &UsageWindow, narrow: bool| {
         meter(
             Ok(window),
             None,
             None,
             1_000,
             AccountUsageDisplay::Left,
-            Some(&account),
+            Some(acc),
             false,
             narrow,
         )
     };
-    let label = |window| {
-        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
-            .into_iter()
-            .map(|(label, _, _)| label)
-            .collect::<Vec<_>>()
-            .join("\n")
+    let label = |acc: &AccountState, window| {
+        accessible(
+            window_meter(acc, window, false),
+            iced::Size::new(240.0, 60.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
-    assert!(label(session).contains("Running low"), "{}", label(session));
-    assert!(!label(week).contains("Running low"), "{}", label(week));
-    let countdown = reset_countdown(session, 1_000).unwrap();
+    assert!(
+        !label(&account, session).contains("Running low"),
+        "{}",
+        label(&account, session)
+    );
+    assert!(
+        !label(&account, week).contains("Running low"),
+        "{}",
+        label(&account, week)
+    );
+    let session_countdown = reset_countdown(session, 1_000).unwrap();
+    let texts = rendered_texts(window_meter(&account, session, false), METER_WIDTH);
+    assert!(texts.contains(&session_countdown), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.starts_with("resets ")),
+        "shorter limit does not show a Running low warning badge: {texts:?}"
+    );
+
+    // When the leading window itself (here, the week) is low, it warns with
+    // its reset beside a glyph, which a screen reader hears as "Running low".
+    let mut low_week = account_with(Provider::Codex, 11, Some((0.2, resets_at)));
+    {
+        let snapshot = low_week.usage_for_test().snapshot.as_mut().unwrap();
+        snapshot.status = UsageStatus::Warning;
+        snapshot.windows.push(UsageWindow {
+            key: "week".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Week".into(),
+            used: 0.95,
+            resets_at: Some(resets_at + 86_400),
+            span_secs: None,
+            binding: false,
+        });
+    }
+    let lead_week = &figures(&low_week).unwrap().windows[1];
+    assert!(
+        label(&low_week, lead_week).contains("Running low"),
+        "{}",
+        label(&low_week, lead_week)
+    );
+    let countdown = reset_countdown(lead_week, 1_000).unwrap();
     let unscheduled = UsageWindow {
         resets_at: None,
-        ..session.clone()
+        ..lead_week.clone()
     };
     let passed = UsageWindow {
         resets_at: Some(0),
-        ..session.clone()
+        ..lead_week.clone()
     };
     for narrow in [false, true] {
-        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, lead_week, narrow), METER_WIDTH);
         let warns = if narrow {
             countdown.clone()
         } else {
@@ -275,10 +503,10 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
             "{narrow}: {texts:?}"
         );
         // A reading may still carry a reset that has passed.
-        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &passed, narrow), METER_WIDTH);
         assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
         // With no reset to give, the word stands in for it.
-        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &unscheduled, narrow), METER_WIDTH);
         assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
     }
 
@@ -318,11 +546,11 @@ fn columns_no_listed_account_reports_are_left_out() {
         ..State::default()
     };
     let providers = [Provider::Claude, Provider::Codex];
-    // With no figures anywhere, the session and week keep their room
+    // With no figures anywhere, the week and session keep their room
     // for what each row says in their place.
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     state.accounts.insert(0, weekly);
     // No session, model window or extra usage anywhere.
@@ -334,7 +562,7 @@ fn columns_no_listed_account_reports_are_left_out() {
         .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -349,7 +577,7 @@ fn a_missing_figure_says_why() {
     let id = Account::system(Provider::Claude).id();
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let account = app.account_ui.account(&id).unwrap();
-    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let columns = [Column::Weekly, Column::Session, Column::Credits];
     let labels: Vec<String> = accessible(
         row(
             &app,
@@ -371,7 +599,7 @@ fn a_missing_figure_says_why() {
         assert!(labels.iter().any(|label| label == reason), "{labels:?}");
     }
     assert!(
-        !labels.iter().any(|label| label.contains("session limit")),
+        !labels.iter().any(|label| label.contains("5-hour limit")),
         "{labels:?}"
     );
 }
@@ -393,7 +621,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     };
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let figures = texts(&app);
-    assert!(figures.contains(&"Session".to_owned()), "{figures:?}");
+    assert!(figures.contains(&"5-hour".to_owned()), "{figures:?}");
 
     let account = app.account_ui.account_mut(&id).unwrap();
     account.usage_for_test().snapshot = None;
@@ -406,7 +634,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     assert!(
         !failed
             .iter()
-            .any(|text| text == "Session" || text == "Week" || text.contains("could not read")),
+            .any(|text| text == "5-hour" || text == "Week" || text.contains("could not read")),
         "{failed:?}"
     );
 
@@ -532,6 +760,98 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
 }
 
 #[test]
+fn session_out_account_keeps_its_week_bar_and_stays_in_week_order() {
+    let mut usable = account_with(Provider::Claude, 1, Some((0.2, 500)));
+    usable
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows
+        .push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.52,
+            resets_at: Some(500_000),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    let mut session_out = account_with(Provider::Claude, 2, Some((1.0, 500)));
+    let snapshot = session_out.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.38,
+        resets_at: Some(500_000),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    snapshot.status = UsageStatus::Limited;
+
+    let mut state = State {
+        accounts: vec![session_out, usable],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    // The shorter limit never moves an account: 62% week stays ahead of 48%
+    // week even while its session is out.
+    let sorted: Vec<u128> = rows(&state, Provider::Claude, Sort::Headroom)
+        .iter()
+        .map(|row| row.account.registry_key().unwrap().as_u128())
+        .collect();
+    assert_eq!(sorted, [2, 1]);
+    // Session-out account with 62% week left keeps its meter bars rather than
+    // collapsing into a single "Out of usage" problem banner.
+    assert!(problem(&state, &state.accounts[0], state.now_ms).is_none());
+    // Its session meter says "out · …" without a "Running low" badge or label.
+    let session_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let session_el = meter(
+        Ok(session_win),
+        None,
+        None,
+        state.now_ms,
+        AccountUsageDisplay::Left,
+        Some(&state.accounts[0]),
+        false,
+        false,
+    );
+    let labels = accessible(session_el, iced::Size::new(240.0, 60.0))
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!labels.contains("Running low"), "{labels}");
+
+    // When ordinary usage is still allowed, a 100% shorter limit does not say "out".
+    state.accounts[0]
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .ordinary_usage_allowed = Some(true);
+    let allowed_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let allowed_texts = rendered_texts(
+        meter(
+            Ok(allowed_win),
+            None,
+            None,
+            state.now_ms,
+            AccountUsageDisplay::Left,
+            Some(&state.accounts[0]),
+            false,
+            false,
+        ),
+        METER_WIDTH,
+    );
+    assert!(
+        !allowed_texts.iter().any(|text| text.starts_with("out")),
+        "{allowed_texts:?}"
+    );
+}
+
+#[test]
 fn a_figure_that_is_not_a_number_sorts_after_those_that_are() {
     let state = State {
         accounts: vec![
@@ -651,22 +971,6 @@ fn failed_system_rows_keep_their_reason_and_retry_at_every_width() {
 }
 
 #[test]
-fn escape_closes_a_menu_before_a_rename() {
-    let id = Account::system(Provider::Claude).id();
-    let mut table = Table {
-        menu: Some(id.clone()),
-        rename: Some((id.clone(), "Work".into())),
-        ..Table::default()
-    };
-    table.escape();
-    assert_eq!(table.menu, None);
-    assert!(table.rename.is_some());
-    table.escape();
-    assert_eq!(table.rename, None);
-    assert!(!table.has_popup());
-}
-
-#[test]
 fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
     use iced::{
         Size,
@@ -686,8 +990,13 @@ fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
         let label = format!("Work <{mailbox}>");
         app.account_ui.set_fixture_label(&id, Some(&label));
         let alias = app.account_ui.display_address(mailbox);
-        let expected_label = format!("Work <{alias}>");
+        let shown = format!("Work <{alias}>");
         for renaming in [false, true] {
+            let expected_label = if renaming {
+                format!("Name for {shown}")
+            } else {
+                shown.clone()
+            };
             app.account_ui.table.rename = renaming.then(|| (id.clone(), label.clone()));
             let account = app.account_ui.account(&id).unwrap();
             let mut ui = UserInterface::build(
@@ -717,6 +1026,81 @@ fn evidence_account_label_and_rename_field_hide_complete_mailboxes() {
             };
             assert_eq!(entry.value(), renaming.then_some(expected_value.as_str()));
         }
+    }
+}
+
+/// What `element` says to a screen reader by itself, as it comes.
+fn said(mut element: Element<'_, Message>) -> Vec<String> {
+    let nodes = crate::app::tests::accessible_nodes(
+        &mut element,
+        &crate::app::tests::headless_renderer(),
+        iced::Size::new(500.0, 200.0),
+    );
+    nodes
+        .iter()
+        .map(|node| node.node())
+        .filter(|node| node.role() == iced_accessibility::accesskit::Role::Status)
+        .filter_map(|node| node.label().map(str::to_owned))
+        .collect()
+}
+
+/// A name another account has is refused as it is typed, in a caption the
+/// keyboard isn't on.
+#[test]
+fn a_name_already_taken_is_said_as_it_is_typed() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 41);
+    let other = app.account_ui.add_managed_fixture(Provider::Codex, 42);
+    app.account_ui.set_fixture_label(&other, Some("Work"));
+    let mut typed = |name: &str| {
+        app.account_ui.table.rename = Some((id.clone(), name.to_owned()));
+        said(account_cell(
+            &app,
+            app.account_ui.account(&id).unwrap(),
+            None,
+        ))
+    };
+    assert!(typed("Wor").is_empty());
+    assert_eq!(typed("Work"), [NAME_TAKEN]);
+}
+
+/// A sign-in says each step that lasts as it comes to it, and at once why it
+/// stopped at a busy port. Its row opens with the terminal the person asked
+/// for, and a notice tells of one that couldn't be discarded.
+#[test]
+fn a_sign_in_says_the_steps_it_goes_through() {
+    let mut listener = crate::app::tests::Listener::new();
+    let steps: [(LoginPhase, u64, &[&str]); 6] = [
+        (LoginPhase::Waiting, 1_000, &[]),
+        (LoginPhase::Verifying, 100, &[]),
+        (
+            LoginPhase::Verifying,
+            1_000,
+            &["Checking which account signed in…"],
+        ),
+        (
+            LoginPhase::CallbackBlocked,
+            100,
+            &[account::login::PORT_BUSY],
+        ),
+        (LoginPhase::CodeStarted, 1_000, &["Code sign-in started."]),
+        (LoginPhase::DiscardFailed, 1_000, &[]),
+    ];
+    for (phase, millis, heard) in steps {
+        let step = format!("{phase:?} for {millis} ms");
+        let login = Login {
+            phase,
+            ..Login::new(
+                Provider::Codex,
+                uuid::Uuid::from_u128(43),
+                "/cagents-fixture/accounts/codex".into(),
+            )
+        };
+        assert_eq!(
+            listener.hears(login_row(&login), Duration::from_millis(millis)),
+            heard,
+            "{step}"
+        );
     }
 }
 
@@ -1553,11 +1937,12 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
         };
         // The provider warns of this session, which says it is low.
         let session =
-            bounds("Session: 18% left. Running low").expect("session usage remains readable");
+            bounds("5-hour: 18% left. Running low").expect("5-hour usage remains readable");
         // The menu is the row's one control: usage keeps itself current.
         assert!(bounds("Check now").is_none(), "{reported} {width}");
         {
-            let label = "Account actions";
+            let account = app.account_ui.account(&id).unwrap();
+            let label = &format!("Actions for {}", app.account_ui.display_name(account));
             let target = bounds(label).expect("essential action remains accessible");
             assert_eq!(target.width, design::COMPACT_CONTROL_SIZE);
             assert_eq!(target.height, design::COMPACT_CONTROL_SIZE);
@@ -1815,6 +2200,278 @@ fn a_row_without_figures_says_why_and_offers_the_remedy() {
         used_up.text.starts_with("Out of usage until "),
         "{}",
         used_up.text
+    );
+
+    // One model's limit, though the provider marks it, doesn't hold the
+    // account past its own.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly_scoped:fable".into(),
+        kind: account::WindowKind::Scoped,
+        label: "Weekly · Fable".into(),
+        used: 1.0,
+        resets_at: Some(resets_at + 5 * 86_400),
+        span_secs: None,
+        binding: true,
+    });
+    assert_eq!(problem_of(&account).unwrap().text, used_up.text);
+
+    // Out of two limits of its own, it is back once both have reset.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    let weekly_resets_at = resets_at + 3 * 86_400;
+    snapshot.windows.push(UsageWindow {
+        key: "codex:secondary".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 1.0,
+        resets_at: Some(weekly_resets_at),
+        span_secs: None,
+        binding: false,
+    });
+    assert_eq!(
+        problem_of(&account).unwrap().text,
+        format!(
+            "Out of usage until {}",
+            account::format_local_moment(weekly_resets_at, unix_seconds(now))
+        )
+    );
+}
+
+/// An account that runs on a key says so where its figures would be, and
+/// where to change that if it has a plan to go back to.
+#[test]
+fn a_row_on_a_key_names_the_setting_and_its_file() {
+    let state = State::default();
+    let now = 1_000;
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.plan = Some("max".into());
+    snapshot.charge_to_setting("ANTHROPIC_API_KEY");
+    let on_key = problem(&state, &account, now).unwrap();
+    assert_eq!(on_key.text, "Uses an API key");
+    assert_eq!(
+        on_key.tip.as_deref().unwrap(),
+        "This account's settings.json sets ANTHROPIC_API_KEY, so Claude uses that instead of the plan you signed in to. To use the plan, remove it from /accounts/1/settings.json."
+    );
+    assert!(on_key.remedy.is_none() && !on_key.busy);
+
+    // The only sign-in isn't called a mistake.
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.charge_to_setting("apiKeyHelper");
+    let on_key = problem(&state, &account, now).unwrap();
+    assert_eq!(on_key.text, "Uses an API key");
+    assert_eq!(
+        on_key.tip.unwrap(),
+        "Claude uses apiKeyHelper from /accounts/1/settings.json."
+    );
+
+    // One cagents was started with isn't blamed on the file.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.charge_to_setting("ANTHROPIC_API_KEY");
+    snapshot.shell_key = Some(Default::default());
+    assert_eq!(
+        problem(&state, &account, now).unwrap().tip.as_deref(),
+        Some("Claude uses ANTHROPIC_API_KEY from where cagents was started.")
+    );
+
+    // The account's own key beside one of the shell's is still its own, also
+    // where it goes to the shell's address.
+    let own_key = |account: &mut AccountState, route: Option<&str>| {
+        let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+        snapshot.shell_key = Some(account::ShellKey {
+            route: route.map(str::to_owned),
+            own_key: true,
+            ..Default::default()
+        });
+        problem(&state, account, now).unwrap().tip.unwrap()
+    };
+    let tip = own_key(&mut account, None);
+    assert_eq!(
+        tip,
+        "Claude uses ANTHROPIC_API_KEY from /accounts/1/settings.json."
+    );
+    let tip = own_key(&mut account, Some("ANTHROPIC_BASE_URL"));
+    assert!(
+        tip.contains("with ANTHROPIC_API_KEY from /accounts/1/settings.json"),
+        "{tip}"
+    );
+
+    // A route is named with what goes to it.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key.as_mut().unwrap().own_key = false;
+    let routed = problem(&state, &account, now).unwrap();
+    assert_eq!(routed.text, "Uses another address");
+    let tip = routed.tip.unwrap();
+    assert!(
+        tip.starts_with("ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY are set where cagents"),
+        "{tip}"
+    );
+    let cloud = "CLAUDE_CODE_USE_BEDROCK";
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.charge_to_setting(cloud);
+    snapshot.shell_key = Some(account::ShellKey {
+        route: Some(cloud.into()),
+        ..Default::default()
+    });
+    let routed = problem(&state, &account, now).unwrap();
+    assert_eq!(routed.text, "Uses a cloud provider");
+    assert!(routed.tip.unwrap().contains("which bills it"));
+}
+
+/// An address from the environment leaves the figures of the login there, and
+/// the row says that they may not be what its chats use.
+#[test]
+fn an_address_from_the_environment_is_told_beside_the_figures() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.key_setting = Some("ANTHROPIC_BASE_URL".into());
+    snapshot.shell_key = Some(account::ShellKey {
+        route: Some("ANTHROPIC_BASE_URL".into()),
+        ..Default::default()
+    });
+    assert!(snapshot.payer_unknown());
+    assert!(
+        problem(&state, &account, 1_000).is_none(),
+        "keeps its figures"
+    );
+    let tip = key_setting_tip(&state, &account, "ANTHROPIC_BASE_URL");
+    assert!(tip.contains("set where cagents was started"), "{tip}");
+    assert!(tip.contains("may not be what pays"), "{tip}");
+    assert!(!tip.contains("settings.json"), "{tip}");
+}
+
+/// An added account keeps its own sign-in and its figures. Its row says which
+/// gateway from the environment isn't used there, and how to use it.
+#[test]
+fn a_row_says_that_an_added_account_goes_without_the_shells_gateway() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    assert_eq!(from_shell(&state, &account), None);
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key = Some(account::ShellKey {
+        route: Some("ANTHROPIC_BASE_URL".into()),
+        added: true,
+        ..Default::default()
+    });
+    assert!(problem(&state, &account, 1_000).is_none());
+    let (caption, tip) = from_shell(&state, &account).unwrap();
+    assert_eq!(
+        caption,
+        "ANTHROPIC_BASE_URL from your shell isn't used here"
+    );
+    assert!(tip.contains("goes without it"), "{tip}");
+    assert!(tip.contains("/accounts/1/settings.json"), "{tip}");
+}
+
+/// A plan that chats use in place of an inherited key keeps its figures, and
+/// its row says which variables were held back.
+#[test]
+fn a_row_names_the_variables_its_chats_go_without() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    assert_eq!(withheld_key_tip(&state, &account), None);
+    let mut tip = |withheld: &[&str], approval_unread| {
+        account
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .shell_key = Some(account::ShellKey {
+            withheld: withheld.iter().map(|&name| name.to_owned()).collect(),
+            approval_unread,
+            ..Default::default()
+        });
+        assert!(problem(&state, &account, 1_000).is_none());
+        withheld_key_tip(&state, &account).unwrap()
+    };
+    assert_eq!(
+        tip(&["ANTHROPIC_API_KEY"], false),
+        "ANTHROPIC_API_KEY is set where cagents was started, but new chats go without it and use this account's own sign-in. To use it, add it to /accounts/1/settings.json, or run claude in a terminal and approve the key there."
+    );
+    assert_eq!(
+        tip(&["ANTHROPIC_API_KEY"], true),
+        "ANTHROPIC_API_KEY is set where cagents was started, but new chats go without it and use this account's own sign-in. cagents couldn't read whether you approved the key in Claude. To use it, add it to /accounts/1/settings.json."
+    );
+    assert_eq!(
+        tip(&["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], false),
+        "ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are set where cagents was started, but new chats go without them and use this account's own sign-in. To use them, add them to /accounts/1/settings.json."
+    );
+    // Beside a key of the account's own, approving one changes nothing.
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key = Some(account::ShellKey {
+        withheld: vec!["ANTHROPIC_API_KEY".into()],
+        own_key: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        withheld_key_tip(&state, &account).unwrap(),
+        "ANTHROPIC_API_KEY is set where cagents was started, but new chats go without it and use the sign-in that /accounts/1/settings.json sets."
+    );
+}
+
+/// A plan's own token from the environment isn't held back, and the row says
+/// that it is used.
+#[test]
+fn a_row_names_the_shells_sign_in() {
+    let state = State::default();
+    let mut account = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.shell_key = Some(account::ShellKey {
+        sign_in: Some("FAKE_SIGN_IN".into()),
+        withheld: vec!["ANTHROPIC_API_KEY".into()],
+        ..Default::default()
+    });
+    assert!(problem(&state, &account, 1_000).is_none());
+    let (caption, tip) = from_shell(&state, &account).unwrap();
+    assert_eq!(caption, "FAKE_SIGN_IN from your shell is used here");
+    assert!(tip.contains("instead of one stored"), "{tip}");
+    assert!(tip.contains("ANTHROPIC_API_KEY is set"), "{tip}");
+}
+
+/// A Codex account from before new ones went without these settings says so,
+/// and keeps figures its login still has.
+#[test]
+fn a_codex_row_off_its_plan_says_why() {
+    let state = State::default();
+    let now = 1_000;
+    let mut account = account_with(Provider::Codex, 1, Some((0.4, 500)));
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.key_setting = Some("openai_base_url".into());
+    assert!(problem(&state, &account, now).is_none());
+
+    // Claude's too, whose tip names what to change.
+    let mut claude = account_with(Provider::Claude, 1, Some((0.4, 500)));
+    let snapshot = claude.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.key_setting = Some("ANTHROPIC_BASE_URL".into());
+    assert!(problem(&state, &claude, now).is_none(), "keeps its figures");
+    let tip = key_setting_tip(&state, &claude, "ANTHROPIC_BASE_URL");
+    assert!(tip.contains("sets ANTHROPIC_BASE_URL"), "{tip}");
+    assert!(tip.contains("can't tell who pays"), "{tip}");
+    assert!(
+        tip.ends_with("remove it from /accounts/1/settings.json."),
+        "{tip}"
+    );
+
+    let snapshot = account.usage_for_test().snapshot.as_mut().unwrap();
+    *snapshot = UsageSnapshot::state(UsageStatus::Unavailable, "no plan", now);
+    snapshot.off_plan = true;
+    let billed = problem(&state, &account, now).unwrap();
+    assert_eq!(billed.text, "Not on a plan");
+    assert_eq!(billed.tip.as_deref(), Some("no plan"));
+
+    account
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .key_setting = Some("model_provider".into());
+    let elsewhere = problem(&state, &account, now).unwrap();
+    assert_eq!(elsewhere.text, "Uses another provider");
+    assert_eq!(
+        elsewhere.tip.unwrap(),
+        "This account's config.toml sets model_provider, so Codex sends its work there. cagents can't tell who pays for that, so it starts work here only when you choose this account or no plan has room. To use only the account's own sign-in, remove it from /accounts/1/config.toml. Other accounts may share that file."
     );
 }
 
@@ -2075,7 +2732,12 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
             .map(|(_, checked, description)| (*checked, description.clone()))
             .unwrap_or_else(|| panic!("a radio named {label:?}: {heard:?}"))
     };
-    assert_eq!(heard_as(&heard, &automatic_name), (true, None));
+    let automatic_tip =
+        "cagents picks the account for each new chat by what every account has left".to_owned();
+    assert_eq!(
+        heard_as(&heard, &automatic_name),
+        (true, Some(automatic_tip.clone()))
+    );
     let (checked, description) = heard_as(
         &heard,
         &format!("Start new chats on {}", name(&app, &system)),
@@ -2109,18 +2771,18 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list tags the account new work starts on, the same as
-    // the pane says it.
+    // The status bar's list puts "Automatic" on the provider heading and uses
+    // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
     assert!(list.contains(&"Automatic".to_owned()), "{list:?}");
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
-    // A managed account is what the list is of, and the CLI's own login is
-    // named for what it is, so neither row says where it lives on a line of
-    // its own.
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
-    let system_name = name(&app, &system);
+    assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
+    let system_short = app
+        .account_ui
+        .short_name(app.account_ui.account(&system).unwrap());
     assert_eq!(
-        list.iter().filter(|text| **text == system_name).count(),
+        list.iter().filter(|text| **text == system_short).count(),
         1,
         "{list:?}"
     );
@@ -2171,7 +2833,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
     );
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let heard = radios(group(&app, Provider::Claude, &layout, None), size);
-    assert_eq!(heard_as(&heard, &automatic_name), (false, None));
+    assert_eq!(
+        heard_as(&heard, &automatic_name),
+        (false, Some(automatic_tip))
+    );
     assert_eq!(
         heard_as(
             &heard,
@@ -2187,7 +2852,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         (false, None)
     );
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Default".to_owned()), "{list:?}");
+    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
     assert!(!list.contains(&"Automatic".to_owned()), "{list:?}");
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
@@ -2247,6 +2912,87 @@ fn new_chats_are_said_to_start_where_the_background_service_starts_them() {
     );
 }
 
+/// Left to cagents, new work starts on a plan with room rather than a key. A
+/// key the reader made the default stays where it starts.
+#[test]
+fn new_work_starts_on_a_key_only_where_the_reader_chose_it() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let system = Account::system(provider);
+    let plan = app.account_ui.add_managed_fixture(provider, 431);
+    let mut key = UsageSnapshot::state(UsageStatus::Ok, "", app.account_ui.now_ms);
+    key.charge_to_setting("ANTHROPIC_API_KEY");
+    let usage = app
+        .account_ui
+        .account_mut(&system.id())
+        .unwrap()
+        .usage_for_test();
+    usage.present = true;
+    usage.snapshot = Some(key);
+    let starts = |app: &crate::app::Cagents| {
+        app.account_ui
+            .new_work_account(provider, app.account_ui.now_ms)
+            .id()
+    };
+    app.account_ui.set_session_usage_fixture(&plan, Some(1.0));
+    assert_eq!(starts(&app), system.id(), "nothing waits for a spent plan");
+    // One that was read too long ago, or never, is tried before the key.
+    app.account_ui.set_session_usage_fixture(&plan, Some(0.1));
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    let read = state.usage_for_test().snapshot.as_mut().unwrap();
+    read.observed_at -= 25 * 60_000;
+    assert_eq!(starts(&app), plan);
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    state.usage_for_test().snapshot = None;
+    assert_eq!(starts(&app), plan);
+    // One that was never set up takes none.
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    state.usage_for_test().present = false;
+    assert_eq!(starts(&app), system.id());
+    let state = app.account_ui.account_mut(&plan).unwrap();
+    state.usage_for_test().present = true;
+    app.account_ui.set_session_usage_fixture(&plan, Some(0.4));
+    assert_eq!(starts(&app), plan);
+    app.choose_accounts_for_test(|registry| registry.set_default(&system));
+    assert_eq!(starts(&app), system.id());
+}
+
+/// New work starts on an added account's own key where the provider's own login
+/// was never set up or is signed out, whether it is left to cagents or that
+/// login is the default. It waits for one that is only spent.
+#[test]
+fn new_work_starts_on_an_added_key_where_the_own_login_is_missing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.account_ui.now_ms = now_ms();
+    let provider = Provider::Claude;
+    let now = app.account_ui.now_ms;
+    let system = Account::system(provider).id();
+    let added = app.account_ui.add_managed_fixture(provider, 441);
+    let mut key = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    key.charge_to_setting("ANTHROPIC_API_KEY");
+    let state = app.account_ui.account_mut(&added).unwrap();
+    state.usage_for_test().snapshot = Some(key);
+    for (status, starts) in [
+        (None, &added),
+        (Some(UsageStatus::NeedsLogin), &added),
+        (Some(UsageStatus::Limited), &system),
+    ] {
+        match status {
+            None => app.account_ui.never_set_up_for_test(provider),
+            Some(status) => app.account_ui.set_answer_for_test(provider, status, None),
+        }
+        for chosen in [false, true] {
+            app.choose_accounts_for_test(|registry| match chosen {
+                true => registry.set_default(&Account::system(provider)),
+                false => registry.set_automatic(provider),
+            });
+            let account = app.account_ui.new_work_account(provider, now);
+            assert_eq!(account.id(), *starts, "{status:?} {chosen}");
+        }
+    }
+}
+
 /// While the reader's default is out, new chats start on another account.
 /// The default stays their choice, and the pane and the status bar's list
 /// both show where new chats start meanwhile.
@@ -2270,19 +3016,35 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     };
     let tags = |app: &Cagents| {
         let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "Automatic"]
+        ["Default", "Used for new chats", "New chats", "Automatic"]
             .into_iter()
             .filter(|tag| texts.iter().any(|text| text == tag))
             .collect::<Vec<_>>()
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    assert_eq!(tags(&app), ["Default", "Used for new chats"]);
+    // Only the single account new chats actually start on carries "New chats"
+    // in the list; the out default's explanation lives in its details.
+    assert_eq!(tags(&app), ["New chats"]);
+    let default_details = rendered_texts(
+        widget::column::with_children(
+            app.account_popover_details(app.account_ui.account(&default).unwrap()),
+        )
+        .into(),
+        360.0,
+    );
+    assert!(
+        default_details
+            .iter()
+            .any(|text| text.contains("Default for new Claude Code chats")
+                && text.contains("currently out")),
+        "{default_details:?}"
+    );
     // New chats already start on the other account, so nothing is suggested.
     let mut forecasts = forecast::Forecasts::default();
     forecasts.next_up.insert(
@@ -2317,7 +3079,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 }
 
 /// A new chat's composer says why it starts on another account than the
@@ -2436,7 +3198,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let account_name = |app: &Cagents| {
         let state = &app.account_ui;
-        state.name(state.account(&id).unwrap(), false)
+        state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
     // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);
@@ -2456,7 +3218,11 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let history = bounds(format!("{} usage history", Provider::Claude.label()));
     let menu = bounds(format!("{} actions", Provider::Claude.label()));
-    let account_actions = bounds("Account actions".to_owned());
+    let account = app.account_ui.account(&id).unwrap();
+    let account_actions = bounds(format!(
+        "Actions for {}",
+        app.account_ui.display_name(account)
+    ));
     for control in [history, menu] {
         assert!(control.x + control.width <= size.width + 0.5, "{control:?}");
     }

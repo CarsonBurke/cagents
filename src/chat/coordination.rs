@@ -251,13 +251,14 @@ pub enum Act {
     },
     Agents,
     Status {
-        agent: String,
+        agents: Vec<String>,
     },
     Wait {
         agents: Vec<String>,
     },
+    /// What one agent asks, or what all of them do.
     Requests {
-        agent: String,
+        agent: Option<String>,
     },
     Answer {
         agent: String,
@@ -475,7 +476,10 @@ impl Coordination {
     /// One of several invocations stands as its own output says, rather than
     /// as the command's end does: one that confirmed itself went through
     /// though a later one failed, and one a later invocation followed has
-    /// ended though the command still runs.
+    /// ended though the command still runs. A message that confirmed itself
+    /// also went though it was the only one, and the command failed or was
+    /// stopped at what came after it. One that waits for the run it began
+    /// has only gone through once that run succeeded.
     pub fn status(&self, reported: ToolStatus) -> ToolStatus {
         let outcome = &self.outcome;
         let confirmed = outcome.receipt.is_some()
@@ -488,6 +492,11 @@ impl Coordination {
         let unanswered = matches!(&self.kind, Kind::Message(message) if message.waits)
             && outcome.receipt.is_some()
             && outcome.messages.is_empty();
+        let unfinished = matches!(&self.kind, Kind::Message(message) if message.waits)
+            && outcome
+                .run
+                .as_ref()
+                .is_some_and(|run| run.state != Some(crate::agent_execution::State::Succeeded));
         let reported = match self.sequence.as_ref().map(|sequenced| sequenced.progress) {
             Some(_) if unanswered => ToolStatus::Failed,
             Some(_) if confirmed => ToolStatus::Succeeded,
@@ -496,6 +505,15 @@ impl Coordination {
                     reported,
                     ToolStatus::Running | ToolStatus::Failed | ToolStatus::Stopped
                 ) =>
+            {
+                ToolStatus::Succeeded
+            }
+            None if self.cli
+                && confirmed
+                && !unanswered
+                && !unfinished
+                && matches!(self.kind, Kind::Message(_))
+                && matches!(reported, ToolStatus::Failed | ToolStatus::Stopped) =>
             {
                 ToolStatus::Succeeded
             }
@@ -850,6 +868,20 @@ fn printed(
             && (matches!(prints[at], Prints::Line | Prints::Hidden)
                 || (asks(at) && (cold_wake || !blank_between_replies(line_index))))
     };
+    let waits = |at: usize| {
+        prints[at].headed()
+            && matches!(
+                &invoked[at].0,
+                Kind::Message(Outbound {
+                    kind: OutboundKind::Prompt,
+                    waits: true,
+                    ..
+                }) | Kind::Spawn(Spawn { waits: true, .. })
+            )
+    };
+    // The first line of an invocation that waits for its run. Where that is
+    // the acceptance, how the run went is still to come and is its own too.
+    let mut unsettled: Option<&str> = None;
     let mut starts = vec![output.len(); count];
     starts[0] = 0;
     let (mut at, mut opened, mut offset) = (0, false, 0);
@@ -866,7 +898,10 @@ fn printed(
                     .filter(|&next| opens(next, text) || answers(at, next, line_index, text))
             };
             let next_is_blank = blank(line_index + 1);
+            let settled = unsettled
+                .is_some_and(|accepted| crate::control::transcript_output::settles(text, accepted));
             let next = match (prints[at], opened) {
+                _ if settled => None,
                 // Notes may follow a receipt; the next invocation's line
                 // ends them, or else the line after it begins one that has
                 // no line of its own to know it by. A "Session ..." line
@@ -887,6 +922,11 @@ fn printed(
             if let Some(next) = next {
                 starts[at + 1..=next].fill(offset);
                 at = next;
+            }
+            if settled {
+                unsettled = None;
+            } else if next.is_some() || !opened {
+                unsettled = waits(at).then_some(text);
             }
             // Whatever it prints first is its own, the line that began it or
             // what the shell printed in its place, as for a feed it could
@@ -915,11 +955,13 @@ fn is_notice(line: &str) -> bool {
 /// `control::messages`), and so the send's rather than the next
 /// invocation's.
 fn sent_note(line: &str) -> bool {
-    const NOTES: [&str; 7] = [
+    const NOTES: [&str; 8] = [
         "It runs as run ",
         "It ran as run ",
         "It went to agent ",
         "Run ",
+        crate::control::transcript_output::CHAT_REOPENED,
+        // As saved chats have it.
         "Its conversation had stopped",
         "But ",
         "Session ",
@@ -2066,6 +2108,60 @@ mod tests {
     }
 
     #[test]
+    fn a_message_that_went_was_sent_though_its_command_was_cut_short() {
+        let sent =
+            "Sent 45d4828a to session 95fcd1b9; it arrives as soon as that conversation is idle\n";
+        let accepted = "Accepted agent 1a2b3c4d run 5e6f7a8b\n";
+        for (line, output, went) in [
+            ("cagents send 95fcd1b9 hi && sleep 300", sent, true),
+            (
+                "cagents agent send 1a2b3c4d Continue && sleep 300",
+                accepted,
+                true,
+            ),
+            ("cagents send 95fcd1b9 hi && sleep 300", "", false),
+            // How a launch went is its agent's to say.
+            ("cagents agent spawn Review && sleep 300", accepted, false),
+        ] {
+            let step = cli(line, output).unwrap();
+            for ended in [ToolStatus::Failed, ToolStatus::Stopped] {
+                let stands = if went { ToolStatus::Succeeded } else { ended };
+                assert_eq!(step.status(ended), stands, "{line}: {output}");
+            }
+            assert_eq!(step.status(ToolStatus::Running), ToolStatus::Running);
+        }
+    }
+
+    /// A prompt that waits prints how its run stood, and no receipt.
+    #[test]
+    fn a_prompt_that_waits_stands_as_its_run_does() {
+        for (output, finished) in [
+            ("Accepted agent 1a2b3c4d run 5e6f7a8b\n", false),
+            (
+                "agent 1a2b3c4d (codex) run 5e6f7a8b Running (wait timed out)\n",
+                false,
+            ),
+            ("agent 1a2b3c4d (codex) run 5e6f7a8b Failed\n", false),
+            (
+                "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nDone\n",
+                true,
+            ),
+        ] {
+            let step = cli("cagents agent send 1a2b3c4d --wait Continue", output).unwrap();
+            assert!(matches!(&step.kind, Kind::Message(message) if message.waits));
+            assert!(step.outcome.run.is_some(), "{output}");
+            for ended in [ToolStatus::Failed, ToolStatus::Stopped] {
+                let stands = if finished {
+                    ToolStatus::Succeeded
+                } else {
+                    ended
+                };
+                assert_eq!(step.status(ended), stands, "{output}");
+            }
+        }
+    }
+
+    #[test]
     fn a_sent_message_reads_its_recipient_body_and_receipt() {
         let sent = cli(
             r#"cagents send 95fcd1b9 "From the user: please stop sending" 2>&1 | tail -1"#,
@@ -2858,6 +2954,54 @@ mod tests {
         assert!(
             read.iter()
                 .all(|step| step.outcome.receipt.is_some() && step.outcome.error.is_none())
+        );
+    }
+
+    #[test]
+    fn a_send_keeps_the_note_that_it_reopened_a_chat() {
+        let sent = format!(
+            "Sent 11111111 to session aaaaaaaa; that agent started a run with it now\n{}\nIt runs as run 5e6f7a8b\n",
+            crate::control::transcript_output::CHAT_REOPENED
+        );
+        let read = steps(
+            "cagents send a hi; cagents inbox",
+            &format!("{sent}No messages\n"),
+        );
+        assert_eq!(
+            read[1].sequence.as_ref().unwrap().output.start,
+            sent.len(),
+            "the note is the send's"
+        );
+    }
+
+    /// One that waits for an agent slot prints the acceptance at once and how
+    /// its run went last; the second is not the next invocation's.
+    #[test]
+    fn a_waited_run_keeps_both_lines_it_prints() {
+        let runs = |line: &str, output: &str| {
+            steps(line, output)
+                .into_iter()
+                .map(|step| step.outcome.run.map(|run| (run.agent, run.result)))
+                .collect::<Vec<_>>()
+        };
+        let run = |agent: &str, result: &str| Some((agent.to_owned(), result.to_owned()));
+        let accepted = "Accepted agent 1a2b3c4d run 5e6f7a8b; no agent slot is free\n";
+        let went = "agent 1a2b3c4d (codex) run 5e6f7a8b Succeeded\n\nDone.\n";
+        let other = "agent 9c8d7e6f (codex) run 11112222 Succeeded\n\nOther.\n";
+        assert_eq!(
+            runs(
+                "cagents agent send 1a2b3c4d --wait go; cagents agent status 9c8d7e6f",
+                &format!("{accepted}{went}{other}"),
+            ),
+            [run("1a2b3c4d", "Done."), run("9c8d7e6f", "Other.")]
+        );
+        // Without a wait, how it went is what the next one says of it.
+        assert_eq!(
+            runs(
+                "cagents agent send 1a2b3c4d go; cagents agent status 1a2b3c4d",
+                &format!("{accepted}{went}"),
+            ),
+            [run("1a2b3c4d", ""), run("1a2b3c4d", "Done.")]
         );
     }
 

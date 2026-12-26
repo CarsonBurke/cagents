@@ -20,6 +20,25 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+/// Names the process list that setting an update aside searches for agents.
+pub const PROCESS_LIST: &str = "CAGENTS_TEST_PROCESS_LIST";
+
+/// Names the lock that publishers of this account's installation share on
+/// Darwin, wherever their data and runtime directories are.
+pub const DARWIN_PUBLICATION_LOCK: &str = "CAGENTS_TEST_DARWIN_PUBLICATION_LOCK";
+
+/// Lets a test's own process, with directories of its own, set an update aside:
+/// it finds an empty process list instead of this computer's agents, and takes
+/// no lock that another test or an installed cagents uses.
+pub fn isolate_update(command: &mut std::process::Command, root: &Path) -> io::Result<()> {
+    let processes = root.join("processes");
+    fs::create_dir(&processes)?;
+    command
+        .env(PROCESS_LIST, processes)
+        .env(DARWIN_PUBLICATION_LOCK, root.join("publication.lock"));
+    Ok(())
+}
+
 pub fn tempdir() -> io::Result<tempfile::TempDir> {
     tempdir_with_prefix("cagents-test-")
 }

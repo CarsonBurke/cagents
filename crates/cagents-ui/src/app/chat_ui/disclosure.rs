@@ -52,6 +52,7 @@ pub(super) enum Elapsed {
         start_ms: u64,
         clock: SharedSourceClock,
     },
+    LiveSince(std::time::Instant),
 }
 
 impl Elapsed {
@@ -59,10 +60,14 @@ impl Elapsed {
         Self::Live { start_ms, clock }
     }
 
+    pub(super) fn live_since(started: std::time::Instant) -> Self {
+        Self::LiveSince(started)
+    }
+
     pub(super) fn static_text(&self) -> Option<&str> {
         match self {
             Self::Static(text) => Some(text),
-            Self::Live { .. } => None,
+            Self::Live { .. } | Self::LiveSince(_) => None,
         }
     }
     /// The time as a caption in the timeline's ink: a live one counts on by
@@ -73,7 +78,12 @@ impl Elapsed {
                 .class(cosmic::theme::Text::Custom(design::timeline_text))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            Self::Live { start_ms, clock } => Element::new(ElapsedLabel { start_ms, clock }),
+            Self::Live { start_ms, clock } => Element::new(ElapsedLabel {
+                source: ElapsedSource::Clock { start_ms, clock },
+            }),
+            Self::LiveSince(started) => Element::new(ElapsedLabel {
+                source: ElapsedSource::Since(started),
+            }),
         }
     }
 }
@@ -90,12 +100,14 @@ impl From<&str> for Elapsed {
     }
 }
 
+/// How long work took, or has taken: whole seconds, then minutes and seconds,
+/// then hours and minutes, which is as close as an hour's work needs.
 pub(super) fn duration(millis: u64) -> String {
     let seconds = millis / 1_000;
-    if seconds < 60 {
-        format!("{seconds}s")
-    } else {
-        format!("{}m {}s", seconds / 60, seconds % 60)
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3_600 => format!("{}m {}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {}m", seconds / 3_600, seconds / 60 % 60),
     }
 }
 
@@ -393,12 +405,33 @@ fn elapsed_visible(bounds: iced::Rectangle, viewport: &iced::Rectangle) -> bool 
     }
 }
 
-/// Self-updating elapsed caption that ticks on whole-second boundaries from
-/// [`SharedSourceClock`] without triggering an application update, view
-/// rebuild, or `Tree::diff`.
+enum ElapsedSource {
+    Clock {
+        start_ms: u64,
+        clock: SharedSourceClock,
+    },
+    Since(std::time::Instant),
+}
+
+impl ElapsedSource {
+    fn elapsed_ms(&self, now: std::time::Instant) -> Option<u64> {
+        match self {
+            Self::Clock { start_ms, clock } => {
+                clock.at(now).map(|now_ms| now_ms.saturating_sub(*start_ms))
+            }
+            Self::Since(started) => Some(
+                now.saturating_duration_since(*started)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64,
+            ),
+        }
+    }
+}
+
+/// Self-updating elapsed caption that ticks on whole-second boundaries
+/// without triggering an application update, view rebuild, or `Tree::diff`.
 struct ElapsedLabel {
-    start_ms: u64,
-    clock: SharedSourceClock,
+    source: ElapsedSource,
 }
 
 struct ElapsedLabelState {
@@ -428,18 +461,10 @@ impl Default for ElapsedLabelState {
 }
 
 impl ElapsedLabelState {
-    fn sync(
-        &mut self,
-        start_ms: u64,
-        clock: &SharedSourceClock,
-        now: std::time::Instant,
-    ) -> iced::Size {
+    fn sync(&mut self, source: &ElapsedSource, now: std::time::Instant) -> iced::Size {
         use iced::advanced::text::Paragraph as _;
 
-        let elapsed_ms = clock
-            .at(now)
-            .map(|now_ms| now_ms.saturating_sub(start_ms))
-            .unwrap_or(0);
+        let elapsed_ms = source.elapsed_ms(now).unwrap_or(0);
         let next_secs = (elapsed_ms >= 1_000).then_some(elapsed_ms / 1_000);
         let font_version = font_system_version();
         let font = cosmic::font::default();
@@ -506,7 +531,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
             .pending_layout_now
             .take()
             .unwrap_or_else(std::time::Instant::now);
-        let size = state.sync(self.start_ms, &self.clock, now);
+        let size = state.sync(&self.source, now);
         state.laid_out_size = size;
         if size == iced::Size::ZERO {
             iced::advanced::layout::Node::new(iced::Size::ZERO)
@@ -543,15 +568,14 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer> f
             if !elapsed_visible(layout.bounds(), viewport) {
                 return;
             }
-            let Some(now_ms) = self.clock.at(*now) else {
+            let Some(elapsed_ms) = self.source.elapsed_ms(*now) else {
                 return;
             };
-            let elapsed_ms = now_ms.saturating_sub(self.start_ms);
             let rem = elapsed_ms % 1_000;
             shell.request_redraw_at(*now + std::time::Duration::from_millis(1_000 - rem));
 
             let state = tree.state.downcast_mut::<ElapsedLabelState>();
-            let size = state.sync(self.start_ms, &self.clock, *now);
+            let size = state.sync(&self.source, *now);
             let width_changed = size.width > state.laid_out_size.width
                 || (size.width - state.laid_out_size.width).abs() > 0.25;
             let height_changed = size.height > state.laid_out_size.height
@@ -637,6 +661,8 @@ pub(super) enum Headline {
     Path {
         verb: String,
         path: String,
+        /// Full absolute path shown in a hover tooltip when known.
+        full_path: Option<String>,
     },
 }
 
@@ -656,7 +682,7 @@ impl Headline {
             // The fade is in the glyphs themselves, so it is right on the
             // row's resting, hovered, pressed and focused paint alike.
             Self::Text(text) | Self::Line { text, .. } => line(text).width(Length::Fill).into(),
-            Self::Path { verb, path } => {
+            Self::Path { verb, path, .. } => {
                 // Uniform middle elision across every path-bearing tool row
                 // and edit card: keeps both the leading path prefix (`~/`,
                 // `/`, `.worktrees/...`) and the trailing file name intact,
@@ -682,7 +708,20 @@ impl Headline {
     pub(super) fn plain(&self) -> String {
         match self {
             Self::Text(text) | Self::Line { text, .. } => text.clone(),
-            Self::Path { verb, path } => format!("{verb} {path}"),
+            Self::Path { verb, path, .. } => format!("{verb} {path}"),
+        }
+    }
+
+    /// Hover tooltip text for the headline, if any: a file's full absolute
+    /// path, where it says more than the path shown.
+    pub(super) fn tooltip(&self) -> Option<&str> {
+        match self {
+            Self::Path {
+                path, full_path, ..
+            } => full_path
+                .as_deref()
+                .filter(|full| !full.is_empty() && full != path),
+            Self::Text(_) | Self::Line { .. } => None,
         }
     }
 
@@ -695,7 +734,7 @@ impl Headline {
         match self {
             Self::Text(text) => line(text).into(),
             Self::Line { kept, .. } => line(kept).into(),
-            Self::Path { verb, path } => {
+            Self::Path { verb, path, .. } => {
                 widget::row::with_children(vec![line(verb).into(), line(path).into()])
                     .spacing(space::XS)
                     .into()
@@ -719,6 +758,405 @@ fn control_id(toggle: &Action) -> Option<widget::Id> {
     }
 }
 
+/// A short pinned outcome note drawn in a row's trailing column beside its
+/// mark and duration (such as `"exit 101"`), so narrow rows fade the headline
+/// rather than hiding why a step failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Outcome {
+    pub(super) text: String,
+    pub(super) error: bool,
+}
+
+impl Outcome {
+    fn view(&self) -> Element<'static, Message> {
+        let style: fn(&cosmic::Theme) -> iced::widget::text::Style = if self.error {
+            design::destructive_text
+        } else {
+            design::timeline_text
+        };
+        let label = design::caption(self.text.clone())
+            .class(cosmic::theme::Text::Custom(style))
+            .wrapping(iced::widget::text::Wrapping::None);
+        if self.error {
+            // Subtle pill separates a non-zero exit code cleanly from a
+            // faded truncated command without adding vertical height.
+            widget::container(label)
+                .padding([0.0, space::XS])
+                .class(cosmic::theme::Container::custom(|theme| {
+                    let mut bg = design::destructive_color(theme);
+                    bg.a = 0.14;
+                    widget::container::Style {
+                        background: Some(iced::Background::Color(bg)),
+                        border: iced::Border {
+                            radius: theme.cosmic().corner_radii.radius_xs.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into()
+        } else {
+            label.into()
+        }
+    }
+}
+
+/// Optional hover/focus action revealed inside a disclosure row's header
+/// immediately to the left of its trailing status/outcome/chevron column.
+///
+/// Using [`Self::Reserved`] while collapsed keeps the same outer hover wrapper
+/// around the toggle button across expand/collapse transitions so keyboard
+/// focus on the header button is never lost.
+pub(super) enum HeaderAction {
+    /// No overlaid header action wrapper.
+    None,
+    /// Keeps the outer hover wrapper in place with an empty overlay while the
+    /// action is not active (for example while the row is collapsed or has its
+    /// own Command box).
+    Reserved,
+    /// Shows `control` on hover, keyboard focus in the row or control, or
+    /// while `pinned` (such as displaying `"Copied"` feedback via `said`).
+    Active {
+        control: Element<'static, Message>,
+        said: Option<Element<'static, Message>>,
+        slot_width: f32,
+        pinned: bool,
+    },
+}
+
+/// Width of a compact header icon action button and the gap separating it from
+/// the headline or refusal caption to its left.
+pub(super) const HEADER_ACTION_SLOT: f32 = design::COMPACT_CONTROL_SIZE + step::GAP_XS;
+
+/// Width reserved for a compact `"Copied"` header confirmation button and the
+/// gap separating it from a truncated headline to its left, derived from the
+/// caption width bound so wider system fonts never touch the headline.
+pub(super) fn header_copied_slot() -> f32 {
+    design::caption_width_bound("Copied") + 2.0 * space::XS + step::GAP_XS
+}
+
+/// Horizontal offset from a disclosure button's left edge to its headline cell.
+const HEADER_LABEL_LEFT: f32 = step::TIMELINE_EDGE + design::LEADING_ICON_SIZE as f32 + step::GAP_S;
+
+struct MeasureWidthTag;
+struct PinnedAtTag;
+
+/// Transparent wrapper around a disclosure row's headline cell that records
+/// its laid-out width so an overlaid header control aligns cleanly to the left
+/// of the trailing outcome, status mark, duration, and chevron.
+struct MeasureWidth<'a, Message> {
+    child: Element<'a, Message>,
+    width: Rc<Cell<f32>>,
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for MeasureWidth<'_, Message>
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<MeasureWidthTag>()
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        self.child.as_widget().size()
+    }
+
+    fn size_hint(&self) -> iced::Size<Length> {
+        self.child.as_widget().size_hint()
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.child)]
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.child));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let node = self
+            .child
+            .as_widget_mut()
+            .layout(&mut tree.children[0], renderer, limits);
+        self.width.set(node.size().width);
+        node
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.child
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.child.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            layout,
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            layout,
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.child
+            .as_widget()
+            .a11y_nodes(layout, &tree.children[0], cursor)
+    }
+}
+
+/// Positions an overlaid header control right-aligned at the measured end of
+/// the row's headline cell and vertically centred in the row.
+struct PinnedAt<'a, Message> {
+    child: Element<'a, Message>,
+    left_offset: f32,
+    span: Rc<Cell<f32>>,
+}
+
+impl<Message> PinnedAt<'_, Message> {
+    fn child_layout<'b>(layout: iced::advanced::Layout<'b>) -> iced::advanced::Layout<'b> {
+        layout
+            .children()
+            .next()
+            .expect("PinnedAt lays out one child")
+            .with_virtual_offset(layout.virtual_offset())
+    }
+}
+
+impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
+    for PinnedAt<'_, Message>
+{
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<PinnedAtTag>()
+    }
+
+    fn size(&self) -> iced::Size<Length> {
+        iced::Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn children(&self) -> Vec<iced::advanced::widget::Tree> {
+        vec![iced::advanced::widget::Tree::new(&self.child)]
+    }
+
+    fn diff(&mut self, tree: &mut iced::advanced::widget::Tree) {
+        tree.diff_children(std::slice::from_mut(&mut self.child));
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        renderer: &cosmic::Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        let max = limits.max();
+        let end_x = (self.left_offset + self.span.get()).min(max.width);
+        let available = (end_x - self.left_offset).max(0.0);
+        let child = self.child.as_widget_mut().layout(
+            &mut tree.children[0],
+            renderer,
+            &iced::advanced::layout::Limits::new(
+                iced::Size::ZERO,
+                iced::Size::new(available, max.height),
+            ),
+        );
+        let x = (end_x - child.size().width).max(self.left_offset);
+        let y = ((max.height - child.size().height) / 2.0).max(0.0);
+        iced::advanced::layout::Node::with_children(
+            max,
+            vec![child.move_to(iced::Point::new(x, y))],
+        )
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        renderer: &cosmic::Renderer,
+        operation: &mut dyn iced::advanced::widget::Operation,
+    ) {
+        self.child.as_widget_mut().operate(
+            &mut tree.children[0],
+            Self::child_layout(layout),
+            renderer,
+            operation,
+        );
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        renderer: &cosmic::Renderer,
+        clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        viewport: &iced::Rectangle,
+    ) {
+        self.child.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            Self::child_layout(layout),
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        renderer: &mut cosmic::Renderer,
+        theme: &cosmic::Theme,
+        style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+    ) {
+        self.child.as_widget().draw(
+            &tree.children[0],
+            renderer,
+            theme,
+            style,
+            Self::child_layout(layout),
+            cursor,
+            viewport,
+        );
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'_>,
+        cursor: iced::mouse::Cursor,
+        viewport: &iced::Rectangle,
+        renderer: &cosmic::Renderer,
+    ) -> iced::mouse::Interaction {
+        self.child.as_widget().mouse_interaction(
+            &tree.children[0],
+            Self::child_layout(layout),
+            cursor,
+            viewport,
+            renderer,
+        )
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut iced::advanced::widget::Tree,
+        layout: iced::advanced::Layout<'b>,
+        renderer: &cosmic::Renderer,
+        viewport: &iced::Rectangle,
+        translation: iced::Vector,
+    ) -> Option<iced::advanced::overlay::Element<'b, Message, cosmic::Theme, cosmic::Renderer>>
+    {
+        self.child.as_widget_mut().overlay(
+            &mut tree.children[0],
+            Self::child_layout(layout),
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
+    fn a11y_nodes(
+        &self,
+        layout: iced::advanced::Layout<'_>,
+        tree: &iced::advanced::widget::Tree,
+        cursor: iced::mouse::Cursor,
+    ) -> iced_accessibility::A11yTree {
+        self.child
+            .as_widget()
+            .a11y_nodes(Self::child_layout(layout), &tree.children[0], cursor)
+    }
+}
+
 /// One disclosure row. Its accessible name carries what its trailing
 /// column marks, which is drawn in a cell of its own.
 pub(super) fn row(
@@ -730,6 +1168,33 @@ pub(super) fn row(
     expanded: Option<bool>,
     toggle: Option<Action>,
 ) -> Element<'static, Message> {
+    row_with_outcome(
+        label,
+        name,
+        icon,
+        status,
+        None,
+        elapsed,
+        expanded,
+        toggle,
+        HeaderAction::None,
+    )
+}
+
+/// As [`row`], with a pinned trailing [`Outcome`] that never fades off a long
+/// headline and an optional overlaid [`HeaderAction`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_with_outcome(
+    label: impl Into<Headline>,
+    name: String,
+    icon: Icon,
+    status: Option<Status>,
+    outcome: Option<Outcome>,
+    elapsed: Option<Elapsed>,
+    expanded: Option<bool>,
+    toggle: Option<Action>,
+    header_action: HeaderAction,
+) -> Element<'static, Message> {
     let trailing = Trailing {
         detail: match status {
             Some(Status::Waiting(state)) => Some(state.look().label.to_owned()),
@@ -738,6 +1203,10 @@ pub(super) fn row(
         mark: status.and_then(Mark::of),
         elapsed,
     };
+    let outcome_name = outcome
+        .as_ref()
+        .map(|outcome| format!(" · {}", outcome.text))
+        .unwrap_or_default();
     // A failure is marked by the leading glyph alone, so its words are the
     // accessible name's to carry. A group failing in part says how many of
     // its steps failed in its own words.
@@ -748,8 +1217,19 @@ pub(super) fn row(
         }
         _ => "",
     };
-    let name = format!("{name}{failure}{}", trailing.described());
-    row_named(label, name, icon, status, trailing, expanded, toggle)
+    let name = format!("{name}{outcome_name}{failure}{}", trailing.described());
+    row_full(
+        label,
+        name,
+        icon,
+        status,
+        trailing,
+        outcome,
+        expanded,
+        toggle,
+        None,
+        header_action,
+    )
 }
 
 /// The still mark of a state, in a dot the size of a caption's lowercase
@@ -803,7 +1283,38 @@ pub(super) fn row_beneath(
     toggle: Option<Action>,
     beneath: Option<Element<'static, Message>>,
 ) -> Element<'static, Message> {
+    row_full(
+        label,
+        name,
+        icon,
+        status,
+        trailing,
+        None,
+        expanded,
+        toggle,
+        beneath,
+        HeaderAction::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_full(
+    label: impl Into<Headline>,
+    name: String,
+    icon: Icon,
+    status: Option<Status>,
+    trailing: Trailing,
+    outcome: Option<Outcome>,
+    expanded: Option<bool>,
+    toggle: Option<Action>,
+    beneath: Option<Element<'static, Message>>,
+    mut header_action: HeaderAction,
+) -> Element<'static, Message> {
     let label = label.into();
+    let tooltip = label.tooltip().map(str::to_owned);
+    let yields = !(trailing.is_empty() && outcome.is_none())
+        && (trailing.detail.is_some() || matches!(label, Headline::Line { .. }));
+    let measure = yields.then(|| label.measure());
     let glyph = status_glyph(icon, status);
     let indicator = if failed(status) {
         widget::icon(glyph.handle())
@@ -817,28 +1328,95 @@ pub(super) fn row_beneath(
     } else {
         crate::ui_controls::passive_icon(glyph, design::LEADING_ICON_SIZE)
     };
+    let (label_view, action_span, outer_tooltip) = match &mut header_action {
+        HeaderAction::Active {
+            said, slot_width, ..
+        } if toggle.is_some() => {
+            let span = Rc::new(Cell::new(0.0));
+            // Scope any full-path tooltip strictly to the headline left of
+            // `slot_width` so hovering or clicking the overlaid Copy control
+            // never triggers or resurrects the row's path tooltip.
+            let headline = match tooltip {
+                Some(tip) => crate::interaction::tooltip(label.view(), tip),
+                None => label.view(),
+            };
+            let content: Element<'static, Message> = match said.take() {
+                Some(said) => {
+                    crate::ui_controls::trailing_apart(headline, said, step::GAP_XS, 48.0)
+                }
+                None => headline,
+            };
+            let padded: Element<'static, Message> = widget::container(content)
+                .padding(iced::Padding::ZERO.right(*slot_width))
+                .width(Length::Fill)
+                .into();
+            (
+                Element::new(MeasureWidth {
+                    child: padded,
+                    width: span.clone(),
+                }),
+                Some(span),
+                None,
+            )
+        }
+        HeaderAction::Active { .. } => {
+            debug_assert!(
+                toggle.is_some(),
+                "HeaderAction::Active requires a toggle row"
+            );
+            (label.view(), None, tooltip)
+        }
+        HeaderAction::None | HeaderAction::Reserved => (label.view(), None, tooltip),
+    };
     let mut cells = vec![indicator];
-    if trailing.is_empty() {
-        cells.push(label.view());
-    } else if trailing.detail.is_some() || matches!(label, Headline::Line { .. }) {
+    if trailing.is_empty() && outcome.is_none() {
+        cells.push(label_view);
+    } else if let Some(measure) = measure {
         // Words about the state, and the time beside a line's start, give
         // way to the headline where both no longer fit: what the row is
-        // about is what a reader needs. Its mark stays, and the words stay
-        // in the row's accessible name and tooltip.
-        let measure = label.measure();
+        // about is what a reader needs. Its mark and pinned outcome stay,
+        // and the words stay in the row's accessible name and tooltip.
+        let trailing_empty = trailing.is_empty();
         let (column, compact) = trailing.view();
+        let (column, compact) = match outcome {
+            Some(outcome) => {
+                let compact_outcome = outcome.view();
+                let column = if trailing_empty {
+                    outcome.view()
+                } else {
+                    widget::row::with_children(vec![outcome.view(), column])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .into()
+                };
+                let compact = Some(match compact {
+                    Some(mark) => widget::row::with_children(vec![compact_outcome, mark])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    None => compact_outcome,
+                });
+                (column, compact)
+            }
+            None => (column, compact),
+        };
         cells.push(crate::ui_controls::yielding(
-            label.view(),
+            label_view,
             measure,
             column,
             compact,
             step::GAP_S,
         ));
     } else {
-        // A mark and a time are short enough to keep their place, beside
-        // words that fade where they run short.
-        cells.push(label.view());
-        cells.push(trailing.view().0);
+        // A mark, pinned outcome, and time are short enough to keep their
+        // place, beside words that fade where they run short.
+        cells.push(label_view);
+        if let Some(outcome) = outcome {
+            cells.push(outcome.view());
+        }
+        if !trailing.is_empty() {
+            cells.push(trailing.view().0);
+        }
     }
     if let Some(expanded) = expanded {
         cells.push(crate::ui_controls::passive_icon(
@@ -899,15 +1477,42 @@ pub(super) fn row_beneath(
                 .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
                 .on_press(action(toggle)),
         );
-        match owner {
+        let control = match outer_tooltip {
+            Some(tip) => crate::interaction::tooltip(control, tip),
+            None => crate::interaction::tipless_tooltip(control),
+        };
+        let control = match owner {
             Some(owner) => crate::ui_controls::owned(owner, control),
             None => control,
+        };
+        match header_action {
+            HeaderAction::None => control,
+            HeaderAction::Reserved => {
+                super::hover::over_pinned(control, widget::Space::new(), false)
+            }
+            HeaderAction::Active {
+                control: top_control,
+                pinned,
+                ..
+            } => super::hover::over_within_pinned(
+                control,
+                Element::new(PinnedAt {
+                    child: top_control,
+                    left_offset: HEADER_LABEL_LEFT,
+                    span: action_span.expect("active header action measures headline span"),
+                }),
+                pinned,
+            ),
         }
     } else {
-        widget::container(line)
+        let container: Element<'static, Message> = widget::container(line)
             .width(Length::Fill)
             .padding([step::GAP_XS as u16, step::TIMELINE_EDGE as u16])
-            .into()
+            .into();
+        match outer_tooltip {
+            Some(tip) => crate::interaction::tooltip(container, tip),
+            None => crate::interaction::tipless_tooltip(container),
+        }
     }
 }
 
@@ -924,10 +1529,21 @@ mod tests {
     }
 
     #[test]
-    fn transcript_duration_uses_whole_seconds_and_minutes() {
-        for (ms, expected) in [(0, "0s"), (999, "0s"), (12_999, "12s"), (65_000, "1m 5s")] {
+    fn a_duration_reads_as_a_person_would_say_it() {
+        for (ms, expected) in [
+            (0, "0s"),
+            (999, "0s"),
+            (12_999, "12s"),
+            (65_000, "1m 5s"),
+            (842_000, "14m 2s"),
+            (3_599_000, "59m 59s"),
+            (3_600_000, "1h 0m"),
+            (4_530_000, "1h 15m"),
+        ] {
             assert_eq!(duration(ms), expected);
         }
+        assert_eq!(shown_duration(999), None);
+        assert_eq!(shown_duration(4_530_000).as_deref(), Some("1h 15m"));
     }
 
     #[test]
@@ -1114,8 +1730,10 @@ mod tests {
         clock.set(Some(chat::client::SourceClock::for_test(10_000, t0)));
 
         let mut element: Element<'static, Message> = Element::new(ElapsedLabel {
-            start_ms: 10_000,
-            clock: clock.clone(),
+            source: ElapsedSource::Clock {
+                start_ms: 10_000,
+                clock: clock.clone(),
+            },
         });
         let mut tree = Tree::new(element.as_widget());
 
@@ -1274,5 +1892,53 @@ mod tests {
             t_60s + Duration::from_secs(6),
         );
         assert_eq!(req_zero_off, window::RedrawRequest::Wait);
+    }
+
+    #[test]
+    fn elapsed_live_since_ticks_from_monotonic_start() {
+        use iced::advanced::{Layout, Shell, clipboard, layout, mouse, widget::Tree};
+        use iced::{Event, Point, Rectangle, Size, window};
+        use std::time::{Duration, Instant};
+
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 40.0));
+        let started = Instant::now();
+        let mut element = Elapsed::live_since(started).view();
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits)
+            .move_to(Point::new(10.0, 10.0));
+
+        let t_5s = started + Duration::from_secs(5);
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Window(window::Event::RedrawRequested(t_5s)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        assert!(shell.is_layout_invalid());
+        assert_eq!(
+            shell.redraw_request(),
+            window::RedrawRequest::At(t_5s + Duration::from_secs(1))
+        );
+        assert!(messages.is_empty());
+        node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits)
+            .move_to(Point::new(10.0, 10.0));
+        let a11y =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let label = a11y.root().first().and_then(|entry| entry.node().label());
+        assert_eq!(label, Some("5s"));
     }
 }

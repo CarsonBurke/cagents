@@ -51,6 +51,8 @@ pub(in crate::candidates_ui) struct Context<'a> {
     /// The steward queue, where the daemon has one, and the branch or pull
     /// request this was filed from, which it would take.
     pub steward: Option<(&'a Queue, &'a crate::work::Item)>,
+    /// The projects of the Work board.
+    pub projects: &'a [crate::work::Project],
 }
 
 const TIMELINE_ESTIMATE: f32 = 48.0;
@@ -321,7 +323,13 @@ impl Page {
             (CandidateState::Promoted { pull_request }, _) => actions.push(
                 crate::ui_controls::button::primary("View pull request")
                     .icon(Icon::PullRequest.handle())
-                    .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.clone())))
+                    .on_press_maybe(self.gated(
+                        context,
+                        Action::ViewPullRequest {
+                            number: None,
+                            url: pull_request.clone(),
+                        },
+                    ))
                     .into(),
             ),
             (_, Some(pull_request)) => actions.push(
@@ -330,7 +338,13 @@ impl Page {
                     pull_request.number
                 ))
                 .icon(Icon::PullRequest.handle())
-                .on_press_maybe(self.gated(context, Action::OpenUrl(pull_request.url.clone())))
+                .on_press_maybe(self.gated(
+                    context,
+                    Action::ViewPullRequest {
+                        number: Some(pull_request.number),
+                        url: pull_request.url.clone(),
+                    },
+                ))
                 .into(),
             ),
             (CandidateState::Discarded, None) => {}
@@ -399,22 +413,22 @@ impl Page {
         context: Context<'a>,
     ) -> Element<'a, Action> {
         let open = self.menu == Some(STEWARD_CONTROL_ID);
-        let merged = steward_ui::merged(item);
-        let item = &ItemRef::of(item);
-        let entry = queue.of(item);
+        let named = &ItemRef::of(item);
+        let entry = queue.of(named);
+        let landing = entry.and_then(|entry| steward_ui::landing(entry, item, context.projects));
         let button = crate::ui_controls::button::secondary(entry.map_or_else(
             || "Steward".to_owned(),
-            |entry| steward_ui::line(queue, entry, merged),
+            |entry| steward_ui::line(queue, entry, landing),
         ))
         .icon(Icon::Agent.handle())
         .id(widget::Id::new(STEWARD_CONTROL_ID))
         .on_press_maybe(self.gated(context, Action::StewardMenu(!open)));
         let anchor = match entry {
-            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, merged)),
+            Some(entry) => crate::interaction::tooltip(button, steward_ui::tip(entry, landing)),
             None => button.into(),
         };
         let content = (open && !context.modal_open).then(|| {
-            steward_ui::popover_choices(steward_ui::choices(queue, item), Action::Steward)
+            steward_ui::popover_choices(steward_ui::choices(queue, named), Action::Steward)
         });
         popover(
             anchor,
@@ -587,6 +601,10 @@ impl Page {
                 widget::scrollable(widget::container(timeline).padding(
                     design::with_vertical_rail(Padding::from([space::M, space::L])),
                 ))
+                .id(widget::Id::new(format!(
+                    "candidates.timeline.{}",
+                    candidate.id
+                )))
                 .anchor_bottom()
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
@@ -743,8 +761,9 @@ impl Page {
                 let mut parts = vec![
                     design::caption(session_name(*session)).into(),
                     muted(match status {
-                        SessionStatus::Pending => "was started for this",
+                        SessionStatus::Pending => "hasn’t started yet",
                         SessionStatus::Running => "joined this candidate",
+                        SessionStatus::Ended if session.is_none() => "never started",
                         SessionStatus::Ended => "worked on this; its chat has ended",
                     })
                     .into(),
@@ -783,7 +802,13 @@ impl Page {
                     muted("Opened a pull request").into(),
                     link(
                         pull_request_label(url),
-                        self.gated(context, Action::OpenUrl(url.clone())),
+                        self.gated(
+                            context,
+                            Action::ViewPullRequest {
+                                number: None,
+                                url: url.clone(),
+                            },
+                        ),
                     ),
                 ],
             ),
@@ -803,6 +828,18 @@ impl Page {
             }
             None => design::body(text).into(),
         }
+    }
+
+    /// Whether the timeline says that `agent` started. An older daemon tells
+    /// it only there, not on the feedback the agent was started for.
+    pub(super) fn has_begun(&self, agent: crate::model::AgentId) -> bool {
+        self.events.values().any(|event| {
+            matches!(event.kind, EventKind::SessionLinked {
+                agent: Some(linked),
+                status: SessionStatus::Running | SessionStatus::Ended,
+                ..
+            } if linked == agent)
+        })
     }
 
     /// Feedback the user sent: what, to whom, and whether it arrived.
@@ -859,6 +896,12 @@ impl Page {
                     None => ("Message unavailable", design::warning_color),
                 };
                 (label.to_owned(), tone, None)
+            }
+            FeedbackDelivery::Started {
+                agent,
+                session: None,
+            } if !self.has_begun(*agent) => {
+                ("Waiting to start".to_owned(), design::muted_color, None)
             }
             FeedbackDelivery::Started { session, .. } => {
                 ("Started a chat".to_owned(), design::success_color, *session)
@@ -965,28 +1008,14 @@ impl Page {
         context: Context<'a>,
     ) -> Element<'a, Action> {
         let sending = self.sending.is_some();
+        let selected = self.composer.selection_span().selection.is_some();
         let mut editor = crate::ui_controls::field::TextEditor::new("Feedback", &self.composer)
             .id(widget::Id::new(COMPOSER_ID))
             .placeholder("Tell the agent what to change, or ask it something (c)")
             .padding(space::S)
             .height(Length::Fixed(COMPOSER_HEIGHT))
-            .key_binding(|press| {
-                if matches!(
-                    press.key,
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                ) && press.modifiers.command()
-                    && !press.modifiers.shift()
-                    && !press.modifiers.alt()
-                {
-                    return Some(text_editor::Binding::Custom(Action::Send));
-                }
-                if matches!(
-                    press.key,
-                    iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                ) {
-                    return Some(text_editor::Binding::Unfocus);
-                }
-                text_editor::Binding::from_key_press(press)
+            .key_binding(move |press| {
+                composer_key_binding_for(press, selected, cfg!(target_os = "macos"))
             });
         if !sending && !context.modal_open {
             editor = editor.on_action(Action::Compose);
@@ -1005,18 +1034,16 @@ impl Page {
             picker,
             widget::Space::new().width(Length::Fill).into(),
         ];
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             footer.push(
-                crate::ui_controls::button::secondary(format!(
-                    "Send review ({})",
-                    self.drafts.len()
-                ))
-                .on_press_maybe(
-                    (!sending)
-                        .then_some(Action::SendReview)
-                        .and_then(|action| self.gated(context, action)),
-                )
-                .into(),
+                crate::ui_controls::button::secondary(format!("Send review ({review_comments})"))
+                    .on_press_maybe(
+                        (!sending)
+                            .then_some(Action::SendReview)
+                            .and_then(|action| self.gated(context, action)),
+                    )
+                    .into(),
             );
         }
         footer.push(crate::interaction::tooltip(
@@ -1247,6 +1274,10 @@ impl Page {
                     space::L,
                 ]))),
             )
+            .id(widget::Id::new(format!(
+                "candidates.commits.{}",
+                candidate.id
+            )))
             .direction(iced::widget::scrollable::Direction::Vertical(
                 design::scrollbar(),
             ))
@@ -1344,11 +1375,11 @@ impl Page {
                 design::muted_color,
             ));
         }
-        if !self.drafts.is_empty() {
+        let review_comments = self.review_comment_count();
+        if review_comments > 0 {
             summary.push(
                 crate::ui_controls::button::primary(format!(
-                    "Send review ({}) to {}",
-                    self.drafts.len(),
+                    "Send review ({review_comments}) to {}",
                     self.destination_object(_candidate, self.destination())
                 ))
                 .on_press_maybe(
@@ -1560,6 +1591,7 @@ impl Page {
                 let Some(editing) = &self.editing else {
                     return skipped();
                 };
+                let selected = editing.content.selection_span().selection.is_some();
                 let editor = crate::ui_controls::field::TextEditor::new(
                     format!("Comment on line {}", editing.line),
                     &editing.content,
@@ -1568,21 +1600,8 @@ impl Page {
                 .placeholder("Comment on this line")
                 .padding(space::S)
                 .height(Length::Fixed(72.0))
-                .key_binding(|press| {
-                    if matches!(
-                        press.key,
-                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
-                    ) && press.modifiers.command()
-                    {
-                        return Some(text_editor::Binding::Custom(Action::SaveDraft));
-                    }
-                    if matches!(
-                        press.key,
-                        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
-                    ) {
-                        return Some(text_editor::Binding::Custom(Action::CloseDraft));
-                    }
-                    text_editor::Binding::from_key_press(press)
+                .key_binding(move |press| {
+                    draft_key_binding_for(press, selected, cfg!(target_os = "macos"))
                 })
                 .on_action(Action::Draft);
                 widget::container(
@@ -1745,4 +1764,161 @@ fn pull_request_label(url: &str) -> String {
         .and_then(|(_, number)| number.split(['/', '#', '?']).next())
         .filter(|number| number.chars().all(|ch| ch.is_ascii_digit()) && !number.is_empty())
         .map_or_else(|| url.to_owned(), |number| format!("#{number}"))
+}
+
+fn composer_key_binding_for(
+    press: text_editor::KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<text_editor::Binding<Action>> {
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+    ) && press.modifiers.command()
+        && !press.modifiers.shift()
+        && !press.modifiers.alt()
+    {
+        return Some(text_editor::Binding::Custom(Action::Send));
+    }
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+    ) {
+        return Some(text_editor::Binding::Unfocus);
+    }
+    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+        .or_else(|| text_editor::Binding::from_key_press(press))
+}
+
+fn draft_key_binding_for(
+    press: text_editor::KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<text_editor::Binding<Action>> {
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+    ) && press.modifiers.command()
+    {
+        return Some(text_editor::Binding::Custom(Action::SaveDraft));
+    }
+    if matches!(
+        press.key,
+        iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
+    ) {
+        return Some(text_editor::Binding::Custom(Action::CloseDraft));
+    }
+    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+        .or_else(|| text_editor::Binding::from_key_press(press))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::keyboard::{Key, Modifiers, key::Named};
+
+    fn focused(named: Named, modifiers: Modifiers) -> text_editor::KeyPress {
+        text_editor::KeyPress {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: iced::keyboard::key::Physical::Unidentified(
+                iced::keyboard::key::NativeCode::Unidentified,
+            ),
+            modifiers,
+            text: None,
+            status: text_editor::Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn candidates_feedback_and_draft_editors_wire_platform_deletions() {
+        for binding in [
+            composer_key_binding_for(focused(Named::Backspace, Modifiers::ALT), false, true),
+            draft_key_binding_for(focused(Named::Backspace, Modifiers::ALT), false, true),
+        ] {
+            assert!(matches!(
+                binding,
+                Some(text_editor::Binding::Sequence(steps))
+                    if matches!(
+                        steps.as_slice(),
+                        [
+                            text_editor::Binding::Select(text_editor::Motion::WordLeft),
+                            text_editor::Binding::Backspace
+                        ]
+                    )
+            ));
+        }
+
+        for binding in [
+            composer_key_binding_for(focused(Named::Backspace, Modifiers::LOGO), false, true),
+            draft_key_binding_for(focused(Named::Backspace, Modifiers::LOGO), false, true),
+        ] {
+            assert!(matches!(
+                binding,
+                Some(text_editor::Binding::Sequence(steps))
+                    if matches!(
+                        steps.as_slice(),
+                        [
+                            text_editor::Binding::Select(text_editor::Motion::Home),
+                            text_editor::Binding::Backspace
+                        ]
+                    )
+            ));
+        }
+
+        for binding in [
+            composer_key_binding_for(focused(Named::Delete, Modifiers::LOGO), false, true),
+            draft_key_binding_for(focused(Named::Delete, Modifiers::LOGO), false, true),
+        ] {
+            assert!(matches!(
+                binding,
+                Some(text_editor::Binding::Sequence(steps))
+                    if matches!(
+                        steps.as_slice(),
+                        [
+                            text_editor::Binding::Select(text_editor::Motion::End),
+                            text_editor::Binding::Delete
+                        ]
+                    )
+            ));
+        }
+
+        assert!(matches!(
+            composer_key_binding_for(focused(Named::Backspace, Modifiers::ALT), true, true),
+            Some(text_editor::Binding::Backspace)
+        ));
+        assert!(matches!(
+            draft_key_binding_for(focused(Named::Backspace, Modifiers::CTRL), false, false),
+            Some(text_editor::Binding::Sequence(steps))
+                if matches!(
+                    steps.as_slice(),
+                    [
+                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
+                        text_editor::Binding::Backspace
+                    ]
+                )
+        ));
+        assert!(matches!(
+            composer_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                false,
+                cfg!(target_os = "macos")
+            ),
+            Some(text_editor::Binding::Custom(Action::Send))
+        ));
+        assert!(matches!(
+            draft_key_binding_for(
+                focused(Named::Enter, Modifiers::COMMAND),
+                false,
+                cfg!(target_os = "macos")
+            ),
+            Some(text_editor::Binding::Custom(Action::SaveDraft))
+        ));
+        assert!(matches!(
+            draft_key_binding_for(focused(Named::Escape, Modifiers::empty()), false, true),
+            Some(text_editor::Binding::Custom(Action::CloseDraft))
+        ));
+    }
 }

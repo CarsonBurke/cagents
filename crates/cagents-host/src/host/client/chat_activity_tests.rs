@@ -204,6 +204,7 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
                 session_mode: Default::default(),
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
                 visibility: None,
             };

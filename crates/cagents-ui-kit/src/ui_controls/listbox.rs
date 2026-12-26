@@ -226,7 +226,21 @@ pub fn walked_option_of<'a, Message: 'a>(
     })
 }
 
+/// `content`, a control for the pointer whose action the keyboard has another
+/// way to: Tab passes over it, while a reader still finds it.
+pub fn passed_by_tab<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(Semantics {
+        content: content.into(),
+        role: Kind::Own,
+        passed: true,
+    })
+}
+
 enum Kind<'a> {
+    /// Whatever the content says it is.
+    Own,
     List {
         /// A list box or a menu.
         role: Role,
@@ -324,6 +338,10 @@ impl operation::Focusable for PassedControl<'_> {
 
     fn is_focus_stop(&self) -> bool {
         false
+    }
+
+    fn is_control(&self) -> bool {
+        self.0.is_control()
     }
 }
 
@@ -470,6 +488,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Semantics<'_, Message> {
             .as_widget()
             .a11y_nodes(layout, &tree.children[0], cursor);
         match &self.role {
+            Kind::Own => accessible,
             Kind::List {
                 role,
                 id,
@@ -679,6 +698,52 @@ mod tests {
         assert_eq!(focused(&mut operate), [ids[0].clone()]);
         tab(&mut operate);
         assert_eq!(focused(&mut operate), [ids[1].clone()]);
+    }
+
+    /// An option Tab passes over still says which of what it holds is text, so
+    /// no caller takes a click on its words for one on a control.
+    #[test]
+    fn a_passed_option_still_tells_text_from_controls() {
+        #[derive(Default)]
+        struct Controls(Vec<bool>);
+
+        impl Operation for Controls {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                _bounds: Rectangle,
+                state: &mut dyn operation::Focusable,
+            ) {
+                self.0.push(state.is_control());
+            }
+        }
+
+        let renderer = headless_renderer();
+        let mut element: Element<'_, ()> = walked_option_of(
+            widget::row::with_children(vec![
+                widget::selectable_text("Result").into(),
+                widget::button::text("Open").on_press(()).into(),
+            ]),
+            false,
+            false,
+            0,
+            2,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(400.0, 400.0)),
+        );
+        let mut controls = Controls::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut controls);
+        assert_eq!(controls.0, [false, true]);
     }
 
     /// The controls that hold the focus.

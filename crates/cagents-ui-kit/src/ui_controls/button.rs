@@ -50,6 +50,7 @@ pub struct Button<'a, Message> {
     /// button can't be pressed.
     disabled_reason: Option<Cow<'a, str>>,
     icon: Option<widget::icon::Handle>,
+    count: Option<String>,
     on_press: Option<Message>,
     focus_stop: bool,
     width: Length,
@@ -111,6 +112,7 @@ impl<'a, Message> Button<'a, Message> {
             description: None,
             disabled_reason: None,
             icon: None,
+            count: None,
             on_press: None,
             focus_stop: false,
             width: Length::Shrink,
@@ -163,6 +165,13 @@ impl<'a, Message> Button<'a, Message> {
     /// A glyph ahead of the label.
     pub fn icon(mut self, icon: impl Into<widget::icon::Handle>) -> Self {
         self.icon = Some(icon.into());
+        self
+    }
+
+    /// How many things a [`primary`] button acts on, as a badge after its
+    /// label. Say it in [`Self::name`] too.
+    pub fn count(mut self, count: impl ToString) -> Self {
+        self.count = Some(count.to_string());
         self
     }
 
@@ -234,6 +243,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             description,
             disabled_reason,
             icon,
+            count,
             on_press,
             focus_stop,
             width,
@@ -259,7 +269,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             (space::M, design::ROW_ICON_SIZE, space::XS + space::XXS)
         };
         let content = |label: Cow<'a, str>| -> Element<'a, Message> {
-            let mut content = widget::row::with_capacity(2)
+            let mut content = widget::row::with_capacity(3)
                 .spacing(icon_gap)
                 .align_y(Alignment::Center);
             if let Some(icon) = &icon {
@@ -267,6 +277,11 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             }
             content
                 .push(design::heading(label).wrapping(iced::widget::text::Wrapping::None))
+                .push_maybe(
+                    count
+                        .clone()
+                        .map(|count| super::count_badge(count, super::CountTone::OnAccent)),
+                )
                 .into()
         };
         let label = labels.swap_remove(shown);
@@ -503,8 +518,39 @@ pub fn soft_class() -> cosmic::theme::Button {
 fn style(weight: Weight) -> cosmic::theme::Button {
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
         let Paint { fill, edge, ink } = paint(weight, status, theme);
+        let show_focus = focused && !crate::interaction::pointer_pressed_last();
+        let hc = theme.cosmic().is_high_contrast;
+        let quiet_focus = show_focus
+            && matches!(weight, Weight::Quiet)
+            && matches!(status, Status::Active | Status::Hovered);
+        let background = if quiet_focus {
+            Some(iced::Background::Color(design::focus_fill(theme)))
+        } else {
+            fill.map(iced::Background::Color)
+        };
+        let (outline_width, outline_color) = if !show_focus {
+            (0.0, iced::Color::TRANSPARENT)
+        } else if quiet_focus {
+            if hc {
+                (design::BORDER_WIDTH, design::focus_edge(theme))
+            } else {
+                (0.0, iced::Color::TRANSPARENT)
+            }
+        } else {
+            let width = match weight {
+                Weight::Primary | Weight::Destructive => 2.0 * design::BORDER_WIDTH,
+                Weight::Secondary | Weight::Quiet | Weight::Soft => {
+                    if hc {
+                        2.0 * design::BORDER_WIDTH
+                    } else {
+                        design::BORDER_WIDTH
+                    }
+                }
+            };
+            (width, design::focus_edge(theme))
+        };
         widget::button::Style {
-            background: fill.map(iced::Background::Color),
+            background,
             border_radius: design::RADIUS_S.into(),
             border_width: if edge.is_some() {
                 design::BORDER_WIDTH
@@ -512,21 +558,8 @@ fn style(weight: Weight) -> cosmic::theme::Button {
                 0.0
             },
             border_color: edge.unwrap_or(iced::Color::TRANSPARENT),
-            // Keyboard focus is a ring outside the control, so it reads the
-            // same on a filled button as on a quiet one. Beside a bright
-            // fill a hairline disappears, so a filled button's ring is
-            // twice as wide: in a question that answers Enter, which choice
-            // has focus is the thing to see.
-            outline_width: match (focused, weight) {
-                (false, _) => 0.0,
-                (true, Weight::Primary | Weight::Destructive) => 2.0 * design::BORDER_WIDTH,
-                (true, Weight::Secondary | Weight::Quiet | Weight::Soft) => design::BORDER_WIDTH,
-            },
-            outline_color: if focused {
-                design::accent_color(theme)
-            } else {
-                iced::Color::TRANSPARENT
-            },
+            outline_width,
+            outline_color,
             icon_color: Some(ink),
             text_color: Some(ink),
             ..design::button_style()

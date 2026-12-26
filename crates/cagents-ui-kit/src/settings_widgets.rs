@@ -24,6 +24,7 @@ pub struct Setting<'a, Message> {
     detail: Cow<'a, str>,
     control: Element<'a, Message>,
     error: Option<&'a str>,
+    warning: Option<&'a str>,
     label_in_control: bool,
     stacked: bool,
     switch: bool,
@@ -49,6 +50,27 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     pub fn error(mut self, error: Option<&'a str>) -> Self {
         self.error = error;
         self
+    }
+
+    /// Shows an advisory note beneath the control without preventing saving
+    /// (hidden while an [`Self::error`] is shown).
+    pub fn warning(mut self, warning: Option<&'a str>) -> Self {
+        self.warning = warning;
+        self
+    }
+
+    /// Shows `line` in place of the control, for a setting that is changed
+    /// somewhere else. Everything that finds the setting still does.
+    pub fn set_elsewhere(mut self, line: String) -> Self {
+        self.control = design::body(line)
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .width(Length::Fill)
+            .into();
+        self.error = None;
+        self.warning = None;
+        self.label_in_control = false;
+        self.switch = false;
+        self.stacked()
     }
 
     /// Searchable TOML keys, choice labels, captions, earlier names and
@@ -131,6 +153,13 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
                         .class(cosmic::theme::Text::Custom(design::destructive_text)),
                 )
                 .into(),
+            );
+        } else if let Some(warning) = self.warning {
+            children.push(gap(rhythm::LABEL_TO_CONTROL));
+            children.push(
+                design::description(warning)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into(),
             );
         }
         crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
@@ -215,6 +244,7 @@ pub fn field<'a, Message: Clone + 'a>(
         detail: detail.into(),
         control,
         error: None,
+        warning: None,
         label_in_control: false,
         stacked: false,
         switch: false,
@@ -313,6 +343,18 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
     }
 
     pub fn view(self, category: &str, query: &str) -> Option<Element<'a, Message>> {
+        self.view_matching(category, query, false)
+    }
+
+    /// Like [`Self::view`], but when `include_all` is true keeps every setting
+    /// in the group (for example when `query` matched the category name) while
+    /// still rendering search breadcrumbs and match highlights for `query`.
+    pub fn view_matching(
+        self,
+        category: &str,
+        query: &str,
+        include_all: bool,
+    ) -> Option<Element<'a, Message>> {
         use design::rhythm;
         let breadcrumb = self.breadcrumb(category);
         let context = format!(
@@ -322,14 +364,15 @@ impl<'a, Message: Clone + 'a> Group<'a, Message> {
         let settings: Vec<_> = self
             .settings
             .into_iter()
-            .filter(|setting| setting.matches(&context, query))
+            .filter(|setting| include_all || setting.matches(&context, query))
             .map(|setting| {
                 // A lone line is as tall whether a switch or a button ends
                 // it, so the rows of a card keep one rhythm.
                 let line = !self.compact
                     && setting.label_in_control
                     && setting.detail.is_empty()
-                    && setting.error.is_none();
+                    && setting.error.is_none()
+                    && setting.warning.is_none();
                 let row = setting.view(query);
                 if line {
                     widget::container(row)
@@ -825,5 +868,40 @@ mod tests {
                 .view("Editor", "editor terminal")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn view_matching_keeps_breadcrumb_heading_when_category_matches_query() {
+        use iced::advanced::{layout, widget::Tree};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let make = || {
+            let row = toggle("Wrap long lines", "", true, |_| ());
+            let mut group = group("", "", vec![row]);
+            let _ = group.untitled();
+            group
+        };
+        // Without a query an untitled group renders only its card (1 child).
+        let mut plain = make().view("Appearance", "").expect("plain group");
+        let mut plain_tree = Tree::new(&plain);
+        let plain_node = plain.as_widget_mut().layout(
+            &mut plain_tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+        );
+        assert_eq!(plain_node.children().len(), 1);
+
+        // Under a category-name search, `view_matching(..., true)` preserves
+        // the breadcrumb heading above the card (2 children) while keeping all rows.
+        let mut matched = make()
+            .view_matching("Appearance", "appearance", true)
+            .expect("category match keeps group");
+        let mut matched_tree = Tree::new(&matched);
+        let matched_node = matched.as_widget_mut().layout(
+            &mut matched_tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 600.0)),
+        );
+        assert_eq!(matched_node.children().len(), 2);
     }
 }

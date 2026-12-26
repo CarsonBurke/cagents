@@ -10,8 +10,8 @@ impl Build for Fake {
     fn version(&self) -> &str {
         self.version
     }
-    fn can_send_linux(&self) -> bool {
-        true
+    fn cannot_send_linux(&self) -> Option<&'static str> {
+        None
     }
 
     fn required_glibc(&self) -> io::Result<Option<(Vec<u32>, String)>> {
@@ -51,6 +51,7 @@ fn installed(current: &str) -> Remote {
             prefix: "/home/user/.local/share/cagents-install".into(),
             marked: true,
             current: Some(current.into()),
+            current_tree: Some(current.into()),
             has_wanted: false,
             wanted_staged_beside: None,
         }),
@@ -80,7 +81,7 @@ fn apple_silicon_uses_the_verified_release_route_or_the_installer() {
     let mut remote = Remote::parse(concat!(
         "os=Darwin\narch=arm64\nhome=/Users/user\n",
         "prefix=/Users/user/Library/Application Support/cagents-install\n",
-        "marked=1\ncurrent=0.2.3\nsigned_release_updates=1",
+        "marked=1\ncurrent=0.2.3\ncurrent_tree=0.2.3\nsigned_release_updates=1",
     ));
     let desired = Fake {
         version: "0.2.4",
@@ -227,13 +228,60 @@ fn a_build_already_on_the_device_is_not_sent_again() {
 }
 
 #[test]
+fn a_device_that_prepared_its_own_version_is_brought_up_to_date() {
+    let prefix = "/home/user/.local/share/cagents-install";
+    let hashed = |version: &str| {
+        let mut remote = installed(version);
+        remote.installation.as_mut().unwrap().current_tree =
+            Some(format!("{version}-0123456789ab"));
+        remote
+    };
+    assert!(matches!(
+        action(&hashed("0.2.3"), &older()),
+        Action::Install { upgrade: true, .. }
+    ));
+    let refused = refusal(&OURS, &hashed("0.2.5"), &older());
+    assert!(
+        refused.contains("already selects cagents 0.2.5."),
+        "{refused}"
+    );
+    // What was sent there earlier says which folder it was staged beside.
+    let mut staged = hashed("0.2.3");
+    let installation = staged.installation.as_mut().unwrap();
+    installation.has_wanted = true;
+    installation.wanted_staged_beside = installation.current_tree.clone();
+    assert_eq!(
+        action(&staged, &older()),
+        Action::Upgrade {
+            cli: format!("{prefix}/versions/{}/bin/cagents", OURS.version)
+        }
+    );
+    assert_eq!(
+        action(&hashed(OURS.version), &older()),
+        Action::Upgrade {
+            cli: format!("{prefix}/current/bin/cagents")
+        }
+    );
+}
+
+/// The installer answers the same question about the same folders.
+#[test]
+fn the_device_shell_reads_a_version_as_the_installer_does() {
+    let function = |script: &'static str| {
+        let (_, rest) = script.split_once("\ntree_version() {\n").unwrap();
+        rest.split_once("\n}\n").unwrap().0
+    };
+    assert_eq!(function(PROBE), function(INSTALLER));
+}
+
+#[test]
 fn a_compatible_device_is_left_alone() {
     let remote = installed("0.2.4+local.old");
     assert_eq!(action(&remote, &Daemon::Compatible(None)), Action::Nothing);
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
-    stopped.protocol = Some(PROTOCOL_VERSION - 1);
+    stopped.protocol = Some(OLDEST_PROTOCOL - 1);
     assert!(matches!(
         action(&stopped, &Daemon::Stopped),
         Action::Install { .. }
@@ -385,11 +433,24 @@ fn what_the_device_cannot_run_or_should_not_get_is_refused_before_sending() {
     for daemon in [
         Daemon::Stopped,
         Daemon::Unknown("reset".into()),
-        Daemon::Speaks(PROTOCOL_VERSION - 1),
+        Daemon::Speaks(OLDEST_PROTOCOL - 1),
     ] {
         assert!(
             refusal(&OURS, &newer_cli, &daemon).contains("never downgraded"),
             "{daemon:?}"
+        );
+    }
+    // Nor does a daemon still running the build before a newer release, whose
+    // protocol this computer speaks, nor this build staged beside it.
+    let mut newer_release = installed("0.2.5");
+    for staged in [false, true] {
+        let installation = newer_release.installation.as_mut().unwrap();
+        installation.has_wanted = staged;
+        installation.wanted_staged_beside = staged.then(|| "0.2.5".into());
+        let refused = refusal(&OURS, &newer_release, &older());
+        assert!(
+            refused.contains("already selects cagents 0.2.5"),
+            "{refused}"
         );
     }
 }
@@ -465,6 +526,7 @@ fn the_device_shell_reports_its_installation() {
             prefix: canonical.to_str().unwrap().into(),
             marked: true,
             current: Some("0.2.4+local.old".into()),
+            current_tree: Some("0.2.4+local.old".into()),
             has_wanted: true,
             wanted_staged_beside: Some("0.2.4+local.old".into()),
         })
@@ -499,6 +561,45 @@ fn the_device_shell_reports_its_installation() {
         }
         assert!(verify_selected_installation(&device, current, report).is_err());
     }
+    // An update the device prepared for itself names its folder after its
+    // list too, and says in the list which version it is.
+    symlink(prefix.join("current/bin/cagents"), bin.join("cagents")).unwrap();
+    let hashed = "0.2.5-0123456789ab-base";
+    fs::create_dir_all(prefix.join("versions").join(hashed).join("bin")).unwrap();
+    fs::copy(
+        &cli,
+        prefix.join("versions").join(hashed).join("bin/cagents"),
+    )
+    .unwrap();
+    fs::remove_file(prefix.join("current")).unwrap();
+    symlink(Path::new("versions").join(hashed), prefix.join("current")).unwrap();
+    let list = prefix
+        .join("versions")
+        .join(hashed)
+        .join(crate::install::LIST_NAME);
+    for (text, version) in [
+        (None, "0.2.5"),
+        (
+            Some(r#"{"schema":1,"product":"cagents","version":"0.2.5+rebuilt","files":[]}"#),
+            "0.2.5+rebuilt",
+        ),
+        (
+            Some("{\n  \"schema\": 1,\n  \"version\": \"0.2.5+pretty\",\n  \"files\": []\n}"),
+            "0.2.5+pretty",
+        ),
+        (Some(r#"{"version":"0.2.5/../../x"}"#), "0.2.5"),
+        (Some(r#"{"version":"0.2.5..x"}"#), "0.2.5"),
+    ] {
+        if let Some(text) = text {
+            fs::write(&list, text).unwrap();
+        }
+        let selected = probe("cagents", &format!("{}:{system}", bin.display()));
+        let installation = selected.installation.as_ref().unwrap();
+        assert_eq!(installation.current.as_deref(), Some(version), "{text:?}");
+        assert_eq!(installation.current_tree.as_deref(), Some(hashed));
+        verify_selected_installation(&device("cagents"), version, selected).unwrap();
+    }
+    fs::remove_file(bin.join("cagents")).unwrap();
     // Nothing installed at all.
     fs::remove_file(prefix.join("current")).unwrap();
     let missing = probe("/nonexistent/cagents", system);
@@ -531,6 +632,7 @@ fn the_archive_is_the_installed_tree_in_release_layout_without_local_markers() {
     fs::write(root.path().join("share/doc/cagents/LICENSE"), "license").unwrap();
     fs::write(root.path().join(STAGED_MARKER), "0.2.4+local.old\n").unwrap();
     fs::write(root.path().join(".deferred-owner.json"), "{}").unwrap();
+    fs::write(root.path().join(crate::install::LIST_NAME), "{}").unwrap();
 
     let mut archive = Vec::new();
     let mut read = Vec::new();
@@ -836,7 +938,7 @@ fn a_stopped_updated_device_must_select_the_matching_installer_build() {
     for (current, protocol, marked, pinned) in [
         (OURS.version, PROTOCOL_VERSION, true, false),
         ("0.2.4+local.old", PROTOCOL_VERSION, true, false),
-        (OURS.version, PROTOCOL_VERSION - 1, true, false),
+        (OURS.version, OLDEST_PROTOCOL - 1, true, false),
         (OURS.version, PROTOCOL_VERSION, false, false),
         (OURS.version, PROTOCOL_VERSION, true, true),
     ] {
@@ -862,4 +964,631 @@ fn only_a_cli_with_the_choice_is_asked_to_wait_for_idle() {
     assert!(remote_waits_for_idle(&installed("0.2.7")));
     assert!(remote_waits_for_idle(&installed("0.3.0")));
     assert!(!remote_waits_for_idle(&installed("not-a-version")));
+}
+
+fn latest(id: &str, phase: UpdatePhase, message: &str) -> LatestUpdate {
+    LatestUpdate {
+        id: id.into(),
+        version: OURS.version.into(),
+        phase,
+        message: message.into(),
+    }
+}
+
+/// Watches an update whose device answers with `looks` in turn, the last one
+/// for good, `every` apart, and returns its end and how often it was looked at.
+fn watched(before: Option<&str>, looks: Vec<io::Result<Look>>, every: Duration) -> (Ending, usize) {
+    let mut looks = looks.into_iter();
+    let mut asked = 0;
+    let mut elapsed = Duration::ZERO;
+    let mut last = None;
+    let ending = watch(
+        before,
+        || {
+            asked += 1;
+            if let Some(look) = looks.next() {
+                last = look.ok();
+            }
+            last.clone().ok_or_else(|| io::Error::other("no route"))
+        },
+        || {
+            elapsed += every;
+            elapsed
+        },
+        &mut |_| {},
+    );
+    (ending, asked)
+}
+
+fn no_route() -> io::Result<Look> {
+    Err(io::Error::other("no route"))
+}
+
+#[test]
+fn an_update_whose_link_was_lost_is_looked_for_until_it_ends() {
+    let finished = Look::Ended(latest("new", UpdatePhase::Complete, "Updated"));
+    let old = || Ok(Look::Ended(latest("old", UpdatePhase::Failed, "Last week")));
+    let (ending, asked) = watched(
+        Some("old"),
+        vec![
+            no_route(),
+            old(),
+            Ok(Look::Updating),
+            no_route(),
+            Ok(finished),
+        ],
+        LOOK_EVERY,
+    );
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+    assert_eq!(asked, 5);
+
+    for phase in [UpdatePhase::Failed, UpdatePhase::Cancelled] {
+        let stopped = Look::Ended(latest("new", phase, "The disk is full"));
+        let (ending, _) = watched(
+            Some("old"),
+            vec![Ok(Look::Updating), Ok(stopped)],
+            LOOK_EVERY,
+        );
+        assert_eq!(ending, Ending::Stopped("The disk is full".into()));
+        let error = ended("build-host", ending, None).unwrap_err().to_string();
+        assert!(error.contains("The disk is full"), "{error}");
+    }
+}
+
+#[test]
+fn an_update_still_going_on_or_out_of_reach_is_not_called_a_failure() {
+    let unsettled = |ending| {
+        let error = ended("build-host", ending, Some("old".into())).unwrap_err();
+        assert!(!error.to_string().contains("did not"), "{error}");
+        error.downcast::<Unsettled>().unwrap()
+    };
+    let (ending, _) = watched(None, vec![Ok(Look::Updating)], Duration::from_secs(60));
+    assert_eq!(ending, Ending::Updating);
+    let updating = unsettled(ending);
+    assert!(!updating.lost);
+    assert_eq!(updating.to_string(), "build-host is already being updated.");
+
+    let (ending, asked) = watched(None, vec![Ok(Look::Updating), no_route()], LOOK_EVERY);
+    assert_eq!(ending, Ending::Unknown);
+    assert_eq!(
+        asked as u64,
+        LOOK_FOR.as_secs() / LOOK_EVERY.as_secs() + 1,
+        "it is looked for as long as it says"
+    );
+    let unknown = unsettled(ending);
+    assert_eq!(
+        (unknown.lost, unknown.before.as_deref()),
+        (true, Some("old"))
+    );
+    assert!(unknown.to_string().contains("may still be updating"));
+    // One that could be reached before, but not at the end, is out of reach.
+    let (ending, _) = watched(None, vec![Ok(Look::Silent), no_route()], LOOK_EVERY);
+    assert_eq!(ending, Ending::Unknown);
+}
+
+/// An older cagents never answers the question, so looking again would never
+/// end: it is an ordinary failure, after which the update can be started.
+#[test]
+fn a_device_that_cannot_say_how_its_update_ended_can_be_updated_again() {
+    let (ending, asked) = watched(None, vec![no_route(), Ok(Look::Silent)], LOOK_EVERY);
+    assert_eq!(ending, Ending::CannotSay);
+    assert_eq!(
+        asked as u64,
+        LOOK_FOR.as_secs() / LOOK_EVERY.as_secs() + 1,
+        "it has as long to finish as one out of reach"
+    );
+    let error = ended("build-host", ending, Some("old".into())).unwrap_err();
+    let said = error.to_string();
+    assert!(
+        said.contains("can be reached") && !said.contains("Lost"),
+        "{said}"
+    );
+    assert!(error.downcast::<Unsettled>().is_err());
+}
+
+#[test]
+fn that_an_update_is_still_going_on_is_said_once() {
+    let mut said = 0;
+    let mut elapsed = Duration::ZERO;
+    let mut looks = 0;
+    let ending = watch(
+        None,
+        || {
+            looks += 1;
+            match looks {
+                1..=5 | 7..=9 => Ok(Look::Updating),
+                6 => no_route(),
+                _ => Ok(Look::Ended(latest("new", UpdatePhase::Complete, ""))),
+            }
+        },
+        || {
+            elapsed += LOOK_EVERY;
+            elapsed
+        },
+        &mut |step| said += usize::from(matches!(step, Step::Following)),
+    );
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+    assert_eq!(said, 1);
+}
+
+/// The end of an earlier update says nothing of this one, which may take a
+/// moment to show on the device's record.
+#[test]
+fn an_update_that_never_started_is_not_confused_with_the_one_before() {
+    let old = || Ok(Look::Ended(latest("old", UpdatePhase::Complete, "Updated")));
+    let (ending, asked) = watched(Some("old"), vec![old()], LOOK_EVERY);
+    assert_eq!(ending, Ending::NeverStarted);
+    assert!(asked > 2, "it was given time to start");
+    let (ending, _) = watched(None, vec![Ok(Look::NoUpdate)], LOOK_EVERY);
+    assert_eq!(ending, Ending::NeverStarted);
+    assert_eq!(
+        ended("build-host", ending, None).unwrap_err().to_string(),
+        "build-host’s update did not start."
+    );
+    // With none on record before, whichever is there is the one.
+    let (ending, _) = watched(None, vec![old()], LOOK_EVERY);
+    assert_eq!(ending, Ending::Installed(OURS.version.into()));
+}
+
+#[test]
+fn a_device_says_how_its_latest_update_is_going() {
+    let reply = |update: serde_json::Value| {
+        Look::parse(
+            serde_json::json!({ "ok": true, "data": { "update": update } })
+                .to_string()
+                .as_bytes(),
+        )
+    };
+    assert_eq!(reply(serde_json::Value::Null), Look::NoUpdate);
+    let installing = latest("new", UpdatePhase::Installing, "Installing");
+    assert_eq!(
+        reply(serde_json::to_value(installing).unwrap()),
+        Look::Updating
+    );
+    let complete = latest("new", UpdatePhase::Complete, "Updated");
+    assert_eq!(
+        reply(serde_json::to_value(&complete).unwrap()),
+        Look::Ended(complete)
+    );
+    // A later release's phase, or an answer that isn't one, is no verdict.
+    let mut later = serde_json::to_value(latest("new", UpdatePhase::Failed, "")).unwrap();
+    later["phase"] = "Pondering".into();
+    assert_eq!(reply(later), Look::Silent);
+    assert_eq!(Look::parse(b"error: unrecognized subcommand"), Look::Silent);
+}
+
+#[test]
+fn the_build_sent_there_is_asked_before_the_one_it_replaces() {
+    let mut remote = installed("0.2.4+local.old");
+    let prefix = remote.installation.as_ref().unwrap().prefix.clone();
+    let (cli, version) = followed(OURS.version, &remote).unwrap();
+    assert_eq!(cli, format!("{prefix}/current/bin/cagents"));
+    assert_eq!(version, OURS.version);
+    remote.installation.as_mut().unwrap().has_wanted = true;
+    let (cli, _) = followed(OURS.version, &remote).unwrap();
+    assert_eq!(
+        cli,
+        format!("{prefix}/versions/{}/bin/cagents", OURS.version)
+    );
+    // A Mac installs the published release this build was made from.
+    remote.os = "Darwin".into();
+    remote.installation.as_mut().unwrap().has_wanted = false;
+    assert_eq!(followed(OURS.version, &remote).unwrap().1, "0.2.4");
+    remote.installation = None;
+    assert_eq!(followed(OURS.version, &remote), None);
+}
+
+/// A session whose SSH runs `answer`, a shell script that finds the device's
+/// command line in `$remote`, on this computer.
+fn session(root: &Path, answer: &str) -> Session {
+    let fake = root.join("fake-ssh");
+    fs::write(
+        &fake,
+        format!("while [ \"$1\" != -- ]; do shift; done\nremote=$3\n{answer}\n"),
+    )
+    .unwrap();
+    Session {
+        host: "build-host".into(),
+        name: "build-host".into(),
+        _directory: tempfile::tempdir_in(root).unwrap(),
+        control: None,
+        update: Arc::default(),
+        fake_ssh: Some(fake),
+    }
+}
+
+/// SSH's own failure is told from the device's refusal, and a refusal for
+/// want of the lock from any other.
+#[test]
+fn a_handover_tells_a_lost_link_from_a_refusal() {
+    let root = tempfile::tempdir().unwrap();
+    let hand_over = |answer: &str| {
+        session(root.path(), answer).upgrade(
+            &device("cagents"),
+            "/opt/cagents",
+            None,
+            Options {
+                yes: true,
+                wait_for_idle: false,
+            },
+        )
+    };
+    let asked = r#"[ "$remote" = "'/opt/cagents' daemon upgrade --yes --interrupt" ] || exit 9"#;
+    assert_eq!(
+        hand_over(&format!("{asked}\nexit 0")).unwrap(),
+        Handover::Finished
+    );
+    assert_eq!(
+        hand_over("echo 'client_loop: send disconnect: Broken pipe' >&2; exit 255").unwrap(),
+        Handover::LinkLost
+    );
+    assert_eq!(
+        hand_over(
+            "echo Checking >&2; echo 'cagents: another update is already running' >&2; exit 1"
+        )
+        .unwrap(),
+        Handover::Busy
+    );
+    let error = hand_over("echo 'cagents: no space left' >&2; exit 1")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("did not switch"), "{error}");
+}
+
+/// The window that reads the progress may close at any time, and the device
+/// must be left to finish.
+#[test]
+fn a_reader_that_goes_midway_does_not_stop_the_handover() {
+    /// What the device says, a little at a time. Its reader goes halfway.
+    struct Midway<'a> {
+        left: &'a [u8],
+        half: usize,
+        reader: Option<std::io::PipeReader>,
+    }
+    impl Read for Midway<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if self.left.len() < self.half {
+                self.reader = None;
+            }
+            let some = buffer.len().min(16);
+            self.left.read(&mut buffer[..some])
+        }
+    }
+    let said = "Checking\n".repeat(100) + "cagents: another update is already running\n";
+    let (reader, writer) = std::io::pipe().unwrap();
+    let mut output = Midway {
+        left: said.as_bytes(),
+        half: said.len() / 2,
+        reader: Some(reader),
+    };
+    assert!(relay(&mut output, &writer), "the last line is still read");
+    assert!(output.reader.is_none() && output.left.is_empty());
+
+    // The device's own command never meets a closed pipe either.
+    let root = tempfile::tempdir().unwrap();
+    let session = session(
+        root.path(),
+        "echo reviewed && echo kept >&2 && touch \"$(dirname \"$0\")/finished\"",
+    );
+    let options = Options {
+        yes: true,
+        wait_for_idle: false,
+    };
+    let handover = session.upgrade(&self::device("cagents"), "/opt/cagents", None, options);
+    assert_eq!(handover.unwrap(), Handover::Finished);
+    assert!(root.path().join("finished").exists());
+}
+
+#[test]
+fn a_device_is_asked_through_its_own_cagents() {
+    let root = tempfile::tempdir().unwrap();
+    let cli = root.path().join("ca gents");
+    let look = |body: &str| {
+        fs::write(&cli, body).unwrap();
+        // Read by a shell rather than executed: another test's fork may still
+        // hold the file open for writing.
+        session(root.path(), "sed 's/^exec /exec sh /' | sh -s").look(cli.to_str().unwrap())
+    };
+    assert_eq!(
+        look(
+            r#"[ "$*" = '--json daemon latest-update' ] && echo '{"ok":true,"data":{"update":null}}'"#
+        )
+        .unwrap(),
+        Look::NoUpdate
+    );
+    // An older cagents refuses the question; a lost link leaves it unasked.
+    assert_eq!(look("exit 2").unwrap(), Look::Silent);
+    assert!(
+        session(root.path(), "exit 255")
+            .look("/opt/cagents")
+            .is_err()
+    );
+}
+
+/// Something other than an update can hold the device's lock, so the update
+/// before it must not be reported as the end of this one.
+#[test]
+fn a_busy_device_is_followed_past_the_update_it_had_on_record() {
+    let root = tempfile::tempdir().unwrap();
+    let old = latest("old", UpdatePhase::Failed, "Last week");
+    let record = serde_json::json!({ "ok": true, "data": { "update": old } });
+    let session = session(
+        root.path(),
+        &format!(
+            "case $remote in\n\
+             'sh -s') cat >/dev/null; echo '{record}' ;;\n\
+             *) echo 'cagents: another update is already running' >&2; exit 1 ;;\n\
+             esac"
+        ),
+    );
+    let options = Options {
+        yes: true,
+        wait_for_idle: false,
+    };
+    let error = session
+        .hand_over(
+            &device("cagents"),
+            "/opt/cagents",
+            OURS.version,
+            None,
+            options,
+            &mut |_| {},
+        )
+        .unwrap_err();
+    let busy = error.downcast::<Unsettled>().unwrap();
+    assert_eq!((busy.lost, busy.before.as_deref()), (false, Some("old")));
+}
+
+/// Runs `$remote` in a home of its own, as the device's login shell would.
+const AS_THE_DEVICE: &str = r#"HOME=$(dirname "$0")/home; export HOME; unset XDG_CACHE_HOME
+mkdir -p "$HOME"; exec sh -c "$remote""#;
+
+fn controlled(root: &Path, answer: &str) -> (Session, Arc<Control>) {
+    let session = session(root, answer);
+    let control = session.update.clone();
+    (session, control)
+}
+
+/// An installed build to send: one file larger than a pipe holds.
+fn local_build(root: &Path) -> Local {
+    let build = root.join("build");
+    fs::create_dir_all(build.join("bin")).unwrap();
+    let mut noise = Vec::new();
+    let mut seed = 1u32;
+    while noise.len() < 4 << 20 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        noise.push((seed >> 24) as u8);
+    }
+    fs::write(build.join("bin/cagents"), noise).unwrap();
+    Local {
+        version: OURS.version.into(),
+        root: build,
+    }
+}
+
+/// The installer may well finish without a link, which puts a first install
+/// in use and leaves an update beside the version that is.
+#[test]
+fn a_link_lost_while_unpacking_is_not_the_installer_refusing() {
+    let root = tempfile::tempdir().unwrap();
+    let local = local_build(root.path());
+    let unpack = |selects, status| {
+        let answer = format!("cat >/dev/null; [ \"$remote\" != 'sh -s' ] || exit {status}");
+        session(root.path(), &answer)
+            .stage_in("/staging", &local, "/opt/cagents", selects, &mut |_| {})
+            .unwrap_err()
+            .to_string()
+    };
+    let update = unpack(false, 255);
+    assert!(update.starts_with("Lost the connection"), "{update}");
+    assert!(update.contains("still runs its old version"), "{update}");
+    let install = unpack(true, 255);
+    assert!(install.starts_with("Lost the connection"), "{install}");
+    assert!(install.contains("isn’t known"), "{install}");
+    assert!(!install.contains("old version"), "{install}");
+    for selects in [false, true] {
+        let refused = unpack(selects, 1);
+        assert!(refused.contains("did not stage"), "{refused}");
+    }
+}
+
+fn staging_folders(root: &Path) -> usize {
+    fs::read_dir(root.join("home/.cache/cagents")).map_or(0, Iterator::count)
+}
+
+#[test]
+fn exactly_one_of_cancelling_and_the_handover_wins() {
+    let control = Control::default();
+    assert_eq!(control.cancel(), Cancelling::Stopping);
+    assert!(control.commit().is_err());
+    assert!(control.cancelled().is_some());
+
+    let control = Control::default();
+    control.commit().unwrap();
+    assert_eq!(control.cancel(), Cancelling::TooLate);
+    assert_eq!(control.cancelled(), None);
+    control.check().unwrap();
+
+    // Whatever the order they come in, they agree on which it was.
+    for _ in 0..200 {
+        let control = Control::default();
+        let start = std::sync::Barrier::new(2);
+        let (cancelled, committed) = std::thread::scope(|scope| {
+            let cancelling = scope.spawn(|| {
+                start.wait();
+                control.cancel()
+            });
+            start.wait();
+            let committed = control.commit().is_ok();
+            (cancelling.join().unwrap(), committed)
+        });
+        assert_eq!(cancelled == Cancelling::TooLate, committed);
+        assert_eq!(control.cancelled().is_none(), committed);
+    }
+}
+
+#[test]
+fn a_cancellation_ends_a_check_that_hangs() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, control) = controlled(root.path(), "echo up >&2; exec sleep 60");
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while control.progress().command.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(control.cancel(), Cancelling::Stopping);
+        });
+        assert!(session.script("true").is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(30));
+    // Nothing more is asked of the device.
+    assert!(session.script("true").is_err());
+    let cancelled = control.cancelled().unwrap();
+    assert_eq!(cancelled, Cancelled::default());
+    assert_eq!(
+        cancelled.describe("rr"),
+        "Update cancelled. Nothing changed on rr."
+    );
+}
+
+/// The device's end reads nothing, so the write itself is what hangs. The
+/// folder still goes, and nothing is installed.
+#[test]
+fn a_cancellation_ends_a_stalled_send_and_removes_its_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, control) = controlled(
+        root.path(),
+        &format!("case $remote in *'cat > '*) exec sleep 60 ;; esac\n{AS_THE_DEVICE}"),
+    );
+    let local = local_build(root.path());
+    let started = Instant::now();
+    let mut steps = Vec::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            // Once the folder is there, the next command is the send.
+            while staging_folders(root.path()) == 0 || control.progress().command.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(control.cancel(), Cancelling::Stopping);
+        });
+        let sent = session.upload_and_stage(&local, "/opt/cagents", false, &mut |step| {
+            steps.push(matches!(step, Step::Installing));
+        });
+        assert!(sent.is_err());
+    });
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert!(!steps.contains(&true), "it was never unpacked");
+    assert_eq!(staging_folders(root.path()), 0);
+    assert_eq!(control.cancelled(), Some(Cancelled::default()));
+}
+
+#[test]
+fn a_folder_that_could_not_be_removed_is_named() {
+    let root = tempfile::tempdir().unwrap();
+    let (session, control) = controlled(
+        root.path(),
+        &format!("case $remote in 'rm -rf'*) exit 255 ;; esac\n{AS_THE_DEVICE}"),
+    );
+    let local = local_build(root.path());
+    let sent = session.upload_and_stage(&local, "/opt/cagents", false, &mut |step| {
+        if matches!(step, Step::Sending { .. }) {
+            control.cancel();
+        }
+    });
+    assert!(sent.is_err());
+    assert_eq!(staging_folders(root.path()), 1);
+    let cancelled = control.cancelled().unwrap();
+    assert!(!cancelled.unpacked);
+    let left = cancelled.left.clone().unwrap();
+    assert!(Path::new(&left).is_dir(), "{left}");
+    let said = cancelled.describe("rr");
+    assert!(
+        said.contains(&left) && !said.contains("Nothing changed"),
+        "{said}"
+    );
+
+    // A link that has stalled is given up on.
+    let stalled = self::session(root.path(), "exec sleep 60");
+    let started = Instant::now();
+    assert!(!stalled.remove(&left, Duration::from_millis(100)));
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// The installer finishes what it began, and the update stops after it.
+#[test]
+fn cancelling_while_it_unpacks_waits_for_the_installer() {
+    let root = tempfile::tempdir().unwrap();
+    let unpacked = root.path().join("unpacked");
+    // The installer is the only command given its script on standard input
+    // that names the archive.
+    let (session, control) = controlled(
+        root.path(),
+        &format!(
+            "if [ \"$remote\" = 'sh -s' ]; then\n\
+             script=$(cat)\n\
+             case $script in CAGENTS_ARCHIVE=*) touch '{}'; exit 0 ;; esac\n\
+             remote=$script\nfi\n{AS_THE_DEVICE}",
+            unpacked.display()
+        ),
+    );
+    let local = local_build(root.path());
+    let mut asked = None;
+    let sent = session.upload_and_stage(&local, "/opt/cagents", false, &mut |step| {
+        if matches!(step, Step::Installing) {
+            asked = Some(control.cancel());
+        }
+    });
+    assert!(sent.is_ok(), "{sent:?}");
+    assert_eq!(asked, Some(Cancelling::OnceUnpacked));
+    assert!(unpacked.exists());
+    assert_eq!(staging_folders(root.path()), 0);
+    assert!(control.commit().is_err(), "it is never handed over");
+    let cancelled = control.cancelled().unwrap();
+    assert_eq!(
+        cancelled.describe("rr"),
+        "Update cancelled. rr still runs its old version."
+    );
+}
+
+/// A first install is in use once unpacked, so it can't be cancelled by then.
+#[test]
+fn a_first_install_is_committed_before_it_is_unpacked() {
+    let root = tempfile::tempdir().unwrap();
+    let answer = format!(
+        "if [ \"$remote\" = 'sh -s' ]; then\n\
+         script=$(cat)\n\
+         case $script in CAGENTS_ARCHIVE=*) touch \"$(dirname \"$0\")/unpacked\"; exit 0 ;; esac\n\
+         remote=$script\nfi\n{AS_THE_DEVICE}"
+    );
+    let local = local_build(root.path());
+    let (session, control) = controlled(root.path(), &answer);
+    let mut steps = Vec::new();
+    session
+        .upload_and_stage(&local, "/opt/cagents", true, &mut |step| match step {
+            Step::Committed => steps.push(("committed", control.cancel())),
+            Step::Installing => steps.push(("installing", control.cancel())),
+            _ => {}
+        })
+        .unwrap();
+    assert_eq!(
+        steps,
+        [
+            ("committed", Cancelling::TooLate),
+            ("installing", Cancelling::TooLate)
+        ]
+    );
+    assert!(root.path().join("unpacked").exists());
+
+    // Cancelled while sending, it is never unpacked.
+    fs::remove_file(root.path().join("unpacked")).unwrap();
+    let (session, control) = controlled(root.path(), &answer);
+    let sent = session.upload_and_stage(&local, "/opt/cagents", true, &mut |step| {
+        if matches!(step, Step::Sending { .. }) {
+            control.cancel();
+        }
+    });
+    assert!(sent.is_err());
+    assert!(!root.path().join("unpacked").exists());
+    assert_eq!(staging_folders(root.path()), 0);
 }

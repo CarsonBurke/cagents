@@ -330,7 +330,7 @@ impl State {
 
     /// What `raw` was presented as, while it is the last publication
     /// projected and no read has finished since.
-    fn projected(&self, raw: &Arc<Snapshot>) -> Option<&Arc<Snapshot>> {
+    pub(super) fn projected(&self, raw: &Arc<Snapshot>) -> Option<&Arc<Snapshot>> {
         self.last
             .as_ref()
             .filter(|(previous, epoch, _)| Arc::ptr_eq(previous, raw) && *epoch == self.epoch)

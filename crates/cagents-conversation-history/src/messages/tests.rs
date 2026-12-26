@@ -364,6 +364,48 @@ fn a_stretch_that_stops_at_the_end_is_the_last() {
     assert_eq!(heard(&store, "two").len(), 1);
 }
 
+/// A Codex rollout in which the person set `goal`, too long for the note
+/// about it, so that its words are in the record after.
+fn sets_long_goal(goal: &str) -> String {
+    lines(&[
+        json!({"type":"session_meta","payload":{"id":id(0),"cwd":"/work","source":"cli"}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user","content":[
+            {"type":"input_text","text":"<codex_internal_context source=\"user_goal\">\nUser set the goal: [objective omitted; exceeds the evidence limit].\n</codex_internal_context>"}]}}),
+        json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{
+            "objective":format!("{goal} {}", "and more ".repeat(100))}}}),
+    ])
+}
+
+#[test]
+fn a_long_goal_is_found_when_reading_stops_before_its_words() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (codex, folder) = account(&root.path().join("codex"), Provider::Codex);
+    std::fs::write(folder.join("a.jsonl"), sets_long_goal("Sort marmalade")).unwrap();
+    // Each record is a stretch of its own.
+    assert_eq!(read(&store, &[codex], 1), 1);
+    let [heard] = heard(&store, "marmalade").try_into().unwrap();
+    assert!(heard.passages[0].by_reader);
+}
+
+#[test]
+fn a_store_from_before_goals_were_read_is_made_again() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (codex, folder) = account(&root.path().join("codex"), Provider::Codex);
+    std::fs::write(folder.join("a.jsonl"), sets_long_goal("Sort marmalade")).unwrap();
+    let accounts = [codex];
+    read(&store, &accounts, STRETCH);
+    // It had read the transcript to its end and heard nothing.
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute_batch("DELETE FROM messages; PRAGMA user_version=1;")
+        .unwrap();
+    assert_eq!(read(&store, &accounts, STRETCH), 1);
+    assert_eq!(found(&store, "marmalade"), [id(0)]);
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
+}
+
 /// A long history takes many minutes to read, and what is read of a transcript
 /// is what it says when its turn comes.
 #[test]
@@ -393,8 +435,8 @@ fn a_transcript_replaced_while_it_waits_to_be_read_is_read_once() {
     assert_eq!(read(&store, &accounts, 1), 0);
 }
 
-/// A file system can have another number after a restart, which changes every
-/// stamp and nothing that was said.
+/// An update can tell the versions of a file apart by something else, which
+/// changes every stamp and nothing that was said.
 #[test]
 fn a_transcript_that_was_not_written_to_is_not_read_again() {
     let root = tempfile::tempdir().unwrap();
@@ -449,30 +491,23 @@ fn a_deleted_conversation_is_forgotten_but_not_one_out_of_reach() {
 
     // What is left of the way to one on a disk that isn't mounted is on
     // another file system than it was.
-    let on = |change: &str| {
-        rusqlite::Connection::open(&store)
-            .unwrap()
-            .execute(
-                &format!("UPDATE transcripts SET device = device {change}"),
-                [],
-            )
-            .unwrap();
-    };
-    on("+ 1");
+    rusqlite::Connection::open(&store)
+        .unwrap()
+        .execute("UPDATE transcripts SET device = device + 1", [])
+        .unwrap();
     let away = root.path().join("away");
     std::fs::rename(root.path().join("claude"), &away).unwrap();
     read(&store, &accounts, STRETCH);
     assert_eq!(found(&store, "secret-plan").len(), 2);
     std::fs::rename(&away, root.path().join("claude")).unwrap();
 
-    // One still there tells the number its file system has now.
+    // One still there tells the number its file system has now, and isn't
+    // read again for it.
     std::fs::remove_file(&paths[1]).unwrap();
-    read(&store, &accounts, STRETCH);
+    assert_eq!(read(&store, &accounts, STRETCH), 0);
     assert_eq!(found(&store, "secret-plan"), [id(2)]);
 
-    on("- 1");
-
-    // All of the history can go at once.
+    // That number is kept, so all of the history can go at once.
     std::fs::remove_dir_all(root.path().join("claude")).unwrap();
     read(&store, &accounts, STRETCH);
     assert!(found(&store, "secret-plan").is_empty());

@@ -66,6 +66,9 @@ static int _NSGetExecutablePath(char *path, uint32_t *size)
         printf '%s\n' 'Load command 0' '      cmd LC_BUILD_VERSION' '    minos 13.0'
         printf '%s\n' 'Load command 1' '      cmd LC_BUILD_VERSION' "    minos $FIXTURE_GHOSTTY_MINIMUM"
         ;;
+    "-arch arm64 -l "*)
+        printf '%s\n' 'Load command 0' '      cmd LC_BUILD_VERSION' "    minos ${FIXTURE_BINARY_MINIMUM:-13.0}"
+        ;;
     "-l "*) echo "sectname __info_plist" ;;
     *) exit 1 ;;
 esac''')
@@ -147,7 +150,7 @@ cp -R "$3" "$FIXTURE_IMAGE"
 esac''')
         cls.package_env = {"PATH": f"{tools}:{os.defpath}", "VERSION": VERSION, "CAGENTS_SKIP_STRIP": "1",
                            "HOME": str(root), "TMPDIR": str(root), "FIXTURE_IMAGE": str(cls.image),
-                           "SHERPA_ONNX_LIB_DIR": str(root)}
+                           "SHERPA_ONNX_LIB_DIR": str(root), "FIXTURE_BINARY_MINIMUM": "13.0"}
         result = cls.package(cls.dist, "--prebuilt", str(root / "bin"), "--dmg")
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
@@ -194,13 +197,17 @@ esac''')
         return subprocess.run([str(self.app / LAUNCHER), *args], env=self.environment,
                               cwd=self.home, text=True, capture_output=True, timeout=30)
 
-    def select_installed(self, version, cli="exit 1"):
-        """An installation whose current selects versions/VERSION, as the installers make it."""
+    def select_installed(self, version, cli="exit 1", folder=None):
+        """An installation whose current selects versions/VERSION, as the installers make it,
+        or the other FOLDER in which Cagents prepared that version itself."""
         self.simulate_install()
         (self.prefix / "versions").mkdir()
-        (self.prefix / "current").rename(self.prefix / "versions" / version)
-        (self.prefix / "current").symlink_to(f"versions/{version}")
-        executable(self.prefix / "versions" / version / "bin/cagents", cli)
+        tree = (self.prefix / "current").rename(self.prefix / "versions" / (folder or version))
+        (self.prefix / "current").symlink_to(f"versions/{tree.name}")
+        if folder:
+            (tree / ".cagents-files.json").write_text(json.dumps(
+                {"schema": 1, "product": "cagents", "version": version, "files": []}, separators=(",", ":")))
+        executable(tree / "bin/cagents", cli)
         self.set_installer('touch "$HOME/installed"; exit 1')
 
     def desktop(self, session="Aqua", answer="", opens=True, window=False):
@@ -324,6 +331,31 @@ exit {0 if window else 1}''')
         self.assertEqual(command.returncode, 1)
         self.assertIn(f"cagents {VERSION} is installed, but the update reported a problem above.", command.stdout)
         self.assertNotIn("still installed", command.stdout)
+
+    def test_a_version_cagents_prepared_itself_is_known_by_its_version(self):
+        folder = "9.9.8-0123456789ab"
+        self.select_installed("9.9.8", cli="exit 1", folder=folder)
+        self.desktop(answer=f"Update to {VERSION}")
+        self.run_app()
+        [alert] = self.recorded_alerts()
+        self.assertIn(f"cagents 9.9.8 is installed. This copy of Cagents contains {VERSION}.", alert[1])
+        command = self.run_command()
+        self.assertIn(f"Updating cagents 9.9.8 to {VERSION}.", command.stdout)
+        self.assertIn("The update did not finish, and cagents 9.9.8 is still installed.", command.stdout)
+
+        # The update selected a version prepared before, and reported a problem.
+        self.run_app()
+        (self.prefix / "current").unlink()
+        (self.prefix / "current").symlink_to(f"versions/{VERSION}-ba9876543210")
+        command = self.run_command()
+        self.assertIn(f"cagents {VERSION} is installed, but the update reported a problem above.", command.stdout)
+        self.reset_installation()
+
+        self.select_installed(VERSION, folder=f"{VERSION}-0123456789ab")
+        self.desktop()
+        result = self.run_app("--version")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "--version\n", ""))
+        self.assertEqual(self.recorded_alerts(), [])
 
     def test_release_that_cannot_update_itself_runs_this_apps_installer(self):
         self.select_installed("0.2.4+preview.1")
@@ -612,6 +644,33 @@ exit 1''')
         )
         self.assertEqual(sorted(p.name for p in ui_timed.iterdir()), ["cagents-ui"])
         self.assertEqual(sorted(p.name for p in core_timed.iterdir()), ["cagents", "cagents-dictate", "cagentsd"])
+        # Embedded Info.plists live at content-hashed paths inside CARGO_TARGET_DIR so
+        # unchanged builds keep their link argument and mtime while changed plist content
+        # moves to a new path (forcing a relink) and cleans up stale files.
+        plist_dir = cargo_target / "cagents-macos-plist"
+        [ui_plist] = list(plist_dir.glob("dev.cagents.Cagents-*.plist"))
+        [dictate_plist] = list(plist_dir.glob("dev.cagents.Cagents.Dictate-*.plist"))
+        self.assertTrue(ui_plist.is_file())
+        self.assertTrue(dictate_plist.is_file())
+        ui_plist_mtime = ui_plist.stat().st_mtime_ns
+        ui_timed_again = self.home / "timed-ui-again"
+        again = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(ui_timed_again), "--subset", "ui"],
+            env=timed_env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(list(plist_dir.glob("dev.cagents.Cagents-*.plist")), [ui_plist])
+        self.assertEqual(ui_plist.stat().st_mtime_ns, ui_plist_mtime)
+        ui_timed_next = self.home / "timed-ui-next"
+        next_ver = subprocess.run(
+            [str(ROOT / "scripts/package-macos"), "--stage-only", str(ui_timed_next), "--subset", "ui"],
+            env=dict(timed_env, VERSION="9.9.10"), text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(next_ver.returncode, 0, next_ver.stdout + next_ver.stderr)
+        [ui_plist_next] = list(plist_dir.glob("dev.cagents.Cagents-*.plist"))
+        self.assertNotEqual(ui_plist_next, ui_plist)
+        self.assertFalse(ui_plist.exists())
+        self.assertTrue(dictate_plist.exists())
         for bad_timings in (
             f"{symlink}/",
             str(regular_file),
@@ -771,6 +830,25 @@ touch "$4/.previous" "$HOME/installed"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Drag Cagents to Applications", result.stderr)
         self.assertFalse(self.launched.exists())
+
+    def test_packaged_binaries_must_not_exceed_macos_deployment_floor(self):
+        with tempfile.TemporaryDirectory(prefix="cagents-floor-", dir="/var/tmp") as tmp:
+            dist = Path(tmp) / "dist"
+            rejected = self.package(
+                dist,
+                "--prebuilt",
+                str(Path(self.package_env["TMPDIR"]) / "bin"),
+                FIXTURE_BINARY_MINIMUM="15.0",
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("requires macOS 15.0, package declares 13.0", rejected.stderr)
+            ok = self.package(
+                dist,
+                "--prebuilt",
+                str(Path(self.package_env["TMPDIR"]) / "bin"),
+                FIXTURE_BINARY_MINIMUM="13.0",
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
 
 if __name__ == "__main__":

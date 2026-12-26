@@ -1,6 +1,7 @@
 use super::*;
 use cagents::repository::ChangeArea;
 use cagents_ui_kit::{
+    interaction::ListStep,
     lsp::{LspDiagnostic, LspRequestId, LspStatus},
     repository_widget::{AsyncIdentity, EditorAction},
     sidebar::{ChangeGesture, ChangeGroupCommand},
@@ -316,6 +317,7 @@ fn ceditor_checkout_rejects_inflight_same_head_review_identity_changes() {
         entries: Vec::new(),
         discussion_stamp: None,
         merging: None,
+        reader: None,
     };
     let service = RepositoryService::system("git");
     let plan = service
@@ -2240,16 +2242,69 @@ fn quick_open_keyboard_selection_stays_visible_and_queries_reset_scroll() {
     let mut tree = Tree::new(app.dialog().unwrap().as_widget());
     let id = widget::Id::new("ceditor.quick-open.results");
     // Up wraps from the first to the last result, far beyond the viewport.
-    let previous = app.update(Message::QuickOpenPrevious);
+    let previous = app.update(Message::QuickOpenStep(ListStep::Previous));
     assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
-    let next = app.update(Message::QuickOpenNext);
+    let next = app.update(Message::QuickOpenStep(ListStep::Next));
     assert_eq!(dialog_scroll_step(&app, &mut tree, id.clone(), next), 0.0);
-    let previous = app.update(Message::QuickOpenPrevious);
+    let previous = app.update(Message::QuickOpenStep(ListStep::Previous));
     assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
     // Every row still matches, so shorter content can't clamp the scroll
     // and disguise a missing reveal operation.
     let query = app.update(Message::QuickOpenQueryChanged("file".into()));
     assert_eq!(dialog_scroll_step(&app, &mut tree, id, query), 0.0);
+}
+
+#[test]
+fn quick_open_pages_without_wrapping_and_leaves_typed_text_its_home_and_end() {
+    use keyboard::{Modifiers, key::Named};
+    let mut app = editor();
+    let directory = tempfile::tempdir().unwrap();
+    add(&mut app, directory.path().to_str().unwrap(), None);
+    drop(app.update(Message::QuickOpen));
+    app.quick_open.as_mut().unwrap().list(
+        (0..40)
+            .map(|index| PathBuf::from(format!("file-{index}.rs")))
+            .collect(),
+    );
+    let press = |app: &mut Editor, key, modifiers| {
+        drop(app.update(Message::Key(named_key(key, modifiers), true)));
+        app.quick_open.as_ref().unwrap().selection()
+    };
+    let none = Modifiers::empty();
+    // Twelve rows show, and one stays in view.
+    assert_eq!(press(&mut app, Named::PageDown, none), 11);
+    assert_eq!(press(&mut app, Named::PageDown, none), 22);
+    assert_eq!(press(&mut app, Named::PageUp, none), 11);
+    assert_eq!(press(&mut app, Named::End, none), 39);
+    assert_eq!(press(&mut app, Named::PageDown, none), 39);
+    drop(app.update(Message::QuickOpenQueryChanged("file".into())));
+    assert_eq!(press(&mut app, Named::End, none), 0, "the caret's");
+    assert_eq!(press(&mut app, Named::End, Modifiers::COMMAND), 39);
+    assert_eq!(press(&mut app, Named::Home, Modifiers::COMMAND), 0);
+}
+
+/// Ctrl+F finds a setting on a layout of another script as well.
+#[test]
+fn ctrl_f_focuses_the_settings_search_on_a_cyrillic_layout() {
+    let mut app = editor();
+    app.settings_open = true;
+    let key = keyboard::Key::Character("а".into());
+    let find = app.update(Message::Key(
+        keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyF),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        },
+        false,
+    ));
+    assert!(focuses(
+        find,
+        &cagents_ui_kit::settings_widgets::search_id()
+    ));
 }
 
 #[test]
@@ -2318,6 +2373,17 @@ fn quick_open_is_driveable_from_the_keyboard() {
         false,
     )));
     assert_eq!(selection(&app), 1);
+    // Home and End are the list's while nothing is typed.
+    for (key, reached) in [
+        (keyboard::key::Named::Home, 0),
+        (keyboard::key::Named::End, 1),
+    ] {
+        drop(app.update(Message::Key(
+            named_key(key, keyboard::Modifiers::empty()),
+            false,
+        )));
+        assert_eq!(selection(&app), reached);
+    }
     let selected = results[1].clone();
     drop(app.update(Message::Key(
         named_key(keyboard::key::Named::Enter, keyboard::Modifiers::empty()),
@@ -2486,7 +2552,7 @@ fn a_finished_walk_keeps_the_chosen_file_and_ignores_an_earlier_palette() {
     let palette = app.quick_open.as_mut().unwrap();
     palette.list(paths(&["b.rs", "d.rs"]));
     let stale = palette.listed(paths(&["stale.rs"]));
-    drop(app.update(Message::QuickOpenNext));
+    drop(app.update(Message::QuickOpenStep(ListStep::Next)));
     let palette = app.quick_open.as_ref().unwrap();
     let chosen = palette.path(palette.selection()).unwrap().to_path_buf();
     // The full listing puts other files around the one the reader moved
@@ -4372,11 +4438,11 @@ fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
         roomy >= 136.0,
         "three tabs keep a comfortable width: {roomy}"
     );
-    for index in 3..11 {
+    for index in 3..9 {
         add(&mut app, "/workspace", Some(&format!("{index}.rs")));
     }
     let crowded = app.tab_width();
-    assert!(crowded < roomy, "eleven tabs share the strip: {crowded}");
+    assert!(crowded < roomy, "nine tabs share the strip: {crowded}");
     assert!(crowded >= cagents_ui_kit::tab_strip::SHRUNK_TAB_WIDTH);
     // Closing under the pointer keeps the width, so the next close
     // control comes to rest where the pointer is.
@@ -4385,7 +4451,7 @@ fn tabs_shrink_with_their_count_and_hold_their_width_under_the_pointer() {
     assert_eq!(app.tab_width(), crowded);
     // A tab added under the pointer, by its New note control, is
     // made room for, and closes after it hold that width again.
-    for index in 11..14 {
+    for index in 9..11 {
         add(&mut app, "/workspace", Some(&format!("{index}.rs")));
     }
     let added = app.tab_width();
@@ -4415,7 +4481,7 @@ fn selecting_a_tab_scrolls_only_when_it_is_out_of_view() {
     );
     // A window too narrow to show it brings the active tab back into view.
     drop(app.update(Message::TabStrip(chrome::TabStripEvent::Scrolled(0.0))));
-    drop(app.update(Message::Select(ids[3])));
+    drop(app.update(Message::Select(ids[2])));
     assert_eq!(app.reveal_active_tab().units(), 0);
     assert!(
         app.tab_strip_event(chrome::TabStripEvent::Measured(220.0))
@@ -7477,6 +7543,135 @@ fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
     );
 }
 
+/// If a file watcher event arrives while a renamed file is still being read,
+/// the first `FileLoadedAt` is discarded for a `DocumentReloaded` re-read.
+/// Carried edits must stay with the reopening file through the re-read, and
+/// closing or starting another file operation during that window must wait.
+#[test]
+fn carried_edits_survive_a_watched_reread_and_close_while_reopening() {
+    use cosmic::iced::futures::StreamExt;
+
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    std::fs::write(root.join("a.txt"), "agent\n").unwrap();
+
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    drop(app.update(Message::FileNameChanged("b.txt".into())));
+    let task = app.update(Message::SubmitFileOperation);
+
+    let mut triggered_reread = false;
+    let mut saw_document_reloaded = false;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut pending = vec![task];
+            while let Some(task) = pending.pop() {
+                if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                    while let Some(action) = stream.next().await {
+                        let iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                        else {
+                            continue;
+                        };
+                        if !triggered_reread
+                            && matches!(
+                                &message,
+                                Message::Repository(RepositoryAction::FileLoadedAt { identity, .. })
+                                    if identity.path == Path::new("b.txt")
+                            )
+                        {
+                            triggered_reread = true;
+                            let recipes = cosmic::iced::advanced::subscription::into_recipes(
+                                app.tab(id).unwrap().runtime.document_subscription(id),
+                            );
+                            let recipe = recipes.into_iter().next().expect("active document watch");
+                            let mut watch_stream =
+                                recipe.stream(cosmic::iced::futures::stream::empty().boxed());
+                            std::fs::write(root.join("b.txt"), "agent again\n").unwrap();
+                            let event =
+                                tokio::time::timeout(Duration::from_secs(5), watch_stream.next())
+                                    .await
+                                    .expect("document watch noticed the write")
+                                    .expect("document watch stream remained open");
+                            assert!(matches!(event, RepositoryAction::DocumentChanged { .. }));
+
+                            let next = app.update(message);
+                            let tab = app.tab(id).unwrap();
+                            assert!(
+                                tab.runtime.rereading_document(),
+                                "watcher bump during initial read must queue a re-read"
+                            );
+                            assert!(
+                                tab.pending_file.is_none() && tab.carried_text.is_some(),
+                                "carried edits must stay attached while the re-read is in flight"
+                            );
+                            assert!(
+                                app.file_operation_blocked(&root.join("b.txt")).is_some(),
+                                "another rename or delete must wait while carried edits are loading"
+                            );
+
+                            // Closing the tab or window while loading must wait, not shunt edits to a note.
+                            drop(app.update(Message::CloseTab(id)));
+                            assert!(app.tab(id).is_some());
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+                            app.exiting = true;
+                            drop(app.continue_exit());
+                            assert!(!app.exiting);
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+
+                            // A stale FileLoaded from before the rename must not disturb carried edits.
+                            let (_, stale_identity) =
+                                RepositoryRuntime::selection_fixture(id, "a.txt");
+                            drop(
+                                app.update(Message::Repository(RepositoryAction::FileLoaded {
+                                    identity: stale_identity,
+                                    result: Err(cagents_ui_kit::editor::FileIoError::Io(
+                                        "stale".into(),
+                                    )),
+                                })),
+                            );
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+
+                            pending.push(next);
+                            continue;
+                        }
+                        if matches!(
+                            &message,
+                            Message::Repository(RepositoryAction::DocumentReloaded { identity, .. })
+                                if identity.path == Path::new("b.txt")
+                        ) {
+                            saw_document_reloaded = true;
+                        }
+                        pending.push(app.update(message));
+                    }
+                }
+            }
+        });
+
+    assert!(triggered_reread, "expected initial FileLoadedAt for b.txt");
+    assert!(
+        saw_document_reloaded,
+        "expected watcher-triggered DocumentReloaded to settle b.txt"
+    );
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+    assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+    assert!(tab.runtime.has_save_conflict());
+    assert!(tab.carried_text.is_none());
+    assert!(
+        app.tabs.iter().all(|tab| !app.tab_is_untitled(tab)),
+        "carried edits must land in the renamed tab, not be shunted into a note"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "agent again\n"
+    );
+}
+
 #[test]
 fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     let (_directory, root) = plain_folder();
@@ -10019,9 +10214,28 @@ fn closing_with_autosave_saves_and_closes_without_asking() {
     assert!(!app.closed_tabs.is_empty());
 }
 
+/// Handles what `task` says, and returns what that leads to without running
+/// it, as while a save is on its way.
+fn begin(app: &mut Editor, task: Task<Message>) -> Task<Message> {
+    use cosmic::iced::futures::StreamExt;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut next = Vec::new();
+            let mut said = iced::runtime::task::into_stream(task).unwrap();
+            while let Some(action) = said.next().await {
+                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
+                    next.push(app.update(message));
+                }
+            }
+            Task::batch(next)
+        })
+}
+
 #[test]
 fn closing_two_files_of_one_folder_saves_both_without_asking() {
-    use cosmic::iced::futures::StreamExt;
     let (_parent, root, mut app, first) = dirty_tab(true);
     let task = app.add(
         Opened {
@@ -10041,26 +10255,50 @@ fn closing_two_files_of_one_folder_saves_both_without_asking() {
         app.update(Message::CloseTab(first)),
         app.update(Message::CloseTab(second)),
     ]);
-    let saves = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-        .block_on(async {
-            let mut saves = Vec::new();
-            let mut due = iced::runtime::task::into_stream(closes).unwrap();
-            while let Some(action) = due.next().await {
-                if let iced::runtime::Action::Output(cosmic::Action::App(message)) = action {
-                    saves.push(app.update(message));
-                }
-            }
-            saves
-        });
+    let saves = begin(&mut app, closes);
     // The second waits for the first rather than being refused.
     for id in [first, second] {
         assert!(app.tab(id).unwrap().runtime.is_saving());
     }
-    run_tasks(&mut app, Task::batch(saves));
+    run_tasks(&mut app, saves);
     assert_eq!(app.closing, None);
+    assert!(app.tabs.is_empty());
+    for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
+        assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
+    }
+}
+
+/// The window is closed just after two files were edited. The second begins
+/// to save by itself while the first is saved for the close, which goes on
+/// once both have.
+#[test]
+fn a_save_that_begins_while_the_window_closes_does_not_keep_it_open() {
+    let (_parent, root, mut app, first) = dirty_tab(true);
+    let task = app.add(
+        Opened {
+            root: root.clone(),
+            file: Some("b.txt".into()),
+            snapshot: None,
+            language: None,
+            symlinks: Vec::new(),
+        },
+        true,
+    );
+    run_tasks(&mut app, task);
+    let second = app.active.unwrap();
+    paste(&mut app, second, "typed ");
+    let closing = app.update(Message::CloseWindow);
+    let first_save = begin(&mut app, closing);
+    let due = app.save_now(second);
+    let second_save = begin(&mut app, due);
+    for id in [first, second] {
+        assert!(app.tab(id).unwrap().runtime.is_saving());
+    }
+
+    run_tasks(&mut app, first_save);
+    assert!(app.exiting, "it waits for the second");
+    assert_eq!(app.closing, None);
+    run_tasks(&mut app, second_save);
     assert!(app.tabs.is_empty());
     for (file, text) in [("a.txt", "typed alpha"), ("b.txt", "typed beta")] {
         assert_eq!(std::fs::read_to_string(root.join(file)).unwrap(), text);
@@ -10665,7 +10903,8 @@ fn every_failed_session_entry_is_reported() {
 }
 
 /// Copy image in a tab showing a picture copies the pixels the tab decoded,
-/// as PNG, and says so; an encode a later copy superseded copies nothing.
+/// as PNG, and says so once the clipboard has them, or that it doesn't; an
+/// encode a later copy superseded copies nothing.
 #[test]
 fn copy_image_copies_the_pixels_a_tab_shows() {
     let directory = git_fixture();
@@ -10690,11 +10929,26 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
         .into_rgba8();
     assert_eq!(decoded.dimensions(), (3, 2));
     assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
+    assert_ne!(
+        app.notices_text().as_deref(),
+        Some("Copied image"),
+        "the clipboard hasn't answered"
+    );
+
+    let copy = app.clipboard_copy;
+    drop(app.update(Message::ImageWritten(copy, Ok(()))));
     assert_eq!(app.notices_text().as_deref(), Some("Copied image"));
+    let unfocused = Err(iced::runtime::clipboard::WriteError::Unfocused);
+    drop(app.update(Message::ImageWritten(copy, unfocused)));
+    assert_eq!(
+        app.notices_text().as_deref(),
+        Some("The image wasn't copied because this window lost focus first. Copy it again.")
+    );
 
     drop(app.update(Message::Dismiss));
-    let stale = app.clipboard_copy - 1;
+    let stale = copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
+    drop(app.update(Message::ImageWritten(stale, Ok(()))));
     assert_eq!(app.notices_text(), None);
 }
 

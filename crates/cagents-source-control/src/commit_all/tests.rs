@@ -27,20 +27,21 @@ fn commit_shown(
     shown: Option<ShownCheckout>,
     cancellation: &CancellationToken,
 ) -> CommitAll {
-    let path = |path| RepoPath::parse(path).unwrap();
+    commit_paths(root, ["old.txt", "new.txt"], shown, cancellation)
+}
+
+fn commit_paths(
+    root: &Path,
+    paths: [&str; 2],
+    shown: Option<ShownCheckout>,
+    cancellation: &CancellationToken,
+) -> CommitAll {
     commit_all(
         root.to_owned(),
         "Change both".into(),
-        vec![
-            PathSelection {
-                path: path("old.txt"),
-                old_path: None,
-            },
-            PathSelection {
-                path: path("new.txt"),
-                old_path: None,
-            },
-        ],
+        paths
+            .map(|path| PathSelection::new(RepoPath::parse(path).unwrap()))
+            .into(),
         shown,
         cancellation,
         |request, cancellation| {
@@ -108,6 +109,38 @@ fn a_refused_commit_leaves_nothing_staged() {
         "changed\n"
     );
     assert!(root.join("new.txt").exists());
+}
+
+/// Git stages the file inside a sparse checkout before it refuses the new one
+/// outside, which would leave the next commit with only the first.
+#[test]
+fn a_file_git_will_not_stage_leaves_nothing_staged() {
+    let directory = changed();
+    let root = directory.path();
+    fs::create_dir(root.join("in")).unwrap();
+    fs::write(root.join("in/kept.txt"), "original\n").unwrap();
+    git(root, &["add", "in/kept.txt"]);
+    git(root, &["commit", "-m", "folder"]);
+    git(root, &["sparse-checkout", "set", "in"]);
+    fs::write(root.join("in/kept.txt"), "changed\n").unwrap();
+    fs::create_dir(root.join("out")).unwrap();
+    fs::write(root.join("out/new.txt"), "new\n").unwrap();
+    let outcome = commit_paths(
+        root,
+        ["in/kept.txt", "out/new.txt"],
+        None,
+        &CancellationToken::default(),
+    );
+    assert!(matches!(
+        outcome,
+        CommitAll::NotStaged(Ok(MutationOutcome::OutcomeUnknown { .. }))
+    ));
+    assert_eq!(commits(root), 2);
+    assert_eq!(staged(root), "");
+    assert_eq!(
+        fs::read_to_string(root.join("in/kept.txt")).unwrap(),
+        "changed\n"
+    );
 }
 
 /// An agent can switch the branch between the click and the commit, whose

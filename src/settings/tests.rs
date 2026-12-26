@@ -1131,6 +1131,63 @@ fn sidebar_worktree_preferences_round_trip_default_and_merge_per_project() {
 }
 
 #[test]
+fn worktree_branch_prefixes_round_trip_merge_and_validate() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let first = crate::model::ProjectId::new();
+    let second = crate::model::ProjectId::new();
+    let base = AppSettings::default();
+
+    let mut legacy = toml::Value::try_from(&base).unwrap();
+    legacy
+        .as_table_mut()
+        .unwrap()
+        .remove("worktree_branch_prefixes");
+    let legacy: AppSettings = legacy.try_into().unwrap();
+    assert!(legacy.worktree_branch_prefixes.is_empty());
+
+    save(&path, &base).unwrap();
+    let mut one = base.clone();
+    one.set_worktree_branch_prefix(first, "agent/");
+    save_merged(&path, &base, &one).unwrap();
+    let mut two = base.clone();
+    two.set_worktree_branch_prefix(second, "wip-");
+    save_merged(&path, &base, &two).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.worktree_branch_prefix(first), Some("agent/"));
+    assert_eq!(saved.worktree_branch_prefix(second), Some("wip-"));
+
+    let mut cleared = saved.clone();
+    cleared.set_worktree_branch_prefix(first, "   ");
+    save_merged(&path, &saved, &cleared).unwrap();
+    let saved = load(&path).unwrap();
+    assert_eq!(saved.worktree_branch_prefix(first), None);
+    assert_eq!(saved.worktree_branch_prefix(second), Some("wip-"));
+
+    for good in ["", "   ", "agent/", "team/feat/", "wip-"] {
+        assert!(is_valid_worktree_branch_prefix(good), "{good:?}");
+        let mut settings = AppSettings::default();
+        settings.worktree_branch_prefixes.insert(first, good.into());
+        assert!(settings.validate().is_ok(), "{good:?}");
+    }
+    for bad in [
+        ".bad/",
+        "feat/.x/",
+        "a..b/",
+        "/agent/",
+        "agent//",
+        "a b/",
+        "-agent/",
+        "agent.lock/",
+    ] {
+        assert!(!is_valid_worktree_branch_prefix(bad), "{bad:?}");
+        let mut settings = AppSettings::default();
+        settings.worktree_branch_prefixes.insert(first, bad.into());
+        assert!(settings.validate().is_err(), "{bad:?}");
+    }
+}
+
+#[test]
 fn absent_settings_use_defaults_without_creating_files() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
@@ -1271,9 +1328,9 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
 
     save_resume_sessions_after_reboot(&path, true).unwrap();
     assert_eq!(resume_sessions_after_reboot(&path), Ok(true));
-    let saved = load(&path).unwrap();
+    let kept = load(&path).unwrap();
     assert_eq!(
-        saved,
+        kept,
         AppSettings {
             resume_sessions_after_reboot: true,
             ..chosen.clone()
@@ -1287,6 +1344,14 @@ fn saving_whether_to_resume_after_a_reboot_keeps_every_other_setting() {
     assert_eq!(load(&path).unwrap(), chosen);
     let written: toml::Table = toml::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(written.get("future_preference"), Some(&"kept".into()));
+
+    // Choosing its default over a value nothing here can read sets it too.
+    document.insert("resume_sessions_after_reboot".into(), "sometimes".into());
+    fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+    assert!(resume_sessions_after_reboot(&path).is_err());
+    save_resume_sessions_after_reboot(&path, false).unwrap();
+    assert_eq!(resume_sessions_after_reboot(&path), Ok(false));
+    assert_eq!(saved(&path)["future_preference"], "kept".into());
 
     // Without a file, it starts one this build reads whole.
     let fresh = directory.path().join("fresh").join("settings.toml");
@@ -1960,6 +2025,82 @@ fn revision_11_adds_a_close_chord_only_to_the_untouched_default() {
     assert_eq!(loaded.keyboard_shortcuts.close_focused_column, ["Ctrl+W"]);
 }
 
+/// Revision 12 adds `F7` and `Shift+F7` to step between diff changes, only
+/// where those actions were still on their revision-11 defaults and nothing
+/// else holds the new chords.
+#[cfg(target_os = "linux")] // Linux's defaults history
+#[test]
+fn revision_12_adds_f7_change_navigation_only_to_untouched_defaults() {
+    let load_revision_11 = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        document.insert("shortcut_defaults_revision".into(), 11.into());
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.insert("review_next_change".into(), vec!["Alt+J"].into());
+        shortcuts.insert("review_previous_change".into(), vec!["Alt+K"].into());
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_revision_11(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(
+        loaded.keyboard_shortcuts.review_next_change,
+        ["Alt+J", "F7"]
+    );
+    assert_eq!(
+        loaded.keyboard_shortcuts.review_previous_change,
+        ["Alt+K", "Shift+F7"]
+    );
+    assert_eq!(
+        loaded.shortcut_defaults_revision,
+        SHORTCUT_DEFAULTS_REVISION
+    );
+
+    // Custom or extended bindings stay as the user set them.
+    for chosen in [&["Ctrl+Alt+J"][..], &["Alt+J", "F9"]] {
+        let loaded = load_revision_11(&[("review_next_change", chosen)]);
+        assert_eq!(loaded.keyboard_shortcuts.review_next_change, chosen);
+    }
+
+    // Another action holding F7 or Shift+F7 keeps it; change navigation keeps
+    // its free chord rather than conflicting.
+    let loaded = load_revision_11(&[("new_terminal", &["F7"]), ("clone_pane", &["Shift+F7"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_terminal, ["F7"]);
+    assert_eq!(loaded.keyboard_shortcuts.clone_pane, ["Shift+F7"]);
+    assert_eq!(loaded.keyboard_shortcuts.review_next_change, ["Alt+J"]);
+    assert_eq!(loaded.keyboard_shortcuts.review_previous_change, ["Alt+K"]);
+
+    // Both Linux and macOS default tables include F7 / Shift+F7 with zero faults.
+    for (platform, next, previous) in [
+        (
+            ShortcutPlatform::Linux,
+            ["Alt+J", "F7"],
+            ["Alt+K", "Shift+F7"],
+        ),
+        (
+            ShortcutPlatform::MacOs,
+            ["Cmd+Option+J", "F7"],
+            ["Cmd+Option+K", "Shift+F7"],
+        ),
+    ] {
+        let defaults = KeyboardShortcuts::for_platform(platform);
+        assert_eq!(defaults.review_next_change, next);
+        assert_eq!(defaults.review_previous_change, previous);
+        assert!(
+            defaults.fault_on(platform).is_none(),
+            "{platform:?} defaults must have no faults"
+        );
+    }
+}
+
 #[test]
 fn the_terminal_keys_choice_is_saved() {
     let directory = tempfile::tempdir().unwrap();
@@ -2304,6 +2445,51 @@ fn a_chord_shows_as_the_keys_its_platform_prints() {
         ShownChord::from(parse_shortcut("alt+q").unwrap()),
         ShownChord::parse("Alt+Q").unwrap()
     );
+}
+
+/// A screen reader is given a chord in words, with no symbol or punctuation
+/// left for it to pass over.
+#[test]
+fn a_chord_is_spoken_in_words() {
+    let spoken = |raw: &str, platform| ShownChord::parse(raw).unwrap().spoken(platform);
+    let linux = ShortcutPlatform::Linux;
+    let mac = ShortcutPlatform::MacOs;
+    assert_eq!(spoken("shift+ctrl+p", linux), "Control Shift P");
+    assert_eq!(spoken("Super+Alt+t", linux), "Alt Super T");
+    assert_eq!(spoken("Ctrl+Comma", linux), "Control Comma");
+    assert_eq!(spoken("Alt+Down", linux), "Alt Down Arrow");
+    assert_eq!(spoken("Alt+PageUp", linux), "Alt Page Up");
+    assert_eq!(spoken("Shift+F8", linux), "Shift F8");
+    assert_eq!(spoken("Ctrl+Space", linux), "Control Space");
+    assert_eq!(spoken("Escape", linux), "Escape");
+    assert_eq!(spoken("Shift+Enter", linux), "Shift Enter");
+
+    assert_eq!(spoken("Cmd+Shift+P", mac), "Shift Command P");
+    assert_eq!(
+        spoken("ctrl+option+cmd+shift+k", mac),
+        "Control Option Shift Command K"
+    );
+    assert_eq!(spoken("Cmd+Enter", mac), "Command Return");
+    assert_eq!(spoken("Cmd+Backspace", mac), "Command Delete");
+    assert_eq!(spoken("Option+Tab", mac), "Option Tab");
+
+    for platform in [linux, mac] {
+        for character in SHORTCUT_CHARACTERS.chars() {
+            let key = ShownKey::Bound(ShortcutKey::Character(character));
+            let chord = ShownChord {
+                control: false,
+                alt: false,
+                shift: false,
+                logo: false,
+                key,
+            };
+            let words = chord.spoken(platform);
+            assert!(
+                words.chars().all(|c| c.is_alphanumeric() || c == ' '),
+                "{character}: {words}"
+            );
+        }
+    }
 }
 
 /// A hand-written revision-7 table that lists only some actions leaves the
@@ -3255,12 +3441,26 @@ fn new_review_navigation_migration_preserves_existing_bindings() {
     shortcuts.insert("new_terminal".into(), vec!["Alt+J"].into());
     shortcuts.insert("search_projects".into(), vec!["Alt+Shift+Down"].into());
     let migrated: AppSettings = value.try_into().unwrap();
-    assert!(migrated.keyboard_shortcuts.review_next_change.is_empty());
+    assert_eq!(migrated.keyboard_shortcuts.review_next_change, ["F7"]);
     assert!(migrated.keyboard_shortcuts.review_next_unviewed.is_empty());
     assert_eq!(
         migrated.keyboard_shortcuts.review_previous_change,
-        ["Alt+K"]
+        ["Alt+K", "Shift+F7"]
     );
+    migrated.validate().unwrap();
+
+    // When another action already holds every default chord, the introduced
+    // action stays unbound.
+    let mut all_taken = toml::Value::try_from(AppSettings::default()).unwrap();
+    let shortcuts = all_taken
+        .get_mut("keyboard_shortcuts")
+        .unwrap()
+        .as_table_mut()
+        .unwrap();
+    shortcuts.remove("review_next_change");
+    shortcuts.insert("new_terminal".into(), vec!["Alt+J", "F7"].into());
+    let migrated: AppSettings = all_taken.try_into().unwrap();
+    assert!(migrated.keyboard_shortcuts.review_next_change.is_empty());
     migrated.validate().unwrap();
 }
 
@@ -3827,6 +4027,22 @@ fn a_value_this_build_cannot_read_falls_back_and_is_kept_until_changed() {
     let file = saved(&path);
     assert_eq!(file["terminal_theme"], "nord".into());
     assert_eq!(file["app_theme"], "future_scheme".into());
+
+    // So does the default, chosen while the file came to hold another value
+    // this build cannot read. A key it does not know is nobody's choice here.
+    newer_build_document(&path, |document| {
+        document.insert("terminal_theme".into(), "future_preset".into());
+        document.insert("app_theme".into(), "future_scheme".into());
+        document.insert("future_preference".into(), true.into());
+    });
+    save_merged(&path, &chosen, &desired).unwrap();
+    let file = saved(&path);
+    assert_eq!(
+        file["terminal_theme"],
+        toml::Value::try_from(desired.terminal_theme).unwrap()
+    );
+    assert_eq!(file["app_theme"], "future_scheme".into());
+    assert_eq!(file["future_preference"], true.into());
 }
 
 #[test]
@@ -4872,6 +5088,48 @@ fn candidates_open_on_pull_requests_and_remember_another_choice() {
         PullRequestFilter::Without
     );
     assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Any);
+}
+
+/// Candidates and Worktrees shared one filter before preference revision 5.
+/// Work without a pull request, chosen there, stays chosen in both; after the
+/// upgrade the Worktrees view's filter says nothing about Candidates.
+#[test]
+fn candidates_keep_the_filter_they_shared_with_worktrees() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let file = |revision: u32| {
+        format!(
+            "schema_version = {SETTINGS_SCHEMA_VERSION}\n\
+             preference_defaults_revision = {revision}\n\
+             work_pull_request_filter = \"without\"\n"
+        )
+    };
+    fs::write(&path, file(4)).unwrap();
+    let mut settings = load(&path).unwrap();
+    assert_eq!(
+        settings.candidates_pull_request_filter,
+        PullRequestFilter::Without
+    );
+    assert_eq!(
+        settings.work_pull_request_filter,
+        PullRequestFilter::Without
+    );
+
+    // Another choice for Candidates is kept, and leaves Worktrees alone.
+    settings.candidates_pull_request_filter = PullRequestFilter::With;
+    save(&path, &settings).unwrap();
+    let loaded = load(&path).unwrap();
+    assert_eq!(
+        loaded.candidates_pull_request_filter,
+        PullRequestFilter::With
+    );
+    assert_eq!(loaded.work_pull_request_filter, PullRequestFilter::Without);
+
+    fs::write(&path, file(5)).unwrap();
+    assert_eq!(
+        load(&path).unwrap().candidates_pull_request_filter,
+        PullRequestFilter::With
+    );
 }
 
 /// Open candidates has a chord of its own on each platform that no other

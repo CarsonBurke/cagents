@@ -660,11 +660,18 @@ fn source_lines_map_to_rows_across_deleted_rows_in_both_layouts() {
         assert_eq!(model.new_line_at_row(mode, second), Some(2));
         // The deleted row directly above line 2 stays in view.
         assert_eq!(second, 1, "{mode:?}");
+        // The exact lookup lands on line 2's own row without walking back.
+        assert_eq!(model.exact_row_at_new_line(mode, 2), Some(2), "{mode:?}");
         assert_eq!(model.row_at_new_line(mode, 1), Some(0));
+        assert_eq!(model.exact_row_at_new_line(mode, 1), Some(0));
         assert_eq!(model.new_line_at_row(mode, 1), Some(2), "{mode:?}");
         assert_eq!(model.new_line_at_row(mode, usize::MAX), Some(2));
         assert_eq!(
             model.row_at_new_line(mode, 99),
+            Some(model.row_count(mode) - 1)
+        );
+        assert_eq!(
+            model.exact_row_at_new_line(mode, 99),
             Some(model.row_count(mode) - 1)
         );
     }
@@ -672,10 +679,15 @@ fn source_lines_map_to_rows_across_deleted_rows_in_both_layouts() {
         build_diff("", "").row_at_new_line(DiffMode::Inline, 1),
         None
     );
+    assert_eq!(
+        build_diff("", "").exact_row_at_new_line(DiffMode::Inline, 1),
+        None
+    );
     // An emptied file has no new-side lines: it opens at the top.
     let emptied = build_diff("one\ntwo\n", "");
     for mode in [DiffMode::Inline, DiffMode::Split] {
         assert_eq!(emptied.row_at_new_line(mode, 1), Some(0), "{mode:?}");
+        assert_eq!(emptied.exact_row_at_new_line(mode, 1), Some(0), "{mode:?}");
     }
 }
 
@@ -1694,6 +1706,7 @@ fn only_text_and_absent_sides_become_rows() {
                 ours: text("ours\n"),
                 theirs: text("theirs\n"),
                 worktree: text("merged\n"),
+                conflict: None,
             },
             Path::new("sample.txt"),
             AUTO,
@@ -1910,6 +1923,7 @@ fn a_conflicted_path_renders_as_its_three_stages() {
         ours,
         theirs,
         worktree,
+        conflict: Some(_),
     }) = &content
     else {
         panic!("a conflicted path must render as unmerged, got {content:?}");

@@ -46,7 +46,8 @@ RENDERERS = {"iced": "Iced", "iced_renderer": "Iced's renderer",
              "wgpu": "WGPU"}
 TRANSCRIPT = {"cagents-ui-transcript": "the transcript"}
 DAEMON = {"cagents-host": "the daemon", "cagents-chat-host": "the daemon's native chat",
-          "cagents-terminal-host": "the daemon's terminal worker"}
+          "cagents-terminal-host": "the daemon's terminal worker",
+          "cagents-stage": "the daemon's preparation of new versions"}
 CLI = {"cagents-cli": "CLI execution"}
 GIT_WATCH = {"cagents-git-watch": "the repository watcher"}
 TERMINAL_CLIENT = {"cagents-terminal-client": "the terminal attachment client"}

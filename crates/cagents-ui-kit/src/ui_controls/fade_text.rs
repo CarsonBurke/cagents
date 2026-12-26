@@ -229,6 +229,25 @@ pub fn file_label<'a>(label: impl Into<Cow<'a, str>>) -> FadeText<'a> {
     fade_text(label).edge(edge)
 }
 
+/// The room a [`file_label`] needs to show the name of the file, to measure
+/// rather than to draw: for a bare name all of it, and for a path its last
+/// component clear of the fade that the folders before it go under.
+pub fn file_name_room<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
+    let (faded, name) = match FadeEdge::for_file(label) {
+        FadeEdge::Start => {
+            let name = label.rsplit(['/', '\\']).next().unwrap_or(label);
+            (FADE, name)
+        }
+        FadeEdge::Middle | FadeEdge::End => (0.0, label),
+    };
+    cosmic::widget::container(file_label(name))
+        .padding(cosmic::iced::Padding {
+            left: faded,
+            ..cosmic::iced::Padding::ZERO
+        })
+        .into()
+}
+
 impl<'a> FadeText<'a> {
     /// A [`design::caption`], in the muted caption colour.
     pub fn caption(content: impl Into<Cow<'a, str>>) -> Self {

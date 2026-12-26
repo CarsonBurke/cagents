@@ -1,0 +1,117 @@
+{
+  "client": {
+    "Container": "cagents::mobile::access::Request"
+  },
+  "server": {
+    "Container": "cagents::mobile::access::Reply"
+  },
+  "containers": {
+    "cagents::mobile::access::AllowedPhone": {
+      "Struct": [
+        [
+          "phone",
+          "Str"
+        ],
+        [
+          "allowed",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::mobile::access::Claim": {
+      "Enum": [
+        [
+          "Phone",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Unnamed",
+          {
+            "Newtype": {
+              "Seq": "Str"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::mobile::access::Reply": {
+      "Enum": [
+        [
+          "Phones",
+          {
+            "Newtype": {
+              "Seq": {
+                "Container": "cagents::mobile::access::AllowedPhone"
+              }
+            }
+          }
+        ],
+        [
+          "Recorded",
+          "Unit"
+        ],
+        [
+          "Connected",
+          {
+            "Newtype": {
+              "Seq": "Str"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::mobile::access::Request": {
+      "Enum": [
+        [
+          "List",
+          "Unit"
+        ],
+        [
+          "Allow",
+          {
+            "Struct": [
+              [
+                "phone",
+                "Str"
+              ],
+              [
+                "allowed",
+                {
+                  "Seq": "Str"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Remove",
+          {
+            "Struct": [
+              [
+                "phone",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Connect",
+          {
+            "Struct": [
+              [
+                "claim",
+                {
+                  "Container": "cagents::mobile::access::Claim"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -53,6 +53,8 @@ impl PrivateEnvironment {
         if self.terminal {
             vars.push(("TERM", "xterm-256color".into()));
         }
+        // A fixture that kills its daemon looks at what is left.
+        vars.push((cagents::daemon::supervision::SUPERVISOR_ENV, "off".into()));
         if self.adopted_path {
             vars.push((cagents::account::probe::login_path::ADOPTED_ENV, "1".into()));
         }
@@ -205,7 +207,7 @@ mod tests {
         let environment: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         assert_eq!(
             environment.values().filter(|value| value.is_some()).count(),
-            8
+            9
         );
         assert!(std::env::vars_os().all(|(name, _)| {
             name == cagents::agent_execution::AUTHORITY_ENV

@@ -34,6 +34,8 @@ pub(super) struct Server {
     pub(super) socket_identity: (u64, u64),
     pub(super) _directory: Option<Arc<File>>,
     pub(super) closed_snapshot: Option<Arc<Snapshot>>,
+    /// The newest messages, published beside it where it ends before them.
+    pub(super) closed_newest: Option<Arc<final_snapshot::Newest>>,
     pub(super) published_exit_queue: Option<[u8; 32]>,
     pub(super) session_stopping: bool,
     // A successful ownership handoff fences authorizing commands from the old
@@ -44,29 +46,6 @@ pub(super) struct Server {
     /// as quitting the provider's own CLI does. Decided by a close.
     pub(super) detached: DetachedWork,
 }
-pub(super) fn create_retained_adapter(
-    operational: &chat::Launch,
-    prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
-) -> Result<(ProcessSpec, Box<dyn chat::protocol::Adapter>), String> {
-    use crate::agent::Provider;
-    match operational.provider {
-        Provider::Claude => {
-            let identity =
-                prepared_identity.ok_or("Retained Claude actor launch lacks prepared identity")?;
-            chat::protocol::claude::create_prepared(operational, identity)
-        }
-        Provider::Omp => chat::protocol::omp::create(operational),
-        Provider::Antigravity => {
-            chat::protocol::acp::create(&chat::protocol::acp::antigravity::PROFILE, operational)
-        }
-        Provider::Muse => chat::protocol::acp::muse::create(operational, true),
-        Provider::Codex => Err(
-            "Codex uses the Unix WebSocket native holder rather than the JsonLines retained actor"
-                .into(),
-        ),
-    }
-}
-
 impl Server {
     fn installed_continuity(&self) -> chat::NativeContinuity {
         if self.installed {
@@ -96,12 +75,17 @@ impl Server {
         if proof.boot_id != boot {
             return Err("Retained actor launch belongs to another boot".into());
         }
-        let mut operational = startup.source.launch.clone();
-        operational.recipe.working_directory = startup.working_directory.clone();
-        operational.recipe.environment = startup.environment.clone();
-        operational.recipe.unset_environment.clear();
-        let mut spec_and_adapter =
-            create_retained_adapter(&operational, startup.prepared_identity)?;
+        let mut launch = startup
+            .launch
+            .unwrap_or_else(|| startup.source.launch.clone());
+        launch.recipe.working_directory = startup.working_directory.clone();
+        launch.recipe.environment = startup.environment.clone();
+        launch.recipe.unset_environment.clear();
+        let mut spec_and_adapter = chat::protocol::create_prepared(chat::protocol::Prepared {
+            launch,
+            claude: startup.prepared_identity,
+            acp: startup.acp,
+        })?;
         if !matches!(spec_and_adapter.0.transport, TransportSpec::JsonLines) {
             return Err("Retained actor requires JsonLines transport".into());
         }
@@ -136,7 +120,7 @@ impl Server {
         let mut initial = spec_and_adapter.1.initialize()?;
         initial
             .events
-            .extend(startup.opening.map(chat::Event::Item));
+            .extend(startup.opening.into_iter().map(chat::Event::Item));
         let mut store = super::super::super::preflight(spec, &mut initial)?;
         let journal = Arc::new(Mutex::new(Journal::open(store.retained_directory()?)?));
         let changed = Arc::new(std::sync::atomic::AtomicU64::new(1));
@@ -195,8 +179,8 @@ impl Server {
                 connected: Box::new(move || context_watcher.connected()),
             },
         )?;
-        #[cfg(target_os = "macos")]
         let cleanup = actor.clone();
+        let mut created_socket = None;
         let registered: Result<Self, String> = (|| {
             let provider = actor
                 .provider_process()
@@ -206,8 +190,10 @@ impl Server {
                 .map_err(|error| error.to_string())?;
             let socket = registry::socket(&directory_path, startup.source.id);
             let listener = registry::bind(&socket).map_err(|error| error.to_string())?;
+            created_socket = Some((socket.clone(), None));
             let metadata = std::fs::symlink_metadata(&socket).map_err(|error| error.to_string())?;
             let socket_identity = (metadata.dev(), metadata.ino());
+            created_socket = Some((socket.clone(), Some(socket_identity)));
             listener
                 .set_nonblocking(true)
                 .map_err(|error| error.to_string())?;
@@ -219,7 +205,12 @@ impl Server {
                 .capabilities
                 .push(crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY.into());
             #[cfg(target_os = "macos")]
-            build.capabilities.push(SCOPED_CLOSE.into());
+            {
+                build.capabilities.push(SCOPED_CLOSE.into());
+                build
+                    .capabilities
+                    .push(registry::RETAINED_WATCH_HANDSHAKE_CAPABILITY.into());
+            }
             if recognizes_recorded_mail {
                 build
                     .capabilities
@@ -281,6 +272,7 @@ impl Server {
                 socket_identity,
                 _directory: directory,
                 closed_snapshot: None,
+                closed_newest: None,
                 retirement_published: false,
                 published_exit_queue: None,
                 session_stopping: false,
@@ -289,21 +281,28 @@ impl Server {
                 detached: DetachedWork::Stop,
             })
         })();
-        #[cfg(target_os = "macos")]
         if registered.is_err() {
-            // The actor's execution context can keep it alive after this
-            // handle drops. Join its owning worker before any helper sweep.
+            // The actor's worker and ChildGuard can keep running after this
+            // handle drops. Join its owning worker before any helper orphan
+            // sweep on both Linux and macOS, and unlink any bound socket.
             cleanup.decide_detached_work(DetachedWork::Stop);
             let _ = cleanup.close();
+            #[cfg(target_os = "macos")]
             let _ = cleanup.stop_observed_detached();
+            if let Some((socket, socket_identity)) = created_socket {
+                let matches = match socket_identity {
+                    Some(expected) => std::fs::symlink_metadata(&socket)
+                        .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected),
+                    None => true,
+                };
+                if matches {
+                    let _ = std::fs::remove_file(&socket);
+                }
+            }
         }
         registered
     }
-    pub(super) fn presentation_response(
-        &mut self,
-        id: crate::model::TerminalId,
-        after: Option<u64>,
-    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+    fn check_presentable(&self, id: crate::model::TerminalId) -> Result<(), String> {
         if id != self.source.id {
             return Err("Retained presentation names another chat".into());
         }
@@ -318,6 +317,27 @@ impl Server {
         {
             return Err(loss.reason);
         }
+        Ok(())
+    }
+    /// What `ask` wants to be shown. Unlike a presentation of the shared
+    /// window, it is not kept for other readers.
+    pub(super) fn own_window(
+        &mut self,
+        ask: &chat::own_window::Ask,
+    ) -> Result<(chat::own_window::Scope, crate::terminal_ipc::ServerResponse), String> {
+        self.check_presentable(ask.chat)?;
+        let (scope, response) = self.actor.own_window(ask)?;
+        if let Some(snapshot) = presentation_metadata(&response) {
+            self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        }
+        Ok((scope, response))
+    }
+    pub(super) fn presentation_response(
+        &mut self,
+        id: crate::model::TerminalId,
+        after: Option<u64>,
+    ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
+        self.check_presentable(id)?;
         let reset = self.actor.0.cache_reader.epoch();
         let response = self.actor.presentation(id, after);
         if let Some(snapshot) = response.as_ref().and_then(presentation_metadata) {
@@ -373,8 +393,18 @@ impl Server {
     pub(super) fn resident(&self) -> Result<Resident, String> {
         self.resident_after_copy(|| {})
     }
+    pub(super) fn resident_for_state(&self) -> Result<Resident, String> {
+        self.resident_inner(true, || {})
+    }
     pub(super) fn resident_after_copy(
         &self,
+        after_copy: impl FnOnce(),
+    ) -> Result<Resident, String> {
+        self.resident_inner(false, after_copy)
+    }
+    fn resident_inner(
+        &self,
+        mark_reported: bool,
         after_copy: impl FnOnce(),
     ) -> Result<Resident, String> {
         // Sample before copying any metadata. A concurrent actor publication
@@ -388,6 +418,21 @@ impl Server {
         let generation = state.generation;
         let turn_generation = state.turn_generation;
         let scheduled_turn = state.scheduled_turn;
+        let turn_outcome = state.turn_outcome;
+        let finished_at = state.finished_at;
+        let state_error = state.error.clone();
+        let background_subagents: Vec<String> = state
+            .subagents
+            .iter()
+            .filter(|agent| agent.background && agent.is_live())
+            .map(|agent| agent.id.clone())
+            .collect();
+        let interrupt_subagents: Vec<String> = state
+            .subagents
+            .iter()
+            .filter(|agent| agent.stopped_by_interrupt(&state.capabilities))
+            .map(|agent| agent.id.clone())
+            .collect();
         let parent_turn = super::super::super::active_parent_turn(&state).is_some();
         let ended_turn = state.ended_turn;
         let exited = state.exited;
@@ -401,6 +446,7 @@ impl Server {
         let usage = state.usage.clone();
         let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
+        let request_asked_at = state.request_asked_at.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let background = state.background();
@@ -423,6 +469,7 @@ impl Server {
         let interrupt_stops_background = state.capabilities.interrupt_stops_background;
         let queued_input = !state.queued_messages.is_empty();
         let steers_courier = self.actor.courier_steerable() && self.actor.can_admit_work();
+        let takes_courier_steers = self.actor.takes_courier_steers();
         let compact = state.capabilities.compact;
         let prompt_eligible =
             super::super::super::accepts_prompt(&state) && self.actor.can_admit_work();
@@ -444,19 +491,25 @@ impl Server {
         let ready = ready && close.ready;
         let idle = prompt_eligible && !completed && !close.closing;
         let steers_courier = steers_courier && !completed && !close.closing;
+        let takes_courier_steers = takes_courier_steers && !completed && !close.closing;
         let owns_work = close.owns_work;
         let completed = close.completed;
         let provider_process = self.actor.provider_process();
-        let actor_failure = self.actor.failure();
+        let actor_failure = self
+            .actor
+            .0
+            .failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .or(state_error);
         let confirmed_session = self.actor.confirmed_session_id();
-        let background_subagents = self.actor.background_subagents();
-        let interrupt_subagents = self.actor.interrupt_subagents();
         let account_reports = self
             .account_reports
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let side_answers = pending_side_answers(&self.side_answers);
+        let side_answers = pending_side_answers(&self.side_answers, mark_reported);
         // Metadata can become a public descriptor through ChatList without
         // hydrating a snapshot. Retain the exact sampled IDs before sending
         // them, even if the reducer concurrently advances to another thread.
@@ -486,6 +539,9 @@ impl Server {
             usage,
             requests,
             request_readings,
+            request_asked_at,
+            binds_requests: true,
+            raw_requests: Default::default(),
             notification_content: Vec::new(),
             prompt_revision,
             native_continuity: continuity,
@@ -501,9 +557,10 @@ impl Server {
             idle,
             queued_input,
             steers_courier,
+            takes_courier_steers,
             compact: Some(compact),
             failure,
-            finished_at: self.actor.finished_at(),
+            finished_at,
             confirmed_session,
             background_subagents,
             interrupt_subagents,
@@ -517,9 +574,17 @@ impl Server {
             schedule,
             stops_schedule,
             scheduled_turn: Some(scheduled_turn),
+            turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            stops_one_task: true,
+            takes_once: true,
             ended_turn,
+            // Read after the mode, which a restart changes only once the new
+            // process's policy is in place.
+            delegation_restrictions: Some(self.actor.delegation_restrictions()),
+            record_changes: self.actor.record_changes(),
+            preserves_tool_rules: self.actor.preserves_tool_rules(),
             work_hold: Some(work_hold),
             account_reports,
             side_answers,
@@ -542,6 +607,10 @@ impl Server {
         })
     }
 
+    /// Whether `source` names this chat as this helper did at any time.
+    fn issued(&self, source: &chat::Session) -> bool {
+        self.source.names_same_chat(source) || source.names_one_of(&self.published_sources())
+    }
     pub(super) fn published_sources(&self) -> Vec<chat::Session> {
         let confirmed = self.actor.confirmed_session_id();
         let continuity = self.installed_continuity();
@@ -574,7 +643,9 @@ impl Server {
                     .lineage
                     .iter()
                     .chain(std::iter::once(&self.source))
-                    .any(|issued| &published_source(issued, Some(session), &continuity) == source)
+                    .any(|issued| {
+                        published_source(issued, Some(session), &continuity).names_same_chat(source)
+                    })
         })
     }
     /// Journal commit precedes every public identity-bearing response. The
@@ -730,12 +801,12 @@ impl Server {
             }
             let (source, expected): (chat::Session, Record) =
                 serde_json::from_value(request.args).map_err(|error| error.to_string())?;
-            if expected != self.identity.record {
+            if !expected.same_holder(&self.identity.record) {
                 return Err(
                     "Retained attachment names another exact actor holder or provider".into(),
                 );
             }
-            if source != self.source && !self.published_sources().contains(&source) {
+            if !self.issued(&source) {
                 return Err(
                     "Retained actor source/account identity does not match this chat".into(),
                 );
@@ -794,7 +865,7 @@ impl Server {
                     .transpose()?;
                 value!(digest)
             }
-            "presentation_codec" => {
+            "presentation_codec" | "own_window_codec" => {
                 let (version,) = decode!((u16,));
                 value!(version == crate::terminal_ipc::PROTOCOL_VERSION)
             }
@@ -819,7 +890,8 @@ impl Server {
                     return Err("Retained source recognition requires one exact source pair".into());
                 }
                 // The journal and authenticated update_source path record exact
-                // issued aliases. No descriptor normalization grants authority.
+                // issued aliases. A descriptor another version repeats with less
+                // is recognized; one that names another chat never is.
                 // An unacknowledged outcome also issues the projections of the
                 // conversation it followed, which the daemon publishes before
                 // committing it, even after a reset replaced that conversation.
@@ -831,10 +903,10 @@ impl Server {
                     let followed = journal.followed_sessions()?;
                     let mut issued = Vec::new();
                     for source in &sources {
-                        if source == &self.source
-                            || self.lineage.contains(source)
-                            || journal.published_sources().contains(source)
-                        {
+                        let known = std::iter::once(&self.source)
+                            .chain(&self.lineage)
+                            .chain(journal.published_sources());
+                        if source.names_one_of(known) {
                             continue;
                         }
                         if !self.follows(source, &followed) {
@@ -860,7 +932,7 @@ impl Server {
                     return Err("This retained actor is not a live installed attachment".into());
                 }
                 let (source,) = decode!((chat::Session,));
-                if source != self.source && !self.published_sources().contains(&source) {
+                if !self.issued(&source) {
                     return Err(
                         "Retained source resolution requires an exact issued descriptor".into(),
                     );
@@ -887,7 +959,7 @@ impl Server {
                 if after == self.revision() {
                     Ok(Value::Null)
                 } else {
-                    value!(Some(self.resident()?))
+                    value!(Some(self.resident_for_state()?))
                 }
             }
             "outbox_unacked" => {
@@ -920,6 +992,22 @@ impl Server {
                     .ack(through)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 Ok(Value::Null)
+            }
+            "taken" => {
+                let (names,) = decode!((Vec<String>,));
+                value!(
+                    self.journal
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .taken(names)
+                )
+            }
+            "taken_or_pending" => {
+                let (names,) = decode!((Vec<String>,));
+                let journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
+                let taken = journal.taken(names.clone());
+                let pending = journal.pending_names(names);
+                value!((taken, pending))
             }
             "input_receipt" => {
                 let (identity,) = decode!((InputIdentity,));
@@ -1033,12 +1121,23 @@ impl Server {
                     // this helper does not.
                     Err(error) => refuse!(UNSUPPORTED_INPUT, error),
                 };
-                let provider = |run, command, decline_only| {
+                let (names, payload) = match payload {
+                    InputPayload::Once { names, input } => (names, *input),
+                    input => (Vec::new(), input),
+                };
+                if !journal::can_name(&names) {
+                    refuse!(UNSUPPORTED_INPUT, "an input has too many or too long names");
+                }
+                if journal.was_given(&names) {
+                    refuse!(ALREADY_TAKEN, "an earlier daemon gave some of it");
+                }
+                let provider = |run, command, decline_only, by_agent| {
                     let state = Arc::new(std::sync::atomic::AtomicU8::new(0));
                     let command = super::super::super::ActorCommand::RetainedProvider {
                         run,
                         command,
                         decline_only,
+                        by_agent,
                         effects: state.clone(),
                     };
                     (command, run, run.map(|run| (run, state)))
@@ -1067,7 +1166,8 @@ impl Server {
                         run,
                         command,
                         decline_only,
-                    } => provider(run, command, decline_only),
+                        by_agent,
+                    } => provider(run, command, decline_only, by_agent),
                     InputPayload::Mailbox {
                         run, text, steer, ..
                     } => match run {
@@ -1077,6 +1177,7 @@ impl Server {
                         Some(run) => provider(
                             Some(run),
                             super::super::super::handle::mailbox_command(text),
+                            false,
                             false,
                         ),
                         None => (
@@ -1107,6 +1208,11 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::StopTask(item) => (
+                        super::super::super::ActorCommand::StopTask(item),
+                        None,
+                        None,
+                    ),
                     InputPayload::Reviewed(review) => (
                         super::super::super::ActorCommand::Reviewed(review),
                         None,
@@ -1117,8 +1223,12 @@ impl Server {
                         None,
                         None,
                     ),
+                    InputPayload::Once { .. } => {
+                        refuse!(UNSUPPORTED_INPUT, "a named input is named again")
+                    }
                 };
                 let receipt = journal.admit_with_run(&identity, run)?;
+                journal.remember_names(&identity, names)?;
                 self.changed.fetch_add(1, Ordering::Release);
                 match self.actor.enqueue_actor(command) {
                     Ok(reply) => {
@@ -1162,31 +1272,29 @@ impl Server {
                 let (after,) = decode!((Option<u64>,));
                 let reset = self.actor.0.cache_reader.epoch();
                 let mut snapshot = self.actor.snapshot(after);
-                if let Some(snapshot) = &mut snapshot
-                    && let Some(loss) = self
-                        .journal
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .continuity_loss()?
-                {
-                    snapshot.error = Some(loss.reason.clone());
-                    snapshot.ready = false;
-                }
-                if let Some(snapshot) = &snapshot {
-                    self.remember_publication(
-                        snapshot.session_id.as_deref(),
-                        &snapshot.native_continuity,
-                    )?;
+                if let Some(snapshot) = &mut snapshot {
+                    self.prepare_snapshot(snapshot)?;
                 }
                 if let (Some(reads), Some(snapshot)) = (&self.reads, &snapshot) {
                     reads.cache_serial_snapshot(snapshot.clone(), reset);
                 }
                 value!(snapshot)
             }
+            // Not kept for other readers, as a snapshot is: they are shown
+            // the window they share.
+            "newest" => {
+                let mut snapshot = self.actor.newest()?;
+                self.prepare_snapshot(&mut snapshot)?;
+                newest_answer(snapshot)
+            }
             "presentation" => {
                 let (id, after) = decode!((crate::model::TerminalId, Option<u64>));
                 let response = self.presentation_response(id, after)?;
                 value!(response)
+            }
+            "own_window" => {
+                let (ask,) = decode!((chat::own_window::Ask,));
+                value!(self.own_window(&ask)?)
             }
             "text_copy" => {
                 let (source, offset) = decode!((chat::TextCopySource, u64));
@@ -1199,6 +1307,14 @@ impl Server {
             "find" => {
                 let (request,) = decode!((chat::find::Request,));
                 value!(self.actor.find(&request)?)
+            }
+            "unread" => {
+                let (received, again) = decode!((u64, Vec<String>));
+                value!(self.actor.unread_after(received, &again)?)
+            }
+            chat::asked::METHOD => {
+                let (since,) = decode!((u64,));
+                value!(self.actor.asked(since)?)
             }
             "visible" => {
                 let (visible,) = decode!((bool,));
@@ -1217,6 +1333,7 @@ impl Server {
                 value!(!self.attachment_preserved && self.actor.show_settled_schedule(schedule))
             }
             "readiness" => value!(self.actor.check_update_readiness()?),
+            "mode_wait" => value!(self.actor.mode_wait()?),
             "commit" => {
                 // Installation publishes a real retained capability for the
                 // exact issued descriptor, even if it still has no thread ID.
@@ -1276,20 +1393,28 @@ impl Server {
                         "Close-only source projection cannot change paired ownership".into(),
                     );
                 }
+                // Kept in this helper's own words: a daemon of another
+                // version repeats a source without what it doesn't know.
                 let mut permitted = self.published_sources();
                 permitted.push(self.source.clone());
-                let matches = permitted.iter().any(|previous| {
-                    let mut expected = previous.clone();
-                    expected.proof = Some(self.proof.clone());
-                    expected.terminal = source.terminal.clone();
-                    expected == source
-                });
-                if !matches {
+                for issued in &mut permitted {
+                    issued.proof = Some(self.proof.clone());
+                    issued.terminal.clone_from(&source.terminal);
+                }
+                let named = permitted
+                    .iter()
+                    .position(|issued| *issued == source)
+                    .or_else(|| {
+                        permitted
+                            .iter()
+                            .rposition(|issued| issued.names_same_chat(&source))
+                    });
+                let Some(source) = named.map(|index| permitted.swap_remove(index)) else {
                     return Err(
                         "Retained source update changed provider/account/issued recipe identity"
                             .into(),
                     );
-                }
+                };
                 validate_pair(
                     &source,
                     console.as_ref(),
@@ -1433,22 +1558,25 @@ impl Server {
                 let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
                 journal.seal_for_retirement()?;
                 let source = published_source(&self.source, confirmed.as_deref(), &continuity);
-                final_snapshot::publish_retirement(RetirementReceipt {
-                    installed: self.installed,
-                    identity: self.identity.clone(),
-                    proof: self.proof.clone(),
-                    source,
-                    previous_sources,
-                    launch_account_scope: self
-                        .actor
-                        .launch_account_scope()
-                        .cloned()
-                        .map_err(str::to_owned),
-                    confirmed_session: confirmed,
-                    paired_holder: self.paired_holder.clone(),
-                    #[cfg(target_os = "macos")]
-                    detached_cleanup_proved: self.actor.detached_cleanup_proved(),
-                })?;
+                final_snapshot::publish_retirement(
+                    RetirementReceipt {
+                        installed: self.installed,
+                        identity: self.identity.clone(),
+                        proof: self.proof.clone(),
+                        source,
+                        previous_sources,
+                        launch_account_scope: self
+                            .actor
+                            .launch_account_scope()
+                            .cloned()
+                            .map_err(str::to_owned),
+                        confirmed_session: confirmed,
+                        paired_holder: self.paired_holder.clone(),
+                        #[cfg(target_os = "macos")]
+                        detached_cleanup_proved: self.actor.detached_cleanup_proved(),
+                    },
+                    &self.source,
+                )?;
                 self.retirement_published = true;
                 if self.installed {
                     journal.allow_retired_cache_removal()?;
@@ -1573,6 +1701,22 @@ impl Server {
         reap_orphans(self.detached, self.actor.detached_cleanup_proved())
     }
 
+    /// Makes a snapshot of the actor ready to leave this helper: it says that
+    /// continuity was lost, and the alias it names is committed first.
+    fn prepare_snapshot(&self, snapshot: &mut Snapshot) -> Result<(), String> {
+        let loss = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?;
+        if let Some(loss) = loss {
+            snapshot.error = Some(loss.reason);
+            snapshot.ready = false;
+        }
+        self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
+        Ok(())
+    }
+
     pub(super) fn publish_exit_queue(
         &mut self,
         queue: &[chat::QueuedMessage],
@@ -1585,24 +1729,43 @@ impl Server {
         Ok(digest)
     }
 
+    /// What the closed actor leaves: the window its readers share, and the
+    /// newest messages where that ends before them.
+    pub(super) fn final_windows(
+        &self,
+    ) -> Result<(Snapshot, Option<final_snapshot::Newest>), String> {
+        if let Some(snapshot) = &self.closed_snapshot {
+            return Ok((
+                snapshot.as_ref().clone(),
+                self.closed_newest.as_deref().cloned(),
+            ));
+        }
+        let mut snapshot = self
+            .actor
+            .snapshot(None)
+            .ok_or("The actor has no final publication")?;
+        if let Some(loss) = self
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .continuity_loss()?
+        {
+            snapshot.error = Some(loss.reason.clone());
+        }
+        let newest = snapshot
+            .has_later
+            .then(|| self.actor.newest())
+            .transpose()
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not read the newest messages of a chat that ended");
+                None
+            })
+            .map(final_snapshot::Newest::of);
+        Ok((snapshot, newest))
+    }
+
     pub(super) fn publish_close(&mut self) -> Result<ClosePublication, String> {
-        let snapshot = if let Some(snapshot) = &self.closed_snapshot {
-            snapshot.as_ref().clone()
-        } else {
-            let mut snapshot = self
-                .actor
-                .snapshot(None)
-                .ok_or("The actor has no final publication")?;
-            if let Some(loss) = self
-                .journal
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .continuity_loss()?
-            {
-                snapshot.error = Some(loss.reason.clone());
-            }
-            snapshot
-        };
+        let (snapshot, newest) = self.final_windows()?;
         self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
         // A closing actor may be adopted by a new authenticated daemon before
         // its last semantic ACK. Refresh receipt authority without changing
@@ -1614,7 +1777,7 @@ impl Server {
         {
             self.publish_exit_queue(recovery)?;
         }
-        final_snapshot::save(
+        let newest = final_snapshot::save(
             self.installed,
             &self.identity,
             &self.proof,
@@ -1624,15 +1787,19 @@ impl Server {
             self.actor.launch_account_scope(),
             self.actor.confirmed_session_id().as_deref(),
             &snapshot,
+            newest,
             self.published_exit_queue,
             recovery.as_deref() == Some(snapshot.queued_messages.as_slice()),
             self.actor.stopped_claude_settings(),
+            self.actor.stopped_antigravity_settings(),
             #[cfg(target_os = "macos")]
             self.actor.detached_cleanup_proved(),
         )?;
         self.closed_snapshot = Some(Arc::new(snapshot.clone()));
+        self.closed_newest = newest.clone().map(Arc::new);
         Ok(ClosePublication {
             snapshot,
+            newest,
             resident: self.resident()?,
             #[cfg(target_os = "macos")]
             detached_cleanup_proved: self.actor.detached_cleanup_proved(),
@@ -1644,142 +1811,181 @@ impl Server {
         }
     }
 
+    pub(super) fn remove_discovery(&self) -> Result<(), String> {
+        if std::fs::symlink_metadata(&self.socket)
+            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.socket_identity)
+        {
+            match std::fs::remove_file(&self.socket) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        self.identity
+            .record
+            .remove_record(&registry::directory(Kind::Native)?)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn cleanup_after_failure(&mut self) {
+        self.reads = None;
+        if self.detached == DetachedWork::Stop {
+            self.actor.decide_detached_work(DetachedWork::Stop);
+            let _ = self.actor.close();
+            #[cfg(target_os = "macos")]
+            let _ = self.actor.stop_observed_detached();
+        }
+        if !self.installed || self.retirement_published {
+            let _ = self.remove_discovery();
+        }
+    }
+
     /// `children` wakes the loop to reap exited orphans; see [`OrphanSweep`].
     pub(super) fn serve(
         &mut self,
         startup: UnixStream,
         children: Option<ChildEvents>,
     ) -> Result<(), String> {
-        let reads = Arc::new(reads::Reads::new(self, &startup)?);
-        send(
-            &startup,
-            &Ok::<_, String>(self.attached()?),
-            Duration::from_secs(30),
-        )?;
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|error| error.to_string())?;
-        let connections = connections::Connections::new()?;
-        let listening = connections.listen(&self.listener, reads.clone())?;
-        self.reads = Some(reads.clone());
-        let mut orphans = OrphanSweep::new(children);
-        let mut child_exited = false;
-        'serve: loop {
-            orphans.run_if_due(std::mem::take(&mut child_exited));
-            self.finish_inputs();
-            reads.announce_when_readable(&self.actor);
-            if !self.installed && disconnected(&startup)? {
-                self.actor.close()?;
-                self.reap_provider_orphans()?;
-                break;
-            }
-            let mut events = vec![libc::pollfd {
-                fd: connections.wakeup(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            if !self.installed {
-                // Hangup is always reported; no other startup event matters.
-                events.push(libc::pollfd {
-                    fd: startup.as_raw_fd(),
-                    events: 0,
-                    revents: 0,
-                });
-            }
-            let exits = orphans.wakeup().map(|fd| {
-                events.push(libc::pollfd {
-                    fd,
+        let served = (|| -> Result<(), String> {
+            let reads = Arc::new(reads::Reads::new(self, &startup)?);
+            send(
+                &startup,
+                &Ok::<_, String>(self.attached()?),
+                Duration::from_secs(30),
+            )?;
+            self.listener
+                .set_nonblocking(true)
+                .map_err(|error| error.to_string())?;
+            let connections = connections::Connections::new()?;
+            let listening = connections.listen(&self.listener, reads.clone())?;
+            self.reads = Some(reads.clone());
+            let mut orphans = OrphanSweep::new(children);
+            let mut child_exited = false;
+            'serve: loop {
+                orphans.run_if_due(std::mem::take(&mut child_exited));
+                self.finish_inputs();
+                reads.announce_when_readable(&self.actor);
+                if !self.installed && disconnected(&startup)? {
+                    self.actor.close()?;
+                    self.reap_provider_orphans()?;
+                    break;
+                }
+                let mut events = vec![libc::pollfd {
+                    fd: connections.wakeup(),
                     events: libc::POLLIN,
                     revents: 0,
+                }];
+                if !self.installed {
+                    // XNU only registers the read filter when a read or hangup
+                    // event is requested; Linux ignores POLLHUP in `events` and
+                    // always reports hangup in `revents`.
+                    events.push(libc::pollfd {
+                        fd: startup.as_raw_fd(),
+                        events: libc::POLLHUP,
+                        revents: 0,
+                    });
+                }
+                let exits = orphans.wakeup().map(|fd| {
+                    events.push(libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    events.len() - 1
                 });
-                events.len() - 1
-            });
-            // Input completion and the Store becoming available have no
-            // wakeup of their own. Poll only when a caller needs either.
-            let mut wait = orphans.until_due();
-            if !self.pending.is_empty() || reads.needs_refresh() {
-                wait = Some(wait.map_or(INPUT_COMPLETION_POLL, |wait| {
-                    wait.min(INPUT_COMPLETION_POLL)
-                }));
-            }
-            let millis = wait.map_or(-1, |wait| {
-                wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32
-            });
-            // SAFETY: `events` stays live and initialized for this finite poll.
-            if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, millis) } < 0
-            {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                // Input completion and the Store becoming available have no
+                // wakeup of their own. Poll only when a caller needs either.
+                let mut wait = orphans.until_due();
+                if !self.pending.is_empty() || reads.needs_refresh() {
+                    wait = Some(wait.map_or(INPUT_COMPLETION_POLL, |wait| {
+                        wait.min(INPUT_COMPLETION_POLL)
+                    }));
                 }
-                return Err(error.to_string());
-            }
-            child_exited = exits.is_some_and(|index| events[index].revents != 0);
-            listening.check()?;
-            while let Some(call) = connections.next() {
-                let _timing = call.timing();
-                // As before each accept: a hung-up uninstalled helper serves
-                // nothing more, so a queued `install` cannot outlive it.
-                if !self.installed && disconnected(&startup)? {
-                    continue 'serve;
+                let millis = wait.map_or(-1, |wait| {
+                    wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32
+                });
+                // SAFETY: `events` stays live and initialized for this finite poll.
+                if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, millis) }
+                    < 0
+                {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.to_string());
                 }
-                self.finish_inputs();
-                if call.method() == "pinned_directory" {
+                child_exited = exits.is_some_and(|index| events[index].revents != 0);
+                listening.check()?;
+                while let Some(call) = connections.next() {
+                    let _timing = call.timing();
+                    // As before each accept: a hung-up uninstalled helper serves
+                    // nothing more, so a queued `install` cannot outlive it.
+                    if !self.installed && disconnected(&startup)? {
+                        continue 'serve;
+                    }
+                    self.finish_inputs();
+                    if call.method() == "pinned_directory" {
+                        let (request, reply) = call.into_parts();
+                        reply.send(connections::Answer::Directory(
+                            self.pinned_launch_directory(&request),
+                        ));
+                        orphans.run();
+                        continue;
+                    }
                     let (request, reply) = call.into_parts();
-                    reply.send(connections::Answer::Directory(
-                        self.pinned_launch_directory(&request),
-                    ));
+                    let close = request.method == "retire";
+                    if request.method == "presentation_binary" {
+                        let response = self.binary_presentation(request).map(Box::new);
+                        reply.send(connections::Answer::Binary(response));
+                        orphans.run();
+                        continue;
+                    }
+                    if request.method == "own_window_binary" {
+                        let response = self.binary_own_window(request).map(Box::new);
+                        reply.send(connections::Answer::OwnWindow(response));
+                        orphans.run();
+                        continue;
+                    }
+                    if request.method == "watch" {
+                        let watch = self.invoke(request).and_then(|_| self.watcher.subscribe());
+                        reply.send(connections::Answer::Watch(watch));
+                        orphans.run();
+                        continue;
+                    }
+                    let revision = self.revision();
+                    let response = self.invoke(request);
+                    if self.revision() != revision {
+                        self.watcher.notify();
+                    }
+                    // Only an explicit retirement after durable semantic ACK exits
+                    // the helper; a lost provider-close reply retains its journal.
+                    let finished = close && response.is_ok();
+                    if finished {
+                        reads.stop();
+                        // Remove the socket and discovery record immediately
+                        // after publishing `.retired` and before waiting on
+                        // reply delivery so a helper killed during teardown
+                        // cannot leave stale discovery behind.
+                        let _ = self.remove_discovery();
+                    }
+                    let delivery = reply.send(connections::Answer::Value(response));
+                    if finished {
+                        delivery.wait();
+                        break 'serve;
+                    }
                     orphans.run();
-                    continue;
                 }
-                let (request, reply) = call.into_parts();
-                let close = request.method == "retire";
-                if request.method == "presentation_binary" {
-                    let response = self.binary_presentation(request).map(Box::new);
-                    reply.send(connections::Answer::Binary(response));
-                    orphans.run();
-                    continue;
-                }
-                if request.method == "watch" {
-                    let watch = self.invoke(request).and_then(|_| self.watcher.subscribe());
-                    reply.send(connections::Answer::Watch(watch));
-                    orphans.run();
-                    continue;
-                }
-                let revision = self.revision();
-                let response = self.invoke(request);
-                if self.revision() != revision {
-                    self.watcher.notify();
-                }
-                // Only an explicit retirement after durable semantic ACK exits
-                // the helper; a lost provider-close reply retains its journal.
-                let finished = close && response.is_ok();
-                if finished {
-                    reads.stop();
-                }
-                let delivery = reply.send(connections::Answer::Value(response));
-                if finished {
-                    // The client hears that retirement succeeded before the
-                    // helper removes its socket and record.
-                    delivery.wait();
-                    break 'serve;
-                }
-                orphans.run();
+                // A queued call can share the wake for an acceptor failure.
+                listening.check()?;
             }
-            // A queued call can share the wake for an acceptor failure.
-            listening.check()?;
+            drop(listening);
+            self.reads = None;
+            Ok(())
+        })();
+        if let Err(error) = served {
+            self.cleanup_after_failure();
+            return Err(error);
         }
-        drop(listening);
-        self.reads = None;
-        if std::fs::symlink_metadata(&self.socket)
-            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.socket_identity)
-        {
-            std::fs::remove_file(&self.socket).map_err(|error| error.to_string())?;
-        }
-        self.identity
-            .record
-            .remove_record(&registry::directory(Kind::Native)?)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        self.remove_discovery()
     }
 }

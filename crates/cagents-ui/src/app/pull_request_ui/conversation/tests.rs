@@ -2,7 +2,7 @@ use super::*;
 use crate::work::{CheckState, PullRequest, PullRequestState, Relation};
 
 #[test]
-fn work_watch_retries_a_temporary_refusal_on_the_daemon_health_delay() {
+fn work_watch_waits_longer_only_after_a_refusal_the_daemon_will_repeat() {
     use crate::{control::ControlError, terminal::ipc::ProtocolErrorCode};
 
     let pending = ControlError::Remote {
@@ -15,15 +15,8 @@ fn work_watch_retries_a_temporary_refusal_on_the_daemon_health_delay() {
         message: "No such conversation".into(),
         retryable: false,
     };
-    let daemon_delay = Duration::from_secs(2);
-    assert_eq!(
-        watch_retry_delay(Some(&pending), daemon_delay),
-        daemon_delay
-    );
-    assert_eq!(
-        watch_retry_delay(Some(&unknown), daemon_delay),
-        Duration::from_secs(30)
-    );
+    assert_eq!(refusal_delay(&pending), None);
+    assert_eq!(refusal_delay(&unknown), Some(Duration::from_secs(30)));
 }
 
 fn repo(owner: &str) -> GitHubRepoKey {

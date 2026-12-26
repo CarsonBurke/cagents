@@ -22,7 +22,11 @@ internal data class SavedChat(val computer: String, val chat: SavedConversation)
 /** Every computer's saved chats as one list: each computer's in the order it gave, and among them the newest first. */
 internal data class SavedChats(
     val chats: List<SavedChat>,
-    /** The computer whose next page the list waits for to go on, as its chats may be newer than any that follow. */
+    /**
+     * The computer whose next page the list waits for to go on, as its chats
+     * may be newer than any that follow. What was listed before its search was
+     * asked again stays listed meanwhile.
+     */
     val waitsFor: String?,
 ) {
     companion object {
@@ -31,9 +35,13 @@ internal data class SavedChats(
             val chats = ArrayList<SavedChat>()
             while (true) {
                 // One whose next page failed says so, and holds nothing up.
-                left.firstOrNull { (_, results, rest) -> rest.isEmpty() && results.more && results.failure == null }
-                    ?.let { (computer) -> return SavedChats(chats, computer) }
-                val (computer, _, rest) = left.filter { it.third.isNotEmpty() }.maxByOrNull { it.third.first().updatedAt } ?: return SavedChats(chats, null)
+                val waiting = left.filter { (_, results, rest) -> rest.isEmpty() && results.more && results.failure == null }
+                val reached = waiting.maxOfOrNull { (_, results) -> results.reached ?: Long.MAX_VALUE }
+                val (computer, _, rest) = left
+                    // A search's best matches come first, so one listed before can follow an older one.
+                    .filter { (_, _, ahead) -> ahead.isNotEmpty() && (reached == null || ahead.any { it.updatedAt >= reached }) }
+                    .maxByOrNull { it.third.first().updatedAt }
+                    ?: return SavedChats(chats, waiting.firstOrNull()?.first)
                 chats += SavedChat(computer, rest.removeFirst())
             }
         }

@@ -8,7 +8,7 @@
 use std::{
     ffi::CString,
     fs,
-    io::Write,
+    io::{Read, Write},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
@@ -104,4 +104,47 @@ fn a_running_helper_mode_is_not_mistaken_for_a_legacy_window() {
         .wait_until(Instant::now() + Duration::from_secs(5))
         .unwrap();
     assert_ne!(name.trim_end(), "cagents-ui");
+}
+
+/// The window draws no Mermaid diagram itself: this mode does, answering with
+/// the size and the SVG document, and nothing else, on standard output.
+#[test]
+fn a_helper_lays_out_a_diagram() {
+    let run = |tone: &str, source: &str| {
+        let mut helper = Helper(
+            Command::new(env!("CARGO_BIN_EXE_cagents-ui"))
+                .args(["--internal-render-diagram", tone])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut input = helper.0.stdin.take().unwrap();
+        input.write_all(source.as_bytes()).unwrap();
+        drop(input);
+        let (mut reply, mut problem) = (Vec::new(), String::new());
+        let mut output = helper.0.stdout.take().unwrap();
+        let mut errors = helper.0.stderr.take().unwrap();
+        output.read_to_end(&mut reply).unwrap();
+        errors.read_to_string(&mut problem).unwrap();
+        let status = helper
+            .wait_until(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        (status.code(), reply, problem)
+    };
+
+    let (status, reply, problem) = run("dark", "flowchart LR\n  A[First] --> B[Second]\n");
+    assert_eq!(status, Some(0), "{problem}");
+    let (width, rest) = reply.split_first_chunk().unwrap();
+    let (height, svg) = rest.split_first_chunk().unwrap();
+    assert!(f32::from_le_bytes(*width) > 0.0);
+    assert!(f32::from_le_bytes(*height) > 0.0);
+    let svg = std::str::from_utf8(svg).unwrap();
+    assert!(svg.starts_with("<svg") && svg.contains("Second"), "{svg}");
+
+    let (status, reply, problem) = run("light", "this is not a diagram");
+    assert_eq!(status, Some(3));
+    assert!(reply.is_empty());
+    assert!(!problem.trim().is_empty());
 }

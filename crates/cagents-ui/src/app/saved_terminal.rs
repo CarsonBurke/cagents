@@ -44,6 +44,16 @@ pub(super) struct Entry {
     socket: Result<Option<PathBuf>, String>,
 }
 
+#[cfg(test)]
+impl Entry {
+    pub(in crate::app) fn allow_user_for_test(&mut self) {
+        self.authority = crate::agent_execution::Authority::default();
+        self.socket = Ok(Some(
+            crate::terminal::ipc::daemon_socket_path().expect("fixture socket address"),
+        ));
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum Directory {
     Available,
@@ -120,9 +130,16 @@ pub(super) fn attachment(
         return Err("The background service did not confirm its identity".into());
     }
     if let Some(hosted) = terminals.iter().find(|entry| entry.session.id == source.id) {
-        let mut expected = source.clone();
-        expected.continuity = hosted.session.continuity.clone();
-        if expected != hosted.session {
+        let same = if source.continuity.live_proof().as_ref() == Some(proof) {
+            // On the daemon that ran it when it was saved, its conversation
+            // and transcript are news the window missed while closed.
+            source.same_terminal(&hosted.session)
+        } else {
+            let mut expected = source.clone();
+            expected.continuity = hosted.session.continuity.clone();
+            expected == hosted.session
+        };
+        if !same {
             return Err("The existing terminal has different saved source evidence".into());
         }
         if !hosted.session.continuity.can_resume_live(proof)
@@ -237,6 +254,18 @@ fn inspect_inventory(
     Ok(None)
 }
 
+/// Checks `path`'s availability for offering a saved-terminal relaunch without
+/// requiring a daemon socket for local terminals.
+pub(super) fn saved_directory_for(path: &Path, socket: Option<&Path>, remote: bool) -> Directory {
+    if !remote {
+        return saved_directory(path, Path::new(""), false);
+    }
+    match socket {
+        Some(socket) => saved_directory(path, socket, true),
+        None => Directory::Unknown,
+    }
+}
+
 /// Whether a saved terminal's directory is still there, asked of the
 /// computer it runs on: a device's daemon, at `socket`, lists it.
 fn saved_directory(path: &Path, socket: &Path, remote: bool) -> Directory {
@@ -327,7 +356,7 @@ fn attach_recovered(
         TerminalStartMode::AttachRecovered { proof, worker, .. } => {
             HostedTerminalHandle::connect_recovered_at(socket, terminal, proof, worker, wake)
         }
-        TerminalStartMode::Spawn(_) => {
+        TerminalStartMode::Spawn(_) | TerminalStartMode::AlreadyClosed => {
             return Err("The existing terminal has uncertain ownership".into());
         }
     }
@@ -480,6 +509,48 @@ impl Cagents {
         true
     }
 
+    /// Presents an already-closed terminal in the dormant saved-terminal view
+    /// with Relaunch offered immediately, preserving its original identity and
+    /// saved transcript without spawning a process.
+    pub(super) fn offer_saved_terminal_relaunch(
+        &mut self,
+        card: CardId,
+        source: &TerminalSession,
+        directory: Directory,
+    ) -> bool {
+        let authority = crate::agent_execution::Authority::from_environment();
+        if self.shared_views.defaults.contains_key(&card)
+            || self.shared_views.attached.contains(&card)
+            || self.durable.pending_terminal_creations.contains(&card)
+            || !matches!(self.cards.get(&card), Some(CardRuntime::Loading))
+        {
+            return false;
+        }
+        let socket = match self.card_endpoint(card) {
+            Ok(endpoint) if authority.token().is_none() => endpoint
+                .existing_socket_path()
+                .map(Some)
+                .map_err(|error| error.to_string()),
+            Err(away) if authority.token().is_none() => Err(away.to_string()),
+            _ => Ok(None),
+        };
+        self.saved_terminals.entries.insert(
+            card,
+            Entry {
+                source: source.clone(),
+                request: uuid::Uuid::new_v4(),
+                disposition: Disposition::Dormant,
+                previous_disposition: None,
+                show_relaunch: true,
+                directory,
+                device_outdated: false,
+                authority,
+                socket,
+            },
+        );
+        true
+    }
+
     pub(super) fn inspect_saved_terminal(&mut self, card: CardId) -> Task<Message> {
         self.inspect_saved_terminal_for(card, false)
     }
@@ -549,6 +620,18 @@ impl Cagents {
         self.start_next_saved_terminal()
     }
 
+    /// Settles a check that ended without an answer, unless a newer one has
+    /// taken its place.
+    fn abandon_saved_check(&mut self, card: CardId, request: uuid::Uuid) {
+        if let Some(entry) = self.saved_terminals.entries.get_mut(&card)
+            && entry.request == request
+        {
+            entry.disposition = Disposition::Unavailable;
+            let terminal = entry.source.id;
+            self.startup_attach_failed(card, terminal, CHANGED_DURING_CHECK.into());
+        }
+    }
+
     /// Many saved panes share one blocking inspection lane; opening a window
     /// must not create a thread and connection storm for its saved recipes.
     pub(super) fn start_next_saved_terminal(&mut self) -> Task<Message> {
@@ -562,8 +645,13 @@ impl Cagents {
             if self
                 .saved_terminal_current(waiting.card)
                 .is_none_or(|entry| entry.request != waiting.request)
-                || self.pane_close_owned(waiting.card)
             {
+                continue;
+            }
+            if self.pane_close_owned(waiting.card) {
+                // Its close may yet be cancelled, and the pane then needs its
+                // Reconnect.
+                self.abandon_saved_check(waiting.card, waiting.request);
                 continue;
             }
             if self.terminal_start_in_flight(waiting.card) {
@@ -655,6 +743,7 @@ impl Cagents {
                             card,
                             daemon_recovery::RecoveredTerminal {
                                 attach_completed: terminal_ended(&session),
+                                already_closed: false,
                                 session,
                                 expected_host: Some(proof.clone()),
                                 recovery_lease: None,
@@ -737,6 +826,7 @@ impl Cagents {
                         card,
                         daemon_recovery::RecoveredTerminal {
                             attach_completed: terminal_ended(&session),
+                            already_closed: false,
                             session,
                             expected_host: Some(proof.clone()),
                             recovery_lease: None,
@@ -857,8 +947,7 @@ impl Cagents {
                         "State: {state}\nTerminal: {}\nSaved directory: {path}\nThe saved command was not restarted.",
                         source.id
                     );
-                    chat_ui::invalidate_copy_intent();
-                    iced::clipboard::write(text).map(cosmic::Action::App)
+                    chat_ui::copy_saying(text, "Copied details")
                 }
                 Command::Folder => self.dispatch(Message::OpenRepository),
                 Command::NewTerminal if !self.refuse_workspace_write() => {
@@ -888,12 +977,7 @@ impl Cagents {
             // An attachment is only a subscription; dropping a stale handle
             // must never shut down the terminal it observed.
             drop(result);
-            if let Some(entry) = self.saved_terminals.entries.get_mut(&card)
-                && entry.request == request
-            {
-                entry.disposition = Disposition::Unavailable;
-                self.startup_attach_failed(card, source.id, CHANGED_DURING_CHECK.into());
-            }
+            self.abandon_saved_check(card, request);
             return self.finish_terminal_start(card);
         }
         match result {
@@ -1054,8 +1138,10 @@ impl Cagents {
             let plan = relaunch_plan;
             let sign_in = crate::account::login::is_sign_in(&entry.source.launch);
             let install = crate::account::install::installs(&entry.source.launch).is_some();
+            let clone = crate::clone_recipe::folder(&entry.source.launch).is_some();
             let label = match plan {
                 _ if install => super::terminal_end_ui::TerminalRelaunch::InstallAgain.label(),
+                _ if clone => super::terminal_end_ui::TerminalRelaunch::CloneAgain.label(),
                 _ if sign_in => super::terminal_end_ui::TerminalRelaunch::SignInAgain.label(),
                 Ok(super::Relaunch::Resume) => "Resume chat",
                 Ok(super::Relaunch::Picker(_)) => "Choose chat",
@@ -1063,7 +1149,7 @@ impl Cagents {
             };
             let relaunch = crate::ui_controls::button::secondary(label)
                 .id(control_id("relaunch"))
-                .name(if sign_in || install {
+                .name(if sign_in || install || clone {
                     label
                 } else {
                     "Explicitly relaunch the saved terminal"

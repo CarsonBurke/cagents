@@ -130,6 +130,7 @@ fn tab_button<'a, Message: Clone + 'a>(
         .class(view_tab_style(selected))
         .name(name.clone())
         .selected(selected)
+        .current(selected)
         .padding([0.0, if compact { space::S } else { space::M }])
         .height(view_tab_height(compact))
         .on_press_maybe(if selected && !returns { None } else { on_press });
@@ -189,6 +190,7 @@ fn pill_tab<'a, Message: Clone + 'a>(tab: ViewTab<'a, Message>) -> Element<'a, M
         .class(tab_style(selected, PILL_TAB_HEIGHT / 2.0))
         .name(name.clone())
         .selected(selected)
+        .current(selected)
         .padding([0.0, space::S])
         .height(PILL_TAB_HEIGHT)
         .on_press_maybe(if selected { None } else { on_press });
@@ -221,33 +223,35 @@ fn view_tab_style(selected: bool) -> cosmic::theme::Button {
 
 /// [`view_tab_style`] at a given corner radius; a pill rounds fully.
 fn tab_style(selected: bool, radius: f32) -> cosmic::theme::Button {
-    let appearance = move |focused: bool, theme: &cosmic::Theme| widget::button::Style {
-        background: selected.then(|| iced::Background::Color(selected_fill(theme))),
-        text_color: Some(if selected {
-            theme.current_container().component.on.into()
-        } else {
-            design::muted_color(theme)
-        }),
-        border_width: if focused { design::BORDER_WIDTH } else { 0.0 },
-        border_color: if focused {
-            design::accent_color(theme)
-        } else {
-            iced::Color::TRANSPARENT
-        },
-        border_radius: radius.into(),
-        ..design::button_style()
+    let appearance = move |focused: bool, theme: &cosmic::Theme| {
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        super::focus_ring_within(
+            widget::button::Style {
+                background: selected.then(|| iced::Background::Color(selected_fill(theme))),
+                text_color: Some(if selected || keyboard_focused {
+                    theme.current_container().component.on.into()
+                } else {
+                    design::muted_color(theme)
+                }),
+                border_radius: radius.into(),
+                ..design::button_style()
+            },
+            focused,
+            theme,
+        )
     };
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
         disabled: Box::new(move |theme| appearance(false, theme)),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(if selected {
-                selected_fill(theme)
-            } else {
-                hover_fill(theme)
-            })),
-            text_color: Some(theme.current_container().component.on.into()),
-            ..appearance(focused, theme)
+        hovered: Box::new(move |focused, theme| {
+            let base = appearance(focused, theme);
+            widget::button::Style {
+                background: base
+                    .background
+                    .or_else(|| Some(iced::Background::Color(hover_fill(theme)))),
+                text_color: Some(theme.current_container().component.on.into()),
+                ..base
+            }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(pressed_fill(theme))),
@@ -305,9 +309,50 @@ mod tests {
     }
 
     #[test]
+    fn the_current_tab_says_it_is_selected() {
+        use cosmic::iced::Size;
+        use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+        let tabs = || {
+            ["Commits", "Files"]
+                .into_iter()
+                .map(|label| ViewTab {
+                    label: label.into(),
+                    description: label.into(),
+                    count: None,
+                    selected: label == "Files",
+                    id: None,
+                    on_press: Some(()),
+                })
+                .collect::<Vec<_>>()
+        };
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for mut row in [view_tabs(tabs(), false), pill_tabs(tabs())] {
+            let mut tree = Tree::new(row.as_widget());
+            let node = row.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(600.0, 100.0)),
+            );
+            let nodes =
+                row.as_widget()
+                    .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+            let selected: Vec<_> = nodes
+                .root()
+                .iter()
+                .chain(nodes.children())
+                .map(|node| node.node())
+                .filter(|node| node.is_selected() == Some(true))
+                .filter_map(|node| node.label())
+                .collect();
+            assert_eq!(selected, ["Files"]);
+        }
+    }
+
+    #[test]
     fn only_the_selected_tab_draws_the_selected_fill() {
         for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
             let selected_fill = Some(iced::Background::Color(selected_fill(&theme)));
+            let focus_fill = Some(iced::Background::Color(design::focus_fill(&theme)));
             for selected in [false, true] {
                 let cosmic::theme::Button::Custom {
                     active, hovered, ..
@@ -315,15 +360,26 @@ mod tests {
                 else {
                     panic!("a custom style");
                 };
-                let expected = if selected { selected_fill } else { None };
                 let focused = active(true, &theme);
-                assert_eq!(focused.background, expected, "focus is not selection");
-                // Inside the tab, where the clipping row cannot cut it.
-                assert!(focused.border_width > 0.0, "focus rings the tab");
                 assert_eq!(focused.outline_width, 0.0);
                 assert_eq!(active(false, &theme).border_width, 0.0);
+                if selected {
+                    assert_eq!(focused.background, selected_fill);
+                    assert!(
+                        focused.border_width > 0.0,
+                        "selected focused tab gets neutral edge"
+                    );
+                    assert_eq!(focused.border_color, design::focus_edge(&theme));
+                } else {
+                    assert_eq!(
+                        focused.background, focus_fill,
+                        "focus fill is distinct from selection"
+                    );
+                    assert_eq!(focused.border_width, 0.0);
+                }
                 let hover = hovered(false, &theme).background;
                 assert!(hover.is_some());
+                assert_ne!(hover, focus_fill);
                 assert_eq!(
                     hover == selected_fill,
                     selected,

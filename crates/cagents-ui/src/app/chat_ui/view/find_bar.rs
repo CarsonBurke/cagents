@@ -1,21 +1,39 @@
-//! Find's bar above the transcript: the text, which match the reader is at
-//! of how many, and, where a search leaves something out, a line saying so.
+//! Find's bar above the transcript: the text, which match the reader is at in
+//! a message and which message that is, of how many, and, where a search
+//! leaves something out, a line saying so.
 //! The matches are listed under it, newest first, so that down is always to
 //! an older one.
 use super::*;
-use find_navigation::whole::{Held, Missing};
+use find_navigation::{
+    Place, Spoken,
+    whole::{Held, Missing},
+};
+
+/// Below this width of the pane the bar gives the count in figures only.
+const ROOMY: f32 = 560.0;
+
+/// Minimum width of a non-empty match count in roomy panes so the input right
+/// border and inline Clear button stay anchored across `"Searching…"`,
+/// `"No matches"`, and typical `"1 of 4 in message 1 of 2"` counts without
+/// clipping longer counts.
+const ROOMY_COUNT_FLOOR: f32 = 152.0;
 
 impl Runtime {
-    pub(super) fn find_bar(&self) -> Option<Element<'_, Message>> {
-        let query = self.find.as_ref()?;
+    pub(super) fn find_bar(&self, width: f32) -> Option<Element<'_, Message>> {
+        let query = self.find_input_text()?;
         let target = self.target;
         // Enter and Escape are answered by the field that holds the keyboard,
         // however it got there: a click, Ctrl+F or the Previous and Next
         // buttons handing it back.
         let mut field = crate::ui_controls::field::search("Find in chat", query)
             .id(card_control_id(target.card, "chat-find"))
-            .on_input(move |query| action(Action::Find(target, query)))
+            .on_input(move |query| action(Action::FindInput(target, query)))
             .width(Length::Fill);
+        if !query.is_empty() {
+            field = field.trailing_icon(crate::ui_controls::field::clear(action(
+                Action::FindInput(target, String::new()),
+            )));
+        }
         if self.find_list().is_some() {
             field = field.combobox(find_list::list_id(target.card), self.find_active_row());
         }
@@ -40,45 +58,67 @@ impl Runtime {
                 _ => return None,
             }))
         });
-        let count = self.find_count();
-        // Wide enough for most counts, so the buttons stay put as it changes.
-        let width = design::caption_width_bound("000 of 000").max(if count.is_empty() {
-            0.0
-        } else {
-            design::caption_width_bound(&count)
-        });
-        let count = crate::interaction::tooltip(
-            design::caption(count)
-                .width(Length::Fixed(width))
-                .align_x(Alignment::End),
-            match self.find_navigation.whole.apart() {
-                (_, 0) => "Messages that contain this text".to_owned(),
-                (said, steps) => {
-                    format!("{said} in messages, {steps} in commands and their output")
-                }
-            },
-        );
-        let bar = widget::row::with_children(vec![
-            field,
-            count,
-            small_icon(
-                Icon::ChevronUp,
-                crate::interaction::find_tips::newer(),
-                Action::FindNext(target, true),
-            ),
-            small_icon(
+        let roomy = width >= ROOMY;
+        let count = self.find_counted(roomy);
+        let whole = &self.find_navigation.whole;
+        let has_matches = self.find_error().is_none()
+            && (whole.len() > 0
+                || whole.count().is_some_and(|(_, len)| len > 0)
+                || whole.more().is_some());
+        let mut bar_cells = vec![field];
+        if !count.is_empty() {
+            let label = crate::interaction::tooltip(
+                design::caption(count)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .align_x(Alignment::End),
+                self.find_count_tip(),
+            );
+            let count_cell: Element<'_, Message> = if roomy {
+                // `Length::Shrink` keeps `size_hint().is_void()` false so
+                // `Column::push` retains the strut while resolving it to
+                // `(ROOMY_COUNT_FLOOR, 0.0)` — giving a true min-width without
+                // clipping longer counts and keeping Clear anchored while typing.
+                widget::column::with_children(vec![
+                    widget::Space::new()
+                        .width(ROOMY_COUNT_FLOOR)
+                        .height(Length::Shrink)
+                        .into(),
+                    label,
+                ])
+                .align_x(Alignment::End)
+                .into()
+            } else {
+                label
+            };
+            bar_cells.push(
+                widget::container(count_cell)
+                    .padding(iced::Padding::ZERO.left(step::GAP_S))
+                    .into(),
+            );
+        }
+        bar_cells.extend([
+            crate::ui_controls::icon_button(Icon::ChevronUp, crate::interaction::find_tips::up())
+                .dense()
+                .on_press_maybe(has_matches.then(|| action(Action::FindNext(target, true))))
+                .into(),
+            crate::ui_controls::icon_button(
                 Icon::ChevronDown,
-                crate::interaction::find_tips::older(),
-                Action::FindNext(target, false),
-            ),
-            small_icon(
+                crate::interaction::find_tips::down(),
+            )
+            .dense()
+            .on_press_maybe(has_matches.then(|| action(Action::FindNext(target, false))))
+            .into(),
+            crate::ui_controls::icon_button(
                 Icon::Close,
                 crate::interaction::find_tips::close_here(),
-                Action::CloseFind(target),
-            ),
-        ])
-        .align_y(Alignment::Center)
-        .spacing(step::GAP_S);
+            )
+            .dense()
+            .on_press(action(Action::CloseFind(target)))
+            .into(),
+        ]);
+        let bar = widget::row::with_children(bar_cells)
+            .align_y(Alignment::Center)
+            .spacing(step::GAP_XS);
         let Some((says, offers)) = self.find_note() else {
             return Some(bar.into());
         };
@@ -98,20 +138,122 @@ impl Runtime {
         )
     }
 
-    /// Which match the reader is at, of how many in the whole conversation.
+    /// Which match the reader is at in a message or step that holds several, and
+    /// which of those that hold the text it is, of how many in the whole
+    /// conversation.
+    #[cfg(test)]
     pub(in crate::app::chat_ui) fn find_count(&self) -> String {
+        self.find_counted(true)
+    }
+    /// The same, in figures only where the pane isn't `roomy`.
+    pub(in crate::app::chat_ui) fn find_counted(&self, roomy: bool) -> String {
+        if self.find_navigation.draft.is_some() {
+            return "Searching…".to_owned();
+        }
         let whole = &self.find_navigation.whole;
         if self.find.as_ref().is_none_or(|query| query.is_empty()) || self.find_error().is_some() {
             return String::new();
         }
-        match whole.count() {
-            None => "Searching…".to_owned(),
-            Some((_, 0)) if whole.more().is_some() => "No messages".to_owned(),
-            Some((_, 0)) => "No matches".to_owned(),
-            Some((Some(rank), len)) => format!("{rank} of {len}"),
-            Some((None, 1)) => "1 match".to_owned(),
-            Some((None, len)) => format!("{len} matches"),
+        // Commands and steps are no messages.
+        let row = if whole.apart().1 > 0 && whole.more().is_none() {
+            "result"
+        } else {
+            "message"
+        };
+        let (rank, len) = match whole.count() {
+            None => return "Searching…".to_owned(),
+            Some((_, 0)) if whole.more().is_some() => return "0 in messages".to_owned(),
+            Some((_, 0)) => return "No matches".to_owned(),
+            Some((None, 1)) => return format!("1 {row}"),
+            Some((None, len)) => return format!("{len} {row}s"),
+            Some((Some(rank), len)) => (rank, len),
+        };
+        match (self.find_here(), roomy) {
+            (Some((at, of)), true) => format!("{at} of {of} in {row} {rank} of {len}"),
+            (Some((at, of)), false) => format!("{at}/{of} · {rank}/{len}"),
+            (None, true) => format!("{row} {rank} of {len}"),
+            (None, false) => format!("{rank}/{len}"),
         }
+    }
+    /// The count in full, as its tooltip says it.
+    pub(in crate::app::chat_ui) fn find_count_tip(&self) -> String {
+        if self.find_navigation.draft.is_some() {
+            return "Messages that contain this text".to_owned();
+        }
+        let whole = &self.find_navigation.whole;
+        let (said, steps) = whole.apart();
+        if whole.count().is_none() || said + steps == 0 {
+            return "Messages that contain this text".to_owned();
+        }
+        let counted = |count: usize, one: &str| match count {
+            1 => format!("1 {one}"),
+            _ => format!("{count} {one}s"),
+        };
+        let held = match (said, steps) {
+            (said, 0) => counted(said, "message"),
+            (0, steps) => counted(steps, "step"),
+            _ => format!(
+                "{} and {}",
+                counted(said, "message"),
+                counted(steps, "step")
+            ),
+        };
+        let held = if said + steps == 1 {
+            format!("{held} contains this text.")
+        } else {
+            format!("{held} contain this text, newest first.")
+        };
+        let Some((at, of)) = self.find_here() else {
+            return held;
+        };
+        let of = (of.strip_suffix('+')).map_or_else(|| of.clone(), |of| format!("{of} or more"));
+        let row = if whole.current().is_none_or(|hit| hit.said()) {
+            "message"
+        } else {
+            "step"
+        };
+        format!("Match {at} of {of} in this {row}. {held}")
+    }
+
+    /// What is said of the search once it has come to something: the count,
+    /// and what it leaves out or why it failed. Nothing of a search that goes
+    /// on, which each letter typed starts anew.
+    pub(in crate::app::chat_ui) fn find_said(&self) -> Option<String> {
+        let mut spoken = self.find_navigation.spoken.borrow_mut();
+        if self.find_navigation.draft.is_some() {
+            return None;
+        }
+        let Some(query) = self.find.as_deref().filter(|query| !query.is_empty()) else {
+            *spoken = None;
+            return None;
+        };
+        spoken.take_if(|spoken| spoken.query != query);
+        let whole = &self.find_navigation.whole;
+        if self.find_error().is_some() || (whole.settled() && !whole.awaits_first()) {
+            let at = Place {
+                item: whole.current().map(|hit| hit.item.clone()),
+                here: self.find_here().map(|(at, _)| at),
+                found: whole.len() > 0,
+                note: self.find_note().map(|(says, _)| says),
+            };
+            if let Some(spoken) = spoken.as_mut().filter(|spoken| !spoken.at.left_for(&at)) {
+                spoken.at.here = at.here.or(spoken.at.here);
+            } else {
+                let count = Some(self.find_counted(true)).filter(|count| !count.is_empty());
+                let words = match (count, &at.note) {
+                    (Some(count), Some(note)) => format!("{count}. {note}"),
+                    (Some(count), None) => count,
+                    (None, Some(note)) => note.clone(),
+                    (None, None) => return None,
+                };
+                *spoken = Some(Spoken {
+                    query: query.to_owned(),
+                    at,
+                    words,
+                });
+            }
+        }
+        spoken.as_ref().map(|spoken| spoken.words.clone())
     }
 
     /// What the search leaves out, or where a match that is not drawn is, and
@@ -209,5 +351,152 @@ impl Runtime {
             Some(source) => Action::CopyStep(self.target, row, CopyPart::Output, source),
             None => Action::Copy(self.target, row, CopyPart::Output),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::chat_ui::test_support::{PlacedTexts, laid_out, mounted_chat, operated, said};
+
+    struct FieldBounds {
+        id: widget::Id,
+        bounds: Option<iced::Rectangle>,
+    }
+
+    impl iced::advanced::widget::Operation for FieldBounds {
+        fn traverse(
+            &mut self,
+            operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation),
+        ) {
+            operate(self);
+        }
+
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn iced::advanced::widget::operation::Focusable,
+        ) {
+            if id == Some(&self.id) {
+                self.bounds = Some(bounds);
+            }
+        }
+    }
+
+    #[test]
+    fn roomy_find_bar_omits_empty_gap_anchors_clear_and_pads_count() {
+        let items = [
+            said("m1", chat::Role::User, "Check refresh token"),
+            said(
+                "m2",
+                chat::Role::Assistant,
+                "Single-flight refresh lock handles refresh cleanly.",
+            ),
+        ];
+        let (mut app, target, _handle) = mounted_chat(&items);
+        drop(app.open_find(target));
+        let renderer = crate::app::tests::headless_renderer();
+        let width = 720.0;
+        let size = iced::Size::new(width, 80.0);
+        let field_id = card_control_id(target.card, "chat-find");
+
+        let measure = |app: &Cagents| {
+            let runtime = app.chat_runtime(target).unwrap();
+            let mut bar = runtime.find_bar(width).expect("find bar open");
+            let (mut tree, node) = laid_out(&mut bar, &renderer, size);
+            let field = operated(
+                &mut bar,
+                &mut tree,
+                &node,
+                &renderer,
+                FieldBounds {
+                    id: field_id.clone(),
+                    bounds: None,
+                },
+            )
+            .bounds
+            .expect("find field bounds");
+            let placed = operated(
+                &mut bar,
+                &mut tree,
+                &node,
+                &renderer,
+                PlacedTexts::default(),
+            )
+            .0;
+            (field, placed)
+        };
+
+        // 1. Empty Find bar omits the count cell and fills the bar cleanly.
+        let (empty_field, _) = measure(&app);
+
+        // 2. Searching state.
+        app.chat_runtime_mut(target).unwrap().find_navigation.draft = Some("ref".into());
+        let (searching_field, searching_texts) = measure(&app);
+        let searching_bounds = searching_texts
+            .iter()
+            .find_map(|(t, b)| (t == "Searching…").then_some(*b))
+            .expect("Searching… count visible");
+        app.chat_runtime_mut(target).unwrap().find_navigation.draft = None;
+
+        // 3. Matched state (e.g. "message 1 of 2" / "1 of 2 in message 1 of 2").
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "refresh".into(),
+        ));
+        let (matched_field, matched_texts) = measure(&app);
+        let count_text = app.chat_runtime(target).unwrap().find_counted(true);
+        assert!(!count_text.is_empty(), "matched search must display count");
+        let matched_bounds = matched_texts
+            .iter()
+            .find_map(|(t, b)| (t == &count_text).then_some(*b))
+            .expect("matched count visible");
+
+        // 4. Zero-match state ("No matches").
+        drop(find_navigation::find_for_test(
+            &mut app,
+            target,
+            "nonexistent_xyz".into(),
+        ));
+        let (none_field, none_texts) = measure(&app);
+        let none_bounds = none_texts
+            .iter()
+            .find_map(|(t, b)| (t == "No matches").then_some(*b))
+            .expect("No matches count visible");
+
+        // Empty field reclaims the count slot + padding.
+        assert!(
+            empty_field.width >= matched_field.width + ROOMY_COUNT_FLOOR,
+            "empty field ({}) must reclaim the count slot from matched ({})",
+            empty_field.width,
+            matched_field.width
+        );
+        // Field width (and thus inline Clear button) stays anchored across
+        // Searching…, matched, and No matches.
+        assert!(
+            (searching_field.width - matched_field.width).abs() < 0.5
+                && (matched_field.width - none_field.width).abs() < 0.5,
+            "roomy field width must stay anchored across counts: searching={}, matched={}, none={}",
+            searching_field.width,
+            matched_field.width,
+            none_field.width
+        );
+        // Every non-empty count keeps >= GAP_XS + GAP_S clearance from the
+        // input's right border.
+        let min_gap = step::GAP_XS + step::GAP_S - 0.5;
+        assert!(
+            searching_bounds.x - (searching_field.x + searching_field.width) >= min_gap,
+            "Searching… too close to input border"
+        );
+        assert!(
+            matched_bounds.x - (matched_field.x + matched_field.width) >= min_gap,
+            "matched count too close to input border"
+        );
+        assert!(
+            none_bounds.x - (none_field.x + none_field.width) >= min_gap,
+            "No matches too close to input border"
+        );
     }
 }

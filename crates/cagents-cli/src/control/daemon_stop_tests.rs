@@ -68,7 +68,7 @@ fn shutdown_peer() {
         &ServerEnvelope {
             version: PROTOCOL_VERSION,
             request_id: Some(stop.request_id),
-            proof,
+            proof: proof.clone(),
             message: ServerMessage::Response {
                 response: ServerResponse::ShutdownOutcome(outcome),
             },
@@ -77,6 +77,49 @@ fn shutdown_peer() {
     .unwrap();
     drop(stream);
     fs::write(root.join("accepted"), b"").unwrap();
+    if let Ok(waiting) = fs::read_to_string(root.join("waiting")) {
+        use cagents::terminal::ipc::{
+            capabilities::{Capabilities, Capability},
+            named::{DaemonShutdownWaitingReply, NamedEnvelope},
+        };
+        let (mut status_stream, _) = cagents::descriptor::accept(&listener).unwrap();
+        status_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let hello: ClientEnvelope = read_frame(&mut status_stream).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        let connected = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(hello.request_id),
+            proof: proof.clone(),
+            message: ServerMessage::Response {
+                response: ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            },
+        };
+        write_frame(
+            &mut status_stream,
+            &Capabilities::only(Capability::DaemonShutdownWaiting).with_frame(&connected),
+        )
+        .unwrap();
+        let (marker, probe): (u8, NamedEnvelope) = read_frame(&mut status_stream).unwrap().unwrap();
+        assert_eq!(marker, 0);
+        assert_eq!(probe.capability(), Some(Capability::DaemonShutdownWaiting));
+        let reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            probe.request_id,
+            proof,
+            Capability::DaemonShutdownWaiting,
+            DaemonShutdownWaitingReply {
+                waiting: Some(waiting),
+            },
+        )
+        .unwrap();
+        write_frame(&mut status_stream, &reply.wire()).unwrap();
+        drop(status_stream);
+    }
     let mut commands = io::stdin().lock().lines();
     assert_eq!(commands.next().unwrap().unwrap(), "close-listener");
     drop(listener);
@@ -103,9 +146,20 @@ struct Peer {
 
 impl Peer {
     fn start(reject: bool) -> Self {
+        Self::start_with(reject, None)
+    }
+
+    fn start_waiting(waiting: &str) -> Self {
+        Self::start_with(false, Some(waiting))
+    }
+
+    fn start_with(reject: bool, waiting: Option<&str>) -> Self {
         let root = tempfile::tempdir().unwrap();
         if reject {
             fs::write(root.path().join("reject"), b"").unwrap();
+        }
+        if let Some(waiting) = waiting {
+            fs::write(root.path().join("waiting"), waiting).unwrap();
         }
         let child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", PEER_TEST, "--nocapture"])
@@ -223,6 +277,7 @@ fn stop_timeout_reports_accepted_shutdown_without_claiming_completion() {
     .err()
     .unwrap();
     assert_eq!(error.kind, "shutdown_timeout");
+    assert_eq!(error_exit_code(&error), ExitCode::from(3));
     assert_eq!(error.details.as_ref().unwrap()["outcome"], "accepted");
     assert_eq!(error.details.as_ref().unwrap()["stopped"], false);
     assert!(error.message.contains("may still be draining"));
@@ -287,4 +342,39 @@ fn pin_failure_still_requests_shutdown_without_claiming_completion() {
         }
         assert!(peer.child.try_wait().unwrap().is_none());
     }
+}
+
+#[test]
+fn stop_reports_what_daemon_is_waiting_for_within_report_delay() {
+    let waiting = "pending Claude helper 00000000-0000-0000-0000-000000000001 to exit";
+    let peer = Peer::start_waiting(waiting);
+    let error = stop_daemon_at_with_report_delay(
+        &peer.socket(),
+        true,
+        None,
+        None,
+        false,
+        Duration::from_millis(300),
+        Duration::from_millis(40),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(error.kind, "shutdown_timeout");
+    assert!(error.message.contains(waiting), "{}", error.message);
+    assert_eq!(
+        error.details.as_ref().unwrap()["waiting_for"],
+        json!(waiting)
+    );
+}
+
+#[test]
+fn stop_wait_notice_is_suppressed_under_json_even_on_a_terminal() {
+    let timeout = Duration::from_secs(30);
+    assert_eq!(stop_wait_notice(false, true, timeout), None);
+    assert_eq!(stop_wait_notice(false, false, timeout), None);
+    assert_eq!(stop_wait_notice(true, false, timeout), None);
+    assert_eq!(
+        stop_wait_notice(true, true, timeout).as_deref(),
+        Some("Shutdown accepted; waiting up to 30 seconds for the background service to exit…")
+    );
 }

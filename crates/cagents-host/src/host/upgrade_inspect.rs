@@ -1641,14 +1641,19 @@ fn darwin_codex_writer(
             else {
                 return Ok(None);
             };
-            darwin_writer_matches(program.executable, &program.arguments, marker, conversation).map(
-                |matches| {
-                    matches.then_some(crate::daemon::holder_registry::Process {
-                        pid: program.pid,
-                        start: program.start,
-                    })
-                },
+            darwin_writer_matches(
+                program.executable,
+                &program.arguments,
+                program.rewritten,
+                marker,
+                conversation,
             )
+            .map(|matches| {
+                matches.then_some(crate::daemon::holder_registry::Process {
+                    pid: program.pid,
+                    start: program.start,
+                })
+            })
         });
         match observation {
             Ok(Some(owner)) => return Ok((Some(owner), None)),
@@ -1695,6 +1700,7 @@ fn observe_darwin_codex_process(
 fn darwin_writer_matches(
     executable: io::Result<PathBuf>,
     argv: &[u8],
+    rewritten: bool,
     marker: &[u8],
     conversation: Option<&str>,
 ) -> io::Result<bool> {
@@ -1702,10 +1708,17 @@ fn darwin_writer_matches(
         return Err(io::Error::other(CODEX_PROCESS_STARTING));
     }
     // Arguments can exclude this conversation even if proc_pidpath failed.
-    // Arguments that do name it still need a verified Codex executable.
+    // Arguments that do name it still need a verified Codex executable, and
+    // arguments the process wrote over exclude nothing. An interpreter that
+    // did so is not Codex: its launcher script keeps its arguments, and npm
+    // and many development servers don't.
     match executable {
-        Ok(path) => Ok(codex_writer_arguments(&path, argv, marker, conversation)),
-        Err(error) if codex_writer_target(argv, marker, conversation) => Err(error),
+        Ok(path) if codex_writer_arguments(&path, argv, marker, conversation) => Ok(true),
+        Ok(path) if rewritten && named_codex_writer(path.file_name().unwrap_or_default()) => {
+            Err(io::Error::other("it wrote over its arguments"))
+        }
+        Ok(_) => Ok(false),
+        Err(error) if rewritten || codex_writer_target(argv, marker, conversation) => Err(error),
         Err(_) => Ok(false),
     }
 }
@@ -1756,7 +1769,7 @@ impl CodexProcessJudge<'_> {
     ) -> Result<Judgement, String> {
         // The effective user, not the owner of `/proc/<pid>`, which becomes
         // root for a process that made itself non-dumpable.
-        let status = match std::fs::read_to_string(path.join("status")) {
+        let status = match crate::process::stat::read_lossy(path.join("status")) {
             Ok(status) => status,
             Err(error) if inaccessible_process(&error) => return Ok(Judgement::Unrelated),
             Err(error) => return Err(format!("Cannot inspect process status: {error}")),
@@ -1932,7 +1945,7 @@ fn processes_serving_listener(
             continue;
         };
         let path = entry.path();
-        let status = match std::fs::read_to_string(path.join("status")) {
+        let status = match crate::process::stat::read_lossy(path.join("status")) {
             Ok(status) => status,
             Err(error) if inaccessible_process(&error) => continue,
             Err(error) => return Err(format!("Cannot inspect process status: {error}")),
@@ -2216,15 +2229,14 @@ fn threads(process: &Path) -> Result<Threads, String> {
 /// whole says it can.
 fn thread_ended(thread: &Path) -> Result<bool, String> {
     let unreadable = |error: io::Error| format!("Cannot inspect process exit state: {error}");
-    let stat = match std::fs::read_to_string(thread.join("stat")) {
+    let stat = match std::fs::read(thread.join("stat")) {
         Ok(stat) => stat,
         Err(error) if inaccessible_process(&error) => return Ok(true),
         Err(error) => return Err(unreadable(error)),
     };
     // Fields after the command name begin at state (3); flags is field 9.
-    let fields = stat
-        .rsplit_once(')')
-        .map(|(_, fields)| fields.split_whitespace().collect::<Vec<_>>())
+    let fields = crate::model::agent_recovery::process_stat_fields(&stat)
+        .map(Iterator::collect::<Vec<_>>)
         .unwrap_or_default();
     let Some(flags) = fields.get(6).and_then(|flags| flags.parse::<u64>().ok()) else {
         return Ok(false);
@@ -2232,7 +2244,7 @@ fn thread_ended(thread: &Path) -> Result<bool, String> {
     if matches!(fields[0], "Z" | "X") || flags & PF_EXITING != 0 {
         return Ok(true);
     }
-    let status = match std::fs::read_to_string(thread.join("status")) {
+    let status = match crate::process::stat::read_lossy(thread.join("status")) {
         Ok(status) => status,
         Err(error) if inaccessible_process(&error) => return Ok(true),
         Err(error) => return Err(unreadable(error)),
@@ -2286,7 +2298,19 @@ fn read_retired_owners(path: &Path) -> Result<Vec<RetirementEvidence>, String> {
         let actor: String = row.get(0).map_err(|error| error.to_string())?;
         let ownership: String = row.get(1).map_err(|error| error.to_string())?;
         let ownership: crate::host::model::NativeActorOwnership =
-            serde_json::from_str(&ownership).map_err(|error| error.to_string())?;
+            match serde_json::from_str(&ownership) {
+                Ok(ownership) => ownership,
+                Err(error) => {
+                    let (_, owner) = crate::host::model::unknown_providers_owner(&ownership)
+                        .ok_or_else(|| error.to_string())?;
+                    retired.push(RetirementEvidence {
+                        owner,
+                        installed: false,
+                        confirmed_session: None,
+                    });
+                    continue;
+                }
+            };
         let receipt = row
             .get_ref(2)
             .ok()
@@ -2332,10 +2356,14 @@ fn read_census(path: &Path) -> Result<Census, String> {
         if index >= MAX_CENSUS_ROWS {
             return Err("The retained actor census exceeds its inspection bound".into());
         }
-        let ownership: crate::host::model::NativeActorOwnership =
-            serde_json::from_str(&row.map_err(|error| error.to_string())?)
-                .map_err(|error| error.to_string())?;
-        census.push((ownership.source().id, ownership.owner().clone()));
+        let encoded = row.map_err(|error| error.to_string())?;
+        census.push(
+            match serde_json::from_str::<crate::host::model::NativeActorOwnership>(&encoded) {
+                Ok(ownership) => (ownership.source().id, ownership.owner().clone()),
+                Err(error) => crate::host::model::unknown_providers_owner(&encoded)
+                    .ok_or_else(|| error.to_string())?,
+            },
+        );
     }
     Ok(census)
 }

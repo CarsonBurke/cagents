@@ -6,8 +6,8 @@
 pub(super) use cagents::control::grammar::DEFAULT_ROWS;
 use cagents::control::grammar::JSON_PAGE;
 
-/// The columns a line takes when standard output is not a terminal, as when
-/// an agent reads it.
+/// The columns a line takes when standard output is not a terminal and
+/// `$COLUMNS` is unset, as when an agent reads it.
 pub(super) const LINE_WIDTH: usize = 120;
 
 /// The narrowest and widest a terminal's width is taken to be: narrower, a
@@ -16,11 +16,26 @@ pub(super) const LINE_WIDTH: usize = 120;
 const TERMINAL_WIDTHS: std::ops::RangeInclusive<usize> = 60..=240;
 
 /// The columns a listing's line may take: the terminal's width when standard
-/// output is one, and otherwise [`LINE_WIDTH`].
+/// output is one, otherwise `$COLUMNS` when set to a positive integer, and
+/// otherwise [`LINE_WIDTH`]. Detected widths are clamped to
+/// [`TERMINAL_WIDTHS`].
 pub(super) fn line_width() -> usize {
-    terminal_columns().map_or(LINE_WIDTH, |columns| {
-        columns.clamp(*TERMINAL_WIDTHS.start(), *TERMINAL_WIDTHS.end())
-    })
+    line_width_from(terminal_columns(), std::env::var("COLUMNS").ok().as_deref())
+}
+
+fn line_width_from(terminal: Option<usize>, env_columns: Option<&str>) -> usize {
+    terminal
+        .or_else(|| env_columns.and_then(parse_columns))
+        .map_or(LINE_WIDTH, |columns| {
+            columns.clamp(*TERMINAL_WIDTHS.start(), *TERMINAL_WIDTHS.end())
+        })
+}
+
+fn parse_columns(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&columns| columns > 0)
 }
 
 #[cfg(unix)]
@@ -107,8 +122,24 @@ pub(super) fn fitted_table<const N: usize>(
     width: usize,
     empty: &str,
 ) -> String {
-    use unicode_width::UnicodeWidthStr;
     let kept = super::format::columns_in_use(&rows);
+    fitted_table_of(headers, rows, kept, fit, width, empty)
+}
+
+/// Like [`fitted_table`], keeping only the columns `kept` marks so several
+/// tables in one listing share the same columns.
+pub(super) fn fitted_table_of<const N: usize>(
+    headers: [&str; N],
+    rows: Vec<[String; N]>,
+    kept: [bool; N],
+    fit: Fit<'_>,
+    width: usize,
+    empty: &str,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
+    if rows.is_empty() {
+        return empty.into();
+    }
     let mut rows: Vec<[String; N]> = rows
         .into_iter()
         .map(|row| row.map(|cell| super::format::plain(&cell)))
@@ -132,8 +163,13 @@ pub(super) fn fitted_table<const N: usize>(
         .copied()
         .filter(|&index| index != fit.flex && kept[index])
         .collect();
-    let excess =
-        (others(&rows) + MIN_FLEX_WIDTH.min(column(&rows, fit.flex))).saturating_sub(width);
+    let flex_min = if kept[fit.flex] {
+        MIN_FLEX_WIDTH.min(column(&rows, fit.flex))
+    } else {
+        0
+    };
+    let excess = (others(&rows).saturating_sub(if kept[fit.flex] { 0 } else { 2 }) + flex_min)
+        .saturating_sub(width);
     if excess > 0 && !paths.is_empty() {
         // The widest a path may be so the paths give up `excess` columns
         // between them, the widest giving way first.
@@ -156,9 +192,11 @@ pub(super) fn fitted_table<const N: usize>(
             }
         }
     }
-    let room = width.saturating_sub(others(&rows)).max(MIN_FLEX_WIDTH);
-    for row in &mut rows {
-        row[fit.flex] = super::format::clip(&row[fit.flex], room);
+    if kept[fit.flex] {
+        let room = width.saturating_sub(others(&rows)).max(MIN_FLEX_WIDTH);
+        for row in &mut rows {
+            row[fit.flex] = super::format::clip(&row[fit.flex], room);
+        }
     }
     super::format::table_of(headers, rows, kept, empty)
 }
@@ -186,6 +224,40 @@ pub(super) fn hint<S: AsRef<str>>(steps: &[(S, &str)], width: usize) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// `line`, broken onto lines of at most `width` columns, at a space or tab where it
+/// has one, which stays at the end of its line. Each after the first is
+/// indented, so text that runs past the width can't pass for a line of its own.
+/// A tab counts up to the terminal's next stop.
+pub(super) fn folded(line: &str, width: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    const INDENT: &str = "  ";
+    const TAB_STOP: usize = 8;
+    let after = |columns: usize, character: char| match character {
+        '\t' => (columns / TAB_STOP + 1) * TAB_STOP,
+        // Many terminals draw what it follows as an emoji, a column wider.
+        '\u{fe0f}' => columns + 1,
+        character => columns + character.width().unwrap_or(0),
+    };
+    let mut folded = String::with_capacity(line.len());
+    let mut row = String::new();
+    let mut columns = 0;
+    for character in line.chars() {
+        if after(columns, character) > width {
+            let rest = match row.rfind([' ', '\t']) {
+                Some(blank) if blank > INDENT.len() => row.split_off(blank + 1),
+                _ => String::new(),
+            };
+            folded.push_str(&row);
+            folded.push('\n');
+            row = format!("{INDENT}{rest}");
+            columns = row.chars().fold(0, after);
+        }
+        row.push(character);
+        columns = after(columns, character);
+    }
+    folded + &row
 }
 
 /// How many of `counts` a summary names before it gives the rest as a
@@ -240,6 +312,25 @@ pub(super) fn ending(omitted: usize, what: [&str; 2], again: &str) -> Option<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folded_line_stays_within_its_width_and_indented() {
+        assert_eq!(folded("Name: short", 20), "Name: short");
+        assert_eq!(
+            folded("Name: one two three four", 14),
+            "Name: one two \n  three four"
+        );
+        assert_eq!(folded("  abcdefgh", 6), "  abcd\n  efgh");
+        assert_eq!(folded("  a\tb\tc", 10), "  a\t\n  b\tc");
+        let hearts = folded(&"❤\u{fe0f}".repeat(20), 10);
+        assert!(
+            hearts.lines().all(|line| line.matches('❤').count() <= 5),
+            "{hearts}"
+        );
+        let padded = folded(&format!("  a{}Account: b", " ".repeat(50)), 20);
+        assert!(padded.lines().skip(1).all(|line| line.starts_with("  ")));
+        assert!(padded.ends_with("  Account: b"), "{padded}");
+    }
 
     #[test]
     fn the_help_states_the_default_limit() {
@@ -384,6 +475,36 @@ mod tests {
              `cagents send SESSION MESSAGE` messages one"
         );
         assert_eq!(hint::<&str>(&[], 80), "");
+    }
+
+    #[test]
+    fn line_width_prefers_terminal_size_then_columns_env_then_default() {
+        assert_eq!(line_width_from(Some(100), Some("200")), 100);
+        assert_eq!(line_width_from(Some(40), Some("200")), 60);
+        assert_eq!(line_width_from(Some(320), None), 240);
+
+        assert_eq!(line_width_from(None, Some("80")), 80);
+        assert_eq!(line_width_from(None, Some("200")), 200);
+        assert_eq!(line_width_from(None, Some(" 140 ")), 140);
+        assert_eq!(line_width_from(None, Some("20")), 60);
+        assert_eq!(line_width_from(None, Some("500")), 240);
+
+        for invalid in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("-80"),
+            Some("bogus"),
+            Some("80px"),
+            Some("999999999999999999999999999999999999"),
+        ] {
+            assert_eq!(
+                line_width_from(None, invalid),
+                LINE_WIDTH,
+                "COLUMNS={invalid:?}"
+            );
+        }
     }
 
     #[test]

@@ -30,12 +30,14 @@ pub enum Command {
     /// first, its last finals and [`Event::Stopped`] ahead of this one's
     /// events.
     Start { session: SessionId, model: String },
-    /// Stop listening and transcribe what was heard. [`Event::Final`]s for
-    /// the rest of the speech follow, then [`Event::Stopped`].
+    /// Stop listening and transcribe what was heard. The microphone stays
+    /// open a moment longer, for the words still on their way from it.
+    /// [`Event::Final`]s for the rest of the speech follow, then
+    /// [`Event::Stopped`].
     Stop { session: SessionId },
-    /// Stop listening and discard what has not been transcribed yet; the
-    /// session ends with [`Event::Cancelled`], even if it was stopping.
-    /// Cancelling a session that has ended does nothing.
+    /// Close the microphone at once and discard what has not been
+    /// transcribed yet; the session ends with [`Event::Cancelled`], even if
+    /// it was stopping. Cancelling a session that has ended does nothing.
     Cancel { session: SessionId },
 }
 

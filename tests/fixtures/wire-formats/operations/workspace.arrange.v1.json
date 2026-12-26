@@ -1,0 +1,200 @@
+{
+  "client": {
+    "Container": "cagents::workspace_model::arrange::Arrangement"
+  },
+  "server": {
+    "Container": "cagents::workspace_model::arrange::Arranged"
+  },
+  "containers": {
+    "cagents::workspace_model::arrange::Arranged": {
+      "Struct": [
+        [
+          "target",
+          "Str"
+        ],
+        [
+          "order",
+          {
+            "Seq": {
+              "Container": "cagents::workspace_model::arrange::ArrangedItem"
+            }
+          }
+        ],
+        [
+          "width",
+          {
+            "Option": "F32"
+          }
+        ],
+        [
+          "changed",
+          "Bool"
+        ],
+        [
+          "sequence",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::workspace_model::arrange::ArrangedItem": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "name",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::workspace_model::arrange::Arrangement": {
+      "Enum": [
+        [
+          "PaneOrder",
+          {
+            "Struct": [
+              [
+                "pane",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "place",
+                {
+                  "Container": "cagents::workspace_model::arrange::Place<cagents_ids::CardId>"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "PaneWidth",
+          {
+            "Struct": [
+              [
+                "pane",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "fraction",
+                "F32"
+              ]
+            ]
+          }
+        ],
+        [
+          "ChannelOrder",
+          {
+            "Struct": [
+              [
+                "channel",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "place",
+                {
+                  "Container": "cagents::workspace_model::arrange::Place<cagents_ids::ChannelId>"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "ProjectOrder",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "place",
+                {
+                  "Container": "cagents::workspace_model::arrange::Place<std::path::PathBuf>"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::arrange::Place<cagents_ids::CardId>": {
+      "Enum": [
+        [
+          "Before",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "After",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "First",
+          "Unit"
+        ],
+        [
+          "Last",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::workspace_model::arrange::Place<cagents_ids::ChannelId>": {
+      "Enum": [
+        [
+          "Before",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "After",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "First",
+          "Unit"
+        ],
+        [
+          "Last",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::workspace_model::arrange::Place<std::path::PathBuf>": {
+      "Enum": [
+        [
+          "Before",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "After",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "First",
+          "Unit"
+        ],
+        [
+          "Last",
+          "Unit"
+        ]
+      ]
+    }
+  }
+}

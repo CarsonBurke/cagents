@@ -19,7 +19,10 @@ LABEL=dev.cagents.Cagents.Daemon
 MARKER_TEXT='cagents install root'
 PROGRAMS='cagents cagentsd cagents-ui cagents-dictate'
 APP_LAUNCHER=Contents/MacOS/Cagents
-LOGIN_COMMAND='CDPATH= cd -P "$1/current/bin" && exec "$PWD/cagents" daemon start'
+EARLIER_LOGIN_COMMAND='CDPATH= cd -P "$1/current/bin" && exec "$PWD/cagents" daemon start'
+# `start` falls back to the version before one that cannot run here. The
+# background service writes it, so a new installation has none yet.
+LOGIN_COMMAND='[ -x "$1/start" ] && exec "$1/start" cagents daemon start; '$EARLIER_LOGIN_COMMAND
 LOGIN_NAME=cagents-login
 
 usage() {
@@ -40,6 +43,15 @@ Options:
   --version VERSION  Install a release version (default: the latest release)
   --prefix PATH      Installation root (default: ~/Library/Application Support/cagents-install)
   --no-start         Install the login item without starting the daemon now
+  --set-aside-interrupted-update  Set aside an earlier update that was interrupted
+                     and go on, without asking; also one that the new
+                     version would finish itself; refuses while an agent
+                     that the new version can't take over may still be running;
+                     to end the background service of such an update after a
+                     restart, the installer still asks in a terminal
+  --ignore-running-agents  With --set-aside-interrupted-update, after a restart of this
+                     computer, also go on past programs that may be agents, and
+                     when the check for running agents fails
   --uninstall        Remove the program, keeping your cagents data
   --purge            Uninstall and also remove your cagents data
   --help             Show this help
@@ -70,6 +82,8 @@ PUBLISH_TREE=
 PUBLISHER=
 PUBLISH_REMOVAL=0
 EXTRACT_DIR=
+SET_ASIDE_UPDATE=0
+IGNORE_RUNNING_AGENTS=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         --version|--prefix|--publish-tree|--publisher|--extract-update)
@@ -85,6 +99,8 @@ while [ "$#" -gt 0 ]; do
             ;;
         --no-start) START=0; shift ;;
         --bootstrap) BOOTSTRAP=1; shift ;;
+        --set-aside-interrupted-update) SET_ASIDE_UPDATE=1; shift ;;
+        --ignore-running-agents) IGNORE_RUNNING_AGENTS=1; shift ;;
         --uninstall) UNINSTALL=1; shift ;;
         --purge) UNINSTALL=1; PURGE=1; shift ;;
         --publish-removal) PUBLISH_REMOVAL=1; shift ;;
@@ -99,6 +115,10 @@ fi
 [ "$(id -u)" -ne 0 ] || fail 'refusing to run as root; install cagents from your user account'
 [ "$(uname -s)" = Darwin ] || fail 'this installer is for macOS; on Linux use install.sh'
 [ "$(uname -m)" = arm64 ] || fail 'only Apple Silicon Macs are supported'
+[ "$SET_ASIDE_UPDATE" -eq 0 ] || [ "$UNINSTALL" -eq 0 ] \
+    || fail '--set-aside-interrupted-update cannot be combined with removal'
+[ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || [ "$SET_ASIDE_UPDATE" -eq 1 ] \
+    || fail '--ignore-running-agents requires --set-aside-interrupted-update'
 if [ "$UNINSTALL" -eq 0 ]; then
     macos_version=$(sw_vers -productVersion) || fail 'could not determine the macOS version'
     macos_major=${macos_version%%.*}
@@ -203,13 +223,66 @@ release_executable() {
     [ -f "$1" ] && [ ! -L "$1" ] && [ -x "$1" ]
 }
 
+# The version in a folder of versions/, as install.sh reads it.
+tree_version() {
+    name=${1##*/} version=
+    if [ -f "$1/.cagents-files.json" ] && [ ! -L "$1/.cagents-files.json" ]; then
+        version=$(head -c 4096 "$1/.cagents-files.json" | LC_ALL=C tr ',{}' '\n\n\n' |
+            LC_ALL=C sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+~-]*\)"[[:space:]]*$/\1/p' |
+            sed 1q)
+    fi
+    case $version in
+        '' | *..*)
+            version=${name%-base}
+            case $version in
+                *-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+                    version=${version%-*}
+                    ;;
+                *) version=$name ;;
+            esac
+            ;;
+    esac
+    printf '%s\n' "$version"
+}
+
 same_release_tree() {
     [ -d "$2" ] && [ ! -L "$2" ] && [ ! -L "$2/bin" ] || return 1
     for program in $PROGRAMS; do
         release_executable "$2/bin/$program" || return 1
     done
-    release_executable "$2/Cagents.app/$APP_LAUNCHER" && diff -rq "$1" "$2" >/dev/null 2>&1
+    release_executable "$2/Cagents.app/$APP_LAUNCHER" \
+        && diff -rq -x .cagents-files.json "$1" "$2" >/dev/null 2>&1
 }
+
+# Runs a function while nothing else changes which versions are selected: the
+# background service holds the same lock for the moment it does. macOS has no
+# flock(1). The lock is the open file's, so it stays when perl ends. The service
+# was found stopped before, so a Mac without perl can do without.
+with_links_locked() (
+    links_lock=$PREFIX/.stage.lock
+    if [ -L "$links_lock" ] || { [ -e "$links_lock" ] && [ ! -f "$links_lock" ]; }; then
+        fail "unsafe lock at $links_lock"
+    fi
+    umask 077
+    { command exec 8>>"$links_lock"; } 2>/dev/null || fail "cannot open $links_lock"
+    [ ! -x /usr/bin/perl ] || /usr/bin/perl -e '
+        use Errno "EWOULDBLOCK";
+        use Fcntl ":flock";
+        open(my $lock, ">>&=", 8) or exit 1;
+        for (1 .. 50) {
+            if (flock($lock, LOCK_EX | LOCK_NB)) {
+                # A removal that ended meanwhile took the file along.
+                my ($held, $named) = ((stat $lock)[1], (stat $ARGV[0])[1]);
+                exit !(defined $named && $held == $named);
+            }
+            # The file system may have no locks.
+            exit 0 unless $! == EWOULDBLOCK;
+            select(undef, undef, undef, 0.1);
+        }
+        exit 1;
+    ' "$links_lock" || fail "something else is changing the installation at $PREFIX; try again"
+    "$@"
+)
 
 # Removes LINK when it is a symbolic link to TARGET, and only then.
 remove_owned_link() {
@@ -262,8 +335,11 @@ owned_agent() {
     case $program in
         "$PREFIX/versions/"*) return 0 ;;
         /bin/sh)
+            case $("$PLIST_BUDDY" -c 'Print :ProgramArguments:2' "$AGENT_PLIST") in
+                "$LOGIN_COMMAND"|"$EARLIER_LOGIN_COMMAND") ;;
+                *) return 1 ;;
+            esac
             [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:1' "$AGENT_PLIST")" = -c ] \
-                && [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:2' "$AGENT_PLIST")" = "$LOGIN_COMMAND" ] \
                 && [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:3' "$AGENT_PLIST")" = "$LOGIN_NAME" ] \
                 && [ "$("$PLIST_BUDDY" -c 'Print :ProgramArguments:4' "$AGENT_PLIST")" = "$PREFIX" ]
             ;;
@@ -330,7 +406,7 @@ if [ "$UNINSTALL" -eq 1 ]; then
     remove_owned_link "$BIN_LINK" "$PREFIX/current/bin/cagents"
     remove_owned_link "$APP_LINK" "$APP"
     [ ! -d "$APP" ] || register_app -u "$APP"
-    rm -rf "$APP" "$PREFIX/.update" "$PREFIX"/.stage.* "$PREFIX"/.current.* "$PREFIX/.previous"
+    rm -rf "$APP" "$PREFIX/.update" "$PREFIX"/.stage.?????? "$PREFIX"/.current.* "$PREFIX/.previous"
     if [ "$PURGE" -eq 1 ]; then
         # ProjectDirs("dev", "cagents", "cagents") on macOS.
         rm -rf "$HOME/Library/Application Support/dev.cagents.cagents" \
@@ -348,7 +424,20 @@ if [ "$UNINSTALL" -eq 1 ]; then
             *) [ -z "$runtime" ] || rm -rf "${runtime%/}/cagents/cagents" ;;
         esac
     fi
-    rm -rf "$PREFIX/versions" "$PREFIX/current"
+    remove_versions() {
+        rm -f "$PREFIX/current" || return 1
+        # What the background service keeps beside the versions, and what a
+        # change that was cut off left of it. A folder by one of these names
+        # isn't its.
+        for file in "$PREFIX/previous" "$PREFIX/next" "$PREFIX/start" "$PREFIX/state.json" \
+            "$PREFIX/.current.new" "$PREFIX/.previous.new" "$PREFIX/.next.new" \
+            "$PREFIX/.start.new" "$PREFIX/.state.json.new"; do
+            rm -f "$file" 2>/dev/null || :
+        done
+        rm -rf "$PREFIX/versions" "$PREFIX/incoming" \
+            && rm -f "$PREFIX/.stage.lock"
+    }
+    with_links_locked remove_versions || exit 1
     # Keep ownership of a nonempty prefix so it can still be used to reinstall.
     remaining=$(find "$PREFIX" -mindepth 1 -maxdepth 1 ! -name "${MARKER##*/}" -print) \
         || fail "could not inspect $PREFIX; kept its installation marker"
@@ -488,10 +577,28 @@ if [ -z "$PUBLISH_TREE" ]; then
         owned_prefix && [ -x "$publisher" ] && can_coordinate_publication "$publisher" \
             || fail 'use the release installer published with this archive'
     fi
+    # Nothing has been changed yet. This release's own CLI asks in the
+    # terminal, and refuses while anything could still use the interrupted
+    # update. Opening the disk image has no terminal, and replaces no release.
+    interrupted_update=
+    if [ "$BOOTSTRAP" -eq 0 ] \
+        && "$NEW/bin/cagents" --no-start daemon settle-interrupted-update --help >/dev/null 2>&1; then
+        set -- daemon settle-interrupted-update --prefix "$PREFIX"
+        [ "$SET_ASIDE_UPDATE" -eq 0 ] || set -- "$@" --yes
+        [ "$IGNORE_RUNNING_AGENTS" -eq 0 ] || set -- "$@" --ignore-running-agents
+        interrupted_update=$("$NEW/bin/cagents" --no-start "$@") || exit 1
+    elif [ "$SET_ASIDE_UPDATE" -eq 1 ]; then
+        fail 'this release cannot set an interrupted update aside; installation was not changed'
+    fi
     set -- --prefix "$PREFIX" --version "$VERSION" --publish-tree "$NEW" --publisher "$publisher"
     [ "$BOOTSTRAP" -eq 0 ] || set -- "$@" --bootstrap
     "$publisher" --no-start coordinate-install --prefix "$PREFIX" \
-        --installer "$0" --publish-only -- "$@"
+        --installer "$0" --publish-only -- "$@" || {
+        publication_status=$?
+        [ "$interrupted_update" != set-aside ] \
+            || note 'the update that was interrupted before stays set aside; your chats are kept'
+        exit "$publication_status"
+    }
 
     # Start the selected version through normal daemon admission after the
     # coordinator and publisher have released both fences. The plist is for
@@ -578,10 +685,13 @@ trap cleanup EXIT
 trap 'trap "" HUP INT TERM; exit 1' HUP INT TERM
 
 # Check the selected installation and daemon while new launches are fenced.
+# The selected folder below versions/ need not have the version's name.
+CURRENT_TREE=
 CURRENT_VERSION=
 if [ -L "$PREFIX/current" ]; then
-    CURRENT_VERSION=$(readlink "$PREFIX/current")
-    CURRENT_VERSION=${CURRENT_VERSION#versions/}
+    CURRENT_TREE=$(readlink "$PREFIX/current")
+    CURRENT_TREE=${CURRENT_TREE#versions/}
+    CURRENT_VERSION=$(tree_version "$PREFIX/versions/$CURRENT_TREE")
 fi
 if [ "$BOOTSTRAP" -eq 1 ] && [ -n "$CURRENT_VERSION" ] && [ "$CURRENT_VERSION" != "$VERSION" ]; then
     fail "the disk image cannot replace the selected release $CURRENT_VERSION"
@@ -609,7 +719,13 @@ ditto "$PUBLISH_TREE" "$NEW" || fail 'could not stage the verified release on th
 
 mkdir -p "$PREFIX/versions"
 chmod 0755 "$PREFIX"
-TARGET_DIR=$PREFIX/versions/$VERSION
+# The background service may have installed this release already, in a folder
+# of its own. A damaged one stays as it is, and this release goes beside it.
+TARGET_TREE=$VERSION
+if [ "$CURRENT_VERSION" = "$VERSION" ] && same_release_tree "$NEW" "$PREFIX/versions/$CURRENT_TREE"; then
+    TARGET_TREE=$CURRENT_TREE
+fi
+TARGET_DIR=$PREFIX/versions/$TARGET_TREE
 mkdir -p "$HOME/Applications" "$HOME/.local/bin" "$HOME/Library/LaunchAgents" \
     || fail 'cannot create the folders the installation links from; the installation was not changed'
 # The new login item and a copy of the one it replaces are staged in a
@@ -673,9 +789,9 @@ fi
 # reinstall the one recorded before. Publishing it commits the install.
 PREVIOUS_VERSION=$(cat "$PREFIX/.previous" 2>/dev/null || :)
 if [ -n "$CURRENT_VERSION" ] && [ "$CURRENT_VERSION" != "$VERSION" ]; then
-    PREVIOUS_VERSION=$CURRENT_VERSION
+    PREVIOUS_VERSION=$CURRENT_TREE
 fi
-[ "$PREVIOUS_VERSION" != "$VERSION" ] || PREVIOUS_VERSION=
+[ "$PREVIOUS_VERSION" != "$TARGET_TREE" ] || PREVIOUS_VERSION=
 printf '%s\n' "$PREVIOUS_VERSION" > "$STAGE/previous" \
     || fail 'cannot record the version kept for rollback; the installation was not changed'
 
@@ -686,6 +802,10 @@ printf '%s\n' "$PREVIOUS_VERSION" > "$STAGE/previous" \
 # after it cannot mislead it.
 PRIOR_CURRENT=
 [ ! -L "$PREFIX/current" ] || PRIOR_CURRENT=$(readlink "$PREFIX/current")
+PRIOR_PREVIOUS=
+[ ! -L "$PREFIX/previous" ] || PRIOR_PREVIOUS=$(readlink "$PREFIX/previous")
+PRIOR_NEXT=
+[ ! -L "$PREFIX/next" ] || PRIOR_NEXT=$(readlink "$PREFIX/next")
 PRIOR_BIN_LINK=
 [ ! -L "$BIN_LINK" ] || PRIOR_BIN_LINK=$(readlink "$BIN_LINK")
 PRIOR_APP_LINK=
@@ -712,6 +832,28 @@ put_back_link() { # LINK PRIOR-TARGET
         rm -f "$1"
     fi
 }
+# Selects the version in the folder TARGET. What waits and what there is to go
+# back to were tried out with the version it leaves.
+select_version() { # TARGET
+    [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" != "$1" ] || return 0
+    rm -f "$PREFIX/next" "$PREFIX/previous" "$PREFIX/.current.$$" \
+        && ln -s "$1" "$PREFIX/.current.$$" \
+        && mv -fh "$PREFIX/.current.$$" "$PREFIX/current"
+}
+# Selects the version from before again, with what belonged to it.
+select_prior() {
+    if [ -n "$PRIOR_CURRENT" ]; then
+        if [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" != "$PRIOR_CURRENT" ]; then
+            { rm -f "$PREFIX/.current.$$" \
+                && ln -s "$PRIOR_CURRENT" "$PREFIX/.current.$$" \
+                && mv -fh "$PREFIX/.current.$$" "$PREFIX/current"; } || return 1
+        fi
+        [ -z "$PRIOR_PREVIOUS" ] || exists "$PREFIX/previous" || ln -s "$PRIOR_PREVIOUS" "$PREFIX/previous"
+        [ -z "$PRIOR_NEXT" ] || exists "$PREFIX/next" || ln -s "$PRIOR_NEXT" "$PREFIX/next"
+    elif [ -L "$PREFIX/current" ]; then
+        rm -f "$PREFIX/current"
+    fi
+}
 roll_back() {
     # Committed once the staged record of the kept version was published.
     [ "$PUBLISHING" -eq 1 ] && exists "$STAGE/previous" || return 0
@@ -734,15 +876,7 @@ roll_back() {
             if exists "$APP"; then ok=0; else mv "$STAGE/Cagents.app.prior" "$APP" || ok=0; fi
         fi
     fi
-    if [ -n "$PRIOR_CURRENT" ]; then
-        if [ "$(readlink "$PREFIX/current" 2>/dev/null || :)" != "$PRIOR_CURRENT" ]; then
-            { rm -f "$PREFIX/.current.$$" \
-                && ln -s "$PRIOR_CURRENT" "$PREFIX/.current.$$" \
-                && mv -fh "$PREFIX/.current.$$" "$PREFIX/current"; } || ok=0
-        fi
-    elif [ -L "$PREFIX/current" ]; then
-        rm -f "$PREFIX/current" || ok=0
-    fi
+    with_links_locked select_prior 2>/dev/null || select_prior || ok=0
     # The unpacked release is gone from the stage once it was moved into
     # place; the tree it replaced is in the stage once it was set aside.
     if [ "$TREE" != kept ] && ! exists "$NEW"; then
@@ -777,8 +911,7 @@ fi
 # Ready means every program answers from where it will run.
 verify_program_versions "$TARGET_DIR"
 
-{ rm -f "$PREFIX/.current.$$" && ln -s "versions/$VERSION" "$PREFIX/.current.$$" \
-    && mv -fh "$PREFIX/.current.$$" "$PREFIX/current"; } || fail 'cannot select the new version'
+with_links_locked select_version "versions/$TARGET_TREE" || fail 'cannot select the new version'
 if [ "$APP_CHANGED" -eq 1 ]; then
     if [ -e "$APP" ] || [ -L "$APP" ]; then
         mv "$APP" "$STAGE/Cagents.app.prior" || fail 'cannot replace Cagents.app'
@@ -820,8 +953,11 @@ fi
 if [ "$in_use" != unknown ]; then
     for tree in "$PREFIX/versions"/*; do
         name=${tree##*/}
-        [ "$name" != "$VERSION" ] && [ "$name" != "$PREVIOUS_VERSION" ] || continue
+        [ "$name" != "$TARGET_TREE" ] && [ "$name" != "$PREVIOUS_VERSION" ] || continue
         [ -d "$tree" ] && [ ! -L "$tree" ] || continue
+        # The background service deletes those it made, once nothing needs them.
+        ! exists "$tree/.cagents-files.json" || continue
+        ! [ "$PREFIX/previous" -ef "$tree" ] && ! [ "$PREFIX/next" -ef "$tree" ] || continue
         printf '%s\n' "$in_use" | grep -qxF "$name" && continue
         rm -rf "$tree"
     done

@@ -1183,14 +1183,17 @@ pub(super) fn admit_device_layouts(manifest: &mut WorkspaceManifest) -> usize {
 /// Stores what `state` shows of other devices under `key`. Layouts of
 /// devices the window holds none for, and that this build could not read,
 /// are kept as stored, so a build that can read them still finds them; a
-/// layout the window does hold, or has let go of, is the window's to write.
-/// What names no device, or is no map of layouts, is not kept. Empty layouts
-/// are not stored. The value is only rewritten when it changes.
+/// layout the window does hold, or has let go of, is the window's to write,
+/// preserving unknown fields written by another release. What names no device,
+/// or is no map of layouts, is not kept. Empty layouts are not stored. The
+/// value is only rewritten when it changes.
 pub(super) fn save_device_layouts(
     transaction: &Transaction<'_>,
     key: &str,
     state: &WorkspaceState,
 ) -> Result<()> {
+    use serde_json::value::RawValue;
+
     let Some(value) = metadata(transaction, key)? else {
         if state
             .device_layouts
@@ -1201,35 +1204,50 @@ pub(super) fn save_device_layouts(
         }
         return set_metadata(transaction, key, &to_json(&held_layouts(state)?)?);
     };
-    let mut stored: BTreeMap<String, Value> =
-        serde_json::from_str::<serde_json::Map<String, Value>>(&value)
-            .into_iter()
-            .flatten()
-            .filter(|(device, layout)| {
-                device
-                    .parse::<crate::device::DeviceId>()
-                    .is_ok_and(|device| !state.device_layouts.contains_key(&device))
-                    && read_device_layout(device, layout).is_err()
-            })
-            .collect();
-    stored.extend(held_layouts(state)?);
-    if stored.is_empty() {
+    let stored_map =
+        serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&value).unwrap_or_default();
+    let mut merged = BTreeMap::new();
+    for (device, raw) in &stored_map {
+        if device
+            .parse::<crate::device::DeviceId>()
+            .is_ok_and(|device| !state.device_layouts.contains_key(&device))
+            && serde_json::from_str::<crate::model::DeviceLayout>(raw.get()).is_err()
+        {
+            merged.insert(device.clone(), raw.clone());
+        }
+    }
+    for (device, layout) in &state.device_layouts {
+        if layout.is_empty() {
+            continue;
+        }
+        let device_key = device.to_string();
+        let json = match stored_map.get(&device_key) {
+            Some(stored_raw) => keep_unknown(stored_raw.get(), layout)?,
+            None => to_json(layout)?,
+        };
+        merged.insert(device_key, RawValue::from_string(json)?);
+    }
+    if merged.is_empty() {
         transaction
             .prepare_cached("DELETE FROM metadata WHERE key = ?1")?
             .execute([key])?;
         return Ok(());
     }
-    set_metadata(transaction, key, &to_json(&stored)?)
+    let merged_json = to_json(&merged)?;
+    if merged_json == value {
+        return Ok(());
+    }
+    set_metadata(transaction, key, &merged_json)
 }
 
 /// The non-empty layouts `state` holds, keyed as stored.
-fn held_layouts(state: &WorkspaceState) -> Result<BTreeMap<String, Value>> {
-    state
+fn held_layouts(state: &WorkspaceState) -> Result<BTreeMap<String, &crate::model::DeviceLayout>> {
+    Ok(state
         .device_layouts
         .iter()
         .filter(|(_, layout)| !layout.is_empty())
-        .map(|(device, layout)| Ok((device.to_string(), serde_json::to_value(layout)?)))
-        .collect()
+        .map(|(device, layout)| (device.to_string(), layout))
+        .collect())
 }
 
 pub(super) fn metadata(connection: &Connection, key: &str) -> Result<Option<String>> {
@@ -1250,6 +1268,69 @@ pub(super) fn set_metadata(transaction: &Transaction<'_>, key: &str, value: &str
         )?
         .execute(params![key, value])?;
     Ok(())
+}
+
+/// Stores `value` as JSON under `key`, keeping unknown fields from any stored
+/// value that decodes as `T`.
+pub(super) fn set_json_metadata<T: Serialize + DeserializeOwned>(
+    transaction: &Transaction<'_>,
+    key: &str,
+    value: &T,
+) -> Result<()> {
+    let new_json = to_json(value)?;
+    let Some(stored) = metadata(transaction, key)? else {
+        return set_metadata(transaction, key, &new_json);
+    };
+    if stored == new_json {
+        return Ok(());
+    }
+    let merged = keep_unknown(&stored, value)?;
+    if merged == stored {
+        return Ok(());
+    }
+    set_metadata(transaction, key, &merged)
+}
+
+/// Stores a map in key order under `key`, keeping unknown fields on each entry
+/// already stored under the same key.
+pub(super) fn set_map_metadata<'a, K, V>(
+    transaction: &Transaction<'_>,
+    key: &str,
+    entries: impl IntoIterator<Item = (&'a K, &'a V)>,
+) -> Result<()>
+where
+    K: Ord + Serialize + DeserializeOwned + 'a,
+    V: Serialize + DeserializeOwned + 'a,
+{
+    use serde_json::value::RawValue;
+
+    let ordered: BTreeMap<&K, &V> = entries.into_iter().collect();
+    let new_json = to_json(&ordered)?;
+    let Some(stored) = metadata(transaction, key)? else {
+        return set_metadata(transaction, key, &new_json);
+    };
+    if stored == new_json {
+        return Ok(());
+    }
+    if ordered.is_empty() {
+        return set_metadata(transaction, key, &new_json);
+    }
+    let Ok(stored_map) = serde_json::from_str::<BTreeMap<K, Box<RawValue>>>(&stored) else {
+        return set_metadata(transaction, key, &new_json);
+    };
+    let mut merged = BTreeMap::new();
+    for (entry_key, entry_value) in ordered {
+        let json = match stored_map.get(entry_key) {
+            Some(stored_raw) => keep_unknown(stored_raw.get(), entry_value)?,
+            None => to_json(entry_value)?,
+        };
+        merged.insert(entry_key, RawValue::from_string(json)?);
+    }
+    let merged_json = to_json(&merged)?;
+    if merged_json == stored {
+        return Ok(());
+    }
+    set_metadata(transaction, key, &merged_json)
 }
 
 /// Serializes a map in key order. A `HashMap` iterates in an order of its own,

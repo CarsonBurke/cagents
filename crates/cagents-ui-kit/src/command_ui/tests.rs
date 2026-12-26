@@ -229,6 +229,44 @@ fn editing_saves_against_the_revision_read_and_reopens_unchanged() {
     assert_eq!((id, revision), (Uuid::from_u128(7), 4));
 }
 
+/// A command saved elsewhere meanwhile isn't replaced unasked, however often
+/// Save is pressed, and what was written is still there to replace it with.
+#[test]
+fn an_edit_of_a_command_changed_elsewhere_can_be_saved_over_it() {
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Mine");
+    let save = state.update(Action::Save);
+    let Some(&Request::Edit { request: first, .. }) = requested(&save) else {
+        panic!("an edit saves as an edit");
+    };
+    let read = reply(
+        &mut state,
+        save,
+        Response::Refused(RunError::CommandChanged {
+            current_revision: 4,
+        }),
+    );
+    assert!(matches!(requested(&read), Some(Request::Show { .. })));
+    reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Theirs", 4))),
+    );
+    assert!(state.changed_bar().is_some());
+    assert!(state.update(Action::Save).is_none());
+    // Working on doesn't put the question away.
+    state.update(Action::Background(true));
+    assert!(state.changed_bar().is_some());
+    assert!(state.has_draft());
+    assert!(matches!(
+        sent(state.update(Action::SaveOver)),
+        Request::Edit { request, revision: 4, definition, .. }
+            if request != first && definition.name == "Mine"
+    ));
+}
+
 #[test]
 fn a_late_reply_to_an_earlier_choice_is_ignored() {
     let mut state = State::default();
@@ -348,11 +386,11 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     // A safe account's own small chance of running out is not news.
     assert_eq!(
         routing_line(&capacity(true, 1_400), "Work"),
-        "Codex · Work · gpt-5 — most allowance likely to go unused: 35% left, about 12% expected for work in progress"
+        "Codex · Work · gpt-5 — most of its usage limit likely to go unused: 35% left, about 12% expected for work in progress"
     );
     assert_eq!(
         routing_line(&capacity(false, 4_000), "Work"),
-        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session allowance resets"
+        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session usage limit resets"
     );
     // An account the window does not list is never named by its ID.
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();
@@ -489,7 +527,7 @@ fn names(state: &State) -> Vec<String> {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view();
+    let mut element = state.view(Some(&[]));
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -625,6 +663,117 @@ fn a_past_run_says_what_it_ran_on_and_opens_its_agent() {
     ));
 }
 
+fn under_way(run: RunSummary) -> RunSummary {
+    RunSummary {
+        state: crate::agent_execution::State::Accepted,
+        ..run
+    }
+}
+
+fn reads_history(effect: &Option<Effect>) -> bool {
+    matches!(requested(effect), Some(Request::History { .. }))
+}
+
+fn shown_states(state: &State) -> Vec<&'static str> {
+    let History::Read(runs) = &state.history else {
+        panic!("the runs are listed");
+    };
+    runs.iter().map(|run| run_state(run.state)).collect()
+}
+
+/// An open page's runs go on without it being opened again, and are read only
+/// when one it lists as under way may have.
+#[test]
+fn an_open_page_follows_its_runs_to_their_end() {
+    let mut state = State::default();
+    let started = under_way(run(None, None));
+    let agent = started.agent;
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    reply(
+        &mut state,
+        history,
+        Response::History(vec![started.clone()]),
+    );
+    assert_eq!(shown_states(&state), ["Starting"]);
+    assert!(state.agents_changed([AgentId::new()].into_iter()).is_none());
+
+    let read = state.agents_changed([AgentId::new(), agent].into_iter());
+    assert!(reads_history(&read));
+    // It goes on once more while that is read, which may miss it.
+    assert!(state.agents_changed([agent].into_iter()).is_none());
+    let again = reply(&mut state, read, Response::History(vec![started.clone()]));
+    assert!(reads_history(&again));
+    assert_eq!(shown_states(&state), ["Starting"], "it stays until then");
+    let ended = RunSummary {
+        state: crate::agent_execution::State::Succeeded,
+        ..started
+    };
+    assert!(reply(&mut state, again, Response::History(vec![ended])).is_none());
+    assert_ne!(shown_states(&state), ["Starting"]);
+    assert!(state.agents_changed([agent].into_iter()).is_none());
+}
+
+/// The list says when a command last ran, and is read again after the window
+/// lost touch, when a run may have ended unheard.
+#[test]
+fn the_command_list_brings_an_open_page_its_new_runs() {
+    let mut state = State::default();
+    open(&mut state, command("Review", 3));
+    let mut row = summary(&command("Review", 3));
+    assert!(state.set_catalog(&[row.clone()], Catalog::Read).is_none());
+    row.last_run_at = Some(1);
+    let read = state.set_catalog(&[row.clone()], Catalog::Read);
+    assert!(reads_history(&read));
+    reply(
+        &mut state,
+        read,
+        Response::History(vec![under_way(run(None, None))]),
+    );
+    let read = state.set_catalog(&[row.clone()], Catalog::Read);
+    assert!(reads_history(&read), "it may have ended");
+    // One that can't be read leaves what was.
+    let Some(Effect::Request { sequence, .. }) = read else {
+        unreachable!()
+    };
+    let failed = state.update(Action::Received {
+        sequence,
+        result: Arc::new(Err("Connection lost".into())),
+    });
+    assert!(failed.is_none(), "nor is it asked for over and over");
+    assert_eq!(shown_states(&state), ["Starting"]);
+    let read = state.set_catalog(&[row.clone()], Catalog::Read);
+    reply(&mut state, read, Response::History(vec![run(None, None)]));
+    assert!(state.set_catalog(&[row], Catalog::Read).is_none());
+}
+
+/// A removal takes the place of a read of the runs, and may be refused.
+#[test]
+fn a_refused_removal_still_reads_the_runs() {
+    let mut state = State::default();
+    let effect = state.update(Action::Select(Uuid::from_u128(7)));
+    let history = reply(
+        &mut state,
+        effect,
+        Response::Command(Box::new(command("Review", 3))),
+    );
+    assert!(reads_history(&history));
+    state.update(Action::Remove);
+    let removal = state.update(Action::ConfirmRemove);
+    let read = reply(
+        &mut state,
+        removal,
+        Response::Refused(crate::commands::RunError::CommandUnavailable {
+            command: Uuid::from_u128(7),
+        }),
+    );
+    assert!(reads_history(&read));
+}
+
 /// What a pane draws, and where.
 #[derive(Default)]
 struct Drawn {
@@ -679,7 +828,7 @@ fn drawn(state: &State, width: f32, height: f32) -> Drawn {
     use cosmic::iced::advanced::{Layout, layout, widget::Tree};
 
     let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut element = state.view();
+    let mut element = state.view(Some(&[]));
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -850,4 +999,46 @@ fn what_was_written_in_a_form_comes_back_with_it() {
     let mut state = reopened(&state);
     state.set_catalog(&[], Catalog::Read);
     assert!(state.unsent().is_empty());
+}
+
+#[test]
+fn the_form_that_was_open_opens_again_with_what_was_written() {
+    let next_window = |written: &State| {
+        let shown = serde_json::to_string(&written.shown()).unwrap();
+        let mut state = State::default();
+        state.restore_unsent(written.unsent());
+        state.show_again(serde_json::from_str(&shown).unwrap());
+        state
+    };
+    let mut state = State::default();
+    open(&mut state, command("Review PR", 3));
+    state.update(Action::Edit);
+    type_name(&mut state, "Review it");
+    // Ended once more before the daemon answered it.
+    let mut state = next_window(&next_window(&state));
+    let (step, left) = state.take_step().unwrap();
+    let read = state.update(step);
+    state.return_to(left);
+    assert!(state.take_step().is_none(), "it is being read");
+    let history = reply(
+        &mut state,
+        read,
+        Response::Command(Box::new(command("Review PR", 3))),
+    );
+    reply(&mut state, history, Response::History(Vec::new()));
+    let (step, left) = state.take_step().unwrap();
+    state.update(step);
+    state.return_to(left);
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.name, "Review it");
+    assert_eq!(draft.base, Some((command("", 3).id, 3)));
+    assert!(state.take_step().is_none());
+
+    let mut state = State::default();
+    state.start_new();
+    type_name(&mut state, "Triage");
+    let mut state = next_window(&state);
+    let (step, _) = state.take_step().unwrap();
+    state.update(step);
+    assert_eq!(state.draft.as_ref().unwrap().name, "Triage");
 }

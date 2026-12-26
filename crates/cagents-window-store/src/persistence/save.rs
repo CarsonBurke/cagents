@@ -30,6 +30,76 @@ const BROWSER_PAYLOAD_IDENTITY: PayloadIdentity = PayloadIdentity {
     payload_by_card: "SELECT browser_id FROM browser_restore WHERE card_id = ?1",
 };
 
+/// Which save of a workspace had which of the changes that its window carries
+/// beside the database; see `Carried`. Every save with them writes one, so a
+/// workspace stored at another generation was last saved without them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CarriedMark {
+    pub(super) generation: u64,
+    pub(super) changes: u64,
+}
+
+impl CarriedMark {
+    fn key(workspace: &str) -> String {
+        format!("workspace:{workspace}:carried")
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection, workspace: &str) -> Result<Option<Self>> {
+        Ok(metadata(connection, &Self::key(workspace))?
+            .and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(self, transaction: &Transaction<'_>, workspace: &str) -> Result<()> {
+        set_metadata(transaction, &Self::key(workspace), &to_json(&self)?)
+    }
+
+    /// Keeps the mark with a save of `workspace` that isn't one of what its
+    /// window shows, and so has nothing to do with what is carried.
+    pub(super) fn follow(
+        transaction: &Transaction<'_>,
+        workspace: &str,
+        from: u64,
+        to: u64,
+    ) -> Result<()> {
+        match Self::read(transaction, workspace)? {
+            Some(mark) if mark.generation == from => Self {
+                generation: to,
+                ..mark
+            }
+            .write(transaction, workspace),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Which save of the window's view had which of the changes that its window
+/// carries beside the database; see `Carried`. Every save with them writes
+/// one, so a view stored with another value was last saved without them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct WindowViewMark {
+    /// The SHA-256 hex digest of `window_view_v1`, or empty when none is stored.
+    pub(super) digest: String,
+    pub(super) changes: u64,
+}
+
+impl WindowViewMark {
+    const KEY: &str = "window_view_v1:carried";
+
+    pub(super) fn digest_of(value: Option<&str>) -> String {
+        value.map_or_else(String::new, |value| sha256_hex(value.as_bytes()))
+    }
+
+    /// One that can't be read counts as none.
+    pub(super) fn read(connection: &Connection) -> Result<Option<Self>> {
+        Ok(metadata(connection, Self::KEY)?.and_then(|mark| serde_json::from_str(&mark).ok()))
+    }
+
+    pub(super) fn write(&self, transaction: &Transaction<'_>) -> Result<()> {
+        set_metadata(transaction, Self::KEY, &to_json(self)?)
+    }
+}
+
 /// `isolate_refused_cards` lets the window commit around an open card whose
 /// content storage refuses, as [`save_open_card`] describes; without it, such
 /// a card refuses the whole snapshot.
@@ -111,10 +181,10 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:project_order"),
         &to_json(&state.project_order)?,
     )?;
-    set_metadata(
+    set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:{CHANNELS_FIELD}"),
-        &to_json(&state.channels)?,
+        &state.channels,
     )?;
     set_metadata(
         transaction,
@@ -126,10 +196,10 @@ pub(super) fn save_workspace_transaction(
         &format!("workspace:{workspace_id}:navigation:card_scopes"),
         &ordered_map_json(&state.card_scopes)?,
     )?;
-    set_metadata(
+    set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:workspace_history"),
-        &to_json(&state.workspace_history)?,
+        &state.workspace_history,
     )?;
     // Written by one release only; nothing reads it any more.
     transaction
@@ -162,7 +232,7 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, _)| *id)
         .collect::<BTreeSet<_>>();
     // Only an open chat can come back to show what its provider held.
-    let open_chats = open_chat_sessions(&state.cards);
+    let open_chats = state.cards.open_chats();
     let folded = held_queue::Folded::of(state, |id| open_chats.contains_key(id));
     set_chat_metadata(
         transaction,
@@ -245,10 +315,10 @@ pub(super) fn save_workspace_transaction(
         &unconfirmed,
         &unrestored,
     )?;
-    set_metadata(
+    set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:recovered_chat_prompts"),
-        &to_json(&state.recovered_chat_prompts)?,
+        &state.recovered_chat_prompts,
     )?;
     let mut kept_drafts = state
         .kept_chat_drafts
@@ -257,19 +327,20 @@ pub(super) fn save_workspace_transaction(
         .map(|(id, draft)| (*id, draft.clone()))
         .collect::<HashMap<_, _>>();
     crate::model::KeptChatDraft::retain_recent(&mut kept_drafts, timestamp);
-    set_metadata(
+    let kept_unconfirmed = StoredKeptUnconfirmed::for_save(&kept_drafts);
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:kept_chat_unconfirmed"),
-        &ordered_map_json(&StoredKeptUnconfirmed::for_save(&kept_drafts))?,
+        &kept_unconfirmed,
     )?;
     let kept_drafts: HashMap<_, _> = kept_drafts
         .into_iter()
         .map(|(card, draft)| (card, StoredKeptChatDraft::for_save(draft)))
         .collect();
-    set_metadata(
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:kept_chat_drafts"),
-        &ordered_map_json(&kept_drafts)?,
+        &kept_drafts,
     )?;
     let unsent_text = unsent_text_key(&workspace_id);
     // What a newer build wrote stays for it until there is other text to keep.
@@ -278,51 +349,51 @@ pub(super) fn save_workspace_transaction(
             from_json::<crate::model::UnsentText>("workspace unsent text", &value).is_err()
         });
     if !unread {
-        set_metadata(transaction, &unsent_text, &to_json(&state.unsent_text)?)?;
+        set_json_metadata(transaction, &unsent_text, &state.unsent_text)?;
     }
-    set_metadata(
+    set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:stopping_chats"),
-        &to_json(&state.stopping_chats)?,
+        &state.stopping_chats,
     )?;
     // Under a key of its own, outside the navigation fields, so nothing that
     // reads or copies those, and no older build, sees another device's
     // channels. A window that shows one device writes nothing.
     save_device_layouts(transaction, &device_layouts_key(&workspace_id), state)?;
-    set_metadata(
+    set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_close_acknowledgements"),
-        &to_json(&state.pending_chat_close_acknowledgements)?,
+        &state.pending_chat_close_acknowledgements,
     )?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:closed_card_devices"),
         &to_json(&state.closed_card_devices)?,
     )?;
-    set_metadata(
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_pane_removals"),
-        &ordered_map_json(&state.pending_chat_pane_removals)?,
+        &state.pending_chat_pane_removals,
     )?;
-    set_metadata(
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_pane_closes"),
-        &ordered_map_json(&state.pending_pane_closes)?,
+        &state.pending_pane_closes,
     )?;
-    set_metadata(
+    set_json_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:releasing_terminals"),
-        &to_json(&state.releasing_terminals)?,
+        &state.releasing_terminals,
     )?;
-    set_metadata(
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:deferred_pane_removals"),
-        &ordered_map_json(&state.deferred_pane_removals)?,
+        &state.deferred_pane_removals,
     )?;
-    set_metadata(
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:repository_navigation"),
-        &ordered_map_json(&state.repository_navigation)?,
+        &state.repository_navigation,
     )?;
     set_metadata(
         transaction,
@@ -333,33 +404,27 @@ pub(super) fn save_workspace_transaction(
     let pending = state
         .pending_chat_admissions
         .iter()
-        .filter(|(id, source)| open_chats.get(*id) == Some(source))
-        // Ordered, so an unchanged set serializes to the bytes already stored.
-        .collect::<BTreeMap<_, _>>();
-    set_metadata(
+        .filter(|(id, source)| open_chats.get(*id) == Some(source));
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:pending_chat_admissions"),
-        &to_json(&pending)?,
+        pending,
     )?;
     set_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:local_only_cards"),
         &ordered_set_json(&state.local_only_cards)?,
     )?;
-    let history_chat_readers = state
-        .history_chat_readers
-        .iter()
-        .filter(|(card, reader)| {
-            state.local_only_cards.contains(card)
-                && open_chats
-                    .get(*card)
-                    .is_some_and(|source| source.id == reader.id())
-        })
-        .collect::<BTreeMap<_, _>>();
-    set_metadata(
+    let history_chat_readers = state.history_chat_readers.iter().filter(|(card, reader)| {
+        state.local_only_cards.contains(card)
+            && open_chats
+                .get(*card)
+                .is_some_and(|source| source.id == reader.id())
+    });
+    set_map_metadata(
         transaction,
         &format!("workspace:{workspace_id}:navigation:history_chat_readers"),
-        &to_json(&history_chat_readers)?,
+        history_chat_readers,
     )?;
     set_metadata(
         transaction,
@@ -532,6 +597,14 @@ pub(super) fn save_workspace_transaction(
     } else {
         base.workspace
     };
+    // Also where nothing changed: what was carried may have come and gone.
+    if let Some(changes) = state.carried {
+        CarriedMark {
+            generation,
+            changes,
+        }
+        .write(transaction, &workspace_id)?;
+    }
     Ok(WorkspaceCommit {
         generation,
         card_generations,
@@ -539,45 +612,51 @@ pub(super) fn save_workspace_transaction(
     })
 }
 
-/// Stores what the window holds for each chat under `key`, and leaves what is
-/// stored there for the cards in `unrestored`, which the window never showed.
-fn set_chat_metadata<V: Serialize>(
+/// Stores what the window holds for each chat under `key`, keeping unknown
+/// fields on shown chats' existing entries and leaving what is stored there for
+/// the cards in `unrestored`, which the window never showed.
+fn set_chat_metadata<V: Serialize + DeserializeOwned>(
     transaction: &Transaction<'_>,
     key: &str,
     entries: &HashMap<CardId, V>,
     unrestored: &BTreeSet<CardId>,
 ) -> Result<()> {
-    #[derive(Serialize)]
-    #[serde(untagged)]
-    enum Entry<'a, V> {
-        Shown(&'a V),
-        Stored(Value),
-    }
+    use serde_json::value::RawValue;
 
     if unrestored.is_empty() {
-        return set_metadata(transaction, key, &ordered_map_json(entries)?);
+        return set_map_metadata(transaction, key, entries);
     }
-    let stored = match metadata(transaction, key)? {
-        Some(value) => from_json::<HashMap<CardId, Value>>("chat navigation", &value)
+    let stored = metadata(transaction, key)?;
+    let stored_map = match stored.as_deref() {
+        Some(value) => from_json::<BTreeMap<CardId, Box<RawValue>>>("chat navigation", value)
             .unwrap_or_else(|error| {
                 // Failing here would leave every other pane unsaved as well.
                 tracing::warn!(key, %error, "could not keep what is stored for unrestored chats");
-                HashMap::new()
+                BTreeMap::new()
             }),
-        None => HashMap::new(),
+        None => BTreeMap::new(),
     };
-    let entries = entries
-        .iter()
-        .filter(|(id, _)| !unrestored.contains(*id))
-        .map(|(id, entry)| (*id, Entry::Shown(entry)))
-        .chain(
-            stored
-                .into_iter()
-                .filter(|(id, _)| unrestored.contains(id))
-                .map(|(id, entry)| (id, Entry::Stored(entry))),
-        )
-        .collect::<BTreeMap<_, _>>();
-    set_metadata(transaction, key, &to_json(&entries)?)
+    let mut merged = BTreeMap::new();
+    for (id, entry) in entries {
+        if unrestored.contains(id) {
+            continue;
+        }
+        let json = match stored_map.get(id) {
+            Some(stored_raw) => keep_unknown(stored_raw.get(), entry)?,
+            None => to_json(entry)?,
+        };
+        merged.insert(*id, RawValue::from_string(json)?);
+    }
+    for (id, entry) in stored_map {
+        if unrestored.contains(&id) {
+            merged.insert(id, entry);
+        }
+    }
+    let merged_json = to_json(&merged)?;
+    if stored.as_deref() == Some(merged_json.as_str()) {
+        return Ok(());
+    }
+    set_metadata(transaction, key, &merged_json)
 }
 
 /// Runs a savepoint statement. Every card of every flush passes through one,
@@ -585,18 +664,6 @@ fn set_chat_metadata<V: Serialize>(
 fn savepoint(transaction: &Transaction<'_>, statement: &str) -> Result<()> {
     transaction.prepare_cached(statement)?.execute([])?;
     Ok(())
-}
-
-/// The conversation each open chat card holds, by card.
-pub(super) fn open_chat_sessions(cards: &Cards) -> HashMap<CardId, &crate::chat::Session> {
-    cards
-        .iter()
-        .filter(|card| card.existence.is_open())
-        .filter_map(|card| match &card.kind {
-            CardKind::Chat(session) => Some((card.id, session)),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Writes a card the snapshot holds open.
@@ -722,15 +789,31 @@ pub(super) fn save_card(
         }
     }
 
+    let resurrection = || {
+        StoreError::InvalidState(Violation::new(
+            CARD_RESURRECTION,
+            format!("tombstoned card {card_id} cannot be resurrected"),
+        ))
+    };
+    // A chat an earlier snapshot only left out, as the pane of an automation's
+    // finished run is when its next run takes the place, was closed by nobody,
+    // so the window can show it again. A left-out or retracted terminal may
+    // likewise return as a chat, subject to `validate_card_conversion` below.
+    let returns = stored.is_some_and(|stored| {
+        card.existence.is_open()
+            && stored.snapshot_absence
+            && !stored.unreadable
+            && kind == PersistedCardKind::Chat
+            && (stored.kind == PersistedCardKind::Chat
+                || (stored.kind == PersistedCardKind::Terminal && !stored.has_content))
+    });
     if let Some(stored) = stored {
         if stored.existence == StoredExistence::Closed
             && !matches!(card.existence, Existence::Closed { .. })
+            && !returns
             && !(card.existence.is_open() && stored.snapshot_absence && stored.unreadable)
         {
-            return Err(StoreError::InvalidState(Violation::new(
-                CARD_RESURRECTION,
-                format!("tombstoned card {card_id} cannot be resurrected"),
-            )));
+            return Err(resurrection());
         }
         if expected != stored.generation {
             return Err(StoreError::StaleGeneration {
@@ -740,7 +823,17 @@ pub(super) fn save_card(
             });
         }
         if stored.kind != kind {
-            validate_card_conversion(transaction, card, stored)?;
+            validate_card_conversion(transaction, card, stored)
+                // A closed terminal that cannot become this chat stays closed,
+                // which fails no save barrier, rather than being refused as an
+                // edit.
+                .map_err(|error| {
+                    if returns && error.refuses_content() {
+                        resurrection()
+                    } else {
+                        error
+                    }
+                })?;
         }
     } else if expected != 0 {
         return Err(StoreError::StaleGeneration {
@@ -749,7 +842,7 @@ pub(super) fn save_card(
             actual: 0,
         });
     }
-    let write = CardWrite::build(workspace_id, &card_id, ordinal, card, kind)?;
+    let mut write = CardWrite::build(workspace_id, &card_id, ordinal, card, kind)?;
     // Every value this write would bind, apart from `generation` and
     // `updated_at_unix_ms`, is already stored byte for byte. Both of those
     // columns describe the last *content* change, so leaving the rows untouched
@@ -758,16 +851,45 @@ pub(super) fn save_card(
     let unchanged = stored.is_some_and(|stored| {
         !stored.unreadable && stored.content_hash == Some(write.content_hash)
     });
-    if let CardKind::Chat(session) = &card.kind {
+    let stored_chat = if let CardKind::Chat(session) = &card.kind {
         // A conversation offered exactly as stored cannot have changed its
         // identity, so only a changed one is compared with the stored row.
-        validate_chat_identity(transaction, card.id, session, stored.filter(|_| !unchanged))?;
-    }
+        validate_chat_identity_with_stored(
+            transaction,
+            card.id,
+            session,
+            stored.filter(|_| !unchanged),
+        )
+        // One returning with another conversation stays closed, which
+        // fails no save barrier, rather than being refused as an edit.
+        .map_err(|error| {
+            if returns && error.refuses_content() {
+                resurrection()
+            } else {
+                error
+            }
+        })?
+    } else {
+        None
+    };
     if unchanged {
         return Ok(SavedCard {
             generation: expected,
             content_hash: write.content_hash,
         });
+    }
+    if let Some(stored) = stored
+        && !stored.unreadable
+        && stored.kind == kind
+        && merge_stored_card_unknown(transaction, card, stored_chat, &mut write)?
+    {
+        write.rehash(workspace_id, &card_id, card, kind);
+        if stored.content_hash == Some(write.content_hash) {
+            return Ok(SavedCard {
+                generation: expected,
+                content_hash: write.content_hash,
+            });
+        }
     }
     if stored.is_some_and(|stored| stored.unreadable) {
         // The record restore could not decode is about to be replaced, which
@@ -795,6 +917,12 @@ pub(super) fn save_card(
         write.content_hash,
         timestamp,
     ])?;
+    if let CardKind::Terminal(terminal) = &card.kind
+        && (is_own_console(card.id, &terminal.launch)
+            || restarts_stored_terminal(transaction, card.id, terminal)?)
+    {
+        release_prior_terminal(transaction, card.id, terminal.id)?;
+    }
     save_card_payload(transaction, &card_id, &write, card_generation, timestamp)?;
     Ok(SavedCard {
         generation: card_generation,
@@ -879,13 +1007,9 @@ fn save_closed_card(
                 "storage refused a closed card's final content; storing its tombstone alone"
             );
             let generation = match stored {
-                Some(stored)
-                    if stored.snapshot_absence
-                        && stored.unreadable
-                        && is_explicit_close(&card.existence) =>
-                {
-                    // The user closed the projection before it could repair
-                    // this row. A later offer must respect that close.
+                Some(stored) if stored.snapshot_absence && is_explicit_close(&card.existence) => {
+                    // The user closed the projection before it could repair or
+                    // reopen this row. A later offer must respect that close.
                     write_card_tombstone(transaction, card.id, stored, &card.existence, timestamp)?
                 }
                 Some(stored) => {
@@ -928,7 +1052,8 @@ fn save_closed_card(
     }
 }
 
-pub(super) const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
+/// Why a card a snapshot left out is closed, for [`is_snapshot_absence`].
+pub const SNAPSHOT_ABSENCE_REASON: &str = "absent from a newer workspace snapshot";
 
 /// Whether a window snapshot omitted this card without a close operation.
 pub fn is_snapshot_absence(existence: &Existence) -> bool {
@@ -938,6 +1063,38 @@ pub fn is_snapshot_absence(existence: &Existence) -> bool {
             if tombstone.operation_id.is_none()
                 && tombstone.reason.as_deref() == Some(SNAPSHOT_ABSENCE_REASON)
     )
+}
+
+/// Whether `card` is a chat the window left out of a snapshot. Nobody closed
+/// it, so it may be shown again under its own identity, and storage takes it.
+pub fn chat_may_return(card: &CardState) -> bool {
+    matches!(card.kind, CardKind::Chat(_)) && is_snapshot_absence(&card.existence)
+}
+
+/// Whether `terminal` is an archived terminal whose live recipe was
+/// transferred to another card.
+fn is_archived_terminal(terminal: &TerminalSession) -> bool {
+    matches!(
+        &terminal.continuity,
+        TerminalContinuity::Failed { typed_error, .. } if typed_error.code == "archived_transcript"
+    )
+}
+
+/// Whether a closed card of `kind` can return as an open chat, subject to
+/// conversion checks in storage.
+pub fn card_kind_may_return_as_chat(kind: &CardKind) -> bool {
+    match kind {
+        CardKind::Chat(_) => true,
+        CardKind::Terminal(terminal) => !is_archived_terminal(terminal),
+        _ => false,
+    }
+}
+
+/// Whether `card` is a chat or non-archived terminal left out of a snapshot
+/// (or whose close was retracted) that may return as an open chat, subject to
+/// conversion checks in storage.
+pub fn card_may_return_as_chat(card: &CardState) -> bool {
+    card_kind_may_return_as_chat(&card.kind) && is_snapshot_absence(&card.existence)
 }
 
 pub(super) fn is_explicit_close(existence: &Existence) -> bool {
@@ -1008,8 +1165,61 @@ fn write_card_tombstone(
     Ok(generation)
 }
 
+/// Whether `launch` opens the console of the agent whose pane `card` is.
+///
+/// An agent's pane has the agent's ID for life, and the daemon alone says what
+/// it shows: the agent's chat, or the console opened for that chat. Both get
+/// another ID when the agent goes on in a new process, so neither can prove
+/// that it follows from what the card held before.
+fn is_own_console(card: CardId, launch: &crate::model::LaunchRecipe) -> bool {
+    crate::agent_execution::console_agent(launch)
+        .is_some_and(|agent| agent.as_uuid() == card.as_uuid())
+}
+
+/// Whether the terminal stored for `card` is the console of its own agent.
+fn holds_own_console(transaction: &Transaction<'_>, card: CardId) -> Result<bool> {
+    let recipe = transaction
+        .query_row(
+            "SELECT recipe_json FROM terminal_recipes WHERE card_id = ?1",
+            [card.to_string()],
+            |row| column_bytes(row, 0),
+        )
+        .optional()?;
+    Ok(recipe
+        .and_then(|recipe| serde_json::from_slice::<crate::model::LaunchRecipe>(&recipe).ok())
+        .is_some_and(|launch| is_own_console(card, &launch)))
+}
+
+/// Whether `terminal` was started in place of the one stored for `card`, by
+/// one restart or several.
+///
+/// The window where somebody restarts a terminal records that itself. Any
+/// other window only finds the new terminal in the pane, and that one names
+/// the first of them all and the one it replaced.
+fn restarts_stored_terminal(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    terminal: &TerminalSession,
+) -> Result<bool> {
+    let Some(origin) = terminal.recovery_origin else {
+        return Ok(false);
+    };
+    Ok(transaction
+        .prepare_cached(
+            "SELECT 1 FROM terminal_recipes
+             WHERE card_id = ?1 AND coalesce(recovery_origin, terminal_id) = ?2
+               AND predecessor IS NOT ?3",
+        )?
+        .exists(params![
+            card.to_string(),
+            origin.to_string(),
+            terminal.id.to_string()
+        ])?)
+}
+
 /// Kind changes are restricted to an exact conversation handoff, within the
-/// same workspace/card CAS transaction as the following payload write.
+/// same workspace/card CAS transaction as the following payload write. Only an
+/// agent's own console and the agent's chat take each other's place freely.
 fn validate_card_conversion(
     transaction: &Transaction<'_>,
     card: &CardState,
@@ -1017,6 +1227,10 @@ fn validate_card_conversion(
 ) -> Result<()> {
     let invalid = || invalid_state!("card {} has an invalid chat/terminal conversion", card.id);
     match (previous.kind, &card.kind) {
+        (PersistedCardKind::Terminal, CardKind::Chat(_))
+            if holds_own_console(transaction, card.id)? => {}
+        (PersistedCardKind::Chat, CardKind::Terminal(terminal))
+            if is_own_console(card.id, &terminal.launch) => {}
         (PersistedCardKind::Terminal, CardKind::Chat(session)) => {
             let source = session.terminal.as_deref();
             if source.is_some_and(|source| {
@@ -1113,6 +1327,9 @@ fn validate_card_conversion(
             if terminal.id != session.id {
                 rekey_terminal_handoff(transaction, card.id, session.id, terminal.id)?;
             }
+            // Once the chat has gone on under another ID, the row the card
+            // still has is that of a terminal from before.
+            release_prior_terminal(transaction, card.id, terminal.id)?;
         }
         _ => return Err(invalid()),
     }
@@ -1233,6 +1450,47 @@ fn rekey_terminal_handoff(
     Ok(())
 }
 
+/// Frees the terminal row of `card` for `next`, unless it is already that
+/// terminal's. What the terminal before it wrote stays claimed.
+fn release_prior_terminal(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    next: TerminalId,
+) -> Result<()> {
+    let Some((prior, output)) = transaction
+        .query_row(
+            "SELECT recipe.terminal_id, transcript.path_json
+             FROM terminal_recipes AS recipe
+             LEFT JOIN transcript_metadata AS transcript ON recipe.terminal_id = transcript.terminal_id
+             WHERE recipe.card_id = ?1 AND recipe.terminal_id != ?2",
+            params![card.to_string(), next.to_string()],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    let output: Option<PathBuf> = output
+        .as_deref()
+        .map(|path| from_json("transcript path", path))
+        .transpose()?;
+    save_prior_terminal_output(
+        transaction,
+        Some(card),
+        parse_id("terminal", &prior)?,
+        output.as_deref(),
+    )?;
+    transaction.execute(
+        "DELETE FROM transcript_metadata WHERE terminal_id = ?1",
+        [&prior],
+    )?;
+    transaction.execute(
+        "DELETE FROM terminal_recipes WHERE terminal_id = ?1",
+        [&prior],
+    )?;
+    Ok(())
+}
+
 fn source_chat_launch_matches(source: &TerminalSession, session: &crate::chat::Session) -> bool {
     if let Some(recipe) = source.agent_resume_recipe() {
         return recipe == session.launch.recipe
@@ -1325,6 +1583,15 @@ pub(super) fn validate_chat_identity(
     session: &crate::chat::Session,
     previous: Option<&ExistingCard>,
 ) -> Result<()> {
+    validate_chat_identity_with_stored(transaction, card, session, previous).map(|_| ())
+}
+
+fn validate_chat_identity_with_stored(
+    transaction: &Transaction<'_>,
+    card: CardId,
+    session: &crate::chat::Session,
+    previous: Option<&ExistingCard>,
+) -> Result<Option<(Vec<u8>, crate::chat::Session)>> {
     if !session.has_valid_native_continuity() {
         return Err(invalid_state!(
             "chat card {card} has invalid native continuity evidence"
@@ -1342,37 +1609,153 @@ pub(super) fn validate_chat_identity(
     {
         return Err(invalid_state!("chat card {card} changed source identity"));
     }
-    if let Some(previous) = previous.filter(|previous| previous.kind == PersistedCardKind::Chat)
-        && let Some(stored) = stored_chat_session(transaction, card, previous)?
-        && let Some(check) = chat_identity_change(&stored, session)
-    {
-        return Err(StoreError::InvalidState(Violation::new(
-            check,
-            check.replace("{card}", &card.to_string()),
-        )));
+    if let Some(previous) = previous.filter(|previous| previous.kind == PersistedCardKind::Chat) {
+        let content = stored_chat_content(transaction, card)?;
+        if let Some(stored) =
+            checked_content::<crate::chat::Session>(card, "chat card", &content, previous)?
+        {
+            if let Some(check) = chat_identity_change(&stored, session) {
+                return Err(StoreError::InvalidState(Violation::new(
+                    check,
+                    check.replace("{card}", &card.to_string()),
+                )));
+            }
+            return Ok(Some((content, stored)));
+        }
     }
-    Ok(())
-}
-
-/// The conversation a stored chat card row holds, which a write of the card is
-/// checked against. `None` when `previous` is a row storage could not restore
-/// and this is what it could not decode; see [`checked_content`].
-fn stored_chat_session(
-    transaction: &Transaction<'_>,
-    card: CardId,
-    previous: &ExistingCard,
-) -> Result<Option<crate::chat::Session>> {
-    let content = stored_chat_content(transaction, card)?;
-    checked_content(card, "chat card", &content, previous)
+    Ok(None)
 }
 
 fn stored_chat_content(transaction: &Transaction<'_>, card: CardId) -> Result<Vec<u8>> {
-    Ok(transaction.query_row(
-        "SELECT content_json FROM cards WHERE card_id = ?1",
-        [card.to_string()],
-        // A missing payload is as undecodable as a malformed one.
-        |row| nullable_chat_content(row, 0),
-    )?)
+    Ok(transaction
+        .prepare_cached("SELECT content_json FROM cards WHERE card_id = ?1")?
+        .query_row(
+            [card.to_string()],
+            // A missing payload is as undecodable as a malformed one.
+            |row| nullable_chat_content(row, 0),
+        )?)
+}
+
+fn stored_card_content(transaction: &Transaction<'_>, card: CardId) -> Result<Option<String>> {
+    let Some(bytes) = transaction
+        .prepare_cached("SELECT content_json FROM cards WHERE card_id = ?1")?
+        .query_row([card.to_string()], |row| nullable_chat_content(row, 0))
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(bytes).ok())
+}
+
+/// Preserves unknown JSON fields from the stored card row (or `terminal_recipes`
+/// row for terminal cards) in `write`, returning `true` if any serialized JSON
+/// in `write` changed.
+fn merge_stored_card_unknown(
+    transaction: &Transaction<'_>,
+    card: &CardState,
+    stored_chat: Option<(Vec<u8>, crate::chat::Session)>,
+    write: &mut CardWrite<'_>,
+) -> Result<bool> {
+    match &card.kind {
+        CardKind::Chat(session) => {
+            let Some((stored_bytes, stored_session)) = stored_chat else {
+                return Ok(false);
+            };
+            let Ok(stored_str) = std::str::from_utf8(&stored_bytes) else {
+                return Ok(false);
+            };
+            let merged = keep_unknown_with(stored_str, &stored_session, session)?;
+            let changed = write.content_json.as_deref() != Some(merged.as_str());
+            if changed {
+                write.content_json = Some(merged);
+            }
+            Ok(changed)
+        }
+        CardKind::PullRequests(view) => {
+            let Some(stored_str) = stored_card_content(transaction, card.id)? else {
+                return Ok(false);
+            };
+            let merged = keep_unknown(&stored_str, view)?;
+            let changed = write.content_json.as_deref() != Some(merged.as_str());
+            if changed {
+                write.content_json = Some(merged);
+            }
+            Ok(changed)
+        }
+        CardKind::Repository(view) => {
+            let Some(stored_str) = stored_card_content(transaction, card.id)? else {
+                return Ok(false);
+            };
+            let merged = keep_unknown(&stored_str, view)?;
+            let changed = write.content_json.as_deref() != Some(merged.as_str());
+            if changed {
+                write.content_json = Some(merged);
+            }
+            Ok(changed)
+        }
+        CardKind::Terminal(terminal) => {
+            let CardPayloadWrite::Terminal {
+                recipe_json,
+                continuity_json,
+                owned_codex_listener,
+                ..
+            } = &mut write.payload
+            else {
+                return Ok(false);
+            };
+            let Some((stored_id, stored_recipe, stored_continuity, stored_listener)) = transaction
+                .prepare_cached(
+                    "SELECT terminal_id, recipe_json, continuity_json, owned_codex_listener
+                     FROM terminal_recipes WHERE card_id = ?1",
+                )?
+                .query_row([card.id.to_string()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })
+                .optional()?
+            else {
+                return Ok(false);
+            };
+            if stored_id != terminal.id.to_string() {
+                return Ok(false);
+            }
+            let mut updated = false;
+            let merged_recipe = keep_unknown(&stored_recipe, &terminal.launch)?;
+            if merged_recipe != *recipe_json {
+                *recipe_json = merged_recipe;
+                updated = true;
+            }
+            let merged_continuity = keep_unknown(&stored_continuity, &terminal.continuity)?;
+            if merged_continuity != *continuity_json {
+                *continuity_json = merged_continuity;
+                updated = true;
+            }
+            if let (Some(stored_listener), Some(listener), Some(written_listener)) = (
+                stored_listener.as_deref(),
+                terminal.owned_codex_listener.as_ref(),
+                owned_codex_listener.as_mut(),
+            ) {
+                let merged_listener = keep_unknown(stored_listener, listener)?;
+                if merged_listener != *written_listener {
+                    *written_listener = merged_listener;
+                    updated = true;
+                }
+            }
+            Ok(updated)
+        }
+        CardKind::Browser(_)
+        | CardKind::Settings
+        | CardKind::Accounts
+        | CardKind::Automations
+        | CardKind::Work => Ok(false),
+    }
 }
 
 pub(super) fn nullable_chat_content(
@@ -1587,17 +1970,35 @@ impl<'card> CardWrite<'card> {
             | CardKind::Work => CardPayloadWrite::Inline,
         };
 
+        let mut write = Self {
+            ordinal,
+            existence_json,
+            content_json,
+            payload,
+            content_hash: 0,
+        };
+        write.rehash(workspace_id, card_id, card, kind);
+        Ok(write)
+    }
+
+    fn rehash(
+        &mut self,
+        workspace_id: &str,
+        card_id: &str,
+        card: &CardState,
+        kind: PersistedCardKind,
+    ) {
         let mut hasher = ContentHasher::new();
         hasher
             .text(workspace_id)
             .text(card_id)
-            .integer(ordinal.cast_unsigned())
+            .integer(self.ordinal.cast_unsigned())
             .text(&card.title)
             .real(f64::from(card.width_fraction))
-            .text(&existence_json)
+            .text(&self.existence_json)
             .text(kind.as_str())
-            .optional_text(content_json.as_deref());
-        match &payload {
+            .optional_text(self.content_json.as_deref());
+        match &self.payload {
             CardPayloadWrite::Terminal {
                 terminal_id,
                 recovery_origin,
@@ -1642,14 +2043,7 @@ impl<'card> CardWrite<'card> {
                 hasher.text("inline");
             }
         }
-
-        Ok(Self {
-            ordinal,
-            existence_json,
-            content_json,
-            payload,
-            content_hash: hasher.finish(),
-        })
+        self.content_hash = hasher.finish();
     }
 }
 
@@ -1842,9 +2236,10 @@ pub(super) fn replace_chat_identity_transaction(
             "chat card {card_id} cannot take a source terminal with a new conversation"
         ));
     }
+    let merged = keep_unknown_with(&content, &stored, replacement)?;
     transaction.execute(
         "UPDATE cards SET content_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
-        params![to_json(replacement)?, now_unix_ms(), card_id.to_string()],
+        params![merged, now_unix_ms(), card_id.to_string()],
     )?;
     // As with a terminal relaunch, the payload changed behind the snapshot
     // lane's back, so the next snapshot must take the full write path.
@@ -1870,6 +2265,11 @@ pub(super) fn adopt_chat_identity_transaction(
         return Ok(());
     };
     if kind != PersistedCardKind::Chat.as_str() {
+        if holds_own_console(transaction, card_id)? {
+            // The chat this console gave way to was never saved. The snapshot
+            // that follows stores the one the agent went on in.
+            return Ok(());
+        }
         return Err(invalid_state!("card {card_id} is not a chat card"));
     }
     let content = content.ok_or_else(|| {
@@ -1889,9 +2289,58 @@ pub(super) fn adopt_chat_identity_transaction(
     }
     // The canonical conversation carries the same evidence a new card would.
     validate_chat_identity(transaction, card_id, canonical, None)?;
+    let merged = keep_unknown_with(&content, &stored, canonical)?;
     transaction.execute(
         "UPDATE cards SET content_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
-        params![to_json(canonical)?, now_unix_ms(), card_id.to_string()],
+        params![merged, now_unix_ms(), card_id.to_string()],
+    )?;
+    transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
+    Ok(())
+}
+
+/// Turns a closed chat or non-archived terminal card's stored close into the
+/// one a snapshot that left the card out would have stored, so a returning
+/// chat can reopen it (still subject to `validate_card_conversion`). The
+/// generation stays, as with an adopted identity: it is the base the next
+/// snapshot is written against.
+pub(super) fn retract_chat_close_transaction(
+    transaction: &Transaction<'_>,
+    card_id: CardId,
+) -> Result<()> {
+    let Some((kind, existence, has_content)) = transaction
+        .query_row(
+            "SELECT kind_tag, existence_json, content_json IS NOT NULL FROM cards WHERE card_id = ?1",
+            [card_id.to_string()],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        // The snapshot following this operation stores the card as it is.
+        return Ok(());
+    };
+    let kind = PersistedCardKind::parse(&kind)?;
+    let eligible =
+        kind == PersistedCardKind::Chat || (kind == PersistedCardKind::Terminal && !has_content);
+    if !eligible || StoredExistence::parse(&existence)? != StoredExistence::Closed {
+        return Ok(());
+    }
+    let timestamp = now_unix_ms();
+    let left_out = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: timestamp,
+            reason: Some(SNAPSHOT_ABSENCE_REASON.into()),
+        },
+    };
+    transaction.execute(
+        "UPDATE cards SET existence_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
+        params![to_json(&left_out)?, timestamp, card_id.to_string()],
     )?;
     transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
     Ok(())
@@ -2167,14 +2616,11 @@ pub(super) fn replace_terminal_identity_transaction(
         return Err(invalid_state!("card {card_id} is not a terminal card"));
     }
 
-    let (actual_terminal_id, generation, saved_output) = transaction
+    let (actual_terminal_id, generation) = transaction
         .query_row(
-            "SELECT recipe.terminal_id, recipe.generation, transcript.path_json
-             FROM terminal_recipes AS recipe
-             LEFT JOIN transcript_metadata AS transcript ON recipe.terminal_id = transcript.terminal_id
-             WHERE recipe.card_id = ?1",
+            "SELECT terminal_id, generation FROM terminal_recipes WHERE card_id = ?1",
             [card_id.to_string()],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
         )
         .optional()?
         .ok_or_else(|| {
@@ -2202,30 +2648,8 @@ pub(super) fn replace_terminal_identity_transaction(
             params![to_json(&archived)?, timestamp, owner.to_string()],
         )?;
     }
-    let saved_output: Option<PathBuf> = saved_output
-        .as_deref()
-        .map(|path| from_json("transcript path", path))
-        .transpose()?;
-    save_prior_terminal_output(
-        transaction,
-        Some(card_id),
-        expected_terminal_id,
-        saved_output.as_deref(),
-    )?;
+    release_prior_terminal(transaction, card_id, replacement.id)?;
     save_prior_terminal_outputs(transaction, card_id, previous_output)?;
-    transaction.execute(
-        "DELETE FROM transcript_metadata WHERE terminal_id = ?1",
-        [expected_terminal_id.to_string()],
-    )?;
-    let deleted = transaction.execute(
-        "DELETE FROM terminal_recipes WHERE terminal_id = ?1 AND card_id = ?2",
-        params![expected_terminal_id.to_string(), card_id.to_string()],
-    )?;
-    if deleted != 1 {
-        return Err(invalid_state!(
-            "terminal identity {expected_terminal_id} changed during relaunch"
-        ));
-    }
     // A closed historical owner has just been archived. Updating this same
     // terminal row transfers ownership without dropping its transcript metadata.
     transaction.execute(

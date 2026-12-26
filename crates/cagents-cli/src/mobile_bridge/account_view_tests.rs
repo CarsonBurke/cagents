@@ -46,6 +46,19 @@ fn window(kind: WindowKind, label: &str, used: f32, resets_in: i64) -> UsageWind
     }
 }
 
+/// A used-up allowance of one of Antigravity's pools of models.
+fn pool(name: &str, period: &str, resets_in: i64) -> UsageWindow {
+    UsageWindow {
+        key: format!("agy:{name}:{period}"),
+        ..window(
+            WindowKind::Scoped,
+            &format!("{name} · {period}"),
+            1.0,
+            resets_in,
+        )
+    }
+}
+
 #[test]
 fn accounts_are_called_what_the_desktop_calls_them() {
     let mut registry = Registry::default();
@@ -109,12 +122,12 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
         }
         .standing(&account)
     };
-    // The account-wide window with the least left, not one model's, and not
-    // one that has refilled since.
+    // The account-wide week leads over a tighter session, a special allowance,
+    // or a refilled window.
     let read = standing(&|usage| {
         usage.windows = vec![
             window(WindowKind::Scoped, "Opus", 0.95, 3_600),
-            window(WindowKind::Session, "5-hour", 1.0, 30),
+            window(WindowKind::Session, "5-hour", 0.94, 3_600),
             window(WindowKind::Weekly, "Weekly", 0.424, 7_200),
         ];
     });
@@ -125,6 +138,41 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
                 label: "Weekly".into(),
                 left_percent: 57,
                 resets_at: Some(NOW + 7_200_000),
+            }),
+            ..Standing::default()
+        }
+    );
+    // For Antigravity, the main Gemini week leads while not limited even when
+    // the third-party pool is exhausted.
+    let agy_standing = standing(&|usage| {
+        usage.status = UsageStatus::Warning;
+        usage.windows = vec![
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-5h".into(),
+                ..window(WindowKind::Scoped, "Gemini Models · 5-hour", 0.94, 3_300)
+            },
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-weekly".into(),
+                ..window(WindowKind::Scoped, "Gemini Models · Weekly", 0.69, 500_000)
+            },
+            UsageWindow {
+                key: "agy:Claude and GPT models:3p-weekly".into(),
+                ..window(
+                    WindowKind::Scoped,
+                    "Claude and GPT models · Weekly",
+                    1.0,
+                    500_000,
+                )
+            },
+        ];
+    });
+    assert_eq!(
+        agy_standing,
+        Standing {
+            allowance: Some(api::Allowance {
+                label: "Gemini Models · Weekly".into(),
+                left_percent: 31,
+                resets_at: Some(NOW + 500_000_000),
             }),
             ..Standing::default()
         }
@@ -147,6 +195,57 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
     });
     assert!(read.limited);
     assert_eq!(read.allowance.unwrap().left_percent, 0);
+    // Out of two limits, it waits for the one that resets last, also where
+    // the provider refuses it outright.
+    for allowed in [None, Some(false)] {
+        let read = standing(&|usage| {
+            usage.status = UsageStatus::Limited;
+            usage.ordinary_usage_allowed = allowed;
+            usage.windows = vec![
+                window(WindowKind::Session, "5-hour", 1.0, 7_200),
+                window(WindowKind::Weekly, "Weekly", 1.0, 259_200),
+            ];
+        });
+        assert_eq!(
+            read,
+            Standing {
+                limited: true,
+                allowance: Some(api::Allowance {
+                    label: "Weekly".into(),
+                    left_percent: 0,
+                    resets_at: Some(NOW + 259_200_000),
+                }),
+                ..Standing::default()
+            }
+        );
+    }
+    // Out of every model's allowance, it is back with the first model.
+    let read = standing(&|usage| {
+        usage.status = UsageStatus::Limited;
+        usage.windows = vec![
+            pool("Gemini", "5-hour", 7_200),
+            pool("Gemini", "Weekly", 259_200),
+            pool("Others", "Weekly", 172_800),
+        ];
+    });
+    assert!(read.limited);
+    let allowance = read.allowance.unwrap();
+    assert_eq!(
+        (allowance.label.as_str(), allowance.resets_at),
+        ("Others · Weekly", Some(NOW + 172_800_000))
+    );
+    // As does a refusal that came without figures of its own.
+    let read = standing(&|usage| {
+        usage.status = UsageStatus::Limited;
+        usage.windows = vec![window(WindowKind::Weekly, "Weekly", 0.9, 7_200)];
+    });
+    assert_eq!(
+        read,
+        Standing {
+            limited: true,
+            ..Standing::default()
+        }
+    );
     let read = standing(&|usage| usage.status = UsageStatus::NeedsLogin);
     assert_eq!(
         read,

@@ -1,0 +1,30 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatStop"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatStopReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatStop": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "seen",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatStopReply": {
+      "Struct": [
+        [
+          "late",
+          "Bool"
+        ]
+      ]
+    }
+  }
+}

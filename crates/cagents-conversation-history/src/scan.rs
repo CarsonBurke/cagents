@@ -6,7 +6,8 @@
 //! checking that the bytes before that point are still the ones it read. Only
 //! records whose text could matter are parsed; the rest are skipped by a
 //! substring test, which keeps a first read of a large history cheap.
-use crate::agent::Provider;
+use crate::agent::codex::{GoalRecord, goal_record, long_goal};
+use crate::{agent::Provider, chat::harness};
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -14,13 +15,9 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A record longer than this is skipped: it is tool output or an attachment,
-/// never a name, a prompt worth showing, or a declaration.
-const MAX_LINE_BYTES: usize = 256 * 1024;
-/// As [`MAX_LINE_BYTES`], for reading everything that was said: a prompt may
-/// hold a long paste, or carry pictures.
-#[cfg(feature = "host")]
-const MAX_SAID_BYTES: usize = 32 << 20;
+/// A record longer than this is skipped. A prompt may hold a long paste or
+/// carry pictures, in all up to the 30 MiB that Claude takes in a request.
+const MAX_RECORD_BYTES: usize = 32 << 20;
 /// How much of one part of a message is read.
 const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
@@ -95,6 +92,9 @@ pub struct Scan {
     /// and whether each came from a record of its own rather than one a
     /// fork copied from the conversation it was forked from.
     directories: Vec<(PathBuf, bool)>,
+    /// The user set a Codex goal whose text is in a record still to come,
+    /// which a later read may be the one to reach.
+    long_goal_asked: bool,
     found: Summary,
 }
 
@@ -156,7 +156,7 @@ pub fn scan(
         &mut file,
         &mut reader,
         (position, len),
-        (READ_CHUNK, MAX_LINE_BYTES),
+        (READ_CHUNK, MAX_RECORD_BYTES),
         cancel,
         |reader| reader.scan.settled_negative(),
     )?;
@@ -254,7 +254,7 @@ pub(crate) fn listen(
         &mut file,
         &mut reader,
         (from, len),
-        (READ_CHUNK, MAX_SAID_BYTES),
+        (READ_CHUNK, MAX_RECORD_BYTES),
         cancel,
         |reader| reader.scan.settled_negative() || reader.scan.offset - from >= length,
     )?;
@@ -263,6 +263,7 @@ pub(crate) fn listen(
     let mut place = Scan {
         offset: scan.offset,
         identity: scan.identity,
+        long_goal_asked: scan.long_goal_asked,
         ..Scan::default()
     };
     place.boundary = boundary(&mut file, &place)?;
@@ -351,17 +352,18 @@ pub(crate) fn read_records<R: Reader>(
 /// prompt usually ends within the first 15 KiB, after a session header,
 /// injected instructions and a file snapshot. A conversation started by a
 /// command can run a few agent turns first; the latest seen ended at 1.5 MiB.
-/// One that starts later than this is left unnamed.
+/// One that starts later than this is left unnamed; one that starts before it
+/// is read to its end, which a picture in it can put far past this.
 pub const HEAD_BYTES: u64 = 2 << 20;
 /// A head read's reads, small because its prompt is usually in the first.
 const HEAD_CHUNK: usize = 64 << 10;
 
 /// The first prompt of the conversation at `path` that `accept` takes, read
-/// from no more than the first `limit` bytes and with the picker's rules for
-/// what the user wrote. Reading stops at that prompt, so a long history costs
-/// no more than a short one. `None` when no prompt in that opening is
-/// accepted, the transcript is not a resumable conversation, the read was
-/// cancelled or the file is missing, unreadable or a link.
+/// from the records that start in the first `limit` bytes and with the
+/// picker's rules for what the user wrote. Reading stops at that prompt, so a
+/// long history costs no more than a short one. `None` when no prompt in that
+/// opening is accepted, the transcript is not a resumable conversation, the
+/// read was cancelled or the file is missing, unreadable or a link.
 pub fn first_prompt<T>(
     provider: Provider,
     path: &Path,
@@ -393,18 +395,19 @@ pub(crate) fn first_prompt_with_images<T>(
     let mut reader = Records::new(provider, path, &mut scan);
     reader.newest_prompt = Some(None);
     let mut accepted = None;
+    let end = limit.saturating_add(MAX_RECORD_BYTES as u64);
     read_records(
         &mut file,
         &mut reader,
-        (0, metadata.len().min(limit)),
-        (HEAD_CHUNK, MAX_LINE_BYTES),
+        (0, metadata.len().min(end)),
+        (HEAD_CHUNK, MAX_RECORD_BYTES),
         cancel,
         |reader| {
             if let Some((prompt, has_image)) = reader.newest_prompt.as_mut().and_then(Option::take)
             {
                 accepted = accept(&prompt, has_image);
             }
-            accepted.is_some() || reader.scan.settled_negative()
+            accepted.is_some() || reader.scan.settled_negative() || reader.scan.offset >= limit
         },
     )?;
     accepted
@@ -534,6 +537,8 @@ struct Finders {
     codex_context: memmem::Finder<'static>,
     codex_user: memmem::Finder<'static>,
     codex_old_user: memmem::Finder<'static>,
+    codex_goal: memmem::Finder<'static>,
+    codex_goal_update: memmem::Finder<'static>,
     codex_agent: memmem::Finder<'static>,
     codex_old_agent: memmem::Finder<'static>,
     codex_complete: memmem::Finder<'static>,
@@ -561,6 +566,8 @@ impl Finders {
             codex_context: memmem::Finder::new(b"\"turn_context\""),
             codex_user: memmem::Finder::new(b"\"UserMessage\""),
             codex_old_user: memmem::Finder::new(b"\"user_message\""),
+            codex_goal: memmem::Finder::new(br#"source=\"user_goal\""#),
+            codex_goal_update: memmem::Finder::new(b"\"thread_goal_updated\""),
             codex_agent: memmem::Finder::new(b"\"AgentMessage\""),
             codex_old_agent: memmem::Finder::new(b"\"agent_message\""),
             codex_complete: memmem::Finder::new(b"\"task_complete\""),
@@ -641,7 +648,10 @@ impl<'a> Records<'a> {
             Provider::Codex => {
                 let meta = !declared && has(&self.finder.codex_meta);
                 let context = has(&self.finder.codex_context);
-                let prompt = has(&self.finder.codex_user) || has(&self.finder.codex_old_user);
+                let prompt = has(&self.finder.codex_user)
+                    || has(&self.finder.codex_old_user)
+                    || has(&self.finder.codex_goal)
+                    || self.scan.long_goal_asked && has(&self.finder.codex_goal_update);
                 let agent = has(&self.finder.codex_agent) || has(&self.finder.codex_old_agent);
                 let complete = has(&self.finder.codex_complete);
                 if !(meta || context || prompt || agent || complete || titled) {
@@ -870,6 +880,23 @@ impl<'a> Records<'a> {
                     self.prompt(prompt, false);
                 }
             }
+            // A goal the user set is recorded only as a message to the model.
+            (Some("response_item"), Some("message")) if payload["role"] == "user" => {
+                match content_text(&payload["content"])
+                    .as_deref()
+                    .and_then(goal_record)
+                {
+                    Some(GoalRecord::Asked(goal)) => self.prompt(goal, false),
+                    Some(GoalRecord::AskedLong) => self.scan.long_goal_asked = true,
+                    Some(GoalRecord::Hidden) | None => {}
+                }
+            }
+            (Some("event_msg"), Some("thread_goal_updated")) if self.scan.long_goal_asked => {
+                if let Some(goal) = long_goal(payload) {
+                    self.scan.long_goal_asked = false;
+                    self.prompt(goal, false);
+                }
+            }
             (Some("event_msg"), Some("agent_message")) => {
                 self.scan.found.replies += 1;
                 if let Some(reply) = text(&payload["message"]) {
@@ -1045,7 +1072,8 @@ fn content_text(content: &Value) -> Option<String> {
             continue;
         };
         // Told by its end, which the cut below takes from a long one.
-        if internal(text) || crate::agent_execution::mailbox::looks_like_delivery(text.trim()) {
+        if harness::opens(text) || crate::agent_execution::mailbox::looks_like_delivery(text.trim())
+        {
             continue;
         }
         if !joined.is_empty() {
@@ -1054,29 +1082,6 @@ fn content_text(content: &Value) -> Option<String> {
         joined.push_str(&text[..text.floor_char_boundary(text.len().min(PART_BYTES))]);
     }
     (!joined.trim().is_empty()).then_some(joined)
-}
-
-/// Text a provider or a harness put in the user's turn that the user did not
-/// write: reminders, injected instructions, hook and command output.
-fn internal(text: &str) -> bool {
-    let text = text.trim_start();
-    const PREFIXES: [&str; 14] = [
-        "<system-reminder>",
-        "<task-notification>",
-        "<local-command-",
-        "<bash-",
-        "<user-prompt-submit-hook>",
-        "<environment_context>",
-        "<user_instructions>",
-        "<INSTRUCTIONS>",
-        "# AGENTS.md instructions",
-        "Caveat: The messages below were generated by the user while running local commands",
-        "Base directory for this skill:",
-        "[Request interrupted by user",
-        "This session is being continued from a previous conversation",
-        "<turn_aborted>",
-    ];
-    PREFIXES.iter().any(|prefix| text.starts_with(prefix))
 }
 
 /// What the user wrote, without the context wrapped around it, or `None`
@@ -1092,7 +1097,7 @@ pub fn clean_prompt(provider: Provider, text: &str) -> Option<String> {
     }
     let trimmed = text.trim();
     if trimmed.is_empty()
-        || internal(trimmed)
+        || harness::opens(trimmed)
         // cagents gave the conversation another session's message as a prompt.
         || crate::agent_execution::mailbox::looks_like_delivery(trimmed)
     {
@@ -1483,6 +1488,85 @@ mod tests {
         assert_eq!(summary.name, None);
     }
 
+    #[test]
+    fn a_codex_goal_the_user_set_is_a_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        let note = |source: &str, body: &str| {
+            let text = format!(
+                "<codex_internal_context source=\"{source}\">\n{body}\n</codex_internal_context>"
+            );
+            json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}})
+        };
+        let updated = |objective: &str| json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"objective":objective}}});
+        let long = format!("Then profile it. {}", "x".repeat(700));
+        write(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{"id":ID,"cwd":"/work/api","source":"cli"}}),
+                note("user_goal", "User set the goal: \"Fix the login test\""),
+                updated("Fix the login test"),
+                note("goal", "Continue working toward the active thread goal."),
+                note("user_goal", "User set goal status: \"paused\"."),
+                note(
+                    "user_goal",
+                    "User set the goal: [objective omitted; exceeds the evidence limit].",
+                ),
+                updated("Fix the login test"),
+                updated(&long),
+                updated(&long),
+            ],
+        );
+        let scan = read(Provider::Codex, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!(summary.prompts, 2);
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("/goal Fix the login test")
+        );
+        assert!(
+            summary
+                .last_prompt
+                .as_deref()
+                .unwrap()
+                .starts_with("/goal Then profile it.")
+        );
+    }
+
+    #[test]
+    fn a_long_codex_goal_is_found_when_its_text_comes_after_a_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rollout.jsonl");
+        write(
+            &path,
+            &[
+                json!({"type":"session_meta","payload":{"id":ID,"cwd":"/work/api","source":"cli"}}),
+                json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<codex_internal_context source=\"user_goal\">\nUser set the goal: [objective omitted; exceeds the evidence limit].\n</codex_internal_context>"}]}}),
+            ],
+        );
+        let before = read(Provider::Codex, &path, None);
+        assert_eq!(before.summary().unwrap().prompts, 0);
+        // As the catalog keeps it until the transcript grows.
+        let kept: Scan = postcard::from_bytes(&postcard::to_stdvec(&before).unwrap()).unwrap();
+        let objective = format!("Profile it. {}", "x".repeat(700));
+        write(
+            &path,
+            &[
+                json!({"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"objective":objective}}}),
+            ],
+        );
+        let scan = read(Provider::Codex, &path, Some(&kept));
+        let summary = scan.summary().unwrap();
+        assert_eq!(summary.prompts, 1);
+        assert!(
+            summary
+                .first_prompt
+                .as_deref()
+                .unwrap()
+                .starts_with("/goal Profile it.")
+        );
+    }
+
     /// Current Codex rollouts carry the user's words only as completed items;
     /// the injected AGENTS.md and environment context are not prompts.
     #[test]
@@ -1633,6 +1717,71 @@ mod tests {
         assert!(scan(Provider::Claude, &path, None, &AtomicBool::new(true)).is_none());
     }
 
+    /// Claude Code keeps the pictures of a message in its record.
+    #[test]
+    fn a_message_with_a_screenshot_is_read_like_any_other() {
+        let screenshot = |text: &str, bytes: usize| {
+            claude_user(json!([
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(bytes)}},
+                {"type":"text","text":text},
+            ]))
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("t.jsonl");
+        write(
+            &path,
+            &[
+                screenshot("Why is this button cut off?", 300 * 1024),
+                claude_reply("Its row is too narrow."),
+                claude_user(json!("Widen it")),
+                screenshot("Now the label wraps", 3 * READ_CHUNK),
+            ],
+        );
+        let scan = read(Provider::Claude, &path, None);
+        let summary = scan.summary().unwrap();
+        assert_eq!((summary.prompts, summary.replies), (3, 1));
+        assert_eq!(
+            summary.first_prompt.as_deref(),
+            Some("Why is this button cut off?")
+        );
+        assert_eq!(summary.last_prompt.as_deref(), Some("Now the label wraps"));
+        assert_eq!(
+            summary.asked,
+            "Why is this button cut off?\nWiden it\nNow the label wraps"
+        );
+    }
+
+    /// The message a chat opens with names it, however large its picture is.
+    /// Nothing that starts past the limit is read.
+    #[test]
+    fn a_head_read_finishes_the_record_it_is_in() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(format!("{ID}.jsonl"));
+        write(
+            &path,
+            &[
+                claude_user(json!([
+                    {"type":"image","source":{"type":"base64","media_type":"image/png","data":"A".repeat(HEAD_BYTES as usize)}},
+                    {"type":"text","text":"Why is this button cut off?"},
+                ])),
+                claude_user(json!("Widen it")),
+            ],
+        );
+        let mut offered = Vec::new();
+        let accepted = first_prompt_with_images(
+            Provider::Claude,
+            &path,
+            HEAD_BYTES,
+            &AtomicBool::new(false),
+            |prompt, has_image| {
+                offered.push((prompt.to_owned(), has_image));
+                None::<()>
+            },
+        );
+        assert!(accepted.is_none());
+        assert_eq!(offered, [("Why is this button cut off?".to_owned(), true)]);
+    }
+
     #[test]
     fn oversized_records_are_skipped_without_losing_later_ones() {
         let directory = tempfile::tempdir().unwrap();
@@ -1641,7 +1790,7 @@ mod tests {
             &path,
             &[
                 claude_user(json!("Question")),
-                claude_reply(&"x".repeat(3 * MAX_LINE_BYTES)),
+                claude_reply(&"x".repeat(MAX_RECORD_BYTES)),
                 claude_reply("Short answer"),
             ],
         );

@@ -11,9 +11,12 @@
 //! on it, in room the preview keeps whatever it shows.
 
 use super::*;
-use crate::sidebar::{
-    AttentionSummary,
-    navigation::{Activation, Current},
+use crate::{
+    interaction::{Ends, ListStep},
+    sidebar::{
+        AttentionSummary,
+        navigation::{Activation, Current},
+    },
 };
 use cosmic::Theme;
 
@@ -164,7 +167,7 @@ fn composite(under: iced::Color, over: iced::Color) -> iced::Color {
 
 /// The panel's background, which the scrolled list and the footer fade into.
 pub(super) fn panel_color(theme: &Theme) -> iced::Color {
-    theme.current_container().component.base.into()
+    design::floating_fill(theme)
 }
 
 /// A row's background: the panel's, under the selected row's accent tint
@@ -261,7 +264,11 @@ impl Cagents {
         direction: crate::workspace::FocusDirection,
         modifiers: keyboard::Modifiers,
     ) -> Task<Message> {
-        if self.workspace_inputs_blocked() || self.focused_repository_is_saving() {
+        if self.workspace_inputs_blocked() {
+            return Task::none();
+        }
+        if self.focused_repository_is_saving() {
+            self.report_command_awaits_save();
             return Task::none();
         }
         let Some(action) = self.next_workspace(direction) else {
@@ -383,13 +390,6 @@ impl Cagents {
                 },
                 self.workspace_cycle_modifiers,
             ),
-            keyboard::Key::Named(Named::Home) => self.select_workspace_preview(0),
-            keyboard::Key::Named(Named::End) => self.select_workspace_preview(
-                self.chrome_ui
-                    .workspace_switcher_rows
-                    .len()
-                    .saturating_sub(1),
-            ),
             keyboard::Key::Named(Named::ArrowDown | Named::ArrowRight) => self.cycle_workspace(
                 crate::workspace::FocusDirection::Right,
                 self.workspace_cycle_modifiers,
@@ -398,16 +398,33 @@ impl Cagents {
                 crate::workspace::FocusDirection::Left,
                 self.workspace_cycle_modifiers,
             ),
-            _ => match workspace_widget::global_shortcut(
-                event,
-                &self.settings.keyboard_shortcuts,
-                self.focused_pane(),
-            ) {
-                Some(workspace_widget::GlobalShortcut::CycleWorkspace(direction)) => {
-                    self.cycle_workspace(direction, *modifiers)
+            _ => {
+                // Ctrl+Alt+Page Down cycles workspaces, and goes on doing so
+                // while its modifiers hold the switcher open.
+                if let Some(workspace_widget::GlobalShortcut::CycleWorkspace(direction)) =
+                    workspace_widget::global_shortcut(
+                        event,
+                        &self.settings.keyboard_shortcuts,
+                        self.focused_pane(),
+                    )
+                {
+                    return self.cycle_workspace(direction, *modifiers);
                 }
-                _ => Task::none(),
-            },
+                let keyboard::Key::Named(key) = key else {
+                    return Task::none();
+                };
+                ListStep::named(*key)
+                    .and_then(|step| {
+                        ROWS.step(
+                            step,
+                            self.workspace_history.cycle_index(),
+                            self.chrome_ui.workspace_switcher_rows.len(),
+                            self.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING,
+                            Ends::Wrap,
+                        )
+                    })
+                    .map_or_else(Task::none, |index| self.select_workspace_preview(index))
+            }
         }
     }
 
@@ -452,16 +469,18 @@ impl Cagents {
             .collect()
     }
 
-    /// The branch a channel works on: that of the worktree its focused pane
-    /// runs in.
+    /// The branch a channel works on: its pinned checkout first, else the
+    /// worktree its focused pane runs in.
     fn channel_branch(&self, channel: crate::model::ChannelId) -> Option<&str> {
         let channel = self
             .durable
             .channels
             .iter()
             .find(|candidate| candidate.id == channel)?;
-        let card = channel.focused.or_else(|| channel.cards.first().copied())?;
-        let directory = worktree_ui::card_directory(self.card_state(card)?)?;
+        let directory = channel.checkout.as_deref().or_else(|| {
+            let card = channel.focused.or_else(|| channel.cards.first().copied())?;
+            worktree_ui::card_directory(self.card_state(card)?)
+        })?;
         let worktrees = || {
             self.sidebar_model
                 .projects
@@ -945,6 +964,7 @@ impl Cagents {
             crate::ui_trace::latency_to_next_frame("workspace switcher preview", since);
         }
         self.chrome_ui.workspace_switcher_preview = wanted;
+        self.advance_start_line();
         self.trim_warm_chats();
         self.lifecycle_sweep()
     }
@@ -971,7 +991,7 @@ impl Cagents {
         let rows = crate::ui_controls::listbox::held_listbox(
             rows,
             crate::ui_controls::listbox::option_id("workspace-switcher.list"),
-            "Workspaces",
+            "Channels and worktrees",
             Some(row_id(selected)),
         );
         // Rows passing an edge fade into the panel. The rail stays clear of
@@ -1240,7 +1260,9 @@ impl Cagents {
             .height(Length::Fill)
             .clip(true)
             .into(),
-            _ => iced::widget::Space::new().into(),
+            _ => self
+                .workspace_switcher_static_preview(card)
+                .unwrap_or_else(|| iced::widget::Space::new().into()),
         };
         widget::column::with_children(vec![
             self.workspace_switcher_pane_heading(card),
@@ -1250,6 +1272,68 @@ impl Cagents {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
+    }
+
+    /// Centered summary shown in the switcher detail area for panes that have
+    /// no live transcript or terminal preview (editor, browser, PRs, Work, etc.).
+    fn workspace_switcher_static_preview(&self, card: CardId) -> Option<Element<'_, Message>> {
+        let state = self.card_state(card)?;
+        if matches!(state.kind, CardKind::Chat(_) | CardKind::Terminal(_)) {
+            return None;
+        }
+        let icon = self.card_icon(card);
+        let (title, edge, detail): (String, crate::ui_controls::FadeEdge, Option<String>) =
+            match &state.kind {
+                CardKind::Repository(view) => {
+                    let selected = match self.cards.get(&card) {
+                        Some(CardRuntime::Repository(runtime)) => runtime
+                            .selected_path()
+                            .map(|path| path.display().to_string()),
+                        _ => None,
+                    }
+                    .or_else(|| {
+                        view.selected_file
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                    });
+                    let worktree = crate::ui_controls::display_path(&view.worktree).into_owned();
+                    match selected {
+                        Some(path) => (path, crate::ui_controls::FadeEdge::Start, Some(worktree)),
+                        None => (
+                            "No file selected".to_owned(),
+                            crate::ui_controls::FadeEdge::End,
+                            Some(worktree),
+                        ),
+                    }
+                }
+                CardKind::Browser(session) => (
+                    session.site().to_owned(),
+                    crate::ui_controls::FadeEdge::End,
+                    None,
+                ),
+                _ => (
+                    self.card_labels(Some(&state.kind)).type_label.to_owned(),
+                    crate::ui_controls::FadeEdge::End,
+                    None,
+                ),
+            };
+        let mut column = widget::column::with_capacity(3)
+            .spacing(space::XS)
+            .align_x(Alignment::Center)
+            .push(crate::ui_controls::passive_icon(icon, 24))
+            .push(crate::ui_controls::FadeText::heading(title).edge(edge));
+        if let Some(detail) = detail {
+            column = column.push(
+                crate::ui_controls::FadeText::caption(detail)
+                    .edge(crate::ui_controls::FadeEdge::Start),
+            );
+        }
+        Some(
+            widget::container(column)
+                .padding(space::M)
+                .center(Length::Fill)
+                .into(),
+        )
     }
 
     /// What pane `card` is doing, when that is known: an agent's activity, or
@@ -1435,6 +1519,35 @@ mod tests {
 
         assert_eq!(app.durable.active_channel, Some(ids[2]));
         assert!(app.chrome_ui.workspace_preview.is_none());
+    }
+
+    /// A page goes by the rows in view and stops at an end; the shortcut that
+    /// holds the switcher open, itself a page key, still steps by one.
+    #[test]
+    fn page_keys_step_a_page_unless_they_are_the_held_shortcut() {
+        let mut app = super::super::tests::workspace_switcher_test_app(40);
+        drop(app.cycle_workspace(
+            crate::workspace::FocusDirection::Right,
+            keyboard::Modifiers::ALT,
+        ));
+        let press = |app: &mut Cagents, key, modifiers| {
+            let event = super::super::tests::KeyPress::named(key)
+                .modifiers(modifiers)
+                .event();
+            drop(app.workspace_switcher_key(&event));
+            app.workspace_history.cycle_index().unwrap()
+        };
+        use keyboard::key::Named;
+        let alt = keyboard::Modifiers::ALT;
+        assert_eq!(press(&mut app, Named::Home, alt), 0);
+        let page = ROWS.page(app.workspace_switcher_geometry().list_height + 2.0 * LIST_PADDING);
+        assert!((2..20).contains(&page), "{page} rows a page");
+        assert_eq!(press(&mut app, Named::PageDown, alt), page);
+        assert!(app.workspace_switcher_shows_row(page));
+        assert_eq!(press(&mut app, Named::PageUp, alt), 0);
+        assert_eq!(press(&mut app, Named::PageUp, alt), 0, "it doesn't wrap");
+        let shortcut = keyboard::Modifiers::COMMAND | alt;
+        assert_eq!(press(&mut app, Named::PageDown, shortcut), 1);
     }
 
     #[test]

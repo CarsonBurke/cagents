@@ -73,12 +73,12 @@ impl Readiness {
             Self::Ready => "Ready",
             Self::OutOfUsage => "Signed in, usage limit reached",
             Self::Checking => "Checking…",
-            Self::SelfManaged => "Installed, keeps its own sign-ins",
-            Self::Unreported => "Installed, reports no sign-in",
-            Self::Unconfirmed { signed_in_at: None } => "Installed, sign-in not confirmed",
+            Self::SelfManaged => "Ready (manages its own sign-ins)",
+            Self::Unreported => "Ready (doesn't report sign-in)",
+            Self::Unconfirmed { signed_in_at: None } => "Couldn't confirm sign-in",
             Self::Unconfirmed {
                 signed_in_at: Some(_),
-            } => "Signed in when last checked",
+            } => "Signed in earlier · couldn't recheck",
             Self::SignedOut { again: false } => "Not signed in",
             Self::SignedOut { again: true } => "Signed out",
             Self::Unknown => "Couldn't check",
@@ -143,7 +143,7 @@ impl State {
             };
         }
         if probe::confirms_login(usage.identity.as_ref(), snapshot.status) && !never_set_up {
-            return match snapshot.status {
+            return match snapshot.summary_status(now) {
                 _ if !current || usage.failure.is_some() => {
                     // A quiet retry of a check that failed changes nothing
                     // the person can use, so it doesn't flicker.
@@ -324,7 +324,7 @@ mod tests {
         );
         assert_eq!(
             state.readiness(provider).label(),
-            "Installed, sign-in not confirmed"
+            "Couldn't confirm sign-in"
         );
         // Its answer still counts when it comes.
         answered(

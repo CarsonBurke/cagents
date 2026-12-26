@@ -3,13 +3,14 @@
 use crate::chat::{
     PermissionBehavior, PermissionEnvironment, PermissionRule, PermissionSettings,
     PermissionSettingsUpdate,
+    failure::permission::{not_applied, not_removed},
 };
 use serde_json::{Map, Value, json};
 
 const MAX_ENTRIES: usize = 512;
 const MAX_ENTRY_BYTES: usize = 4096;
 const MAX_SETTINGS_BYTES: usize = 128 * 1024;
-const FLAG_SOURCE: &str = "flagSettings";
+pub(super) const FLAG_SOURCE: &str = "flagSettings";
 
 #[derive(Debug, Clone)]
 pub(super) struct Snapshot {
@@ -206,13 +207,9 @@ impl Snapshot {
         if present == should_be_present {
             Ok(())
         } else if should_be_present {
-            Err(format!(
-                "Claude did not apply the {description}. Check the entry's syntax and Claude's policy, then try again. The panel shows Claude's actual settings."
-            ))
+            Err(not_applied(description))
         } else {
-            Err(format!(
-                "Claude did not remove the {description}; it may be set by a settings file the conversation cannot change. The panel shows Claude's actual settings."
-            ))
+            Err(not_removed(description))
         }
     }
 }

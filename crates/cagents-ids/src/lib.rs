@@ -77,6 +77,28 @@ id_type!(AgentId);
 id_type!(RunId);
 id_type!(MessageId);
 
+/// The fewest characters of an ID that name it, so a short word or number that
+/// names nothing isn't taken for the start of some unrelated ID. Listings
+/// print eight or more.
+pub const MIN_ID_PREFIX: usize = 4;
+
+/// `handle` as the lower-case start of an ID, or a whole one: at least
+/// [`MIN_ID_PREFIX`] characters, each a hexadecimal digit or a hyphen where an
+/// ID has it. `None` for anything else, which no command may match to an ID.
+pub fn id_prefix(handle: &str) -> Option<String> {
+    const WHOLE: &str = "00000000-0000-0000-0000-000000000000";
+    let prefix = handle.to_ascii_lowercase();
+    let fits = (MIN_ID_PREFIX..=WHOLE.len()).contains(&prefix.len())
+        && prefix.bytes().zip(WHOLE.bytes()).all(|(given, place)| {
+            if place == b'-' {
+                given == b'-'
+            } else {
+                given.is_ascii_hexdigit()
+            }
+        });
+    fits.then_some(prefix)
+}
+
 macro_rules! evidence_type {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -120,3 +142,32 @@ macro_rules! evidence_type {
 evidence_type!(BootId);
 evidence_type!(HostSessionId);
 evidence_type!(HostIncarnation);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_four_or_more_characters_of_an_id_are_the_start_of_one() {
+        let whole = "1a2b3c4d-0000-4000-8000-000000000001";
+        for given in ["1a2b", "1a2b3c4d", "1a2b3c4d-", "1a2b3c4d-00", whole] {
+            assert_eq!(id_prefix(given).as_deref(), Some(given));
+        }
+        assert_eq!(id_prefix("1A2B3").as_deref(), Some("1a2b3"));
+        let longer = format!("{whole}0");
+        for given in [
+            "",
+            "7",
+            "fe",
+            "1a2",
+            "#1234",
+            "work",
+            "1a2b-3c4d",
+            "1a2b3c4d0",
+            " 1a2b",
+            &longer,
+        ] {
+            assert_eq!(id_prefix(given), None, "{given:?}");
+        }
+    }
+}

@@ -11,6 +11,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 pub use ghostty_vt_sys as ffi;
 
+mod copy;
 pub mod error;
 pub mod fmt;
 pub mod focus;

@@ -1653,6 +1653,34 @@ fn metadata_bursts_ignore_locks_but_keep_real_rename_destinations() {
 }
 
 #[test]
+fn a_checkout_inside_a_bare_repository_keeps_its_own_lock_files() {
+    let mut project = project(Path::new("/repo"));
+    let common = project.common_dir.clone();
+    project.worktrees.remove(0);
+    let main = &mut project.worktrees[0];
+    main.root = common.join("main");
+    main.git_dir = common.join("worktrees/main");
+    main.census = census(&["Cargo.lock", "logs/today.txt"]);
+    let (id, root) = (main.id, main.root.clone());
+    for path in ["Cargo.lock", "logs/today.txt"] {
+        let change = project.change(&modified(root.join(path))).unwrap();
+        assert_eq!(change.worktrees, BTreeSet::from([id]), "{path}");
+        assert!(!change.membership && !change.topology, "{path}");
+    }
+    for path in [
+        "index.lock",
+        "logs/HEAD",
+        "worktrees/main/index.lock",
+        "worktrees/main/logs/HEAD",
+    ] {
+        assert!(
+            project.change(&modified(common.join(path))).is_none(),
+            "{path}"
+        );
+    }
+}
+
+#[test]
 fn metadata_status_and_topology_keep_their_original_worktree_scope() {
     use notify::event::{CreateKind, RemoveKind};
 
@@ -1687,16 +1715,22 @@ fn metadata_status_and_topology_keep_their_original_worktree_scope() {
             .unwrap()
             .membership
     );
-    for kind in [
-        EventKind::Create(CreateKind::Folder),
-        EventKind::Remove(RemoveKind::Folder),
+    for (kind, appeared) in [
+        (EventKind::Create(CreateKind::Folder), true),
+        (EventKind::Remove(RemoveKind::Folder), false),
     ] {
         let change = project
             .change(&Event::new(kind).add_path(source.clone()))
             .unwrap();
         assert!(change.membership);
+        assert_eq!(change.directories, appeared, "{kind:?}");
         assert_eq!(change.worktrees, BTreeSet::from([linked.id]));
     }
+    // An index write moves the census, not what stands on disk.
+    let staged = project
+        .change(&modified(linked.git_dir.join("index")))
+        .unwrap();
+    assert!(staged.membership && !staged.directories);
     assert!(
         project
             .change(&modified(linked.root.join(".git")))
@@ -2098,12 +2132,34 @@ fn native_watcher_observes_atomic_replacement_and_recreated_directory() {
     });
     // The path set is unchanged, but the directory inode changed. Rearm
     // it instead of trusting a stale native registration for that path.
+    // On macOS FSEvents, a coalesced Remove event for the replaced directory
+    // can arrive right after the first configure and retire the watch again;
+    // re-configure once more as the host does whenever coverage drops to false.
     monitor.0.configure(vec![Arc::new(project.clone())]);
     // Configure completion must be acknowledged even when paths compare
     // equal, so edits cannot race the re-registration barrier.
-    wait_for(&monitor, project.id, "rearm acknowledgement", |change| {
-        change.coverage == Some(true) && change.error.is_none()
-    });
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_change = None;
+        loop {
+            if monitor.1.try_recv().is_ok()
+                && let Some(change) = monitor.0.drain().remove(&project.id)
+            {
+                if change.coverage == Some(true) && change.error.is_none() {
+                    break;
+                }
+                if change.coverage == Some(false) && change.recoverable {
+                    monitor.0.configure(vec![Arc::new(project.clone())]);
+                }
+                last_change = Some(change);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch event did not arrive during rearm acknowledgement; last change: {last_change:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     std::fs::write(&file, "fourth").unwrap();
     wait_for(&monitor, project.id, "post-rearm tracked edit", |change| {
         change.worktrees.contains(&worktree.id)

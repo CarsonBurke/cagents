@@ -123,11 +123,7 @@ const OMP_REREAD: Millis = 20_000;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
-/// How many characters of a name the status bar keeps where it is short of
-/// room, and where it is shorter still.
-const SHORT_NAME: usize = 18;
-const SHORTEST_NAME: usize = 10;
-const POPOVER_WIDTH: f32 = 320.0;
+const POPOVER_WIDTH: f32 = 380.0;
 
 /// The width of an account popover's scrolling body.
 pub(super) fn account_popover_width() -> f32 {
@@ -147,6 +143,9 @@ pub(super) struct State {
     discovery_running: bool,
     /// Whether that read's last answer was that it couldn't be done.
     discovery_failed: bool,
+    /// What that read asked a device for.
+    #[cfg(test)]
+    device_read: Option<crate::device_service::Operation>,
     /// The installs whose tab is open in this window.
     installs: Vec<installs::Install>,
     /// Ordinary probes wait for the refocused window to read shared usage.
@@ -176,6 +175,9 @@ pub(super) struct State {
     /// The account whose details the status bar's accounts popup shows, or
     /// None while it lists every account or is closed.
     popover: Option<AccountId>,
+    /// Whether the "Status bar" pinning choices inside account details are
+    /// expanded.
+    popover_bar_choices: bool,
     pub(super) cache: Option<Cache>,
     logins: Vec<Login>,
     /// A dismissed preparation may still return a newly created pending home.
@@ -208,6 +210,11 @@ pub(super) struct State {
     /// provider can be offered different models and defaults, so `catalogs`
     /// only stands in for an account without a list here.
     account_catalogs: AccountCatalogs,
+    /// Bumped whenever `catalogs` or `account_catalogs` changes so shared
+    /// snapshots for chat views refresh only on catalog changes.
+    catalog_version: u64,
+    /// Cached cross-provider model lists keyed by [`Self::catalog_version`].
+    shared_catalogs: std::cell::RefCell<(u64, Arc<crate::app::chat_ui::ModelCatalogs>)>,
     /// Accounts whose list is being read again for a draft.
     pub(super) models_reading: BTreeSet<AccountId>,
     /// When the last read of an account's models failed, until one works.
@@ -302,9 +309,19 @@ impl State {
         }
     }
 
+    /// Whether the startup read of the account registry is still running.
+    pub(in crate::app) fn reading_registry(&self) -> bool {
+        !self.registry_ready && self.discovery_running
+    }
+
     #[cfg(test)]
     pub(in crate::app) fn looking_for_test(&self) -> bool {
         self.discovery_running
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn discovery_generation_for_test(&self) -> u64 {
+        self.discovery_generation
     }
 
     /// Answers the look under way: whether `provider` is installed.
@@ -493,6 +510,8 @@ impl State {
             discovery_generation: 0,
             discovery_running: false,
             discovery_failed: false,
+            #[cfg(test)]
+            device_read: None,
             installs: Vec::new(),
             focus_discovery_pending: false,
             discovery_manual: BTreeMap::new(),
@@ -506,6 +525,7 @@ impl State {
             now_ms: now_ms(),
             looking_since: now_ms(),
             popover: None,
+            popover_bar_choices: false,
             cache,
             logins: Vec::new(),
             cancelled_code_preparations: BTreeSet::new(),
@@ -521,6 +541,8 @@ impl State {
             login_changes_unconfirmed: BTreeSet::new(),
             catalogs: BTreeMap::new(),
             account_catalogs: BTreeMap::new(),
+            catalog_version: 1,
+            shared_catalogs: std::cell::RefCell::new((0, Arc::default())),
             models_reading: BTreeSet::new(),
             models_failed: BTreeMap::new(),
             catalogs_unsaved: BTreeSet::new(),
@@ -634,6 +656,18 @@ impl State {
         self.name(account, true)
     }
 
+    /// What the reader calls `account` under its provider's own heading or
+    /// right beside its provider's icon/name, without repeating the provider.
+    fn short_name(&self, account: &AccountState) -> String {
+        self.name_in_context(account, true, false)
+    }
+
+    /// Like [`Self::short_name`], naming both logins a disputed login's
+    /// records name when `both`.
+    fn short_name_with_dispute(&self, account: &AccountState, both: bool) -> String {
+        self.name_in_context(account, both, false)
+    }
+
     /// What another row's message calls `account`: [`Self::display_name`],
     /// but with the address it is listed as alone where its records name
     /// two logins, which that row's own message explains, and the system
@@ -655,6 +689,15 @@ impl State {
     /// [`Self::display_name`], naming both logins a disputed login's
     /// records name when `both`.
     fn name(&self, account: &AccountState, both: bool) -> String {
+        self.name_in_context(account, both, true)
+    }
+
+    fn name_in_context(
+        &self,
+        account: &AccountState,
+        both: bool,
+        include_provider: bool,
+    ) -> String {
         if let Some(service) = account.account.brokered_service() {
             let service = omp::service_label(service);
             return match account.email(&self.registry) {
@@ -692,16 +735,30 @@ impl State {
             return email;
         }
         if let Some(hint) = linked_hint {
-            return format!("{} · {hint}", account.name());
+            return if include_provider {
+                format!("{} · {hint}", account.name())
+            } else {
+                hint
+            };
         }
         if account.account.is_system() {
-            // Named for its CLI rather than as a "default", which another
-            // account may be.
-            format!("{}'s own login", probe::cli_name(account.account.provider))
+            if include_provider {
+                // Named for its CLI rather than as a "default", which another
+                // account may be.
+                format!("{}'s own login", probe::cli_name(account.account.provider))
+            } else {
+                "Own login".to_owned()
+            }
         } else if let Some(number) = self.unnamed_number(account) {
-            format!("{} account {number}", account.name())
-        } else {
+            if include_provider {
+                format!("{} account {number}", account.name())
+            } else {
+                format!("Account {number}")
+            }
+        } else if include_provider {
             format!("{} account", account.name())
+        } else {
+            "Account".to_owned()
         }
     }
 
@@ -771,6 +828,23 @@ impl State {
         let position = others.by_ref().position(|other| other.id == account.id)?;
         let several = position > 0 || others.next().is_some();
         several.then_some(position + 1)
+    }
+
+    /// What keeps `account` from being used until it is signed in again.
+    fn sign_in_lapsed(&self, account: &AccountState) -> Option<SignInLapsed> {
+        if account
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+        {
+            return Some(SignInLapsed::SignedOut);
+        }
+        matches!(
+            self.login_conflict(account),
+            Some(LoginConflict::Changed { .. })
+        )
+        .then_some(SignInLapsed::OtherLogin)
     }
 
     /// Why `account` cannot be trusted to be the login it is listed as, if
@@ -873,9 +947,15 @@ impl State {
             });
         }
         let chip = choice_chip(account, self.now_ms, mode);
+        let shorter = shorter_summary(account, self.now_ms, mode).filter(|shorter| shorter.warns);
         let usage = (chip.known || account::reports_usage_limits(account.account.provider))
             .then_some(chip.text);
-        let words: Vec<String> = account.plan().into_iter().chain(usage).collect();
+        let words: Vec<String> = account
+            .plan()
+            .into_iter()
+            .chain(usage)
+            .chain(shorter.map(|shorter| shorter.text))
+            .collect();
         (!words.is_empty()).then(|| words.join(" · "))
     }
 
@@ -942,23 +1022,6 @@ impl State {
         })
     }
 
-    /// Where an account's login lives, under its name in the switcher, when
-    /// that tells it apart: a linked home, or a provider's own account. An
-    /// account cagents manages is what the switcher lists, and the CLI's own
-    /// login is named by its address like any other, as the pane names it,
-    /// so saying where either lives adds nothing.
-    fn account_origin(&self, account: &AccountState) -> Option<Cow<'static, str>> {
-        if account.account.registry_key().is_none() && !account.account.is_brokered() {
-            None
-        } else if account.account.is_linked() {
-            Some("Linked account".into())
-        } else if account.account.is_brokered() {
-            Some("Provider account".into())
-        } else {
-            None
-        }
-    }
-
     /// A current, unchanged login to retain when archiving a duplicate.
     /// System homes are always kept; prefer them over other registered homes.
     fn duplicate_to_keep(&self, account: &AccountState) -> Option<&AccountState> {
@@ -1016,6 +1079,11 @@ impl State {
     ) -> impl Iterator<Item = &'a AccountState> {
         self.of(account.account.provider)
             .filter(|other| other.id != account.id && !other.account.is_brokered())
+    }
+
+    /// Whether new work of `provider` goes to whichever account has room.
+    pub(super) fn chooses_automatically(&self, provider: Provider) -> bool {
+        self.registry.automatic(provider)
     }
 
     /// Whether `provider` is in use, rather than turned off in the settings.
@@ -1158,13 +1226,16 @@ impl State {
     }
 
     /// Whether `account` can take no work for want of a sign-in, rather than
-    /// of usage.
+    /// of usage. One whose home was never created has none, and no reading
+    /// that says so.
     fn signed_out(&self, account: &AccountState, now: Millis) -> bool {
-        self.routing_blocked(&account.account, now)
-            && account
-                .probe
-                .snapshot()
-                .is_some_and(|snapshot| snapshot.status != UsageStatus::Limited)
+        match account.probe.snapshot() {
+            Some(snapshot) => {
+                snapshot.status != UsageStatus::Limited
+                    && self.routing_blocked(&account.account, now)
+            }
+            None => account.usage().absent_since.is_some(),
+        }
     }
 
     /// The account `provider` starts new work on outside a project at
@@ -1172,7 +1243,62 @@ impl State {
     /// moves to.
     fn new_work_account(&self, provider: Provider, now: Millis) -> Account {
         let chosen = self.chosen_account(provider);
-        self.automatic_alternate(&chosen, now).unwrap_or(chosen)
+        let missing = self
+            .account(&chosen.id())
+            .is_some_and(|account| self.signed_out(account, now));
+        let out = missing || self.routing_blocked(&chosen, now);
+        let gives_way = self.registry.automatic(provider)
+            && self
+                .account(&chosen.id())
+                .and_then(|account| account.usage().snapshot.as_ref())
+                .is_some_and(account::routing::only_when_chosen);
+        if !out && !gives_way {
+            return chosen;
+        }
+        self.available_alternate(&chosen, None, None, now)
+            .or_else(|| {
+                // With no plan left, new work starts where it may be billed,
+                // but tries one that may have room first.
+                let billed = if out {
+                    let other = self
+                        .alternate_accounts(&chosen, None)
+                        .find(|other| self.usage_available_for_routing(other, now))
+                        .or_else(|| {
+                            // A reset brings back a spent login, not a missing one.
+                            self.alternate_accounts(&chosen, None)
+                                .filter(|_| missing)
+                                .find(|other| self.can_be_billed(other))
+                        })?;
+                    other.account.clone()
+                } else {
+                    chosen.clone()
+                };
+                let plan = self.alternate_accounts(&chosen, None).find(|other| {
+                    let read = other.usage().snapshot.as_ref();
+                    // Nothing can start on one that was never set up.
+                    other.usage().present
+                        && self.login_conflict(other).is_none()
+                        && account::routing::may_have_room(&other.account, read, None, None, now)
+                });
+                Some(plan.map_or(billed, |plan| plan.account.clone()))
+            })
+            .unwrap_or(chosen)
+    }
+
+    /// Whether `candidate` was set up to run where each use may be billed, and
+    /// can do so.
+    fn can_be_billed(&self, candidate: &AccountState) -> bool {
+        let usage = candidate.usage();
+        usage.present
+            && self.login_conflict(candidate).is_none()
+            && usage.snapshot.as_ref().is_some_and(|snapshot| {
+                account::routing::can_be_billed(
+                    &self.registry,
+                    &candidate.account,
+                    snapshot,
+                    usage.identity.as_ref(),
+                )
+            })
     }
 
     /// The account chosen for `provider`'s new work outside a project,
@@ -1186,6 +1312,7 @@ impl State {
     /// The account automatic switching moves to from `current` at `now`,
     /// once `current` reports exhaustion. Alternatives need current
     /// successful quota evidence and a nonconflicting identity.
+    #[cfg(test)]
     fn automatic_alternate(&self, current: &Account, now: Millis) -> Option<Account> {
         self.routing_blocked(current, now)
             .then(|| self.available_alternate(current, None, None, now))
@@ -1279,7 +1406,7 @@ impl State {
             default.is_none()
                 && self.alternate_accounts(account, None).any(|alternate| {
                     self.account_offers(provider, &alternate.id, model, now) == Some(true)
-                        && self.usage_available_for_routing(alternate, now)
+                        && self.takes_routed_work(alternate, now)
                 })
         };
         (lacks(first) && !leaves()).then(|| first.clone())
@@ -1289,7 +1416,7 @@ impl State {
     /// list leaves out `model`.
     fn passed_over_for_model(&self, current: &Account, model: &str, now: Millis) -> bool {
         self.alternate_accounts(current, None).any(|alternate| {
-            self.usage_available_for_routing(alternate, now)
+            self.takes_routed_work(alternate, now)
                 && self.account_offers(current.provider, &alternate.id, model, now) == Some(false)
         })
     }
@@ -1310,8 +1437,9 @@ impl State {
     }
 
     /// What any account of `provider` calls `model`, or its identifier.
-    pub(super) fn model_label<'a>(&'a self, provider: Provider, model: &'a str) -> &'a str {
-        self.catalogs
+    pub(super) fn model_label<'a>(&'a self, provider: Provider, model: &'a str) -> Cow<'a, str> {
+        let catalogs = self
+            .catalogs
             .get(&provider)
             .into_iter()
             .chain(
@@ -1320,9 +1448,35 @@ impl State {
                     .into_iter()
                     .flat_map(|catalogs| catalogs.values()),
             )
-            .flat_map(|catalog| &catalog.models)
-            .find(|listed| listed.id == model)
-            .map_or(model, |listed| &listed.label)
+            .map(|catalog| catalog.models.as_slice());
+        crate::app::chat_ui::resolve_model_label(provider, model, catalogs)
+    }
+
+    /// Cached cross-provider model lists for chat transcripts and agent rows.
+    pub(super) fn model_catalogs(&self) -> Arc<crate::app::chat_ui::ModelCatalogs> {
+        let mut cached = self.shared_catalogs.borrow_mut();
+        if cached.0 == self.catalog_version {
+            return Arc::clone(&cached.1);
+        }
+        let mut by_provider: BTreeMap<Provider, Vec<crate::chat::Model>> = BTreeMap::new();
+        for (&provider, catalog) in &self.catalogs {
+            by_provider
+                .entry(provider)
+                .or_default()
+                .extend(catalog.models.iter().cloned());
+        }
+        for (&provider, accounts) in &self.account_catalogs {
+            let entry = by_provider.entry(provider).or_default();
+            for catalog in accounts.values() {
+                entry.extend(catalog.models.iter().cloned());
+            }
+        }
+        let built = Arc::new(crate::app::chat_ui::ModelCatalogs::new(
+            self.catalog_version,
+            by_provider,
+        ));
+        *cached = (self.catalog_version, Arc::clone(&built));
+        built
     }
 
     fn usage_available_for_routing(&self, candidate: &AccountState, now: Millis) -> bool {
@@ -1335,6 +1489,16 @@ impl State {
                 .snapshot
                 .as_ref()
                 .is_some_and(|snapshot| account::routing::available(snapshot, now))
+    }
+
+    /// Whether work goes to `candidate` without the person choosing it.
+    fn takes_routed_work(&self, candidate: &AccountState, now: Millis) -> bool {
+        self.usage_available_for_routing(candidate, now)
+            && !candidate
+                .usage()
+                .snapshot
+                .as_ref()
+                .is_some_and(account::routing::only_when_chosen)
     }
 
     /// The account work on `current` goes to: the one the background service
@@ -1350,7 +1514,7 @@ impl State {
     ) -> Option<Account> {
         let candidates: Vec<_> = self
             .alternates_offering(current, only, model, now)
-            .filter(|candidate| self.usage_available_for_routing(candidate, now))
+            .filter(|candidate| self.takes_routed_work(candidate, now))
             .collect();
         // Drawing a view asks this too, so one account isn't ranked.
         if let [only] = candidates.as_slice() {
@@ -1580,7 +1744,12 @@ impl State {
             &catalog,
             now,
         );
-        CatalogObservation::record(&mut self.catalogs, provider, catalog, now) || learned
+        let changed =
+            CatalogObservation::record(&mut self.catalogs, provider, catalog, now) || learned;
+        if changed {
+            self.catalog_version = self.catalog_version.saturating_add(1);
+        }
+        changed
     }
 
     /// Takes the list a probe of `account` read, for that account and as its
@@ -1600,7 +1769,11 @@ impl State {
             catalog.clone(),
             now,
         );
-        self.take_catalog(provider, catalog, now) || listed
+        let took = self.take_catalog(provider, catalog, now);
+        if listed && !took {
+            self.catalog_version = self.catalog_version.saturating_add(1);
+        }
+        took || listed
     }
 
     /// Why Omp's usage record could not be read, when it could not.
@@ -1685,6 +1858,14 @@ enum LoginConflict {
     },
 }
 
+/// Why a listed account can't be used until it is signed in again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignInLapsed {
+    SignedOut,
+    /// Its home is signed in to another login than the one it was added with.
+    OtherLogin,
+}
+
 /// What contradicts two rows reporting one login.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contradiction {
@@ -1713,7 +1894,7 @@ impl LoginConflict {
                 format!("This is the same home as {with}, so both rows are one login.")
             }
             Self::SameLogin { with } => format!(
-                "Signed in to the same login as {with}. Both draw on one allowance. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
+                "Signed in to the same login as {with}. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
             ),
             Self::Disputed { reported, other } => format!(
                 "Claude Code has two records of who this login is: one names {reported}, the other {other}. Only one is right, so these figures may be {other}'s. Sign in again to settle which login this is."
@@ -1982,32 +2163,45 @@ impl AccountState {
                         UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited
                     ) =>
             {
-                // The provider's warning is about one window: the one it
-                // marked, else the one the account leads with. Every other
-                // window speaks for itself by its own figure, so a week with
-                // 80% left is not running low because the session is. A
-                // warning another window's own figure already explains, such
-                // as a model's allowance, is that window's, not the lead's.
+                // A spent window that explains Limited belongs to that window
+                // alone (whose own `used >= 1.0` already maps to Exhausted), so
+                // a week with plenty left never turns red because the session
+                // is used up.
+                //
+                // A provider warning is about one window: the one it marked (if
+                // not a special allowance), else the one the account leads
+                // with. Every other window speaks for itself by its own figure,
+                // and a warning another current window over the line already
+                // explains belongs to that window, not the lead.
                 let status = snapshot.summary_status(now);
-                let warned = snapshot
-                    .windows
-                    .iter()
-                    .find(|warned| warned.binding && warned.kind != account::WindowKind::Scoped)
-                    .or_else(|| snapshot.lead_window(now));
-                // A window the provider marked keeps its warning; otherwise
-                // another current window over the line explains it.
-                let explained_elsewhere = !warned.is_some_and(|warned| warned.binding)
-                    && snapshot.windows.iter().any(|other| {
-                        other != window
-                            && other.used > design::BUDGET_WARNING
-                            && !snapshot.window_has_reset(other, now)
-                    });
-                let status = if status == UsageStatus::Warning
-                    && (window.kind == account::WindowKind::Scoped
+                let status = if status == UsageStatus::Limited {
+                    if !snapshot.summary(now).limited_beyond
+                        || account::is_special_allowance(window)
+                    {
+                        UsageStatus::Ok
+                    } else {
+                        UsageStatus::Limited
+                    }
+                } else if status == UsageStatus::Warning {
+                    let warned = snapshot
+                        .windows
+                        .iter()
+                        .find(|warned| warned.binding && !account::is_special_allowance(warned))
+                        .or_else(|| snapshot.lead_window(now));
+                    let explained_elsewhere = !warned.is_some_and(|warned| warned.binding)
+                        && snapshot.windows.iter().any(|other| {
+                            other != window
+                                && other.used > design::BUDGET_WARNING
+                                && !snapshot.window_has_reset(other, now)
+                        });
+                    if account::is_special_allowance(window)
                         || warned.is_none_or(|warned| warned != window)
-                        || explained_elsewhere)
-                {
-                    UsageStatus::Ok
+                        || explained_elsewhere
+                    {
+                        UsageStatus::Ok
+                    } else {
+                        UsageStatus::Warning
+                    }
                 } else {
                     status
                 };
@@ -2029,6 +2223,9 @@ struct Login {
     phase: LoginPhase,
     /// How many times the home has been asked who it is signed in as.
     attempts: u32,
+    /// The terminal whose end the home was last asked about, if it ran. A
+    /// tab that runs another since was started over.
+    asked_of: Option<TerminalId>,
     /// Not before this is the home asked again.
     next_check: Millis,
     /// When the sign-in began, as the registry's pending entry records it.
@@ -2056,7 +2253,7 @@ struct Login {
 }
 
 /// How many times a sign-in's home is asked who it is signed in as before
-/// the question is left for the next start.
+/// the person is asked whether to try again.
 const LOGIN_ATTEMPTS: u32 = 3;
 /// How long after a failed question the home is asked again, per attempt.
 const LOGIN_RETRY: Millis = 5_000;
@@ -2077,6 +2274,15 @@ enum LoginPhase {
     Verifying,
     /// The answer is in; the home is being registered.
     Settling,
+    /// The terminal ended with nothing signed in, and its tab still offers to
+    /// try again. The pending entry stays for that until the tab closes:
+    /// without it, a second try that works would have nothing to save.
+    Unfinished,
+    /// The home could not say who signed in; it is asked again on request.
+    Unconfirmed,
+    /// The home is signed in, but saving the account failed; it is tried
+    /// again on request.
+    SaveFailed,
     /// Nothing signed in; the home's pending entry is being abandoned.
     Discarding,
     /// The home is signed in, and the daemon refused to save it before doing
@@ -2114,6 +2320,7 @@ impl Login {
             home,
             phase: LoginPhase::Waiting,
             attempts: 0,
+            asked_of: None,
             next_check: 0,
             started_at: now_ms(),
             recovered: false,
@@ -2123,6 +2330,15 @@ impl Login {
             discard_failures: 0,
             discard_cancelled_code: false,
         }
+    }
+
+    /// Follows the sign-in from the start again, with every attempt ahead.
+    fn wait_again(&mut self) {
+        self.phase = LoginPhase::Waiting;
+        self.attempts = 0;
+        self.next_check = 0;
+        self.after_busy = false;
+        self.refusal_noticed = false;
     }
 
     fn account(&self) -> Account {
@@ -2276,6 +2492,8 @@ pub enum Action {
         key: String,
         included: bool,
     },
+    /// Show or hide the status-bar pinning checkboxes inside account details.
+    ToggleBarChoices,
     OpenPane,
     SignIn(AccountId),
     UseReportedLogin {
@@ -2294,7 +2512,7 @@ pub enum Action {
         program: Result<(PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The registry was read again, as another window may have changed it.
-    RegistryLoaded(Result<Registry, String>),
+    RegistryLoaded(Result<Box<Registry>, String>),
     /// A change this window made to the registry was written, or was not.
     Saved {
         origin: RegistrySaveOrigin,
@@ -2333,6 +2551,8 @@ pub enum Action {
         left_out: Vec<String>,
     },
     LoginTick,
+    /// Asks once more who a sign-in signed in, and saves the account.
+    CheckLogin(uuid::Uuid),
     LoginCallbackBlocked(uuid::Uuid),
     /// A busy daemon refused to say who a sign-in's home is signed in as;
     /// nothing was asked of the home.
@@ -2436,12 +2656,14 @@ impl Action {
                 | Self::SignIn(_)
                 | Self::SignInWithCode(_)
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::UseReportedLogin { .. }
                 | Self::ResetStart(..)
                 | Self::ResetConfirm(_)
                 | Self::ResetCancel(_)
                 | Self::ResetRecover(..)
                 | Self::PreviewRow { .. }
+                | Self::ToggleBarChoices
         )
     }
 
@@ -2465,6 +2687,7 @@ impl Action {
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
+                | Self::CheckLogin(_)
                 | Self::SetDefault(_)
                 | Self::SetAutomatic(_)
                 | Self::SetProjectDefault(_, _)
@@ -2567,6 +2790,22 @@ fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) 
         || snapshot.window_has_reset(window, now)
 }
 
+/// When the figure of `window` is from, once it is too old to pass for
+/// current: `updated 40 minutes ago`.
+fn updated(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Option<String> {
+    window_is_stale(snapshot, window, now)
+        .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
+        .flatten()
+        .map(|observed| {
+            format!(
+                "updated {}",
+                crate::ui_controls::Calendar::at_unix_ms(now)
+                    .recent(observed)
+                    .in_sentence()
+            )
+        })
+}
+
 /// One account usage figure: its label and gauge always describe the same
 /// whole percentage, regardless of which display mode the reader chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -2576,14 +2815,12 @@ struct UsageFigure {
 }
 
 fn usage_figure(used: f32, mode: AccountUsageDisplay) -> UsageFigure {
-    // Round toward caution: 42.4% used is shown as 43% used or 57% left.
-    // Float noise must not turn an exact 43% into 44% used. Providers can
-    // report over-cap consumption; only the remaining amount is capped.
-    // Gauge geometry already saturates at full for fractions above one.
-    let used = (used * 100.0 - 0.001).ceil().max(0.0);
+    // Providers can report over-cap consumption; only the remaining amount
+    // is capped. Gauge geometry already saturates at full for fractions
+    // above one.
     let (percent, suffix) = match mode {
-        AccountUsageDisplay::Left => ((100.0 - used).clamp(0.0, 100.0) as u32, "left"),
-        AccountUsageDisplay::Used => (used as u32, "used"),
+        AccountUsageDisplay::Left => (account::percent_left(used), "left"),
+        AccountUsageDisplay::Used => (account::percent_used(used), "used"),
     };
     UsageFigure {
         text: format!("{percent}% {suffix}"),
@@ -2738,16 +2975,23 @@ impl Chip {
 }
 
 /// What an account that is out of usage says wherever it is named: until
-/// when, where that is known. One with a limit of its own names when that
-/// limit resets; an account waits for every limit it has used up.
+/// when, where that is known.
 ///
-/// `shown` is the window its summary leads with.
-fn out_of_usage(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) -> String {
+/// `for_model` dates when `shown` (a specific model or pool chosen for the bar
+/// or running in a chat) is back rather than when the whole account is.
+fn out_of_usage(
+    snapshot: &UsageSnapshot,
+    shown: Option<&UsageWindow>,
+    for_model: bool,
+    now: Millis,
+) -> String {
     let back = match shown {
-        Some(window) if window.kind == account::WindowKind::Scoped => window.reset_ms(),
-        _ => account::routing::back_at(snapshot, now),
+        Some(window) if for_model && window.kind == account::WindowKind::Scoped => {
+            snapshot.model_back_at(window, now)
+        }
+        _ => snapshot.back_at(now),
     };
-    match back.filter(|at| *at > now) {
+    match back {
         Some(at) => format!(
             "Out of usage until {}",
             account::format_local_moment(unix_seconds(at), unix_seconds(now))
@@ -2762,6 +3006,79 @@ fn is_out(snapshot: &UsageSnapshot, shown: Option<&UsageWindow>, now: Millis) ->
     snapshot.limited_beyond(shown, now)
         || (snapshot.summary_status(now) == UsageStatus::Limited
             && shown.is_some_and(|window| window.used >= 1.0))
+}
+
+/// The shorter limit on the same models as an account's leading window (such
+/// as Claude's session or Antigravity's 5-hour window), shown beside the week
+/// without a ring.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ShorterSummary {
+    /// Matching [`preview_window_key`], so a user-chosen status-bar row for
+    /// this same window does not repeat its warning.
+    pub preview_key: String,
+    /// e.g. `"5-hour: 80% left"`, `"5-hour: 6% left · 55m"`, or
+    /// `"5-hour: out until 11:56"`.
+    pub text: String,
+    /// Quiet muted ink (`Stale`) when calm or stale, warning (`Low`) past
+    /// `BUDGET_CRITICAL`, and destructive (`Exhausted`) when used up.
+    pub tone: ChipTone,
+    /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
+    pub warns: bool,
+}
+
+fn shorter_summary(
+    account: &AccountState,
+    now: Millis,
+    mode: AccountUsageDisplay,
+) -> Option<ShorterSummary> {
+    let snapshot = account.usage().snapshot.as_ref()?;
+    shorter_summary_from(account, snapshot, snapshot.summary(now), now, mode)
+}
+
+fn shorter_summary_from(
+    account: &AccountState,
+    snapshot: &UsageSnapshot,
+    summary: account::UsageSummary<'_>,
+    now: Millis,
+    mode: AccountUsageDisplay,
+) -> Option<ShorterSummary> {
+    let (shorter, state) = summary.shorter?;
+    let stale = account.usage().failure.is_some() || window_is_stale(snapshot, shorter, now);
+    let name = account::window_name(shorter);
+    let now_seconds = unix_seconds(now);
+    let (text, tone, warns) = match state {
+        account::ShorterState::Out if !stale => {
+            let text = match shorter.resets_at.filter(|at| *at > now_seconds) {
+                Some(at) => format!(
+                    "{name}: out until {}",
+                    account::format_local_moment(at, now_seconds)
+                ),
+                None => format!("{name}: out"),
+            };
+            (text, ChipTone::Exhausted, true)
+        }
+        account::ShorterState::Critical if !stale => {
+            let figure = usage_figure(shorter.used, mode);
+            let text = match reset_countdown(shorter, now)
+                .filter(|_| shorter.resets_at.is_some_and(|at| at > now_seconds))
+            {
+                Some(countdown) => format!("{name}: {} · {countdown}", figure.text),
+                None => format!("{name}: {}", figure.text),
+            };
+            (text, ChipTone::Low, true)
+        }
+        _ => (
+            format!("{name}: {}", usage_figure(shorter.used, mode).text),
+            ChipTone::Stale,
+            false,
+        ),
+    };
+    Some(ShorterSummary {
+        preview_key: preview_window_key(account.account.provider, shorter),
+        text,
+        tone,
+        warns,
+    })
 }
 
 /// Why a working account of a provider that always reports limits has none
@@ -2810,6 +3127,19 @@ fn preview_row_included(selected: Option<&Vec<String>>, key: &str) -> bool {
     selected.is_some_and(|rows| rows.iter().any(|row| row == key))
 }
 
+/// The status-bar row shown when the reader has not saved a selection for
+/// `provider`: the account's main leading limit (its week).
+fn default_preview_row(
+    provider: Provider,
+    snapshot: &UsageSnapshot,
+    now: Millis,
+) -> Option<String> {
+    snapshot
+        .lead_window(now)
+        .or_else(|| snapshot.ordered_windows().into_iter().next())
+        .map(|window| preview_window_key(provider, window))
+}
+
 /// What the reader knows a saved status-bar row as, for one the account no
 /// longer reports and so has no label for.
 fn preview_row_name(row: &str) -> String {
@@ -2832,7 +3162,7 @@ fn preview_row_name(row: &str) -> String {
         return format!("{pool} · {period}");
     }
     match key.split_once(':') {
-        _ if key == "session" => "Session".into(),
+        _ if key == "session" => "5-hour".into(),
         _ if key == "weekly_all" => "Weekly".into(),
         Some(("weekly_scoped", scope)) => format!("Weekly · {scope}"),
         _ => account::humanize(key),
@@ -2863,8 +3193,8 @@ fn preview_chips(
     }
     let provider = account.account.provider;
     let windows: Vec<_> = snapshot
-        .windows
-        .iter()
+        .ordered_windows()
+        .into_iter()
         .filter(|window| selected.contains(&preview_window_key(provider, window)))
         .collect();
     let multiple = windows.len() > 1 || selected.iter().any(|key| key == "credits");
@@ -2882,6 +3212,7 @@ fn preview_chips(
                         .iter()
                         .find(|candidate| candidate.key == window.key)
                 },
+                true,
                 mode,
             );
             if summary.usage_fraction.is_some() {
@@ -2891,7 +3222,7 @@ fn preview_chips(
                     summary.when = None;
                 }
             }
-            summary.text = format!("{}: {}", window.label, summary.text);
+            summary.text = format!("{}: {}", account::summary_label(window), summary.text);
             summary
         })
         .collect();
@@ -2933,10 +3264,11 @@ fn preview_chips(
             name,
             now,
             |snapshot| snapshot.lead_window(now),
+            false,
             mode,
         );
         if let Some(window) = snapshot.lead_window(now) {
-            summary.text = format!("{}: {}", window.label, summary.text);
+            summary.text = format!("{}: {}", account::summary_label(window), summary.text);
         }
         chips.push(summary);
     }
@@ -2954,15 +3286,16 @@ fn chip(account: &AccountState, name: &str, now: Millis, mode: AccountUsageDispl
         name,
         now,
         |snapshot| snapshot.lead_window(now),
+        false,
         mode,
     );
-    // An account-wide figure needs no name. One model's allowance leads only
-    // where the account has nothing else, as Antigravity's pools are, and
-    // then which models it is for is half of what it says.
+    // An account's main pool needs no name. A special allowance leads only
+    // where the account has nothing else, and then which models it is for is
+    // half of what it says.
     if summary.usage_fraction.is_some()
         && let Some(window) = account
             .headline(now)
-            .filter(|window| window.kind == account::WindowKind::Scoped)
+            .filter(|window| account::is_special_allowance(window))
     {
         summary.text = format!("{}: {}", window.label, summary.text);
     }
@@ -2992,6 +3325,7 @@ fn choice_figure(
         account.name(),
         now,
         |snapshot| snapshot.lead_window(now),
+        false,
         mode,
     );
     let window = account
@@ -2999,14 +3333,14 @@ fn choice_figure(
         .filter(|_| summary.usage_fraction.is_some())
         // An account that is out waits for all of its limits.
         .filter(|window| {
-            window.kind == account::WindowKind::Scoped
+            account::is_special_allowance(window)
                 || !account
                     .usage()
                     .snapshot
                     .as_ref()
                     .is_some_and(|snapshot| is_out(snapshot, Some(*window), now))
         });
-    (window.map(|window| window.label.as_str()), summary)
+    (window.map(account::summary_label), summary)
 }
 
 fn refilled_chip(account: &AccountState, name: &str, mode: AccountUsageDisplay) -> Chip {
@@ -3029,6 +3363,7 @@ fn chip_with_window(
     name: &str,
     now: Millis,
     window_of: impl Fn(&UsageSnapshot) -> Option<&UsageWindow>,
+    for_model: bool,
     mode: AccountUsageDisplay,
 ) -> Chip {
     let Some(snapshot) = &account.usage().snapshot else {
@@ -3066,7 +3401,9 @@ fn chip_with_window(
             tooltip: RichTip::new(format!("{name} is signed out. Sign in to see its usage.")),
         },
         UsageStatus::Unavailable => Chip {
-            text: if account.usage().identity.is_some() {
+            text: if snapshot.plan_unused() || snapshot.payer_unknown() {
+                snapshot.off_plan_label().into()
+            } else if account.usage().identity.is_some() {
                 "No usage reported".into()
             } else {
                 "Unavailable".into()
@@ -3089,9 +3426,9 @@ fn chip_with_window(
                 // A provider that reports no limits is limited only by a
                 // login with no allowance at all, not one that will reset.
                 text: if account::reports_usage_limits(account.account.provider) {
-                    out_of_usage(snapshot, window, now)
+                    out_of_usage(snapshot, window, for_model, now)
                 } else {
-                    "No allowance".into()
+                    "No usage available".into()
                 },
                 when: None,
                 usage_fraction: None,
@@ -3155,7 +3492,6 @@ fn chip_with_window(
                     }
                 };
             };
-            let stale = window_is_stale(snapshot, window, now);
             let figure = usage_figure(window.used, mode);
             let now_seconds = unix_seconds(now);
             let remaining = window
@@ -3167,53 +3503,43 @@ fn chip_with_window(
                         account::format_remaining(reset - now_seconds)
                     )
                 });
-            let as_of = stale
-                .then(|| crate::ui_controls::recorded_ms(snapshot.window_observed_at(window)))
-                .flatten()
-                .map(|observed| {
-                    format!(
-                        "updated {}",
-                        crate::ui_controls::Calendar::at_unix_ms(now)
-                            .recent(observed)
-                            .in_sentence()
-                    )
-                });
+            let as_of = updated(snapshot, window, now);
             // Out of usage already says until when.
             let (text, when) = if is_out(snapshot, Some(window), now) {
-                (out_of_usage(snapshot, Some(window), now), as_of.clone())
+                (
+                    out_of_usage(snapshot, Some(window), for_model, now),
+                    as_of.clone(),
+                )
             } else {
                 (figure.text.clone(), as_of.clone().or(remaining))
             };
-            let lead = window_row(window, mode, now_seconds);
-            let mut tooltip =
-                RichTip::new(name.to_owned()).row(if status == UsageStatus::Limited {
-                    lead.warning()
-                } else {
-                    lead
-                });
-            if window.kind == account::WindowKind::Scoped {
-                // Model allowances lead only where there is nothing
-                // account-wide, so every other model's is listed with it:
-                // the one with least left may not be the one in use.
-                for other in snapshot
-                    .windows
-                    .iter()
-                    .filter(|other| other.key != window.key)
-                {
-                    tooltip = tooltip.row(window_row_at(snapshot, other, now, mode));
-                }
-            } else if let Some(scoped) = snapshot
-                .binding_window()
-                .filter(|binding| binding.key != window.key)
-            {
-                // Keep the provider's binding window visible in the details.
-                tooltip = tooltip.row(window_row_at(snapshot, scoped, now, mode));
+            let waiting = snapshot.waiting_window(now);
+            let mut tooltip = RichTip::new(name.to_owned());
+            for listed in snapshot.ordered_windows() {
+                let row = window_row_at(snapshot, listed, now, mode);
+                tooltip = tooltip.row(
+                    if status == UsageStatus::Limited
+                        && waiting.is_some_and(|waiting| std::ptr::eq(waiting, listed))
+                    {
+                        row.warning()
+                    } else {
+                        row
+                    },
+                );
             }
             if status == UsageStatus::Limited {
                 tooltip = tooltip.warning("Limited until it resets.");
             }
             if let Some(as_of) = as_of.as_ref() {
                 tooltip = tooltip.note(format!("Figures {as_of}"));
+            }
+            if account.account.provider == Provider::Claude
+                && snapshot
+                    .windows
+                    .iter()
+                    .any(|w| w.kind == account::WindowKind::Session)
+            {
+                tooltip = tooltip.note("Claude calls the 5-hour limit the session limit.");
             }
             // The row greys these figures once a check fails; the status bar
             // says the same rather than presenting them as current.
@@ -3242,15 +3568,17 @@ fn window_row(
     mode: AccountUsageDisplay,
     now_seconds: i64,
 ) -> TipRow<'static> {
-    let row = TipRow::new(window.label.clone(), usage_figure(window.used, mode).text).detail_maybe(
-        window.resets_at.filter(|at| *at > now_seconds).map(|at| {
-            if at - now_seconds < 86_400 {
-                format!("resets in {}", account::format_remaining(at - now_seconds))
-            } else {
-                format!("resets {}", account::format_local_moment(at, now_seconds))
-            }
-        }),
-    );
+    let row = TipRow::new(
+        account::display_window_label(window).into_owned(),
+        usage_figure(window.used, mode).text,
+    )
+    .detail_maybe(window.resets_at.filter(|at| *at > now_seconds).map(|at| {
+        if at - now_seconds < 86_400 {
+            format!("resets in {}", account::format_remaining(at - now_seconds))
+        } else {
+            format!("resets {}", account::format_local_moment(at, now_seconds))
+        }
+    }));
     if window.used >= 1.0 {
         row.warning()
     } else {
@@ -3265,7 +3593,11 @@ fn window_row_at(
     mode: AccountUsageDisplay,
 ) -> TipRow<'static> {
     if snapshot.window_has_reset(window, now) {
-        TipRow::new(window.label.clone(), "Refilled").detail("since the last check")
+        TipRow::new(
+            account::display_window_label(window).into_owned(),
+            "Refilled",
+        )
+        .detail("since the last check")
     } else {
         window_row(window, mode, unix_seconds(now))
     }
@@ -3344,21 +3676,26 @@ impl StartsNewWork {
     }
 }
 
-/// What a conversation's footer shows of the account it runs on: the
-/// allowance the account has least of, as a ring in place of an avatar, and
-/// every window and limit reset behind it in words.
+/// What a conversation's footer shows of the account it runs on: the leading
+/// weekly allowance of the models it uses, as a ring in place of an avatar,
+/// with any warning shorter limit beside it and every window and limit reset
+/// behind it in words.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct AccountGauge {
     /// The ring's fill, as the usage display setting states the window:
     /// what is left, or what is used.
     pub fraction: f32,
     pub tone: ChipTone,
-    /// Whether the account has nothing left, also where that was read long
-    /// ago.
+    /// Whether the account has nothing left on its leading allowance, also
+    /// where that was read long ago.
     pub out: bool,
-    /// The ring's window and figure, such as `Weekly: 4% left`, for a
+    /// The ring's window and figure, such as `Weekly usage: 48% left`, for a
     /// reader who hears the ring rather than sees it.
     pub label: String,
+    /// The shorter limit on the same models when it is next to its end
+    /// (`> BUDGET_CRITICAL`) or used up, shown beside the ring without a ring
+    /// of its own.
+    pub shorter_warning: Option<(String, ChipTone)>,
     /// A row for each window and each kind of limit reset available.
     pub rows: Vec<TipRow<'static>>,
     /// What to know before trusting the rows, in its tone: a limit, an old
@@ -3391,10 +3728,22 @@ impl AccountGauge {
 /// its provider reports no windows.
 ///
 /// The ring takes the window every summary of the account leads with (see
-/// [`UsageSnapshot::lead_window`]); the rest are listed beneath it. A window whose reset
-/// time has passed since its figure was read is listed as refilled.
+/// [`UsageSnapshot::lead_window`]); the rest are listed beneath it in
+/// canonical order (week, shorter limit, then special allowances). A window
+/// whose reset time has passed since its figure was read is listed as refilled.
 fn account_gauge(
     account: &AccountState,
+    now: Millis,
+    mode: AccountUsageDisplay,
+) -> Option<AccountGauge> {
+    account_gauge_for_focus(account, account::AllowanceFocus::Main, now, mode)
+}
+
+/// Like [`account_gauge`], showing `focus`'s pool when reported (such as
+/// Antigravity's third-party pool for a chat on a Claude or GPT model).
+fn account_gauge_for_focus(
+    account: &AccountState,
+    focus: account::AllowanceFocus,
     now: Millis,
     mode: AccountUsageDisplay,
 ) -> Option<AccountGauge> {
@@ -3405,13 +3754,15 @@ fn account_gauge(
     ) {
         return None;
     }
+    let for_model = focus != account::AllowanceFocus::Main;
     let now_seconds = unix_seconds(now);
-    let lead = snapshot.lead_window(now);
+    let summary = snapshot.summary_for(focus, now);
+    let lead = summary.lead;
+    let refilled = summary.refilled;
     // As the status bar's chip reads it: a provider that says ordinary use is
-    // not allowed, or a limit with no window to show, is limited whatever
-    // the figures say. A window that could lead and has refilled since then
-    // may have lifted either.
-    let limited = snapshot.limited_beyond(lead, now);
+    // not allowed without any spent window explaining it is limited whatever
+    // the figures say.
+    let limited = summary.limited_beyond;
     let old = lead.map_or_else(
         || usage_is_old(snapshot, now),
         |window| window_is_stale(snapshot, window, now),
@@ -3419,7 +3770,7 @@ fn account_gauge(
     // Every window refilled since the check leaves no current figure: they
     // are as good as unused, but only the next check can say so.
     let stale = old || account.usage().failure.is_some() || (lead.is_none() && !limited);
-    if lead.is_none() && !limited && !snapshot.refilled(now) {
+    if lead.is_none() && !limited && !refilled {
         return None;
     }
     let tone = if stale {
@@ -3429,15 +3780,14 @@ fn account_gauge(
     } else {
         lead.map_or(ChipTone::Stale, |window| account.usage_tone(window, now))
     };
-    // The ring's own window leads, then the rest as the provider lists them.
-    let mut rows: Vec<_> = lead
+    let shorter_warning = shorter_summary_from(account, snapshot, summary, now, mode)
+        .filter(|shorter| shorter.warns)
+        .map(|shorter| (shorter.text, shorter.tone));
+    // Week first, then the shorter limit, then special allowances (putting
+    // this chat's pool first when it runs on a special pool).
+    let mut rows: Vec<_> = snapshot
+        .ordered_windows_for(focus)
         .into_iter()
-        .chain(
-            snapshot
-                .windows
-                .iter()
-                .filter(|window| !lead.is_some_and(|lead| std::ptr::eq(*window, lead))),
-        )
         .map(|window| window_row_at(snapshot, window, now, mode))
         .collect();
     // Each kind of reset is a row of its own: what it clears, how many, and
@@ -3462,7 +3812,14 @@ fn account_gauge(
                 if group.count == 1 { "" } else { "s" }
             );
             let row = TipRow::new(label, group.count.to_string());
-            let expiry = account::resets::inventory_expiry(&group, now_seconds);
+            let parts: Vec<_> = [
+                account::resets::inventory_age(&group, now_seconds),
+                account::resets::inventory_expiry(&group, now_seconds),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
+            let expiry = (!parts.is_empty()).then(|| parts.join(" · "));
             match group.availability.qualifier(now_seconds) {
                 None => row.detail_maybe(expiry),
                 Some(qualifier) => {
@@ -3501,12 +3858,23 @@ fn account_gauge(
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
     }
+    if account.account.provider == Provider::Claude
+        && snapshot
+            .windows
+            .iter()
+            .any(|w| w.kind == account::WindowKind::Session)
+    {
+        notes.push((
+            "Claude calls the 5-hour limit the session limit.".to_owned(),
+            TipTone::Secondary,
+        ));
+    }
     // In the words the status bar and the pickers use.
     let out = || {
         if account::reports_usage_limits(account.account.provider) {
-            out_of_usage(snapshot, lead, now)
+            out_of_usage(snapshot, lead, for_model, now)
         } else {
-            "No allowance".to_owned()
+            "No usage available".to_owned()
         }
     };
     let (fraction, mut label) = match lead {
@@ -3514,7 +3882,7 @@ fn account_gauge(
             let figure = usage_figure(lead.used, mode);
             (
                 figure.fraction,
-                format!("{} usage: {}", lead.label, figure.text),
+                format!("{} usage: {}", account::summary_label(lead), figure.text),
             )
         }
         // A limit with no figure reads as an empty allowance.
@@ -3525,7 +3893,10 @@ fn account_gauge(
             "Usage refilled since last checked".to_owned(),
         ),
     };
-    if limited && lead.is_some() {
+    if let Some((words, _)) = &shorter_warning {
+        label = format!("{label}, {words}");
+    }
+    if lead.is_some() && is_out(snapshot, lead, now) {
         label = format!("{}, {label}", out());
     }
     if stale && lead.is_some() {
@@ -3536,6 +3907,7 @@ fn account_gauge(
         tone,
         out: limited || tone == ChipTone::Exhausted,
         label,
+        shorter_warning,
         rows,
         notes,
     })
@@ -3900,10 +4272,16 @@ struct Choice {
     id: AccountId,
     label: String,
     detail: String,
+    /// The shorter limit on the same models as the leading window, shown
+    /// beside `detail` without a ring of its own.
+    shorter: Option<ShorterSummary>,
     usage_fraction: Option<f32>,
     tone: ChipTone,
     /// What a conversation running on the account shows of it.
     gauge: Option<AccountGauge>,
+    /// For an Antigravity conversation running on a third-party model (Claude
+    /// or GPT), the gauge of that pool instead of Gemini's.
+    third_party_gauge: Option<AccountGauge>,
     listed: bool,
     present: bool,
     system: bool,
@@ -3939,49 +4317,84 @@ impl ProviderChoices {
             if listed && account.usage().present {
                 choices.present += 1;
             }
+            let snapshot = account.usage().snapshot.as_ref();
+            let summary = snapshot.map(|snapshot| snapshot.summary(state.now_ms));
+            let window = summary.and_then(|summary| summary.lead);
+            let off_plan = snapshot.filter(|snapshot| snapshot.plan_unused());
             let mut detail = Vec::new();
-            if let Some(plan) = account.plan() {
+            if let Some(plan) = account.plan().filter(|_| off_plan.is_none()) {
                 detail.push(plan);
             }
-            let window = account.headline(state.now_ms);
-            let snapshot = account.usage().snapshot.as_ref();
-            let limited =
-                snapshot.is_some_and(|snapshot| snapshot.limited_beyond(window, state.now_ms));
+            // Its login may still pay, so its figures stay.
+            if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.payer_unknown()) {
+                detail.push(snapshot.off_plan_label().into());
+            }
+            let limited = summary.is_some_and(|summary| summary.limited_beyond);
             let out = snapshot
                 .filter(|snapshot| is_out(snapshot, window, state.now_ms))
-                .map(|snapshot| out_of_usage(snapshot, window, state.now_ms));
+                .map(|snapshot| out_of_usage(snapshot, window, false, state.now_ms));
             // Windows that have all refilled read as unused, as the chip and
             // the ring read them, until the next check gives their figures.
-            let refilled = window.is_none() && account.refilled(state.now_ms);
+            let refilled = window.is_none() && summary.is_some_and(|summary| summary.refilled);
             let usage = window
                 .map(|window| usage_figure(window.used, display))
                 .or_else(|| refilled.then(|| usage_figure(0.0, display)));
             let tone = window.map_or(ChipTone::Stale, |window| {
                 account.usage_tone(window, state.now_ms)
             });
+            let shorter =
+                snapshot
+                    .zip(summary)
+                    .filter(|_| out.is_none())
+                    .and_then(|(snapshot, summary)| {
+                        shorter_summary_from(account, snapshot, summary, state.now_ms, display)
+                    });
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
-                    detail.push("No allowance".into())
+                    detail.push("No usage available".into())
                 }
                 _ if out.is_some() => detail.extend(out),
                 // Rows of different accounts may lead with different
                 // windows, so each names its own.
-                (_, Some((window, figure))) => {
-                    detail.push(format!("{}: {}", window.label, figure.text))
-                }
+                (_, Some((window, figure))) => detail.push(format!(
+                    "{}: {}",
+                    account::summary_label(window),
+                    figure.text
+                )),
                 _ if refilled => detail.push("Refilled".into()),
                 (Some(snapshot), None) if snapshot.status == UsageStatus::NeedsLogin => {
                     detail.push("Signed out".into())
                 }
-                _ => {}
+                _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
             }
+            // An old figure says its age, as the status bar's list does.
+            detail.extend(
+                snapshot
+                    .zip(window)
+                    .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms)),
+            );
+            let third_party_gauge = (provider == Provider::Antigravity
+                && snapshot.is_some_and(|snapshot| {
+                    snapshot.windows.iter().any(account::is_special_allowance)
+                }))
+            .then(|| {
+                account_gauge_for_focus(
+                    account,
+                    account::AllowanceFocus::AntigravityThirdParty,
+                    state.now_ms,
+                    display,
+                )
+            })
+            .flatten();
             choices.accounts.push(Choice {
                 id: account.id.clone(),
                 label: state.display_name(account),
                 detail: detail.join(" · "),
+                shorter,
                 usage_fraction: usage.filter(|_| !limited).map(|figure| figure.fraction),
                 tone,
                 gauge: account_gauge(account, state.now_ms, display),
+                third_party_gauge,
                 listed,
                 present: account.usage().present,
                 system,
@@ -4010,6 +4423,8 @@ pub(super) struct ChatAccount<'a> {
     pub label: &'a str,
     /// The plan and named usage figure, where known.
     pub detail: &'a str,
+    /// The shorter limit on the same models, where known.
+    pub shorter: Option<&'a ShorterSummary>,
     pub selected: bool,
     /// The displayed usage fraction of the leading window, for its ring.
     pub usage_fraction: Option<f32>,
@@ -4062,6 +4477,7 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 id: &choice.id,
                 label: &choice.label,
                 detail: &choice.detail,
+                shorter: choice.shorter.as_ref(),
                 selected: current == Some(index),
                 usage_fraction: choice.usage_fraction,
                 tone: choice.tone,
@@ -4137,6 +4553,17 @@ fn browser_login_available() -> Result<(), String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     check_browser_login_host(&path)?;
     account::login::check_callback_port()
+}
+
+/// Whether another sign-in, or another program, holds what Codex's browser
+/// sign-in needs, so that only a code can sign in now.
+fn browser_login_blocked() -> Result<bool, String> {
+    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
+    match check_browser_login_host(&path) {
+        Ok(()) => Ok(account::login::check_callback_port().is_err()),
+        Err(error) if error == account::login::BUSY => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 fn check_browser_login_host(path: &Path) -> Result<(), String> {
@@ -4219,14 +4646,17 @@ fn sign_in_terminal(state: Option<&CardState>) -> Option<TerminalId> {
 /// Which of the sign-ins `watched`, each named with its terminal and the
 /// daemon session that terminal was hosted in, have ended by the daemon's
 /// account. A terminal the daemon hosts says so itself. One it does not
-/// has ended only if the daemon is still that session: a daemon started
-/// since may not have restored it yet.
+/// has ended only if the daemon still serves that session and has restored
+/// all of it.
 fn ended_on_host(
     watched: &[(uuid::Uuid, TerminalId, HostSessionProof)],
 ) -> Result<Vec<(uuid::Uuid, TerminalId)>, String> {
     let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
     let mut client =
         crate::control::ControlClient::connect(&path).map_err(|error| error.to_string())?;
+    // Asked first: what it restores meanwhile is then in the list.
+    let restored = client.startup_state().map_err(|error| error.to_string())?
+        == crate::terminal_ipc::StartupState::Ready;
     let hosted = client.list().map_err(|error| error.to_string())?;
     let session = client.proof().clone();
     Ok(watched
@@ -4237,7 +4667,7 @@ fn ended_on_host(
                 .find(|descriptor| descriptor.session.id == *terminal)
             {
                 Some(descriptor) => terminal_ended(&descriptor.session),
-                None => session == *proof,
+                None => restored && session == *proof,
             }
         })
         .map(|(key, terminal, _)| (*key, *terminal))
@@ -4387,28 +4817,36 @@ fn retry_failed_check<'a>(
 }
 
 fn usage_window_row<'a>(
+    provider: Provider,
     window: &'a UsageWindow,
     now: Millis,
     tone: ChipTone,
-    toggle: Element<'a, Message>,
     mode: AccountUsageDisplay,
 ) -> Element<'a, Message> {
     let figure = usage_figure(window.used, mode);
+    let label = account::display_window_label(window).into_owned();
+    let title: Element<'a, Message> = design::body(label).width(Length::Fill).into();
+    let header: Element<'a, Message> = widget::row::with_children(vec![
+        title,
+        design::caption(figure.text).class(tone.text_class()).into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .into();
     let mut rows: Vec<Element<'a, Message>> = vec![
-        widget::row::with_children(vec![
-            toggle,
-            design::caption(figure.text).class(tone.text_class()).into(),
-        ])
-        .align_y(Alignment::Center)
-        .into(),
+        header,
         crate::ui_controls::budget_bar(figure.fraction, tone.bar_tone()),
     ];
     if let Some(line) = reset_line(window, now) {
         rows.push(design::caption(line).into());
     }
-    widget::column::with_children(rows)
+    let content: Element<'a, Message> = widget::column::with_children(rows)
         .spacing(space::XS)
-        .into()
+        .into();
+    match account::claude_session_note(provider, window) {
+        Some(note) => crate::interaction::tooltip(content, note),
+        None => content,
+    }
 }
 
 #[cfg(test)]

@@ -467,7 +467,7 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
     )))));
     assert!(!app.account_ui.registry_ready);
     drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(
-        Registry::default(),
+        Box::default(),
     )))));
     assert_eq!(app.account_ui.accounts.len(), count);
     assert!(app.account_ui.registry_ready);
@@ -766,8 +766,8 @@ fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
         AccountUsageDisplay::Left,
     );
     assert_eq!(chips.len(), 3);
-    assert!(chips[0].text.starts_with("Session:"));
-    assert!(chips[1].text.starts_with("Weekly:"));
+    assert!(chips[0].text.starts_with("Weekly:"));
+    assert!(chips[1].text.starts_with("5-hour:"));
     assert!(chips[2].text.starts_with("Fable:"));
     let empty = Vec::new();
     assert!(
@@ -829,7 +829,7 @@ fn an_unreported_selection_falls_back_to_the_headline() {
         AccountUsageDisplay::Left,
     );
     assert_eq!(chips.len(), 1);
-    assert!(chips[0].text.starts_with("Session:"), "{}", chips[0].text);
+    assert!(chips[0].text.starts_with("5-hour:"), "{}", chips[0].text);
     assert!(
         chips[0]
             .tooltip
@@ -904,6 +904,16 @@ fn an_account_that_works_without_usage_is_not_called_unavailable() {
         preview_chips(&state, "Codex", NOW, None, AccountUsageDisplay::Left)[0].text,
         "No usage reported"
     );
+    state
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .charge_to_setting("ANTHROPIC_API_KEY");
+    assert_eq!(
+        preview_chips(&state, "Claude", NOW, None, AccountUsageDisplay::Left)[0].text,
+        "Uses an API key"
+    );
 }
 
 #[test]
@@ -965,7 +975,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 summary
                     .tooltip
                     .plain()
-                    .contains(&format!("Session: {percent}% {suffix}"))
+                    .contains(&format!("5-hour: {percent}% {suffix}"))
             );
             let previews = preview_chips(
                 &state,
@@ -978,7 +988,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 mode,
             );
             assert_eq!(previews[0].usage_fraction, summary.usage_fraction);
-            assert_eq!(previews[0].text, format!("Session: {}", summary.text));
+            assert_eq!(previews[0].text, format!("5-hour: {}", summary.text));
         }
     }
 }
@@ -1003,7 +1013,6 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
         (0.0, 100, 0, UsageStatus::Ok, ChipTone::Current),
         (1.3, 0, 130, UsageStatus::Ok, ChipTone::Exhausted),
         (0.5, 50, 50, UsageStatus::Warning, ChipTone::Low),
-        (0.5, 50, 50, UsageStatus::Limited, ChipTone::Exhausted),
     ] {
         let mut weekly = window(used, None);
         weekly.kind = WindowKind::Weekly;
@@ -1032,6 +1041,151 @@ fn composer_account_rings_match_both_usage_modes_and_tones() {
             assert_eq!(choice.tone, tone);
         }
     }
+}
+
+/// Claude can refuse an account without saying which limit it is at, while
+/// the figures read before still show some left.
+#[test]
+fn a_refused_account_is_out_of_usage_wherever_it_is_named() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 4);
+    let mut reading = snapshot(vec![window(0.9, None)], NOW);
+    reading.status = UsageStatus::Limited;
+    app.account_ui
+        .account_mut(&id)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(reading);
+    let account = app.account_ui.account(&id).unwrap();
+    let mode = AccountUsageDisplay::Left;
+    let bar = chip(account, "Claude", NOW, mode);
+    assert_eq!(
+        (bar.text.as_str(), bar.usage_fraction, bar.tone),
+        ("Out of usage", None, ChipTone::Exhausted)
+    );
+    assert_eq!(choice_chip(account, NOW, mode).text, "Out of usage");
+    let gauge = account_gauge(account, NOW, mode).unwrap();
+    assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
+    let choice = app.account_ui.choices(mode).0[&Provider::Claude]
+        .accounts
+        .iter()
+        .find(|choice| choice.id == id)
+        .unwrap();
+    assert!(choice.detail.ends_with("Out of usage"), "{}", choice.detail);
+    assert_eq!(choice.usage_fraction, None);
+}
+
+/// The bar, the ring and the pickers all give the time an account is back, not
+/// that of the first of its limits to reset. A model's limit chosen for the
+/// bar gives the time that model is back.
+#[test]
+fn an_account_that_is_out_says_everywhere_when_it_is_back() {
+    let now = unix_seconds(NOW);
+    let limit = |key: &str, kind, label: &str, resets_in: i64| UsageWindow {
+        key: key.into(),
+        kind,
+        label: label.into(),
+        span_secs: None,
+        ..window(1.0, Some(now + resets_in))
+    };
+    let (session, weekly) = (WindowKind::Session, WindowKind::Weekly);
+    let pool = |label: &str, resets_in| {
+        limit(
+            &format!("agy:{label}"),
+            WindowKind::Scoped,
+            label,
+            resets_in,
+        )
+    };
+    for (provider, windows, lead, back, chosen, model_back) in [
+        (
+            Provider::Claude,
+            vec![
+                limit("session", session, "Session", 7_200),
+                limit("weekly", weekly, "Weekly", 259_200),
+                limit("weekly_scoped:fable", WindowKind::Scoped, "Fable", 3_600),
+            ],
+            "Weekly",
+            259_200,
+            2,
+            259_200,
+        ),
+        (
+            Provider::Antigravity,
+            vec![
+                pool("Gemini · 5-hour", 7_200),
+                pool("Gemini · Weekly", 259_200),
+                pool("Others · Weekly", 172_800),
+            ],
+            "Gemini · Weekly",
+            172_800,
+            0,
+            259_200,
+        ),
+    ] {
+        let selected = vec![preview_window_key(provider, &windows[chosen])];
+        let chosen = account::summary_label(&windows[chosen]).to_owned();
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.now_ms = NOW;
+        let id = app.account_ui.add_managed_fixture(provider, 6);
+        let mut reading = snapshot(windows, NOW);
+        reading.status = UsageStatus::Limited;
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(reading);
+        let account = app.account_ui.account(&id).unwrap();
+        let mode = AccountUsageDisplay::Left;
+        let until = format!(
+            "Out of usage until {}",
+            account::format_local_moment(now + back, now)
+        );
+        assert_eq!(account.headline(NOW).unwrap().label, lead);
+        let bar = chip(account, "Fixture", NOW, mode);
+        assert!(bar.text.ends_with(&until), "{}", bar.text);
+        assert_eq!(
+            preview_chips(account, "Fixture", NOW, Some(&selected), mode)[0].text,
+            format!(
+                "{chosen}: Out of usage until {}",
+                account::format_local_moment(now + model_back, now)
+            )
+        );
+        let gauge = account_gauge(account, NOW, mode).unwrap();
+        assert!(gauge.label.starts_with(&until), "{}", gauge.label);
+        let choice = app.account_ui.choices(mode).0[&provider]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        assert!(choice.detail.ends_with(&until), "{}", choice.detail);
+    }
+}
+
+#[test]
+fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 5);
+    let detail = |app: &mut Cagents, observed_at| {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(vec![window(0.43, None)], observed_at));
+        app.account_ui.choices(AccountUsageDisplay::Left).0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap()
+            .detail
+            .clone()
+    };
+    let fresh = detail(&mut app, NOW);
+    assert!(fresh.ends_with("5-hour: 57% left"), "{fresh}");
+    let old = detail(&mut app, NOW - schedule::DISPLAY_STALE_AFTER - 1);
+    assert!(old.contains("5-hour: 57% left · updated "), "{old}");
 }
 
 #[test]
@@ -1121,46 +1275,55 @@ fn a_current_chip_states_what_is_left_and_when_it_resets() {
     assert_eq!(chip.words(), "62% left · resets in 2h 14m");
     assert_eq!(chip.usage_fraction, Some(0.62));
     assert_eq!(chip.tone, ChipTone::Current);
-    assert!(chip.tooltip.plain().contains("Session: 62% left"));
+    assert!(chip.tooltip.plain().contains("5-hour: 62% left"));
     assert_eq!(
         reset_countdown(&window(0.38, Some(reset)), NOW).as_deref(),
         Some("2h 14m")
     );
 }
 
-/// The footer's ring leads with the account-wide window the account has
-/// least of, even where the provider marked another window binding or
-/// marked none at all (#3634).
+/// The footer's ring leads with the account's main week whatever is marked
+/// binding, and lists the week first, then the shorter limit, then special
+/// allowances (#3634).
 #[test]
-fn the_account_gauge_leads_with_the_least_left_whatever_is_marked_binding() {
+fn the_account_gauge_leads_with_the_main_week_whatever_is_marked_binding() {
     let now = unix_seconds(NOW);
-    let mut session = window(0.2, Some(now + 3_600));
+    let mut session = window(0.95, Some(now + 3_600));
     session.binding = true;
-    let mut weekly = window(0.99, Some(now + 2 * 86_400));
+    let mut weekly = window(0.52, Some(now + 2 * 86_400));
     weekly.key = "seven_day".into();
     weekly.kind = WindowKind::Weekly;
     weekly.label = "Weekly".into();
+    weekly.span_secs = Some(7 * 86_400);
     let mut fable = window(1.0, Some(now + 2 * 86_400));
     fable.key = "seven_day_fable".into();
     fable.kind = WindowKind::Scoped;
     fable.label = "Fable".into();
+    fable.span_secs = Some(7 * 86_400);
     let state = state_with(Some(snapshot(vec![session, weekly, fable], NOW)));
-    for (mode, fraction, figure) in [
-        (AccountUsageDisplay::Left, 0.01, "1% left"),
-        (AccountUsageDisplay::Used, 0.99, "99% used"),
+    for (mode, fraction, figure, shorter_figure) in [
+        (AccountUsageDisplay::Left, 0.48, "48% left", "5% left"),
+        (AccountUsageDisplay::Used, 0.52, "52% used", "95% used"),
     ] {
         let gauge = account_gauge(&state, NOW, mode).expect("current figures have a gauge");
-        // One model's allowance running out is listed, not led with.
-        assert_eq!(gauge.label, format!("Weekly usage: {figure}"));
+        // The week leads even while session is at 5% left and Fable is 0%.
+        assert_eq!(
+            gauge.label,
+            format!("Weekly usage: {figure}, 5-hour: {shorter_figure} · 1h 00m")
+        );
         assert_eq!(gauge.fraction, fraction);
-        assert_eq!(gauge.tone, ChipTone::Exhausted);
+        assert_eq!(gauge.tone, ChipTone::Current);
+        assert_eq!(
+            gauge.shorter_warning,
+            Some((format!("5-hour: {shorter_figure} · 1h 00m"), ChipTone::Low))
+        );
         let text = gauge.text();
         let lines: Vec<&str> = text.lines().collect();
         assert!(
             lines[0].starts_with(&format!("Weekly: {figure}, resets ")),
             "{lines:?}"
         );
-        assert!(lines[1].starts_with("Session: "), "{lines:?}");
+        assert!(lines[1].starts_with("5-hour: "), "{lines:?}");
         assert!(lines[2].starts_with("Fable: "), "{lines:?}");
     }
 }
@@ -1180,7 +1343,7 @@ fn the_account_gauge_does_not_present_a_refilled_window_as_current() {
         observed,
     )));
     let gauge = account_gauge(&state, NOW, AccountUsageDisplay::Left).unwrap();
-    assert_eq!(gauge.label, "Session usage: 70% left");
+    assert_eq!(gauge.label, "5-hour usage: 70% left");
     // The limit was the refilled week's, so it no longer colours the ring.
     assert_eq!(gauge.tone, ChipTone::Current);
     assert!(
@@ -1218,7 +1381,7 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     assert_eq!(gauge.tone, ChipTone::Exhausted);
     assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
     assert!(
-        gauge.label.ends_with(", Session usage: 70% left"),
+        gauge.label.ends_with(", 5-hour usage: 70% left"),
         "{}",
         gauge.label
     );
@@ -1254,7 +1417,7 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     let usage = snapshot(vec![window(0.3, Some(now + 3_600))], observed);
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert_eq!(gauge.tone, ChipTone::Stale);
-    assert_eq!(gauge.label, "Session usage: 70% left, not current");
+    assert_eq!(gauge.label, "5-hour usage: 70% left, not current");
     assert!(gauge.text().contains("\nUpdated "), "{}", gauge.text());
 }
 
@@ -1272,10 +1435,22 @@ fn the_account_gauge_lists_available_limit_resets_and_needs_figures() {
         unused_limit_hold: None,
         restriction: None,
         claude_usage: None,
+        read_at: None,
     }];
+    let mut kept = usage.clone();
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert!(
         gauge.text().lines().any(|line| line == "Weekly resets: 2"),
+        "{}",
+        gauge.text()
+    );
+    // Kept from an earlier check, it says when that was.
+    kept.resets[0].read_at = Some(NOW - 120_000);
+    let gauge = account_gauge(&state_with(Some(kept)), NOW, AccountUsageDisplay::Left).unwrap();
+    let read = account::format_local_moment(unix_seconds(NOW - 120_000), now);
+    let expected = format!("Weekly resets: 2, last checked {read}");
+    assert!(
+        gauge.text().lines().any(|line| line == expected),
         "{}",
         gauge.text()
     );
@@ -1308,6 +1483,7 @@ fn the_account_gauge_says_why_a_reset_cannot_be_spent_and_when_it_expires() {
         unused_limit_hold: None,
         restriction: Some(account::resets::ResetRestriction::Paused),
         claude_usage: None,
+        read_at: None,
     };
     let held = account::resets::UsageReset {
         id: "held".into(),
@@ -1334,11 +1510,11 @@ fn the_account_gauge_says_why_a_reset_cannot_be_spent_and_when_it_expires() {
 }
 
 /// The footer's ring, the status bar's chip, the composer's picker rows
-/// and the status bar's switcher rows all lead with the window that has
-/// the least left, whichever kind it is and whichever the provider marks
-/// as binding, so one account never shows two figures at once.
+/// and the status bar's switcher rows all lead with the main week, even when
+/// the shorter window is tighter, and show the shorter window's warning
+/// without changing the week's ring.
 #[test]
-fn every_summary_of_an_account_leads_with_its_least_left_window() {
+fn every_summary_of_an_account_leads_with_its_main_week() {
     let mut app = context_inspector_test_app(false);
     app.account_ui.now_ms = NOW;
     let id = app.account_ui.add_managed_fixture(Provider::Codex, 3710);
@@ -1350,17 +1526,17 @@ fn every_summary_of_an_account_leads_with_its_least_left_window() {
         environment: BTreeMap::new(),
     };
     let now = unix_seconds(NOW);
-    for (session_used, weekly_used, lead, left, reset) in [
-        (0.95, 0.2, "Session", 5, "2h 14m"),
-        (0.03, 0.9, "Weekly", 10, "5d"),
-    ] {
+    for (session_used, weekly_used, left, reset, expected_shorter_warns) in
+        [(0.95, 0.2, 80, "5d", true), (0.03, 0.9, 10, "5d", false)]
+    {
         let session = window(session_used, Some(now + 2 * 3_600 + 14 * 60));
         let mut weekly = window(weekly_used, Some(now + 5 * 86_400));
         weekly.key = "weekly".into();
         weekly.kind = WindowKind::Weekly;
         weekly.label = "Weekly".into();
-        // The provider's mark names the other window: it does not lead.
-        weekly.binding = lead == "Session";
+        weekly.span_secs = Some(7 * 86_400);
+        // The provider's binding mark does not override the weekly lead.
+        weekly.binding = false;
         app.account_ui
             .account_mut(&id)
             .unwrap()
@@ -1370,8 +1546,14 @@ fn every_summary_of_an_account_leads_with_its_least_left_window() {
         let fraction = Some(left as f32 / 100.0);
 
         let ring = account_gauge(account, NOW, AccountUsageDisplay::Left).unwrap();
-        assert_eq!(ring.label, format!("{lead} usage: {left}% left"));
+        assert!(
+            ring.label
+                .starts_with(&format!("Weekly usage: {left}% left")),
+            "{}",
+            ring.label
+        );
         assert_eq!(ring.fraction, left as f32 / 100.0);
+        assert_eq!(ring.shorter_warning.is_some(), expected_shorter_warns);
 
         let bar = chip(account, "Codex", NOW, AccountUsageDisplay::Left);
         assert_eq!(bar.words(), format!("{left}% left · resets in {reset}"));
@@ -1380,7 +1562,7 @@ fn every_summary_of_an_account_leads_with_its_least_left_window() {
         let row = choice_chip(account, NOW, AccountUsageDisplay::Left);
         assert_eq!(
             row.words(),
-            format!("{lead}: {left}% left · resets in {reset}")
+            format!("Weekly: {left}% left · resets in {reset}")
         );
         assert_eq!(row.usage_fraction, fraction);
 
@@ -1391,12 +1573,197 @@ fn every_summary_of_an_account_leads_with_its_least_left_window() {
             .find(|choice| *choice.id == id)
             .unwrap();
         assert!(
-            choice.detail.contains(&format!("{lead}: {left}% left")),
+            choice.detail.contains(&format!("Weekly: {left}% left")),
             "{}",
             choice.detail
         );
         assert_eq!(choice.usage_fraction, fraction);
+        assert_eq!(
+            choice.shorter.is_some_and(|shorter| shorter.warns),
+            expected_shorter_warns
+        );
     }
+}
+
+/// Regression for the owner's picture: three Antigravity accounts whose
+/// third-party pool or 5-hour window is nearly empty while every account has
+/// weeks of Gemini left. All three rings show the Gemini week in its own
+/// color, without a "Gemini Models ·" prefix; the 5-hour window appears
+/// second (quiet while healthy, warning with countdown past BUDGET_CRITICAL,
+/// destructive "out until …" when used up). A chat on a Claude model through
+/// Antigravity shows the third-party pool's week instead.
+#[test]
+fn three_antigravity_accounts_lead_with_their_gemini_week_and_show_5h_second() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let now = unix_seconds(NOW);
+    let agy =
+        |pool: &str, bucket: &str, period: &str, used: f32, span: u64, reset_in: i64| UsageWindow {
+            key: format!("agy:{pool}:{bucket}"),
+            kind: WindowKind::Scoped,
+            label: format!("{pool} · {period}"),
+            used,
+            resets_at: Some(now + reset_in),
+            span_secs: Some(span),
+            binding: false,
+        };
+    const H5: u64 = 5 * 3_600;
+    const W7: u64 = 7 * 86_400;
+    let make = |g_week: f32, g_5h: f32, tp_week: f32, tp_5h: f32| {
+        let mut reading = snapshot(
+            vec![
+                agy("Gemini Models", "gemini-5h", "5-hour", g_5h, H5, 55 * 60),
+                agy(
+                    "Gemini Models",
+                    "gemini-weekly",
+                    "Weekly",
+                    g_week,
+                    W7,
+                    6 * 86_400 + 16 * 3_600,
+                ),
+                agy(
+                    "Claude and GPT models",
+                    "3p-5h",
+                    "5-hour",
+                    tp_5h,
+                    H5,
+                    2 * 3_600,
+                ),
+                agy(
+                    "Claude and GPT models",
+                    "3p-weekly",
+                    "Weekly",
+                    tp_week,
+                    W7,
+                    6 * 86_400 + 16 * 3_600,
+                ),
+            ],
+            NOW,
+        );
+        reading.status = UsageStatus::Warning;
+        reading
+    };
+
+    let own = Account::system(Provider::Antigravity).id();
+    let acc1 = app.account_ui.add_managed_fixture(Provider::Antigravity, 1);
+    let acc2 = app.account_ui.add_managed_fixture(Provider::Antigravity, 2);
+    // Own login: 3p Weekly 4% left, Gemini Weekly 68% left, Gemini 5h 80% left.
+    app.account_ui
+        .account_mut(&own)
+        .unwrap()
+        .usage_for_test()
+        .present = true;
+    app.account_ui
+        .account_mut(&own)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(make(0.32, 0.20, 0.96, 0.80));
+    // Account 1: 3p Weekly 0% left, Gemini Weekly 31% left, Gemini 5h 75% left.
+    app.account_ui
+        .account_mut(&acc1)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(make(0.69, 0.25, 1.00, 1.00));
+    // Account 2: Gemini 5h 6% left (55m), Gemini Weekly 54% left, 3p Weekly 40% left.
+    app.account_ui
+        .account_mut(&acc2)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(make(0.46, 0.94, 0.60, 0.50));
+
+    let mode = AccountUsageDisplay::Left;
+    for (id, expected_left, expected_shorter_text, expected_shorter_tone, expected_warns) in [
+        (&own, 68, "5-hour: 80% left", ChipTone::Stale, false),
+        (&acc1, 31, "5-hour: 75% left", ChipTone::Stale, false),
+        (&acc2, 54, "5-hour: 6% left · 55m", ChipTone::Low, true),
+    ] {
+        let account = app.account_ui.account(id).unwrap();
+        let (window_label, summary) = choice_figure(account, NOW, mode);
+        assert_eq!(window_label, Some("Weekly"));
+        assert_eq!(summary.text, format!("{expected_left}% left"));
+        assert_eq!(summary.usage_fraction, Some(expected_left as f32 / 100.0));
+        assert_eq!(summary.tone, ChipTone::Current);
+        let shorter = shorter_summary(account, NOW, mode).unwrap();
+        assert_eq!(shorter.text, expected_shorter_text);
+        assert_eq!(shorter.tone, expected_shorter_tone);
+        assert_eq!(shorter.warns, expected_warns);
+        let gauge = account_gauge(account, NOW, mode).unwrap();
+        assert_eq!(gauge.fraction, expected_left as f32 / 100.0);
+        assert_eq!(gauge.tone, ChipTone::Current);
+        assert_eq!(gauge.shorter_warning.is_some(), expected_warns);
+        // Tooltip order: Gemini Weekly, Gemini 5-hour, Claude & GPT Weekly, 5-hour.
+        let lines: Vec<_> = gauge.text().lines().map(str::to_owned).collect();
+        assert!(lines[0].starts_with("Gemini Models · Weekly:"), "{lines:?}");
+        assert!(lines[1].starts_with("Gemini Models · 5-hour:"), "{lines:?}");
+        assert!(
+            lines[2].starts_with("Claude and GPT models · Weekly:"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[3].starts_with("Claude and GPT models · 5-hour:"),
+            "{lines:?}"
+        );
+    }
+
+    // Used-up 5-hour with 48% of the week left: ring stays at 48% in Current
+    // color, and 5-hour says "out until …" in destructive ink.
+    app.account_ui
+        .account_mut(&acc2)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(make(0.52, 1.0, 0.20, 0.20));
+    let account2 = app.account_ui.account(&acc2).unwrap();
+    let gauge2 = account_gauge(account2, NOW, mode).unwrap();
+    assert_eq!(gauge2.fraction, 0.48);
+    assert_eq!(gauge2.tone, ChipTone::Current);
+    assert!(!gauge2.out);
+    let expected_until = format!(
+        "5-hour: out until {}",
+        account::format_local_moment(now + 55 * 60, now)
+    );
+    assert_eq!(
+        gauge2.shorter_warning,
+        Some((expected_until.clone(), ChipTone::Exhausted))
+    );
+    let shorter2 = shorter_summary(account2, NOW, mode).unwrap();
+    assert_eq!(shorter2.text, expected_until);
+    assert_eq!(shorter2.tone, ChipTone::Exhausted);
+    assert!(shorter2.warns);
+
+    // Chat on a Claude model through Antigravity shows the third-party pool's
+    // week (0% left on account 1) instead of Gemini's 31% week.
+    let mut recipe = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "agy".into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::from("/w"),
+        environment: BTreeMap::new(),
+    };
+    app.account_ui
+        .account(&acc1)
+        .unwrap()
+        .account
+        .bind_home(&mut recipe)
+        .unwrap();
+    let on_gemini = app
+        .chat_accounts_for_model(Provider::Antigravity, &recipe, Some("gemini-3.8-flash"))
+        .unwrap();
+    assert_eq!(on_gemini.gauge.unwrap().fraction, 0.31);
+    assert_eq!(on_gemini.gauge.unwrap().tone, ChipTone::Current);
+    let on_claude = app
+        .chat_accounts_for_model(Provider::Antigravity, &recipe, Some("claude-sonnet-4-5"))
+        .unwrap();
+    assert_eq!(on_claude.gauge.unwrap().fraction, 0.0);
+    assert_eq!(on_claude.gauge.unwrap().tone, ChipTone::Exhausted);
+    assert!(
+        on_claude
+            .gauge
+            .unwrap()
+            .label
+            .contains("Claude and GPT models · Weekly usage: 0% left"),
+        "{}",
+        on_claude.gauge.unwrap().label
+    );
 }
 
 /// A window whose reset time has passed since its figure was read no
@@ -1485,6 +1852,7 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     weekly.key = "weekly".into();
     weekly.kind = WindowKind::Weekly;
     weekly.label = "Weekly".into();
+    weekly.span_secs = Some(7 * 86_400);
     let mut lifted = snapshot(vec![session, weekly], NOW - 120_000);
     assert_eq!(lifted.status, UsageStatus::Limited);
     lifted.ordinary_usage_allowed = Some(false);
@@ -1498,20 +1866,30 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     let account = app.account_ui.account(&id).unwrap();
     let mode = AccountUsageDisplay::Left;
     let before = NOW - 1;
+    // Before the session resets, the week keeps its own color and figure,
+    // while the spent session warns beside it in destructive ink.
+    assert_eq!(chip(account, "Codex", before, mode).text, "80% left");
+    assert_eq!(chip(account, "Codex", before, mode).tone, ChipTone::Current);
+    let before_shorter = shorter_summary(account, before, mode).unwrap();
     assert_eq!(
-        chip(account, "Codex", before, mode).text,
+        before_shorter.text,
         format!(
-            "Out of usage until {}",
+            "5-hour: out until {}",
             account::format_local_moment(now, unix_seconds(before))
         )
     );
+    assert_eq!(before_shorter.tone, ChipTone::Exhausted);
+    let before_gauge = account_gauge(account, before, mode).unwrap();
+    assert_eq!(before_gauge.tone, ChipTone::Current);
+    assert_eq!(before_gauge.fraction, 0.8);
     assert_eq!(
-        account_gauge(account, before, mode).unwrap().tone,
-        ChipTone::Exhausted
+        before_gauge.shorter_warning,
+        Some((before_shorter.text, ChipTone::Exhausted))
     );
     let gauge = account_gauge(account, NOW, mode).unwrap();
     assert_eq!(gauge.label, "Weekly usage: 80% left");
     assert_eq!(gauge.tone, ChipTone::Current);
+    assert_eq!(gauge.shorter_warning, None);
     for summary in [
         chip(account, "Codex", NOW, mode),
         choice_chip(account, NOW, mode),
@@ -1519,12 +1897,12 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
         assert_eq!(summary.usage_fraction, Some(0.8));
         assert_eq!(summary.tone, ChipTone::Current);
         let tooltip = summary.tooltip.plain();
-        assert!(tooltip.contains("Session: Refilled"), "{tooltip}");
+        assert!(tooltip.contains("5-hour: Refilled"), "{tooltip}");
         assert!(!tooltip.contains("Limited until it resets"), "{tooltip}");
     }
     let selected = vec!["window:session".to_owned()];
     let preview = preview_chips(account, "Codex", NOW, Some(&selected), mode);
-    assert_eq!(preview[0].text, "Session: Refilled");
+    assert_eq!(preview[0].text, "5-hour: Refilled");
     assert_eq!(preview[0].tone, ChipTone::Stale);
     let choices = app
         .account_ui
@@ -1672,10 +2050,10 @@ fn a_chip_takes_the_warning_or_error_tone_as_its_account_runs_out() {
 
 #[test]
 fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
-    // Muse reports a login with no subscription allowance this way.
+    // Muse reports a login with no subscription usage this way.
     let mut limited = snapshot(Vec::new(), NOW);
     limited.status = UsageStatus::Limited;
-    limited.detail = Some("This Muse login has no subscription allowance".into());
+    limited.detail = Some("This Muse login has no subscription usage".into());
     let summary = chip(
         &state_with(Some(limited)),
         "Muse",
@@ -1686,7 +2064,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     assert_eq!(summary.tone, ChipTone::Attention);
     assert_eq!(
         summary.tooltip.plain(),
-        "This Muse login has no subscription allowance"
+        "This Muse login has no subscription usage"
     );
 
     let unlimited = chip(
@@ -1697,7 +2075,7 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     );
     assert_eq!(unlimited.text, "No limits");
 
-    // As Muse's own account shows it: a login with no allowance at all,
+    // As Muse's own account shows it: a login with no subscription usage at all,
     // not a limit that will reset, and a check that failed before any
     // answer, which its popover offers Sign in for.
     let mut muse = AccountState::new(Account::system(Provider::Muse));
@@ -1707,7 +2085,20 @@ fn a_limit_without_a_window_reads_as_limited_not_unlimited() {
     muse.usage_for_test().snapshot = Some(limited);
     assert_eq!(
         chip(&muse, "Muse", NOW, AccountUsageDisplay::Left).text,
-        "No allowance"
+        "No usage available"
+    );
+    assert_eq!(
+        account_gauge(&muse, NOW, AccountUsageDisplay::Left)
+            .unwrap()
+            .label,
+        "No usage available"
+    );
+    assert_eq!(
+        LoginConflict::SameLogin {
+            with: "Work".into()
+        }
+        .detail(),
+        "Signed in to the same login as Work. Both share one usage limit. Use Archive duplicate in the extra home's menu to keep its files, or sign it in to another login."
     );
     muse.usage_for_test().snapshot = None;
     muse.usage_for_test().failure = Some("Muse did not answer within 30 seconds".into());

@@ -20,7 +20,7 @@ pub use super::remote::Restored;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -43,6 +43,11 @@ const VERSION_WITHOUT_SIGN_OUT: u32 = 5;
 // Older writers would discard pending and confirmed sign-out records.
 const VERSION_WITH_SIGN_OUT: u32 = 6;
 // Older writers cannot preserve the separate Antigravity records.
+//
+// After an update is undone, the version from before it starts no agent if this
+// one saved the accounts under a number it doesn't know. So a new number is
+// written only once the versions that can be returned to read it, and what is
+// added until then goes into a key of its own, which they keep.
 const VERSION: u32 = 7;
 /// A registry larger than this is not one cagents wrote.
 const MAX_BYTES: u64 = 256 * 1024;
@@ -123,6 +128,13 @@ impl Registered {
     pub fn conflicts_with(&self, reported: &Identity) -> bool {
         self.email.is_some() && reported.email.is_some() && !self.identity().same_login(reported)
     }
+
+    /// Whether the home reports what this account wasn't added as: another
+    /// login or, for Codex, an API key, where each use is billed.
+    pub fn replaced_by(&self, reported: &Identity) -> bool {
+        self.conflicts_with(reported)
+            || self.provider == Provider::Codex && self.email.is_some() && reported.email.is_none()
+    }
 }
 
 /// How an account's reported login compares with the one it was added with.
@@ -156,6 +168,15 @@ pub enum ArchiveState {
     Duplicate,
     SignOutPending,
     SignedOut,
+}
+
+/// What of the registry decides which accounts work may go to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Choosable {
+    /// Each with its login, whose allowance is the one it has.
+    accounts: BTreeMap<Uuid, (Identity, Option<ArchiveState>)>,
+    defaults: BTreeMap<String, String>,
+    project_defaults: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// The whole registry.
@@ -204,55 +225,107 @@ pub struct Registry {
     /// leaves them alone even when they hold a working login.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     released: Vec<Uuid>,
+    /// What a later version saved beside these, kept for when it is back.
+    #[serde(flatten)]
+    others: ExtraFields,
 }
+
+type ExtraFields = BTreeMap<String, serde_json::Value>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RegistryRecordsDocument", into = "RegistryRecordsDocument")]
 struct RegistryRecords {
     accounts: Vec<Registered>,
     pending: Vec<Pending>,
+    /// What a later version saved on each registered account, kept for when it
+    /// is back.
+    account_others: BTreeMap<Uuid, ExtraFields>,
+    /// What a later version saved on each pending sign-in, kept for when it is
+    /// back.
+    pending_others: BTreeMap<Uuid, ExtraFields>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct RegistryRecordsDocument {
     #[serde(rename = "account", skip_serializing_if = "Vec::is_empty")]
-    accounts: Vec<Registered>,
+    accounts: Vec<SavedRecord<Registered>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pending: Vec<Pending>,
+    pending: Vec<SavedRecord<Pending>>,
     #[serde(rename = "antigravity_account", skip_serializing_if = "Vec::is_empty")]
     antigravity_accounts: Vec<IndexedRecord<Registered>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     antigravity_pending: Vec<IndexedRecord<Pending>>,
 }
 
+/// One record as the file stores it, keeping fields a later version added.
+#[derive(Serialize, Deserialize)]
+struct SavedRecord<T> {
+    #[serde(flatten)]
+    record: T,
+    #[serde(flatten)]
+    others: ExtraFields,
+}
+
 /// Keep Antigravity rows out of the tables consumed by older readers, while
-/// retaining their original position when a current reader joins the tables.
+/// retaining their original position and any fields a later version added when
+/// a current reader joins the tables.
 #[derive(Serialize, Deserialize)]
 struct IndexedRecord<T> {
     position: usize,
     #[serde(flatten)]
     record: T,
+    #[serde(flatten)]
+    others: ExtraFields,
 }
 
-fn restore_order<T>(mut records: Vec<T>, separate: Vec<IndexedRecord<T>>) -> Vec<T> {
-    for IndexedRecord { position, record } in separate {
-        records.insert(position.min(records.len()), record);
+fn restore_order<T>(
+    records: Vec<SavedRecord<T>>,
+    separate: Vec<IndexedRecord<T>>,
+    key: impl Fn(&T) -> Uuid,
+) -> (Vec<T>, BTreeMap<Uuid, ExtraFields>) {
+    let mut extra = BTreeMap::new();
+    let mut restored: Vec<T> = records
+        .into_iter()
+        .map(|SavedRecord { record, others }| {
+            if !others.is_empty() {
+                extra.insert(key(&record), others);
+            }
+            record
+        })
+        .collect();
+    for IndexedRecord {
+        position,
+        record,
+        others,
+    } in separate
+    {
+        if !others.is_empty() {
+            extra.insert(key(&record), others);
+        }
+        restored.insert(position.min(restored.len()), record);
     }
-    records
+    (restored, extra)
 }
 
 fn separate_antigravity<T>(
     records: Vec<T>,
+    mut extra: BTreeMap<Uuid, ExtraFields>,
+    key: impl Fn(&T) -> Uuid,
     provider: impl Fn(&T) -> Provider,
-) -> (Vec<T>, Vec<IndexedRecord<T>>) {
+) -> (Vec<SavedRecord<T>>, Vec<IndexedRecord<T>>) {
     let mut legacy = Vec::new();
     let mut antigravity = Vec::new();
     for (position, record) in records.into_iter().enumerate() {
+        let others = extra.remove(&key(&record)).unwrap_or_default();
         if provider(&record) == Provider::Antigravity {
-            antigravity.push(IndexedRecord { position, record });
+            antigravity.push(IndexedRecord {
+                position,
+                record,
+                others,
+            });
         } else {
-            legacy.push(record);
+            legacy.push(SavedRecord { record, others });
         }
     }
     (legacy, antigravity)
@@ -260,19 +333,38 @@ fn separate_antigravity<T>(
 
 impl From<RegistryRecordsDocument> for RegistryRecords {
     fn from(document: RegistryRecordsDocument) -> Self {
+        let (accounts, account_others) = restore_order(
+            document.accounts,
+            document.antigravity_accounts,
+            |account| account.key,
+        );
+        let (pending, pending_others) =
+            restore_order(document.pending, document.antigravity_pending, |pending| {
+                pending.key
+            });
         Self {
-            accounts: restore_order(document.accounts, document.antigravity_accounts),
-            pending: restore_order(document.pending, document.antigravity_pending),
+            accounts,
+            pending,
+            account_others,
+            pending_others,
         }
     }
 }
 
 impl From<RegistryRecords> for RegistryRecordsDocument {
     fn from(records: RegistryRecords) -> Self {
-        let (accounts, antigravity_accounts) =
-            separate_antigravity(records.accounts, |account| account.provider);
-        let (pending, antigravity_pending) =
-            separate_antigravity(records.pending, |pending| pending.provider);
+        let (accounts, antigravity_accounts) = separate_antigravity(
+            records.accounts,
+            records.account_others,
+            |account| account.key,
+            |account| account.provider,
+        );
+        let (pending, antigravity_pending) = separate_antigravity(
+            records.pending,
+            records.pending_others,
+            |pending| pending.key,
+            |pending| pending.provider,
+        );
         Self {
             accounts,
             pending,
@@ -434,11 +526,37 @@ impl Registry {
         &self.records.accounts
     }
 
+    pub fn choosable(&self) -> Choosable {
+        let accounts = self.records.accounts.iter();
+        Choosable {
+            accounts: accounts
+                .map(|account| {
+                    let state = self.archive_state(account.key);
+                    (account.key, (account.identity(), state))
+                })
+                .collect(),
+            defaults: self.defaults.clone(),
+            project_defaults: self.project_defaults.clone(),
+        }
+    }
+
     pub fn find(&self, key: Uuid) -> Option<&Registered> {
         self.records
             .accounts
             .iter()
             .find(|account| account.key == key)
+    }
+
+    /// Whether new work may move to `account` by who its last reading `reported`
+    /// as signed in. A registered account needs a report, and one that doesn't
+    /// name another login than it was added with.
+    pub fn takes_work_as(&self, account: &Account, reported: Option<&Identity>) -> bool {
+        account
+            .registry_key()
+            .and_then(|key| self.find(key))
+            .is_none_or(|registered| {
+                reported.is_some_and(|identity| !registered.conflicts_with(identity))
+            })
     }
 
     /// Every account, system accounts first and then registered ones in the
@@ -871,7 +989,7 @@ impl Registry {
     /// already registered: separate homes can hold the same login but have
     /// different histories. Repeating an unambiguous active linked home returns
     /// its original key without changing metadata. Linking an archived home
-    /// restores its row.
+    /// restores its row unless its sign-out is still pending.
     pub fn link(
         &mut self,
         provider: Provider,
@@ -934,7 +1052,11 @@ impl Registry {
                     == Some(&path)
         }) {
             let key = existing.key;
-            self.clear_archive(key);
+            if !self.unarchive(key) {
+                return Err(
+                    "This account is still being signed out; finish archiving it first".into(),
+                );
+            }
             return Ok(key);
         }
         self.records.accounts.push(Registered {
@@ -974,6 +1096,7 @@ impl Registry {
     /// Forgets a sign-in whose home is gone.
     pub fn abandon(&mut self, key: Uuid) {
         self.records.pending.retain(|pending| pending.key != key);
+        self.records.pending_others.remove(&key);
     }
 
     /// Forgets a sign-in that was given up while its home is kept, and
@@ -1056,6 +1179,7 @@ impl Registry {
             .iter()
             .position(|managed| managed.key == key)?;
         let removed = self.records.accounts.remove(index);
+        self.records.account_others.remove(&key);
         self.clear_archive(key);
         self.clear_routing_choices(key);
         Some(removed)
@@ -1688,7 +1812,7 @@ impl Store {
             .ok_or_else(|| io::Error::other("accounts revision exhausted"))
             .and_then(|revision| {
                 registry.revision = revision;
-                write(&self.directory, &self.path(), &registry)
+                write(&self.path(), &registry)
             });
         if let Err(error) = result {
             return Err(io::Error::other(format!(
@@ -2035,10 +2159,28 @@ impl Store {
                 .revision
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("accounts revision exhausted"))?;
-            registry.written = write(&self.directory, &path, &registry)?;
+            registry.written = write(&path, &registry)?;
         }
         after_write(&registry);
         Ok((registry, result))
+    }
+
+    /// Whether this version can use the accounts saved here, which is a copy
+    /// of the original. It leaves them as its next change to them would, also
+    /// where there were none.
+    #[cfg(feature = "host")]
+    pub fn try_out(&self) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let path = self.path();
+        let mut registry = read(&path)?;
+        if registry.is_newer() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "the accounts were saved by a newer cagents",
+            ));
+        }
+        registry.version = registry.version_for_write();
+        write(&path, &registry).map(drop)
     }
 
     /// Discovery grants no authority to rename or delete orphan/parked homes.
@@ -2071,7 +2213,8 @@ fn read(path: &Path) -> io::Result<Registry> {
 }
 
 /// Replaces the file at `path` with `registry`, and says when it was written.
-fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Written> {
+/// The caller holds the registry's lock.
+fn write(path: &Path, registry: &Registry) -> io::Result<Written> {
     #[cfg(all(any(test, feature = "test-support"), feature = "host"))]
     if FAIL_WRITE.with(|failure| {
         let mut failure = failure.borrow_mut();
@@ -2103,15 +2246,7 @@ fn write(directory: &Path, path: &Path, registry: &Registry) -> io::Result<Writt
             "the accounts update is too large; the existing registry was preserved",
         ));
     }
-    let mut temporary = tempfile::Builder::new()
-        .prefix(".accounts.toml.")
-        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .tempfile_in(directory)?;
-    temporary.write_all(document.as_bytes())?;
-    temporary.as_file().sync_all()?;
-    // The rename replaces whatever is at `path` - a link included - rather
-    // than writing through it.
-    let file = temporary.persist(path).map_err(|error| error.error)?;
+    let file = crate::secure_file::replace_private_file(path, document.as_bytes())?;
     Ok(Written::of(&file))
 }
 

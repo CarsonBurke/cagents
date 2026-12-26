@@ -32,22 +32,28 @@ impl Registry {
     /// The session lineage that started the terminal of `lineage`, if an
     /// agent did.
     pub(crate) fn terminal_owner(&self, lineage: Lineage) -> Result<Option<Lineage>, String> {
-        self.db
-            .query_row(
-                "SELECT owner FROM terminal_owners WHERE lineage = ?1",
-                [lineage.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?
-            .map(|owner| {
-                owner
-                    .parse()
-                    .map(Lineage)
-                    .map_err(|_| format!("stored terminal owner `{owner}` is invalid"))
-            })
-            .transpose()
+        terminal_owner_in(&self.db, lineage)
     }
+}
+
+pub(super) fn terminal_owner_in(
+    db: &rusqlite::Connection,
+    lineage: Lineage,
+) -> Result<Option<Lineage>, String> {
+    db.query_row(
+        "SELECT owner FROM terminal_owners WHERE lineage = ?1",
+        [lineage.to_string()],
+        |row| row.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(|error| error.to_string())?
+    .map(|owner| {
+        owner
+            .parse()
+            .map(Lineage)
+            .map_err(|_| format!("stored terminal owner `{owner}` is invalid"))
+    })
+    .transpose()
 }
 
 pub(super) fn own_terminal_in(

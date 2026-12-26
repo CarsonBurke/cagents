@@ -206,7 +206,7 @@ fn ordinary_account_writes_remain_readable_by_v024() {
 
     // Some versions before the release stamped every registry edit as v6.
     saved.version = 6;
-    write(&store.directory, &store.path(), &saved).unwrap();
+    write(&store.path(), &saved).unwrap();
     store.update(|_| ()).unwrap();
     assert_eq!(store.load().unwrap(), saved);
 
@@ -603,7 +603,7 @@ fn discovery_retains_interrupted_removal_and_recreated_home_without_permit() {
         .unwrap();
     // A supported registry still provides no actor/reader retirement proof.
     store.load().unwrap();
-    write(&store.directory, &store.path(), &Registry::default()).unwrap();
+    write(&store.path(), &Registry::default()).unwrap();
     store.load_and_sweep(&homes).unwrap();
     assert_eq!(fs::read(home.join("recreated")).unwrap(), b"fixture");
     assert_eq!(fs::read(parked.join("old-history")).unwrap(), b"fixture");
@@ -625,7 +625,7 @@ fn unreadable_newer_or_missing_registry_never_sweeps_unknown_homes() {
         version: VERSION + 1,
         ..Registry::default()
     };
-    write(&store.directory, &store.path(), &newer).unwrap();
+    write(&store.path(), &newer).unwrap();
     store.load_and_sweep(&homes).unwrap();
     assert!(home.is_dir());
     fs::write(store.path(), "invalid = [").unwrap();
@@ -643,6 +643,186 @@ fn managed(provider: Provider, email: &str) -> Registered {
         organization: None,
         added_at: 1,
     }
+}
+
+#[test]
+fn what_a_later_version_adds_survives_a_change_by_this_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path().join("config"));
+    let registered = |email| {
+        let account = managed(Provider::Claude, email);
+        store
+            .update(|registry| registry.register(account, &[]).unwrap())
+            .unwrap();
+    };
+    registered("one@example.com");
+    let saved = fs::read_to_string(store.path()).unwrap();
+    fs::write(
+        store.path(),
+        format!("paused = [\"claude\"]\n{saved}\n[turns]\nclaude = 3\n"),
+    )
+    .unwrap();
+
+    registered("two@example.com");
+
+    let saved: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+    assert_eq!(saved["account"].as_array().unwrap().len(), 2);
+    assert_eq!(saved["paused"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["turns"]["claude"].as_integer(), Some(3));
+}
+
+#[test]
+fn what_a_later_version_adds_to_an_account_survives_a_change_by_this_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let store = Store::at(directory.path().join("config"));
+    let claude_key = Uuid::new_v4();
+    let agy_key = Uuid::new_v4();
+    let pending_key = Uuid::new_v4();
+    let agy_pending_key = Uuid::new_v4();
+
+    let document = format!(
+        r#"version = 7
+revision = 1
+
+[[account]]
+key = "{claude_key}"
+provider = "claude"
+label = "Before"
+email = "claude@example.com"
+added_at = 10
+z_scalar = "keep-me"
+tier = 2
+
+[account.a_nested]
+z_flag = true
+
+[account.a_nested.a_inner]
+weight = 3
+
+[[account.scopes]]
+name = "default"
+
+[[antigravity_account]]
+position = 0
+key = "{agy_key}"
+provider = "agy"
+label = "Clear me"
+email = "agy@example.com"
+added_at = 20
+z_agy_note = "stay"
+
+[antigravity_account.a_agy_meta]
+plan = "team"
+
+[[pending]]
+key = "{pending_key}"
+provider = "codex"
+started_at = 30
+z_pending_tag = "still-here"
+
+[pending.a_pending_meta]
+step = 1
+
+[[antigravity_pending]]
+position = 0
+key = "{agy_pending_key}"
+provider = "agy"
+started_at = 40
+z_agy_pending_tag = "still-here-too"
+
+[antigravity_pending.a_agy_pending_meta]
+step = 2
+"#
+    );
+    fs::create_dir_all(&store.directory).unwrap();
+    fs::write(store.path(), document).unwrap();
+
+    let claude = Account::managed(Provider::Claude, claude_key, PathBuf::new());
+    let agy = Account::managed(Provider::Antigravity, agy_key, PathBuf::new());
+    let (updated, ()) = store
+        .update(|registry| {
+            registry.set_label(&claude, Some("After".into()));
+            registry.set_label(&agy, None);
+        })
+        .unwrap();
+
+    let saved: toml::Table = fs::read_to_string(store.path()).unwrap().parse().unwrap();
+
+    let accounts = saved["account"].as_array().unwrap();
+    assert_eq!(accounts.len(), 1);
+    let claude_row = accounts[0].as_table().unwrap();
+    assert_eq!(claude_row["label"].as_str(), Some("After"));
+    assert_eq!(claude_row["z_scalar"].as_str(), Some("keep-me"));
+    assert_eq!(claude_row["tier"].as_integer(), Some(2));
+    assert_eq!(claude_row["a_nested"]["z_flag"].as_bool(), Some(true));
+    assert_eq!(
+        claude_row["a_nested"]["a_inner"]["weight"].as_integer(),
+        Some(3)
+    );
+    assert_eq!(
+        claude_row["scopes"].as_array().unwrap()[0]["name"].as_str(),
+        Some("default")
+    );
+
+    let agy_accounts = saved["antigravity_account"].as_array().unwrap();
+    assert_eq!(agy_accounts.len(), 1);
+    let agy_row = agy_accounts[0].as_table().unwrap();
+    assert!(
+        !agy_row.contains_key("label"),
+        "cleared known field must not be resurrected"
+    );
+    assert_eq!(agy_row["z_agy_note"].as_str(), Some("stay"));
+    assert_eq!(agy_row["a_agy_meta"]["plan"].as_str(), Some("team"));
+
+    let pending = saved["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1);
+    let pending_row = pending[0].as_table().unwrap();
+    assert_eq!(pending_row["z_pending_tag"].as_str(), Some("still-here"));
+    assert_eq!(pending_row["a_pending_meta"]["step"].as_integer(), Some(1));
+
+    let agy_pending = saved["antigravity_pending"].as_array().unwrap();
+    assert_eq!(agy_pending.len(), 1);
+    let agy_pending_row = agy_pending[0].as_table().unwrap();
+    assert_eq!(
+        agy_pending_row["z_agy_pending_tag"].as_str(),
+        Some("still-here-too")
+    );
+    assert_eq!(
+        agy_pending_row["a_agy_pending_meta"]["step"].as_integer(),
+        Some(2)
+    );
+
+    assert_eq!(store.load().unwrap(), updated);
+    let wire = serde_json::to_string(&updated).unwrap();
+    assert_eq!(serde_json::from_str::<Registry>(&wire).unwrap(), updated);
+
+    // Removing a record drops its extra fields too, so re-adding the same key
+    // starts clean.
+    let (after_remove, ()) = store
+        .update(|registry| {
+            registry.unregister(claude_key);
+            registry.abandon(pending_key);
+        })
+        .unwrap();
+    assert!(
+        !after_remove
+            .records
+            .account_others
+            .contains_key(&claude_key)
+    );
+    assert!(
+        !after_remove
+            .records
+            .pending_others
+            .contains_key(&pending_key)
+    );
+    assert!(after_remove.records.account_others.contains_key(&agy_key));
+    assert!(
+        after_remove
+            .records
+            .pending_others
+            .contains_key(&agy_pending_key)
+    );
 }
 
 #[test]
@@ -1053,6 +1233,57 @@ fn an_archived_account_is_listed_again_under_its_own_key() {
     assert!(registry.unarchive(key));
     assert!(!registry.is_archived(key));
     assert_eq!(registry.find(key), Some(&registered));
+}
+
+#[test]
+fn linking_an_archived_home_refuses_sign_out_pending_and_allows_signed_out() {
+    let directory = tempfile::tempdir().unwrap();
+    let homes = Homes::at(directory.path().join("accounts"));
+    let (key, home) = homes.create(Provider::Claude, None).unwrap();
+    let selected = home.canonicalize().unwrap();
+    let mut registry = Registry::default();
+    let mut registered = managed(Provider::Claude, "pending@example.com");
+    registered.key = key;
+    registry.register(registered, &[]).unwrap();
+    registry.archived.push(key);
+    registry.sign_out_pending.push(key);
+    let before = registry.clone();
+
+    let error = registry
+        .link(
+            Provider::Claude,
+            Uuid::new_v4(),
+            selected.clone(),
+            None,
+            Some(&homes),
+            2,
+        )
+        .unwrap_err();
+    assert!(error.contains("signed out"), "{error}");
+    assert_eq!(registry, before);
+    assert_eq!(
+        registry.archive_state(key),
+        Some(ArchiveState::SignOutPending)
+    );
+    assert_eq!(registry.registered().len(), 1);
+
+    registry.sign_out_pending.clear();
+    registry.signed_out.push(key);
+    assert_eq!(registry.archive_state(key), Some(ArchiveState::SignedOut));
+    assert_eq!(
+        registry.link(
+            Provider::Claude,
+            Uuid::new_v4(),
+            selected,
+            None,
+            Some(&homes),
+            3
+        ),
+        Ok(key)
+    );
+    assert!(!registry.is_archived(key));
+    assert_eq!(registry.archive_state(key), None);
+    assert_eq!(registry.registered().len(), 1);
 }
 
 #[test]
@@ -1482,6 +1713,48 @@ fn restorable(key: Uuid, email: &str) -> Registered {
     account
 }
 
+/// Names and logins say nothing of where work may go.
+#[test]
+fn only_the_accounts_and_the_choices_change_what_work_may_use() {
+    let mut registry = Registry::default();
+    let own = managed(Provider::Claude, "own@example.com");
+    let other = managed(Provider::Claude, "other@example.com");
+    let account = Account::managed(Provider::Claude, own.key, "/accounts/own".into());
+    let duplicate = other.key;
+    let mut before = registry.choosable();
+    let mut changes = |registry: &Registry| {
+        let now = registry.choosable();
+        std::mem::replace(&mut before, now.clone()) != now
+    };
+    registry.register(own, &[]).unwrap();
+    assert!(changes(&registry));
+    registry.register(other, &[]).unwrap();
+    assert!(changes(&registry));
+
+    registry.set_label(&account, Some("Personal".into()));
+    assert!(!changes(&registry));
+    // Another login has an allowance of its own.
+    let mut login = Identity {
+        email: Some("own@example.com".into()),
+        organization: Some("Acme".into()),
+        ..Identity::default()
+    };
+    assert!(registry.adopt_identity(duplicate, &login));
+    assert!(changes(&registry));
+    login.organization = Some("Globex".into());
+    assert!(registry.adopt_identity(duplicate, &login));
+    assert!(changes(&registry));
+
+    registry.set_default(&account);
+    assert!(changes(&registry));
+    registry.set_project_default(Path::new("/projects/one"), &account);
+    assert!(changes(&registry));
+    assert!(registry.archive_duplicate(duplicate, &account));
+    assert!(changes(&registry));
+    assert!(registry.unregister(duplicate).is_some());
+    assert!(changes(&registry));
+}
+
 #[test]
 fn a_lost_home_is_restored_under_its_original_key() {
     let directory = tempfile::tempdir().unwrap();
@@ -1585,6 +1858,28 @@ fn a_released_home_is_not_offered_for_restore_after_the_list_is_lost() {
     assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     assert!(home.is_dir() && homes.is_released(provider, key));
     assert!(store.load().unwrap().find(key).is_none());
+}
+
+#[test]
+fn a_registry_released_home_without_a_disk_marker_is_not_offered_by_unregistered() {
+    let directory = tempfile::tempdir().unwrap();
+    let homes = Homes::at(directory.path().join("accounts"));
+    let (released, _) = homes.create(Provider::Claude, None).unwrap();
+    let (restorable, _) = homes.create(Provider::Claude, None).unwrap();
+    let mut registry = Registry::default();
+    registry.release(released, &homes);
+    assert!(registry.is_released(released));
+    assert!(!homes.is_released(Provider::Claude, released));
+    assert!(homes.is_unregistered(&registry, Provider::Claude, released));
+    assert!(!homes.is_restorable(&registry, Provider::Claude, released));
+    assert_eq!(
+        homes
+            .unregistered(&registry)
+            .into_iter()
+            .map(|(provider, key, _)| (provider, key))
+            .collect::<Vec<_>>(),
+        [(Provider::Claude, restorable)]
+    );
 }
 
 #[cfg(feature = "host")]
@@ -1865,7 +2160,7 @@ fn a_newer_registry_is_never_restored_into() {
         ..Registry::default()
     };
     fs::create_dir_all(&store.directory).unwrap();
-    write(&store.directory, &store.path(), &newer).unwrap();
+    write(&store.path(), &newer).unwrap();
     let bytes = fs::read(store.path()).unwrap();
     let error = store
         .restore_home(&homes, restorable(key, "a@example.com"), &[])

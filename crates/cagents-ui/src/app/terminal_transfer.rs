@@ -236,6 +236,15 @@ impl Cagents {
         id
     }
 
+    /// Whether a paste or dropped file is still on its way to `card`, with
+    /// what was typed after it waiting behind it.
+    pub(super) fn has_terminal_transfer(&self, card: CardId) -> bool {
+        self.terminal_ui
+            .transfers
+            .values()
+            .any(|transfer| transfer.card == card)
+    }
+
     fn transfer_is_live(&self, transfer: &Transfer) -> bool {
         self.live_transfer_terminal(transfer.card)
             .is_some_and(|handle| {
@@ -864,6 +873,7 @@ mod tests {
             original.reserve_input().unwrap(),
             TransferSource::PastedImage,
         );
+        assert!(app.holds_local_files());
         let cancellation = app.terminal_ui.transfers[&id].cancellation.clone();
         let (replacement, _replacement_receiver) = surface();
         app.cards.insert(card, CardRuntime::Terminal(replacement));
@@ -876,6 +886,7 @@ mod tests {
         }));
         assert!(app.terminal_ui.paste.is_none());
         assert!(app.terminal_ui.transfers.is_empty());
+        assert!(!app.holds_local_files());
         assert!(cancellation.check().is_err());
     }
 }

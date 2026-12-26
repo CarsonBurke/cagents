@@ -1,0 +1,16 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatSent"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatSentReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatSent": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::ChatSentReply": {
+      "Newtype": "Str"
+    }
+  }
+}

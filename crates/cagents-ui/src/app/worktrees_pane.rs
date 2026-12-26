@@ -23,6 +23,9 @@ impl Cagents {
             Effect::ReturnFocus(opener) => {
                 crate::ui_controls::return_focus(opener).map(cosmic::Action::App)
             }
+            Effect::EnterMenu(scope) => {
+                crate::ui_controls::enter_popover(scope).map(cosmic::Action::App)
+            }
             Effect::Layout(layout) => self.update_work_ui(crate::work_ui::Action::Layout(layout)),
             // The dismiss control leaves with the failure. This pane's row
             // takes the keyboard, not the sidebar's for the same worktree.
@@ -36,20 +39,58 @@ impl Cagents {
                 crate::ui_controls::return_focus(Menu::Worktree(project_id, worktree_id).row_id())
                     .map(cosmic::Action::App),
             ]),
+            Effect::Sidebar(SidebarAction::RetryWorktreeDeletion {
+                project_id,
+                worktree_id,
+            }) => {
+                let (deletion, next) = self.retry_deletion_in_pane(project_id, worktree_id);
+                Task::batch([deletion, next])
+            }
             Effect::Sidebar(action) => self.dispatch(Message::Sidebar(action)),
             Effect::FocusPane(card) => self.focus_attention_card(card),
             Effect::SavePullRequestFilter(filter) => {
-                self.refresh_worktrees_pane();
+                let listed = self.refresh_worktrees_pane();
                 self.settings.work_pull_request_filter = filter;
-                self.save_settings_task(false)
+                Task::batch([listed, self.save_settings_task(false)])
             }
             Effect::OpenCandidate(id) => self.open_candidates(Some(id)),
+            Effect::CreationReasonShown(creation) => {
+                self.notices
+                    .shown_on_row(NoticeKey::WorktreeCreate(creation));
+                Task::none()
+            }
             Effect::DeletionReasonShown(worktree) => {
                 self.notices
                     .shown_on_row(NoticeKey::WorktreeDelete(worktree));
                 Task::none()
             }
         }
+    }
+
+    /// Tries a failed deletion again from this pane. The button that does goes
+    /// with the failure, and the row can't be pressed while its worktree is
+    /// going, so the keyboard goes to the project's actions above it, not to
+    /// the sidebar. A reader on the pointer had no keyboard there to lose.
+    pub(super) fn retry_deletion_in_pane(
+        &mut self,
+        project: ProjectId,
+        worktree: WorktreeId,
+    ) -> (Task<Message>, Task<Message>) {
+        let deletion = self.dispatch(Message::ProjectUi(super::project_ui::Action::RetryDelete(
+            worktree,
+        )));
+        let leaves =
+            self.project_ui.is_deleting(worktree) && !crate::interaction::pointer_pressed_last();
+        let next = if leaves {
+            crate::ui_controls::keep_keyboard(
+                Menu::Worktree(project, worktree).row_id(),
+                Menu::Project(project).actions_id(),
+            )
+            .map(cosmic::Action::App)
+        } else {
+            Task::none()
+        };
+        (deletion, next)
     }
 
     /// A card kind's names and mark, with the Work pane named for the
@@ -92,15 +133,30 @@ impl Cagents {
     /// each, while a Work pane shows them, on screen or not: a pane scrolled
     /// out of view or in another channel is still current when it returns.
     /// Without one this costs nothing.
-    pub(super) fn refresh_worktrees_pane(&mut self) {
+    ///
+    /// The task gives the keyboard to the row beside one that went with its
+    /// menu open, where the menu had it: not after a press of the pointer's,
+    /// nor in another pane, nor where something else has it by now.
+    pub(super) fn refresh_worktrees_pane(&mut self) -> Task<Message> {
         if !self.worktrees_pane_open() {
-            return;
+            return Task::none();
         }
         let revision = sidebar::SharedRevisioned::revision(&self.sidebar_model.projects);
-        self.worktrees_ui
+        let beside = self
+            .worktrees_ui
             .refresh(revision, &self.sidebar_model.projects);
         let agents = self.worktree_agents();
         self.worktrees_ui.set_agents(agents);
+        let in_front = self
+            .workspace
+            .focused()
+            .and_then(|card| self.card_state(card))
+            .is_some_and(|card| card.kind == CardKind::Work);
+        beside
+            .filter(|_| in_front && !crate::interaction::pointer_pressed_last())
+            .map_or_else(Task::none, |row| {
+                crate::ui_controls::keep_keyboard(row.clone(), row).map(cosmic::Action::App)
+            })
     }
 
     /// The checkout of the pane the user was last in. Not the sidebar's
@@ -164,13 +220,16 @@ impl Cagents {
             .map(|(rank, card)| (*card, rank))
             .collect::<HashMap<_, _>>();
         let mut agents = Agents::new();
-        for (position, card) in self
-            .durable
-            .cards
-            .iter()
-            .enumerate()
-            .filter(|(_, card)| card.existence.is_open())
-        {
+        // Deduplicate mirrored panes of the same conversation within each
+        // checkout row so project waiting/working totals and session chips
+        // match the sidebar and Next decision queue.
+        let mut seen_sessions: HashMap<((ProjectId, WorktreeId), TerminalId), usize> =
+            HashMap::new();
+        for (position, card) in self.durable.cards.iter().enumerate().filter(|(_, card)| {
+            card.existence.is_open()
+                && !self.card_elsewhere(card.id)
+                && !self.closes_out_of_sight(card.id)
+        }) {
             let (provider, state) = match &card.kind {
                 CardKind::Terminal(session)
                     if crate::upgrade::is_worktree_setup_recipe(&session.launch) =>
@@ -220,6 +279,11 @@ impl Cagents {
             if rows.is_empty() {
                 continue;
             }
+            let session_id = match &card.kind {
+                CardKind::Chat(session) => Some(session.id),
+                CardKind::Terminal(session) => Some(session.id),
+                _ => None,
+            };
             let agent = Agent {
                 card: card.id,
                 title: self.card_display_title(card).to_owned(),
@@ -233,7 +297,28 @@ impl Cagents {
                 position,
             };
             for row in rows {
-                agents.entry(*row).or_default().push(agent.clone());
+                let list = agents.entry(*row).or_default();
+                if let Some(session_id) = session_id
+                    && let Some(&existing_index) = seen_sessions.get(&(*row, session_id))
+                {
+                    let existing = &mut list[existing_index];
+                    let replace = agent.state.rank() < existing.state.rank()
+                        || (agent.state.rank() == existing.state.rank()
+                            && match (agent.last_used, existing.last_used) {
+                                (Some(new_rank), Some(old_rank)) => new_rank < old_rank,
+                                (Some(_), None) => true,
+                                _ => false,
+                            });
+                    if replace {
+                        *existing = agent.clone();
+                    }
+                    continue;
+                }
+                let index = list.len();
+                list.push(agent.clone());
+                if let Some(session_id) = session_id {
+                    seen_sessions.insert((*row, session_id), index);
+                }
             }
         }
         agents
@@ -577,6 +662,49 @@ mod tests {
         assert!(!crate::app::tests::task_focuses(dismiss(), &sidebar).0);
     }
 
+    /// A worktree deleted while its menu, opened by key, has the keyboard
+    /// leaves it to the row beside.
+    #[test]
+    fn a_worktree_deleted_under_its_menu_leaves_the_keyboard_beside_it() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let [main, feature] = [WorktreeId::new(), WorktreeId::new()];
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![
+                SidebarWorktree::from_durable(main, "/repo".into(), Some("main".into())),
+                SidebarWorktree::from_durable(
+                    feature,
+                    "/repo-feature".into(),
+                    Some("feature".into()),
+                ),
+            ],
+            vec![],
+        ));
+        drop(app.open_worktrees());
+        drop(app.project_workspace(false));
+        drop(
+            app.update(Message::WorktreesUi(Action::RowMenu(Menu::Worktree(
+                project, feature,
+            )))),
+        );
+        for listed in app.sidebar_model.projects.iter_mut() {
+            listed.worktrees.retain(|worktree| worktree.id != feature);
+        }
+        let row = Menu::Worktree(project, main).row_id();
+        let drawn = widget::button::custom(iced::widget::Space::new())
+            .id(row.clone())
+            .on_press(Message::WorktreesUi(Action::Menu(None)));
+        let task = app.refresh_worktrees_pane();
+        assert_eq!(
+            crate::app::tests::focused_element(drawn.into(), task),
+            Some(row)
+        );
+    }
+
     #[test]
     fn a_dialog_refuses_the_views_actions_but_not_closing_its_menu() {
         assert!(super::super::user_workspace_message_blocked_while_modal(
@@ -587,5 +715,96 @@ mod tests {
         assert!(!super::super::user_workspace_message_blocked_while_modal(
             &Message::WorktreesUi(Action::Menu(None))
         ));
+    }
+
+    #[test]
+    fn mirrored_chat_panes_and_remote_cards_do_not_inflate_worktree_agents() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let project = ProjectId::new();
+        let main = WorktreeId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "repo".into(),
+            "/repo".into(),
+            vec![SidebarWorktree::from_durable(
+                main,
+                "/repo".into(),
+                Some("main".into()),
+            )],
+            vec![],
+        ));
+        let session = crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: crate::model::LaunchRecipe {
+                    program: "/bin/sh".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/repo".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let first = CardId::new();
+        let mirror = CardId::new();
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.cards.push(CardState {
+            id: first,
+            generation: 1,
+            title: "Shared chat".into(),
+            width_fraction: 0.5,
+            existence: crate::model::Existence::Open,
+            kind: CardKind::Chat(session.clone()),
+        });
+        durable.cards.push(CardState {
+            id: mirror,
+            generation: 1,
+            title: "Shared chat".into(),
+            width_fraction: 0.5,
+            existence: crate::model::Existence::Open,
+            kind: CardKind::Chat(session),
+        });
+        app.sidebar_state.set_card_activity(
+            first,
+            crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Plan,
+            ),
+        );
+        app.sidebar_state.set_card_activity(
+            mirror,
+            crate::agent::Activity::new(
+                crate::agent::Provider::Claude,
+                crate::agent::ActivityState::Plan,
+            ),
+        );
+        drop(app.open_worktrees());
+        drop(app.project_workspace(false));
+
+        let listed = app
+            .worktrees_ui
+            .agents()
+            .get(&(project, main))
+            .expect("waiting conversation listed once");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].state.waits_on_user());
+
+        // A card hosted on another window/device is excluded from this window's
+        // Worktrees counts, matching Next decision and the sidebar.
+        super::device_keys::place_card_on(&mut app, first, super::device_keys::away());
+        super::device_keys::place_card_on(&mut app, mirror, super::device_keys::away());
+        drop(app.project_workspace(false));
+        assert!(
+            app.worktrees_ui.agents().get(&(project, main)).is_none(),
+            "cards on another device should not count on this host"
+        );
     }
 }

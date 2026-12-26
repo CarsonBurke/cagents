@@ -9,7 +9,8 @@ copy the shapes of Antigravity 1.5.15's and Muse 1.4.23's `initialize` and
 `acp --disable-telemetry` are accepted and ignored, but for Antigravity's
 `--app-data-dir DIR`, which keeps that process's conversations apart from
 the ones it lists otherwise, as `agy` keeps them in ~/.gemini/DIR rather
-than ~/.gemini/antigravity-cli.
+than ~/.gemini/antigravity-cli, and `--cli_dir_name DIR`, the private
+settings it was started with: without them it exits at once.
 
 Each conversation is saved under the explicitly supplied FAKE_ACP_STATE
 inside a marked fixture home as the session updates it sent, so
@@ -27,7 +28,7 @@ word:
   edits       one edit across several files (a two-hunk change, a new file and
               a deleted one), then a long rewrite of a single file
   permission  an edit that asks for approval first; refusing fails the edit,
-              stopping the turn cancels it
+              stopping the turn cancels it. Muse in allowAll doesn't ask
   hold        thinks until the turn is stopped (at most 60 seconds)
   background  starts a command in the background and waits, silent, for it
               to finish (FAKE_ACP_BACKGROUND_SECONDS, default 20); stopping
@@ -121,6 +122,8 @@ Environment switches:
                             its work first (default 0)
   FAKE_ACP_LIST_PAGE=N      list N conversations a page, each page after
                             the first by the `nextCursor` of the one before
+  FAKE_ACP_LIST_ORDER=oldest  list the oldest conversation first (default the
+                            newest)
   FAKE_ACP_PRESENCE=1       hold the lock the agent holds on a conversation
                             while it has it open, under $HOME as the real
                             agent does: Antigravity's
@@ -158,12 +161,16 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   permission-follows-switch  let it proceed without asking only when the
                   process was launched with --dangerously-skip-permissions,
                   without reading its settings
+  permission-lasts  ask permission with no way to allow it only once
+  organisation-account  ask before the edit even with that switch or setting,
+                  unless the session's mode is accept-edits
   launches        when this file exists, each Antigravity process appends
                   its command-line arguments to it as one JSON line
   unavailable-mode omits the named mode from the advertised choices
   no-images       advertises no inline images; files still go as links
   reject-mode     rejects a request to set the mode
   ignore-mode     returns its current config without changing mode
+  hold-mode       never answers a request to set the mode
   legacy-models   Muse advertises models through the dedicated model setter
   model-reply     reject, ignore, or empty: refuses, keeps its model, or
                   returns an empty settings response
@@ -173,6 +180,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   quota-hangs        Antigravity's `/usage` stalls until the probe times out
   quota-gemini-exhausted      Antigravity's Gemini pool has reached its limit
   quota-third-party-exhausted Antigravity's Claude and GPT pool has reached its limit
+  quota-usage.json   custom Antigravity `/usage` groups JSON (buckets may pass
+                     `remaining` and `reset_in` seconds relative to now)
   child-command-seconds  hold an approved subagent command for 0 to 30 seconds
                          (default 2), to capture its live state
 
@@ -312,6 +321,13 @@ def send(value):
         sys.stdout.flush()
 
 
+def keep(stream):
+    """Has the disk keep a record as Muse does. The daemon does so for the database
+    that Antigravity writes, which these files stand in for."""
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
 def noise(text):
     with out_lock:
         sys.stdout.write(text + "\n")
@@ -389,16 +405,32 @@ def wait_for_pipe_marker(path, present):
     return True
 
 
+def agy_settings_path():
+    """The settings this process was started to read: the account's, or the
+    private ones `--cli_dir_name` names. What real agy does without the
+    latter is not recorded. This one stops, so that a chat whose pinned
+    settings got lost fails instead of appearing to ask as it should."""
+    name = None
+    for index, argument in enumerate(ARGS):
+        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
+            name = ARGS[index + 1]
+        elif argument.startswith("--cli_dir_name="):
+            name = argument.split("=", 1)[1]
+    if name is None:
+        return AGY_DATA / "settings.json"
+    # agy cleans the joined path by its text, before any link in it counts.
+    settings = Path(os.path.normpath(AGY_DATA / name)) / "settings.json"
+    if not settings.is_file():
+        print("agy (fixture): the private settings named at launch are missing",
+              file=sys.stderr, flush=True)
+        raise SystemExit(1)
+    return settings
+
+
 def agy_proceeds_without_asking():
     if "--dangerously-skip-permissions" in ARGS:
         return True
-    cli_directory = AGY_DATA
-    for index, argument in enumerate(ARGS):
-        if argument == "--cli_dir_name" and index + 1 < len(ARGS):
-            cli_directory = AGY_DATA / ARGS[index + 1]
-        elif argument.startswith("--cli_dir_name="):
-            cli_directory = AGY_DATA / argument.split("=", 1)[1]
-    settings = require_fixture_home("HOME", cli_directory / "settings.json")
+    settings = require_fixture_home("HOME", agy_settings_path())
     try:
         return json.loads(settings.read_text()).get("toolPermission") == "always-proceed"
     except FileNotFoundError:
@@ -483,6 +515,7 @@ class Session:
                   "payload": payload}
         with open_fixture_write("session log", self.muse_folder() / "session.jsonl", "a") as log:
             log.write(json.dumps(record) + "\n")
+            keep(log)
 
     def hold_presence(self):
         """Locks the conversation as the agent does while it has it open."""
@@ -520,6 +553,7 @@ class Session:
         if path is not None:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
+                keep(saved)
 
     def modes(self):
         modes = AGY_MODES if SHAPE == "agy" else MUSE_MODES
@@ -834,7 +868,7 @@ class Agent:
             {"sessionId": sid, "cwd": entry["cwd"], "title": entry.get("title"),
              "updatedAt": entry["updatedAt"]}
             for sid, entry in sorted(index.items(), key=lambda kv: kv[1]["updatedAt"],
-                                     reverse=True)
+                                     reverse=os.environ.get("FAKE_ACP_LIST_ORDER") != "oldest")
             if not params.get("cwd") or entry["cwd"] == params["cwd"]]
         page = int(os.environ.get("FAKE_ACP_LIST_PAGE") or 0)
         if page <= 0:
@@ -869,6 +903,8 @@ class Agent:
             if behavior == "empty":
                 return reply(id, {})
         if option == "mode":
+            if marked("hold-mode"):
+                return
             if marked("reject-mode"):
                 return fail(id, -32603, "Mode change refused by fixture")
             if not marked("ignore-mode"):
@@ -903,6 +939,8 @@ class Agent:
         session = self.sessions.get(params.get("sessionId"))
         if session is None:
             return fail(id, -32002, "Unknown session")
+        if marked("hold-mode"):
+            return
         session.mode = params["modeId"]
         reply(id, {})
         session.update({"sessionUpdate": "current_mode_update", "currentModeId": session.mode},
@@ -987,6 +1025,8 @@ class Agent:
             stop = self.background(session)
         elif "foreground" in words:
             stop = self.foreground(session)
+            if stop == "signed_out":
+                return signed_out(self.owed[session.id])
         elif "status" in words and SHAPE == "agy":
             stop = self.status(session)
         elif SHAPE == "agy" and {"subagent", "idle"} <= words:
@@ -1266,23 +1306,26 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
-        if SHAPE == "agy" and (
+        if SHAPE == "muse" and session.mode == "allowAll" or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
-        ):
+        ) and (session.mode == "accept-edits" or not marked("organisation-account")):
             session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
                             "status": "completed"})
             self.say(session, "Turned on debugging in config.toml.")
             return "end_turn"
+        options = [
+            {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
+            {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
+        ]
+        if marked("permission-lasts"):
+            del options[0]
         asked = self.call("session/request_permission", {
             "sessionId": session.id,
             "toolCall": {"toolCallId": edit, "title": "Edit config.toml", "kind": "edit",
                          "status": "pending", "content": diff},
-            "options": [
-                {"optionId": "proceed_once", "name": "Allow", "kind": "allow_once"},
-                {"optionId": "proceed_always", "name": "Always allow", "kind": "allow_always"},
-                {"optionId": "cancel", "name": "Reject", "kind": "reject_once"},
-            ]})
+            "options": options})
         answer = self.wait_response(asked, session)
         outcome = ((answer or {}).get("result") or {}).get("outcome") or {}
         if outcome.get("outcome") == "selected" and outcome.get("optionId", "").startswith("proceed"):
@@ -1497,6 +1540,10 @@ class Agent:
                 return "cancelled"
         # A release ends this command only: the next one waits for another.
         unlink_fixture_file("FAKE_ACP_STATE", Path(MARKS) / "release-foreground")
+        if logged_out():
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
+                            "status": "failed"})
+            return "signed_out"
         session.update({"sessionUpdate": "tool_call_update", "toolCallId": call,
                         "status": "completed",
                         "rawOutput": {"output": "test result: ok. 214 passed\n", "exit_code": 0}})
@@ -1720,6 +1767,7 @@ class Agent:
                              "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         with atomic_fixture_write("FAKE_ACP_STATE", Path(STATE) / "index.json") as saved:
             json.dump(index, saved)
+            keep(saved)
 
 
 def work_diffs(name, arguments):
@@ -1786,18 +1834,43 @@ def antigravity_usage():
                 "remaining_fraction": remaining,
                 "reset_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))}
 
-    gemini = 0.0 if marked("quota-gemini-exhausted") else 0.81
-    third_party = 0.0 if marked("quota-third-party-exhausted") else 0.42
-    groups = [
-        {"name": "Gemini Models", "buckets": [
-            bucket("gemini", "weekly", gemini, 4 * 86400),
-            bucket("gemini", "5h", 0.65, 2 * 3600),
-        ]},
-        {"name": "Claude and GPT models", "buckets": [
-            bucket("3p", "weekly", third_party, 5 * 86400),
-            bucket("3p", "5h", 0.14, 3 * 3600),
-        ]},
-    ]
+    custom = Path(MARKS) / "quota-usage.json"
+    if custom.is_file():
+        spec = json.loads(custom.read_text())
+        names = {"5h": "Five Hour Limit Remaining", "weekly": "Weekly Limit Remaining"}
+        groups = []
+        for group in spec.get("groups", []):
+            buckets = []
+            for entry in group.get("buckets", []):
+                window = entry["window"]
+                remaining = float(entry.get("remaining_fraction", entry.get("remaining", 1.0)))
+                if "reset_time" in entry:
+                    reset_time = entry["reset_time"]
+                else:
+                    reset_in = float(entry.get("reset_in", 0))
+                    reset = now + reset_in if remaining < 1 else 0
+                    reset_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))
+                buckets.append({
+                    "id": entry["id"],
+                    "name": entry.get("name") or names.get(window, window),
+                    "window": window,
+                    "remaining_fraction": remaining,
+                    "reset_time": reset_time,
+                })
+            groups.append({"name": group["name"], "buckets": buckets})
+    else:
+        gemini = 0.0 if marked("quota-gemini-exhausted") else 0.81
+        third_party = 0.0 if marked("quota-third-party-exhausted") else 0.42
+        groups = [
+            {"name": "Gemini Models", "buckets": [
+                bucket("gemini", "weekly", gemini, 4 * 86400),
+                bucket("gemini", "5h", 0.65, 2 * 3600),
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                bucket("3p", "weekly", third_party, 5 * 86400),
+                bucket("3p", "5h", 0.14, 3 * 3600),
+            ]},
+        ]
     send({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})
     return 0
 
@@ -1886,6 +1959,8 @@ if __name__ == "__main__":
     if SHAPE == "agy" and marked("launches"):
         with open_fixture_write("FAKE_ACP_STATE", Path(MARKS) / "launches", "a") as launches:
             launches.write(json.dumps(sys.argv[1:]) + "\n")
+    if SHAPE == "agy":
+        agy_settings_path()
     try:
         Agent().run()
     except (BrokenPipeError, KeyboardInterrupt):

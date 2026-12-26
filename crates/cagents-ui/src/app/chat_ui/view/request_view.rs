@@ -12,10 +12,15 @@ use super::*;
 use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView, refusal};
 use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{says_more, spelled_out};
+use crate::text_selection::document::CLEARS_SELECTION;
 
 /// The column that holds the names of a request's details, so that their
 /// values line up beside them.
 const DETAIL_LABEL: f32 = 96.0;
+
+/// Minimum width reserved for an unshown-change warning beside its button
+/// before the button moves beneath it.
+const UNSHOWN_MIN_LABEL_WIDTH: f32 = 160.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::app::chat_ui) enum RequestSurface {
@@ -33,7 +38,7 @@ pub(in crate::app::chat_ui) enum CardKeys<'a> {
     None,
     /// Shift+Tab in the composer moves the keyboard to this card.
     FromComposer,
-    /// The keyboard is on this of its answers.
+    /// The keyboard is on this of its controls.
     On(&'a CardFocus),
 }
 
@@ -67,7 +72,25 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
 }
 
 /// What Shift+Tab does, from where a message is written.
-const KEYS_FROM_COMPOSER: &str = "in the message box to answer with keys";
+const KEYS_FROM_COMPOSER: &str = "to answer with keys";
+
+/// Longest dynamic approval label printed verbatim inside the key-hint bar
+/// before falling back to its leading verb (`"Always allow"`, `"Always deny"`),
+/// preventing 2–3 lines of dead bottom padding on cards with long dynamic
+/// options.
+const SHORT_HINT_LABEL: usize = 24;
+
+/// Narrow-pane threshold below which approval detail rows stack their label
+/// above their value instead of reserving a fixed horizontal label column.
+const DETAIL_STACK_WIDTH: f32 = 360.0;
+
+/// What Enter does on a control that isn't an answer, which it must not seem
+/// to give, and on a link.
+const PRESSES: &str = "press";
+const OPENS_LINK: &str = "open the link";
+
+/// What Escape does while a note is written.
+const CLOSES_NOTE: &str = "close the note";
 
 /// What Escape does on a question.
 const LEAVES_QUESTION: &str = "back to the message box";
@@ -114,9 +137,10 @@ impl<'a> RequestCard<'a> {
                         .into(),
                     );
                 }
-                top.push(match &card.plan {
-                    Some(plan) => self.plan(plan),
-                    None => self.asked(card),
+                top.push(match (&card.plan, &card.subject) {
+                    (Some(plan), _) => self.plan(plan),
+                    (None, Some(_)) => self.asked(card),
+                    (None, None) => self.question_fields(),
                 });
                 crate::interaction::footed(
                     widget::column::with_children(top)
@@ -169,12 +193,19 @@ impl<'a> RequestCard<'a> {
         let Some(kept) = self.card_with_keys() else {
             return card;
         };
+        let card = self.reports_keyboard(kept, card);
         if !self.available || refusal(self.request).is_none() {
             return card;
         }
         // Escape with the keyboard on one of the card's controls refuses,
         // once that control has no use for the key. Text selected in the card
-        // is no control.
+        // is no control. The hints under the answers say so, which a screen
+        // reader on a control doesn't come to.
+        let card = crate::interaction::describe_controls(
+            card,
+            self.escape_does(&CardFocus::Control)
+                .map(|does| format!("Escape: {does}")),
+        );
         let (target, serial) = (self.target, kept.serial);
         crate::interaction::control_unclaimed_key(card, move |event| {
             escape(event, || Action::RefuseRequest(target, serial))
@@ -228,13 +259,20 @@ impl<'a> RequestCard<'a> {
             RequestSurface::Transcript | RequestSurface::TranscriptOverSubagent => Live::Polite,
             RequestSurface::Permissions => Live::Off,
         };
-        let title = self
+        let raw_title = self
             .card
             .and_then(|card| card.subject.as_ref())
             .map(|subject| subject.heading.as_str())
             .filter(|heading| !heading.is_empty())
             .or(self.card.map(|card| card.title.as_str()))
             .unwrap_or(&self.request.title);
+        // Codex's question prompt sends a fixed plural title even for a single
+        // question; match Claude's singular/plural phrasing.
+        let title = if raw_title == "Codex questions" && self.request.fields.len() == 1 {
+            "Codex question"
+        } else {
+            raw_title
+        };
         let mut rows: Vec<Element<'a, Message>> = Vec::new();
         if self.surface == RequestSurface::TranscriptOverSubagent {
             rows.push(
@@ -270,7 +308,11 @@ impl<'a> RequestCard<'a> {
                 .map_or(&self.request.description, |card| &card.description),
         );
         let mut rows = Vec::new();
-        if !question.is_empty() {
+        let redundant_waiting = self.request.kind == chat::RequestKind::Question
+            && !self.request.fields.is_empty()
+            && chat::QUESTION_WAITING.contains(&question)
+            && question != chat::CODEX_OPTIONAL_QUESTION;
+        if !question.is_empty() && !redundant_waiting {
             rows.push(
                 widget::container(body(question))
                     .max_width(design::READABLE_MEASURE)
@@ -313,19 +355,31 @@ impl<'a> RequestCard<'a> {
         }
         rows.extend(self.changes(card));
         if let Some(subject) = subject {
+            let stacked = self.width < DETAIL_STACK_WIDTH;
             rows.extend(subject.details.iter().map(|detail| {
-                widget::row::with_children(vec![
-                    design::caption(detail.label.as_str())
+                if stacked {
+                    let label = design::caption(detail.label.as_str())
+                        .class(cosmic::theme::Text::Custom(design::muted_text));
+                    widget::column::with_children(vec![
+                        label.into(),
+                        copied_body(detail.value.as_str()),
+                    ])
+                    .spacing(space::XXS)
+                    .width(Length::Fill)
+                    .into()
+                } else {
+                    let label = design::caption(detail.label.as_str())
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .line_height(iced::widget::text::LineHeight::Absolute(
                             design::LINE_BODY.into(),
-                        ))
-                        .width(DETAIL_LABEL)
-                        .into(),
-                    body(detail.value.as_str()),
-                ])
-                .spacing(step::GAP_S)
-                .into()
+                        ));
+                    widget::row::with_children(vec![
+                        label.width(DETAIL_LABEL).into(),
+                        copied_body(detail.value.as_str()),
+                    ])
+                    .spacing(step::GAP_S)
+                    .into()
+                }
             }));
         }
         let files = card.files().len();
@@ -334,7 +388,9 @@ impl<'a> RequestCard<'a> {
                 widget::scrollable(
                     widget::column::with_children(rows)
                         .spacing(step::GAP_M)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO))
+                        .padding(design::with_vertical_rail(iced::Padding::new(
+                            FOCUS_RING_ROOM,
+                        )))
                         .width(Length::Fill),
                 )
                 .direction(iced::widget::scrollable::Direction::Vertical(
@@ -542,10 +598,63 @@ impl<'a> RequestCard<'a> {
             .then(|| action(Action::RequestEndSeen(self.target, card.serial)))
     }
 
+    /// A question request's fields in their own scroll area above pinned
+    /// Submit/Skip controls so multi-question prompts never push Submit off
+    /// the bottom of the card.
+    fn question_fields(&self) -> Element<'a, Message> {
+        let mut rows = self.described();
+        for (index, field) in self.request.fields.iter().enumerate() {
+            if field.id != chat::DENIAL_NOTE {
+                rows.push(field_view(
+                    self.target,
+                    &self.context,
+                    self.request,
+                    index,
+                    self.answers,
+                    self.available,
+                    self.asks_with_keys(),
+                ));
+            }
+        }
+        let scroll = crate::interaction::overflow_fade_y(
+            widget::scrollable(
+                widget::column::with_children(rows)
+                    .spacing(step::GAP_M)
+                    .padding(design::with_vertical_rail(iced::Padding::new(
+                        FOCUS_RING_ROOM,
+                    )))
+                    .width(Length::Fill),
+            )
+            .direction(iced::widget::scrollable::Direction::Vertical(
+                design::scrollbar(),
+            ))
+            .height(Length::Shrink),
+            design::raised,
+        );
+        let total = self.request.fields.len();
+        let has_choices = self
+            .request
+            .fields
+            .iter()
+            .any(|field| !field.choices.is_empty());
+        crate::interaction::more_below(scroll, move |_| {
+            if total > 1 {
+                "Scroll to see all questions.".into()
+            } else if has_choices {
+                "Scroll to see all options.".into()
+            } else {
+                "Scroll to see the rest.".into()
+            }
+        })
+    }
+
     /// Everything that stays in view under what the request is about.
     fn foot(&self) -> Vec<Element<'a, Message>> {
         let mut rows = Vec::new();
         rows.extend(self.card.and_then(|card| self.unshown(card)));
+        let fields_scrolled_above = self.card.is_some_and(|card| {
+            card.keeps_answers_in_view() && card.plan.is_none() && card.subject.is_none()
+        });
         // A plan's changes are written in the composer. The box for a
         // refusal's note shows only once the reader asks for it, so an
         // approval stays as short as its question.
@@ -554,7 +663,7 @@ impl<'a> RequestCard<'a> {
                 if self.noting {
                     rows.push(self.denial_note(field));
                 }
-            } else if self.request.kind != chat::RequestKind::Plan {
+            } else if self.request.kind != chat::RequestKind::Plan && !fields_scrolled_above {
                 rows.push(field_view(
                     self.target,
                     &self.context,
@@ -618,18 +727,21 @@ impl<'a> RequestCard<'a> {
             return Some(says.into());
         }
         Some(
-            widget::row::with_children(vec![
-                says.into(),
-                crate::ui_controls::button::secondary(if card.opened {
+            crate::ui_controls::labeled_controls(
+                says,
+                [crate::ui_controls::button::secondary(if card.opened {
                     "Open again"
                 } else {
                     "Open the change"
                 })
                 .on_press(action(Action::OpenRequestWhole(self.target, card.serial)))
-                .into(),
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
+                .into()],
+            )
+            .min_label(UNSHOWN_MIN_LABEL_WIDTH)
+            .label_gap(step::GAP_S)
+            .stacked_gap(space::XS)
+            .stacked_align(iced::alignment::Horizontal::Left)
+            .stack_if_shorter()
             .into(),
         )
     }
@@ -660,9 +772,7 @@ impl<'a> RequestCard<'a> {
         let typed = self
             .answers
             .get(&(request.id.clone(), field.id.clone()))
-            .and_then(|values| values.first())
-            .map(String::as_str)
-            .unwrap_or("");
+            .map_or("", |note| note.typed.as_str());
         let (request_id, field_id) = (request.id.clone(), field.id.clone());
         let refuse = noted_refusal(request)
             .filter(|_| self.answerable() && denial_noted(request, self.answers))
@@ -671,25 +781,13 @@ impl<'a> RequestCard<'a> {
                 move |_: String| refuse.clone()
             });
         let note: Element<'a, Message> = widget::column::with_children(vec![
-            design::caption(field.label.as_str())
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
             widget::row::with_children(vec![
-                crate::ui_controls::field::text(field.description.as_str(), typed)
-                    .id(denial_note_id(target, &request.id))
-                    .name(field.label.as_str())
+                design::caption(field.label.as_str())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .width(Length::Fill)
-                    .on_input_maybe(self.available.then_some(move |value| {
-                        action(Action::Field(
-                            target,
-                            request_id.clone(),
-                            field_id.clone(),
-                            value,
-                        ))
-                    }))
-                    .on_submit_maybe(refuse)
                     .into(),
                 crate::ui_controls::button::quiet("Remove note")
+                    .compact()
                     .on_press_maybe(
                         self.available
                             .then(|| action(Action::DenialNote(target, request.id.clone(), false))),
@@ -699,6 +797,20 @@ impl<'a> RequestCard<'a> {
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
             .into(),
+            crate::ui_controls::field::text(field.description.as_str(), typed)
+                .id(denial_note_id(target, &request.id))
+                .name(field.label.as_str())
+                .width(Length::Fill)
+                .on_input_maybe(self.available.then_some(move |value| {
+                    action(Action::Field(
+                        target,
+                        request_id.clone(),
+                        field_id.clone(),
+                        value,
+                    ))
+                }))
+                .on_submit_maybe(refuse)
+                .into(),
         ])
         .spacing(step::GAP_XS)
         .width(Length::Fill)
@@ -768,15 +880,23 @@ impl<'a> RequestCard<'a> {
             );
         }
         let with_keys = self.card_with_keys();
+        let submit = submit_answer(request).map(|choice| choice.id.as_str());
+        let requires_answers = requires_all_answers(request);
+        let submittable = question_submittable(request, self.answers);
         let mut controls: Vec<Element<'a, Message>> = ordered
             .into_iter()
             .map(|choice| {
-                let control = if main == Some(&choice.id) {
+                let is_submit = submit == Some(choice.id.as_str());
+                let incomplete = is_submit && !submittable;
+                let mut control = if main == Some(&choice.id) {
                     crate::ui_controls::button::primary(choice.label.as_str())
                 } else {
                     crate::ui_controls::button::secondary(choice.label.as_str())
                 }
-                .on_press_maybe(self.answerable().then(|| self.answer(choice)));
+                .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
+                if is_submit && requires_answers && self.answerable() {
+                    control = control.disabled_reason(incomplete_answer_reason(request));
+                }
                 // Custom IDs retain state globally in iced. The transcript
                 // and popup render the same answers simultaneously, so each
                 // names its own.
@@ -823,6 +943,25 @@ impl<'a> RequestCard<'a> {
                 None => opener.into(),
             });
         }
+        if requires_answers && !submittable && request.fields.len() > 1 {
+            let answered = request
+                .fields
+                .iter()
+                .filter(|field| {
+                    self.answers
+                        .get(&(request.id.clone(), field.id.clone()))
+                        .is_some_and(|value| {
+                            let sent = value.sent(field);
+                            !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                        })
+                })
+                .count();
+            controls.push(
+                design::caption(format!("{answered} of {} answered", request.fields.len()))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .into(),
+            );
+        }
         let answers: Element<'a, Message> = widget::row::with_children(controls)
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
@@ -831,7 +970,11 @@ impl<'a> RequestCard<'a> {
             .wrap()
             .into();
         let mut rows = vec![match with_keys {
-            Some(card) => self.pressed_with_keys(card, answers),
+            // Only a plain Enter presses one: a key held down may have been
+            // held since before the reader saw what it would answer. Nor does
+            // one that isn't all in view: see
+            // [`Runtime::shown_before_answered`].
+            Some(_) => crate::interaction::focused_key(answers, ignored_enter),
             None => answers,
         }];
         if !terms.is_empty() {
@@ -842,8 +985,9 @@ impl<'a> RequestCard<'a> {
             );
         }
         if with_keys.is_some() || self.asks_with_keys() {
-            // Its room is there with or without keys to name, so the answers
-            // don't move under a press that brings the keyboard to them.
+            // Its room is kept before the keyboard reaches the card, so the
+            // answers do not jump from under the pointer the moment a click
+            // lands on one.
             rows.push(
                 widget::container(
                     self.key_hints()
@@ -859,47 +1003,81 @@ impl<'a> RequestCard<'a> {
             .into()
     }
 
-    /// `answers`, which say which of them has the keyboard. Only a plain
-    /// Enter presses one: a key held down may have been held since before the
-    /// reader saw what it would answer. Nor does one that isn't all in view:
-    /// see [`Runtime::shown_before_answered`].
-    fn pressed_with_keys(
-        &self,
-        card: &Card,
-        answers: Element<'a, Message>,
-    ) -> Element<'a, Message> {
+    /// `content`, all of `card`, which says what on it has the keyboard. Only
+    /// one part of a card can: each would take back what another said.
+    fn reports_keyboard(&self, card: &Card, content: Element<'a, Message>) -> Element<'a, Message> {
         let (target, serial) = (self.target, card.serial);
         let known = match self.keys {
             CardKeys::On(focus) => Some(focus),
             CardKeys::None | CardKeys::FromComposer => None,
         };
         let request = self.request;
-        let reported = crate::interaction::focus_reported(answers, move |focused| {
-            let focus = focused.map(|focused| {
-                request
+        let note = denial_note_id(target, &request.id);
+        crate::interaction::focus_reported(content, move |focused| {
+            let focus = focused.filter(|focused| !focused.is_text()).map(|focused| {
+                if focused.is_link() {
+                    return CardFocus::Link;
+                }
+                if focused.is(&note) {
+                    return CardFocus::Note;
+                }
+                let answer = request
                     .actions
                     .iter()
-                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)))
-                    .map_or(CardFocus::Control, |choice| {
-                        CardFocus::Answer(choice.id.clone())
-                    })
+                    .find(|choice| focused.is(&card_answer_id(target, serial, &choice.id)));
+                match answer {
+                    Some(choice) => CardFocus::Answer(choice.id.clone()),
+                    None if focused.is_stop() => CardFocus::Control,
+                    None if focused.has_selection() => CardFocus::Selection,
+                    None => CardFocus::Unpressable,
+                }
             });
             (focus.as_ref() != known)
                 .then(|| action(Action::RequestKeyboard(target, serial, focus)))
-        });
-        crate::interaction::focused_key(reported, ignored_enter)
+        })
+    }
+
+    /// What the card calls the answer `id`.
+    fn answer_label(&self, id: &str) -> Option<&'a str> {
+        self.card
+            .and_then(|card| card.answer(id))
+            .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
+            .map(|choice| choice.label.as_str())
+    }
+
+    /// What Enter does with the keyboard on `focus`, which may not be the
+    /// highlighted answer: that can change by itself, and the keyboard never
+    /// follows it. Nothing in a note while there is none to send.
+    fn enter_does(&self, focus: &CardFocus) -> Option<&'a str> {
+        match focus {
+            CardFocus::Answer(id) => Some(self.answer_label(id).unwrap_or(PRESSES)),
+            CardFocus::Link => Some(OPENS_LINK),
+            CardFocus::Note => noted_refusal(self.request)
+                .filter(|_| denial_noted(self.request, self.answers))
+                .and_then(|choice| self.answer_label(&choice.id)),
+            CardFocus::Control => Some(PRESSES),
+            CardFocus::Unpressable | CardFocus::Selection => None,
+        }
+    }
+
+    /// What Escape does with the keyboard on `focus`: the same from every
+    /// control of a card that keys answer. Nothing while a note put away
+    /// would be left out of the refusal.
+    fn escape_does(&self, focus: &CardFocus) -> Option<&'a str> {
+        if *focus == CardFocus::Selection {
+            return Some(CLEARS_SELECTION);
+        }
+        if self.noting {
+            return Some(CLOSES_NOTE);
+        }
+        refusal(self.request)
+            .filter(|_| !denial_noted(self.request, self.answers))
+            .and_then(|choice| self.answer_label(&choice.id))
     }
 
     /// Room for the most [`Self::key_hints`] says, wherever the keyboard is: a
     /// line, or more in a card too narrow for it.
     fn key_hints_height(&self) -> f32 {
-        let label = |choice: &'a chat::Choice| {
-            self.card
-                .and_then(|card| card.answer(&choice.id))
-                .unwrap_or(choice)
-                .label
-                .as_str()
-        };
         let width = self.width - 2.0 * (step::GAP_M + design::BORDER_WIDTH);
         let height = |hints: &[(&str, &str)]| crate::interaction::key_hints_height(hints, width);
         let from_composer =
@@ -910,30 +1088,26 @@ impl<'a> RequestCard<'a> {
                 .max(from_composer)
                 .max(design::LINE_CAPTION);
         }
-        let refuses = refusal(self.request).map(label);
+        let label = |choice: &chat::Choice| self.answer_label(&choice.id).map(short_hint_label);
+        let refuses = refusal(self.request).and_then(label);
         self.request
             .actions
             .iter()
-            .map(label)
-            .chain(["choose"])
+            .filter_map(label)
+            .chain([PRESSES, OPENS_LINK])
             .flat_map(|enter| {
-                [Some("close the note"), refuses]
+                [Some(CLOSES_NOTE), refuses]
                     .into_iter()
                     .flatten()
                     .map(move |escape| [("Enter", enter), ("Escape", escape)])
             })
             .map(|hints| height(&hints))
+            .chain([height(&[("Escape", CLEARS_SELECTION)])])
             .fold(from_composer.max(design::LINE_CAPTION), f32::max)
     }
 
     /// The keys that answer this card from where the keyboard is.
     fn key_hints(&self) -> Option<Element<'a, Message>> {
-        let label = |id: &str| {
-            self.card
-                .and_then(|card| card.answer(id))
-                .or_else(|| self.request.actions.iter().find(|choice| choice.id == id))
-                .map(|choice| choice.label.as_str())
-        };
         match self.keys {
             _ if !self.available => None,
             CardKeys::None => None,
@@ -949,32 +1123,37 @@ impl<'a> RequestCard<'a> {
                 &["Escape"][..],
                 LEAVES_QUESTION,
             )])),
-            // Enter is named by what it does where the keyboard is, which may
-            // not be the highlighted answer: that can change by itself, and
-            // the keyboard never follows it.
             CardKeys::On(focus) => {
-                let does = match focus {
-                    CardFocus::Answer(id) => label(id),
-                    CardFocus::Control => None,
+                let hint = |key: &'static [&'static str], does: Option<&'a str>| {
+                    does.map(|does| (key, short_hint_label(does)))
                 };
-                let enter: (&[&str], &'a str) = (&["Enter"], does.unwrap_or("choose"));
-                let does = if self.noting {
-                    Some("close the note")
-                } else {
-                    refusal(self.request)
-                        .filter(|_| !denial_noted(self.request, self.answers))
-                        .and_then(|choice| label(&choice.id))
-                };
-                let refuse = does.map(|does| {
-                    let refuse: (&[&str], &'a str) = (&["Escape"], does);
-                    refuse
-                });
+                let enter = hint(&["Enter"], self.enter_does(focus));
+                let escape = hint(&["Escape"], self.escape_does(focus));
                 Some(crate::interaction::key_hints(
-                    std::iter::once(enter).chain(refuse),
+                    enter.into_iter().chain(escape),
                 ))
             }
         }
     }
+}
+
+/// Shortens long dynamic approval labels with quoted targets (such as
+/// `"Always allow “npm install …”"` or `"Always deny “example.com”"`) to their
+/// leading verb inside the key-hint footer so the hint stays on one line
+/// without collapsing distinct actions like `"Approve"` vs auto-accept edits.
+fn short_hint_label(label: &str) -> &str {
+    if label.chars().count() <= SHORT_HINT_LABEL {
+        return label;
+    }
+    for prefix in [chat::ALLOW_AND_REMEMBER, chat::DENY_AND_REMEMBER] {
+        if label
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(' '))
+        {
+            return prefix;
+        }
+    }
+    label
 }
 
 /// What Escape does where `does` says, or nothing while it is held down: the
@@ -1149,8 +1328,9 @@ impl Runtime {
     }
 }
 
+/// A sentence of an approval, which is copied by key as its values are.
 fn prose(text: &str) -> Element<'_, Message> {
-    widget::container(body(text))
+    widget::container(copied_body(text))
         .max_width(design::READABLE_MEASURE)
         .into()
 }
@@ -1247,7 +1427,7 @@ mod tests {
     use super::*;
     use crate::app::chat_ui::request_card::Cards;
     use crate::app::chat_ui::test_support::{
-        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated,
+        TextsAndProse, a11y_nodes, button_bounds, centre, click, laid_out, operated, text_rings,
     };
     use crate::settings::SyntaxTheme;
     use iced::advanced::{Layout, layout, mouse, widget::Tree};
@@ -1417,6 +1597,27 @@ mod tests {
         assert_eq!(buttons, ["Allow once", "Deny"], "nowhere else shows it");
     }
 
+    /// An approval's reason, notes and values are copied by key, and the ring
+    /// that shows which one has the keyboard is whole: the scroll area around
+    /// them cuts off what is drawn outside its content.
+    #[test]
+    fn an_approvals_words_are_copied_by_key_inside_a_whole_ring() {
+        let mut request = asks(Vec::new());
+        let subject = request.subject.as_mut().unwrap();
+        subject.reason = "The build needs a package.".into();
+        subject.notes = vec!["This replaces the whole file.".into()];
+        subject.details = vec![chat::Detail {
+            label: "Folder".into(),
+            value: "/project".into(),
+        }];
+        let (cards, answers) = (cards(&request), Answers::new());
+        let rings = text_rings(&mut on(&cards, &answers).view(), PANE);
+        assert_eq!(rings.len(), 3, "{rings:?}");
+        for (ring, content) in rings {
+            assert!(ring.is_within(&content), "{ring:?} in {content:?}");
+        }
+    }
+
     /// What the card tells the app when a frame shows `request` in a window
     /// of `size`.
     fn told(request: &chat::Request, size: iced::Size) -> Vec<Message> {
@@ -1548,6 +1749,34 @@ mod tests {
                 "Always allow “npm install … --save-dev”: Allows every command that starts with \
               npm install left-pad --save-dev."
             ],
+            "{said:?}"
+        );
+    }
+
+    #[test]
+    fn a_change_that_comes_with_a_folder_says_how_long_accepting_it_lasts() {
+        let answers = Answers::new();
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.subject.as_mut().unwrap().allows = None;
+        request.actions = vec![
+            choice(
+                "accept",
+                "Allow this folder in this chat",
+                chat::subject::ACCEPTS_FOLDER,
+            ),
+            choice("no", "Deny", ""),
+        ];
+        let cards = cards(&request);
+        assert!(on(&cards, &answers).main_answer().is_none());
+        let (said, buttons) = read(on(&cards, &answers));
+        assert!(buttons.contains(&"Allow this folder in this chat".into()));
+        assert!(!buttons.contains(&"Allow once".into()), "{buttons:?}");
+        assert!(
+            said.contains(
+                &"Allow this folder in this chat: Codex may keep writing in that folder until \
+                  this chat closes."
+                    .into()
+            ),
             "{said:?}"
         );
     }
@@ -1772,7 +2001,11 @@ mod tests {
             CardKeys::FromComposer,
             CardKeys::On(&allows),
             CardKeys::On(&refuses),
+            CardKeys::On(&CardFocus::Link),
+            CardKeys::On(&CardFocus::Note),
             CardKeys::On(&CardFocus::Control),
+            CardKeys::On(&CardFocus::Unpressable),
+            CardKeys::On(&CardFocus::Selection),
         ] {
             assert_eq!(deny(keys), deny(CardKeys::None), "{keys:?}");
         }
@@ -1782,6 +2015,537 @@ mod tests {
         // Both keys refuse from the answer that does.
         assert_eq!(named(CardKeys::On(&refuses), "Allow once"), 0);
         assert_eq!(named(CardKeys::On(&refuses), "Deny"), 2);
-        assert_eq!(named(CardKeys::On(&CardFocus::Control), "choose"), 1);
+        // Another control is pressed, which gives no answer.
+        assert_eq!(named(CardKeys::On(&CardFocus::Control), "press"), 1);
+        // A link is opened, not pressed, and Escape still refuses from it.
+        let link = CardKeys::On(&CardFocus::Link);
+        assert_eq!(named(link, "open the link"), 1);
+        assert_eq!(named(link, "press"), 0);
+        assert_eq!(named(link, "Deny"), 1);
+        // Enter does nothing on a diff, and Escape still refuses from it.
+        let diff = CardKeys::On(&CardFocus::Unpressable);
+        assert_eq!(named(diff, "press"), 0);
+        assert_eq!(named(diff, "Deny"), 1);
+        // With some of it selected, the first Escape only clears that.
+        let selected = CardKeys::On(&CardFocus::Selection);
+        assert_eq!(named(selected, "clear the selection"), 1);
+        assert_eq!(named(selected, "press"), 0);
+        assert_eq!(named(selected, "Deny"), 0);
+    }
+
+    /// An edit whose refusal can carry a note.
+    fn noted_edit() -> chat::Request {
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.actions[1].id = chat::DENY.into();
+        request.subject.as_mut().unwrap().refuses = Some(chat::DENY.into());
+        request.fields = vec![chat::Field {
+            id: chat::DENIAL_NOTE.into(),
+            label: "Note to Codex".into(),
+            description: String::new(),
+            choices: Vec::new(),
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        }];
+        request
+    }
+
+    /// Enter in a note's box sends the refusal it goes with, once there is a
+    /// note to send, and Escape puts the note away.
+    #[test]
+    fn the_keys_named_in_a_note_are_those_that_work_there() {
+        let request = noted_edit();
+        let cards = cards(&request);
+        let mut written = Answers::new();
+        written.insert(
+            (request.id.clone(), chat::DENIAL_NOTE.into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Use the staging copy".into(),
+            },
+        );
+        for (answers, refuses) in [(&Answers::new(), 0), (&written, 1)] {
+            let says = |keys, text: &str| {
+                let said = read(RequestCard {
+                    noting: true,
+                    keys,
+                    ..on(&cards, answers)
+                })
+                .0;
+                said.iter().filter(|said| *said == text).count()
+            };
+            let named =
+                |text| says(CardKeys::On(&CardFocus::Note), text) - says(CardKeys::None, text);
+            assert_eq!(named("Deny"), refuses);
+            assert_eq!(named("press"), 0);
+            assert_eq!(named("close the note"), 1);
+        }
+    }
+
+    /// What the tooltip says may come first in the description, but doesn't
+    /// take the place of what Escape does.
+    #[test]
+    fn a_control_with_a_tooltip_says_what_escape_does_too() {
+        let mut request = plan(1);
+        request.actions[1] = choice(
+            "approve:default",
+            "Allow once",
+            chat::ACP_ALLOW_ONCE_DESCRIPTION,
+        );
+        assert!(!lists_terms(&request, &request.actions[1]), "it is a tip");
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = on(&cards, &answers).view();
+        let (tree, node) = laid_out(&mut element, &renderer, PANE);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let allow = a11y_nodes(&nodes)
+            .find(|node| node.node().label() == Some("Allow once"))
+            .expect("the answer is there");
+        let said = allow.node().description().unwrap_or_default();
+        assert_eq!(said.lines().last(), Some("Escape: Keep planning"));
+    }
+
+    /// The hints are read under the answers, so a control says for itself what
+    /// Escape does from it.
+    #[test]
+    fn a_screen_reader_hears_on_a_cards_controls_what_escape_does() {
+        use iced_accessibility::accesskit::Role;
+        let mut request = plan(1);
+        request.description = "Follow [the notes](https://notes.example) first.".into();
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let described = |available| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = RequestCard {
+                available,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [Role::Link, Role::Button].map(|role| {
+                a11y_nodes(&nodes)
+                    .filter(|node| node.node().role() == role)
+                    .map(|node| node.node().description().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refuses = Some("Escape: Keep planning".to_owned());
+        assert_eq!(
+            described(true),
+            [vec![refuses.clone()], vec![refuses; 3]],
+            "the link and the three answers"
+        );
+        let [links, answers] = described(false);
+        assert_eq!(links, [None], "no key answers it now");
+        assert!(answers.iter().all(Option::is_none), "{answers:?}");
+    }
+
+    /// Nothing is pressed in a note's box or in a diff, and Escape works from
+    /// both.
+    #[test]
+    fn a_screen_reader_hears_what_escape_does_in_a_note_and_a_diff() {
+        use iced_accessibility::accesskit::Role;
+        let request = noted_edit();
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let described = |noting| {
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = RequestCard {
+                noting,
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [Role::Document, Role::TextInput].map(|role| {
+                a11y_nodes(&nodes)
+                    .filter(|node| node.node().role() == role)
+                    .map(|node| node.node().description().unwrap_or_default().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let refuses = "Escape: Deny".to_owned();
+        assert_eq!(described(false), [vec![refuses], vec![]]);
+        let closes = "Escape: close the note".to_owned();
+        assert_eq!(described(true), [vec![closes.clone()], vec![closes]]);
+    }
+
+    #[test]
+    fn a_claude_question_disables_submit_until_every_field_is_answered() {
+        use iced_accessibility::accesskit::Role;
+
+        let button_state = |request: &chat::Request, answers: &Answers, label: &str| {
+            let cards = cards(request);
+            let renderer = crate::app::tests::headless_renderer();
+            let mut element = on(&cards, answers).view();
+            let (tree, node) = laid_out(&mut element, &renderer, PANE);
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let button = a11y_nodes(&nodes)
+                .find(|node| {
+                    node.node().role() == Role::Button && node.node().label() == Some(label)
+                })
+                .unwrap_or_else(|| panic!("missing button {label}"));
+            (
+                button.node().is_disabled(),
+                button.node().description().map(str::to_owned),
+            )
+        };
+
+        let question_field = |text: &str, header: &str, choices_only: bool| chat::Field {
+            id: text.into(),
+            label: header.into(),
+            description: text.into(),
+            choices: vec![
+                choice("Token bucket", "Token bucket", "Allows bursts"),
+                choice("Sliding window", "Sliding window", "Smooth cap"),
+            ],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only,
+        };
+
+        let single = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Claude question".into(),
+            description: chat::CLAUDE_SINGLE_QUESTION_WAITING.into(),
+            fields: vec![question_field("Which algorithm?", "Algorithm", false)],
+            actions: vec![
+                choice("allow", "Submit answer", ""),
+                choice("deny", "Skip question", ""),
+            ],
+            subject: None,
+        };
+
+        // Nothing selected or typed: Submit is disabled with an explanation,
+        // while Skip stays enabled.
+        let empty = Answers::new();
+        assert_eq!(
+            button_state(&single, &empty, "Submit answer"),
+            (true, Some("Choose or type an answer first".to_owned()))
+        );
+        assert_eq!(
+            button_state(&single, &empty, "Skip question"),
+            (false, None)
+        );
+
+        // Whitespace-only text still does not enable Submit.
+        let mut blank_typed = Answers::new();
+        blank_typed.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "   ".into(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &blank_typed, "Submit answer"),
+            (true, Some("Choose or type an answer first".to_owned()))
+        );
+
+        // Selecting an option enables Submit and clears the disabled reason.
+        let mut chosen = Answers::new();
+        chosen.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: vec!["Token bucket".into()],
+                typed: String::new(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &chosen, "Submit answer"),
+            (false, None)
+        );
+
+        // Typing a non-blank answer also enables Submit.
+        let mut typed = Answers::new();
+        typed.insert(
+            ("ask".into(), "Which algorithm?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Leaky bucket".into(),
+            },
+        );
+        assert_eq!(
+            button_state(&single, &typed, "Submit answer"),
+            (false, None)
+        );
+
+        // Choices-only single question uses the choice-only reason.
+        let choices_only = chat::Request {
+            fields: vec![question_field("Which algorithm?", "Algorithm", true)],
+            ..single.clone()
+        };
+        assert_eq!(
+            button_state(&choices_only, &empty, "Submit answer"),
+            (true, Some("Choose an answer first".to_owned()))
+        );
+
+        // Multi-question prompt requires every field to be answered.
+        let many = chat::Request {
+            title: "Claude questions".into(),
+            description: chat::CLAUDE_QUESTION_WAITING.into(),
+            fields: vec![
+                question_field("Which algorithm?", "Algorithm", false),
+                question_field("Which store?", "Store", false),
+            ],
+            actions: vec![
+                choice("allow", "Submit answers", ""),
+                choice("deny", "Skip questions", ""),
+            ],
+            ..single.clone()
+        };
+        assert_eq!(
+            button_state(&many, &chosen, "Submit answers"),
+            (true, Some("Answer every question first".to_owned()))
+        );
+        assert_eq!(
+            button_state(&many, &chosen, "Skip questions"),
+            (false, None)
+        );
+        let mut both = chosen;
+        both.insert(
+            ("ask".into(), "Which store?".into()),
+            FieldValue {
+                chosen: Vec::new(),
+                typed: "Redis".into(),
+            },
+        );
+        assert_eq!(button_state(&many, &both, "Submit answers"), (false, None));
+
+        // Non-QUESTION_WAITING forms (such as optional ACP elicitations) stay
+        // submittable even when fields are left blank.
+        let optional_form = chat::Request {
+            description: "Optional deployment notes.".into(),
+            ..single
+        };
+        assert_eq!(
+            button_state(&optional_form, &empty, "Submit answer"),
+            (false, None)
+        );
+    }
+
+    /// On a narrow request card, the unshown-change banner stacks its button
+    /// beneath the warning instead of squeezing the text; on a wide card, they
+    /// stay inline on one row.
+    #[test]
+    fn narrow_unshown_banner_stacks_button_instead_of_crushing_warning() {
+        let answers = Answers::new();
+        let mut request = asks(vec![too_large("a.rs"), too_large("b.rs")]);
+        request.subject.as_mut().unwrap().whole = Some("/state/change.diff".into());
+        let cards = cards(&request);
+        let card = cards.get("ask").unwrap();
+        let renderer = crate::app::tests::headless_renderer();
+        let lay_out = |width: f32| {
+            let mut element = on(&cards, &answers).unshown(card).expect("unshown banner");
+            laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0)).1
+        };
+
+        // Narrow 236px card interior (260px pane minus card padding).
+        let narrow = lay_out(236.0);
+        let [narrow_says, narrow_button] = narrow.children() else {
+            panic!("expected warning and button: {narrow:?}");
+        };
+        let narrow_says = narrow_says.bounds();
+        let narrow_button = narrow_button.bounds();
+        assert!(
+            narrow_says.width >= 180.0 && narrow_says.height > 0.0,
+            "warning must stay legible at 236px: {narrow_says:?}"
+        );
+        assert!(
+            narrow_button.y >= narrow_says.y + narrow_says.height,
+            "button stacks beneath warning: says={narrow_says:?}, button={narrow_button:?}"
+        );
+        assert_eq!(narrow_button.x, 0.0);
+        assert!(
+            narrow_button.x + narrow_button.width <= 236.0 + 0.5,
+            "button stays within width: {narrow_button:?}"
+        );
+
+        // Wide 600px card interior: warning and button stay inline on one row.
+        let wide = lay_out(600.0);
+        let [wide_says, wide_button] = wide.children() else {
+            panic!("expected warning and button: {wide:?}");
+        };
+        let wide_says = wide_says.bounds();
+        let wide_button = wide_button.bounds();
+        assert!(
+            wide_says.width >= UNSHOWN_MIN_LABEL_WIDTH && wide_says.height > 0.0,
+            "{wide_says:?}"
+        );
+        assert!(
+            wide_button.x >= wide_says.x + wide_says.width,
+            "button sits beside warning: says={wide_says:?}, button={wide_button:?}"
+        );
+        assert!(
+            wide_button.x + wide_button.width <= 600.0 + 0.5,
+            "{wide_button:?}"
+        );
+        assert!(
+            (wide_says.center_y() - wide_button.center_y()).abs() < 0.5,
+            "wide row stays vertically centered: says={wide_says:?}, button={wide_button:?}"
+        );
+        assert!(
+            wide.size().height < narrow.size().height,
+            "wide single-row ({}) is shorter than narrow stacked ({})",
+            wide.size().height,
+            narrow.size().height
+        );
+    }
+
+    #[test]
+    fn question_card_pins_answers_omits_boilerplate_and_shows_progress() {
+        let choice = |id: &str, label: &str| chat::Choice {
+            id: id.into(),
+            label: label.into(),
+            description: String::new(),
+        };
+        let field = |id: &str, label: &str| chat::Field {
+            id: id.into(),
+            label: label.into(),
+            description: format!("Choose {label}?"),
+            choices: vec![choice("a", "Option A"), choice("b", "Option B")],
+            multiple: false,
+            secret: false,
+            initial: String::new(),
+            choices_only: false,
+        };
+        let request = chat::Request {
+            kind: chat::RequestKind::Question,
+            id: "ask".into(),
+            title: "Claude questions".into(),
+            description: chat::CLAUDE_QUESTION_WAITING.into(),
+            fields: vec![field("q1", "First"), field("q2", "Second")],
+            actions: vec![
+                choice("allow", "Submit answers"),
+                choice("deny", "Skip questions"),
+            ],
+            subject: None,
+        };
+        let held = cards(&request);
+        let card = held.get("ask").unwrap();
+        assert!(card.keeps_answers_in_view());
+
+        let mut partial = Answers::new();
+        partial.insert(
+            ("ask".into(), "q1".into()),
+            FieldValue {
+                chosen: vec!["a".into()],
+                typed: String::new(),
+            },
+        );
+        let (shown, buttons) = read(RequestCard {
+            card: Some(card),
+            ceiling: 260.0,
+            ..RequestCard::new(
+                Target {
+                    card: CardId::new(),
+                    generation: 1,
+                },
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &partial,
+            )
+        });
+        let renderer = crate::app::tests::headless_renderer();
+        let mut pinned_element = RequestCard {
+            card: Some(card),
+            ceiling: 260.0,
+            ..RequestCard::new(
+                Target {
+                    card: CardId::new(),
+                    generation: 1,
+                },
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &partial,
+            )
+        }
+        .view();
+        let (tree, node) = laid_out(&mut pinned_element, &renderer, PANE);
+        assert!(
+            node.size().height <= 260.0,
+            "question card must stay within its ceiling: {:?}",
+            node.size()
+        );
+        let a11y = pinned_element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let submit = button_bounds(&a11y, "Submit answers").expect("Submit answers button");
+        assert!(
+            submit.y1 <= f64::from(node.size().height),
+            "Submit answers must stay pinned inside the ceiling: {submit:?} vs {:?}",
+            node.size()
+        );
+        drop(pinned_element);
+        assert!(
+            !shown
+                .iter()
+                .any(|text| text == chat::CLAUDE_QUESTION_WAITING),
+            "redundant waiting boilerplate should be omitted: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|text| text == "1 of 2 answered"),
+            "multi-question card should show answered progress: {shown:?}"
+        );
+        assert!(
+            buttons.iter().any(|text| text == "Submit answers"),
+            "Submit answers must stay pinned inside the ceiling: {buttons:?}"
+        );
+
+        let single_codex = chat::Request {
+            title: "Codex questions".into(),
+            description: chat::CODEX_QUESTION_WAITING.into(),
+            fields: vec![field("q1", "First")],
+            ..request
+        };
+        let (codex_texts, _) = read(RequestCard::new(
+            Target {
+                card: CardId::new(),
+                generation: 1,
+            },
+            AnswerContext::fixture(TerminalId::new()),
+            &single_codex,
+            &Answers::new(),
+        ));
+        assert!(
+            codex_texts.iter().any(|text| text == "Codex question"),
+            "single Codex question must use singular title: {codex_texts:?}"
+        );
+
+        assert_eq!(
+            short_hint_label("Always allow “npm install --save-dev”"),
+            "Always allow"
+        );
+        assert_eq!(
+            short_hint_label("Always deny “registry.npmjs.org”"),
+            "Always deny"
+        );
+        assert_eq!(
+            short_hint_label("Approve and accept edits automatically"),
+            "Approve and accept edits automatically"
+        );
+        assert_eq!(short_hint_label("Allow once"), "Allow once");
     }
 }

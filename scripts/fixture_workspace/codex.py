@@ -87,8 +87,9 @@ class Rollout:
                               "cwd": self.cwd, "status": "completed", "exit_code": 0,
                               "aggregated_output": output}, started_ms)
 
-    def turn(self, prompt, long, ending):
-        """One user turn. `ending` is "complete", "interrupted" or "usage-limit"."""
+    def turn(self, prompt, long, ending, reply=None):
+        """One user turn. `ending` is "complete", "interrupted" or "usage-limit".
+        `reply` is one written out by hand, given with no commands."""
         self.turns += 1
         turn = self.stream.uuid4()
         self.now += self.stream.uniform(20, 600)
@@ -106,7 +107,7 @@ class Rollout:
                     "text_elements": []})
         self.completed(turn, {"type": "UserMessage", "id": self.stream.uuid4(),
                               "content": [{"type": "text", "text": prompt, "text_elements": []}]}, started * 1000)
-        for _ in range(self.stream.randint(2, 6) if long else self.stream.randint(0, 2)):
+        for _ in range(0 if reply else self.stream.randint(2, 6) if long else self.stream.randint(0, 2)):
             self.command(turn)
         if ending == "interrupted":
             self.now += self.stream.uniform(5, 60)
@@ -116,13 +117,14 @@ class Rollout:
         if ending == "usage-limit":
             self.now += self.stream.uniform(1, 5)
             message = "You've hit your usage limit. Try again later."
-            self.event({"type": "error", "message": message, "codex_error_info": "usage_limit_exceeded"})
             self.event({"type": "task_complete", "root_turn_id": turn, "turn_id": turn, "last_agent_message": None,
                         "started_at": started, "completed_at": int(self.now),
                         "duration_ms": (int(self.now) - started) * 1000,
                         "error": {"message": message, "codex_error_info": "usage_limit_exceeded"}})
             return
-        reply = content.long_reply(self.stream, self.stream.randint(1, 4)) if long else self.stream.choice(content.REPLIES)
+        if reply is None:
+            reply = (content.long_reply(self.stream, self.stream.randint(1, 4)) if long
+                     else self.stream.choice(content.REPLIES))
         reply_started = int(self.now * 1000)
         self.now += self.stream.uniform(5, 200)
         self.message("assistant", reply)
@@ -149,7 +151,8 @@ def write(codex_home, spec, stream):
     rollout.session_meta(spec.get("parent"), spec.get("nickname"))
     rollout.harness_context()
     for index, prompt in enumerate(spec["prompts"]):
-        rollout.turn(prompt, long=index in spec["long_turns"], ending=spec["endings"].get(index, "complete"))
+        rollout.turn(prompt, long=index in spec["long_turns"], ending=spec["endings"].get(index, "complete"),
+                     reply=spec.get("reply"))
     target = path(codex_home, spec["thread_id"], spec["started_at"], spec.get("archived", False))
     with open_fixture_write("CODEX_HOME", target, "w") as file:
         file.write("\n".join(rollout.lines) + "\n")

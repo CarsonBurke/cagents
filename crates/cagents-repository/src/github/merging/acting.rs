@@ -23,8 +23,8 @@ impl MergeMethod {
 }
 
 impl<E: ProcessExecutor> GitHubService<E> {
-    /// Answers `request` for the person. Whoever calls it has made sure that
-    /// it is theirs.
+    /// Answers `request` for the person, or for an agent with Full approvals.
+    /// Whoever calls it has made sure that it is theirs.
     /// `asked` is when it was asked for, from which [`SEND_WITHIN`] counts.
     pub fn merging(
         &self,
@@ -188,7 +188,14 @@ impl<E: ProcessExecutor> GitHubService<E> {
             pull_request.updated_at = updated_at;
         }
         let reading = Reading::start();
-        record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
+        // Its merge is news of now, not of when it was asked for: a read made
+        // meanwhile may still have found it open.
+        record_discovered_pull_requests(
+            &key.repository,
+            [&pull_request],
+            polling::now(),
+            cancellation,
+        );
         Ok(Reply::Merged {
             pull_request: Box::new(pull_request),
             read: reading.finish(),

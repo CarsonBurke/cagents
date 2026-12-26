@@ -21,9 +21,10 @@ pub use cagents_repository::work::{
     ConversationPullRequests, ConversationWorktree, DAY_MS, DEFAULT_STALE_AFTER_DAYS, DiffStat,
     Dirty, Forge, Head, HeadComparison, IssueState, ItemKey, Keep, LinearTicket,
     MAX_STALE_AFTER_DAYS, PlanClearing, Project, PullRequest, PullRequestState, Read, Relation,
-    Removal, RemovalPlan, Removed, Request, Restore, Restored, Review, SavedSnapshot, Scope, Size,
-    TicketSource, TranscriptCoverage, WorkSession, Worktree, branch_display, branch_identity,
-    branch_name, checks_may_start, first_sentence, last_activity, ticket_from_branch,
+    Removal, RemovalBlocker, RemovalPlan, Removed, Request, Restore, Restored, Review,
+    SavedSnapshot, Scope, Size, TicketSource, TranscriptCoverage, WorkSession, Worktree,
+    branch_display, branch_identity, branch_name, checks_may_start, first_sentence, last_activity,
+    ticket_from_branch,
 };
 
 pub type Board = cagents_repository::work::Board<Session>;
@@ -91,6 +92,11 @@ impl Session {
             }
             .standing()
         })
+    }
+
+    /// Whether it waits for the person, whether or not its provider knows.
+    pub fn waits_on_user(&self) -> bool {
+        self.state.waits_on_user() || self.standing == Some(Standing::Approval)
     }
 
     /// Whether it is at work, as far as anyone can tell. One that a usage limit

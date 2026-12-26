@@ -146,9 +146,10 @@ fun AttentionScreen(
     // As the merged list has them, so no card is in it twice while the two are a moment apart.
     val away = merged.away.mapNotNull { one -> listed[one.id]?.let { AskingComputer(OnComputer(it.vm, one), it.channels) } }
     val scroll = rememberLazyListState()
+    ScrollToTopWhenAsked(Destination.Attention, scroll)
     val listedWork = listedWork(all)
     val finished = remember(merged.finished, listedWork) { FinishedWork.of(merged.finished, listedWork) }
-    DestinationScaffold("Attention", all, snackbar, onComputer) { padding ->
+    DestinationScaffold(Destination.Attention, all, snackbar, onComputer) { padding ->
         AttentionList(scroll, merged, finished, away, all, listed, selected, now, acts, onRead, onComputer, padding)
     }
 }
@@ -410,6 +411,8 @@ private fun AttentionCard(
         relativeAge(session?.activeAt, now),
     ).joinToString(" · ").ifBlank { null }
     val elsewhere = when {
+        // Its own words say where.
+        session?.savedRequest != null && entry.detail == session.savedRequest -> null
         // The phone only shows a terminal.
         session?.surface == SessionSurface.Terminal -> "Answer it in its terminal on ${computer ?: "the computer"}.".takeIf { entry.ask.needsAnswer }
         target != null -> null

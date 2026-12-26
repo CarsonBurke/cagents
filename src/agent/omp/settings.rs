@@ -32,6 +32,9 @@ const FAILURE_STANDS: Duration = Duration::from_secs(60);
 const READING_LINGERS: Duration = Duration::from_secs(30);
 /// How long `omp config get` may take. It answers in well under a second.
 const READING_DEADLINE: Duration = Duration::from_secs(3);
+/// How long it may take as a session starts. A later reading can't make up
+/// for that one, since the session's agent may have edited the settings.
+const START_DEADLINE: Duration = Duration::from_secs(10);
 /// More output than a setting's value needs; anything longer is not one.
 const MAX_OUTPUT: usize = 64 * 1024;
 
@@ -165,7 +168,7 @@ struct Pending([u8; 32]);
 
 impl Pending {
     fn read(self, command: Command) -> Option<String> {
-        let mode = run(command);
+        let mode = run(command, READING_DEADLINE);
         let key = self.0;
         std::mem::forget(self);
         remember(key, mode)
@@ -212,7 +215,7 @@ fn remember(key: [u8; 32], mode: Option<String>) -> Option<String> {
 
 /// [`configured_approval_mode`] read now, for a session about to start.
 pub fn read_approval_mode(launch: &LaunchRecipe, scope: &SettingsScope<'_>) -> Option<String> {
-    run(settings_command(launch, scope)?)
+    run(settings_command(launch, scope)?, START_DEADLINE)
 }
 
 /// `omp config get tools.approvalMode` as `launch` would run it: the same
@@ -266,12 +269,12 @@ fn settings_command(launch: &LaunchRecipe, scope: &SettingsScope<'_>) -> Option<
     Some(command)
 }
 
-fn run(mut command: Command) -> Option<String> {
+fn run(mut command: Command, limit: Duration) -> Option<String> {
     let mut child = command.spawn().ok()?;
     let output = child
         .stdout
         .take()
-        .and_then(|mut stdout| read_output(&mut stdout, Instant::now() + READING_DEADLINE));
+        .and_then(|mut stdout| read_output(&mut stdout, Instant::now() + limit));
     // It and anything it left running go, answered or not.
     // SAFETY: `killpg` only sends a signal. The group is the one this spawn
     // created, and its leader is not reaped until the wait below, so its id
@@ -381,8 +384,9 @@ mod tests {
             environment: Default::default(),
             unset_environment: Default::default(),
         };
+        let command = settings_command(&launch, &SettingsScope::default()).unwrap();
         let started = Instant::now();
-        assert_eq!(read_approval_mode(&launch, &SettingsScope::default()), None);
+        assert_eq!(run(command, READING_DEADLINE), None);
         assert!(started.elapsed() < READING_DEADLINE + Duration::from_secs(5));
         // What it left running was ended with it.
         let pid = std::fs::read_to_string(directory.path().join("omp.pid")).unwrap();

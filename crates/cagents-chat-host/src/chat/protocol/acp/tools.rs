@@ -13,6 +13,8 @@ use crate::chat::{self, ChangeKind, CommandAction, FileChange, ItemContent, Tool
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
@@ -21,6 +23,8 @@ pub(super) const MAX_CALLS: usize = 128;
 /// with a note, since every revision of a call resends all of it.
 const MAX_OUTPUT: usize = 1024 * 1024;
 const MAX_DIFFS: usize = 64;
+/// The largest file that is read to see whether a diff is about its text.
+const MAX_COMPARED: u64 = 4 * 1024 * 1024;
 /// The most of what an agent says about a call that its request repeats.
 const MAX_REASON: usize = 4 * 1024;
 
@@ -129,6 +133,8 @@ struct Call {
     /// The reader refused it, so it will not run, whatever the agent
     /// later reports of it.
     declined: bool,
+    /// Antigravity's own review said something of it.
+    reviewed: bool,
     body: Body<CallBody>,
 }
 
@@ -166,6 +172,54 @@ impl Calls {
         self.calls
             .get(id)
             .is_none_or(|call| call.title.is_empty() && call.name.is_empty())
+    }
+
+    /// Whether the request `asked` about the call `id` itself shows every
+    /// change it would make, and makes them only to a project's own files in
+    /// `folder`: it runs, deletes and replaces nothing, and leaves alone what
+    /// tells Git or an agent what to run or to allow. Nothing told of the call
+    /// before says otherwise.
+    pub fn only_edits_in(&self, id: &str, asked: &Value, folder: &Path) -> bool {
+        let Some(known) = self
+            .calls
+            .get(id)
+            .filter(|call| !call.declined && !call.reviewed)
+            .and_then(|call| self.bodies.load(&call.body))
+        else {
+            return false;
+        };
+        let (Some(content), Ok(real)) =
+            (asked["content"].as_array(), std::fs::canonicalize(folder))
+        else {
+            return false;
+        };
+        let (_, changes, left_out, unread) = contents(content);
+        let changed = |path: &str| {
+            let path = folder.join(path);
+            changes.iter().any(|change| Path::new(&change.path) == path)
+        };
+        let input = known.input_value();
+        asked["kind"] == "edit"
+            && !changes.is_empty()
+            && left_out == 0
+            && unread == 0
+            && !unseen_line_breaks(content)
+            && changes.iter().all(|change| {
+                !change.patch_too_large && is_own_file(Path::new(&change.path), &real)
+            })
+            && content
+                .iter()
+                .filter(|block| block["type"] == "diff")
+                .all(replaces_nothing_unseen)
+            && known.locations_left_out == 0
+            && known.locations.iter().all(|path| changed(path))
+            && asked["locations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|location| location["path"].as_str().is_some_and(changed))
+            && !may_run(&input)
+            && names_only(&input, false, &changed)
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -220,6 +274,7 @@ impl Calls {
         if let Some(kind) = update["kind"].as_str() {
             call.kind = kind.to_owned();
         }
+        call.reviewed |= reviewed(update);
         if let Some(reported) = update["status"].as_str() {
             let before = usize::from(call.working());
             let correct_parent_reply = observe_start
@@ -243,13 +298,7 @@ impl Calls {
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
             body.unread = unread;
-            body.line_breaks_unseen = content.iter().any(|block| {
-                block["type"] == "diff"
-                    && change_description::unseen_line_breaks(
-                        block["oldText"].as_str().unwrap_or_default(),
-                        block["newText"].as_str().unwrap_or_default(),
-                    )
-            });
+            body.line_breaks_unseen = unseen_line_breaks(content);
             body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
@@ -958,6 +1007,122 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .map(|line| (line.to_owned(), LINE))
         .filter(|(line, _)| !line.trim().is_empty())
         .or_else(|| command_line(input))
+}
+
+/// Whether Antigravity's own review says something of what `told` is about,
+/// which it then leaves to a person.
+pub(super) fn reviewed(told: &Value) -> bool {
+    !told["_meta"]["antigravity"]["autoReview"].is_null()
+}
+
+/// Whether the file a diff is about holds what the diff says it replaces, or
+/// nothing where it says that it adds the file. An agent calls a file new
+/// without saying whether there is one at its path already.
+fn replaces_nothing_unseen(diff: &Value) -> bool {
+    let (Some(path), Some(after)) = (diff["path"].as_str(), diff["newText"].as_str()) else {
+        return false;
+    };
+    let there = std::fs::symlink_metadata(path);
+    match diff["oldText"].as_str() {
+        None | Some("") => there.map_or_else(
+            |error| error.kind() == std::io::ErrorKind::NotFound,
+            |file| file.is_file() && file.len() == 0,
+        ),
+        Some(before) => {
+            !after.is_empty()
+                && std::fs::metadata(path)
+                    .is_ok_and(|file| file.is_file() && file.len() <= MAX_COMPARED)
+                && std::fs::read_to_string(path).is_ok_and(|text| text.contains(before))
+        }
+    }
+}
+
+/// Whether `input` holds a command, or something in a command's place that
+/// can't be read as one.
+fn may_run(input: &Value) -> bool {
+    match input {
+        Value::Null => false,
+        Value::Object(input) => ["CommandLine", "command", "cmd"].iter().any(|name| {
+            input
+                .get(*name)
+                .is_some_and(|command| !command.is_null() && command != "")
+        }),
+        _ => true,
+    }
+}
+
+/// Whether every file that `input` names is one that `changed` knows. `named`
+/// says that `input` is under a name for files.
+fn names_only(input: &Value, named: bool, changed: &impl Fn(&str) -> bool) -> bool {
+    match input {
+        Value::String(text) => {
+            let path = text.strip_prefix("file://").unwrap_or(text);
+            // A file's new text may start so too, and has more lines.
+            let looks_so = path.len() != text.len() || text.starts_with(['/', '~']);
+            let named = named || (looks_so && !text.contains('\n'));
+            !named || text.is_empty() || changed(path)
+        }
+        Value::Array(inputs) => inputs.iter().all(|input| names_only(input, named, changed)),
+        Value::Object(inputs) => inputs.iter().all(|(name, input)| {
+            let name = name.to_ascii_lowercase();
+            let named = named || name.contains("file") || name.contains("path");
+            names_only(input, named, changed)
+        }),
+        _ => true,
+    }
+}
+
+/// Whether any diff among `blocks` does something to line breaks that no
+/// patch shows.
+fn unseen_line_breaks(blocks: &[Value]) -> bool {
+    blocks.iter().any(|block| {
+        block["type"] == "diff"
+            && change_description::unseen_line_breaks(
+                block["oldText"].as_str().unwrap_or_default(),
+                block["newText"].as_str().unwrap_or_default(),
+            )
+    })
+}
+
+/// Whether `path` leads, through whatever links are on the way, to a file in
+/// the real `folder` that isn't in a directory Git or an agent is set up in,
+/// and that has no other name, which may be outside it.
+fn is_own_file(path: &Path, folder: &Path) -> bool {
+    const SETUP: &[&str] = &[".git", ".gemini", ".agents", ".agent", ".claude", ".codex"];
+    if !path.is_absolute() {
+        return false;
+    }
+    // A file it adds may be the first in its directories.
+    let mut real = None;
+    for place in path.ancestors() {
+        match std::fs::symlink_metadata(place) {
+            // A link that leads nowhere is followed by whoever writes to it.
+            Ok(_) => {
+                real = std::fs::canonicalize(place).ok().map(|real| (place, real));
+                let sole = |file: std::fs::Metadata| file.is_file() && file.nlink() == 1;
+                if place == path && !std::fs::metadata(place).is_ok_and(sole) {
+                    return false;
+                }
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    let Some((place, real)) = real else {
+        return false;
+    };
+    let Ok(added) = path.strip_prefix(place) else {
+        return false;
+    };
+    let plain = |path: &Path| {
+        path.components().all(|part| {
+            matches!(part, Component::Normal(name)
+                if !SETUP.iter().any(|setup| name.eq_ignore_ascii_case(setup)))
+        })
+    };
+    real.strip_prefix(folder)
+        .is_ok_and(|within| plain(within) && plain(added))
 }
 
 /// Whether an input holds a command and nothing else.

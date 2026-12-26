@@ -2,8 +2,15 @@ use super::*;
 use crate::{
     account::routing::Reach,
     chat::runtime::{IdleCloseOutcome, idle_close_left_open},
-    host::agent_execution::account_selection::{self, AccountSelection},
+    host::agent_execution::{
+        account_selection::{self, AccountSelection},
+        continuation::Carried,
+    },
 };
+
+/// How long a moved conversation's provider has to become ready and take the
+/// settings the conversation had, before its window is answered.
+const TAKES_SETTINGS: Duration = Duration::from_secs(10);
 
 /// An automatic switch of an idle conversation, rather than the recovery of
 /// one whose account is gone.
@@ -21,9 +28,23 @@ pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
     /// The person chose the other account, so a conversation that keeps its
     /// own moves too.
     pub(in crate::host) chosen: bool,
+    /// The switch gives the conversation the settings it had, for a client
+    /// that waits for the answer. Without this its caller gives them.
+    pub(in crate::host) keeps_settings: bool,
 }
 
 impl AutomaticSwitch<'_, '_> {
+    /// When the conversation must have opened and been given its settings,
+    /// where a client waits for the answer. It counts from when the client
+    /// asked, so a wait to be admitted leaves less for the rest.
+    fn deadline(&self) -> Option<Instant> {
+        self.keeps_settings.then(|| {
+            self.until
+                + chat::ACCOUNT_SWITCH_LIMIT
+                    .saturating_sub(crate::host::client::ACCOUNT_SWITCH_PATIENCE)
+        })
+    }
+
     /// A switch that runs through under its caller's own admission.
     pub(super) fn in_place(generation: u64) -> Self {
         Self {
@@ -32,6 +53,7 @@ impl AutomaticSwitch<'_, '_> {
             until: Instant::now(),
             withdrawn: &|| false,
             chosen: false,
+            keeps_settings: true,
         }
     }
 }
@@ -74,7 +96,13 @@ impl MovingChat {
         switch: &mut AutomaticSwitch<'_, '_>,
     ) -> Result<(Self, crate::account::handoff::Staged), ProtocolError> {
         require_movable(host, source, replacement, switch.chosen)?;
-        let moving = Self::reserve(host, source, replacement, switch.withdrawn)?;
+        let moving = Self::reserve(
+            host,
+            source,
+            replacement,
+            switch.deadline(),
+            switch.withdrawn,
+        )?;
         // One already out of date needs no copy of the history to say so.
         moving.require_generation(switch.generation)?;
         let (until, withdrawn) = (switch.until, switch.withdrawn);
@@ -100,6 +128,7 @@ impl MovingChat {
         host: &SharedHost,
         source: &Session,
         replacement: &Session,
+        deadline: Option<Instant>,
         withdrawn: &dyn Fn() -> bool,
     ) -> Result<Self, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -120,6 +149,9 @@ impl MovingChat {
         let original = CloseTarget::from_record(record);
         let fence = capacity::Reservation::closing(host, &mut state, source)?;
         state.account_moves.insert(source.id, replacement.id);
+        if let Some(deadline) = deadline {
+            state.account_move_deadlines.insert(source.id, deadline);
+        }
         state.retiring_providers.insert(
             source.id,
             Arc::new(capacity::provider_retirement::Completion::default()),
@@ -198,10 +230,20 @@ impl MovingChat {
                 }
             })? {
             IdleCloseOutcome::Granted => {}
-            // Unready is still reporting, which changes what it shows.
-            IdleCloseOutcome::Changed | IdleCloseOutcome::Unready => {
-                return Err(outdated().not_admitted());
+            // A mode the person chose can wait long for its moment, so they
+            // hear what for rather than to look again.
+            IdleCloseOutcome::Changed => {
+                let refusal = self
+                    .original
+                    .handle
+                    .mode_wait()
+                    .map_or_else(outdated, |wait| {
+                        retryable_unavailable(format!("{wait} to switch accounts."))
+                    });
+                return Err(refusal.not_admitted());
             }
+            // Unready is still reporting, which changes what it shows.
+            IdleCloseOutcome::Unready => return Err(outdated().not_admitted()),
         }
         // Input waiting for the original learns that it is gone, rather than
         // waiting for its successor.
@@ -236,8 +278,7 @@ impl MovingChat {
                         source: source.clone(),
                         execution: ResumeExecution::Stopped(self.original.instance),
                         permission_mode: None,
-                        login_refusal: false,
-                        parked_settings: None,
+                        basis: ResumeBasis::Closed,
                         pane: None,
                     },
                 );
@@ -280,18 +321,63 @@ pub(in crate::host) struct DirectResume {
     pub(super) execution: ResumeExecution,
     /// The last policy confirmed by the stopped ACP provider, when known.
     pub(super) permission_mode: Option<String>,
-    pub(super) login_refusal: bool,
-    pub(super) parked_settings: Option<ParkedSettings>,
+    pub(super) basis: ResumeBasis,
     pub(super) pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
 }
 
+/// Why the provider of a chat to reopen isn't running, which decides what its
+/// next one must take over from it.
 #[derive(Clone)]
-pub(super) struct ParkedSettings {
+pub(super) enum ResumeBasis {
+    /// cagents closed it, for a switch that then didn't happen.
+    Closed,
+    /// It stopped because it needs a sign-in.
+    SignIn,
+    /// cagents paused it while it was idle.
+    Parked(ModelSettings),
+    /// It stopped by itself.
+    Crashed {
+        settings: ModelSettings,
+        /// It was already started again since, and finished no turn.
+        repeated: bool,
+    },
+}
+
+impl DirectResume {
+    pub(super) fn signs_in(&self) -> bool {
+        matches!(self.basis, ResumeBasis::SignIn)
+    }
+
+    pub(super) fn crashed(&self) -> bool {
+        matches!(self.basis, ResumeBasis::Crashed { .. })
+    }
+
+    /// Whether the stopped chat keeps a failure, and so still counts as at
+    /// work until its replacement takes over.
+    pub(super) fn replaces_failed(&self) -> bool {
+        self.signs_in() || self.crashed()
+    }
+
+    /// Whether the next provider goes on with what the stopped one ran under.
+    pub(super) fn restores_stopped(&self) -> bool {
+        !matches!(self.basis, ResumeBasis::Closed)
+    }
+
+    pub(super) fn settings(&self) -> Option<&ModelSettings> {
+        match &self.basis {
+            ResumeBasis::Parked(settings) | ResumeBasis::Crashed { settings, .. } => Some(settings),
+            ResumeBasis::Closed | ResumeBasis::SignIn => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ModelSettings {
     pub(super) model: Option<String>,
     pub(super) reasoning: Option<String>,
 }
 
-impl ParkedSettings {
+impl ModelSettings {
     pub(super) fn matches(&self, snapshot: &chat::Snapshot) -> bool {
         self.model
             .as_ref()
@@ -408,6 +494,11 @@ fn require_movable(
     chosen: bool,
 ) -> Result<(), ProtocolError> {
     require_recoverable(host, source, replacement, true)?;
+    crate::host::agent_execution::holds::admit(
+        host,
+        [source.id],
+        source.launch.session_id.as_deref(),
+    )?;
     crate::host::account_lifecycle::ensure_idle(host)?;
     crate::host::worktree_removal::ensure_outside(host, &source.launch.recipe.working_directory)?;
     // An account the registry no longer lists is the replacement's, not the
@@ -428,6 +519,16 @@ fn require_movable(
     if !movable {
         return Err(error(
             "This conversation stays on the account chosen for it or its project",
+        ));
+    }
+    // What pays for it can have changed since it was chosen.
+    let accounts = AccountSelection::installation().map_err(unavailable)?;
+    if accounts
+        .bound(&replacement.launch)
+        .is_some_and(|account| accounts.takes_only_chosen_work(&account))
+    {
+        return Err(error(
+            "The other account may bill each use now, so nothing moves there unless you choose it",
         ));
     }
     Ok(())
@@ -454,6 +555,7 @@ pub(in crate::host) fn recover_account(
             &source,
             replacement,
             &mut None,
+            None,
             execution_environment,
         )?;
         super::super::agent_execution::continuation::switched(host, source.id, successor);
@@ -478,7 +580,20 @@ pub(in crate::host) fn recover_account(
                 failure.not_admitted()
             }
         })?;
-    moving.close(host, &source, switch.generation, history)?;
+    let carried = switch
+        .keeps_settings
+        .then(|| Carried::take(host, &source, &moving.original.handle, &replacement.launch))
+        .transpose()?;
+    if let Err(failure) = moving.close(host, &source, switch.generation, history) {
+        // After any other failure the original may have closed, and what
+        // opens the conversation next owes it the mode.
+        if failure.code == ProtocolErrorCode::NotAdmitted
+            && let Some(carried) = carried
+        {
+            carried.stays(host);
+        }
+        return Err(failure);
+    }
     #[cfg(test)]
     reached(Reached::Closed);
     let successor = replacement.id;
@@ -488,6 +603,7 @@ pub(in crate::host) fn recover_account(
         &source,
         replacement,
         &mut switch.shared,
+        carried.as_ref(),
         execution_environment,
     )?;
     super::super::agent_execution::continuation::switched(host, source.id, successor);
@@ -497,17 +613,19 @@ pub(in crate::host) fn recover_account(
 /// Starts `replacement` in place of `source`, which no longer runs, and waits
 /// for its provider to open the same conversation, outside the control gate
 /// where `shared` is an admission to give up. A candidate that doesn't open it
-/// is closed again.
+/// is closed again. One that does is given the settings `carried` there before
+/// its window is answered, so the window sees what it has.
 fn start_successor(
     host: &SharedHost,
     client: ClientId,
     source: &Session,
     replacement: Session,
     shared: &mut Option<Shared<'_>>,
+    carried: Option<&Carried>,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let id = replacement.id;
-    {
+    let goal = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
             record.session().launch.provider != source.launch.provider
@@ -534,7 +652,11 @@ fn start_successor(
                 "The original conversation still owns work; reconnect or close it before changing accounts",
             ));
         }
-    }
+        state
+            .chats
+            .get(&source.id)
+            .and_then(|record| record.handle().unfinished_goal())
+    };
     // The checks above prove the candidate replaces the source, so it joins the
     // source's lineage, unless another of its sessions runs, before its
     // provider can delegate as anything else. Its pane sees it starting until
@@ -561,7 +683,8 @@ fn start_successor(
     } else {
         None
     };
-    start(
+    super::super::agent_execution::continuation::changes_account(host, source);
+    let started = start(
         host,
         client,
         replacement,
@@ -569,7 +692,9 @@ fn start_successor(
         false,
         None,
         execution_environment,
-    )?;
+    );
+    super::super::agent_execution::continuation::changed_account(host, source);
+    started?;
     let handle = host
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -578,19 +703,44 @@ fn start_successor(
         .ok_or_else(|| unavailable("The account recovery candidate disappeared"))?
         .handle()
         .clone();
+    let deadline = opening_deadline(host, id);
     let confirmation = outside(
         host,
         shared,
         || {
             #[cfg(test)]
             reached(Reached::Confirming);
-            Ok(confirm_saved_conversation(
+            let stopping = || crate::daemon::termination_requested() || host.shutting_down();
+            let confirmed = confirm_saved_conversation(
                 &handle,
                 source.launch.session_id.as_deref().unwrap(),
                 false,
-                Instant::now() + opening_patience(host, id),
-                || crate::daemon::termination_requested() || host.shutting_down(),
-            ))
+                deadline,
+                stopping,
+            );
+            if confirmed.is_ok()
+                && !stopping()
+                && let Some(carried) = carried
+            {
+                // Codex confirms a thread before it has the mode it was asked
+                // for. Refused only then, that is refused all the same. A
+                // thread that shows its mode goes on without one it doesn't
+                // take. What it isn't given in time stays owed, and is given or
+                // chosen before anything runs there.
+                let opening =
+                    source.launch.provider == Provider::Codex && handle.permission_mode().is_none();
+                let left = deadline.saturating_duration_since(Instant::now());
+                carried.give(host, id, &handle, left.min(TAKES_SETTINGS));
+                #[cfg(test)]
+                given();
+                if opening
+                    && carried.lacks_mode(&handle)
+                    && let Some(failure) = handle.failure()
+                {
+                    return Ok(Err(failure));
+                }
+            }
+            Ok(confirmed)
         },
         // A daemon that exits meanwhile closes the candidate itself.
         |gate| {
@@ -619,7 +769,7 @@ fn start_successor(
     if let Err(failure) = response {
         // Another client may have closed it while it was starting. This isn't
         // the person's close of the conversation, which stays theirs to resume.
-        if let Err(close) = commands::close_attached(host, client, id)
+        if let Err(close) = commands::close_attached(host, client, id, false)
             && !handle.is_completed()
         {
             return Err(unavailable(format!(
@@ -628,6 +778,11 @@ fn start_successor(
             )));
         }
         return Err(failure);
+    }
+    if let Some(goal) = goal
+        && let Err(failure) = handle.goal_stayed_behind(goal)
+    {
+        tracing::warn!(%failure, "cannot say that the goal stayed with the other account");
     }
     if let Ok(ServerResponse::ChatAttached { session, .. }) = &response {
         crate::host::agent_execution::follow_restart(host, session);
@@ -675,31 +830,37 @@ pub(in crate::host) fn resume_direct(
             .filter(|resume| {
                 direct_resume_source_matches(&resume.source, &source)
                     && resume.execution == execution
+                    // Whether a crashed chat can start again is judged anew
+                    // each time; its entry only counts what was tried.
+                    && !(resume.crashed() && matches!(execution, ResumeExecution::Stopped(_)))
             })
             .cloned()
             .or_else(|| stopped_login::candidate(&state, &source))
             .or_else(|| parked_direct_resume(&state, &source))
-            .ok_or_else(changed)?;
+            .or_else(|| crashed::candidate(&state, &source))
+            .ok_or_else(|| {
+                crashed::refusal(&state, &source).map_or_else(changed, retryable_unavailable)
+            })?;
         let current = record.current_session();
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
         expected.native_continuity = current.native_continuity.clone();
         let confirmed = record.handle().confirmed_session_id();
-        if resume.login_refusal
+        if resume.signs_in()
             && matches!(execution, ResumeExecution::Reopened(_))
             && source.launch.session_id.is_none()
         {
             expected.launch.session_id = confirmed.clone();
         }
         let matching_identity = confirmed == expected.launch.session_id
-            || (resume.login_refusal
+            || (resume.signs_in()
                 && matches!(execution, ResumeExecution::Stopped(_))
                 && confirmed.is_none());
         if expected != current
             || !source.has_valid_native_continuity()
             || !matching_identity
-            || (!resume.login_refusal && source.launch.session_id.is_none())
-            || ((resume.login_refusal || resume.permission_mode.is_none())
+            || (!resume.signs_in() && source.launch.session_id.is_none())
+            || ((resume.replaces_failed() || resume.permission_mode.is_none())
                 && (source.terminal.is_some() || record.paired_terminal.is_some()))
             || record.returning_terminal()
             || record.handle().actor_identity().is_some()
@@ -707,10 +868,7 @@ pub(in crate::host) fn resume_direct(
         {
             return Err(changed());
         }
-        if !resume.login_refusal
-            && resume.parked_settings.is_none()
-            && resume.permission_mode.is_some()
-        {
+        if !resume.restores_stopped() && resume.permission_mode.is_some() {
             // A converted Muse pane still names its old terminal. Keep that
             // exact, stopped alias so the pane and queued input keep their ID.
             paired_close::Owners::capture(&state, record)?
@@ -748,6 +906,7 @@ pub(in crate::host) fn resume_direct(
         None,
         None,
         Some((&ended, &resume, retry_origin)),
+        None,
     )?
     .into_response(host)?;
     drop(published);
@@ -822,12 +981,13 @@ pub(super) fn require_codex_idle_policy(
 ) -> Result<(), ProtocolError> {
     if original
         .codex_idle_policy()
-        .is_some_and(|policy| successor.codex_idle_policy().as_ref() == Some(&policy))
+        .zip(successor.codex_idle_policy())
+        .is_some_and(|(kept, reopened)| kept.is_kept_by(&reopened))
     {
         Ok(())
     } else {
         Err(retryable_unavailable(
-            "The reopened Codex conversation did not confirm its original permissions and service tier. The draft is kept.",
+            chat::protocol::codex::OPENS_DIFFERENTLY,
         ))
     }
 }
@@ -853,6 +1013,7 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
         || record.returning_terminal()
+        || record.handle().actor_identity().is_some()
         || !record.handle().provider_parked()
         || record.handle().failure().is_some()
         || record.handle().launch_account_scope().is_err()
@@ -881,8 +1042,7 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         source: source.clone(),
         execution: ResumeExecution::Stopped(record.execution_instance()),
         permission_mode,
-        login_refusal: false,
-        parked_settings: Some(ParkedSettings { model, reasoning }),
+        basis: ResumeBasis::Parked(ModelSettings { model, reasoning }),
         pane: None,
     })
 }
@@ -901,6 +1061,11 @@ pub(in crate::host) fn reopened_unnamed_login(
     id: TerminalId,
 ) -> Option<Session> {
     stopped_login::reopened_unnamed(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
+}
+
+/// Whether [`reopened_unnamed_login`] can still find this chat.
+pub(in crate::host) fn may_be_named(host: &SharedHost, id: TerminalId) -> bool {
+    stopped_login::may_be_named(&host.lock().unwrap_or_else(|p| p.into_inner()), id)
 }
 
 /// Park only when a normal Codex resume can rebuild the same physical home
@@ -1024,6 +1189,21 @@ thread_local! {
     /// Lets a test meet a switch that runs on its own thread at each step.
     pub(in crate::host) static REACHED: std::cell::RefCell<Option<Box<dyn FnMut(Reached)>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Lets a test meet a switch the person asked for once the successor was
+    /// given the settings, which are still held then.
+    pub(super) static GIVEN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn given() {
+    if let Some(meet) = GIVEN.take() {
+        meet();
+    }
 }
 
 #[cfg(test)]

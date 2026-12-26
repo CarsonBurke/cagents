@@ -152,6 +152,7 @@ pub fn sanitize_child_environment(command: &mut Command) {
         crate::update::recovery::CENSUS_ENV,
         crate::update::recovery::OUTCOME_ENV,
         OWNER_CLI_ENV,
+        crate::install::REPLACED_CURRENT_ENV,
         "CAGENTS_ARCHIVE",
         "CAGENTS_CHECKSUMS",
         "CAGENTS_REPOSITORY",
@@ -236,6 +237,10 @@ pub(crate) fn verify_darwin_publication(file: &File) -> io::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn darwin_publication_path() -> io::Result<std::path::PathBuf> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(path) = std::env::var_os(crate::test_fixture::DARWIN_PUBLICATION_LOCK) {
+        return Ok(path.into());
+    }
     // XDG_RUNTIME_DIR may name the parent of the default runtime. Keep this
     // inode beside the whole runtime tree so neither spelling can purge it.
     Ok(crate::instance::darwin_runtime_base()?.with_file_name("cagents.install-publication.lock"))
@@ -257,12 +262,38 @@ pub fn admit_darwin_inherited_state_access() -> io::Result<crate::instance::Owne
     )
 }
 
-/// Serialize ordinary access to production state with offline publication.
-/// Installed processes also prove they are running the selected executable.
-/// The caller retains admission until it acquires its own state claim.
-#[doc(hidden)]
+/// Check whether `version_root` matches one of the admitted links beneath
+/// `prefix`. Cold starts admit only `current`; authenticated trials and
+/// rollbacks also admit `next` and `previous` while `current` still points to
+/// the prior version.
+#[cfg(any(target_os = "macos", test))]
+fn installed_version_matches(
+    prefix: &Path,
+    version_root: &Path,
+    allow_trial_links: bool,
+) -> io::Result<bool> {
+    let selected = std::fs::canonicalize(prefix.join("current"))?;
+    if selected == version_root {
+        return Ok(true);
+    }
+    if !allow_trial_links {
+        return Ok(false);
+    }
+    for link in ["next", "previous"] {
+        match std::fs::canonicalize(prefix.join(link)) {
+            Ok(target) if target == version_root => return Ok(true),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(target_os = "macos")]
-pub fn admit_darwin_state_access() -> io::Result<Option<crate::instance::OwnedLock>> {
+fn admit_darwin_installed_access(
+    allow_trial_links: bool,
+) -> io::Result<Option<crate::instance::OwnedLock>> {
     let executable = crate::process::current_executable()?;
     let installed = installed_version_root(&executable).is_some()
         || std::env::current_exe().is_ok_and(|path| installed_version_root(&path).is_some());
@@ -277,18 +308,37 @@ pub fn admit_darwin_state_access() -> io::Result<Option<crate::instance::OwnedLo
         return Ok(Some(lock));
     }
     let layout = crate::update::locate(&executable).map_err(io::Error::other)?;
-    let selected = std::fs::canonicalize(layout.prefix.join("current"))?;
     let named = std::fs::metadata(&executable)?;
     let mapped = crate::process::mapped_region_identity(
         std::process::id(),
-        admit_darwin_state_access as *const () as usize as u64,
+        admit_darwin_installed_access as *const () as usize as u64,
     )?;
-    if selected != layout.version_root || (named.dev(), named.ino()) != mapped {
+    if !installed_version_matches(&layout.prefix, &layout.version_root, allow_trial_links)?
+        || (named.dev(), named.ino()) != mapped
+    {
         return Err(io::Error::other(
             "The installed build changed before startup. Open cagents again to start the selected build.",
         ));
     }
     Ok(Some(lock))
+}
+
+/// Serialize ordinary access to production state with offline publication.
+/// Installed processes also prove they are running the selected executable.
+/// The caller retains admission until it acquires its own state claim.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn admit_darwin_state_access() -> io::Result<Option<crate::instance::OwnedLock>> {
+    admit_darwin_installed_access(false)
+}
+
+/// Serialize an authenticated supervised trial or window takeover with offline
+/// publication. Enforces saved-state admission, mapped binary identity, and
+/// that the binary belongs to `current`, `next`, or `previous`.
+#[doc(hidden)]
+#[cfg(target_os = "macos")]
+pub fn admit_darwin_trial_state_access() -> io::Result<Option<crate::instance::OwnedLock>> {
+    admit_darwin_installed_access(true)
 }
 
 #[cfg(target_os = "macos")]
@@ -710,8 +760,13 @@ pub fn select_staged(
             ));
         }
         Err(error) => {
-            return Err(io::Error::other(format!(
-                "cannot inspect retained update recovery ({error}); installation was not changed",
+            return Err(io::Error::other(crate::update::explain_interrupted_update(
+                format!(
+                    "cannot inspect retained update recovery: {error}; installation was not changed"
+                ),
+                crate::upgrade::handoff::Phase::Restoring,
+                &target.join("bin/cagents"),
+                crate::update::Locks::Held,
             )));
         }
     }
@@ -785,7 +840,7 @@ fn selectable_root(prefix: &Path, version_root: &Path) -> io::Result<std::path::
             name.to_string_lossy()
         )));
     }
-    let layout = crate::update::locate(&target.join("bin/cagents-ui")).map_err(|error| {
+    let layout = crate::update::locate(&target.join("bin/cagents")).map_err(|error| {
         io::Error::other(format!(
             "version {} is not a complete installation of this prefix: {error}",
             name.to_string_lossy()
@@ -818,6 +873,26 @@ fn selectable_root(prefix: &Path, version_root: &Path) -> io::Result<std::path::
 /// caller's launch fence; manual filesystem writes outside it are not serialized.
 fn exchange_current(prefix: &Path, link: &Path, expected: &Path) -> io::Result<()> {
     CurrentExchange::prepare(prefix, link, expected)?.commit()
+}
+
+/// Locks the installation at `prefix` for moving its `current` link to the
+/// version in `root`, which has not run, and removes the links that only suit
+/// the version it leaves.
+pub(crate) fn leave_current(prefix: &Path, root: &Path) -> io::Result<crate::install::Lock> {
+    // Whoever holds the lock does for a moment only. Giving up here can leave
+    // a failed version selected, with nothing running.
+    const PATIENCE: Duration = Duration::from_secs(15);
+    let install = crate::install::Install::at(prefix).map_err(io::Error::other)?;
+    let lock = install.lock_within(PATIENCE).map_err(io::Error::other)?;
+    // Until now the service could delete a version that no link names.
+    if !std::fs::symlink_metadata(root).is_ok_and(|root| root.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{} is no longer installed", root.display()),
+        ));
+    }
+    install.leave_current(&lock).map_err(io::Error::other)?;
+    Ok(lock)
 }
 
 /// Allocates the replacement pointer while the source is still available.
@@ -895,6 +970,13 @@ impl CurrentExchange {
                 "prepared installation pointer changed independently",
             ));
         }
+        if std::fs::read_link(&self.current)? != self.expected {
+            return Err(io::Error::other(
+                "current installation changed independently",
+            ));
+        }
+        let prefix = self.current.parent().unwrap();
+        let _lock = leave_current(prefix, &prefix.join(&self.link))?;
         self.swap(&self.current).map_err(|error| {
             io::Error::new(
                 error.kind(),
@@ -1171,6 +1253,32 @@ pub(crate) fn has_staged_owner_marker(version_root: &Path) -> bool {
     !matches!(read_staged_owner(version_root), Ok(None))
 }
 
+/// Removes the deferred-owner routing marker once `version_root` itself is
+/// selected and serving. Leaving it behind makes [`staged_owner_bin`] reject
+/// CLI calls during a later update's trial minute while `current` still names
+/// this tree, and keeps [`waits_for_older_windows`] true.
+pub fn retire_staged_owner(version_root: &Path) -> io::Result<()> {
+    match std::fs::remove_file(version_root.join(STAGED_OWNER)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the version in `version_root` was staged while windows of another
+/// one were open that it can't share a daemon with. Those start their own
+/// until they close. A marker that can't be read counts as one that says so.
+pub(crate) fn waits_for_older_windows(version_root: &Path) -> bool {
+    !matches!(
+        read_staged_owner(version_root),
+        Ok(None
+            | Some(StagedOwner {
+                daemon_compatible: true,
+                ..
+            }))
+    )
+}
+
 fn read_staged_owner(version_root: &Path) -> io::Result<Option<StagedOwner>> {
     use std::os::unix::fs::OpenOptionsExt;
     let marker = version_root.join(STAGED_OWNER);
@@ -1413,8 +1521,8 @@ fn running_owner_bin(prefix: &Path, executable: &Path) -> io::Result<std::path::
     if executable.file_name().is_none_or(|name| name != "cagentsd")
         || bin.file_name().is_none_or(|name| name != "bin")
         || version.parent() != Some(prefix.join("versions").as_path())
+        // A computer without a screen may have no `cagents-ui`.
         || !bin.join("cagents").is_file()
-        || !bin.join("cagents-ui").is_file()
     {
         return Err(io::Error::other(
             "the running background service belongs to another installation; update from its own installation",
@@ -1475,7 +1583,7 @@ fn execute(command: &mut Command) -> io::Result<()> {
     }
 }
 
-#[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1778,13 +1886,41 @@ IFS= read -r released <&3
     fn selection_replaces_only_the_current_link_it_inspected() {
         let root = tempfile::tempdir().unwrap();
         let prefix = root.path();
+        std::fs::create_dir(prefix.join("versions")).unwrap();
+        std::fs::write(
+            prefix.join(".cagents-install-root"),
+            "cagents install root\n",
+        )
+        .unwrap();
         let current = prefix.join("current");
-        std::os::unix::fs::symlink("versions/old", &current).unwrap();
-        exchange_current(prefix, Path::new("versions/new"), Path::new("versions/old")).unwrap();
+        for (link, version) in [
+            ("current", "old"),
+            ("previous", "older"),
+            ("next", "waiting"),
+        ] {
+            let version = Path::new("versions").join(version);
+            std::os::unix::fs::symlink(version, prefix.join(link)).unwrap();
+        }
+        // The service may delete a version nothing names while it is checked.
+        let select =
+            || exchange_current(prefix, Path::new("versions/new"), Path::new("versions/old"));
+        assert_eq!(select().unwrap_err().kind(), io::ErrorKind::NotFound);
+        for (link, version) in [("current", "versions/old"), ("next", "versions/waiting")] {
+            assert_eq!(
+                std::fs::read_link(prefix.join(link)).unwrap(),
+                Path::new(version)
+            );
+        }
+        std::fs::create_dir(prefix.join("versions/new")).unwrap();
+        select().unwrap();
         assert_eq!(
             std::fs::read_link(&current).unwrap(),
             Path::new("versions/new")
         );
+        // They were for the version that was left.
+        for link in ["previous", "next"] {
+            assert!(std::fs::symlink_metadata(prefix.join(link)).is_err());
+        }
         // A link changed before the exchange is restored. Supported writers
         // cannot race the exchange while the caller holds the launch fence.
         let error = exchange_current(
@@ -1801,11 +1937,11 @@ IFS= read -r released <&3
             std::fs::read_link(&current).unwrap(),
             Path::new("versions/new")
         );
-        let entries: Vec<_> = std::fs::read_dir(prefix)
+        let links = std::fs::read_dir(prefix)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-        assert_eq!(entries, ["current"], "no temporary link may remain");
+            .filter(|entry| entry.as_ref().unwrap().file_type().unwrap().is_symlink())
+            .count();
+        assert_eq!(links, 1, "no temporary link may remain");
     }
 
     #[test]
@@ -1842,6 +1978,29 @@ IFS= read -r released <&3
             crate::update::locate(&bin.join("cagents")),
             Err(crate::update::UpdateError::UnsupportedInstallation)
         ));
+    }
+
+    #[test]
+    fn retiring_a_staged_owner_clears_waiting_for_older_windows() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("versions/0.2.20");
+        std::fs::create_dir_all(&version).unwrap();
+        let marker = version.join(STAGED_OWNER);
+        std::fs::write(
+            &marker,
+            r#"{"version":1,"owner_version":"0.2.19","daemon_compatible":false,"candidate_protocol":332}"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(waits_for_older_windows(&version));
+        retire_staged_owner(&version).unwrap();
+        assert!(!marker.exists());
+        assert!(!waits_for_older_windows(&version));
+        // Idempotent once the marker is gone.
+        retire_staged_owner(&version).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -2019,5 +2178,31 @@ IFS= read -r released <&3
         );
         let unrelated = tempfile::tempdir().unwrap();
         assert!(running_owner_bin(unrelated.path(), &staged.join("cagentsd")).is_err());
+    }
+
+    #[test]
+    fn installed_version_matches_admits_trial_links_only_when_allowed() {
+        let temporary = tempfile::tempdir().unwrap();
+        let prefix = std::fs::canonicalize(temporary.path()).unwrap();
+        let current = prefix.join("versions/0.2.20");
+        let next = prefix.join("versions/0.2.21-deadbeef");
+        let previous = prefix.join("versions/0.2.19");
+        let unselected = prefix.join("versions/0.2.18");
+        for root in [&current, &next, &previous, &unselected] {
+            std::fs::create_dir_all(root).unwrap();
+        }
+        std::os::unix::fs::symlink("versions/0.2.20", prefix.join("current")).unwrap();
+        std::os::unix::fs::symlink("versions/0.2.21-deadbeef", prefix.join("next")).unwrap();
+        std::os::unix::fs::symlink("versions/0.2.19", prefix.join("previous")).unwrap();
+
+        assert!(installed_version_matches(&prefix, &current, false).unwrap());
+        assert!(!installed_version_matches(&prefix, &next, false).unwrap());
+        assert!(!installed_version_matches(&prefix, &previous, false).unwrap());
+        assert!(!installed_version_matches(&prefix, &unselected, false).unwrap());
+
+        assert!(installed_version_matches(&prefix, &current, true).unwrap());
+        assert!(installed_version_matches(&prefix, &next, true).unwrap());
+        assert!(installed_version_matches(&prefix, &previous, true).unwrap());
+        assert!(!installed_version_matches(&prefix, &unselected, true).unwrap());
     }
 }

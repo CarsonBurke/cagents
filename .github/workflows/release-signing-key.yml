@@ -2,13 +2,22 @@ name: Release signing key
 
 # Makes the Actions release signing key once, inside this run, and stores it
 # as the release environment's secret: no person or agent ever holds the
-# private half. GITHUB_TOKEN cannot write secrets, so the run uses a short-lived
+# private half. With status-keygen, it does so with the key for update statuses
+# and the update-status environment. GITHUB_TOKEN cannot write secrets, so the run uses a short-lived
 # token given for this purpose as the release-keygen environment's secret
 # RELEASE_KEYGEN_TOKEN, and deletes that secret however it ends. It refuses to
 # replace an existing key.
-# See docs/releasing.md#signing-in-github-actions.
+# See docs/releasing.md#signing-in-github-actions and #the-update-status.
 on:
   workflow_dispatch:
+    inputs:
+      command:
+        description: The key for releases (keygen), or the one for update statuses (status-keygen)
+        type: choice
+        options:
+          - keygen
+          - status-keygen
+        default: keygen
 
 permissions:
   contents: read
@@ -33,4 +42,5 @@ jobs:
       - name: Generate the key and store it as a secret
         env:
           GH_TOKEN: ${{ secrets.RELEASE_KEYGEN_TOKEN }}
-        run: scripts/release-actions keygen
+          COMMAND: ${{ inputs.command }}
+        run: scripts/release-actions "$COMMAND"

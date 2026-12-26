@@ -9,15 +9,18 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Registry, commands::require_command_revision, repository_key};
+use super::{Registry, commands::require_command_revision, records::readable, repository_key};
 use crate::{
-    agent_execution::{AcceptanceError, Accepted, Origin, State, permission::StatedCeiling},
+    agent_execution::{
+        AcceptanceError, Accepted, Origin, State, agent_label, permission::StatedCeiling,
+    },
     commands::{
         CommandRun, HistoryCursor, MAX_PAGE, RoutingDecision, Run, RunError, RunOutcome,
         RunRequest, RunSummary, Session, Subject, SubjectKind,
     },
     github_identity::GitHubRepoKey,
     model::RunId,
+    workspace_model::request_title,
 };
 
 /// The daemon owns these submission keys. The command receipt retains the
@@ -62,6 +65,80 @@ struct Record {
     session: Session,
     routing: Option<RoutingDecision>,
     existing_ceilings: Vec<StatedCeiling>,
+}
+
+/// The schema that first recorded command runs.
+const COMMAND_RUNS_SCHEMA: u32 = 46;
+
+/// A SQL expression for what an agent's first run `r` was of, read by
+/// [`run_title`]: null when no saved command started it. A daemon's record
+/// from before there were command runs has none.
+pub(super) fn run_title_column(version: u32) -> &'static str {
+    if version < COMMAND_RUNS_SCHEMA {
+        return "NULL";
+    }
+    "(SELECT json_object('name', json_extract(v.summary, '$.name'),
+                         'subject', json_extract(c.record, '$.subject'),
+                         'input', json_extract(c.record, '$.input'))
+        FROM command_runs c
+        JOIN command_revisions v ON v.command = c.command AND v.revision = c.revision
+       WHERE c.run = r.id)"
+}
+
+/// What an agent started by a saved command is called, from what
+/// [`run_title_column`] read. One that can't be read goes by its task, as
+/// any agent does, rather than leaving every agent without a name.
+pub(super) fn run_title(read: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Ran {
+        name: String,
+        subject: Option<Subject>,
+        input: Option<String>,
+    }
+    let ran: Ran = serde_json::from_str(read).ok()?;
+    Some(title(&ran.name, ran.subject.as_ref(), ran.input.as_deref()))
+}
+
+/// The command's name, as it was when the run began, with the pull request or
+/// issue it runs on and what was typed for it. The prompt made from those
+/// opens the same way in every run.
+fn title(name: &str, subject: Option<&Subject>, input: Option<&str>) -> String {
+    let Some(subject) = subject else {
+        return agent_label(name, input);
+    };
+    let kind = match subject.kind {
+        SubjectKind::PullRequest => "PR",
+        SubjectKind::Issue => "Issue",
+    };
+    let on = format!("{} · {kind} #{}", agent_label(name, None), subject.number);
+    match input.and_then(request_title) {
+        Some(input) => format!("{on} · {input}"),
+        None => on,
+    }
+}
+
+/// [`title`] of a run about to be accepted, to name what is made for it.
+pub(super) fn title_in(tx: &Transaction<'_>, prepared: &Prepared<'_>) -> Result<String, RunError> {
+    let name: String = tx
+        .prepare_cached(
+            "SELECT json_extract(summary, '$.name') FROM command_revisions
+             WHERE command = ?1 AND revision = ?2",
+        )
+        .and_then(|mut query| {
+            query.query_row(
+                params![
+                    prepared.request.command.to_string(),
+                    prepared.request.revision
+                ],
+                |row| row.get(0),
+            )
+        })
+        .map_err(unavailable)?;
+    Ok(title(
+        &name,
+        prepared.subject,
+        prepared.request.input.as_deref(),
+    ))
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
@@ -206,27 +283,29 @@ impl Registry {
             "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
              FROM command_runs c JOIN agent_runs r ON r.id = c.run
              WHERE c.command = ?1 AND c.origin = ?2 AND (c.accepted_ms, c.run) < (?3, ?4)
-             ORDER BY c.accepted_ms DESC, c.run DESC LIMIT ?5"
+             ORDER BY c.accepted_ms DESC, c.run DESC"
         } else {
             "SELECT r.id, r.agent, r.state, c.origin, c.accepted_ms, c.record
              FROM command_runs c JOIN agent_runs r ON r.id = c.run
              WHERE c.command = ?1 AND (c.accepted_ms, c.run) < (?3, ?4)
-             ORDER BY c.accepted_ms DESC, c.run DESC LIMIT ?5"
+             ORDER BY c.accepted_ms DESC, c.run DESC"
         };
         let mut query = self.db.prepare_cached(query).map_err(unavailable)?;
         let rows = query
             .query_map(
-                params![
-                    command.to_string(),
-                    owner,
-                    before_ms,
-                    before_run,
-                    (limit as usize).clamp(1, MAX_PAGE)
-                ],
+                params![command.to_string(), owner, before_ms, before_run],
                 summary_row,
             )
             .map_err(unavailable)?;
-        rows.map(|row| row.map_err(unavailable)?.decode()).collect()
+        rows.filter_map(|row| match row {
+            Ok(row) => {
+                let run = row.id.clone();
+                readable("command_runs", &run, row.decode()).map(Ok)
+            }
+            Err(error) => Some(Err(unavailable(error))),
+        })
+        .take((limit as usize).clamp(1, MAX_PAGE))
+        .collect()
     }
 }
 

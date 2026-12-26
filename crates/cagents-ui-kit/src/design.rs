@@ -227,7 +227,8 @@ pub const STEPPER_LABEL_WIDTH: f32 = GRID_UNIT * 12.0;
 /// container's component colour laid over the window's background; in light
 /// themes, a crisp lifted near-white tinted gently by the theme's canvas so
 /// floating popovers and menus always read as elevated *above* the page rather
-/// than dropping darker than it.
+/// than dropping darker than it. Always opaque, even under a theme whose own
+/// background is translucent, so nothing beneath shows through its text.
 pub fn floating_fill(theme: &Theme) -> Color {
     let bottom: Color = theme.cosmic().background(false).base.into();
     if !theme.cosmic().is_dark {
@@ -236,7 +237,7 @@ pub fn floating_fill(theme: &Theme) -> Color {
     let top: Color = theme.current_container().component.base.into();
     let alpha = top.a + bottom.a * (1.0 - top.a);
     if alpha <= f32::EPSILON {
-        return bottom;
+        return Color { a: 1.0, ..bottom };
     }
     let mix_channel = |top_channel: f32, bottom_channel: f32| {
         (top_channel * top.a + bottom_channel * bottom.a * (1.0 - top.a)) / alpha
@@ -245,7 +246,7 @@ pub fn floating_fill(theme: &Theme) -> Color {
         r: mix_channel(top.r, bottom.r),
         g: mix_channel(top.g, bottom.g),
         b: mix_channel(top.b, bottom.b),
-        a: alpha,
+        a: 1.0,
     }
 }
 
@@ -419,14 +420,4 @@ pub fn window_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message>
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::vertical()
-}
-
-/// The mark of a pane that needs the person: a translucent stroke in the
-/// attention tone fading inward, kept clear of the pane's trailing rule
-/// when `trailing_rule` says it has one.
-pub fn attention_frame<'a, Message: 'a>(
-    active: bool,
-    trailing_rule: bool,
-) -> cosmic::Element<'a, Message> {
-    crate::separator::attention_frame(active, trailing_rule, warning_color)
 }

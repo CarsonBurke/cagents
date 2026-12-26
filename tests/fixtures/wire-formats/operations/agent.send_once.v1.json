@@ -1,0 +1,1085 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::SendOnce"
+  },
+  "server": {
+    "Container": "cagents::agent_execution::mailbox::Handed"
+  },
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::account::UsageStatus": {
+      "Enum": [
+        [
+          "Ok",
+          "Unit"
+        ],
+        [
+          "Warning",
+          "Unit"
+        ],
+        [
+          "Limited",
+          "Unit"
+        ],
+        [
+          "NeedsLogin",
+          "Unit"
+        ],
+        [
+          "Unavailable",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::account::UsageWindow": {
+      "Struct": [
+        [
+          "key",
+          "Str"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::account::WindowKind"
+          }
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "used",
+          "F32"
+        ],
+        [
+          "resets_at",
+          {
+            "Option": "I64"
+          }
+        ],
+        [
+          "span_secs",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "binding",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::account::WindowKind": {
+      "Enum": [
+        [
+          "Session",
+          "Unit"
+        ],
+        [
+          "Weekly",
+          "Unit"
+        ],
+        [
+          "Scoped",
+          "Unit"
+        ],
+        [
+          "Other",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::account::info::RemainingWindow": {
+      "Struct": [
+        [
+          "window",
+          {
+            "Container": "cagents::account::UsageWindow"
+          }
+        ],
+        [
+          "remaining_fraction",
+          "F32"
+        ],
+        [
+          "reset_elapsed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::agent::ActivityState": {
+      "Enum": [
+        [
+          "Unknown",
+          "Unit"
+        ],
+        [
+          "Idle",
+          "Unit"
+        ],
+        [
+          "Working",
+          "Unit"
+        ],
+        [
+          "Waiting",
+          "Unit"
+        ],
+        [
+          "Approval",
+          "Unit"
+        ],
+        [
+          "Question",
+          "Unit"
+        ],
+        [
+          "Plan",
+          "Unit"
+        ],
+        [
+          "Background",
+          "Unit"
+        ],
+        [
+          "LeftRunning",
+          "Unit"
+        ],
+        [
+          "Scheduled",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent::background::Background": {
+      "Struct": [
+        [
+          "tasks",
+          {
+            "Container": "cagents::agent::background::Tasks"
+          }
+        ],
+        [
+          "subagents",
+          "U32"
+        ],
+        [
+          "wakes_at",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::agent::background::Task": {
+      "Struct": [
+        [
+          "item",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "label",
+          "Str"
+        ],
+        [
+          "command",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::agent::background::Tasks": {
+      "Struct": [
+        [
+          "listed",
+          {
+            "Seq": {
+              "Container": "cagents::agent::background::Task"
+            }
+          }
+        ],
+        [
+          "more",
+          "U32"
+        ]
+      ]
+    },
+    "cagents::agent_execution::Start": {
+      "Enum": [
+        [
+          "Sent",
+          {
+            "Struct": [
+              [
+                "resumed",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Queued",
+          {
+            "Struct": [
+              [
+                "behind",
+                {
+                  "Option": "Bytes"
+                }
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::State": {
+      "Enum": [
+        [
+          "Accepted",
+          "Unit"
+        ],
+        [
+          "Running",
+          "Unit"
+        ],
+        [
+          "Waiting",
+          "Unit"
+        ],
+        [
+          "Succeeded",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "Cancelled",
+          "Unit"
+        ],
+        [
+          "Interrupted",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::ContextUsage": {
+      "Struct": [
+        [
+          "tokens",
+          "U64"
+        ],
+        [
+          "budget",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::Delegation": {
+      "Struct": [
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "owner",
+          {
+            "Container": "cagents::agent_execution::directory::Owner"
+          }
+        ],
+        [
+          "run",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "run_state",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::State"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::Entry": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "surface",
+          {
+            "Container": "cagents::agent_execution::directory::Surface"
+          }
+        ],
+        [
+          "provider",
+          {
+            "Option": {
+              "Container": "cagents::agent::Provider"
+            }
+          }
+        ],
+        [
+          "title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "channel",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "view_scope",
+          {
+            "Option": {
+              "Container": "cagents::workspace_model::views::Scope"
+            }
+          }
+        ],
+        [
+          "channel_repository",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::agent::ActivityState"
+          }
+        ],
+        [
+          "directory",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "worktree",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "project",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "project_name",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "delegation",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::directory::Delegation"
+            }
+          }
+        ],
+        [
+          "relation",
+          {
+            "Container": "cagents::agent_execution::directory::Relation"
+          }
+        ],
+        [
+          "lineage",
+          "Bytes"
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::Member": {
+      "Struct": [
+        [
+          "session",
+          {
+            "Container": "cagents::agent_execution::directory::Entry"
+          }
+        ],
+        [
+          "exited",
+          "Bool"
+        ],
+        [
+          "failure",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "active_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "limit",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::directory::UsageLimit"
+            }
+          }
+        ],
+        [
+          "account",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::directory::SessionAccount"
+            }
+          }
+        ],
+        [
+          "cache",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::directory::PromptCache"
+            }
+          }
+        ],
+        [
+          "context",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::directory::ContextUsage"
+            }
+          }
+        ],
+        [
+          "request",
+          {
+            "Option": {
+              "Container": "cagents::chat::request_summary::RequestSummary"
+            }
+          }
+        ],
+        [
+          "background",
+          {
+            "Option": {
+              "Container": "cagents::agent::background::Background"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::Owner": {
+      "Enum": [
+        [
+          "User",
+          "Unit"
+        ],
+        [
+          "Session",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Automation",
+          {
+            "Newtype": "Bytes"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::PromptCache": {
+      "Struct": [
+        [
+          "requested_at",
+          "U64"
+        ],
+        [
+          "ttl_ms",
+          "U64"
+        ],
+        [
+          "basis",
+          {
+            "Container": "cagents::agent_execution::directory::TtlBasis"
+          }
+        ],
+        [
+          "context_tokens",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::Relation": {
+      "Enum": [
+        [
+          "Myself",
+          "Unit"
+        ],
+        [
+          "Parent",
+          "Unit"
+        ],
+        [
+          "Child",
+          "Unit"
+        ],
+        [
+          "Peer",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::SessionAccount": {
+      "Struct": [
+        [
+          "id",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "label",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "status",
+          {
+            "Option": {
+              "Container": "cagents::account::UsageStatus"
+            }
+          }
+        ],
+        [
+          "remaining",
+          {
+            "Seq": {
+              "Container": "cagents::account::info::RemainingWindow"
+            }
+          }
+        ],
+        [
+          "stale",
+          "Bool"
+        ],
+        [
+          "observed_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "ordinary_usage_allowed",
+          {
+            "Option": "Bool"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::Surface": {
+      "Enum": [
+        [
+          "Chat",
+          "Unit"
+        ],
+        [
+          "Terminal",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::TtlBasis": {
+      "Enum": [
+        [
+          "Assumed",
+          "Unit"
+        ],
+        [
+          "Observed",
+          "Unit"
+        ],
+        [
+          "Reported",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::directory::UsageLimit": {
+      "Struct": [
+        [
+          "summary",
+          "Str"
+        ],
+        [
+          "reset",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "resets_at",
+          {
+            "Option": "I64"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Delivery": {
+      "Struct": [
+        [
+          "sent",
+          {
+            "Container": "cagents::agent_execution::mailbox::Sent"
+          }
+        ],
+        [
+          "recipient",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::directory::Member"
+            }
+          }
+        ],
+        [
+          "taken",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::mailbox::Taken"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Handed": {
+      "Struct": [
+        [
+          "delivery",
+          {
+            "Container": "cagents::agent_execution::mailbox::Delivery"
+          }
+        ],
+        [
+          "agent",
+          {
+            "Option": {
+              "Container": "cagents::agent_execution::mailbox::Handoff"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Handoff": {
+      "Enum": [
+        [
+          "Run",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "run",
+                "Bytes"
+              ],
+              [
+                "start",
+                {
+                  "Container": "cagents::agent_execution::Start"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Waiting",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "behind",
+                {
+                  "Option": "Bytes"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Held",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Behind",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "NoSlot",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Ended",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "run",
+                "Bytes"
+              ],
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Unknown",
+          {
+            "Struct": [
+              [
+                "agent",
+                "Bytes"
+              ],
+              [
+                "run",
+                "Bytes"
+              ],
+              [
+                "reason",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Message": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "from",
+          {
+            "Container": "cagents::agent_execution::mailbox::Party"
+          }
+        ],
+        [
+          "to",
+          {
+            "Container": "cagents::agent_execution::mailbox::Party"
+          }
+        ],
+        [
+          "reply_to",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "body",
+          "Str"
+        ],
+        [
+          "wait_until_ms",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::agent_execution::mailbox::State"
+          }
+        ],
+        [
+          "created_ms",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Outgoing": {
+      "Struct": [
+        [
+          "to",
+          {
+            "Container": "cagents::agent_execution::mailbox::To"
+          }
+        ],
+        [
+          "body",
+          "Str"
+        ],
+        [
+          "wait_ms",
+          {
+            "Option": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Party": {
+      "Struct": [
+        [
+          "lineage",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "session",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "title",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Reach": {
+      "Enum": [
+        [
+          "Conversation",
+          "Unit"
+        ],
+        [
+          "Inbox",
+          "Unit"
+        ],
+        [
+          "Offline",
+          "Unit"
+        ],
+        [
+          "Hooked",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Sent": {
+      "Struct": [
+        [
+          "message",
+          {
+            "Container": "cagents::agent_execution::mailbox::Message"
+          }
+        ],
+        [
+          "reach",
+          {
+            "Container": "cagents::agent_execution::mailbox::Reach"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::State": {
+      "Enum": [
+        [
+          "Pending",
+          "Unit"
+        ],
+        [
+          "Delivered",
+          "Unit"
+        ],
+        [
+          "Read",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::Taken": {
+      "Enum": [
+        [
+          "Steered",
+          "Unit"
+        ],
+        [
+          "Prompted",
+          "Unit"
+        ],
+        [
+          "NextStep",
+          "Unit"
+        ],
+        [
+          "Unconfirmed",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::mailbox::To": {
+      "Enum": [
+        [
+          "Session",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Parent",
+          "Unit"
+        ],
+        [
+          "Sender",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::RequestKind": {
+      "Enum": [
+        [
+          "Approval",
+          "Unit"
+        ],
+        [
+          "Question",
+          "Unit"
+        ],
+        [
+          "Consent",
+          "Unit"
+        ],
+        [
+          "Plan",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::request_summary::RequestSummary": {
+      "Struct": [
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::RequestKind"
+          }
+        ],
+        [
+          "summary",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::SendOnce": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "outgoing",
+          {
+            "Container": "cagents::agent_execution::mailbox::Outgoing"
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::views::Scope": {
+      "Enum": [
+        [
+          "Channel",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Worktree",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

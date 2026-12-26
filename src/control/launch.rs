@@ -95,9 +95,23 @@ fn remote_ui_launch_timeout() -> Duration {
 }
 
 /// Whether `command` starts a window on a device, which every launch of one
-/// names with `--device`.
+/// names with `--device`. The name `local` is this computer.
 fn opens_device_window(command: &Command) -> bool {
-    command.get_args().any(|argument| argument == "--device")
+    command
+        .get_args()
+        .skip_while(|argument| *argument != "--device")
+        .nth(1)
+        .is_some_and(|device| device != "local")
+}
+
+/// Whether the window `command` opens starts the background service if none
+/// runs. One on a device never does, nor one an update opens again.
+fn may_start_daemon(command: &Command) -> bool {
+    !crate::device::is_remote()
+        && !opens_device_window(command)
+        && !command
+            .get_args()
+            .any(|argument| argument == instance::RESTORE_EXISTING_ONLY_ARGUMENT)
 }
 
 /// The development runner's foreground UI writes to this file. Its other
@@ -139,8 +153,18 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
     // budget is not stored on the client, whose repository filesystem is gated.
     // What the child opens decides, not what this process selected: a device
     // window opened from this computer reaches its device all the same.
-    let timeout = ui_launch_timeout(opens_device_window(command))?;
+    let mut timeout = ui_launch_timeout(opens_device_window(command))?;
+    // It says itself why the service didn't start, unless it is ended first.
+    if may_start_daemon(command) {
+        timeout =
+            timeout.max(crate::terminal::LAUNCHED_DAEMON_TIMEOUT + UI_LAUNCH_HANDSHAKE_TIMEOUT);
+    }
+    // The window finishes that first, and says so.
+    if crate::update::package_upgrade_waits() {
+        timeout += crate::update::PACKAGE_UPGRADE_LIMIT;
+    }
     command
+        .env_remove(instance::UI_LAUNCH_FROM_APP_ENV)
         .env(UI_LAUNCH_HANDSHAKE_ENV, "1")
         .env(instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV, "1")
         .env(UI_LAUNCH_PANE_NOTES_ENV, "1")
@@ -185,6 +209,38 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
         }
     }
     result
+}
+
+/// The window program `program`, to run beside this process and outlive it.
+#[cfg(feature = "ui")]
+pub(crate) fn window_program(program: &crate::window_words::Program) -> Command {
+    let mut command = Command::new(&program.program);
+    command.args(&program.arguments);
+    crate::install_guard::sanitize_child_environment(&mut command);
+    for name in [
+        instance::UI_LAUNCH_FROM_APP_ENV,
+        UI_LAUNCH_HANDSHAKE_ENV,
+        instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV,
+        UI_LAUNCH_PANE_NOTES_ENV,
+        UI_LAUNCH_DEVICE_FAILURE_ENV,
+        // Whoever opened this process's window allowed that one to come up.
+        "XDG_ACTIVATION_TOKEN",
+        "DESKTOP_STARTUP_ID",
+    ] {
+        command.env_remove(name);
+    }
+    let stderr = ui_launch_stderr(&command);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .process_group(0);
+    // SAFETY: the hook performs only the close_range syscall before exec.
+    unsafe {
+        command.pre_exec(crate::daemon::seal_inherited_descriptors);
+    }
+    crate::descriptor_limit::inherit(&mut command);
+    command
 }
 
 pub(crate) fn ui_launch_timeout(device_window: bool) -> io::Result<Duration> {
@@ -296,7 +352,7 @@ fn missing_libraries_message(missing: &[String]) -> String {
 /// Shows why no window opened to someone who used the application menu, where
 /// nothing printed is seen. The window itself can't: it never ran.
 #[cfg(target_os = "linux")]
-fn tell_desktop(message: &str) {
+pub fn tell_desktop(message: &str) {
     use std::io::IsTerminal as _;
     if io::stderr().is_terminal()
         || ["WAYLAND_DISPLAY", "DISPLAY"]
@@ -796,5 +852,14 @@ mod tests {
         let mut local = Command::new("cagents-ui");
         local.args(["--new-window", "--window", "device-build-host"]);
         assert!(!opens_device_window(&local));
+        let mut chosen = Command::new("cagents-ui");
+        chosen.args(["--device", "local", "--window", "work"]);
+        assert!(!opens_device_window(&chosen));
+        assert!(may_start_daemon(&local));
+        assert!(may_start_daemon(&chosen));
+        assert!(!may_start_daemon(&window));
+        // An update that opens windows again goes back if they don't come up.
+        local.arg(instance::RESTORE_EXISTING_ONLY_ARGUMENT);
+        assert!(!may_start_daemon(&local));
     }
 }

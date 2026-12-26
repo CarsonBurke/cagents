@@ -148,7 +148,7 @@ impl Cagents {
 
     /// Owes every live pane a read once when the notification stream binds a
     /// host after an outage or disconnect, and replaces the Work board watch if
-    /// it was disconnected or bound to an earlier daemon incarnation.
+    /// it was disconnected or bound to an earlier run of the daemon.
     pub(super) fn live_panes_host_bound(&mut self) -> Task<Message> {
         let recovered = self.live_panes.take_host_bound_recovery();
         if self.work_board_watched() {
@@ -265,7 +265,7 @@ pub(super) mod tests {
         for health_first in [true, false] {
             let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
             // Initial bind on startup does not owe a read.
-            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
+            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1").into())));
             assert!(!reading(&app));
             assert!(!app.candidates_ui.list_owed());
 
@@ -276,13 +276,13 @@ pub(super) mod tests {
 
             // A repeated HostBound without an intervening disconnect must not
             // defeat backoff.
-            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
+            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1").into())));
             assert!(!reading(&app));
             assert!(!app.candidates_ui.list_owed());
 
             // Standalone notification watch drop -> first HostBound owes once.
             drop(app.update_notifications(notification_ui::Action::HostDisconnected));
-            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h2"))));
+            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h2").into())));
             assert!(reading(&app), "rebind catches Candidates up");
             assert!(
                 !app.candidates_ui.list_owed(),
@@ -305,9 +305,17 @@ pub(super) mod tests {
                 )));
                 assert!(reading(&app));
                 assert!(!app.candidates_ui.list_owed());
-                drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3"))));
+                drop(
+                    app.update_notifications(notification_ui::Action::HostBound(
+                        proof("h3").into(),
+                    )),
+                );
             } else {
-                drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3"))));
+                drop(
+                    app.update_notifications(notification_ui::Action::HostBound(
+                        proof("h3").into(),
+                    )),
+                );
                 assert!(reading(&app));
                 assert!(!app.candidates_ui.list_owed());
                 drop(app.update(Message::DaemonHealth(
@@ -328,7 +336,7 @@ pub(super) mod tests {
             // recovery (including when HostBound preceded Responsive) must
             // still trigger a catch-up read rather than being swallowed.
             drop(app.update_notifications(notification_ui::Action::HostDisconnected));
-            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h4"))));
+            drop(app.update_notifications(notification_ui::Action::HostBound(proof("h4").into())));
             assert!(
                 reading(&app),
                 "fresh disconnect/rebind after recovery must still catch Candidates up (health_first={health_first})"
@@ -339,7 +347,7 @@ pub(super) mod tests {
         // Lagged HostDisconnected arriving AFTER DaemonHealth(Responsive)
         // must also not queue a duplicate read on the subsequent HostBound.
         let (mut app, _card) = open_work_on(crate::work_ui::Layout::Candidates);
-        drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1"))));
+        drop(app.update_notifications(notification_ui::Action::HostBound(proof("h1").into())));
         drop(app.candidates_shown());
         answer(&mut app, Ok(()));
         drop(app.update(Message::DaemonHealth(
@@ -353,7 +361,7 @@ pub(super) mod tests {
         assert!(reading(&app));
         assert!(!app.candidates_ui.list_owed());
         drop(app.update_notifications(notification_ui::Action::HostDisconnected));
-        drop(app.update_notifications(notification_ui::Action::HostBound(proof("h2"))));
+        drop(app.update_notifications(notification_ui::Action::HostBound(proof("h2").into())));
         assert!(
             !app.candidates_ui.list_owed(),
             "lagged disconnect/rebind for the same outage must not queue a duplicate read"
@@ -378,7 +386,7 @@ pub(super) mod tests {
         app.live_panes
             .age(LAGGED_DISCONNECT_WINDOW + Duration::from_secs(1));
         drop(app.update_notifications(notification_ui::Action::HostDisconnected));
-        drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3"))));
+        drop(app.update_notifications(notification_ui::Action::HostBound(proof("h3").into())));
         assert!(
             reading(&app),
             "later disconnect after absorption window must catch Candidates up"

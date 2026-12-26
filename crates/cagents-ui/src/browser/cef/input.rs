@@ -128,6 +128,38 @@ pub(super) fn request(pane: PaneId, input: BrowserInput) -> Option<Request> {
     })
 }
 
+/// Whether `request` puts text in the page's focused field or erases some.
+/// Enter alone does neither worth keeping: it sends a search as often as it
+/// starts a line, and a line's own text counts.
+pub(super) fn edits_field(request: &Request) -> bool {
+    match request {
+        Request::Key {
+            pressed: true,
+            key,
+            modifiers,
+            ..
+        } => {
+            let shortcut = modifiers.control || modifiers.alt || modifiers.meta;
+            matches!(key.as_str(), "Backspace" | "Delete") || (!shortcut && types_text(key))
+        }
+        Request::Ime {
+            ime: wire::Ime::Commit { text },
+            ..
+        } => !text.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `key` is the text it types rather than a key's name, as the host
+/// tells them apart.
+fn types_text(key: &str) -> bool {
+    key == "Space"
+        || key.chars().count() == 1
+        || key
+            .chars()
+            .any(|character| !character.is_ascii_alphanumeric())
+}
+
 fn mouse_button(button: BrowserMouseButton) -> Option<wire::MouseButton> {
     Some(match button {
         BrowserMouseButton::Left => wire::MouseButton::Left,
@@ -231,6 +263,50 @@ mod tests {
         assert!(pressed);
         assert_eq!((key.as_str(), code.as_str()), ("a", "KeyA"));
         assert!(modifiers.control && !modifiers.shift);
+    }
+
+    #[test]
+    fn only_keys_that_change_a_field_s_text_edit_it() {
+        let edits = |key: &str, modifiers: BrowserModifiers, state| {
+            let request = request(
+                PANE,
+                BrowserInput::Key {
+                    state,
+                    key: key.into(),
+                    physical_key: Physical::Code(Code::KeyA),
+                    location: BrowserKeyLocation::Standard,
+                    modifiers,
+                    repeat: false,
+                    composing: false,
+                },
+            );
+            edits_field(&request.unwrap())
+        };
+        let plain = BrowserModifiers::default();
+        let control = BrowserModifiers {
+            control: true,
+            ..plain
+        };
+        let alt = BrowserModifiers { alt: true, ..plain };
+        for key in ["a", "é", "?", " ", "Space", "Backspace", "Delete"] {
+            assert!(edits(key, plain, ButtonState::Pressed), "{key}");
+            assert!(!edits(key, plain, ButtonState::Released), "{key} released");
+        }
+        for key in [
+            "Enter", "Tab", "Escape", "PageDown", "ArrowUp", "F5", "Shift",
+        ] {
+            assert!(!edits(key, plain, ButtonState::Pressed), "{key}");
+        }
+        assert!(edits("Backspace", control, ButtonState::Pressed));
+        for modifiers in [control, alt] {
+            assert!(!edits("a", modifiers, ButtonState::Pressed));
+        }
+        let commit = |text: &str| {
+            let input = BrowserInput::Ime(ImeInput::Commit(text.into()));
+            edits_field(&request(PANE, input).unwrap())
+        };
+        assert!(commit("日本"));
+        assert!(!commit(""));
     }
 
     #[test]

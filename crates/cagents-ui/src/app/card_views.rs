@@ -124,13 +124,20 @@ impl Cagents {
         review_controls.push(file_panel_toggle().into());
         if review.shows_description() {
             main.push(self.description_toolbar(id, review, collapsed, file_panel_toggle().into()));
-        } else if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+        } else if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
             id,
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
             &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
             self.tab_focus(),
-            [false, true].map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+            pane.runtime
+                .shows_diff()
+                .then(|| repository_widget::DiffReview {
+                    stepper: None,
+                    action: None,
+                    files: [false, true]
+                        .map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+                }),
             Message::Repository,
         ) {
             main.push(toolbar);
@@ -260,14 +267,13 @@ impl Cagents {
         toggle: Element<'a, Message>,
     ) -> Element<'a, Message> {
         let modal_open = self.modal_is_open();
-        let sections = review.description_control(modal_open);
         let start: Element<'a, pull_request_review::Action> = if collapsed {
             let preparing = self.preparing_pr_checkouts.contains_key(&id);
-            review.header_with(sections, modal_open, preparing)
+            review.header_with(true, modal_open, preparing)
         } else {
             widget::row::with_capacity(2)
                 .push(design::heading("Description").width(Length::Fill))
-                .push_maybe(sections)
+                .push_maybe(review.description_control(modal_open))
                 .align_y(Alignment::Center)
                 .padding(Padding::ZERO.left(design::TOOLBAR_INSET))
                 .into()
@@ -340,7 +346,6 @@ impl Cagents {
         id: CardId,
         card: Option<&CardState>,
         chrome: Option<&CardChrome>,
-        attention: bool,
         show_resize_splitter: bool,
         surface: Element<'a, Message>,
     ) -> Element<'a, Message> {
@@ -351,26 +356,10 @@ impl Cagents {
             id,
             card,
             chrome,
-            attention,
             show_resize_splitter,
             default_splitter_width,
         );
         pane_retention::wrap_card_chrome_view(id, &props, surface)
-    }
-
-    /// Whether `card` is framed as needing the person: its agent waits for
-    /// them or failed, as its row and tab say. Plain news is only their dot.
-    /// The chosen pane does not mark itself; one the pointer only passed over
-    /// was not chosen and keeps its mark.
-    pub(super) fn pane_needs_you(&self, card: CardId, focused: bool) -> bool {
-        (!focused || self.hover_focused(card))
-            && self
-                .sidebar_state
-                .card_attention(card)
-                .state()
-                .is_some_and(|state| {
-                    state.waits_on_user() || state == crate::sidebar::AttentionState::Failed
-                })
     }
 
     pub(super) fn card_view<'a>(
@@ -380,7 +369,6 @@ impl Cagents {
         show_resize_splitter: bool,
     ) -> Element<'a, Message> {
         let card = self.card_state(id);
-        let attention = self.pane_needs_you(id, focused);
         let labels = self.card_labels(card.map(|card| &card.kind));
         // `sync_chrome` keeps an entry for every durable card the strip can
         // show; a miss can only be a card that is not durable, which renders
@@ -404,6 +392,9 @@ impl Cagents {
         // controls.
         // A pane with no inspector here, such as an application page, has
         // no toggle either.
+        let slot_corner = self
+            .is_workspace_slot(id)
+            .then(|| self.slot_corner_props(id));
         let inspector = card.is_some() && self.pane_has_inspector(id);
         let inspector_closed = inspector && self.pane_shows_inspector_toggle(id);
         let toolbar_toggle = || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
@@ -482,9 +473,30 @@ impl Cagents {
                             Message::BrowserReload(id)
                         }))
                         .into(),
-                        address_input.into(),
+                        if let Some(slot) = slot_corner.as_ref() {
+                            let fade = crate::ui_controls::Fade::new();
+                            pane_inspector::pane_corner_actions(
+                                id,
+                                address_input.into(),
+                                Some(slot),
+                                None,
+                                fade,
+                                self.modal_is_open(),
+                                Padding::ZERO.right(space::XXS),
+                                BROWSER_TOOLBAR_HEIGHT,
+                                true,
+                                true,
+                            )
+                        } else {
+                            address_input.into()
+                        },
                     ]
                     .into_iter()
+                    .chain(
+                        browser_runtime
+                            .filter(|browser| browser.unverified)
+                            .map(|_| browser_view::unverified_mark()),
+                    )
                     .chain(
                         browser_runtime
                             .filter(|browser| browser.document.is_none())
@@ -538,6 +550,11 @@ impl Cagents {
                 toolbar.push(browser_view::find_bar(id, find));
                 toolbar.push(crate::design::horizontal_rule());
             }
+            // What the page waits on comes first.
+            if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
+                toolbar.push(browser_view::cut_off_notice(id));
+                toolbar.push(crate::design::horizontal_rule());
+            }
             // Its tips open over the page, which draws over what the window
             // draws.
             let mut rows: Vec<Element<'a, Message>> = vec![self.chrome_tips(
@@ -577,9 +594,26 @@ impl Cagents {
                     |chrome| chrome.browser_address_id.clone(),
                 ))
                 .width(Length::Fill);
+            let address_control: Element<'a, Message> = if let Some(slot) = slot_corner.as_ref() {
+                let fade = crate::ui_controls::Fade::new();
+                pane_inspector::pane_corner_actions(
+                    id,
+                    address.into(),
+                    Some(slot),
+                    None,
+                    fade,
+                    self.modal_is_open(),
+                    Padding::ZERO.right(space::XXS),
+                    BROWSER_TOOLBAR_HEIGHT,
+                    true,
+                    true,
+                )
+            } else {
+                address.into()
+            };
             let toolbar = widget::container(
                 widget::row::with_children(
-                    vec![address.into()]
+                    vec![address_control]
                         .into_iter()
                         .chain(agent_indicator)
                         .chain([
@@ -650,6 +684,7 @@ impl Cagents {
                         .then_some(("browser", id)),
                 )
                 .on_direct_input(self.browser_take_over_on_input(id))
+                .holds_input(self.browser_holds_input(id))
                 .scale_factor(effective_surface_scale(
                     self.window_geometry.scale_factor,
                     self.settings.ui_scale,
@@ -678,18 +713,9 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
-                // With a file selected, the editor toolbar hosts the closed
-                // inspector's toggle. Without a file, the toggle floats in
-                // the top-right corner, so keep the placeholder below it.
-                let top = if runtime.selected_path().is_none() && inspector_closed {
-                    pane_inspector::TOGGLE_CLEARANCE
-                } else {
-                    0.0
-                };
                 let body = repository_widget::view_with_review(id, runtime, None, self.tab_focus())
                     .map(Message::Repository);
                 widget::container(body)
-                    .padding(Padding::ZERO.top(top))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
@@ -829,6 +855,8 @@ impl Cagents {
                                 } else {
                                     format!("{reason}. Open this page in your system browser instead.")
                                 })
+                            } else if matches!(message, terminal_failure::Failure::BrowserInUse) {
+                                std::borrow::Cow::Borrowed(message.message())
                             } else if cfg!(target_os = "linux") {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {
@@ -838,13 +866,19 @@ impl Cagents {
                             std::borrow::Cow::Borrowed(sentence)
                         } else if let Some(sentence) = self.terminal_rejoin_found_no_daemon(id) {
                             std::borrow::Cow::Owned(sentence)
-                        } else if let Some(blocked) = self.blocked_failure(id) {
-                            std::borrow::Cow::Borrowed(blocked.reopen.headline())
+                        } else if let Some(headline) = self.blocked_failure_headline(id) {
+                            headline
                         } else if self.chat_capacity_guidance(id).is_some()
                             || crate::chat::failure::missing_claude_transcript_details(message.message()).is_some()
                         {
                             crate::chat::failure::headline(message.message())
                         } else { std::borrow::Cow::Borrowed(message.message()) })
+                            // Without Copy details below, Tab stops on it.
+                            .focus_stop(
+                                self.blocked_details_source(id).is_none()
+                                    && !matches!(message, terminal_failure::Failure::Terminal(_))
+                                    && !self.terminal_creation_failed(id),
+                            )
                             .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                             .width(Length::Fill)
                             .into(),
@@ -880,9 +914,7 @@ impl Cagents {
                                 // The recovery guidance above says why the
                                 // pane cannot retry now.
                                 Vec::new()
-                            } else if lead == FailedPaneLead::SystemBrowser
-                                && let Some(reason) = self.browser_unavailable_reason()
-                            {
+                            } else if lead == FailedPaneLead::SystemBrowser {
                                 // The page can still be read: the system
                                 // browser is the way to it, and a check that
                                 // may succeed again can be retried.
@@ -893,7 +925,10 @@ impl Cagents {
                                         .on_press(Message::OpenBrowserInSystem(id))
                                         .into(),
                                 ];
-                                if reason.is_recoverable() {
+                                if self
+                                    .browser_unavailable_reason()
+                                    .is_none_or(crate::capability::BrowserUnavailable::is_recoverable)
+                                {
                                     controls.push(
                                         crate::ui_controls::button::secondary("Retry")
                                             .id(card_control_id(id, "browser.recheck"))
@@ -906,6 +941,21 @@ impl Cagents {
                                     );
                                 }
                                 controls
+                            } else if lead == FailedPaneLead::ReopenProject {
+                                let reopening = self
+                                    .closed_terminal_agent_project(id)
+                                    .is_some_and(|(repo, _)| self.agent_project_reopening(&repo));
+                                vec![
+                                    crate::ui_controls::button::primary("Reopen project")
+                                        .id(card_control_id(id, "failure.reopen_project"))
+                                        .on_press_maybe(
+                                            (!reopening && !self.terminal_close_in_progress(id))
+                                                .then_some(Message::TerminalFailure(
+                                                    terminal_failure::Action::ReopenProject(id),
+                                                )),
+                                        )
+                                        .into(),
+                                ]
                             } else if lead == FailedPaneLead::NewTerminal { vec![
                                 self.failed_pane_new_terminal(id),
                                 // Disabled rather than hidden, so the pane
@@ -961,14 +1011,15 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
-                            if !waiting_for_chat_start && self
+                            if !waiting_for_chat_start && let Some(blocked) = self
                                 .blocked_failure(id)
-                                .is_some_and(|blocked| blocked.reopen.reopens())
+                                .filter(|blocked| blocked.reopen.reopens())
                             {
+                                let label = blocked.reopen.reopen_label();
                                 controls.push(
-                                    button(&controls, chat_ui::blocked_recovery::REOPEN_LABEL)
+                                    button(&controls, label)
                                         .id(card_control_id(id, "chat.reopen"))
-                                        .name(chat_ui::blocked_recovery::REOPEN_LABEL)
+                                        .name(label)
                                         // Close owns the card until it settles.
                                         .on_press_maybe((!closing).then_some(Message::ChatUi(
                                             chat_ui::Action::ReopenStopped(id),
@@ -1043,14 +1094,14 @@ impl Cagents {
                     widget::column::with_children(vec![
                         crate::ui_controls::activity_spinner(24.0, design::accent_color),
                         design::title(labels.starting).into(),
-                        design::caption(if self.waits_for_disk_space(id) {
-                            "The disk is full. This opens once there is space."
-                        } else {
-                            "Preparing this pane…"
-                        })
-                            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                            .into(),
                     ])
+                    .push_maybe(self.waits_for_disk_space(id).then(|| {
+                        design::caption(format!(
+                            "{} This opens once there is space.",
+                            Self::full_disk()
+                        ))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    }))
                     .align_x(Alignment::Center)
                     .spacing(space::M),
                 )
@@ -1120,6 +1171,37 @@ impl Cagents {
         if let Some(toolbar) = browser_toolbar {
             rows.push(toolbar);
         }
+        // For an open file in Repository, mount workspace slot actions on the
+        // editor/diff body below `file_chrome` so hovering the toolbar never
+        // covers Save, More file actions, Preview HTML, or the inspector toggle.
+        let file_toolbar_open = matches!(
+            self.cards.get(&id),
+            Some(CardRuntime::Repository(runtime)) if runtime.selected_path().is_some()
+        );
+        let content = if file_toolbar_open && let Some(slot) = slot_corner.as_ref() {
+            let fade = crate::ui_controls::Fade::new();
+            let right_offset = if self.pane_inspector_layout(id).is_none() {
+                self.card_trailing_gap(id) + pane_inspector::CARD_PADDING
+            } else {
+                space::S
+            };
+            pane_inspector::pane_corner_actions(
+                id,
+                content,
+                Some(slot),
+                None,
+                fade,
+                self.modal_is_open(),
+                Padding::ZERO
+                    .top(pane_inspector::TOGGLE_INSET)
+                    .right(right_offset),
+                pane_inspector::CORNER_TRIGGER_BAND,
+                false,
+                false,
+            )
+        } else {
+            content
+        };
         rows.push(content);
         // A failed pane, or one a Retry is checking, shows its own Close,
         // next attempt and diagnostics, so its footer only says how the
@@ -1150,10 +1232,26 @@ impl Cagents {
         // Beside the browser's surface rather than inside it, so a native
         // page never draws over the inspector.
         let surface = if inspector {
-            self.with_pane_inspector(id, surface, toolbar_hosts_toggle)
+            self.with_pane_inspector(id, surface, toolbar_hosts_toggle, slot_corner.as_ref())
+        } else if !toolbar_hosts_toggle && let Some(slot) = slot_corner.as_ref() {
+            let fade = crate::ui_controls::Fade::new();
+            pane_inspector::pane_corner_actions(
+                id,
+                surface,
+                Some(slot),
+                None,
+                fade,
+                self.modal_is_open(),
+                Padding::ZERO
+                    .top(pane_inspector::TOGGLE_INSET)
+                    .right(self.card_trailing_gap(id) + pane_inspector::CARD_PADDING),
+                pane_inspector::CORNER_TRIGGER_BAND,
+                false,
+                false,
+            )
         } else {
             surface
         };
-        self.wrap_card_chrome(id, card, chrome, attention, show_resize_splitter, surface)
+        self.wrap_card_chrome(id, card, chrome, show_resize_splitter, surface)
     }
 }

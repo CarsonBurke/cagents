@@ -62,7 +62,8 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              revision INTEGER NOT NULL DEFAULT 0,
              given_revision INTEGER,
              given_at_ms INTEGER,
-             given_session TEXT
+             given_session TEXT,
+             by_session TEXT
          );
          CREATE INDEX IF NOT EXISTS item_comments_item
              ON item_comments(project, key, sequence);
@@ -79,7 +80,22 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              PRIMARY KEY (project, key)
          ) WITHOUT ROWID;",
     )
-    .map_err(database)
+    .map_err(database)?;
+    // The agent whose words a comment has, where they aren't the person's.
+    // A daemon that doesn't know the column leaves it empty.
+    let named = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('item_comments')
+                 WHERE name='by_session')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(database)?;
+    if !named {
+        tx.execute_batch("ALTER TABLE item_comments ADD COLUMN by_session TEXT;")
+            .map_err(database)?;
+    }
+    Ok(())
 }
 
 impl Subject {
@@ -136,7 +152,7 @@ impl Store {
             .prepare_cached(
                 "SELECT id, at_ms, text, place, revision,
                         given_revision, given_at_ms, given_session, head, pull_request,
-                        project, key, coalesce(pull_request, '')
+                        by_session, project, key, coalesce(pull_request, '')
                  FROM item_comments
                  WHERE text IS NOT NULL AND given_revision IS NOT revision
                    AND (?1 IS NULL
@@ -156,9 +172,9 @@ impl Store {
         let mut size = 0;
         while let Some(row) = rows.next().map_err(database)? {
             let names: (String, String, String) = (
-                row.get(10).map_err(database)?,
                 row.get(11).map_err(database)?,
                 row.get(12).map_err(database)?,
+                row.get(13).map_err(database)?,
             );
             let Some(comment) = comment(row) else {
                 continue;
@@ -212,20 +228,22 @@ impl Store {
                 item,
                 comment.id,
                 comment.at_unix_ms,
-                Some((&comment.text, place, comment.head.as_deref())),
+                Some((&comment.text, place, comment.head.as_deref(), comment.by)),
             )?;
             check_room(tx, item)
         })
     }
 
-    /// Changes what a comment says from its `revision` to `text`. Refused when
-    /// it says something else by now, which whoever asks has not seen.
+    /// Changes what a comment says from its `revision` to `text`, the words of
+    /// the agent `by` or the person. Refused when it says something else by
+    /// now, which whoever asks has not seen.
     pub(super) fn reword_comment(
         &mut self,
         item: &Subject,
         id: Uuid,
         revision: u32,
         text: &str,
+        by: Option<TerminalId>,
     ) -> Result<ItemRecord> {
         self.change_item(item, |tx| {
             let Some(Kept {
@@ -243,8 +261,9 @@ impl Store {
                 return Err(CHANGED.into());
             }
             tx.execute(
-                "UPDATE item_comments SET text=?2, revision=revision+1 WHERE id=?1",
-                params![id.to_string(), text],
+                "UPDATE item_comments SET text=?2, revision=revision+1, by_session=?3
+                 WHERE id=?1",
+                params![id.to_string(), text, by.map(|session| session.to_string())],
             )
             .map_err(database)?;
             check_room(tx, item)
@@ -393,15 +412,16 @@ fn insert(
     item: &Subject,
     id: Uuid,
     at_unix_ms: u64,
-    words: Option<(&str, Option<String>, Option<&str>)>,
+    words: Option<(&str, Option<String>, Option<&str>, Option<TerminalId>)>,
 ) -> Result<()> {
-    let (text, place, head) = match words {
-        Some((text, place, head)) => (Some(text), place, head),
-        None => (None, None, None),
+    let (text, place, head, by) = match words {
+        Some((text, place, head, by)) => (Some(text), place, head, by),
+        None => (None, None, None, None),
     };
     tx.execute(
-        "INSERT INTO item_comments(id, project, key, pull_request, at_ms, text, place, head)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO item_comments(id, project, key, pull_request, at_ms, text, place, head,
+                                   by_session)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             id.to_string(),
             item.project.as_deref().unwrap_or_default(),
@@ -410,7 +430,8 @@ fn insert(
             at_unix_ms,
             text,
             place,
-            head
+            head,
+            by.map(|session| session.to_string())
         ],
     )
     .map_err(database)?;
@@ -443,7 +464,8 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
     let mut statement = db
         .prepare_cached(
             "SELECT id, at_ms, text, place, revision,
-                    given_revision, given_at_ms, given_session, head, pull_request
+                    given_revision, given_at_ms, given_session, head, pull_request,
+                    by_session
              FROM item_comments
              WHERE ((project=?1 AND key=?2) OR pull_request=?3) AND text IS NOT NULL
              ORDER BY sequence",
@@ -473,7 +495,8 @@ fn record(db: &Connection, item: &Subject) -> Result<ItemRecord> {
 
 /// The comment in the first columns of `row`: its ID, time, text, place and
 /// revision; of the last time it was given its revision, time and session;
-/// its head and its pull request. One that can't be read costs only itself.
+/// its head, its pull request and the agent whose words they are. One that
+/// can't be read costs only itself.
 fn comment(row: &Row<'_>) -> Option<Comment> {
     read_comment(row)
         .inspect_err(|error| tracing::warn!(%error, "a kept comment can't be read"))
@@ -484,6 +507,7 @@ fn read_comment(row: &Row<'_>) -> Result<Comment> {
     let id: String = row.get(0).map_err(database)?;
     let place: Option<String> = row.get(3).map_err(database)?;
     let pull_request: Option<String> = row.get(9).map_err(database)?;
+    let by: Option<String> = row.get(10).map_err(database)?;
     Ok(Comment {
         id: id.parse().map_err(database)?,
         at_unix_ms: row.get(1).map_err(database)?,
@@ -497,6 +521,7 @@ fn read_comment(row: &Row<'_>) -> Result<Comment> {
             })
         }),
         head: row.get(8).map_err(database)?,
+        by: by.map(|by| by.parse()).transpose().map_err(database)?,
         pull_request: pull_request.as_deref().and_then(address),
         given: match row.get(5).map_err(database)? {
             Some(revision) => Some(Given {

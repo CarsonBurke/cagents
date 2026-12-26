@@ -100,6 +100,15 @@ draws its tasks' marks too, after their numbers; upstream leaves them out, so
 nothing says which are done. The regression is in
 crates/cagents-ui-kit/src/code_fence.rs.
 
+## A Markdown viewer sees its list items and table cells (cagents #7088)
+
+`markdown::Viewer` gains `list_item(number, bullet, contents)` and
+`table_cell(column, contents)`, which the default viewer returns as they are.
+The app's viewers mark there which item or cell the text belongs to, so that
+copying a selection keeps list markers and table rows
+(`text_selection::markdown_blocks` in crates/cagents-ui-kit, whose
+`text_selection/structure/tests.rs` holds the regressions).
+
 Local change: image viewer zoom (src/image/viewer.rs)
 
 `viewer::State` adds `scale()` and `zoomed(factor, min, max, fitted, bounds)`.
@@ -266,3 +275,11 @@ A press with Shift held moves the selection's end there, from the caret when
 nothing is selected, and goes on as a drag, as in other text fields. Upstream it
 dropped the selection. Coverage: `ui_controls::editable::tests` in
 `crates/cagents-ui-kit`. Remove this when upstream's `TextEditor` extends it.
+
+## A key press says whether it repeats and whether text is being composed
+
+`text_editor::KeyPress` also has `repeat`, for a key still held down, and
+`composing`, for an input method with text under way. A key binding can then
+leave alone an Enter that was held or that ends a composition, as the message
+box does before Enter sends what is queued. Coverage: `request_keys::tests` in
+`crates/cagents-ui`. Remove this when upstream passes both.

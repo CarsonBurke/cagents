@@ -562,7 +562,7 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
                     },
                 )
                 .padding(bottom = 8.dp),
-        ) { measurables, _ ->
+        ) { measurables, room ->
             val columns = table.header.size
             val limit = TABLE_COLUMN_LIMIT.roundToPx()
             fun widest(column: Int, width: (Measurable) -> Int) =
@@ -578,12 +578,13 @@ private fun MarkdownTable(table: MarkdownBlock.Table, modifier: Modifier, whole:
             val placeables = measurables.mapIndexed { i, measurable ->
                 measurable.measure(Constraints.fixed(widths[i % columns], heights[i / columns]))
             }
-            layout(widths.sum(), heights.sum()) {
+            // As wide as it has to be: narrower, it would be set in the middle rather than where the text starts.
+            layout(widths.sum().coerceAtLeast(room.minWidth), heights.sum()) {
                 var y = 0
                 placeables.chunked(columns).forEachIndexed { row, cells ->
                     var x = 0
                     cells.forEachIndexed { column, placeable ->
-                        placeable.place(x, y)
+                        placeable.placeRelative(x, y)
                         x += widths[column]
                     }
                     y += heights[row]

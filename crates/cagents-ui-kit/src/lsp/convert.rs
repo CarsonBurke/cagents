@@ -34,7 +34,29 @@ pub(super) fn convert_result(
         return stale;
     };
 
+    let edited = |edit: Option<lsp_types::WorkspaceEdit>| match edit
+        .ok_or(LspError::NothingToChange)
+        .and_then(|edit| convert_workspace_edit(&snapshot, request, edit))
+    {
+        Ok(edit) => LspEvent::WorkspaceEdit {
+            request: request.id,
+            doc: request.doc,
+            edit,
+        },
+        Err(error) => LspEvent::RequestFailed {
+            request: request.id,
+            doc: request.doc,
+            error,
+        },
+    };
     match raw {
+        RawResult::Rename(edit) => edited(edit),
+        RawResult::ResolvedCodeAction(action) => edited(action.edit),
+        RawResult::CodeActions(offers) => LspEvent::CodeActions {
+            request: request.id,
+            doc: request.doc,
+            items: convert_code_actions(offers.unwrap_or_default()),
+        },
         RawResult::Completion(response) => {
             let raw_items = match response {
                 None => Vec::new(),
@@ -138,6 +160,149 @@ pub(super) fn convert_result(
             }
         }
     }
+}
+
+/// The edits of `edit` by file, or why they can't all be made: a rename or a
+/// fix applied in part would leave the project broken.
+fn convert_workspace_edit(
+    snapshot: &Snapshot,
+    request: &PendingRequest,
+    edit: lsp_types::WorkspaceEdit,
+) -> Result<LspWorkspaceEdit, LspError> {
+    use lsp_types::{DocumentChangeOperation, DocumentChanges, OneOf};
+    let own = request.uri.to_file_path().ok();
+    let mut files: BTreeMap<PathBuf, Vec<lsp_types::TextEdit>> = BTreeMap::new();
+    let mut add = |uri: Url, edits: Vec<lsp_types::TextEdit>| -> Result<(), LspError> {
+        let path = uri
+            .to_file_path()
+            .map_err(|()| LspError::OutsideWorktree(uri.to_string()))?;
+        if own.as_ref() != Some(&path) && !contains_path_provably(&request.worktree, &path) {
+            return Err(LspError::OutsideWorktree(path.display().to_string()));
+        }
+        files.entry(path).or_default().extend(edits);
+        Ok(())
+    };
+    let documents = match edit.document_changes {
+        Some(DocumentChanges::Edits(documents)) => documents,
+        Some(DocumentChanges::Operations(operations)) => operations
+            .into_iter()
+            .map(|operation| match operation {
+                DocumentChangeOperation::Edit(document) => Ok(document),
+                DocumentChangeOperation::Op(_) => Err(LspError::FileOperations),
+            })
+            .collect::<Result<Vec<_>, LspError>>()?,
+        None => {
+            for (uri, edits) in edit.changes.unwrap_or_default() {
+                add(uri, edits)?;
+            }
+            Vec::new()
+        }
+    };
+    for document in documents {
+        if let Some(version) = document.text_document.version
+            && document.text_document.uri == *request.uri
+            && version != request.version
+        {
+            return Err(LspError::StaleVersion {
+                result: version,
+                current: request.version,
+            });
+        }
+        let edits = document
+            .edits
+            .into_iter()
+            .map(|edit| match edit {
+                OneOf::Left(edit) => edit,
+                OneOf::Right(annotated) => annotated.text_edit,
+            })
+            .collect();
+        add(document.text_document.uri, edits)?;
+    }
+    let files = files
+        .into_iter()
+        .filter(|(_, edits)| !edits.is_empty())
+        .map(|(path, mut edits)| {
+            let known = own.as_ref() == Some(&path);
+            // The order servers list places in is no part of the answer.
+            // Edits at one place keep theirs, which is what it means there.
+            edits.sort_by_key(|edit| (edit.range.start.line, edit.range.start.character));
+            let edits = edits
+                .into_iter()
+                .map(|edit| {
+                    Ok(LspTextEdit {
+                        range: if known {
+                            snapshot.native_range(edit.range)?
+                        } else {
+                            LspRange::new(
+                                LspPosition::new(edit.range.start.line, edit.range.start.character),
+                                LspPosition::new(edit.range.end.line, edit.range.end.character),
+                            )
+                        },
+                        new_text: edit.new_text,
+                    })
+                })
+                .collect::<Result<_, LspError>>()?;
+            Ok(LspFileEdits {
+                path,
+                edits,
+                coordinates: if known {
+                    LspCoordinates::Scalar
+                } else {
+                    LspCoordinates::Utf16
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, LspError>>()?;
+    if files.is_empty() {
+        return Err(LspError::NothingToChange);
+    }
+    Ok(LspWorkspaceEdit { files })
+}
+
+/// The offers that can be taken: a command runs in the server, which then
+/// asks for edits nobody previewed, and a disabled one says only why not.
+/// Fixes come first, and the one the server prefers before the others.
+fn convert_code_actions(offers: lsp_types::CodeActionResponse) -> Vec<LspCodeAction> {
+    let mut actions: Vec<lsp_types::CodeAction> = offers
+        .into_iter()
+        .filter_map(|offer| match offer {
+            lsp_types::CodeActionOrCommand::CodeAction(action)
+                if action.disabled.is_none()
+                    && (action.edit.is_some() || action.data.is_some()) =>
+            {
+                Some(action)
+            }
+            _ => None,
+        })
+        .collect();
+    let of_kind = |action: &lsp_types::CodeAction, kind: &str| {
+        action.kind.as_ref().is_some_and(|given| {
+            given
+                .as_str()
+                .strip_prefix(kind)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+    };
+    // Stable, so the server's order stands within each group.
+    actions.sort_by_key(|action| {
+        (
+            if of_kind(action, "quickfix") {
+                0
+            } else if of_kind(action, "source") {
+                2
+            } else {
+                1
+            },
+            !action.is_preferred.unwrap_or(false),
+        )
+    });
+    actions
+        .into_iter()
+        .map(|action| LspCodeAction {
+            title: action.title.clone(),
+            action: Arc::new(action),
+        })
+        .collect()
 }
 
 pub(super) fn hover_markdown(contents: &lsp_types::HoverContents) -> Option<String> {

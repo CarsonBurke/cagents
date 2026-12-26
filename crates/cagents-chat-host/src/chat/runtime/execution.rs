@@ -138,6 +138,12 @@ impl Tracker {
     }
 
     pub fn observe(&mut self, run: RunId, event: &Event) {
+        // It says nothing of why a run failed.
+        if matches!(event, Event::Error { message, fatal: false }
+            if crate::chat::failure::says_mode_set(message))
+        {
+            return;
+        }
         let Some(capture) = self.runs.get_mut(&run) else {
             return;
         };
@@ -625,6 +631,31 @@ mod tests {
                 result.diagnostic.as_deref(),
                 earlier_reason.or(Some(first_reason))
             );
+        }
+    }
+
+    #[test]
+    fn a_permission_mode_that_is_set_is_never_why_a_run_failed() {
+        let error = |message: &str| Event::Error {
+            message: message.into(),
+            fatal: false,
+        };
+        let set = format!("{} part of it isn't.", crate::chat::failure::MODE_SET);
+        let mut tracker = Tracker::default();
+        let run = RunId::new();
+        tracker.start(run, "provider-request".into()).unwrap();
+        tracker.observe(run, &error("The turn's own reason"));
+        tracker.observe(run, &error(&set));
+        tracker.settle(run, Usage::default()).unwrap();
+        let next = RunId::new();
+        tracker.start(next, "next".into()).unwrap();
+        tracker.settle(next, Usage::default()).unwrap();
+        tracker.observe(next, &error(&set));
+        for (run, reason) in [(run, Some("The turn's own reason")), (next, None)] {
+            let Update::Finished { result, .. } = tracker.finish(run, Kind::Failed).unwrap() else {
+                panic!("expected result")
+            };
+            assert_eq!(result.diagnostic.as_deref(), reason);
         }
     }
 

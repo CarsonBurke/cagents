@@ -10,7 +10,7 @@ use super::*;
 use cagents_ui_kit::lsp::{
     LocationKind, LspCoordinates, LspLocation, LspStatus, LspTarget, LspTextEdit, shift_range,
 };
-use cagents_ui_kit::repository_widget::EditorLspAction;
+use cagents_ui_kit::repository_widget::{EditorLspAction, RefactorAction};
 use std::collections::BTreeMap;
 
 /// Maximum Unicode scalars kept in a single-line location preview.
@@ -140,7 +140,37 @@ impl Editor {
                     }
                 };
             }
-            RuntimeEventOutcome::CompletionsApplied | RuntimeEventOutcome::HoverApplied => {
+            RuntimeEventOutcome::WorkspaceEdit { edit, purpose } => {
+                tab.lsp_error = None;
+                // Git is rewriting the files the answer was about.
+                let rewritten = tab.mutation.is_some_and(MutationKind::rewrites_files);
+                if rewritten || self.saves_held(id) {
+                    let Some(tab) = self.tab_mut(id) else {
+                        return Task::none();
+                    };
+                    tab.runtime.dismiss_editor_results();
+                    tab.runtime.say_refactor(
+                        purpose.failed(),
+                        "Something else is changing these files. Try again when it's done.",
+                    );
+                    return Task::none();
+                }
+                if !self.prepare_editor_save(id) {
+                    if let Some(tab) = self.tab_mut(id) {
+                        tab.runtime.dismiss_editor_results();
+                    }
+                    return Task::none();
+                }
+                let unsaved = self.unsaved_elsewhere(id);
+                let Some(tab) = self.tab_mut(id) else {
+                    return Task::none();
+                };
+                let task = tab.runtime.apply_workspace_edit(id, edit, purpose, unsaved);
+                return Task::batch([repository_task(task), self.drain(id)]);
+            }
+            RuntimeEventOutcome::CompletionsApplied
+            | RuntimeEventOutcome::HoverApplied
+            | RuntimeEventOutcome::FixesListed => {
                 tab.lsp_error = None;
             }
             RuntimeEventOutcome::Formatted => {
@@ -229,6 +259,21 @@ impl Editor {
                 }
                 Task::none()
             }
+            Action::Refactor(step) => {
+                if matches!(step, RefactorAction::Undo)
+                    && (self.saves_held(card) || !self.prepare_editor_save(card))
+                {
+                    return Task::none();
+                }
+                let unsaved = self.unsaved_elsewhere(card);
+                let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == card) else {
+                    return Task::none();
+                };
+                let task =
+                    tab.attachment
+                        .refactor(card, &mut self.lsp, &mut tab.runtime, step, unsaved);
+                Task::batch([repository_task(task), self.drain(card)])
+            }
             Action::Diagnostics => {
                 if let Some(tab) = self.tab_mut(card) {
                     tab.problems_shown = true;
@@ -255,6 +300,15 @@ impl Editor {
                 })
             }
         }
+    }
+
+    /// The files tabs other than `card`'s hold unsaved edits of.
+    fn unsaved_elsewhere(&self, card: CardId) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .filter(|tab| tab.id != card)
+            .filter_map(|tab| tab.runtime.unsaved_file())
+            .collect()
     }
 
     /// The document and caret a caret-anchored request asks about. Only Edit

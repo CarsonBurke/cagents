@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::PhoneWatching"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::PhoneWatchingReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::PhoneWatching": {
+      "Struct": [
+        [
+          "phone",
+          "Str"
+        ],
+        [
+          "watching",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::PhoneWatchingReply": "UnitStruct"
+  }
+}

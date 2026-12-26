@@ -350,7 +350,8 @@ impl Observations {
             .updated_at_unix_ms
             .and_then(|ms| i64::try_from(ms).ok())
             .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
-        if (row_updated, row.read_at.unwrap_or(0)) > (seen.updated, seen.read.at_unix_ms) {
+        let row_read = row.confirmed_at.max(row.read_at).unwrap_or(0);
+        if (row_updated, row_read) > (seen.updated, seen.read.at_unix_ms) {
             return false;
         }
         let newest = &seen.newest;
@@ -423,6 +424,50 @@ impl Observations {
             same_head && same_phase,
             confirmed_at,
         );
+        true
+    }
+
+    /// Updates an open review target's lifecycle metadata (`title`, `state`,
+    /// `is_draft`, `updated_at`) to the newest credential-scoped read of its
+    /// pull request, while keeping `head_ref_oid` tied to the diff the review
+    /// actually holds. Reports whether anything changed.
+    pub(crate) fn show_target(
+        &self,
+        pull_request: &mut Arc<crate::github::PullRequest>,
+        reader: Option<u64>,
+        read_at: u64,
+    ) -> bool {
+        let Some(seen) = reader.and_then(|reader| self.seen(reader, pull_request.url.as_str()))
+        else {
+            return false;
+        };
+        let target_updated: Option<jiff::Timestamp> = pull_request.updated_at.parse().ok();
+        if (target_updated, read_at) > (seen.updated, seen.read.at_unix_ms) {
+            return false;
+        }
+        let newest = &seen.newest;
+        // A merged pull request stays merged; never let a stale same-second
+        // pre-merge observation revert it.
+        if pull_request.state.0 == "MERGED" && newest.state != PullRequestState::Merged {
+            return false;
+        }
+        let state = match newest.state {
+            PullRequestState::Open => "OPEN",
+            PullRequestState::Closed => "CLOSED",
+            PullRequestState::Merged => "MERGED",
+        };
+        if pull_request.title == newest.title
+            && pull_request.state.0 == state
+            && pull_request.is_draft == newest.draft
+            && pull_request.updated_at == newest.updated_at
+        {
+            return false;
+        }
+        let pr = Arc::make_mut(pull_request);
+        pr.title.clone_from(&newest.title);
+        pr.state = crate::github::RemoteValue(state.to_owned());
+        pr.is_draft = newest.draft;
+        pr.updated_at.clone_from(&newest.updated_at);
         true
     }
 }

@@ -222,6 +222,28 @@ impl Focusable for State {
     }
 }
 
+/// The focus of an empty, disabled [`Select`]: keyboard traversal passes it
+/// over while other focus operations still see it.
+struct PassedOver<'a>(&'a mut State);
+
+impl Focusable for PassedOver<'_> {
+    fn is_focused(&self) -> bool {
+        self.0.is_focused()
+    }
+
+    fn focus(&mut self) {
+        self.0.focus();
+    }
+
+    fn unfocus(&mut self) {
+        self.0.unfocus();
+    }
+
+    fn is_focus_stop(&self) -> bool {
+        false
+    }
+}
+
 fn measure_label(label: &str, text_size: f32, bold: bool) -> f32 {
     let font = if bold {
         design::heading_font()
@@ -354,7 +376,11 @@ where
     ) {
         let state = tree.state.downcast_mut::<State>();
         let id = self.id.clone().unwrap_or_else(|| state.default_id.clone());
-        operation.focusable(Some(&id), layout.bounds(), state);
+        if self.options.is_empty() {
+            operation.focusable(Some(&id), layout.bounds(), &mut PassedOver(state));
+        } else {
+            operation.focusable(Some(&id), layout.bounds(), state);
+        }
         if state.is_open {
             operation.custom(Some(&id), layout.bounds(), state);
         }
@@ -498,10 +524,18 @@ where
             super::button::secondary_fill(theme, hovered, state.is_open)
         };
 
-        // Keyboard focus is the ring every button draws, outside the
-        // control, rather than an edge that changes its size.
-        if state.focused && state.focus_visible && !disabled {
-            let ring = design::BORDER_WIDTH;
+        // Keyboard focus draws a subtle neutral edge outside the filled
+        // trigger (never an accent ring, and nothing after a pointer click).
+        if state.focused
+            && state.focus_visible
+            && !disabled
+            && !crate::interaction::pointer_pressed_last()
+        {
+            let ring = if theme.cosmic().is_high_contrast {
+                design::BORDER_WIDTH * 1.5
+            } else {
+                design::BORDER_WIDTH
+            };
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: Rectangle {
@@ -511,7 +545,7 @@ where
                         height: bounds.height + 2.0 * ring,
                     },
                     border: Border {
-                        color: design::accent_color(theme),
+                        color: design::focus_edge(theme),
                         width: ring,
                         radius: design::RADIUS_S.into(),
                     },
@@ -923,6 +957,16 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     shell.request_redraw();
                     return;
                 }
+                // A key that chooses nothing stops here rather than typing
+                // into what the menu is open over.
+                if crate::interaction::types(event) {
+                    shell.capture_event();
+                }
+                if crate::interaction::types(event)
+                    || (modifiers.is_empty() && *key == keyboard::Key::Named(Named::Escape))
+                {
+                    crate::interaction::rest_menu_key(event);
+                }
                 if !modifiers.is_empty() {
                     return;
                 }
@@ -975,6 +1019,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     _ => {}
                 }
             }
+            Event::InputMethod(_) if crate::interaction::types(event) => shell.capture_event(),
             _ => {}
         }
     }
@@ -1054,7 +1099,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 if let Some(fill) = fill {
                     let border = if is_highlighted && high_contrast {
                         Border {
-                            color: design::accent_color(theme),
+                            color: design::focus_edge(theme),
                             width: design::BORDER_WIDTH * 1.5,
                             radius: design::RADIUS_S.into(),
                         }
@@ -1492,6 +1537,26 @@ mod tests {
                 Vector::ZERO,
             )
             .expect("open");
+        // A letter chooses nothing, and stops at the menu.
+        let letter = keyboard::Key::Character("a".into());
+        let mut shell = Shell::new(&mut messages);
+        overlay.as_overlay_mut().update(
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: letter.clone(),
+                modified_key: letter,
+                physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyA),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: Some("a".into()),
+                repeat: false,
+            }),
+            Layout::new(&menu_node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut cosmic::iced::advanced::clipboard::Null,
+            &mut shell,
+        );
+        assert!(shell.is_event_captured());
         for named in [
             keyboard::key::Named::Home,
             keyboard::key::Named::ArrowDown,
@@ -1509,6 +1574,14 @@ mod tests {
         drop(overlay);
         assert!(messages.is_empty());
         assert!(!tree.state.downcast_ref::<State>().is_open);
+        let mut held = key_press(keyboard::key::Named::Escape);
+        if let Event::Keyboard(keyboard::Event::KeyPressed { repeat, .. }) = &mut held {
+            *repeat = true;
+        }
+        assert!(
+            crate::interaction::follows_menu_key(&held),
+            "held on, Escape is still the menu's"
+        );
     }
 
     #[test]
@@ -1659,5 +1732,79 @@ mod tests {
             .0;
         assert_eq!(click(&mut element, &mut tree, third), [2]);
         assert_eq!(read(&element, &tree).len(), 1, "it closed");
+    }
+
+    /// Tab and Shift+Tab pass over an empty, disabled select instead of
+    /// landing on it and losing focus on the next diff.
+    #[test]
+    fn empty_select_is_passed_over_by_tab_traversal() {
+        use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
+        use cosmic::widget;
+        use std::sync::{Arc, Mutex};
+
+        let renderer = headless_renderer();
+        let limits = layout::Limits::new(Size::ZERO, Size::new(400.0, 200.0));
+        let before = Id::new("test.select.tab.before");
+        let empty_id = Id::new("test.select.tab.empty");
+        let after = Id::new("test.select.tab.after");
+        let build = || -> Element<'static, u8> {
+            let empty: &[&str] = &[];
+            widget::column::with_children(vec![
+                widget::button::custom(widget::text("Before"))
+                    .id(before.clone())
+                    .on_press(1_u8)
+                    .into(),
+                select(empty, None, |_| 0_u8).id(empty_id.clone()).into(),
+                widget::button::custom(widget::text("After"))
+                    .id(after.clone())
+                    .on_press(2_u8)
+                    .into(),
+            ])
+            .into()
+        };
+        let run = |element: &mut Element<'static, u8>,
+                   tree: &mut Tree,
+                   mut operation: Box<dyn Operation>| {
+            let node = element.as_widget_mut().layout(tree, &renderer, &limits);
+            loop {
+                element.as_widget_mut().operate(
+                    tree,
+                    Layout::new(&node),
+                    &renderer,
+                    operation.as_mut(),
+                );
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        };
+        let focused = |element: &mut Element<'static, u8>, tree: &mut Tree| {
+            let found: Arc<Mutex<Option<Id>>> = Arc::default();
+            let sink = Arc::clone(&found);
+            run(
+                element,
+                tree,
+                Box::new(operation::map(focusable::find_focused(), move |id| {
+                    *sink.lock().unwrap() = Some(id);
+                })),
+            );
+            found.lock().unwrap().clone()
+        };
+
+        let mut view = build();
+        let mut tree = Tree::new(&view);
+        for expected in [&before, &after, &before] {
+            run(&mut view, &mut tree, Box::new(focusable::focus_next()));
+            view = build();
+            tree.diff(view.as_widget_mut());
+            assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
+        }
+        for expected in [&after, &before] {
+            run(&mut view, &mut tree, Box::new(focusable::focus_previous()));
+            view = build();
+            tree.diff(view.as_widget_mut());
+            assert_eq!(focused(&mut view, &mut tree), Some(expected.clone()));
+        }
     }
 }

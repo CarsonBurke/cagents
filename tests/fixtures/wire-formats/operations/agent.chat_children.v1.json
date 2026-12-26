@@ -1,0 +1,259 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatChildren"
+  },
+  "server": {
+    "Container": "cagents::agent_execution::children::Children"
+  },
+  "containers": {
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::State": {
+      "Enum": [
+        [
+          "Accepted",
+          "Unit"
+        ],
+        [
+          "Running",
+          "Unit"
+        ],
+        [
+          "Waiting",
+          "Unit"
+        ],
+        [
+          "Succeeded",
+          "Unit"
+        ],
+        [
+          "Failed",
+          "Unit"
+        ],
+        [
+          "Cancelled",
+          "Unit"
+        ],
+        [
+          "Interrupted",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::Surface": {
+      "Enum": [
+        [
+          "Chat",
+          "Unit"
+        ],
+        [
+          "Terminal",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::children::Child": {
+      "Struct": [
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "name",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "task",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning_effort",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "surface",
+          {
+            "Container": "cagents::agent_execution::Surface"
+          }
+        ],
+        [
+          "placement",
+          {
+            "Container": "cagents::workspace_model::views::Scope"
+          }
+        ],
+        [
+          "session",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "created_ms",
+          "U64"
+        ],
+        [
+          "closed",
+          "Bool"
+        ],
+        [
+          "run",
+          {
+            "Container": "cagents::agent_execution::children::ChildRun"
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::children::ChildRun": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::agent_execution::State"
+          }
+        ],
+        [
+          "accepted_ms",
+          "U64"
+        ],
+        [
+          "started_ms",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "finished_ms",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "report",
+          "Str"
+        ],
+        [
+          "report_truncated",
+          "Bool"
+        ],
+        [
+          "diagnostic",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "input_tokens",
+          "U64"
+        ],
+        [
+          "output_tokens",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::agent_execution::children::Children": {
+      "Struct": [
+        [
+          "children",
+          {
+            "Seq": {
+              "Container": "cagents::agent_execution::children::Child"
+            }
+          }
+        ],
+        [
+          "truncated",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatChildren": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "limit",
+          "U16"
+        ]
+      ]
+    },
+    "cagents::workspace_model::views::Scope": {
+      "Enum": [
+        [
+          "Channel",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Worktree",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "path",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

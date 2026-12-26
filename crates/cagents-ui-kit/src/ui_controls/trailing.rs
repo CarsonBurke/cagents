@@ -40,6 +40,24 @@ pub fn trailing_keeping<'a, Message: 'a>(
         children: [lead.into(), trail.into()],
         spacing,
         keep,
+        apart: false,
+    })
+}
+
+/// [`trailing_keeping`] across the whole of its row, with `trail` at the far
+/// edge. The lead still has all the room the trail leaves, however little it
+/// is sure to keep.
+pub fn trailing_apart<'a, Message: 'a>(
+    lead: impl Into<Element<'a, Message>>,
+    trail: impl Into<Element<'a, Message>>,
+    spacing: f32,
+    keep: f32,
+) -> Element<'a, Message> {
+    Element::new(Trailing {
+        children: [lead.into(), trail.into()],
+        spacing,
+        keep,
+        apart: true,
     })
 }
 
@@ -48,6 +66,18 @@ struct Trailing<'a, Message> {
     spacing: f32,
     /// The least room the lead keeps from the trail.
     keep: f32,
+    /// Whether the pair fills its row, the trail at the far edge.
+    apart: bool,
+}
+
+impl<Message> Trailing<'_, Message> {
+    fn width(&self) -> Length {
+        if self.apart {
+            Length::Fill
+        } else {
+            Length::Shrink
+        }
+    }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
@@ -60,7 +90,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
     }
 
     fn size(&self) -> Size<Length> {
-        Size::new(Length::Shrink, Length::Shrink)
+        Size::new(self.width(), Length::Shrink)
     }
 
     fn layout(
@@ -110,10 +140,15 @@ impl<Message> Widget<Message, Theme, Renderer> for Trailing<'_, Message> {
         };
         let height = lead.size().height.max(trail.size().height);
         let size = limits.resolve(
-            Length::Shrink,
+            self.width(),
             Length::Shrink,
             Size::new(trail_x + trail.size().width, height),
         );
+        let trail_x = if self.apart {
+            trail_x.max(size.width - trail.size().width)
+        } else {
+            trail_x
+        };
         let centred = |node: &layout::Node| (size.height - node.size().height) / 2.0;
         let lead_y = centred(&lead);
         let trail_y = centred(&trail);
@@ -402,5 +437,30 @@ mod tests {
         let (lead, trail) = header(name(), 16.0 + 8.0 + 40.0 + 8.0 + 40.0);
         assert!((lead.width - 40.0).abs() < 0.5, "{lead:?}");
         assert_eq!(trail.x, lead.x + lead.width + 8.0);
+    }
+
+    /// Across a row, the trail holds the far edge, and the lead has whatever
+    /// the trail leaves, not only what it is sure to keep.
+    #[test]
+    fn a_pair_apart_fills_its_row() {
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for (lead_width, available, lead_drawn, trail_x) in [
+            (20.0_f32, 300.0_f32, 20.0_f32, 260.0_f32),
+            (200.0, 300.0, 200.0, 260.0),
+            (400.0, 300.0, 252.0, 260.0),
+        ] {
+            let mut element: Element<'_, ()> =
+                trailing_apart(fixed(lead_width, 16.0), fixed(40.0, 16.0), 8.0, 60.0);
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(available, 600.0)),
+            );
+            assert_eq!(node.size().width, available);
+            let mut parts = Layout::new(&node).children().map(|part| part.bounds());
+            assert_eq!(parts.next().unwrap().width, lead_drawn);
+            assert_eq!(parts.next().unwrap().x, trail_x);
+        }
     }
 }

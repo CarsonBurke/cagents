@@ -26,21 +26,10 @@ struct Beneath<'a, Message> {
 
 /// Whether `event` asks for a menu at what has the keyboard.
 fn asks_for_menu(event: &Event) -> bool {
-    use keyboard::key::Named;
     matches!(
         event,
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(Named::ContextMenu),
-            modifiers,
-            ..
-        }) if modifiers.is_empty()
-    ) || matches!(
-        event,
-        Event::Keyboard(keyboard::Event::KeyPressed {
-            key: keyboard::Key::Named(Named::F10),
-            modifiers,
-            ..
-        }) if *modifiers == keyboard::Modifiers::SHIFT
+        Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. })
+            if is_menu_key(key, *modifiers)
     )
 }
 

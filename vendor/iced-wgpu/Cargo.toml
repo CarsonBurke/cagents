@@ -10,8 +10,6 @@ homepage = "https://iced.rs"
 categories = ["gui"]
 keywords = ["gui", "ui", "graphics", "interface", "widgets"]
 
-[workspace]
-
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
 all-features = true
@@ -70,16 +68,3 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 
 [build-dependencies]
 build_helpers = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
-
-# The standalone tests build against the same patched renderer crates as the
-# application; see README.cagents.md.
-[patch."https://github.com/pop-os/libcosmic.git"]
-iced_core = { path = "../iced-core" }
-iced_graphics = { path = "../iced-graphics" }
-
-[patch."https://github.com/iced-rs/cryoglyph.git"]
-cryoglyph = { path = "../cryoglyph" }
-
-[patch.crates-io]
-cosmic-text = { path = "../cosmic-text" }
-harfrust = { path = "../harfrust" }

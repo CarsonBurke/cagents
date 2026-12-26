@@ -1,0 +1,38 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::StartAgent"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::StartAgentReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::StartAgent": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "request",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::StartAgentReply": {
+      "Struct": [
+        [
+          "accepted",
+          "Str"
+        ],
+        [
+          "replaced",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

@@ -25,6 +25,7 @@ pub struct OptionRow<'a, Message> {
     tag: Option<Cow<'a, str>>,
     trailing: Option<Element<'a, Message>>,
     selected: bool,
+    highlighted: bool,
     name: Option<Cow<'a, str>>,
     accessible_description: Option<Cow<'a, str>>,
     id: Option<widget::Id>,
@@ -39,6 +40,7 @@ pub fn option_row<'a, Message>(title: impl Into<Cow<'a, str>>) -> OptionRow<'a, 
         tag: None,
         trailing: None,
         selected: false,
+        highlighted: false,
         name: None,
         accessible_description: None,
         id: None,
@@ -90,6 +92,13 @@ impl<'a, Message> OptionRow<'a, Message> {
     /// Marks this option as the currently selected choice.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Marks this option as the active keyboard highlight when focus remains
+    /// on a controlling field (for example, an editable combobox).
+    pub fn highlighted(mut self, highlighted: bool) -> Self {
+        self.highlighted = highlighted;
         self
     }
 
@@ -175,6 +184,10 @@ pub fn option_check<'a, Message: 'a>(selected: bool) -> Element<'a, Message> {
 /// - Keyboard focused: [`design::current_row_fill`] with concentric [`design::RADIUS_S`]
 ///   corners (plus focus ring in high-contrast themes).
 pub fn option_row_style(selected: bool) -> cosmic::theme::Button {
+    option_row_button_style(selected, false)
+}
+
+fn option_row_button_style(selected: bool, highlighted: bool) -> cosmic::theme::Button {
     let appearance = move |focused: bool,
                            hovered: bool,
                            pressed: bool,
@@ -186,6 +199,7 @@ pub fn option_row_style(selected: bool) -> cosmic::theme::Button {
         } else {
             on
         };
+        let active = focused || highlighted;
         let background = if disabled {
             selected.then(|| iced::Background::Color(design::ink_tint(theme, 0.05)))
         } else if pressed {
@@ -193,7 +207,7 @@ pub fn option_row_style(selected: bool) -> cosmic::theme::Button {
                 theme,
                 design::PRESSED_TINT - design::SELECTED_TINT,
             )))
-        } else if focused {
+        } else if active {
             Some(iced::Background::Color(design::current_row_fill(
                 theme, 0.0,
             )))
@@ -208,13 +222,13 @@ pub fn option_row_style(selected: bool) -> cosmic::theme::Button {
         } else {
             None
         };
-        let ring = focused && theme.cosmic().is_high_contrast;
+        let ring = active && theme.cosmic().is_high_contrast;
         super::focus_ring(
             widget::button::Style {
                 background,
                 border_radius: design::RADIUS_S.into(),
                 text_color: Some(text_color),
-                icon_color: Some(if selected || focused || hovered {
+                icon_color: Some(if selected || active || hovered {
                     text_color
                 } else {
                     design::muted_icon_color(theme)
@@ -241,6 +255,7 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
             tag,
             trailing,
             selected,
+            highlighted,
             name,
             accessible_description,
             id,
@@ -299,7 +314,7 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
         let mut button = widget::button::custom(content)
             .name(name.unwrap_or(title))
             .selected(selected)
-            .class(option_row_style(selected))
+            .class(option_row_button_style(selected, highlighted))
             .width(Length::Fill)
             .on_press_maybe(on_press);
 
@@ -367,6 +382,17 @@ mod tests {
             assert_eq!(
                 sel_active(false, &theme).border_radius,
                 design::RADIUS_S.into()
+            );
+            let cosmic::theme::Button::Custom {
+                active: hi_active, ..
+            } = option_row_button_style(false, true)
+            else {
+                panic!("custom style");
+            };
+            assert_eq!(
+                hi_active(false, &theme).background,
+                rest_active(true, &theme).background,
+                "highlighted unselected option matches keyboard-focused fill"
             );
         }
     }

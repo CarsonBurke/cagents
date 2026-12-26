@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use unicode_casefold::UnicodeCaseFold;
 use uuid::Uuid;
 
-use super::Registry;
+use super::{
+    Registry,
+    records::{over_stored, read_list, readable},
+};
 use crate::{
     account::AccountId,
     agent::Provider,
@@ -56,8 +59,8 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
 }
 
 #[derive(Serialize, Deserialize)]
-struct RevisionRecord {
-    command: Command,
+pub(super) struct RevisionRecord {
+    pub(super) command: Command,
     creator_ceiling: Option<StatedCeiling>,
 }
 
@@ -226,24 +229,24 @@ fn proposal_summary(proposal: &Proposal) -> ProposalSummary {
 
 fn list<T: DeserializeOwned>(
     db: &Connection,
+    table: &'static str,
     sql: &str,
     after: Option<Uuid>,
     limit: u32,
 ) -> Result<Vec<T>, RunError> {
     let mut query = db.prepare_cached(sql).map_err(unavailable)?;
-    let rows = query
-        .query_map(
-            params![
-                after.map(|id| id.to_string()).unwrap_or_default(),
-                (limit as usize).clamp(1, MAX_PAGE)
-            ],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(unavailable)?;
-    rows.map(|row| decode(&row.map_err(unavailable)?)).collect()
+    read_list(
+        table,
+        &mut query,
+        [after.map(|id| id.to_string()).unwrap_or_default()],
+    )
+    .map_err(unavailable)?
+    .take((limit as usize).clamp(1, MAX_PAGE))
+    .map(|record| record.map_err(unavailable))
+    .collect()
 }
 
-fn read_live(db: &Connection, id: Uuid) -> Result<RevisionRecord, RunError> {
+pub(super) fn read_live(db: &Connection, id: Uuid) -> Result<RevisionRecord, RunError> {
     let row: Option<String> = db
         .query_row(
             "SELECT r.record FROM commands c JOIN command_revisions r
@@ -377,7 +380,7 @@ impl Registry {
         let mut query = self
             .db
             .prepare_cached(
-                "SELECT r.summary, (
+                "SELECT c.id, r.summary, (
                     SELECT accepted_ms FROM command_runs WHERE command=c.id
                     ORDER BY accepted_ms DESC, run DESC LIMIT 1
                  )
@@ -385,24 +388,30 @@ impl Registry {
                     ON r.command=c.id AND r.revision=c.current_revision
                  WHERE c.removed=0 AND (c.name_key, c.id) >
                     (COALESCE((SELECT name_key FROM commands WHERE id=?1), ''), ?1)
-                 ORDER BY c.name_key, c.id LIMIT ?2",
+                 ORDER BY c.name_key, c.id",
             )
             .map_err(unavailable)?;
         let rows = query
             .query_map(
-                params![
-                    after.map(|id| id.to_string()).unwrap_or_default(),
-                    (limit as usize).clamp(1, MAX_PAGE),
-                ],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<u64>>(1)?)),
+                [after.map(|id| id.to_string()).unwrap_or_default()],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<u64>>(2)?,
+                    ))
+                },
             )
             .map_err(unavailable)?;
-        rows.map(|row| {
-            let (raw, last_run_at) = row.map_err(unavailable)?;
-            let mut summary: Summary = decode(&raw)?;
-            summary.last_run_at = last_run_at;
-            Ok(summary)
+        rows.filter_map(|row| match row {
+            Ok((id, raw, last_run_at)) => {
+                let mut summary: Summary = readable("command_revisions", &id, decode(&raw))?;
+                summary.last_run_at = last_run_at;
+                Some(Ok(summary))
+            }
+            Err(error) => Some(Err(unavailable(error))),
         })
+        .take((limit as usize).clamp(1, MAX_PAGE))
         .collect()
     }
 
@@ -589,6 +598,23 @@ impl Registry {
             .transpose()
     }
 
+    /// Every request that nobody has decided, and when it was made. One that
+    /// can't be read is left out.
+    pub(super) fn undecided_commands(&self) -> Result<Vec<(i64, ProposalSummary)>, String> {
+        super::automation_proposals::readable(
+            &self.db,
+            "SELECT id, json_extract(CASE WHEN json_valid(record) THEN record END,
+                '$.proposal.created_ms'), summary
+            FROM command_proposals WHERE pending=1 ORDER BY id",
+            |row| {
+                let created = row.get(1).map_err(|error| error.to_string())?;
+                let summary: String = row.get(2).map_err(|error| error.to_string())?;
+                let summary = serde_json::from_str(&summary).map_err(|error| error.to_string())?;
+                Ok((created, summary))
+            },
+        )
+    }
+
     pub(in crate::host) fn pending_command_proposals(
         &self,
         after: Option<Uuid>,
@@ -596,8 +622,9 @@ impl Registry {
     ) -> Result<Vec<ProposalSummary>, RunError> {
         list(
             &self.db,
-            "SELECT summary FROM command_proposals
-            WHERE pending=1 AND id>?1 ORDER BY id LIMIT ?2",
+            "command_proposals",
+            "SELECT id, summary FROM command_proposals
+            WHERE pending=1 AND id>?1 ORDER BY id",
             after,
             limit,
         )
@@ -734,11 +761,18 @@ impl Registry {
         } else {
             ProposalState::Declined
         };
+        let kept = over_stored(
+            &tx,
+            "SELECT record FROM command_proposals WHERE id=?1",
+            id,
+            &record,
+        )
+        .map_err(unavailable)?;
         tx.execute(
             "UPDATE command_proposals SET pending=0,record=?2,summary=?3 WHERE id=?1",
             params![
                 id.to_string(),
-                encode(&record)?,
+                kept,
                 encode(&proposal_summary(&record.proposal))?
             ],
         )

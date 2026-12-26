@@ -471,6 +471,16 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
         );
 
         if state.is_focused && self.on_toggle.is_some() {
+            let hc = theme.cosmic().is_high_contrast;
+            let on: iced_core::Color = theme.current_container().on.into();
+            let focus_color = if hc {
+                on
+            } else {
+                iced_core::Color {
+                    a: on.a * 0.40,
+                    ..on
+                }
+            };
             renderer.fill_quad(
                 renderer::Quad {
                     bounds: Rectangle {
@@ -481,8 +491,8 @@ impl<'a, Message> Widget<Message, crate::Theme, crate::Renderer> for Toggler<'a,
                     },
                     border: Border {
                         radius: style.border_radius,
-                        width: 2.0,
-                        color: theme.cosmic().accent_color().into(),
+                        width: if hc { 2.0 } else { 1.5 },
+                        color: focus_color,
                     },
                     ..renderer::Quad::default()
                 },

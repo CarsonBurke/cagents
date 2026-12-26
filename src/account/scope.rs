@@ -7,11 +7,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{
-    AccountId,
-    home::Homes,
-    registry::{Registry, Store},
-};
+use super::AccountId;
 use crate::agent::Provider;
 
 #[derive(Debug)]
@@ -39,10 +35,11 @@ pub struct LaunchAccountScope {
     pub canonical_home: PathBuf,
     pub device: u64,
     pub inode: u64,
-    /// Optional registry metadata for purge, never the annotation authority.
+    /// Nothing reads this and new captures leave it empty. It carries what a
+    /// retained helper of an older build reported: after a rollback, that build
+    /// expects the record kept here to equal the helper's own.
     pub registered_id: Option<AccountId>,
-    /// All registry aliases validated against this physical tuple at capture.
-    /// Used only to remember deletion associations, never for read/write access.
+    /// Carried like [`Self::registered_id`].
     #[serde(default)]
     pub purge_ids: Vec<AccountId>,
 }
@@ -81,46 +78,6 @@ impl LaunchAccountScope {
         cwd: &Path,
         arguments: &[String],
         environment: impl Fn(&str) -> Option<OsString>,
-    ) -> Result<Self, ScopeError> {
-        let registry = Store::installation().and_then(|store| store.load().ok());
-        let homes = Homes::installation();
-        Self::resolve_with_registry_for_start(
-            provider,
-            cwd,
-            arguments,
-            environment,
-            registry.as_ref(),
-            homes.as_ref(),
-        )
-    }
-
-    #[cfg(test)]
-    fn resolve_with_registry(
-        provider: Provider,
-        cwd: &Path,
-        arguments: &[String],
-        environment: impl Fn(&str) -> Option<OsString>,
-        registry: Option<&Registry>,
-        homes: Option<&Homes>,
-    ) -> Result<Self, String> {
-        Self::resolve_with_registry_for_start(
-            provider,
-            cwd,
-            arguments,
-            environment,
-            registry,
-            homes,
-        )
-        .map_err(|error| error.to_string())
-    }
-
-    fn resolve_with_registry_for_start(
-        provider: Provider,
-        cwd: &Path,
-        arguments: &[String],
-        environment: impl Fn(&str) -> Option<OsString>,
-        registry: Option<&Registry>,
-        homes: Option<&Homes>,
     ) -> Result<Self, ScopeError> {
         if !cwd.is_absolute() {
             return Err(
@@ -171,7 +128,7 @@ impl LaunchAccountScope {
         if !metadata.is_dir() {
             return Err("The selected provider home is not a directory".into());
         }
-        let mut scope = Self {
+        let scope = Self {
             provider,
             canonical_home,
             device: metadata.dev(),
@@ -179,34 +136,6 @@ impl LaunchAccountScope {
             registered_id: None,
             purge_ids: Vec::new(),
         };
-        if let Some(registry) = registry.filter(|registry| !registry.is_newer()) {
-            // Registry input is bounded by its validated 256 KiB document.
-            let mut matching: Vec<_> = registry
-                .registered()
-                .iter()
-                .filter(|entry| entry.provider == provider)
-                .filter_map(|entry| {
-                    let path = entry
-                        .linked_home
-                        .clone()
-                        .or_else(|| homes.map(|homes| homes.path(provider, entry.key)))?;
-                    let canonical = path.canonicalize().ok()?;
-                    let metadata = std::fs::metadata(&canonical).ok()?;
-                    (canonical == scope.canonical_home
-                        && metadata.dev() == scope.device
-                        && metadata.ino() == scope.inode)
-                        .then(|| super::Account::linked(provider, entry.key, path).id())
-                })
-                .collect();
-            matching.sort();
-            matching.dedup();
-            // Aliases share physical authority. Never arbitrarily name one as
-            // the sole registered owner when several IDs resolve to this home.
-            if matching.len() == 1 {
-                scope.registered_id = matching.first().cloned();
-            }
-            scope.purge_ids = matching;
-        }
         scope.revalidate_for_start()?;
         Ok(scope)
     }
@@ -244,14 +173,9 @@ mod tests {
         std::fs::create_dir(&system).unwrap();
         std::fs::create_dir(&selected).unwrap();
         let resolve = |arguments: &[String]| {
-            LaunchAccountScope::resolve_with_registry(
-                Provider::Antigravity,
-                root.path(),
-                arguments,
-                |name| (name == "HOME").then(|| root.path().as_os_str().to_owned()),
-                None,
-                None,
-            )
+            LaunchAccountScope::resolve(Provider::Antigravity, root.path(), arguments, |name| {
+                (name == "HOME").then(|| root.path().as_os_str().to_owned())
+            })
         };
         assert_eq!(
             resolve(&[]).unwrap().canonical_home,
@@ -342,14 +266,9 @@ mod tests {
             ),
         ]);
         let resolve = |environment: &BTreeMap<&str, OsString>| {
-            LaunchAccountScope::resolve_with_registry(
-                Provider::Claude,
-                root.path(),
-                &[],
-                |name| environment.get(name).cloned(),
-                None,
-                None,
-            )
+            LaunchAccountScope::resolve(Provider::Claude, root.path(), &[], |name| {
+                environment.get(name).cloned()
+            })
         };
         let selected = resolve(&environment).unwrap();
         assert_eq!(selected.canonical_home, actual.canonicalize().unwrap());
@@ -365,88 +284,52 @@ mod tests {
             resolve(&environment).unwrap().canonical_home,
             system.canonicalize().unwrap()
         );
+        assert!(LaunchAccountScope::resolve(Provider::Omp, root.path(), &[], |_| None).is_err());
         assert!(
-            LaunchAccountScope::resolve_with_registry(
-                Provider::Omp,
-                root.path(),
-                &[],
-                |_| None,
-                None,
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            LaunchAccountScope::resolve_with_registry(
-                Provider::Claude,
-                Path::new("relative-cwd"),
-                &[],
-                |name| environment.get(name).cloned(),
-                None,
-                None
-            )
+            LaunchAccountScope::resolve(Provider::Claude, Path::new("relative-cwd"), &[], |name| {
+                environment.get(name).cloned()
+            })
             .is_err()
         );
     }
 
     #[test]
-    fn account_scope_rejects_replacement_and_registry_metadata_cannot_split_aliases() {
+    fn a_replaced_home_ends_the_scope() {
         let root = tempfile::tempdir().unwrap();
         let home = root.path().join("home");
         std::fs::create_dir(&home).unwrap();
-        let mut registry = Registry::default();
-        let first = uuid::Uuid::new_v4();
-        let register = |key| super::super::registry::Registered {
-            key,
-            provider: Provider::Codex,
-            linked_home: Some(home.clone()),
-            label: None,
-            email: Some(format!("{key}@fixture.invalid")),
-            organization: None,
-            added_at: 0,
-        };
-        registry.register(register(first), &[]).unwrap();
-        let resolve = |registry: &Registry| {
-            LaunchAccountScope::resolve_with_registry(
-                Provider::Codex,
-                root.path(),
-                &[],
-                |name| (name == "CODEX_HOME").then(|| home.as_os_str().to_owned()),
-                Some(registry),
-                None,
-            )
-            .unwrap()
-        };
-        let scope = resolve(&registry);
-        assert_eq!(
-            scope.registered_id,
-            Some(super::super::Account::linked(Provider::Codex, first, home.clone()).id())
-        );
-        let second = uuid::Uuid::new_v4();
-        registry.register(register(second), &[]).unwrap();
-        let alias_scope = resolve(&registry);
-        assert!(alias_scope.registered_id.is_none());
-        let mut expected = [first, second]
-            .into_iter()
-            .map(|key| super::super::Account::linked(Provider::Codex, key, home.clone()).id())
-            .collect::<Vec<_>>();
-        expected.sort();
-        assert_eq!(alias_scope.purge_ids, expected);
-        assert_eq!(scope.purge_ids, [scope.registered_id.clone().unwrap()]);
-        let mut legacy = serde_json::to_value(&alias_scope).unwrap();
-        legacy.as_object_mut().unwrap().remove("purge_ids");
-        assert!(
-            serde_json::from_value::<LaunchAccountScope>(legacy)
-                .unwrap()
-                .purge_ids
-                .is_empty()
-        );
-        assert_eq!(
-            (alias_scope.device, alias_scope.inode),
-            (scope.device, scope.inode)
-        );
+        let scope = LaunchAccountScope::resolve(Provider::Codex, root.path(), &[], |name| {
+            (name == "CODEX_HOME").then(|| home.as_os_str().to_owned())
+        })
+        .unwrap();
+        assert!(scope.revalidate().is_ok());
         std::fs::rename(&home, root.path().join("old-home")).unwrap();
         std::fs::create_dir(&home).unwrap();
         assert!(scope.revalidate().is_err());
+    }
+
+    #[test]
+    fn accounts_an_older_helper_reported_are_written_back_unchanged() {
+        let accounts = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()].map(|key| {
+            super::super::Account::linked(Provider::Codex, key, "/fixture/home".into()).id()
+        });
+        let scope = LaunchAccountScope {
+            provider: Provider::Codex,
+            canonical_home: "/fixture/home".into(),
+            device: 1,
+            inode: 2,
+            registered_id: None,
+            purge_ids: Vec::new(),
+        };
+        let mut reported = serde_json::to_value(&scope).unwrap();
+        reported["registered_id"] = serde_json::json!(accounts[0]);
+        reported["purge_ids"] = serde_json::json!(accounts);
+        let read: LaunchAccountScope = serde_json::from_value(reported.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&read).unwrap(), reported);
+
+        // Builds from before the list wrote none.
+        reported.as_object_mut().unwrap().remove("purge_ids");
+        let read: LaunchAccountScope = serde_json::from_value(reported).unwrap();
+        assert!(read.purge_ids.is_empty());
     }
 }

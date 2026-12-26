@@ -135,6 +135,10 @@ impl Transfer {
                 .forget_wait_notice(untold.automation)?;
             self.over.retain(|over| *over != previous);
         }
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .telling_of_wait(&untold)?;
         let receipt = notifications.record_committed(event(&untold, &name))?;
         self.sent = Some((untold, receipt));
         Ok(Some(RECEIPT_POLL))
@@ -142,7 +146,7 @@ impl Transfer {
 }
 
 fn event(untold: &Untold, name: &str) -> Event {
-    let conversation = presentation::title(name);
+    let conversation = presentation::title(&crate::hidden_text::shown_line(name));
     Event {
         target: Target::Automation {
             id: untold.automation,

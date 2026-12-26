@@ -1274,3 +1274,339 @@ fn a_floor_outlasts_a_mark_that_another_subscriber_numbered_past() {
     );
     assert_eq!(owed.deltas, 0, "the owed screen was a delta");
 }
+
+#[test]
+fn adopted_completed_terminal_writes_last_exit_to_sqlite_panes() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let shared = host();
+    {
+        let mut state = shared.lock().unwrap();
+        state.install_model(
+            super::super::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        );
+        state.register_client(1);
+    }
+    let id = TerminalId::new();
+    let launch = crate::model::LaunchRecipe::shell(root.clone()).unwrap();
+    let session = crate::model::TerminalSession {
+        id,
+        launch: launch.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: launch,
+            last_exit: None,
+        },
+    };
+    let pane = crate::workspace_model::views::Pane {
+        id: crate::model::CardId::new(),
+        title: "Adopted completed".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        scope: None,
+        kind: crate::model::CardKind::Terminal(session.clone()),
+    };
+    let scope = crate::workspace_model::views::Scope::Worktree {
+        repository: root.clone(),
+        path: root.clone(),
+    };
+    {
+        let writer = super::super::workspace::writer(&shared).unwrap();
+        let mut registry = writer.lock().unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: root.clone(),
+                name: "repo".into(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::SeedView {
+                scope,
+                panes: vec![pane],
+                closed: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    let stream = RenderStreamFixture::new(|_| {});
+    stream.mark_adopted();
+    stream.complete_with(crate::terminal::TerminalEvent::Completed {
+        exit_code: 12,
+        signal: None,
+        intentional: false,
+    });
+    {
+        let mut state = shared.lock().unwrap();
+        state
+            .install_startup_parent(
+                None,
+                session.clone(),
+                stream.handle.clone(),
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        state.publication_pending.insert(
+            id,
+            PendingPublication {
+                #[cfg(target_os = "linux")]
+                deferred_workspace: false,
+                handle: stream.handle.clone(),
+                source: session,
+                pane: None,
+                original: PublicationSource::Observed(None),
+                reservation: None,
+            },
+        );
+    }
+    let options = TerminalSpawnOptions::default();
+    let published = publish_installed_terminal(&shared, None, id, &stream.handle, &options)
+        .unwrap()
+        .resolve_transcript();
+    assert!(matches!(
+        &published.session.continuity,
+        crate::model::TerminalContinuity::RelaunchAvailable {
+            last_exit: Some(exit),
+            ..
+        } if exit.code == Some(12)
+    ));
+    let writer = super::super::workspace::writer(&shared).unwrap();
+    let model = writer.lock().unwrap().model().unwrap();
+    assert!(matches!(
+        &model.views[0].panes[0].kind,
+        crate::model::CardKind::Terminal(saved)
+            if matches!(
+                &saved.continuity,
+                crate::model::TerminalContinuity::RelaunchAvailable {
+                    last_exit: Some(exit),
+                    ..
+                } if exit.code == Some(12)
+            )
+    ));
+}
+
+#[test]
+fn adopted_terminal_preserves_resume_hint_while_fresh_spawn_resets() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let shared = host();
+    {
+        let mut state = shared.lock().unwrap();
+        state.install_model(
+            super::super::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
+        );
+        state.register_client(1);
+    }
+    let scope = crate::workspace_model::views::Scope::Worktree {
+        repository: root.clone(),
+        path: root.clone(),
+    };
+    let launch = crate::model::LaunchRecipe::shell(root.clone()).unwrap();
+    let id_3a = TerminalId::new();
+    let id_3b = TerminalId::new();
+    let mut session_3a = crate::model::TerminalSession {
+        id: id_3a,
+        launch: launch.clone(),
+        transcript_path: None,
+        resume_hint: Some("claude --resume from-recovery-source".into()),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: launch.clone(),
+            last_exit: None,
+        },
+    };
+    let session_3b_saved = crate::model::TerminalSession {
+        id: id_3b,
+        launch: launch.clone(),
+        transcript_path: None,
+        resume_hint: Some("codex resume saved-in-sqlite".into()),
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: launch.clone(),
+            last_exit: None,
+        },
+    };
+    {
+        let writer = super::super::workspace::writer(&shared).unwrap();
+        let mut registry = writer.lock().unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::OpenProject {
+                repository: root.clone(),
+                name: "repo".into(),
+                kind: Default::default(),
+            })
+            .unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::SeedView {
+                scope,
+                panes: vec![
+                    crate::workspace_model::views::Pane {
+                        id: crate::model::CardId::new(),
+                        title: "3A".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        scope: None,
+                        kind: crate::model::CardKind::Terminal(session_3a.clone()),
+                    },
+                    crate::workspace_model::views::Pane {
+                        id: crate::model::CardId::new(),
+                        title: "3B".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        scope: None,
+                        kind: crate::model::CardKind::Terminal(session_3b_saved.clone()),
+                    },
+                ],
+                closed: Vec::new(),
+            })
+            .unwrap();
+    }
+
+    // Path 3A: Adopted worker preserves Recovery.source.resume_hint through
+    // install_startup_parent and publish_installed_terminal.
+    let stream_3a = RenderStreamFixture::new(|_| {});
+    stream_3a.mark_adopted();
+    {
+        let mut state = shared.lock().unwrap();
+        state
+            .install_startup_parent(
+                None,
+                session_3a.clone(),
+                stream_3a.handle.clone(),
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        state.publication_pending.insert(
+            id_3a,
+            PendingPublication {
+                #[cfg(target_os = "linux")]
+                deferred_workspace: false,
+                handle: stream_3a.handle.clone(),
+                source: session_3a.clone(),
+                pane: None,
+                original: PublicationSource::Observed(None),
+                reservation: None,
+            },
+        );
+    }
+    let desc_3a = publish_installed_terminal(
+        &shared,
+        None,
+        id_3a,
+        &stream_3a.handle,
+        &TerminalSpawnOptions::default(),
+    )
+    .unwrap()
+    .resolve_transcript();
+    assert_eq!(
+        desc_3a.session.resume_hint.as_deref(),
+        Some("claude --resume from-recovery-source")
+    );
+
+    // Path 3B: Adopted worker whose holder had resume_hint: None restores the
+    // saved SQLite resume_hint during publish_installed_terminal.
+    let mut session_3b_holder_none = session_3b_saved.clone();
+    session_3b_holder_none.resume_hint = None;
+    let stream_3b = RenderStreamFixture::new(|_| {});
+    stream_3b.mark_adopted();
+    {
+        let mut state = shared.lock().unwrap();
+        state
+            .install_startup_parent(
+                None,
+                session_3b_holder_none.clone(),
+                stream_3b.handle.clone(),
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        state.publication_pending.insert(
+            id_3b,
+            PendingPublication {
+                #[cfg(target_os = "linux")]
+                deferred_workspace: false,
+                handle: stream_3b.handle.clone(),
+                source: session_3b_holder_none,
+                pane: None,
+                original: PublicationSource::Observed(None),
+                reservation: None,
+            },
+        );
+    }
+    let desc_3b = publish_installed_terminal(
+        &shared,
+        None,
+        id_3b,
+        &stream_3b.handle,
+        &TerminalSpawnOptions::default(),
+    )
+    .unwrap()
+    .resolve_transcript();
+    assert_eq!(
+        desc_3b.session.resume_hint.as_deref(),
+        Some("codex resume saved-in-sqlite")
+    );
+    assert_eq!(
+        shared
+            .lock()
+            .unwrap()
+            .terminals
+            .get(&id_3b)
+            .unwrap()
+            .session
+            .resume_hint
+            .as_deref(),
+        Some("codex resume saved-in-sqlite")
+    );
+
+    // Negative control: fresh spawn (not adopted) still resets resume_hint to
+    // observed_hint_from_launch.
+    session_3a.id = TerminalId::new();
+    session_3a.resume_hint = Some("stale-hint-must-reset".into());
+    let fresh = RenderStreamFixture::new(|_| {});
+    {
+        let mut state = shared.lock().unwrap();
+        state
+            .install_startup_parent(
+                None,
+                session_3a.clone(),
+                fresh.handle.clone(),
+                false,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            state
+                .terminals
+                .get(&session_3a.id)
+                .unwrap()
+                .session
+                .resume_hint,
+            crate::model::agent_recovery::observed_hint_from_launch(&session_3a.launch)
+        );
+    }
+}

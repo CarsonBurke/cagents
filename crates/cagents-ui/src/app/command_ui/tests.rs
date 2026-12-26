@@ -114,15 +114,12 @@ fn the_commands_view_shows_until_the_pane_goes_back_to_automations() {
     assert!(!app.automation_ui.shows_commands());
 }
 
-/// Its chat is found by the session it had, wherever the window keeps it.
+/// Its pane is found wherever the window keeps it.
 #[test]
-fn a_past_run_finds_the_chat_of_an_agent_closed_since() {
+fn a_past_run_finds_the_pane_of_an_agent_closed_since() {
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let state = app.durable.cards[0].clone();
-    let session = notification_ui::card_session(&state);
-    assert!(session.is_some());
-    let agent = AgentId::from_uuid(state.id.as_uuid());
-    assert_eq!(app.closed_agent_session(agent), None, "it is still open");
+    assert!(app.closed_pane(state.id).is_none(), "it is still open");
 
     app.card_state_mut(state.id).unwrap().existence = Existence::Closed {
         tombstone: crate::model::Tombstone {
@@ -131,14 +128,13 @@ fn a_past_run_finds_the_chat_of_an_agent_closed_since() {
             reason: None,
         },
     };
-    assert_eq!(app.closed_agent_session(agent), session);
+    assert_eq!(app.closed_pane(state.id), app.card_state(state.id));
 
     let mut other = state.clone();
     other.id = CardId::new();
-    let agent = AgentId::from_uuid(other.id.as_uuid());
-    assert_eq!(app.closed_agent_session(agent), None);
-    app.recently_closed.push((other, None));
-    assert_eq!(app.closed_agent_session(agent), session);
+    assert!(app.closed_pane(other.id).is_none());
+    app.recently_closed.push((other.clone(), None));
+    assert_eq!(app.closed_pane(other.id), Some(&other));
 }
 
 #[test]
@@ -160,4 +156,33 @@ fn a_new_commands_name_keeps_the_keyboard_in_a_pane_already_open() {
     let task = window.app.new_command();
     window.run(task);
     assert_eq!(window.focused(), Some(crate::command_ui::name_id()));
+}
+
+/// While the automations that run a command are read again, what was read
+/// before isn't said, and an answer to an earlier read doesn't stand in.
+#[test]
+fn only_the_newest_read_says_which_automations_run_a_command() {
+    let mut app = app();
+    let command = uuid::Uuid::new_v4();
+    let answer = |names: &[&str]| {
+        let names: Vec<_> = names.iter().map(|&name| name.to_owned()).collect();
+        Arc::new(Ok(Users::from([(command, names)])))
+    };
+    let _ = app.read_command_users();
+    let first = app.commands.users_read;
+    let _ = app.update_commands(Action::Users(first, answer(&[])));
+    assert_eq!(app.commands.users(command), Some(&[][..]));
+
+    let _ = app.read_command_users();
+    assert_eq!(app.commands.users(command), None);
+    let _ = app.update_commands(Action::Users(first, answer(&[])));
+    assert_eq!(app.commands.users(command), None);
+    let newest = app.commands.users_read;
+    let _ = app.update_commands(Action::Users(newest, answer(&["Nightly"])));
+    assert_eq!(app.commands.users(command).unwrap(), ["Nightly"]);
+
+    let _ = app.read_command_users();
+    let failed = Arc::new(Err("daemon down".into()));
+    let _ = app.update_commands(Action::Users(app.commands.users_read, failed));
+    assert_eq!(app.commands.users(command), None);
 }

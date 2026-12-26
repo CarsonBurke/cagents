@@ -42,6 +42,9 @@ pub(super) struct State {
     /// Whether a slot's pane gave way to another that shows the same session,
     /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
     replaced: bool,
+    /// How far the strip was scrolled when the window was saved, for the
+    /// first strip shown.
+    pub(super) saved_offset: Option<f32>,
 }
 
 #[cfg(test)]
@@ -82,9 +85,16 @@ pub(super) struct Slots {
     entered_from: Option<EnteredFrom>,
 }
 
+impl Slots {
+    /// Has the window open without them. They keep their panes.
+    pub(super) fn hide(&mut self) {
+        self.active = false;
+    }
+}
+
 /// A channel, or a worktree or folder outside every channel, that the window
 /// showed.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub(super) struct EnteredFrom {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<ChannelId>,
@@ -117,6 +127,24 @@ impl Slots {
     /// Whether there is nothing to save.
     pub(super) fn is_empty(&self) -> bool {
         self.cards.is_empty() && !self.active
+    }
+
+    /// Hashes what a saved view holds of the slots.
+    pub(super) fn hash_saved(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let Self {
+            cards,
+            active,
+            widths,
+            entered_from,
+        } = self;
+        cards.hash(state);
+        active.hash(state);
+        for (card, width) in widths {
+            card.hash(state);
+            width.to_bits().hash(state);
+        }
+        entered_from.hash(state);
     }
 
     pub(super) fn cards(&self) -> &[CardId] {
@@ -400,169 +428,89 @@ const RECENT_PANES: usize = 64;
 
 pub(super) const CONTROL_ID: &str = "workspace-view.control";
 
-/// The mark of the slot what is opened next goes into.
-const OPENS_HERE: &str = "Opens here";
-
-/// The control in a slot's band that chooses another pane for it.
-const SWAP: &str = "Swap";
 /// The control that opens a pane in a new slot, beside the tab strip and on
 /// an empty workspace alike.
 const ADD_SLOT: &str = "Add slot";
 
 pub(super) const ADD_CONTROL_ID: &str = "workspace-view.add";
 
-/// The height of the accent indicator bar along the top of the marked slot.
-const SLOT_TARGET_BAR_HEIGHT: f32 = 2.0;
 /// Maximum number of quick-add open panes listed on an empty workspace page.
 const EMPTY_WORKSPACE_QUICK_PANES: usize = 5;
 
+/// Owned workspace-slot props for a pane's hover-revealed corner actions and
+/// picker-target fill.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct SlotFrameProps {
+pub(super) struct SlotCornerProps {
     pub(super) slot: usize,
-    pub(super) target: bool,
-    /// Primary origin label (channel title, worktree branch, or folder name).
-    pub(super) origin: String,
-    /// Secondary project name, shown muted beside `origin` when distinct.
-    pub(super) project: Option<String>,
-    /// Full tooltip for the origin (e.g. "project · channel").
-    pub(super) place: String,
     /// Action label for jumping to this pane's home outside the workspace.
     pub(super) home_label: Option<&'static str>,
-    /// Whether another slot sits to the right, so the header aligns its
-    /// trailing rule with the pane splitter below.
-    pub(super) has_trailing_rule: bool,
+    /// True only while the slot picker is open to replace this exact slot.
+    pub(super) picker_target: bool,
 }
 
-fn slot_origin_label<'a>(props: &SlotFrameProps) -> Element<'a, Message> {
-    let text: Element<'a, Message> = if props.origin.is_empty() {
-        iced::widget::Space::new().width(Length::Fill).into()
-    } else if let Some(project) = props.project.as_deref() {
-        let combined = format!("{} \u{b7} {project}", props.origin);
-        let project_start = props.origin.len();
-        let end = combined.len();
-        crate::ui_controls::fade_text(combined)
-            .class(cosmic::theme::Text::Default)
-            .tint(
-                project_start..end,
-                cosmic::theme::Text::Custom(design::secondary_text),
-            )
-            .width(Length::Fill)
-            .into()
-    } else {
-        crate::ui_controls::fade_text(props.origin.clone())
-            .class(cosmic::theme::Text::Default)
-            .width(Length::Fill)
-            .into()
-    };
-    if props.place.is_empty() {
-        text
-    } else {
-        crate::interaction::tooltip(text, props.place.clone())
-    }
-}
-
-pub(super) fn slot_frame_view<'a>(
+/// The three split-view actions shown in the pane's top-right hover/focus
+/// group, beside the pane's own inspector toggle when present.
+pub(super) fn slot_corner_buttons<'a>(
     card: CardId,
-    props: &SlotFrameProps,
+    props: &SlotCornerProps,
     modal_open: bool,
-    pane: Element<'a, Message>,
-) -> Element<'a, Message> {
-    let slot = props.slot;
-    let target = props.target;
+    fade: crate::ui_controls::Fade,
+    dense: bool,
+    tip_above: bool,
+) -> Vec<Element<'a, Message>> {
+    let slot = props.slot + 1;
     let enabled = !modal_open;
+    let finish = |mut button: crate::ui_controls::IconButton<'a, Message>| -> Element<'a, Message> {
+        button = button.fade(fade.clone());
+        if dense {
+            button = button.dense();
+        }
+        if tip_above {
+            button = button.tip_above();
+        }
+        button.into()
+    };
 
-    let mut trailing: Vec<Element<'a, Message>> = Vec::with_capacity(4);
-    if target {
-        trailing.push(crate::interaction::tooltip(
-            crate::ui_controls::badge(OPENS_HERE, design::Tone::Themed(design::accent_color)),
-            "What you open next replaces this slot",
-        ));
-    }
-    trailing.push(crate::interaction::tooltip(
-        crate::ui_controls::button::quiet(SWAP)
-            .icon(Icon::Repeat)
-            .compact()
-            .name(format!("Swap slot {}", slot + 1))
+    let mut buttons: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    buttons.push(finish(
+        crate::ui_controls::icon_button(Icon::Repeat, "Choose another pane for this slot")
+            .name(format!("Choose another pane for slot {slot}"))
             .on_press_maybe(enabled.then_some(Message::Slots(Action::Pick(Pick::Replace(card))))),
-        "Choose another pane for this slot",
     ));
     if let Some(home_label) = props.home_label {
-        trailing.push(
+        buttons.push(finish(
             crate::ui_controls::icon_button(Icon::Open, home_label)
-                .dense()
-                .name(format!("{home_label} (slot {})", slot + 1))
-                .on_press_maybe(enabled.then_some(Message::Slots(Action::OpenInChannel(card))))
-                .into(),
-        );
+                .name(format!("{home_label} (slot {slot})"))
+                .on_press_maybe(enabled.then_some(Message::Slots(Action::OpenInChannel(card)))),
+        ));
     }
-    trailing.push(
-        crate::ui_controls::icon_button(Icon::Close, "Remove from workspace (keeps pane open)")
-            .dense()
-            .name(format!("Remove slot {} from workspace", slot + 1))
-            .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card))))
-            .into(),
-    );
+    buttons.push(finish(
+        crate::ui_controls::icon_button(Icon::Minus, "Remove from workspace (keeps pane open)")
+            .name(format!("Remove slot {slot} from workspace"))
+            .on_press_maybe(enabled.then_some(Message::Slots(Action::Remove(card)))),
+    ));
+    buttons
+}
 
-    let band_row = widget::row::with_children(vec![
-        slot_number(slot, target),
-        slot_origin_label(props),
-        widget::row::with_children(trailing)
-            .spacing(space::XXS)
-            .align_y(Alignment::Center)
-            .into(),
-    ])
-    .spacing(space::S)
-    .align_y(Alignment::Center)
-    .padding([space::XXS, space::S])
-    .width(Length::Fill);
-
-    // Every slot keeps the exact same 2px top indicator band so moving the
-    // target mark between slots never shifts pane content vertically.
-    let target_bar = widget::container(iced::widget::Space::new())
+/// Soft translucent target fill laid over a slot's pane ONLY while the slot
+/// picker is actively targeting it. Always keeps one layer node around `pane`
+/// so opening or closing the picker never remounts pane widget state.
+pub(super) fn slot_target_fill_view<'a>(
+    picker_target: bool,
+    pane: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let fill = widget::container(iced::widget::Space::new())
         .width(Length::Fill)
-        .height(Length::Fixed(SLOT_TARGET_BAR_HEIGHT))
+        .height(Length::Fill)
         .class(cosmic::theme::Container::custom(move |theme| {
             widget::container::Style {
-                background: Some(iced::Background::Color(if target {
-                    design::accent_color(theme)
-                } else {
-                    iced::Color::TRANSPARENT
-                })),
+                background: picker_target.then(|| {
+                    iced::Background::Color(design::accent_color(theme).scale_alpha(0.08))
+                }),
                 ..Default::default()
             }
         }));
-
-    let header_body = widget::container(widget::column::with_children(vec![
-        target_bar.into(),
-        band_row.into(),
-    ]))
-    .width(Length::Fill)
-    .class(cosmic::theme::Container::custom(move |theme| {
-        let base = design::raised(theme);
-        let fill = if target {
-            design::mix(base, design::accent_color(theme), 0.10)
-        } else {
-            base
-        };
-        widget::container::Style {
-            background: Some(iced::Background::Color(fill)),
-            ..Default::default()
-        }
-    }));
-
-    let header: Element<'a, Message> = if props.has_trailing_rule {
-        widget::row::with_children(vec![header_body.into(), design::vertical_rule()])
-            .height(Length::Shrink)
-            .width(Length::Fill)
-            .into()
-    } else {
-        header_body.into()
-    };
-
-    widget::column::with_children(vec![header, design::horizontal_rule(), pane])
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    crate::interaction::layer(pane, fill.into())
 }
 
 impl Cagents {
@@ -796,10 +744,7 @@ impl Cagents {
         // Going to the pane waits for the focused repository's save, as
         // any open does.
         if self.focused_repository_is_saving() {
-            self.status = Some(TransientNotice::warning(
-                Raised::Asked,
-                "The focused repository is saving. Choose again when the save finishes.",
-            ));
+            self.report_command_awaits_save();
             return true;
         }
         false
@@ -954,6 +899,35 @@ impl Cagents {
         ]))
     }
 
+    /// Shows `card` in `opener`'s slot (or the marked slot when `opener` is
+    /// absent or not in a slot) and focuses it, when the workspace is showing
+    /// and no slot holds `card` yet. Returns `None` when `card` is already in
+    /// a slot or the workspace is not showing.
+    pub(super) fn show_in_slot_for(
+        &mut self,
+        card: CardId,
+        opener: Option<CardId>,
+    ) -> Option<Task<Message>> {
+        if !self.slots_ui.installed
+            || self.slots_ui.slots.contains(card)
+            || !card_is_open(&self.durable, card)
+        {
+            return None;
+        }
+        let anchor = opener
+            .filter(|id| self.slots_ui.slots.contains(*id))
+            .or_else(|| self.slots_target());
+        if !self.slots_ui.slots.open(card, anchor) {
+            return None;
+        }
+        self.slots_ui.placement = Placement::Marked;
+        self.slots_ui.arrival = Some(Arrival::Card(card));
+        Some(Task::batch([
+            self.install_slots(),
+            self.save_window_view_soon(),
+        ]))
+    }
+
     /// Notes that the next scope installed while the workspace shows puts
     /// `arrival` in the focused slot rather than replacing the strip.
     pub(super) fn arrive_in_slots(&mut self, arrival: Arrival) {
@@ -1017,10 +991,15 @@ impl Cagents {
             self.workspace.viewport_width(),
             self.panes_side_by_side(),
         );
-        if let Some(card) = arrived
-            .or(target)
-            .or_else(|| self.workspace.focused())
-            .filter(|card| self.slots_ui.slots.contains(*card))
+        if let Some(card) = [
+            arrived,
+            target,
+            self.workspace.focused(),
+            self.durable.focused,
+        ]
+        .into_iter()
+        .flatten()
+        .find(|card| self.slots_ui.slots.contains(*card))
         {
             let _ = strip.focus(card);
         }
@@ -1036,7 +1015,8 @@ impl Cagents {
         change: DurableChange,
     ) -> Task<Message> {
         self.slots_ui.installed = true;
-        let installed = self.install_strip(strip, None, change);
+        let offset = self.slots_ui.saved_offset.take();
+        let installed = self.install_strip(strip, offset, change);
         if changed {
             Task::batch([installed, self.save_window_view_soon()])
         } else {
@@ -1092,6 +1072,20 @@ impl Cagents {
         }
     }
 
+    /// Records where leaving the workspace returns when a restored workspace
+    /// has none yet, as one saved while the experiment was off does.
+    pub(super) fn ensure_slots_entered_from(&mut self) -> Task<Message> {
+        if self.slots_ui.slots.entered_from.is_none() {
+            self.slots_ui.slots.entered_from = Some(EnteredFrom {
+                channel: self.durable.active_channel,
+                path: self.active_workspace.clone(),
+            });
+            self.save_window_view_soon()
+        } else {
+            Task::none()
+        }
+    }
+
     /// Brings the strip in line with the mode: shows the workspace while it
     /// is on, shows the place the window returns to once it is off (the
     /// person left it, or turned the experiment off), and otherwise follows
@@ -1118,15 +1112,7 @@ impl Cagents {
                 // window leaves it for the workspace.
                 self.snapshot_workspace_scope();
                 // Back on after the experiment was off: entered from here.
-                let save = if self.slots_ui.slots.entered_from.is_none() {
-                    self.slots_ui.slots.entered_from = Some(EnteredFrom {
-                        channel: self.durable.active_channel,
-                        path: self.active_workspace.clone(),
-                    });
-                    self.save_window_view_soon()
-                } else {
-                    Task::none()
-                };
+                let save = self.ensure_slots_entered_from();
                 Task::batch([self.install_slots(), save])
             } else if self.slots_enabled() {
                 self.slots_ui.arrival = None;
@@ -1246,10 +1232,15 @@ impl Cagents {
     }
 
     /// Files `card`, opened in the workspace, with the pane it was opened
-    /// from: in its channel, or in the view that pane was filed in. A pane
-    /// in neither belongs where its directory puts it.
+    /// from: the pane whose inspector emitted the action when present, else
+    /// the marked pane, in its channel or in the view that pane was filed in.
+    /// A pane in neither belongs where its directory puts it.
     pub(super) fn register_slots_card(&mut self, card: CardId) {
-        if let Some(opener) = self.placement_anchor().filter(|opener| *opener != card) {
+        let opener = self
+            .inspector_action_card
+            .filter(|opener| *opener != card && self.workspace.card(*opener).is_some())
+            .or_else(|| self.placement_anchor().filter(|opener| *opener != card));
+        if let Some(opener) = opener {
             self.file_beside(card, opener);
         }
     }
@@ -1439,7 +1430,7 @@ impl Cagents {
                             .into()
                     },
                 ];
-                if let Some(indicator) = sidebar::attention_indicator(attention) {
+                if let Some(indicator) = sidebar::pane_attention_indicator(attention) {
                     cells.push(indicator);
                 }
                 cells.push(crate::ui_controls::passive_icon(
@@ -1592,13 +1583,13 @@ impl Cagents {
         Some(slot_number(slot, target))
     }
 
-    /// What a slot's tab tip adds: its number, and on the marked slot what
-    /// the mark means.
+    /// What a slot's tab tip adds: its number, and on the active slot what
+    /// happens when another pane is opened.
     pub(super) fn slots_tab_note(&self, card: CardId) -> Option<String> {
         let (slot, target) = self.slots_tab_slot(card)?;
         let slot = slot + 1;
         Some(if target {
-            format!("Slot {slot} \u{b7} {OPENS_HERE}: what you open next replaces this pane")
+            format!("Slot {slot} \u{b7} What you open next replaces this pane")
         } else {
             format!("Slot {slot}")
         })
@@ -1619,19 +1610,16 @@ impl Cagents {
         Some((slot, self.slots_target() == Some(card)))
     }
 
-    /// Owned props for [`slot_frame_view`].
-    pub(super) fn slot_frame_props(&self, card: CardId) -> SlotFrameProps {
-        let (slot, target) = self.slots_tab_slot(card).unwrap_or_default();
-        let (origin, project, place, home_label) = self.slot_frame_origin(card);
-        let has_trailing_rule = slot + 1 < self.slots_ui.slots.cards().len();
-        SlotFrameProps {
+    /// Owned props for a workspace slot's hover-revealed corner actions and
+    /// picker-target fill.
+    pub(super) fn slot_corner_props(&self, card: CardId) -> SlotCornerProps {
+        let (slot, _) = self.slots_tab_slot(card).unwrap_or_default();
+        let home_label = self.slot_home_label(card);
+        let picker_target = self.slot_picker_target() == Some(card);
+        SlotCornerProps {
             slot,
-            target,
-            origin,
-            project,
-            place,
             home_label,
-            has_trailing_rule,
+            picker_target,
         }
     }
 
@@ -1726,22 +1714,14 @@ impl Cagents {
         }
     }
 
-    /// Frames a slot's pane under a band naming its slot, outlined in the
-    /// accent with "Opens here" in the band on the slot what is opened next
-    /// goes into. Every slot has the same frame and band, so the mark moving
-    /// changes no pane's widgets, and the label shows at any slot width
-    /// without covering the pane.
+    /// Wraps a workspace slot's pane with the soft picker-target fill overlay
+    /// (transparent at rest, tinted only while the slot picker targets it).
     pub(super) fn slot_frame<'a>(
         &self,
         card: CardId,
         pane: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        slot_frame_view(
-            card,
-            &self.slot_frame_props(card),
-            self.modal_is_open(),
-            pane,
-        )
+        slot_target_fill_view(self.slot_picker_target() == Some(card), pane)
     }
 
     /// Where a slot's pane lives outside the workspace: the channel holding

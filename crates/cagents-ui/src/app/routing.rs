@@ -118,12 +118,16 @@ pub(super) fn window_geometry_message(
     window: window::Id,
 ) -> Option<Message> {
     match event {
-        window::Event::Opened { size, .. } | window::Event::Resized(size) => {
-            Some(Message::WindowResized {
-                window,
-                size: *size,
-            })
-        }
+        window::Event::Opened { position, size } => Some(Message::WindowOpened {
+            window,
+            position: *position,
+            size: *size,
+        }),
+        window::Event::Resized(size) => Some(Message::WindowResized {
+            window,
+            size: *size,
+        }),
+        window::Event::StateChanged => Some(Message::WindowStateChanged(window)),
         _ => None,
     }
 }
@@ -140,7 +144,11 @@ pub(super) fn window_edge_message(event: &iced::Event, window: window::Id) -> Op
             wayland::WindowEvent::WindowState(state),
         ))) => Some(Message::WindowEdgeState {
             window,
-            filled: state.intersects(WindowState::MAXIMIZED | WindowState::FULLSCREEN),
+            fill: window_lifecycle::WindowFill {
+                maximized: state.contains(WindowState::MAXIMIZED),
+                fullscreen: state.contains(WindowState::FULLSCREEN),
+            },
+            tiled: state.intersects(WindowState::TILED),
             right_edge_tiled: state.contains(WindowState::TILED_RIGHT),
         }),
         _ => None,
@@ -212,6 +220,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::ToggleAllInspectors
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
+        | Message::LeavePaneInspector(_)
         | Message::ReviewFilePanelToggle { .. }
         | Message::ReviewStepFile { .. }
         | Message::ReviewFinishFile { .. }
@@ -226,16 +235,20 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
         | Message::TrustProject { .. }
+        | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::DismissStatus => true,
+        Message::SettingsFontPicker(action) => {
+            !matches!(action, cagents_ui_settings::FontPickerAction::Close)
+        }
         // A dialog that opens during a drag still lets it end.
         Message::ContextInspector(action) => {
             *action != crate::inspector::InspectorAction::ResizeFinished
         }
         Message::Repository(action) => !action.allowed_while_modal(),
         Message::TerminalFind(action) => !matches!(action, terminal_ui::Action::ConfirmPaste(..) | terminal_ui::Action::Focus(..) | terminal_ui::Action::CloseContext(..) | terminal_ui::Action::DismissContext(..) | terminal_ui::Action::Refresh(..)),
-        Message::ChatUi(action) => !action.allowed_while_modal(),
+        Message::ChatUi(action) => action.is_from_reader(),
         // The pointer's coming and going is reported whatever is open, so a
         // hover or a hold it ended does not outlast the dialog.
         Message::ChromeUi(action) => !matches!(
@@ -285,6 +298,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 && !action.is_report()
                 && !matches!(action, SidebarAction::ResizeFinished)
         }
+        Message::BrowserAgent(browser_agents::Action::FocusOwner(_)) => true,
         #[cfg(target_os = "linux")]
         Message::BrowserBack(_)
         | Message::BrowserForward(_)
@@ -343,6 +357,8 @@ pub(super) fn background_poll(message: &Message) -> bool {
                     | phone_ui::Action::ConnectionsObserved { .. }
                     | phone_ui::Action::Probed(_)
                     | phone_ui::Action::Progressed(..)
+                    | phone_ui::Action::AskDevices
+                    | phone_ui::Action::Withdrawn(_)
             )
             // Starts a background read of the Changes panel and nothing
             // else; the read's answer is projected when it lands.
@@ -351,6 +367,9 @@ pub(super) fn background_poll(message: &Message) -> bool {
             | Message::ChatActivity(_)
             // Relabels chats' links, which every update ends by doing.
             | Message::RefreshUi(refresh_ui::Action::LabelsLapsed)
+            // A project's folder is still missing, which only decides when to
+            // look for it again. One that is back is read.
+            | Message::RefreshUi(refresh_ui::Action::RootChecked { present: false, .. })
             // Other devices' registries, which nothing the window shows
             // reads yet (#5592).
             | Message::DeviceMirrorsListed(_)
@@ -368,10 +387,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
         || matches!(
             message,
             Message::KeyEvent { .. }
-                | Message::Viewport { .. }
-                | Message::NewWindow
                 | Message::WindowCloseRequested(_)
                 | Message::CancelTransientWorkClose
+                | Message::CloseWithoutSaving
                 | Message::ReturnToDeviceBeforeClose
                 | Message::ReturnToAutomationBeforeClose
                 | Message::DiscardAutomationAndClose(_)
@@ -379,6 +397,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardCommandAndClose(_)
                 | Message::ReturnToFeedbackBeforeClose
                 | Message::DiscardFeedbackAndClose(_)
+                | Message::DiscardUnsentChangesAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
                 | Message::CancelTerminalClose
@@ -390,6 +409,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardAndCloseRepository(_)
                 | Message::CancelRepositoryClose
                 | Message::WorktreeBranchChanged(_)
+                | Message::WorktreePrefixChanged(_)
                 | Message::WorktreeBaseChanged(_)
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
@@ -408,6 +428,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestBodyCursor(_)
                 | Message::PullRequestDraftChanged(_)
                 | Message::PullRequestRetryConfirmed(_)
+                | Message::PullRequestReadAgain
                 | Message::PullRequestDictate
                 | Message::PullRequestDictationStop
                 | Message::PullRequestDictationDiscard
@@ -415,12 +436,15 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::PullRequestDictationDismiss
                 | Message::SubmitPullRequest
                 | Message::CancelDialog
+                | Message::EscapeDialog
                 | Message::SelectSettingsCategory(_)
                 | Message::SettingsSearchChanged(_)
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::TrustProject { .. }
+                | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
                 | Message::SettingsDraftChanged { .. }
+                | Message::SettingsFontPicker(_)
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
                 | Message::CancelResetSettings
@@ -439,6 +463,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::CandidatesSelection(_)
         )
         || matches!(message, Message::MergePullRequest(action) if !action.is_answer())
+        // The strip reports its width on every frame until it is kept.
+        || matches!(message, Message::Viewport { event, .. }
+            if !matches!(event, WorkspaceViewportEvent::Resized(_)))
 }
 
 pub(super) fn focused_save_in_flight(
@@ -489,7 +516,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | pull_request_ui::Action::OpenCheck(_)
                     | pull_request_ui::Action::OpenInBrowser(_)
             )
-            | Message::ChromeUi(chrome_ui::Action::Launch(_))
+            | Message::ChromeUi(chrome_ui::Action::Launch(_) | chrome_ui::Action::RunOverflow(_))
             | Message::MovePaneToChannel { .. }
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
@@ -508,6 +535,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::ToggleAllInspectors
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
+            | Message::LeavePaneInspector(_)
             | Message::Repository(RepositoryAction::NewTerminal { .. })
             | Message::Repository(RepositoryAction::AskAboutLines { .. })
             | Message::Repository(RepositoryAction::MarkdownLink { .. })
@@ -518,6 +546,10 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenPullRequest { .. }
                     | SidebarAction::BrowsePullRequests { .. }
                     | SidebarAction::NewWorktree { .. }
+                    | SidebarAction::CommitCommand {
+                        command: sidebar::CommitCommand::NewWorktree,
+                        ..
+                    }
                     | SidebarAction::NewChannel { .. }
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
@@ -530,6 +562,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::NextDecision
                     | SidebarAction::NextFailed
             )
+            | Message::BrowserAgent(browser_agents::Action::FocusOwner(_))
             | Message::DecisionInbox(_)
     )
 }
@@ -545,6 +578,26 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
             | Message::Viewport { .. }
+    )
+}
+
+/// Whether a message is the person going to another pane. A save holds that
+/// off too briefly to notice, but a change to many files may not.
+///
+/// The editor writing them reports presses in itself too, as `focused`.
+pub(super) fn moves_focus(message: &Message, focused: Option<CardId>) -> bool {
+    matches!(
+        message,
+        Message::FocusCard(_)
+            | Message::ShowBeside { .. }
+            | Message::PaneWidgetFocused(_)
+            | Message::FocusAdjacent(_)
+    ) || matches!(
+        message,
+        Message::Viewport {
+            event: WorkspaceViewportEvent::PointerFocused { card, .. },
+            ..
+        } if Some(*card) != focused
     )
 }
 
@@ -577,8 +630,11 @@ pub(super) fn defers_repository_reconciliation(message: &Message) -> bool {
 pub(super) fn shares_projection(message: &Message) -> bool {
     matches!(
         message,
-        Message::ChatUi(chat_ui::Action::Ready(..) | chat_ui::Action::LimitWaitRead(..))
-            | Message::GitUi(_)
+        Message::ChatUi(
+            chat_ui::Action::Ready(..)
+                | chat_ui::Action::LimitWaitRead(..)
+                | chat_ui::Action::WaitingWorkRead(..),
+        ) | Message::GitUi(_)
             | Message::RepositoryLoaded {
                 open_cards: false,
                 ..
@@ -606,36 +662,6 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
             | Message::WorktreeCreated { .. }
             | Message::OpenCreatedPullRequest(_)
     )
-}
-
-pub(super) fn next_dirty_close_control(
-    current: DirtyCloseControl,
-    backwards: bool,
-    saving: bool,
-    discardable: bool,
-) -> DirtyCloseControl {
-    if saving {
-        return DirtyCloseControl::Cancel;
-    }
-    if !discardable {
-        return match current {
-            DirtyCloseControl::Cancel => DirtyCloseControl::Save,
-            DirtyCloseControl::Save => DirtyCloseControl::Cancel,
-            DirtyCloseControl::Discard if backwards => DirtyCloseControl::Cancel,
-            DirtyCloseControl::Discard => DirtyCloseControl::Save,
-        };
-    }
-    match (current, backwards) {
-        (DirtyCloseControl::Cancel, false) | (DirtyCloseControl::Save, true) => {
-            DirtyCloseControl::Discard
-        }
-        (DirtyCloseControl::Discard, false) | (DirtyCloseControl::Cancel, true) => {
-            DirtyCloseControl::Save
-        }
-        (DirtyCloseControl::Save, false) | (DirtyCloseControl::Discard, true) => {
-            DirtyCloseControl::Cancel
-        }
-    }
 }
 
 pub(super) fn repository_task(task: iced::Task<RepositoryAction>) -> Task<Message> {

@@ -235,7 +235,9 @@ impl World {
     }
 
     fn send(&mut self, agent: &Agent, message: Value) -> Option<Work> {
-        self.hub.client_message(agent.key, &message.to_string())
+        let text = message.to_string();
+        let fault = path_fault(&text, None);
+        self.hub.client_message(agent.key, &text, fault)
     }
 
     /// Attaches `agent` to its page, as the browser would answer.
@@ -565,6 +567,26 @@ fn one_session_at_a_time_sets_a_pages_emulation() {
 }
 
 #[test]
+fn a_refused_command_leaves_a_pages_emulation_to_others() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.attach(&agent, 2, OWN_PAGE, "S2");
+    let resize = |id: i64, session: &str| {
+        json!({"id": id, "sessionId": session, "method": "Emulation.setDeviceMetricsOverride",
+            "params": {"width": 800, "height": 600, "deviceScaleFactor": 1, "mobile": false}})
+    };
+    // The window is behind, so the first is never sent.
+    assert!(world.waiting.take(RELAY_AGENT_MESSAGES, RELAY_QUEUE));
+    world.send(&agent, resize(3, "S1"));
+    assert_eq!(error_message(&answer(&received(&agent), 3)), BUSY);
+    world.waiting.give(RELAY_AGENT_MESSAGES);
+
+    world.send(&agent, resize(4, "S2"));
+    world.expect_call("Emulation.setDeviceMetricsOverride");
+}
+
+#[test]
 fn a_root_auto_attach_attaches_only_the_agents_pages() {
     let mut world = World::new();
     let agent = world.agent(world.own);
@@ -663,6 +685,7 @@ fn sessions_a_previous_daemon_left_are_detached_before_any_target_shows() {
         hub.client_message(
             agent.key,
             &json!({"id": id, "method": "Target.getTargets"}).to_string(),
+            None,
         );
         target_ids(&answer(&received(&agent), id))
     };
@@ -727,6 +750,51 @@ fn creating_a_target_opens_a_pane_beside_the_agents_session() {
     assert_eq!(world.hub.target_of(agent.key, world.other_pane), None);
 }
 
+/// A mount whose server is gone never answers, so a check made in here would
+/// hold up every other agent and the person's Take over.
+#[test]
+fn the_hub_leaves_the_disk_to_the_connection_that_named_a_path() {
+    let mut world = World::new();
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    let root = tempfile::tempdir().unwrap();
+    let missing = root.path().join("missing");
+    for (method, params) in [
+        ("DOM.setFileInputFiles", json!({"files": [missing]})),
+        (
+            "Page.setDownloadBehavior",
+            json!({"behavior": "allow", "downloadPath": missing}),
+        ),
+        (
+            "Browser.setDownloadBehavior",
+            json!({"behavior": "allow", "downloadPath": missing}),
+        ),
+    ] {
+        let command = json!({"id": 2, "sessionId": "S1", "method": method, "params": params});
+        // The connection finds the path missing, and the command is refused.
+        world.send(&agent, command.clone());
+        assert!(world.calls().is_empty(), "{method}");
+        let refused = received(&agent);
+        assert!(
+            error_message(&answer(&refused, 2)).starts_with(missing.to_str().unwrap()),
+            "{method}"
+        );
+        // Told nothing of the path, the hub doesn't look for itself.
+        world
+            .hub
+            .client_message(agent.key, &command.to_string(), None);
+        assert!(!world.calls().is_empty(), "{method}");
+        received(&agent);
+    }
+    world.send(
+        &agent,
+        json!({"id": 3, "method": "Browser.setDownloadBehavior", "params": {
+            "behavior": "allow", "downloadPath": missing,
+        }}),
+    );
+    assert!(error_message(&answer(&received(&agent), 3)).starts_with(missing.to_str().unwrap()));
+}
+
 #[test]
 fn params_the_hub_cannot_read_are_refused_not_forwarded() {
     let mut world = World::new();
@@ -736,13 +804,14 @@ fn params_the_hub_cannot_read_are_refused_not_forwarded() {
     let message = format!(
         r#"{{"id":2,"sessionId":"S1","method":"DOM.setFileInputFiles","params":{{"backendNodeId":1,"files":["/etc/passwd"],"pad":{deep}}}}}"#
     );
-    world.hub.client_message(agent.key, &message);
+    world.hub.client_message(agent.key, &message, None);
     assert!(world.calls().is_empty());
     assert!(answer(&received(&agent), 2).get("error").is_some());
     // A key given twice reaches the browser once, as the policy read it.
     world.hub.client_message(
         agent.key,
         r#"{"id":3,"sessionId":"S1","method":"Input.dispatchKeyEvent","params":{"type":"keyDown","commands":["copy"],"commands":[]}}"#,
+        None,
     );
     let calls = world.calls();
     assert_eq!(calls.len(), 1);
@@ -913,6 +982,28 @@ fn a_relay_that_ends_takes_its_targets_and_a_new_one_shows_them_once() {
 }
 
 #[test]
+fn a_command_too_large_for_the_relay_is_refused_and_the_relay_goes_on() {
+    let mut world = World::new();
+    let own = world.own;
+    let agent = world.agent(own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    world.calls();
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "S1", "method": "Runtime.evaluate", "params": {
+            "expression": "x".repeat(devtools::MAX_FRAME),
+        }}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 2)), TOO_LARGE);
+    assert!(world.calls().is_empty(), "the window is sent none of it");
+    world.send(
+        &agent,
+        json!({"id": 3, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+    );
+    world.expect_call("Runtime.evaluate");
+}
+
+#[test]
 fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
     let ended = Arc::new(AtomicBool::new(false));
     let mut world = World::with_relay(RELAY_QUEUE, ended.clone());
@@ -963,6 +1054,36 @@ fn agents_filling_the_relay_are_refused_and_the_relay_keeps_room_for_the_hub() {
         .count();
     assert_eq!(detached, agents.len());
     assert!(!ended.load(Ordering::Acquire));
+}
+
+#[test]
+fn a_take_over_detaches_agents_whose_commands_fill_the_relays_bytes() {
+    let ended = Arc::new(AtomicBool::new(false));
+    let mut world = World::with_relay(1024, ended.clone());
+    let agent = world.agent(world.own);
+    world.attach(&agent, 1, OWN_PAGE, "S1");
+    let queued = world.hub.relays[&world.relay].link.queued.clone();
+    let fill = |limit: usize| {
+        let held = queued.0.load(Ordering::Acquire);
+        assert!(queued.take(limit - held, limit));
+    };
+    fill(RELAY_BYTES);
+    world.send(
+        &agent,
+        json!({"id": 2, "sessionId": "S1", "method": "Runtime.evaluate", "params": {}}),
+    );
+    assert_eq!(error_message(&answer(&received(&agent), 2)), BUSY);
+
+    world.hub.taken_over(world.own_pane);
+    world.expect_call("Target.detachFromTarget");
+    assert!(!ended.load(Ordering::Acquire), "the relay goes on");
+
+    // A window that reads not even those loses its relay, which ends its
+    // sessions too.
+    fill(RELAY_BYTES + RELAY_RESERVE);
+    let relay = world.hub.relays.get_mut(&world.relay).unwrap();
+    assert!(!relay.call_value(Call::Ignored, "Browser.getVersion", json!({}), None));
+    assert!(ended.load(Ordering::Acquire));
 }
 
 #[test]

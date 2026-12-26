@@ -70,6 +70,41 @@ pub(super) fn put_back_into(
     (shown, offered)
 }
 
+/// Older merge edits that gave way to a later save, adapted to what GitHub
+/// suggests `now`, skipping anything identical to `now`, `shown`, or `earlier`.
+pub(super) fn aside_earlier_for(
+    aside: &[UnsentMerge],
+    key: &PullRequestKey,
+    now: &MergeMessage,
+    shown: &MergeMessage,
+    earlier: &[MergeEdit],
+) -> Vec<MergeEdit> {
+    let mut added = Vec::new();
+    for unsent in aside
+        .iter()
+        .filter(|unsent| is_same(&unsent.pull_request, key))
+    {
+        let own = MergeEdit {
+            suggested: unsent.suggested.clone(),
+            message: unsent.message.clone(),
+        };
+        for edit in unsent.earlier.iter().cloned().chain(std::iter::once(own)) {
+            let edit = following(&edit, now);
+            if same_message(&edit.message, now)
+                || same_message(&edit.message, shown)
+                || earlier
+                    .iter()
+                    .chain(&added)
+                    .any(|known| same_message(&known.message, &edit.message))
+            {
+                continue;
+            }
+            added.push(edit);
+        }
+    }
+    added
+}
+
 impl Dialog {
     /// The message as the person has it, if anything in it is theirs.
     pub(super) fn own_edit(&self) -> Option<MergeEdit> {
@@ -129,6 +164,10 @@ impl State {
         self.unsent = unsent;
     }
 
+    pub(in crate::app) fn restore_aside_messages(&mut self, aside: Vec<UnsentMerge>) {
+        self.aside = aside;
+    }
+
     /// Keeps the open question's message as the person has just left it.
     pub(super) fn keep_message(&mut self) {
         let Some(dialog) = &self.dialog else {
@@ -143,6 +182,8 @@ impl State {
     pub(super) fn forget_message(&mut self, merged: &PullRequestKey) {
         self.unsent
             .retain(|unsent| !is_same(&unsent.pull_request, merged));
+        self.aside
+            .retain(|unsent| !is_same(&unsent.pull_request, merged));
     }
 
     /// Lets go of what was written for pull requests `seen` to have merged,
@@ -154,6 +195,8 @@ impl State {
     ) -> bool {
         let kept = self.unsent.len();
         self.unsent
+            .retain(|unsent| !seen.has_merged(&unsent.pull_request));
+        self.aside
             .retain(|unsent| !seen.has_merged(&unsent.pull_request));
         self.unsent.len() < kept
     }

@@ -23,7 +23,7 @@ pub(in crate::app) async fn close_save_reply(task: Task<Message>) -> Message {
     panic!("window save did not answer");
 }
 
-fn chat_window() -> (Cagents, window::Id, CardId, tempfile::TempDir) {
+pub(in crate::app) fn chat_window() -> (Cagents, window::Id, CardId, tempfile::TempDir) {
     let mut app = context_inspector_test_app(true);
     let window = window::Id::unique();
     app.core.set_main_window_id(Some(window));
@@ -102,6 +102,14 @@ async fn refused_window_save_keeps_the_draft_and_retry_saves_before_exit() {
             .unwrap()
             .contains("Close the window again to retry")
     );
+
+    // It asks whether to close all the same, and keeps the window otherwise.
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert!(app.modal_view().is_some());
+    drop(app.update(Message::CancelTransientWorkClose));
+    assert!(app.dialogs.close_save_error.is_none());
+    drop(app.update(Message::CloseWithoutSaving));
+    assert!(app.window_exit.exit.is_none(), "nothing asks any more");
 
     let CardKind::Chat(chat) = &mut app.card_state_mut(card).unwrap().kind else {
         panic!("chat card");
@@ -205,5 +213,113 @@ fn window_close_keeps_the_window_if_the_writer_is_unavailable() {
             .entries
             .iter()
             .any(|entry| { entry.notice.key == Some(NoticeKey::WindowCloseSave) })
+    );
+
+    // Trying again asks again, and the person can always leave.
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.window_exit.exit.is_none());
+    assert!(app.dialogs.close_save_error.is_some());
+
+    // What was typed since the save began is asked about by itself.
+    app.automation_ui.update(crate::automation_ui::Action::New);
+    app.automation_ui
+        .update(crate::automation_ui::Action::Field(
+            crate::automation_ui::Field::Name,
+            "Typed while saving".into(),
+        ));
+    drop(app.update(Message::CloseWithoutSaving));
+    assert!(app.window_exit.exit.is_none());
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    assert!(app.dialogs.close_save_error.is_none());
+    assert!(app.automation_ui.discard_draft_before_close());
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    drop(app.update(Message::CloseWithoutSaving));
+    assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
+}
+
+#[tokio::test]
+async fn a_repeated_window_close_save_failure_clears_on_retry_and_announces_again() {
+    use cosmic::iced::advanced::renderer::Headless;
+    use cosmic::iced::{Font, Pixels};
+    use iced_accessibility::accesskit::{Live, Role};
+
+    let (mut app, window, card, _directory) = chat_window();
+    app.settings.show_status_bar = true;
+    app.notices.clear();
+    let renderer = cosmic::Renderer::new(Font::default(), Pixels(14.0), Some("tiny-skia"))
+        .await
+        .expect("a headless renderer");
+    let status_announcements = |app: &Cagents| -> Vec<(String, Option<Live>)> {
+        accessible_nodes(
+            &mut app.notice_row(),
+            &renderer,
+            iced::Size::new(900.0, 20.0),
+        )
+        .iter()
+        .map(iced_accessibility::A11yNode::node)
+        .filter(|node| node.role() == Role::Status)
+        .filter_map(|node| Some((node.label()?.to_owned(), node.live())))
+        .collect()
+    };
+
+    let CardKind::Chat(chat) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("chat card");
+    };
+    chat.id = TerminalId::new();
+
+    let expected_message = "The window stayed open because its panes and drafts couldn't be saved.";
+
+    // First failure announces in the status bar's assertive live region.
+    let first = app.update(Message::WindowCloseRequested(window));
+    let first_refusal = close_save_reply(first).await;
+    drop(app.update(first_refusal));
+    let first_entry = app
+        .notices
+        .entries
+        .iter()
+        .find(|entry| entry.notice.key == Some(NoticeKey::WindowCloseSave))
+        .expect("first close save failure notice");
+    let first_id = first_entry.id;
+    assert_eq!(first_entry.repeats, 1);
+    assert_eq!(
+        status_announcements(&app),
+        vec![(expected_message.to_owned(), Some(Live::Assertive))]
+    );
+
+    // Cancelling the dialog keeps the standing notice until a retry begins.
+    drop(app.update(Message::CancelTransientWorkClose));
+    assert_eq!(
+        status_announcements(&app),
+        vec![(expected_message.to_owned(), Some(Live::Assertive))]
+    );
+
+    // Retrying the close resolves the first notice as the retry starts,
+    // clearing the status bar's live region before the second answer lands.
+    let second = app.update(Message::WindowCloseRequested(window));
+    assert!(
+        !app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.key == Some(NoticeKey::WindowCloseSave))
+    );
+    assert_eq!(app.notice_row_says(), None);
+    assert!(status_announcements(&app).is_empty());
+
+    // An identical second failure produces a fresh notice and repopulates the
+    // live region so a screen reader announces it again.
+    let second_refusal = close_save_reply(second).await;
+    drop(app.update(second_refusal));
+    let second_entry = app
+        .notices
+        .entries
+        .iter()
+        .find(|entry| entry.notice.key == Some(NoticeKey::WindowCloseSave))
+        .expect("second close save failure notice");
+    assert_ne!(second_entry.id, first_id);
+    assert_eq!(second_entry.repeats, 1);
+    assert_eq!(
+        status_announcements(&app),
+        vec![(expected_message.to_owned(), Some(Live::Assertive))]
     );
 }

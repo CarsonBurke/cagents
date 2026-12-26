@@ -191,7 +191,15 @@ pub enum Call {
     /// Send a [`Event::Conversation`] with `reset` now, then one for each
     /// change. Only sessions with `watchable` set can be watched.
     #[serde(rename = "conversation.watch")]
-    WatchConversation { session: String },
+    WatchConversation {
+        session: String,
+        /// Whether the person comes back to the conversation they had open,
+        /// whose loaded items and place in it are kept for as long as the
+        /// connection lasts, rather than opening it. Without it, the loaded
+        /// items are kept if they go up to the newest one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        returning: Option<bool>,
+    },
     #[serde(rename = "conversation.unwatch")]
     UnwatchConversation { session: String },
     /// Follow one listed terminal agent's read-only screen.
@@ -220,6 +228,16 @@ pub enum Call {
     /// state says `has_earlier`.
     #[serde(rename = "conversation.load_earlier")]
     LoadEarlier { session: String },
+    /// Show a watched conversation's newest items again, when its state says
+    /// `has_later`.
+    #[serde(rename = "conversation.latest")]
+    ShowLatest {
+        session: String,
+        /// The app asks by itself, since the person was at the end when they
+        /// were left out. Then a window that others read stays where it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        following: Option<bool>,
+    },
     /// Read the saved output of an item in the watched transcript.
     #[serde(rename = "conversation.output")]
     ReadOutput {
@@ -727,6 +745,7 @@ impl Call {
         "conversation.read_checkpoint",
         "conversation.read",
         "conversation.load_earlier",
+        "conversation.latest",
         "conversation.output",
         "conversation.diff",
         "conversation.image",
@@ -793,6 +812,7 @@ impl Call {
             | Self::UnwatchTerminal { .. }
             | Self::RefreshReadCheckpoint { .. }
             | Self::LoadEarlier { .. }
+            | Self::ShowLatest { .. }
             | Self::ReadOutput { .. }
             | Self::ReadDiff { .. }
             | Self::ReadImage { .. }
@@ -1681,6 +1701,12 @@ pub struct Session {
     /// in a line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestSummary>,
+    /// Where to decide what a `waiting` session asked to save or schedule, and
+    /// what that is, as `Decide on your computer: Save the command “Release
+    /// notes”`. Show it as it is: no `request` goes with it, and only the
+    /// computer's window decides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_request: Option<String>,
     /// The provider has exited; its conversation may still be readable.
     pub exited: bool,
     /// The provider's last reported failure, such as a usage limit.
@@ -1893,6 +1919,29 @@ pub struct SavedConversations {
     /// again may find more, or a better match.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reading: bool,
+    /// Why the search didn't look through everything that was said, so that
+    /// what matches may be missing. Absent when it did, for a search of no
+    /// words, and from a computer from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsearched: Option<Unsearched>,
+}
+
+/// Why a `history.search` didn't look through everything that was said. Each
+/// passes: asked again after a pause, it may find more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unsearched {
+    /// Much of it is still to be read for the first time, which can take the
+    /// computer many minutes.
+    Reading,
+    /// Only the latest is still to be read, which takes a moment.
+    Latest,
+    /// Some of it couldn't be read, or not in the time a search has.
+    Partly,
+    /// None of it could be searched.
+    Failed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// A conversation a provider keeps in its history on the computer.
@@ -2045,6 +2094,10 @@ pub struct ConversationState {
     /// Older items exist beyond the window; `conversation.load_earlier`
     /// fetches them.
     pub has_earlier: bool,
+    /// Newer items exist beyond the window, whose last item says so. A
+    /// computer that sends this takes `conversation.latest`, which shows them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_later: bool,
     pub loading_earlier: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,

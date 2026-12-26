@@ -91,7 +91,7 @@ pub(super) struct Trail {
     forward: Vec<Place>,
     /// The file being opened is one the reader is going back or forward to,
     /// so opening it is not a jump of its own.
-    travelling: bool,
+    pub(super) travelling: bool,
     /// What is on screen is a match shown to a reader moving through a list
     /// of them, who left the place on the trail to look. The next match
     /// replaces it, and going to one is the end of that same jump.
@@ -214,6 +214,12 @@ impl RepositoryRuntime {
     /// Whether there is a place to go that way.
     pub fn can_travel(&self, travel: Travel) -> bool {
         self.next_place(travel).is_some()
+    }
+
+    /// How many places there are to go back to, which tells one visit to a
+    /// file from a later one.
+    pub fn places_behind(&self) -> usize {
+        self.trail.back.len()
     }
 
     /// Whether unsaved text here holds the reader back from the next place

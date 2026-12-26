@@ -3120,6 +3120,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     *modifiers,
                     text.as_deref(),
                     *repeat,
+                    option_types(),
                 );
                 // A repeat is of the key that was pressed, whatever a Shift or
                 // Num Lock pressed since makes of it.
@@ -3199,7 +3200,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 state.modifiers = map_iced_modifiers(*modifiers);
                 // The child is owed the release of what it was sent, whatever
                 // the chord or the pane has become since.
-                if let Some(sent) = state.child_keys.release_key(*physical_key, state.modifiers) {
+                let released = release_modifiers(modified_key, *modifiers, option_types());
+                if let Some(sent) = state.child_keys.release_key(*physical_key, released) {
                     match sent {
                         Ok(()) => shell.capture_event(),
                         Err(error) => {
@@ -3250,7 +3252,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                 if !reaches_the_child(*modifiers) {
                     return;
                 }
-                let input = key_release(key, modified_key, *physical_key, *modifiers);
+                let input =
+                    key_release(key, modified_key, *physical_key, *modifiers, option_types());
                 match self.handle.key(input) {
                     Ok(()) => shell.capture_event(),
                     Err(error) => self.publish_error(TerminalWidgetCommand::Input, error, shell),
@@ -4452,7 +4455,50 @@ fn map_iced_modifiers(modifiers: keyboard::Modifiers) -> KeyModifiers {
     }
 }
 
-/// The press iced reported, as the encoder takes it.
+/// Whether the key iced reports as Alt is a Mac's Option on a keyboard layout
+/// where it types further characters.
+///
+/// The keyboard decides, not the device the terminal runs on: its program is
+/// told of Alt only where Alt is meant.
+fn option_types() -> bool {
+    !iced_winit::option_key::is_alt()
+}
+
+/// The modifiers of a key that typed a character with Option: none that went
+/// into the character. A program with the kitty protocol would otherwise be
+/// told of Option+8 instead of the `{`. With Control or Command the key is a
+/// chord, and Option part of it.
+fn without_option(modifiers: KeyModifiers) -> KeyModifiers {
+    if !modifiers.alt || modifiers.control || modifiers.super_key {
+        return modifiers;
+    }
+    KeyModifiers {
+        alt: false,
+        shift: false,
+        ..modifiers
+    }
+}
+
+/// The modifiers a key came up with, as its press reported them: a release
+/// carries no text to tell whether Option typed with it.
+fn release_modifiers(
+    modified_key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    option_types: bool,
+) -> KeyModifiers {
+    let modifiers = map_iced_modifiers(modifiers);
+    // Space is a character to iced, too.
+    let types = matches!(modified_key, keyboard::Key::Character(_));
+    if option_types && types {
+        without_option(modifiers)
+    } else {
+        modifiers
+    }
+}
+
+/// The press iced reported, as the encoder takes it. Where Option types, it
+/// chose the text and is no modifier of it; with a key that types nothing,
+/// such as an arrow or Backspace, it is Alt on every layout.
 fn key_press(
     key: &keyboard::Key,
     modified_key: &keyboard::Key,
@@ -4460,7 +4506,10 @@ fn key_press(
     modifiers: keyboard::Modifiers,
     text: Option<&str>,
     repeat: bool,
+    option_types: bool,
 ) -> KeyInput {
+    let text = key_text(text, modified_key);
+    let modifiers = map_iced_modifiers(modifiers);
     KeyInput {
         action: if repeat {
             KeyAction::Repeat
@@ -4468,8 +4517,12 @@ fn key_press(
             KeyAction::Press
         },
         key: map_iced_key(key, modified_key, physical_key),
-        modifiers: map_iced_modifiers(modifiers),
-        text: key_text(text, modified_key),
+        modifiers: if option_types && text.is_some() {
+            without_option(modifiers)
+        } else {
+            modifiers
+        },
+        text,
         unshifted_codepoint: character_from_key(key),
     }
 }
@@ -4480,11 +4533,12 @@ fn key_release(
     modified_key: &keyboard::Key,
     physical_key: keyboard::key::Physical,
     modifiers: keyboard::Modifiers,
+    option_types: bool,
 ) -> KeyInput {
     KeyInput {
         action: KeyAction::Release,
         key: map_iced_key(key, modified_key, physical_key),
-        modifiers: map_iced_modifiers(modifiers),
+        modifiers: release_modifiers(modified_key, modifiers, option_types),
         text: None,
         unshifted_codepoint: character_from_key(key),
     }
@@ -4500,13 +4554,16 @@ fn key_release(
 /// the key's own text, as Ghostty's GTK and macOS front ends do. Enter, Tab,
 /// Escape and Backspace type control characters even without Ctrl; they hand
 /// over no text, and the encoder names them from the key alone.
+///
+/// U+007F is one of them: macOS types it for Backspace and Linux for Ctrl+8.
+/// As text it would make Option+Backspace delete a character, not a word, in a
+/// program with the kitty protocol. The C1 controls, U+0080 to U+009F, are no
+/// key's text either, and a program could read one as the start of a sequence.
 fn key_text(text: Option<&str>, modified_key: &keyboard::Key) -> Option<String> {
     let text = text?;
     let mut characters = text.chars();
-    let lone_control = characters
-        .next()
-        .is_some_and(|character| u32::from(character) < 0x20)
-        && characters.next().is_none();
+    let lone_control =
+        characters.next().is_some_and(char::is_control) && characters.next().is_none();
     if !lone_control {
         return Some(text.to_owned());
     }

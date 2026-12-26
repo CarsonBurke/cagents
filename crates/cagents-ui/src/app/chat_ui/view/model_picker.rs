@@ -45,7 +45,7 @@ pub(in crate::app::chat_ui) fn advertised_default<'a>(
 }
 
 /// Provider identifiers stay in the protocol; people see these names everywhere.
-pub(in crate::app::chat_ui) fn effort_label(effort: &str) -> Cow<'_, str> {
+pub(in crate::app) fn effort_label(effort: &str) -> Cow<'_, str> {
     match effort {
         "low" => "Low".into(),
         "medium" => "Medium".into(),
@@ -55,6 +55,116 @@ pub(in crate::app::chat_ui) fn effort_label(effort: &str) -> Cow<'_, str> {
         "minimal" => "Minimal".into(),
         "none" => "None".into(),
         _ => effort.into(),
+    }
+}
+
+/// Reasoning effort suffixes an ACP combined model identifier may carry when a
+/// cached catalog entry does not list its levels yet.
+const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "minimal", "none"];
+
+/// The human model name and, where `model` was a combined ACP model+effort
+/// identifier such as `gemini-4-neon-xhigh`, the split effort token.
+pub(in crate::app) fn resolve_model_label_parts<'a>(
+    provider: Provider,
+    model: &'a str,
+    catalogs: impl IntoIterator<Item = &'a [chat::Model]>,
+) -> (Cow<'a, str>, Option<&'a str>) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return (Cow::Borrowed(trimmed), None);
+    }
+    let lists: Vec<&'a [chat::Model]> = catalogs.into_iter().collect();
+    for models in &lists {
+        if let Some(listed) = crate::chat::draft_model::listed(models, trimmed) {
+            return (Cow::Borrowed(&listed.label), None);
+        }
+        if trimmed.eq_ignore_ascii_case("default")
+            && let Some(listed) = models.iter().find(|entry| entry.id == "default")
+        {
+            return (Cow::Borrowed(&listed.label), None);
+        }
+    }
+    if provider.speaks_acp() {
+        for models in &lists {
+            for listed in *models {
+                if listed.id == "default" {
+                    continue;
+                }
+                let matches_base = |base: &str| base.eq_ignore_ascii_case(&listed.id);
+                let split = if !listed.reasoning.is_empty() {
+                    crate::chat::acp_levels::split(trimmed, &listed.reasoning, matches_base)
+                } else {
+                    crate::chat::acp_levels::split(trimmed, KNOWN_EFFORTS, matches_base)
+                };
+                if let Some((_, level)) = split {
+                    return (Cow::Borrowed(&listed.label), Some(level));
+                }
+            }
+        }
+    }
+    (Cow::Borrowed(trimmed), None)
+}
+
+/// The human name `catalogs` give `model` on `provider`, or `model` itself
+/// when no catalog names it.
+pub(in crate::app) fn resolve_model_label<'a>(
+    provider: Provider,
+    model: &'a str,
+    catalogs: impl IntoIterator<Item = &'a [chat::Model]>,
+) -> Cow<'a, str> {
+    match resolve_model_label_parts(provider, model, catalogs) {
+        (label, Some(level)) => Cow::Owned(format!("{label} · {}", effort_label(level))),
+        (label, None) => label,
+    }
+}
+
+/// Snapshot of known provider model catalogs shared with chat views so agent
+/// lists and transcript cards name models of any provider in human words.
+#[derive(Debug, Default)]
+pub(in crate::app) struct ModelCatalogs {
+    version: u64,
+    by_provider: BTreeMap<Provider, Vec<chat::Model>>,
+}
+
+impl ModelCatalogs {
+    pub(in crate::app) fn new(
+        version: u64,
+        by_provider: BTreeMap<Provider, Vec<chat::Model>>,
+    ) -> Self {
+        Self {
+            version,
+            by_provider,
+        }
+    }
+
+    pub(in crate::app) fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(in crate::app) fn label_parts_with<'a>(
+        &'a self,
+        provider: Provider,
+        model: &'a str,
+        extra: &'a [chat::Model],
+    ) -> (Cow<'a, str>, Option<&'a str>) {
+        let catalogs = (!extra.is_empty())
+            .then_some(extra)
+            .into_iter()
+            .chain(self.by_provider.get(&provider).map(Vec::as_slice));
+        resolve_model_label_parts(provider, model, catalogs)
+    }
+
+    pub(in crate::app) fn label_with<'a>(
+        &'a self,
+        provider: Provider,
+        model: &'a str,
+        extra: &'a [chat::Model],
+    ) -> Cow<'a, str> {
+        let catalogs = (!extra.is_empty())
+            .then_some(extra)
+            .into_iter()
+            .chain(self.by_provider.get(&provider).map(Vec::as_slice));
+        resolve_model_label(provider, model, catalogs)
     }
 }
 
@@ -334,6 +444,20 @@ pub(in crate::app::chat_ui) fn default_display_parts(title: &str) -> Option<&str
         .filter(|inner| !inner.is_empty())
 }
 
+/// A footer's model label with a default named only by the model it resolves
+/// to, for one with room for little more: "Opus 5.5 · High" for
+/// "Default (Opus 5.5) · High".
+pub(super) fn without_default(label: Cow<'_, str>) -> Cow<'_, str> {
+    let (model, rest) = match label.find(" · ") {
+        Some(at) => label.split_at(at),
+        None => (&*label, ""),
+    };
+    match default_display_parts(model) {
+        Some(resolved) => format!("{resolved}{rest}").into(),
+        None => label,
+    }
+}
+
 /// The model picker's scrolling list, which starts at its top whenever what
 /// it lists changes.
 pub(in crate::app::chat_ui) const MODEL_LIST: &str = "chat-model-list";
@@ -455,45 +579,130 @@ pub(super) fn effort_segment_label(effort: &str) -> Cow<'_, str> {
     }
 }
 
-/// The reasoning effort `model` offers, as one row of segments: the
-/// provider's default, then each level. `chosen` is selected.
+/// Maximum number of reasoning choices (including Default) shown as a single
+/// horizontal segmented row before switching to full-width option rows.
+const REASONING_MAX_SEGMENTS: usize = 6;
+/// Maximum character length for any single segment label in the horizontal row.
+const REASONING_MAX_SEGMENT_LABEL_CHARS: usize = 8;
+/// Maximum combined character count across all horizontal segment labels so
+/// segments stay readable inside [`design::MODEL_POPUP_WIDTH`].
+const REASONING_MAX_SEGMENT_TOTAL_CHARS: usize = 32;
+/// Maximum height of the scrollable full-width reasoning list when a provider
+/// advertises too many or too-long reasoning labels for one segmented row.
+const REASONING_LIST_CEILING: f32 = 168.0;
+
+/// Whether `rows` fit comfortably on a single horizontal segmented row inside
+/// the model picker without crushing segment labels.
+fn reasoning_fits_in_segments(rows: &[(Option<&str>, Cow<'_, str>)]) -> bool {
+    if rows.len() > REASONING_MAX_SEGMENTS {
+        return false;
+    }
+    let mut total_chars = 0usize;
+    for (effort, _) in rows {
+        let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
+        let len = label.chars().count();
+        if len > REASONING_MAX_SEGMENT_LABEL_CHARS {
+            return false;
+        }
+        total_chars += len;
+    }
+    total_chars <= REASONING_MAX_SEGMENT_TOTAL_CHARS
+}
+
+/// The reasoning effort `model` offers: one row of segments when the choices
+/// fit comfortably across the picker, or full-width scrollable option rows for
+/// larger catalogs or long provider-defined labels. `chosen` is selected.
 pub(super) fn reasoning_control<'a>(
     target: Target,
     model: &'a chat::Model,
     default: Option<&str>,
     chosen: Option<&str>,
 ) -> Element<'a, Message> {
-    let segments = reasoning_rows(model, default)
+    let rows = reasoning_rows(model, default);
+    let choice_id = |index: usize, effort: Option<&str>| {
+        card_control_id(
+            target.card,
+            &match effort {
+                None => "chat-reasoning-choice-default".into(),
+                Some(_) => format!("chat-reasoning-choice-{}", index - 1),
+            },
+        )
+    };
+    if reasoning_fits_in_segments(&rows) {
+        let segments = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, (effort, title))| {
+                let selected = effort == chosen;
+                let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
+                let mut segment = crate::ui_controls::Segment::new(label, selected)
+                    .name(title.clone())
+                    .id(choice_id(index, effort))
+                    .on_press(action(Action::Reasoning(
+                        target,
+                        model.id.clone(),
+                        effort.map(str::to_owned),
+                    )));
+                // The default's segment is too narrow to say which level it is.
+                if effort.is_none() && default.is_some() {
+                    segment = segment.tooltip(title);
+                }
+                segment
+            })
+            .collect();
+        return widget::container(crate::ui_controls::segmented_full_width(segments, true))
+            .padding(design::with_vertical_rail(iced::Padding::ZERO))
+            .width(Length::Fill)
+            .into();
+    }
+
+    let options: Vec<Element<'a, Message>> = rows
         .into_iter()
         .enumerate()
         .map(|(index, (effort, title))| {
             let selected = effort == chosen;
-            let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
-            let mut segment = crate::ui_controls::Segment::new(label, selected)
-                .name(title.clone())
-                .id(card_control_id(
-                    target.card,
-                    &match effort {
-                        None => "chat-reasoning-choice-default".into(),
-                        Some(_) => format!("chat-reasoning-choice-{}", index - 1),
-                    },
-                ))
-                .on_press(action(Action::Reasoning(
+            let (visible_title, tag) = match (effort, default_display_parts(title.as_ref())) {
+                (None, Some(resolved)) => (
+                    Cow::Owned(resolved.to_owned()),
+                    Some(Cow::Borrowed("Default")),
+                ),
+                _ => (title.clone(), None),
+            };
+            picker_choice_row(
+                visible_title,
+                None,
+                tag,
+                false,
+                title,
+                choice_id(index, effort),
+                selected,
+                action(Action::Reasoning(
                     target,
                     model.id.clone(),
                     effort.map(str::to_owned),
-                )));
-            if selected {
-                segment = segment.description("Selected");
-            }
-            // The default's segment is too narrow to say which level it is.
-            if effort.is_none() && default.is_some() {
-                segment = segment.tooltip(title);
-            }
-            segment
+                )),
+            )
         })
         .collect();
-    crate::ui_controls::segmented_full_width(segments, true)
+    widget::container(crate::interaction::overflow_fade_y(
+        widget::scrollable(crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(options)
+                .spacing(design::POPOVER_ROW_GAP)
+                .padding(design::with_vertical_rail(
+                    iced::Padding::ZERO.bottom(space::XS),
+                )),
+        ))
+        .id(card_control_id(target.card, "chat-reasoning-list"))
+        .direction(iced::widget::scrollable::Direction::Vertical(
+            design::scrollbar(),
+        ))
+        .height(Length::Shrink),
+        design::floating_fill,
+    ))
+    .max_height(REASONING_LIST_CEILING)
+    .width(Length::Fill)
+    .clip(true)
+    .into()
 }
 
 /// The search field and the models `query` names among `offers`, under a

@@ -1252,8 +1252,15 @@ fn a_committed_picture_the_repository_cannot_show_says_why() {
     );
     assert_eq!(Reason::TooLarge.label(), "Too large to preview");
 
-    let gallery = Gallery::committed(None, &url, origin(Path::new("/work")), handle(1, 1));
-    assert_eq!(gallery.entries[0].label, "x.png");
+    let entry = viewer_entry(&url, &origin(Path::new("/work"))).unwrap();
+    assert_eq!(
+        (entry.label.as_str(), entry.path.as_str()),
+        ("x.png", &*url)
+    );
+    assert!(
+        viewer_entry(&url, &device(Path::new("/work"))).is_none(),
+        "a device's repository isn't read here"
+    );
 }
 
 #[test]
@@ -1270,5 +1277,595 @@ fn a_file_changed_after_its_message_says_so() {
     assert!(
         !changed_since(at, None),
         "a picture at a commit never changes"
+    );
+}
+
+/// Presses the preview of `url` as the message kept under `key` shows it.
+fn open_from(app: &mut Cagents, target: Target, key: &str, url: &str) {
+    let shared = app.chat_runtime(target).unwrap().presentation_cache()[key]
+        .figures
+        .clone();
+    let (mut element, mut tree, node) = laid_out(&shared, target, url);
+    let preview = node.children()[0].bounds();
+    let mut messages = Vec::new();
+    crate::app::chat_ui::test_support::click(
+        &mut element,
+        &mut tree,
+        Layout::new(&node),
+        &crate::app::tests::headless_renderer(),
+        mouse::Cursor::Available(preview.center()),
+        &Rectangle::with_size(Size::new(600.0, 800.0)),
+        &mut messages,
+    );
+    let action = messages
+        .into_iter()
+        .find_map(|message| match message {
+            Message::ChatUi(action @ Action::Figure(..)) => Some(action),
+            _ => None,
+        })
+        .expect("a press opens the picture");
+    drop(app.handle_chat_action(action));
+}
+
+/// The files the open viewer steps through, and the place of the one shown.
+fn stepped(app: &Cagents, target: Target) -> (Vec<String>, usize) {
+    let gallery = app.image_viewer(ViewerHost::Pane(target)).unwrap();
+    let names = gallery.entries.iter().map(|entry| {
+        let (_, name) = entry.path.rsplit_once('/').unwrap();
+        name.to_owned()
+    });
+    (names.collect(), gallery.position().0)
+}
+
+#[test]
+fn a_picture_opens_with_the_others_of_its_own_answer() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[
+        said(
+            "first",
+            chat::Role::Assistant,
+            "| Before | After |\n|---|---|\n| ![Before](/z.png) | ![After](/a.png) |",
+        ),
+        said("ask", chat::Role::User, "And the rest?"),
+        said(
+            "second",
+            chat::Role::Assistant,
+            "![After](/a.png)\n\n![Web](https://example.com/w.png)\n\n\
+             ![Gone](/gone.png)\n\nIt is `/named.png`.\n\n\
+             ![Later](/later.png)\n\n![Again](/a.png)",
+        ),
+        said("third", chat::Role::User, "Thanks"),
+        said("alone", chat::Role::Assistant, "![After](/a.png)"),
+    ]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let pixels = |app: &Cagents| match app
+        .image_viewer(ViewerHost::Pane(target))
+        .unwrap()
+        .selected_image(ViewerHost::Pane(target))
+    {
+        Some(ImageRef::Viewer(_, image)) => Some(image),
+        _ => None,
+    };
+    let answer = |runtime: &mut Runtime, url: &str, outcome: Outcome| {
+        let id = runtime.figures.store().id(Key {
+            url: uri(url),
+            child: false,
+        });
+        let attempt = runtime.figures.begin_for_test(id);
+        drop(complete(runtime, id, attempt, outcome));
+    };
+    let [before, after] = [(2, 1), (1, 2)].map(|(width, height)| handle(width, height));
+    for (url, handle) in [("/z.png", &before), ("/a.png", &after)] {
+        let outcome = Outcome::Ready {
+            handle: handle.clone(),
+            path: Some(url.into()),
+            stamp: None,
+        };
+        answer(runtime, url, outcome);
+    }
+    answer(
+        runtime,
+        "/gone.png",
+        Outcome::Failed {
+            reason: Reason::Missing,
+            detail: String::new(),
+            stamp: None,
+        },
+    );
+
+    open_from(&mut app, target, "first", "/a.png");
+    assert_eq!(
+        stepped(&app, target),
+        (vec!["z.png".to_owned(), "a.png".to_owned()], 2)
+    );
+    let host = ViewerHost::Pane(target);
+    assert!(app.image_viewer(host).unwrap().entries[0].shown().is_none());
+    // The other one shows at once, with the pixels the transcript draws.
+    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    assert_eq!(stepped(&app, target).1, 1);
+    assert_eq!(pixels(&app), Some(before.id()));
+    assert!(app.image_viewer(host).unwrap().entries[1].shown().is_none());
+
+    // The same picture in the next answer opens that answer's: without the
+    // web one, the missing one and one only named, and once though it is
+    // shown twice. One not read yet is read when it is stepped to.
+    open_from(&mut app, target, "second", "/a.png");
+    assert_eq!(
+        stepped(&app, target),
+        (vec!["a.png".to_owned(), "later.png".to_owned()], 1)
+    );
+    assert_eq!(pixels(&app), Some(after.id()));
+
+    open_from(&mut app, target, "alone", "/a.png");
+    assert_eq!(stepped(&app, target), (vec!["a.png".to_owned()], 1));
+}
+
+/// The pictures of a test's conversation, and which of them is at `url`.
+fn figure_at(app: &Cagents, target: Target, url: &str) -> (Figures, u64) {
+    let figures = app.chat_runtime(target).unwrap().figures.clone();
+    let id = figures.store().id(Key {
+        url: uri(url),
+        child: false,
+    });
+    (figures, id)
+}
+
+/// Reads the picture at `url`, and answers with `outcome`.
+fn answered(app: &mut Cagents, target: Target, url: &str, outcome: Outcome) {
+    let (figures, id) = figure_at(app, target, url);
+    let attempt = figures.begin_for_test(id);
+    drop(app.handle_chat_action(Action::FigureLoaded(target, id, attempt, outcome)));
+}
+
+fn of_ten_pixels(url: &str) -> Outcome {
+    Outcome::Ready {
+        handle: handle(10, 1),
+        path: Some(url.into()),
+        stamp: None,
+    }
+}
+
+/// Which of the pictures at `urls` the transcript holds the pixels of.
+fn held<'a>(app: &Cagents, target: Target, urls: &[&'a str]) -> Vec<&'a str> {
+    urls.iter()
+        .copied()
+        .filter(|url| {
+            let (figures, id) = figure_at(app, target, url);
+            figures.ready(id, false).is_some()
+        })
+        .collect()
+}
+
+/// Redraws the transcript with the pictures at `urls` in sight, and returns
+/// what it asks for once it is drawn.
+fn redrawn_with(app: &Cagents, target: Target, urls: &[&str]) -> Vec<Message> {
+    let figures = &app.chat_runtime(target).unwrap().figures;
+    let near = Rectangle::with_size(Size::new(600.0, 800.0));
+    figures.redrawing();
+    for url in urls {
+        let (mut element, mut tree, node) = laid_out(&figures.shared(false), target, url);
+        redraw(&mut element, &mut tree, &node, near);
+    }
+    let mut messages = Vec::new();
+    figures.redrawn(&mut Shell::new(&mut messages));
+    messages
+}
+
+/// A picture stepped to while the transcript's pictures hold all the memory
+/// takes theirs, the least recently seen first, and each is read again once
+/// it is back in sight.
+#[test]
+fn a_picture_stepped_to_while_memory_is_full_takes_that_of_the_transcripts() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)\n\n![C](/c.png)\n\n![Later](/later.png)",
+    )]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let urls = ["/a.png", "/b.png", "/c.png"];
+    for url in urls {
+        answered(&mut app, target, url, of_ten_pixels(url));
+    }
+    let shared = app.chat_runtime(target).unwrap().figures.shared(false);
+    let (mut element, mut tree, node) = laid_out(&shared, target, "/a.png");
+    let near = Rectangle::with_size(Size::new(600.0, 800.0));
+    redraw(&mut element, &mut tree, &node, near);
+    assert!(redrawn_with(&app, target, &["/a.png"]).is_empty());
+
+    open_from(&mut app, target, "shots", "/a.png");
+    let host = ViewerHost::Pane(target);
+    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    assert_eq!(stepped(&app, target).1, 4);
+    let deferred = |app: &mut Cagents, bytes| {
+        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        let loaded = Loaded::Deferred(Pressure::on_pixels(bytes)).into();
+        drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, loaded)));
+    };
+    // Each holds 40 bytes, so two make room for 41.
+    deferred(&mut app, 41);
+    assert_eq!(
+        held(&app, target, &urls),
+        ["/a.png"],
+        "the one last seen stays"
+    );
+    // Another read took that memory first: the viewer asks for more.
+    deferred(&mut app, 4);
+    assert!(held(&app, target, &urls).is_empty());
+
+    let (mut element, node) = drawn_again(&shared, target, "/a.png", &mut tree);
+    assert!(
+        asks(&redraw(&mut element, &mut tree, &node, near), target),
+        "the transcript reads it again where it is in sight"
+    );
+}
+
+/// A picture in sight that waits for memory gets that of pictures out of
+/// sight, never that of another in sight, which would take it back.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_those_out_of_sight_only() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)\n\n![C](/c.png)",
+    )]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let urls = ["/a.png", "/b.png"];
+    for url in urls {
+        answered(&mut app, target, url, of_ten_pixels(url));
+    }
+    let short = |bytes| Outcome::Deferred(Pressure::on_pixels(bytes));
+    assert!(redrawn_with(&app, target, &["/a.png", "/c.png"]).is_empty());
+    answered(&mut app, target, "/c.png", short(40));
+    assert_eq!(held(&app, target, &urls), ["/a.png"]);
+
+    // With only a picture in sight left to take from, it waits, and doesn't
+    // ask again at every redraw.
+    answered(&mut app, target, "/c.png", short(1000));
+    assert_eq!(held(&app, target, &urls), ["/a.png"]);
+    assert!(redrawn_with(&app, target, &["/a.png", "/c.png"]).is_empty());
+
+    // Scrolled away, that one gives its memory up.
+    let messages = redrawn_with(&app, target, &["/c.png"]);
+    assert!(
+        asks_for_room(&messages),
+        "the waiting picture asks for room"
+    );
+    drop(app.handle_chat_action(Action::MakeImageRoom));
+    assert!(held(&app, target, &urls).is_empty());
+    assert!(redrawn_with(&app, target, &["/c.png"]).is_empty());
+}
+
+fn asks_for_room(messages: &[Message]) -> bool {
+    matches!(messages, [Message::ChatUi(Action::MakeImageRoom)])
+}
+
+/// What reading a picture `width` pixels wide and one high within `budget`
+/// finds. Each pixel takes four bytes.
+fn read_within(budget: &Budget, url: &str, width: u32) -> Outcome {
+    match bounded_handle(png(width, 1), budget) {
+        Loaded::Ready(handle) => Outcome::Ready {
+            handle,
+            path: Some(url.into()),
+            stamp: None,
+        },
+        Loaded::Deferred(pressure) => Outcome::Deferred(pressure),
+        Loaded::Unavailable | Loaded::Failed(_) => panic!("a small picture decodes"),
+    }
+}
+
+/// The wait of a picture whose read was put off.
+type Wait = iced::futures::stream::BoxStream<'static, iced::runtime::Action<AppAction>>;
+type AppAction = cosmic::Action<Message>;
+
+/// Has the picture at `url`, `width` pixels wide, read within `budget`, which
+/// is too full for it, and returns its wait.
+fn waits(app: &mut Cagents, target: Target, url: &str, width: u32, budget: &Budget) -> Wait {
+    let (figures, id) = figure_at(app, target, url);
+    let attempt = figures.begin_for_test(id);
+    let outcome = read_within(budget, url, width);
+    assert!(matches!(outcome, Outcome::Deferred(_)));
+    let task = app.handle_chat_action(Action::FigureLoaded(target, id, attempt, outcome));
+    let mut wait = iced::runtime::task::into_stream(task).expect("it waits for memory");
+    // A task yields once before it starts.
+    assert!(heard(&mut wait).is_none());
+    wait
+}
+
+/// What `wait` asks for, if it has heard of memory given back.
+fn heard(wait: &mut Wait) -> Option<Action> {
+    use iced::futures::{FutureExt, StreamExt};
+    match wait.next().now_or_never()?? {
+        iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(action))) => Some(action),
+        _ => panic!("a wait only asks for its picture"),
+    }
+}
+
+/// A chat whose answer shows four pictures, in the state
+/// [`large_picture_waits`] leaves it in.
+fn a_large_picture_waiting() -> (Cagents, Target, Budget, Wait) {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)\n\n![Large](/large.png)\n\n![Next](/next.png)",
+    )]);
+    let (budget, large) = large_picture_waits(&mut app, target);
+    (app, target, budget, large)
+}
+
+/// Within a budget of 100 bytes, two pictures of 40 each are read, and one of
+/// 96 waits: all are in sight.
+fn large_picture_waits(app: &mut Cagents, target: Target) -> (Budget, Wait) {
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let budget = Budget::new(4096, 100);
+    let pictures = ["/a.png", "/b.png"];
+    redrawn_with(app, target, &["/a.png", "/b.png", "/large.png"]);
+    for url in pictures {
+        answered(app, target, url, read_within(&budget, url, 10));
+    }
+    assert_eq!(budget.available_pixels(), 20);
+    let mut large = waits(app, target, "/large.png", 24, &budget);
+    assert!(heard(&mut large).is_none());
+    assert_eq!(held(app, target, &pictures), pictures);
+    (budget, large)
+}
+
+fn is_unseen(app: &Cagents, target: Target, url: &str) -> bool {
+    let (figures, id) = figure_at(app, target, url);
+    matches!(figures.store().entries[&id].state, State::Unseen { .. })
+}
+
+/// A larger picture that waited first doesn't keep the memory given back for
+/// the one in sight, and its own wait ends once it has left sight.
+#[test]
+fn a_waiting_picture_is_read_though_a_larger_one_waited_first() {
+    let (mut app, target, budget, mut large) = a_large_picture_waiting();
+    let pictures = ["/a.png", "/b.png"];
+    redrawn_with(&app, target, &["/next.png"]);
+    drop(app.handle_chat_action(Action::MakeImageRoom));
+    assert_eq!(
+        held(&app, target, &pictures),
+        pictures,
+        "nothing is given up for a picture out of sight"
+    );
+    let mut next = waits(&mut app, target, "/next.png", 10, &budget);
+    assert_eq!(held(&app, target, &pictures), ["/b.png"], "one is enough");
+    assert_eq!(budget.available_pixels(), 60);
+
+    // The larger one hears of it too, but has left sight.
+    let Some(still_short @ Action::FigureLoaded(..)) = heard(&mut large) else {
+        panic!("it hears that some memory was given back");
+    };
+    drop(app.handle_chat_action(still_short));
+    assert!(is_unseen(&app, target, "/large.png"));
+    assert_eq!(held(&app, target, &pictures), ["/b.png"]);
+
+    assert!(matches!(heard(&mut next), Some(Action::LoadFigure(..))));
+    let read = read_within(&budget, "/next.png", 10);
+    answered(&mut app, target, "/next.png", read);
+    assert_eq!(held(&app, target, &["/next.png"]), ["/next.png"]);
+
+    // Back in sight, the larger one asks again.
+    let shared = app.chat_runtime(target).unwrap().figures.shared(false);
+    let (mut element, mut tree, node) = laid_out(&shared, target, "/large.png");
+    let near = Rectangle::with_size(Size::new(600.0, 800.0));
+    assert!(asks(&redraw(&mut element, &mut tree, &node, near), target));
+}
+
+/// The same for a picture stepped to in the viewer, which covers the one that
+/// waited first.
+#[test]
+fn a_picture_stepped_to_is_read_though_a_covered_one_waited_first() {
+    let (mut app, target, budget, mut large) = a_large_picture_waiting();
+    let host = ViewerHost::Pane(target);
+    open_from(&mut app, target, "shots", "/a.png");
+    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    let Loaded::Deferred(pressure) = bounded_handle(png(10, 1), &budget) else {
+        panic!("only 20 bytes are free");
+    };
+    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    let deferred = Loaded::Deferred(pressure).into();
+    drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, deferred)));
+    assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/b.png"]);
+
+    let Some(still_short) = heard(&mut large) else {
+        panic!("it hears that some memory was given back");
+    };
+    drop(app.handle_chat_action(still_short));
+    assert!(is_unseen(&app, target, "/large.png"), "its wait ends");
+    assert!(matches!(
+        bounded_handle(png(10, 1), &budget),
+        Loaded::Ready(_)
+    ));
+}
+
+/// A covered picture whose read finishes while the viewer still lacks memory
+/// gives its own up, as those read before did.
+#[test]
+fn a_covered_picture_read_late_makes_room_for_the_viewers() {
+    let (mut app, target, budget, _large) = a_large_picture_waiting();
+    let (figures, late) = figure_at(&app, target, "/next.png");
+    let attempt = figures.begin_for_test(late);
+    let outcome = read_within(&budget, "/next.png", 5);
+    let host = ViewerHost::Pane(target);
+    open_from(&mut app, target, "shots", "/a.png");
+    drop(app.handle_chat_action(Action::ImageNext(host, true)));
+    drop(app.handle_chat_action(Action::ImageNext(host, true)));
+    let Loaded::Deferred(pressure) = bounded_handle(png(24, 1), &budget) else {
+        panic!("nothing is free");
+    };
+    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    let deferred = Loaded::Deferred(pressure).into();
+    drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, deferred)));
+    assert!(held(&app, target, &["/a.png", "/b.png"]).is_empty());
+    assert_eq!(budget.available_pixels(), 80);
+
+    drop(app.handle_chat_action(Action::FigureLoaded(target, late, attempt, outcome)));
+    assert!(held(&app, target, &["/next.png"]).is_empty());
+    assert!(matches!(
+        bounded_handle(png(24, 1), &budget),
+        Loaded::Ready(_)
+    ));
+}
+
+/// A picture that waits in one pane is told when one in another pane leaves
+/// sight there, and gets its memory.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_one_scrolled_away_in_another_pane() {
+    use crate::app::chat_ui::{
+        test_support::{mounted_chat, said},
+        tests::{chat_runtime_mut, live_chat},
+    };
+    let (mut app, target, _handle) = mounted_chat(&[said("shots", chat::Role::Assistant, "Done")]);
+    let other = live_chat(&mut app, Some("other"));
+    let runtime = chat_runtime_mut(&mut app, other);
+    runtime.visible.store(true, Ordering::Relaxed);
+    let elsewhere = runtime.target;
+    let (budget, _large) = large_picture_waits(&mut app, target);
+    redrawn_with(&app, elsewhere, &["/there.png"]);
+    let there = read_within(&budget, "/there.png", 5);
+    answered(&mut app, elsewhere, "/there.png", there);
+    assert_eq!(held(&app, elsewhere, &["/there.png"]), ["/there.png"]);
+    assert!(redrawn_with(&app, elsewhere, &["/there.png"]).is_empty());
+
+    assert!(asks_for_room(&redrawn_with(&app, elsewhere, &[])));
+    drop(app.handle_chat_action(Action::MakeImageRoom));
+    assert!(held(&app, elsewhere, &["/there.png"]).is_empty());
+    assert_eq!(
+        held(&app, target, &["/a.png", "/b.png"]),
+        ["/a.png", "/b.png"],
+        "those in sight with it stay"
+    );
+    assert!(redrawn_with(&app, elsewhere, &[]).is_empty());
+}
+
+/// Two panes within a budget of 100 bytes, all their pictures in sight: the
+/// first shows two of 40 bytes, and in the second one `width` pixels wide
+/// waits.
+fn waits_on_another_pane(width: u32) -> (Cagents, Target, Target, Budget, Wait) {
+    use crate::app::chat_ui::{
+        test_support::{mounted_chat, said},
+        tests::{chat_runtime_mut, live_chat},
+    };
+    let (mut app, target, _handle) = mounted_chat(&[said(
+        "shots",
+        chat::Role::Assistant,
+        "![A](/a.png)\n\n![B](/b.png)",
+    )]);
+    let other = live_chat(&mut app, Some("other"));
+    let waiting = chat_runtime_mut(&mut app, other).target;
+    for pane in [target, waiting] {
+        let runtime = app.chat_runtime_mut(pane).unwrap();
+        runtime.visible.store(true, Ordering::Relaxed);
+    }
+    let budget = Budget::new(4096, 100);
+    let pictures = ["/a.png", "/b.png"];
+    redrawn_with(&app, target, &pictures);
+    for url in pictures {
+        answered(&mut app, target, url, read_within(&budget, url, 10));
+    }
+    redrawn_with(&app, waiting, &["/next.png"]);
+    let mut wait = waits(&mut app, waiting, "/next.png", width, &budget);
+    assert!(heard(&mut wait).is_none());
+    assert_eq!(held(&app, target, &pictures), pictures);
+    (app, target, waiting, budget, wait)
+}
+
+/// A viewer that opens in one pane covers its other pictures, and one that
+/// waits in another pane gets their memory.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_those_a_viewer_covers_in_another_pane() {
+    let (mut app, target, waiting, budget, mut wait) = waits_on_another_pane(10);
+    open_from(&mut app, target, "shots", "/a.png");
+    assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/a.png"]);
+    assert!(matches!(heard(&mut wait), Some(Action::LoadFigure(..))));
+    let read = read_within(&budget, "/next.png", 10);
+    answered(&mut app, waiting, "/next.png", read);
+    assert_eq!(held(&app, waiting, &["/next.png"]), ["/next.png"]);
+}
+
+/// The picture a viewer moves off gives its memory up too.
+#[test]
+fn a_waiting_picture_gets_the_memory_of_one_stepped_off_in_another_pane() {
+    let (mut app, target, _, budget, mut wait) = waits_on_another_pane(20);
+    open_from(&mut app, target, "shots", "/a.png");
+    assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/a.png"]);
+    drop(app.handle_chat_action(Action::ImageNext(ViewerHost::Pane(target), true)));
+    assert!(held(&app, target, &["/a.png", "/b.png"]).is_empty());
+    assert_eq!(budget.available_pixels(), 100);
+    assert!(matches!(heard(&mut wait), Some(Action::LoadFigure(..))));
+}
+
+/// Pictures that join an answer while one of them is open can be stepped to,
+/// and the one shown stays as it is.
+#[test]
+fn pictures_that_join_an_answer_join_its_open_viewer() {
+    use crate::app::chat_ui::test_support::{mounted_chat, said};
+    use crate::app::chat_ui::{preparation::drain_fixture, tests::publish};
+    let written = "![Gone](/gone.png)\n\n![Shown](/shown.png)";
+    let (mut app, target, client) = mounted_chat(&[said("live:0", chat::Role::Assistant, written)]);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.visible.store(true, Ordering::Relaxed);
+    let missing = Outcome::Failed {
+        reason: Reason::Missing,
+        detail: String::new(),
+        stamp: None,
+    };
+    answered(&mut app, target, "/gone.png", missing);
+    answered(&mut app, target, "/shown.png", of_ten_pixels("/shown.png"));
+    open_from(&mut app, target, "live:0", "/shown.png");
+    let host = ViewerHost::Pane(target);
+    drop(app.handle_chat_action(Action::ImageZoom(host, true)));
+    let as_shown = |app: &Cagents| {
+        let gallery = app.image_viewer(host).unwrap();
+        (gallery.shown_pixels(), gallery.zoom_scale(), gallery.reset)
+    };
+    let before = as_shown(&app);
+    assert_eq!(before.1, 1.25);
+    assert_eq!(stepped(&app, target), (vec!["shown.png".to_owned()], 1));
+    let names =
+        |names: &[&str]| -> Vec<String> { names.iter().map(|name| (*name).to_owned()).collect() };
+    let says = |app: &mut Cagents, id: &str, text: &str| {
+        let item = Arc::new(said(id, chat::Role::Assistant, text));
+        publish(app, target, &client, |snapshot| snapshot.items = vec![item]);
+        drain_fixture(app.chat_runtime_mut(target).unwrap());
+    };
+
+    let longer = format!("{written}\n\n![After](/after.png)");
+    says(&mut app, "live:0", &longer);
+    assert_eq!(
+        stepped(&app, target),
+        (names(&["shown.png", "after.png"]), 1)
+    );
+
+    // The missing one is written after all, and found when looked for again.
+    let (figures, id) = figure_at(&app, target, "/gone.png");
+    figures.store().entries.get_mut(&id).unwrap().state = State::Unseen { size: None };
+    answered(&mut app, target, "/gone.png", of_ten_pixels("/gone.png"));
+    assert_eq!(
+        stepped(&app, target),
+        (names(&["gone.png", "shown.png", "after.png"]), 2)
+    );
+
+    // Its saved form has another ID, and here one more picture.
+    let saved = format!("{longer}\n\n![Last](/last.png)");
+    says(&mut app, "saved:0", &saved);
+    assert_eq!(
+        stepped(&app, target),
+        (
+            names(&["gone.png", "shown.png", "after.png", "last.png"]),
+            2
+        )
+    );
+    assert_eq!(
+        as_shown(&app),
+        before,
+        "the picture shown and its zoom stay"
     );
 }

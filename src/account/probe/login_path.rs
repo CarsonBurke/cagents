@@ -1,5 +1,5 @@
-//! The `PATH` a daemon adopts from its user's login shell, and on macOS a
-//! window opened from the Dock or Finder.
+//! The `PATH` a daemon adopts from its user's login shell, and a window opened
+//! from the application menu, or on macOS from the Dock or Finder.
 //!
 //! Whatever starts the daemon hands it its own `PATH`, which is often not the
 //! one a terminal sees. sshd runs a command, such as a device
@@ -17,12 +17,22 @@
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    io::Read,
-    os::{fd::AsRawFd, unix::process::CommandExt},
+    io::{self, Read, Write},
+    os::{
+        fd::AsRawFd,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::{
     MAX_SHELL_OUTPUT, SCRUBBED_ENVIRONMENT, SHELL_PATH_COMMAND, SHELL_SCRUBBED_ENVIRONMENT,
@@ -34,7 +44,7 @@ use super::{
 /// `[ "$XDG_VTNR" = 1 ] && exec sway` that starts a compositor from a login on
 /// the first virtual terminal, which a daemon started inside that session
 /// would otherwise satisfy, its display variables being scrubbed.
-pub(in crate::account) const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
+pub(crate) const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
     "SSH_CONNECTION",
     "SSH_CLIENT",
     "SSH_TTY",
@@ -45,6 +55,70 @@ pub(in crate::account) const LOGIN_SESSION_ENVIRONMENT: &[&str] = &[
     "XDG_SESSION_CLASS",
 ];
 
+/// Terminal-emulator integration variables that startup files inspect to inject
+/// shell hooks or terminal-specific setup. Scrubbed from the non-interactive
+/// `PATH` probe while leaving `TERM`, `TMUX`, `STY` and `ZELLIJ` intact.
+pub(super) const TERMINAL_INTEGRATION_ENVIRONMENT: &[&str] = &[
+    "VTE_VERSION",
+    "KITTY_WINDOW_ID",
+    "KITTY_PID",
+    "KITTY_LISTEN_ON",
+    "KITTY_INSTALLATION_DIR",
+    "KITTY_SHELL_INTEGRATION",
+    "WEZTERM_EXECUTABLE",
+    "WEZTERM_EXECUTABLE_DIR",
+    "WEZTERM_PANE",
+    "WEZTERM_UNIX_SOCKET",
+    "WEZTERM_CONFIG_FILE",
+    "WEZTERM_CONFIG_DIR",
+    "KONSOLE_VERSION",
+    "KONSOLE_DBUS_SERVICE",
+    "KONSOLE_DBUS_SESSION",
+    "KONSOLE_DBUS_WINDOW",
+    "KONSOLE_PROFILE_NAME",
+    "GHOSTTY_RESOURCES_DIR",
+    "GHOSTTY_BIN_DIR",
+    "GHOSTTY_SHELL_FEATURES",
+    "ALACRITTY_SOCKET",
+    "ALACRITTY_LOG",
+    "ALACRITTY_WINDOW_ID",
+    "ITERM_SESSION_ID",
+    "ITERM_PROFILE",
+    "LC_TERMINAL",
+    "LC_TERMINAL_VERSION",
+    "TERM_PROGRAM",
+    "TERM_PROGRAM_VERSION",
+    "TERM_SESSION_ID",
+    "TERMINAL_EMULATOR",
+    "VSCODE_INJECTION",
+    "VSCODE_SHELL_INTEGRATION",
+];
+
+const CACHE_FILE_NAME: &str = "login-path-v1.json";
+const CACHE_VERSION: u32 = 1;
+const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_CLOCK_SKEW_SECS: u64 = 60;
+const MAX_CACHE_FILE_BYTES: u64 = (MAX_SHELL_OUTPUT as u64) + 64 * 1024;
+const MAX_DIR_SCAN: usize = 4096;
+const MAX_DIR_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct CachedLoginPath {
+    version: u32,
+    fingerprint: String,
+    path_dir_presence: String,
+    created_at_unix_secs: u64,
+    login_path: String,
+}
+
+struct PendingCacheWrite {
+    path: PathBuf,
+    entry: CachedLoginPath,
+}
+
+static PENDING_CACHE_WRITE: std::sync::Mutex<Option<PendingCacheWrite>> =
+    std::sync::Mutex::new(None);
+
 /// Set once a daemon has read the login shell, so that what it starts, such as
 /// a daemon started in its terminals, does not read it again: the `PATH` they
 /// inherit already holds the answer. A launcher whose `PATH` is deliberately
@@ -54,15 +128,30 @@ pub const ADOPTED_ENV: &str = "CAGENTS_LOGIN_PATH_ADOPTED";
 #[cfg(target_os = "linux")]
 static DAEMON_LAUNCHER_PATH: std::sync::OnceLock<Option<OsString>> = std::sync::OnceLock::new();
 
-/// The `PATH` a window opened by launchd gave itself, for a daemon started from
-/// it, by whichever process. See [`launched_with`].
+/// The `PATH` a window opened by a launcher gave itself, for a daemon started
+/// from it, by whichever process. See [`launched_with`].
 const WINDOW_PATH_ENV: &str = "CAGENTS_WINDOW_PATH";
+
+/// The `PATH` that window had been given, empty if none.
+const WINDOW_LAUNCHER_PATH_ENV: &str = "CAGENTS_WINDOW_LAUNCHER_PATH";
+
+/// Set by the application menu's entries, in `packaging`, `install.sh` and
+/// `scripts/package-linux.sh`. A variable rather than an argument, so that an
+/// entry can start a version that doesn't know it, as during an update.
+const FROM_MENU_ENV: &str = "CAGENTS_FROM_MENU";
 
 /// The directories launchd gives what it starts.
 const LAUNCHD_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// How long a first window waits for the shell. Nothing says that a Linux
+/// window is on its way, as the Dock does.
+const WINDOW_TIMEOUT: Duration = if cfg!(target_os = "macos") {
+    SHELL_TIMEOUT
+} else {
+    Duration::from_secs(2)
+};
+
 /// How long the shell gets when no window waits for it.
-#[cfg(target_os = "macos")]
 const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Gives this process the login shell's `PATH`, whichever launcher started
@@ -77,12 +166,13 @@ const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(60);
 /// Must be called before the process starts a second thread: it changes the
 /// process environment, which another thread may be reading.
 pub unsafe fn adopt() {
-    let inherited = std::env::var_os("PATH");
+    let launcher = own_launcher_path();
     #[cfg(target_os = "linux")]
-    DAEMON_LAUNCHER_PATH.get_or_init(|| inherited.clone());
-    let window = std::env::var_os(WINDOW_PATH_ENV);
-    // SAFETY: the caller guarantees the process is still single-threaded.
-    unsafe { std::env::remove_var(WINDOW_PATH_ENV) };
+    DAEMON_LAUNCHER_PATH.get_or_init(|| launcher.clone());
+    for name in [WINDOW_PATH_ENV, WINDOW_LAUNCHER_PATH_ENV, FROM_MENU_ENV] {
+        // SAFETY: the caller guarantees the process is still single-threaded.
+        unsafe { std::env::remove_var(name) };
+    }
     if !wanted(|name| std::env::var_os(name).is_some()) {
         return;
     }
@@ -93,8 +183,9 @@ pub unsafe fn adopt() {
     let (Ok(shell), Some(home)) = (crate::model::login_shell(), std::env::var_os("HOME")) else {
         return;
     };
-    let launcher = launched_with(inherited.as_deref(), window.as_deref());
-    let Some(login) = read(Path::new(&shell), Path::new(&home), launcher, SHELL_TIMEOUT) else {
+    let launcher = launcher.as_deref();
+    let Some(login) = read_or_cached(Path::new(&shell), Path::new(&home), launcher, SHELL_TIMEOUT)
+    else {
         return;
     };
     if let Some(path) = merged(launcher, &login) {
@@ -103,15 +194,448 @@ pub unsafe fn adopt() {
     }
 }
 
-/// The `PATH` to ask the shell with. A window's own answer is not one: the
-/// shell may since have dropped a directory from it. The daemon still keeps
-/// that answer when its shell gives none.
-fn launched_with<'a>(inherited: Option<&'a OsStr>, window: Option<&OsStr>) -> Option<&'a OsStr> {
-    if window.is_some() && window == inherited {
-        Some(OsStr::new(LAUNCHD_PATH))
-    } else {
-        inherited
+/// Persists a freshly probed login `PATH` cached during [`adopt`] once the
+/// daemon holds its saved-state claim and is serving. Safe to call after a
+/// cache hit or skipped adoption; write errors are logged at debug level.
+pub fn persist_cached_if_needed() {
+    let pending = PENDING_CACHE_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(pending) = pending
+        && let Err(error) = write_cache_entry(&pending.path, &pending.entry)
+    {
+        tracing::debug!(
+            path = %pending.path.display(),
+            %error,
+            "could not persist login PATH cache"
+        );
     }
+}
+
+fn cache_file_path(home: &Path) -> Option<PathBuf> {
+    if !home.is_absolute() {
+        return None;
+    }
+    crate::instance::project_dirs().map(|dirs| dirs.cache_dir().join(CACHE_FILE_NAME))
+}
+
+fn unix_now_secs() -> Option<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
+}
+
+fn effective_uid() -> u32 {
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn read_or_cached(
+    shell: &Path,
+    home: &Path,
+    launcher: Option<&OsStr>,
+    timeout: Duration,
+) -> Option<OsString> {
+    let cache_path = cache_file_path(home);
+    let (login, pending) = read_or_cached_at(
+        shell,
+        home,
+        launcher,
+        timeout,
+        cache_path.as_deref(),
+        unix_now_secs(),
+        &|name| std::env::var_os(name),
+    )?;
+    *PENDING_CACHE_WRITE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = pending;
+    Some(login)
+}
+
+fn read_or_cached_at(
+    shell: &Path,
+    home: &Path,
+    launcher: Option<&OsStr>,
+    timeout: Duration,
+    cache_path: Option<&Path>,
+    now_unix_secs: Option<u64>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> Option<(OsString, Option<PendingCacheWrite>)> {
+    let cache_path = cache_path.filter(|_| home.is_absolute());
+    let fingerprint = cache_path.map(|_| cache_fingerprint(shell, home, launcher, env));
+    if let (Some(path), Some(expected)) = (cache_path, fingerprint.as_deref())
+        && let Some(cached) = read_valid_cache(path, expected, now_unix_secs)
+    {
+        return Some((cached, None));
+    }
+    let config_home = env("XDG_CONFIG_HOME");
+    let login = read_with_config_home(shell, home, launcher, config_home.as_deref(), timeout)?;
+    let pending = match (cache_path, fingerprint, now_unix_secs, login.to_str()) {
+        (Some(path), Some(fingerprint), Some(created_at_unix_secs), Some(value)) => {
+            Some(PendingCacheWrite {
+                path: path.to_path_buf(),
+                entry: CachedLoginPath {
+                    version: CACHE_VERSION,
+                    fingerprint,
+                    path_dir_presence: path_dir_presence_hash(&login),
+                    created_at_unix_secs,
+                    login_path: value.to_owned(),
+                },
+            })
+        }
+        _ => None,
+    };
+    Some((login, pending))
+}
+
+fn read_valid_cache(
+    path: &Path,
+    expected_fingerprint: &str,
+    now_unix_secs: Option<u64>,
+) -> Option<OsString> {
+    let now = now_unix_secs?;
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())?;
+    crate::secure_file::reject_symlink_components(path).ok()?;
+    crate::secure_file::validate_owned_directory(parent).ok()?;
+    let parent_meta = std::fs::symlink_metadata(parent).ok()?;
+    if parent_meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    let file = crate::secure_file::open_existing_private_file_readonly(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return None;
+    }
+    let entry: CachedLoginPath = serde_json::from_slice(&bytes).ok()?;
+    if entry.version != CACHE_VERSION
+        || entry.fingerprint != expected_fingerprint
+        || entry.created_at_unix_secs > now.saturating_add(MAX_CLOCK_SKEW_SECS)
+        || now.saturating_sub(entry.created_at_unix_secs) >= CACHE_TTL.as_secs()
+        || entry.login_path.is_empty()
+        || entry.login_path.len() > MAX_SHELL_OUTPUT
+        || entry.login_path.as_bytes().contains(&0)
+    {
+        return None;
+    }
+    if path_dir_presence_hash(OsStr::new(&entry.login_path)) != entry.path_dir_presence {
+        return None;
+    }
+    Some(OsString::from(entry.login_path))
+}
+
+fn write_cache_entry(path: &Path, entry: &CachedLoginPath) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| io::Error::other("login PATH cache has no parent directory"))?;
+    crate::secure_file::prepare_private_directory(parent)?;
+    let bytes = serde_json::to_vec(entry).map_err(io::Error::other)?;
+    if bytes.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "login PATH cache entry exceeds size limit",
+        ));
+    }
+    let mut temporary = tempfile::Builder::new()
+        .prefix(".login-path-v1-")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(parent)?;
+    temporary.write_all(&bytes)?;
+    temporary.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn hash_bytes(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_le_bytes());
+    digest.update(bytes);
+}
+
+fn hash_opt_os_str(digest: &mut Sha256, value: Option<&OsStr>) {
+    match value {
+        Some(value) => {
+            digest.update([1u8]);
+            hash_bytes(digest, value.as_bytes());
+        }
+        None => digest.update([0u8]),
+    }
+}
+
+fn hash_path_metadata(digest: &mut Sha256, path: &Path) {
+    hash_bytes(digest, path.as_os_str().as_bytes());
+    if let Ok(symlink_meta) = std::fs::symlink_metadata(path)
+        && symlink_meta.file_type().is_symlink()
+    {
+        digest.update(b"L");
+        if let Ok(target) = std::fs::read_link(path) {
+            digest.update([1u8]);
+            hash_bytes(digest, target.as_os_str().as_bytes());
+        } else {
+            digest.update([0u8]);
+        }
+    } else {
+        digest.update(b"N");
+    }
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            digest.update(b"P");
+            digest.update(metadata.dev().to_le_bytes());
+            digest.update(metadata.ino().to_le_bytes());
+            digest.update(metadata.mode().to_le_bytes());
+            digest.update(metadata.len().to_le_bytes());
+            digest.update(metadata.mtime().to_le_bytes());
+            digest.update(metadata.mtime_nsec().to_le_bytes());
+            digest.update(metadata.ctime().to_le_bytes());
+            digest.update(metadata.ctime_nsec().to_le_bytes());
+        }
+        Err(_) => digest.update(b"A"),
+    }
+}
+
+fn hash_dir_and_entries(digest: &mut Sha256, dir: &Path) {
+    hash_path_metadata(digest, dir);
+    match std::fs::read_dir(dir) {
+        Ok(read) => {
+            digest.update([1u8]);
+            let mut entries = read
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .take(MAX_DIR_SCAN)
+                .collect::<Vec<PathBuf>>();
+            entries.sort();
+            entries.truncate(MAX_DIR_ENTRIES);
+            digest.update((entries.len() as u64).to_le_bytes());
+            for entry in entries {
+                hash_path_metadata(digest, &entry);
+            }
+        }
+        Err(_) => digest.update([0u8]),
+    }
+}
+
+fn absolute_env_path(env: &dyn Fn(&str) -> Option<OsString>, name: &str) -> Option<PathBuf> {
+    let value = env(name)?;
+    if value.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(value);
+    path.is_absolute().then_some(path)
+}
+
+fn cache_fingerprint(
+    shell: &Path,
+    home: &Path,
+    launcher: Option<&OsStr>,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"cagents-login-path-v1");
+    digest.update(CACHE_VERSION.to_le_bytes());
+    digest.update(effective_uid().to_le_bytes());
+    hash_bytes(&mut digest, shell.as_os_str().as_bytes());
+    hash_bytes(&mut digest, home.as_os_str().as_bytes());
+    hash_opt_os_str(&mut digest, launcher);
+    for name in [
+        "USER",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "ZDOTDIR",
+        "ENV",
+        "BASH_ENV",
+    ] {
+        let value = env(name);
+        hash_opt_os_str(&mut digest, value.as_deref());
+    }
+
+    hash_path_metadata(&mut digest, shell);
+    hash_path_metadata(&mut digest, Path::new("/etc/profile"));
+    hash_dir_and_entries(&mut digest, Path::new("/etc/profile.d"));
+    hash_path_metadata(&mut digest, Path::new("/etc/environment"));
+    #[cfg(target_os = "macos")]
+    {
+        hash_path_metadata(&mut digest, Path::new("/etc/paths"));
+        hash_dir_and_entries(&mut digest, Path::new("/etc/paths.d"));
+        for path in ["/etc/zshenv", "/etc/zprofile", "/etc/zshrc", "/etc/zlogin"] {
+            hash_path_metadata(&mut digest, Path::new(path));
+        }
+    }
+
+    for name in [".profile", ".bash_profile", ".bash_login", ".bashrc"] {
+        hash_path_metadata(&mut digest, &home.join(name));
+    }
+    let zdotdir = absolute_env_path(env, "ZDOTDIR").unwrap_or_else(|| home.to_path_buf());
+    for name in [".zshenv", ".zprofile", ".zshrc", ".zlogin"] {
+        hash_path_metadata(&mut digest, &zdotdir.join(name));
+    }
+    let config_home =
+        absolute_env_path(env, "XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
+    hash_path_metadata(&mut digest, &config_home.join("fish/config.fish"));
+    hash_path_metadata(&mut digest, &config_home.join("fish/fish_variables"));
+    hash_dir_and_entries(&mut digest, &config_home.join("fish/conf.d"));
+    for name in ["ENV", "BASH_ENV"] {
+        if let Some(path) = absolute_env_path(env, name) {
+            digest.update([1u8]);
+            hash_path_metadata(&mut digest, &path);
+        } else {
+            digest.update([0u8]);
+        }
+    }
+
+    let shell_names = [
+        shell.file_name().map(OsStr::to_os_string),
+        std::fs::canonicalize(shell)
+            .ok()
+            .and_then(|path| path.file_name().map(OsStr::to_os_string)),
+    ];
+    let is_shell = |candidates: &[&str]| {
+        shell_names
+            .iter()
+            .flatten()
+            .any(|name| name.to_str().is_some_and(|s| candidates.contains(&s)))
+    };
+
+    let fish = is_shell(&["fish"]);
+    digest.update([u8::from(fish)]);
+    if fish {
+        for path in [
+            "/etc/fish/config.fish",
+            "/usr/local/etc/fish/config.fish",
+            "/opt/homebrew/etc/fish/config.fish",
+        ] {
+            hash_path_metadata(&mut digest, Path::new(path));
+        }
+        for dir in [
+            "/etc/fish/conf.d",
+            "/usr/local/etc/fish/conf.d",
+            "/usr/share/fish/vendor_conf.d",
+            "/usr/local/share/fish/vendor_conf.d",
+            "/opt/homebrew/etc/fish/conf.d",
+            "/opt/homebrew/share/fish/vendor_conf.d",
+        ] {
+            hash_dir_and_entries(&mut digest, Path::new(dir));
+        }
+    }
+    let bash_or_sh = is_shell(&["bash", "sh"]);
+    digest.update([u8::from(bash_or_sh)]);
+    if bash_or_sh {
+        hash_path_metadata(&mut digest, Path::new("/etc/bash.bashrc"));
+        hash_path_metadata(&mut digest, Path::new("/etc/bashrc"));
+    }
+    let zsh = is_shell(&["zsh"]);
+    digest.update([u8::from(zsh)]);
+    if zsh {
+        for path in [
+            "/etc/zsh/zshenv",
+            "/etc/zsh/zprofile",
+            "/etc/zsh/zshrc",
+            "/etc/zsh/zlogin",
+            "/etc/zshenv",
+            "/etc/zprofile",
+            "/etc/zshrc",
+            "/etc/zlogin",
+        ] {
+            hash_path_metadata(&mut digest, Path::new(path));
+        }
+    }
+    let csh = is_shell(&["csh", "tcsh"]);
+    digest.update([u8::from(csh)]);
+    if csh {
+        for name in [".tcshrc", ".cshrc", ".login"] {
+            hash_path_metadata(&mut digest, &home.join(name));
+        }
+        for path in ["/etc/csh.cshrc", "/etc/csh.login"] {
+            hash_path_metadata(&mut digest, Path::new(path));
+        }
+    }
+    let ksh = is_shell(&["ksh", "mksh"]);
+    digest.update([u8::from(ksh)]);
+    if ksh {
+        for name in [".kshrc", ".mkshrc"] {
+            hash_path_metadata(&mut digest, &home.join(name));
+        }
+        hash_path_metadata(&mut digest, Path::new("/etc/ksh.kshrc"));
+    }
+
+    hash_path_metadata(&mut digest, &config_home.join("mise/config.toml"));
+    hash_path_metadata(&mut digest, &home.join(".tool-versions"));
+    hash_path_metadata(&mut digest, &home.join(".nvm/alias/default"));
+
+    let data_home =
+        absolute_env_path(env, "XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"));
+    for dir in [
+        home.join("bin"),
+        home.join(".local/bin"),
+        home.join(".cargo/bin"),
+        home.join(".deno/bin"),
+        home.join(".bun/bin"),
+        home.join(".volta/bin"),
+        home.join(".fly/bin"),
+        home.join(".npm-global/bin"),
+        home.join("go/bin"),
+        home.join(".opencode/bin"),
+        data_home.join("mise/shims"),
+        home.join(".asdf/shims"),
+        home.join(".pyenv/shims"),
+        home.join(".rbenv/shims"),
+        home.join(".nix-profile/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+        PathBuf::from("/home/linuxbrew/.linuxbrew/bin"),
+        PathBuf::from("/nix/var/nix/profiles/default/bin"),
+        PathBuf::from("/snap/bin"),
+    ] {
+        hash_bytes(&mut digest, dir.as_os_str().as_bytes());
+        digest.update([u8::from(dir.is_dir())]);
+    }
+
+    crate::digest::hex(&digest.finalize())
+}
+
+fn path_dir_presence_hash(path_value: &OsStr) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"cagents-login-path-dirs-v1");
+    for entry in std::env::split_paths(path_value) {
+        hash_bytes(&mut digest, entry.as_os_str().as_bytes());
+        digest.update([u8::from(entry.is_dir())]);
+    }
+    crate::digest::hex(&digest.finalize())
+}
+
+/// The `PATH` to ask the shell with: `inherited`, or `given`, what the window
+/// had been given, where `inherited` still is what `window` made of it. That
+/// holds the shell's earlier answer, and the shell may since have dropped a
+/// directory from it. The daemon still keeps that answer when its shell gives
+/// none.
+fn launched_with<'a>(
+    inherited: Option<&'a OsStr>,
+    window: Option<&OsStr>,
+    given: Option<&'a OsStr>,
+) -> Option<&'a OsStr> {
+    if window.is_none() || window != inherited {
+        return inherited;
+    }
+    match given {
+        Some(given) => Some(given).filter(|path| !path.is_empty()),
+        // A window from before it said, which only macOS had.
+        None if cfg!(target_os = "macos") => Some(OsStr::new(LAUNCHD_PATH)),
+        None => inherited,
+    }
+}
+
+/// [`launched_with`] for this process, before [`adopt`] or in a window.
+fn own_launcher_path() -> Option<OsString> {
+    launched_with(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os(WINDOW_PATH_ENV).as_deref(),
+        std::env::var_os(WINDOW_LAUNCHER_PATH_ENV).as_deref(),
+    )
+    .map(OsStr::to_owned)
 }
 
 /// Whether a process whose environment holds the variables `set` names should
@@ -121,25 +645,36 @@ fn wanted(set: impl Fn(&str) -> bool) -> bool {
     !set(ADOPTED_ENV)
 }
 
-/// Gives a window opened from the Dock or Finder the login shell's `PATH`, so
-/// it finds the same `gh`, language servers and editors as one started from a
-/// terminal, whose own `PATH` is left alone.
+/// Gives a window opened from the application menu, or on macOS from the Dock
+/// or Finder, the login shell's `PATH`, so it finds the same `gh`, language
+/// servers and editors as one started from a terminal, whose own `PATH` is
+/// left alone.
 ///
 /// The window can't open until this returns, so it takes the answer the last
 /// such window got. Only the first asks the shell. Later ones, and a first
 /// whose shell stayed silent, get back what asks again in the background, for
 /// the window after them.
 ///
+/// Call it in every window, wherever it was opened from: it also takes the
+/// menu's mark away, which what the window starts must not inherit.
+///
 /// # Safety
 ///
 /// Must be called before the process starts a second thread: it changes the
 /// process environment, which another thread may be reading.
-#[cfg(target_os = "macos")]
 pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
-    let inherited = std::env::var_os("PATH");
-    if !started_by_launchd(inherited.as_deref()) {
+    let from_menu = std::env::var_os(FROM_MENU_ENV).is_some();
+    // SAFETY: the caller guarantees the process is still single-threaded.
+    unsafe { std::env::remove_var(FROM_MENU_ENV) };
+    let opened_by_launcher = if cfg!(target_os = "macos") {
+        started_by_launchd(std::env::var_os("PATH").as_deref())
+    } else {
+        from_menu && wanted(|name| std::env::var_os(name).is_some())
+    };
+    if !opened_by_launcher {
         return None;
     }
+    let launcher = own_launcher_path();
     let shell = PathBuf::from(crate::model::login_shell().ok()?);
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let file = crate::instance::window_database_path(crate::instance::PRIMARY_WINDOW)
@@ -147,20 +682,21 @@ pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
         .with_file_name("login-path");
     let remembered = remembered(&file);
     let ask = {
-        let inherited = inherited.clone();
-        move |timeout| ask_and_remember(&shell, &home, inherited.as_deref(), &file, timeout)
+        let launcher = launcher.clone();
+        move |timeout| ask_and_remember(&shell, &home, launcher.as_deref(), &file, timeout)
     };
     let (login, later) = match remembered {
         Some(login) => (login, Some(ask)),
         None => {
-            let login = ask(SHELL_TIMEOUT);
-            let silent = Some(&login) == inherited.as_ref();
+            let login = ask(WINDOW_TIMEOUT);
+            let silent = Some(&login) == launcher.as_ref();
             (login, silent.then_some(ask))
         }
     };
-    if let Some(path) = merged(inherited.as_deref(), &login) {
+    if let Some(path) = merged(launcher.as_deref(), &login) {
         // SAFETY: the caller guarantees the process is still single-threaded.
         unsafe {
+            std::env::set_var(WINDOW_LAUNCHER_PATH_ENV, launcher.unwrap_or_default());
             std::env::set_var(WINDOW_PATH_ENV, &path);
             std::env::set_var("PATH", path);
         }
@@ -170,7 +706,6 @@ pub unsafe fn adopt_in_window() -> Option<impl FnOnce() + Send + 'static> {
 
 /// Whether `path` is the one launchd gives what it starts: no directory but
 /// the system's own.
-#[cfg(any(test, target_os = "macos"))]
 fn started_by_launchd(path: Option<&OsStr>) -> bool {
     path.is_none_or(|path| {
         std::env::split_paths(path)
@@ -181,7 +716,6 @@ fn started_by_launchd(path: Option<&OsStr>) -> bool {
 /// Asks `shell` for its `PATH` and keeps the answer in `file`. A shell that
 /// doesn't answer leaves an earlier answer alone; with none, `inherited` is
 /// kept, so the next window doesn't wait for that shell too.
-#[cfg(any(test, target_os = "macos"))]
 fn ask_and_remember(
     shell: &Path,
     home: &Path,
@@ -189,7 +723,6 @@ fn ask_and_remember(
     file: &Path,
     timeout: Duration,
 ) -> OsString {
-    use std::os::unix::ffi::OsStrExt;
     let answer = read(shell, home, inherited, timeout);
     if answer.is_none() {
         tracing::warn!(shell = %shell.display(), "the login shell did not say its PATH");
@@ -200,14 +733,16 @@ fn ask_and_remember(
         .or_else(|| inherited.map(OsStr::to_owned))
         .unwrap_or_default();
     if known.as_ref() != Some(&login) {
-        // Unwritten, as before the first window has made its directory, the
-        // next window asks for itself.
+        // The first window comes before anything has made the directory.
+        // Unwritten, the next one asks for itself.
+        if let Some(directory) = file.parent().filter(|directory| !directory.exists()) {
+            let _ = crate::secure_file::prepare_private_directory(directory);
+        }
         let _ = crate::mobile::push::write_private(file, login.as_bytes());
     }
     login
 }
 
-#[cfg(any(test, target_os = "macos"))]
 fn remembered(file: &Path) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
     std::fs::read(file)
@@ -331,18 +866,21 @@ fn read(
     inherited: Option<&OsStr>,
     timeout: Duration,
 ) -> Option<OsString> {
-    let deadline = Instant::now() + timeout;
     let config_home = std::env::var_os("XDG_CONFIG_HOME");
-    ["-il", "-i"].into_iter().find_map(|mode| {
-        read_in_mode(
-            shell,
-            mode,
-            home,
-            inherited,
-            config_home.as_deref(),
-            deadline,
-        )
-    })
+    read_with_config_home(shell, home, inherited, config_home.as_deref(), timeout)
+}
+
+fn read_with_config_home(
+    shell: &Path,
+    home: &Path,
+    inherited: Option<&OsStr>,
+    config_home: Option<&OsStr>,
+    timeout: Duration,
+) -> Option<OsString> {
+    let deadline = Instant::now() + timeout;
+    ["-il", "-i"]
+        .into_iter()
+        .find_map(|mode| read_in_mode(shell, mode, home, inherited, config_home, deadline))
 }
 
 /// Accounts and native starts begin with the original launcher PATH, so
@@ -352,7 +890,16 @@ pub(super) fn launcher_path() -> Option<OsString> {
     DAEMON_LAUNCHER_PATH
         .get()
         .cloned()
-        .unwrap_or_else(|| std::env::var_os("PATH"))
+        .unwrap_or_else(own_launcher_path)
+}
+
+/// The `PATH` this window was given, once it has taken the shell's. A chat it
+/// starts is described with this one: the daemon adds what the shell says
+/// then, without a directory it has dropped since the window opened.
+#[cfg(all(target_os = "linux", any(feature = "host", feature = "ui")))]
+pub(crate) fn path_before_window() -> Option<OsString> {
+    let launcher = own_launcher_path()?;
+    (Some(&launcher) != std::env::var_os("PATH").as_ref()).then_some(launcher)
 }
 
 #[cfg(target_os = "linux")]
@@ -428,6 +975,7 @@ fn read_in_mode(
         .iter()
         .chain(SHELL_SCRUBBED_ENVIRONMENT)
         .chain(LOGIN_SESSION_ENVIRONMENT)
+        .chain(TERMINAL_INTEGRATION_ENVIRONMENT)
     {
         command.env_remove(name);
     }
@@ -578,15 +1126,107 @@ mod tests {
     #[test]
     fn a_daemon_asks_its_shell_without_what_its_window_remembered() {
         let remembered = Some(OsStr::new("/opt/dropped/bin:/usr/bin"));
+        let given = Some(OsStr::new("/run/current-system/sw/bin:/usr/bin"));
+        assert_eq!(launched_with(remembered, remembered, given), given);
         assert_eq!(
-            launched_with(remembered, remembered),
-            Some(OsStr::new(LAUNCHD_PATH))
+            launched_with(remembered, remembered, Some(OsStr::new(""))),
+            None
         );
+        // An earlier window, on macOS, didn't say what it had been given.
+        let unsaid = if cfg!(target_os = "macos") {
+            Some(OsStr::new(LAUNCHD_PATH))
+        } else {
+            remembered
+        };
+        assert_eq!(launched_with(remembered, remembered, None), unsaid);
         // A script between the two put its own directory in front.
         let script = Some(OsStr::new("/fixture/bin:/opt/dropped/bin:/usr/bin"));
-        assert_eq!(launched_with(script, remembered), script);
-        assert_eq!(launched_with(remembered, None), remembered);
-        assert_eq!(launched_with(None, None), None);
+        assert_eq!(launched_with(script, remembered, given), script);
+        assert_eq!(launched_with(remembered, None, None), remembered);
+        assert_eq!(launched_with(None, None, None), None);
+    }
+
+    /// Runs itself once per launch, whose environment is the whole subject.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_window_the_menu_opened_takes_the_remembered_path() {
+        const CASE: &str = "CAGENTS_TEST_WINDOW_LAUNCH";
+        const GIVEN: &str = "/given/bin:relative:/usr/bin";
+        let var = |name: &str| std::env::var_os(name);
+        if let Some(case) = var(CASE) {
+            let database =
+                crate::instance::window_database_path(crate::instance::PRIMARY_WINDOW).unwrap();
+            std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+            std::fs::write(
+                database.with_file_name("login-path"),
+                "node_modules/.bin:/opt/login/bin:/usr/bin",
+            )
+            .unwrap();
+            // SAFETY: the harness runs this test alone, and its own thread
+            // only waits for it.
+            let ask_again = unsafe { adopt_in_window() }.is_some();
+            assert_eq!(var(FROM_MENU_ENV), None);
+            let given = Some(OsString::from(GIVEN));
+            if case != "menu" {
+                assert!(!ask_again);
+                assert_eq!(var("PATH"), given);
+                assert_eq!(var(WINDOW_PATH_ENV), None);
+                return;
+            }
+            assert!(ask_again);
+            // The shell's relative entry, which would name the repository's
+            // own programs, is gone.
+            let taken = Some(OsString::from("/given/bin:/opt/login/bin:/usr/bin"));
+            assert_eq!(var("PATH"), taken);
+            // What it looks up, and the chats it starts, begin with what it
+            // was given.
+            assert_eq!(launcher_path(), given);
+            #[cfg(any(feature = "host", feature = "ui"))]
+            assert_eq!(
+                crate::model::agent_recovery::fresh_native_environment(
+                    crate::agent::Provider::Claude,
+                    false
+                )["PATH"],
+                GIVEN
+            );
+            // A window opened from this one is not from the menu.
+            // SAFETY: as above.
+            assert!(unsafe { adopt_in_window() }.is_none());
+            assert_eq!(var("PATH"), taken);
+            // So does the daemon it starts, which is spared the shell here.
+            // SAFETY: as above.
+            unsafe {
+                std::env::set_var(ADOPTED_ENV, "1");
+                adopt();
+            }
+            assert_eq!(var("PATH"), taken);
+            assert_eq!(launcher_path(), given);
+            assert_eq!(var(WINDOW_PATH_ENV), None);
+            assert_eq!(var(WINDOW_LAUNCHER_PATH_ENV), None);
+            return;
+        }
+        let launches: [(&str, &[&str]); 3] = [
+            ("menu", &[FROM_MENU_ENV]),
+            ("terminal", &[]),
+            ("menu in an answered session", &[FROM_MENU_ENV, ADOPTED_ENV]),
+        ];
+        for (case, variables) in launches {
+            let home = tempfile::tempdir().unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "account::probe::login_path::tests::only_a_window_the_menu_opened_takes_the_remembered_path",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CASE, case)
+                .env("HOME", home.path())
+                .env("PATH", GIVEN)
+                .envs(variables.iter().map(|name| (name, "1")))
+                .status()
+                .unwrap();
+            assert!(status.success(), "{case}");
+        }
     }
 
     #[test]
@@ -788,7 +1428,8 @@ eval "$3"
     #[test]
     fn a_window_leaves_the_next_one_its_answer() {
         let root = tempfile::tempdir().unwrap();
-        let file = root.path().join("login-path");
+        // Before anything has made the directory.
+        let file = root.path().canonicalize().unwrap().join("data/login-path");
         let launchd = OsStr::new("/usr/bin:/bin");
         let ask = |script: &str, timeout| {
             let shell = install_shell(root.path(), script);
@@ -809,5 +1450,425 @@ eval "$3"
 
         assert_eq!(Some(ask(silent, brief)), homebrew);
         assert_eq!(remembered(&file), homebrew);
+
+        // A directory the shell has dropped goes with its next answer.
+        let dropped = "#!/bin/sh\nprintf '__cagents_path__%d:%s\\0' 13 \"$PATH\"\n";
+        assert_eq!(ask(dropped, Duration::from_secs(10)), launchd);
+        assert_eq!(remembered(&file).as_deref(), Some(launchd));
+    }
+
+    fn counting_shell(root: &Path) -> PathBuf {
+        install_shell(
+            root,
+            r#"#!/bin/sh
+printf 'x\n' >> "$HOME/state/invocations"
+PATH="$HOME/custom-bin:/usr/bin"
+eval "$3"
+"#,
+        )
+    }
+
+    fn invocation_count(home: &Path) -> usize {
+        std::fs::read_to_string(home.join("state/invocations"))
+            .map(|text| text.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn adopt_cache_hit_skips_shell_and_is_strictly_read_only() {
+        let root = tempfile::tempdir().unwrap();
+        let root_dir = root.path().canonicalize().unwrap();
+        let home = root_dir.join("home");
+        let custom_bin = home.join("custom-bin");
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let shell = counting_shell(&root_dir);
+        let cache_path = root_dir.join("cache").join(CACHE_FILE_NAME);
+        let config_home = root_dir.join("config");
+        let data_home = root_dir.join("data");
+        let env = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some(config_home.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(data_home.clone().into_os_string()),
+            _ => None,
+        };
+        let launcher = Some(OsStr::new("/usr/bin:/bin"));
+        let now = 1_700_000_000u64;
+
+        let (login, pending) = read_or_cached_at(
+            &shell,
+            &home,
+            launcher,
+            Duration::from_secs(10),
+            Some(&cache_path),
+            Some(now),
+            &env,
+        )
+        .unwrap();
+        let expected = OsString::from(format!("{}:/usr/bin", custom_bin.display()));
+        assert_eq!(login, expected);
+        assert_eq!(invocation_count(&home), 1);
+        assert!(!cache_path.exists());
+        assert!(!cache_path.parent().unwrap().exists());
+
+        let pending = pending.expect("cache miss should prepare a deferred write");
+        assert_eq!(pending.path, cache_path);
+        write_cache_entry(&pending.path, &pending.entry).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&cache_path).unwrap().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(cache_path.parent().unwrap())
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let (cached_login, cached_pending) = read_or_cached_at(
+            &shell,
+            &home,
+            launcher,
+            Duration::from_secs(10),
+            Some(&cache_path),
+            Some(now + 30),
+            &env,
+        )
+        .unwrap();
+        assert_eq!(cached_login, expected);
+        assert!(cached_pending.is_none());
+        assert_eq!(
+            invocation_count(&home),
+            1,
+            "cache hit must not invoke the login shell"
+        );
+    }
+
+    #[test]
+    fn adopt_cache_invalidates_on_rc_edit_conf_d_edit_fish_vars_new_tool_dir_and_removed_path_dir()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let root_dir = root.path().canonicalize().unwrap();
+        let home = root_dir.join("home");
+        let custom_bin = home.join("custom-bin");
+        let config_home = root_dir.join("config");
+        let data_home = root_dir.join("data");
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::create_dir_all(&custom_bin).unwrap();
+        let shell = counting_shell(&root_dir);
+        let cache_path = root_dir.join("cache").join(CACHE_FILE_NAME);
+        let env = |name: &str| match name {
+            "XDG_CONFIG_HOME" => Some(config_home.clone().into_os_string()),
+            "XDG_DATA_HOME" => Some(data_home.clone().into_os_string()),
+            _ => None,
+        };
+        let launcher = Some(OsStr::new("/usr/bin"));
+        let now = 1_700_000_000u64;
+
+        let mut expected_invocations = 0usize;
+        let mut probe_and_expect_miss = |reason: &str| -> usize {
+            let (_, pending) = read_or_cached_at(
+                &shell,
+                &home,
+                launcher,
+                Duration::from_secs(10),
+                Some(&cache_path),
+                Some(now),
+                &env,
+            )
+            .unwrap();
+            expected_invocations += 1;
+            assert_eq!(
+                invocation_count(&home),
+                expected_invocations,
+                "expected cache miss after {reason}"
+            );
+            let pending = pending.expect("cache miss should produce pending write");
+            write_cache_entry(&pending.path, &pending.entry).unwrap();
+
+            let (_, hit_pending) = read_or_cached_at(
+                &shell,
+                &home,
+                launcher,
+                Duration::from_secs(10),
+                Some(&cache_path),
+                Some(now + 1),
+                &env,
+            )
+            .unwrap();
+            assert!(hit_pending.is_none(), "expected cache hit after {reason}");
+            assert_eq!(invocation_count(&home), expected_invocations);
+            expected_invocations
+        };
+
+        probe_and_expect_miss("initial cold start");
+
+        // 1. User rc file creation and content-length edit.
+        let profile = home.join(".profile");
+        std::fs::write(&profile, "# v1\n").unwrap();
+        probe_and_expect_miss("creating ~/.profile");
+        std::fs::write(&profile, "# v2 with updated content length\n").unwrap();
+        probe_and_expect_miss("editing ~/.profile");
+
+        // 2. Fish conf.d entry creation and edit.
+        let conf_d = config_home.join("fish/conf.d");
+        std::fs::create_dir_all(&conf_d).unwrap();
+        let conf_entry = conf_d.join("tools.fish");
+        std::fs::write(&conf_entry, "set -gx A 1\n").unwrap();
+        probe_and_expect_miss("creating fish conf.d entry");
+        std::fs::write(&conf_entry, "set -gx A 123456789\n").unwrap();
+        probe_and_expect_miss("editing fish conf.d entry");
+
+        // 3. Fish universal variables file creation and edit.
+        let fish_vars = config_home.join("fish/fish_variables");
+        std::fs::write(&fish_vars, "SETUVAR fish_user_paths:/opt/a\n").unwrap();
+        probe_and_expect_miss("creating fish_variables");
+        std::fs::write(&fish_vars, "SETUVAR fish_user_paths:/opt/a:/opt/b\n").unwrap();
+        probe_and_expect_miss("editing fish_variables");
+
+        // 4. New tool directory creation (and stability when only its contents change).
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let invocations = probe_and_expect_miss("creating ~/.local/bin");
+        std::fs::write(local_bin.join("tool"), "#!/bin/sh\n").unwrap();
+        let (_, hit_pending) = read_or_cached_at(
+            &shell,
+            &home,
+            launcher,
+            Duration::from_secs(10),
+            Some(&cache_path),
+            Some(now + 2),
+            &env,
+        )
+        .unwrap();
+        assert!(
+            hit_pending.is_none(),
+            "adding a binary inside an existing tool dir must not invalidate the cache"
+        );
+        assert_eq!(invocation_count(&home), invocations);
+
+        std::fs::create_dir_all(data_home.join("mise/shims")).unwrap();
+        probe_and_expect_miss("creating $XDG_DATA_HOME/mise/shims");
+
+        // 5. Removal of a directory named by the cached PATH.
+        std::fs::remove_dir(&custom_bin).unwrap();
+        probe_and_expect_miss("removing a directory present in cached PATH");
+    }
+
+    #[test]
+    fn adopt_cache_rejects_expired_future_skew_corrupt_symlink_and_world_readable_files() {
+        let root = tempfile::tempdir().unwrap();
+        let root_dir = root.path().canonicalize().unwrap();
+        let home = root_dir.join("home");
+        let existing_bin = home.join("custom-bin");
+        std::fs::create_dir_all(&existing_bin).unwrap();
+        let cache_dir = root_dir.join("cache");
+        let cache_path = cache_dir.join(CACHE_FILE_NAME);
+        let login_path = format!("{}:/usr/bin", existing_bin.display());
+        let fingerprint = "0123456789abcdef".to_owned();
+        let created = 1_700_000_000u64;
+        let entry = CachedLoginPath {
+            version: CACHE_VERSION,
+            fingerprint: fingerprint.clone(),
+            path_dir_presence: path_dir_presence_hash(OsStr::new(&login_path)),
+            created_at_unix_secs: created,
+            login_path: login_path.clone(),
+        };
+        write_cache_entry(&cache_path, &entry).unwrap();
+
+        // Baseline valid read, plus boundary checks for TTL and clock skew.
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            Some(OsString::from(&login_path))
+        );
+        assert_eq!(
+            read_valid_cache(
+                &cache_path,
+                &fingerprint,
+                Some(created + CACHE_TTL.as_secs() - 1)
+            ),
+            Some(OsString::from(&login_path))
+        );
+        assert_eq!(
+            read_valid_cache(
+                &cache_path,
+                &fingerprint,
+                Some(created - MAX_CLOCK_SKEW_SECS)
+            ),
+            Some(OsString::from(&login_path))
+        );
+
+        // Expired entry and missing clock.
+        assert_eq!(
+            read_valid_cache(
+                &cache_path,
+                &fingerprint,
+                Some(created + CACHE_TTL.as_secs())
+            ),
+            None
+        );
+        assert_eq!(read_valid_cache(&cache_path, &fingerprint, None), None);
+
+        // Created further in the future than MAX_CLOCK_SKEW_SECS.
+        assert_eq!(
+            read_valid_cache(
+                &cache_path,
+                &fingerprint,
+                Some(created - MAX_CLOCK_SKEW_SECS - 1)
+            ),
+            None
+        );
+
+        // Symlink to a valid private cache file must be rejected.
+        let symlink_path = cache_dir.join("symlink-login-path.json");
+        std::os::unix::fs::symlink(&cache_path, &symlink_path).unwrap();
+        assert_eq!(
+            read_valid_cache(&symlink_path, &fingerprint, Some(created)),
+            None
+        );
+
+        // Symlink parent directory must be refused by both reads and writes.
+        let symlink_dir = root_dir.join("cache-link");
+        std::os::unix::fs::symlink(&cache_dir, &symlink_dir).unwrap();
+        let symlink_dir_cache = symlink_dir.join(CACHE_FILE_NAME);
+        assert_eq!(
+            read_valid_cache(&symlink_dir_cache, &fingerprint, Some(created)),
+            None
+        );
+        assert!(write_cache_entry(&symlink_dir_cache, &entry).is_err());
+
+        // Group/world-readable parent directory must be rejected read-only.
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            None
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&cache_dir).unwrap().mode() & 0o777,
+            0o755
+        );
+        std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // World-readable and group-readable cache files must be rejected without mutating mode.
+        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            None
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&cache_path).unwrap().mode() & 0o777,
+            0o644
+        );
+        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            None
+        );
+
+        // Corrupt JSON, wrong version, and NUL byte in login_path.
+        std::fs::set_permissions(&cache_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&cache_path, b"{not valid json").unwrap();
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            None
+        );
+
+        let wrong_version = CachedLoginPath {
+            version: CACHE_VERSION + 1,
+            ..entry.clone()
+        };
+        write_cache_entry(&cache_path, &wrong_version).unwrap();
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            None
+        );
+
+        let with_nul = CachedLoginPath {
+            path_dir_presence: path_dir_presence_hash(OsStr::new("/usr/bin\0/bin")),
+            login_path: "/usr/bin\0/bin".to_owned(),
+            ..entry
+        };
+        write_cache_entry(&cache_path, &with_nul).unwrap();
+        assert_eq!(
+            read_valid_cache(&cache_path, &fingerprint, Some(created)),
+            None
+        );
+    }
+
+    #[test]
+    fn adopt_cache_does_not_cache_shell_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let root_dir = root.path().canonicalize().unwrap();
+        let home = root_dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let shell = install_shell(&root_dir, "#!/bin/sh\nsleep 30 &\nexec sleep 30\n");
+        let cache_path = root_dir.join("cache").join(CACHE_FILE_NAME);
+        let result = read_or_cached_at(
+            &shell,
+            &home,
+            Some(OsStr::new("/usr/bin")),
+            Duration::from_millis(250),
+            Some(&cache_path),
+            Some(1_700_000_000),
+            &|_| None,
+        );
+        assert!(result.is_none());
+        assert!(!cache_path.exists());
+    }
+
+    #[test]
+    fn read_in_mode_scrubs_terminal_integration_env_but_preserves_term_and_tmux() {
+        const CHILD: &str = "CAGENTS_TEST_TERMINAL_ENV_SCRUB";
+        if std::env::var_os(CHILD).is_some() {
+            let home = tempfile::tempdir().unwrap();
+            let checked = TERMINAL_INTEGRATION_ENVIRONMENT.join(" ");
+            let script = format!(
+                r#"#!/bin/sh
+for var in {checked}; do
+    eval "val=\${{$var+set}}"
+    if [ "$val" = set ]; then
+        exit 11
+    fi
+done
+[ "$TERM" = "xterm-256color" ] || exit 12
+[ "$TMUX" = "/tmp/tmux-1000/default,123,0" ] || exit 13
+[ "$STY" = "1234.pts-0.host" ] || exit 14
+[ "$ZELLIJ" = "0" ] || exit 15
+PATH="/opt/scrubbed-ok/bin:/usr/bin"
+eval "$3"
+"#
+            );
+            let shell = install_shell(home.path(), &script);
+            let path = read_in_mode(
+                &shell,
+                "-il",
+                home.path(),
+                Some(OsStr::new("/usr/bin")),
+                None,
+                Instant::now() + Duration::from_secs(10),
+            );
+            assert_eq!(path, Some(OsString::from("/opt/scrubbed-ok/bin:/usr/bin")));
+            return;
+        }
+        for preserved in ["TERM", "TMUX", "STY", "ZELLIJ"] {
+            assert!(!TERMINAL_INTEGRATION_ENVIRONMENT.contains(&preserved));
+        }
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "account::probe::login_path::tests::read_in_mode_scrubs_terminal_integration_env_but_preserves_term_and_tmux",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TERM", "xterm-256color")
+            .env("TMUX", "/tmp/tmux-1000/default,123,0")
+            .env("STY", "1234.pts-0.host")
+            .env("ZELLIJ", "0");
+        for name in TERMINAL_INTEGRATION_ENVIRONMENT {
+            command.env(name, "1");
+        }
+        let status = command.status().unwrap();
+        assert!(status.success(), "child test exited with {status}");
     }
 }

@@ -912,7 +912,10 @@ async fn check_live_projection_split(overflow: bool) {
                 ..WorkspaceModel::default()
             };
             let later_delete = model.channels[1].id;
-            model.fold(4, &ModelEdit::DeleteChannel { id: earlier_delete });
+            model.sequence = 4;
+            model
+                .channels
+                .retain(|channel| channel.id != earlier_delete);
             if overflow {
                 if attempt == 1 {
                     assert_eq!(request.request, ClientRequest::WatchWorkspaceModel);
@@ -926,7 +929,8 @@ async fn check_live_projection_split(overflow: bool) {
                     return;
                 }
 
-                model.fold(5, &ModelEdit::DeleteChannel { id: later_delete });
+                model.sequence = 5;
+                model.channels.retain(|channel| channel.id != later_delete);
                 if attempt < 4 {
                     assert_eq!(request.request, ClientRequest::ReadWorkspaceSnapshot);
                     if attempt == 2 {
@@ -954,7 +958,10 @@ async fn check_live_projection_split(overflow: bool) {
                 }
 
                 // The drained carry has room for a fresh atomic Watch.
-                model.fold(6, &ModelEdit::DeleteChannel { id: catchup_delete });
+                model.sequence = 6;
+                model
+                    .channels
+                    .retain(|channel| channel.id != catchup_delete);
             }
             assert_eq!(request.request, ClientRequest::WatchWorkspaceModel);
             if !overflow {

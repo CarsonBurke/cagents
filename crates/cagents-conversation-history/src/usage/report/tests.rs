@@ -209,6 +209,100 @@ fn a_model_without_a_price_is_named_instead_of_guessed() {
 }
 
 #[test]
+fn an_unpriced_model_with_reported_cost_keeps_its_share_and_is_not_unpriced() {
+    let mut record = Record::new();
+    let priced = record.chat("priced", true);
+    let reported = record.chat("reported", true);
+    record.used(priced, 0, SHOP, OPUS, 200_000);
+    let shop = record.used(reported, 0, SHOP, "house-model", 5_000);
+    shop.reported = true;
+    shop.responses = 3;
+    let site = record.used(reported, 0, SITE, "house-model", 2_000);
+    site.reported = true;
+    site.responses = 1;
+    record.0.reported.push(Reported {
+        conversation: reported,
+        account: 0,
+        until_ms: 1,
+        microusd: 4_000_000,
+    });
+    let report = made(&query(Breakdown::Model), &record);
+    assert!(report.unpriced.is_empty(), "{:?}", report.unpriced);
+    assert_eq!(report.total.unpriced_tokens, 0);
+    assert_eq!(report.total.reported_microusd, Some(4_000_000));
+    assert_eq!(report.total.estimated_microusd, Some(4_000_000));
+    assert_eq!(shares(&report.groups), [(OPUS, 0.5), ("house-model", 0.5)]);
+    let house = &report.groups[1];
+    assert_eq!(house.figures.reported_microusd, Some(4_000_000));
+    assert_eq!(house.figures.estimated_microusd, None);
+    assert_eq!(
+        house
+            .parts
+            .iter()
+            .map(|part| (
+                part.kind,
+                part.name.as_str(),
+                part.figures.share,
+                part.figures.reported_microusd,
+            ))
+            .collect::<Vec<_>>(),
+        [
+            (PartKind::Project, "shop", 0.375, Some(3_000_000)),
+            (PartKind::Project, "site", 0.125, Some(1_000_000)),
+        ]
+    );
+    assert_eq!(
+        report
+            .conversations
+            .iter()
+            .map(|chat| chat.figures.share)
+            .collect::<Vec<_>>(),
+        [0.5, 0.5]
+    );
+}
+
+#[test]
+fn an_unpriced_model_with_mixed_reported_and_unreported_turns_counts_only_unreported_tokens() {
+    let mut record = Record::new();
+    let chat = record.chat("one", true);
+    record.used(chat, 0, SHOP, "house-model", 10_000).reported = true;
+    record.used(chat, 0, SHOP, "house-model", 5_000);
+    record.0.reported.push(Reported {
+        conversation: chat,
+        account: 0,
+        until_ms: 1,
+        microusd: 2_000_000,
+    });
+    let report = made(&query(Breakdown::Model), &record);
+    assert_eq!(report.unpriced, ["house-model"]);
+    assert_eq!(report.total.unpriced_tokens, 5_000);
+    assert_eq!(report.total.reported_microusd, Some(2_000_000));
+    assert_eq!(report.total.estimated_microusd, None);
+    assert_eq!(shares(&report.groups), [("house-model", 1.0)]);
+    assert_eq!(report.groups[0].figures.unpriced_tokens, 5_000);
+}
+
+#[test]
+fn an_unpriced_model_without_distributed_cost_in_a_mixed_chat_counts_its_unpriced_tokens() {
+    let mut record = Record::new();
+    let chat = record.chat("one", true);
+    record.used(chat, 0, SHOP, OPUS, 100_000).reported = true;
+    record.used(chat, 0, SHOP, "house-model", 5_000).reported = true;
+    record.0.reported.push(Reported {
+        conversation: chat,
+        account: 0,
+        until_ms: 1,
+        microusd: 4_000,
+    });
+    let report = made(&query(Breakdown::Model), &record);
+    assert_eq!(report.unpriced, ["house-model"]);
+    assert_eq!(report.total.unpriced_tokens, 5_000);
+    assert_eq!(report.total.reported_microusd, Some(4_000));
+    assert_eq!(report.total.estimated_microusd, None);
+    assert_eq!(shares(&report.groups), [(OPUS, 1.0), ("house-model", 0.0)]);
+}
+
+#[test]
 fn chats_without_figures_are_counted_as_missing() {
     let began = |sessions: &[(Provider, &str)]| -> HashMap<(Provider, String), i64> {
         sessions

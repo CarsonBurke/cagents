@@ -109,8 +109,8 @@ export const DOC_GROUPS = [
         sections: ["Resume a saved chat", "Keep and back up chat history"],
         summary: "Find an earlier chat and continue it, also after a restart, and keep a copy of your history.",
         search: {
-          title: "Resume and back up agent conversations",
-          description: "Continue an earlier Claude Code, Codex or Oh My Pi conversation in cagents, resume stopped ones after a restart, and back up your history.",
+          title: "Resume and back up agent chats",
+          description: "Continue an earlier Claude Code, Codex, Antigravity, Muse or Oh My Pi chat in cagents, resume stopped ones after a restart, and back up your history.",
         },
       },
       terminals: {
@@ -139,7 +139,7 @@ export const DOC_GROUPS = [
         summary: "Add up tokens and cost across every chat on a computer, by project or by model, with cagents usage.",
         search: {
           title: "See what your coding agents used",
-          description: "Add up the tokens and cost of every Claude Code, Codex and Oh My Pi conversation on your computer, by project or by model, with cagents usage.",
+          description: "Add up the tokens and cost of every Claude Code, Codex and Oh My Pi chat on your computer, by project or by model, with cagents usage.",
         },
       },
       "account-isolation": {
@@ -279,10 +279,10 @@ export const DOC_GROUPS = [
       devices: {
         title: "Remote devices",
         file: "devices.md",
-        summary: "Run terminals and agents on another computer over SSH, and keep them running when you disconnect.",
+        summary: "How to run terminals and agents on another computer over SSH and keep them running when you disconnect.",
         search: {
           title: "Run agents on a remote machine over SSH",
-          description: "Connect cagents to another computer over SSH, run terminals and coding agents there, and keep them running after you disconnect.",
+          description: "Connect cagents to another computer over SSH, run terminals and coding agents there, and see how to keep them running after you disconnect.",
         },
       },
       cli: {
@@ -316,7 +316,7 @@ export const DOC_GROUPS = [
         summary: "Where settings are, which alerts you get, and what to do when the background service stops replying.",
         search: {
           title: "Settings",
-          description: "Find the settings for appearance, terminals, alerts and accounts in cagents, and see what to do when the daemon stops replying.",
+          description: "Find the settings for appearance, terminals, alerts and accounts in cagents, and see what to do when the background service stops replying.",
         },
       },
       configuration: {
@@ -338,10 +338,10 @@ export const DOC_GROUPS = [
           "Recovering after a daemon change",
           "Debian packages",
         ],
-        summary: "The daemon that owns your sessions: starting at boot, its control commands and upgrades.",
+        summary: "The background service that owns your chats and terminals: starting at boot, its control commands and upgrades.",
         search: {
           title: "The background service (cagentsd)",
-          description: "How the cagents daemon keeps your sessions running: starting it at boot, its control commands, upgrades and recovery after a change.",
+          description: "How the cagents background service keeps your chats and terminals running: starting it at boot, its control commands, upgrades and recovery after a change.",
         },
       },
       diagnostics: {

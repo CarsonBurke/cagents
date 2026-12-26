@@ -120,7 +120,8 @@ pub enum RefusedCheck<'a> {
 
 /// The rule an open card breaks when it is offered over its own tombstone.
 /// Storage keeps the card closed: a closed identity never reopens, and a
-/// reopened pane is a new card under a new identity.
+/// reopened pane is a new card under a new identity. A chat that a snapshot
+/// only left out was not closed, and may return.
 pub const CARD_RESURRECTION: &str = "tombstoned card {card_id} cannot be resurrected";
 
 impl StoreError {

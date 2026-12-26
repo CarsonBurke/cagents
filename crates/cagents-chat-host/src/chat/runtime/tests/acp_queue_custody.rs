@@ -1,4 +1,6 @@
-use super::{Inner, LocalHandle, Update, preflight, prepare_python_provider_fixture, until};
+use super::{
+    Inner, LocalHandle, Rejection, Update, preflight, prepare_python_provider_fixture, until,
+};
 use crate::{
     agent::Provider,
     agent_execution::{State, Update as RunUpdate},
@@ -454,7 +456,7 @@ fn assert_successor(successor: Successor) {
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0]["text"], expected[0].text);
         assert_eq!(blocks[1]["type"], "resource_link");
-        assert_eq!(blocks[2]["text"], SECOND_DRAFT);
+        assert_eq!(blocks[2]["text"], format!("\n\n{SECOND_DRAFT}"));
         assert!(recovered.is_empty());
     } else {
         assert_eq!(
@@ -680,17 +682,27 @@ fn assert_manual_send(send: ManualSend, lost: Lost) {
     };
     let mut sent = turn.drafts.clone();
     let mut left = Vec::new();
-    match send {
-        ManualSend::QueuedNow => turn.handle.command(Command::SendQueuedNow).unwrap(),
+    let submitted = match send {
+        ManualSend::QueuedNow => turn.handle.try_command(Command::SendQueuedNow),
         ManualSend::OneQueued => {
             left.push(sent.remove(0));
-            turn.handle
-                .command(Command::StartQueued {
-                    id: sent[0].id.clone(),
-                })
-                .unwrap();
+            turn.handle.try_command(Command::StartQueued {
+                id: sent[0].id.clone(),
+            })
         }
-        ManualSend::NewPrompt => prompt(&turn.handle, NEW_PROMPT, Vec::new(), PromptMode::Send),
+        ManualSend::NewPrompt => turn.handle.try_command(Command::Prompt {
+            text: NEW_PROMPT.into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        }),
+    };
+    if lost == Lost::After {
+        submitted.unwrap();
+    } else {
+        assert!(
+            matches!(submitted, Err(Rejection::Unacknowledged(_))),
+            "{send:?} {lost:?}: {submitted:?}"
+        );
     }
     // An agent that has read its prompt can have closed the gate already.
     let _ = turn.gate.shutdown(std::net::Shutdown::Both);
@@ -710,6 +722,9 @@ fn assert_manual_send(send: ManualSend, lost: Lost) {
         // The agent has them: only what was not sent is left to send.
         assert_eq!(recovered.as_ref(), left.as_slice(), "{send:?}");
         assert_eq!(shown[2..], sent_texts, "{send:?}");
+        for text in &mut sent_texts[1..] {
+            text.insert_str(0, "\n\n");
+        }
         assert_eq!(turn.prompts(), [vec![PROMPT.to_owned()], sent_texts]);
         return;
     }
@@ -736,15 +751,30 @@ fn assert_steer_recovered(lost: Lost) {
         .write_all(if inside { b"t" } else { b"s" })
         .unwrap();
     turn.gate.read_exact(&mut [0]).unwrap();
-    turn.handle.command(Command::SendQueuedNow).unwrap();
+    let handle = turn.handle.clone();
+    let submitted = std::thread::spawn(move || handle.try_command(Command::SendQueuedNow));
     if inside {
         let snapshot = until(&turn.handle, |snapshot| {
             transcript(snapshot).contains(&"Another response began.")
         });
         assert_eq!(snapshot.queued_messages.len(), 2);
         assert_eq!(transcript(&snapshot).len(), 3);
+        assert!(
+            !submitted.is_finished(),
+            "a partially written steer must not acknowledge before flushing"
+        );
+        turn.gate.shutdown(std::net::Shutdown::Both).unwrap();
+        assert!(matches!(
+            submitted.join().unwrap(),
+            Err(Rejection::Unacknowledged(_))
+        ));
+    } else {
+        assert!(matches!(
+            submitted.join().unwrap(),
+            Err(Rejection::Unacknowledged(_))
+        ));
+        turn.gate.shutdown(std::net::Shutdown::Both).unwrap();
     }
-    turn.gate.shutdown(std::net::Shutdown::Both).unwrap();
     let exited = until(&turn.handle, |snapshot| snapshot.exited);
     turn.handle.close().unwrap();
     assert_eq!(transcript(&exited).len(), if inside { 3 } else { 2 });

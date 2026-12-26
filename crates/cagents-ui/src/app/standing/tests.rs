@@ -64,6 +64,7 @@ fn a_chat_that_reported_nothing_is_not_called_idle() {
         target,
         Wake::Disconnected("fixture: the daemon went away".into()),
     ))));
+    app.chat_loss_shows_for_test(card);
     assert!(app.chat_out_of_reach(card));
     assert_eq!(standing(&app, card), Standing::NotConnected);
     assert_eq!(

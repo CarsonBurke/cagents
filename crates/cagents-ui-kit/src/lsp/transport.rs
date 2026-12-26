@@ -381,8 +381,19 @@ pub(super) struct LaunchSpec {
     pub(super) root: PathBuf,
 }
 
-pub(super) type TransportFactory =
-    Arc<dyn Fn(&LaunchSpec) -> Result<Transport, LaunchError> + Send + Sync>;
+/// A server being opened. Dropping it abandons the attempt.
+pub(super) type Opening =
+    std::pin::Pin<Box<dyn Future<Output = Result<Transport, LaunchError>> + Send>>;
+
+pub(super) type TransportFactory = Arc<dyn Fn(LaunchSpec) -> Opening + Send + Sync>;
+
+pub(super) fn transport_factory<F, O>(open: F) -> TransportFactory
+where
+    F: Fn(LaunchSpec) -> O + Send + Sync + 'static,
+    O: Future<Output = Result<Transport, LaunchError>> + Send + 'static,
+{
+    Arc::new(move |spec| Box::pin(open(spec)))
+}
 
 /// Why a server's process could not be launched.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -516,6 +527,12 @@ pub(super) fn resolve_program_in(
     Err(LaunchError::Missing {
         program: program.to_owned(),
     })
+}
+
+/// Opens the configured server on this computer. Every start passes here
+/// before anything runs, and an error is shown as the reason there is none.
+pub(super) fn open_process_transport(spec: LaunchSpec) -> Opening {
+    Box::pin(async move { spawn_process_transport(&spec) })
 }
 
 /// Spawns the configured executable directly: never a shell, always its own

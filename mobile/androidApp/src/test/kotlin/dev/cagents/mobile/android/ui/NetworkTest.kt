@@ -1,15 +1,20 @@
 package dev.cagents.mobile.android.ui
 
 import dev.cagents.mobile.client.AgentsTree
+import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.HistoryResults
+import dev.cagents.mobile.client.HistorySearch
 import dev.cagents.mobile.client.RowState
 import dev.cagents.mobile.protocol.Project
 import dev.cagents.mobile.protocol.SavedConversation
+import dev.cagents.mobile.protocol.SavedConversations
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Work
 import dev.cagents.mobile.protocol.WorkItem
 import dev.cagents.mobile.protocol.WorkProject
 import dev.cagents.mobile.protocol.WorkPullRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -55,6 +60,77 @@ class NetworkTest {
         val failed = SavedChats.of(listOf("desk" to desk.copy(failure = IllegalStateException("It can’t be reached.")), "laptop" to laptop))
         assertEquals(listOf("a", "b"), failed.chats.map { it.chat.id })
         assertNull(failed.waitsFor)
+    }
+
+    /** A computer that keeps [chats] and lists two at a time, beside a laptop with [others]. */
+    private class Desk(var chats: List<SavedConversation>, private val others: List<SavedConversation>) {
+        var reachable = true
+        private val search = HistorySearch(CoroutineScope(Dispatchers.Unconfined)) { request ->
+            check(reachable) { "It can’t be reached." }
+            SavedConversations(chats.drop(request.from).take(2), more = request.from + 2 < chats.size)
+        }
+
+        fun ask() = search.ask(HistoryQuery(), again = true)
+        fun more() = search.more()
+        private fun merged() = SavedChats.of(listOf("desk" to search.results.value, "laptop" to HistoryResults(conversations = others)))
+        val listed get() = merged().chats.map { it.chat.id }
+        val waitsFor get() = merged().waitsFor
+    }
+
+    @Test
+    fun savedChatsReadToTheirEndStayWhenAComputerIsAskedAgain() {
+        val desk = Desk(listOf(saved("a", 9), saved("b", 7), saved("c", 5)), others = listOf(saved("x", 6), saved("y", 1)))
+        desk.ask()
+        assertEquals(listOf("a", "b"), desk.listed)
+        desk.more()
+        val all = listOf("a", "b", "x", "c", "y")
+        assertEquals(all, desk.listed)
+        assertNull(desk.waitsFor)
+
+        repeat(2) {
+            desk.ask()
+            assertEquals(all, desk.listed)
+            assertEquals("desk", desk.waitsFor)
+        }
+        desk.more()
+        assertEquals(all, desk.listed)
+        assertNull(desk.waitsFor)
+    }
+
+    @Test
+    fun savedChatsReadPartOfTheWayStayWhenAComputerIsAskedAgain() {
+        val old = listOf(saved("a", 90), saved("b", 70), saved("c", 60), saved("d", 40), saved("e", 10))
+        val desk = Desk(old, others = listOf(saved("x", 50), saved("y", 5)))
+        desk.ask()
+        // A new one takes the last one's place on the first page.
+        desk.chats = listOf(saved("new", 91)) + old
+        desk.ask()
+        assertEquals(listOf("new", "a", "b"), desk.listed)
+        desk.chats = old
+        desk.ask()
+        desk.more()
+        assertEquals(listOf("a", "b", "c", "x", "d"), desk.listed.filter { it != "new" })
+
+        // The last one listed is gone on with, and is the newest now.
+        desk.chats = listOf(saved("d", 95)) + old.filter { it.id != "d" }
+        repeat(2) {
+            desk.ask()
+            assertEquals(listOf("d", "a", "b", "c", "x"), desk.listed.filter { it != "new" })
+            assertEquals("desk", desk.waitsFor)
+        }
+    }
+
+    @Test
+    fun savedChatsListedPastAComputerThatFailedStayWhenItIsAskedAgain() {
+        val desk = Desk(listOf(saved("a", 9), saved("b", 7), saved("c", 5)), others = listOf(saved("x", 6), saved("y", 1)))
+        desk.ask()
+        desk.reachable = false
+        desk.more()
+        assertEquals(listOf("a", "b", "x", "y"), desk.listed)
+        desk.reachable = true
+        desk.ask()
+        assertEquals(listOf("a", "b", "x", "y"), desk.listed)
+        assertEquals("desk", desk.waitsFor)
     }
 
     private fun work(vararg items: WorkItem, problem: String? = null) =

@@ -303,10 +303,7 @@ for line in sys.stdin:
         .unwrap();
 
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter
-        .provider_metadata()
-        .prepared_claude_identity()
-        .unwrap();
+    let prepared = chat::protocol::Prepared::of(&source.launch, adapter.as_ref()).unwrap();
     let identity = spec.arguments.pop().unwrap();
     spec.arguments = vec!["-u".into(), script.to_string_lossy().into_owned(), identity];
     spec.execution = Some(Arc::new(ExecutionContext::capture(root.path()).unwrap()));
@@ -324,9 +321,9 @@ for line in sys.stdin:
         RemoteActor::spawn(
             spec,
             source.clone(),
-            Some(prepared),
+            prepared,
             BTreeMap::new(),
-            None,
+            Vec::new(),
             |_| {},
         )
         .unwrap(),
@@ -456,6 +453,7 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
         run: None,
         command: Command::Refresh,
         decline_only: false,
+        by_agent: false,
     })
     .unwrap();
     let input = crate::chat::runtime::retained_actor::journal::InputIdentity {
@@ -496,6 +494,7 @@ print(read(struct.unpack('<I',read(4))[0]).decode())
             valid_after.text,
             crate::chat::runtime::CourierEntry::Prompt,
             Some(evidence),
+            Vec::new(),
             TIMEOUT,
         )
         .unwrap();

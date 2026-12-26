@@ -365,6 +365,8 @@ pub(super) struct ResultDetails {
     agent: Option<String>,
     tasks: Vec<String>,
     errors: HashMap<usize, bool>,
+    /// The failed results whose words refuse to start an agent.
+    refused_starts: HashSet<usize>,
 }
 
 impl ResultDetails {
@@ -383,7 +385,8 @@ impl ResultDetails {
 /// structured result belongs to a tool only when it carries one result block.
 pub(super) fn details(frame: &super::Value) -> (Vec<AgentCall>, ResultDetails) {
     use super::{
-        ToolStatus, agent_address, async_launch, content_text, refusal, string, structured_result,
+        ToolStatus, agent_address, async_launch, content_text, refusal, refused_agent_start,
+        string, structured_result,
     };
     let Some(blocks) = frame["message"]["content"].as_array() else {
         return Default::default();
@@ -402,23 +405,29 @@ pub(super) fn details(frame: &super::Value) -> (Vec<AgentCall>, ResultDetails) {
             background: value["input"]["run_in_background"].as_bool() == Some(true),
         })
         .collect();
+    let mut refused_starts = HashSet::new();
+    let errors = blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(block, value)| {
+            if string(value, "type") != "tool_result" || value["is_error"] != true {
+                return None;
+            }
+            let content = &value["content"];
+            let text = content.as_str().map_or_else(
+                || std::borrow::Cow::Owned(content_text(content)),
+                std::borrow::Cow::Borrowed,
+            );
+            let denied = refusal(&text, &super::Value::Null) == Some(ToolStatus::Denied);
+            if denied || refused_agent_start(&text) {
+                refused_starts.insert(block);
+            }
+            Some((block, denied))
+        })
+        .collect();
     let mut result = ResultDetails {
-        errors: blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(block, value)| {
-                if string(value, "type") != "tool_result" || value["is_error"] != true {
-                    return None;
-                }
-                let content = &value["content"];
-                let denied = if let Some(text) = content.as_str() {
-                    refusal(text, &super::Value::Null)
-                } else {
-                    refusal(&content_text(content), &super::Value::Null)
-                } == Some(ToolStatus::Denied);
-                Some((block, denied))
-            })
-            .collect(),
+        errors,
+        refused_starts,
         ..Default::default()
     };
     if blocks
@@ -467,7 +476,7 @@ pub(super) fn details_bytes(agents: &[AgentCall], result: &ResultDetails) -> usi
             .iter()
             .map(|task| task.len() + 64)
             .sum::<usize>()
-        + result.errors.len() * 32
+        + (result.errors.len() + result.refused_starts.len()) * 32
 }
 
 /// Build activity from visible occurrences as well as their ancestry. Private,
@@ -478,7 +487,7 @@ pub(super) fn index_activity(
     ambiguous: &HashSet<String>,
     notices: &[(u64, u64, usize)],
 ) -> Result<(), crate::chat::protocol::SetupError> {
-    use super::{ToolStatus, string};
+    use super::{FailedLaunch, ToolStatus, string};
     use std::collections::{BTreeMap, BTreeSet};
     let mut identities = HashMap::new();
     let mut raw_calls = HashSet::new();
@@ -639,6 +648,22 @@ pub(super) fn index_activity(
                 } else {
                     ToolStatus::Succeeded
                 };
+                let failed = match status {
+                    _ if stopped.is_some() || node.result.agent.is_some() => None,
+                    ToolStatus::Stopped if node.result.errors.contains_key(block) => {
+                        Some(FailedLaunch::Stopped)
+                    }
+                    ToolStatus::Failed if node.result.refused_starts.contains(block) => {
+                        Some(FailedLaunch::Refused)
+                    }
+                    ToolStatus::Failed => Some(FailedLaunch::Unclear),
+                    _ => None,
+                };
+                if let Some(failed) = failed {
+                    history.failed_launches.insert(identity.clone(), failed);
+                } else {
+                    history.failed_launches.remove(identity);
+                }
                 let status = if status == ToolStatus::Failed
                     && history.latest_prompt.is_some_and(|prompt| offset < prompt)
                 {
@@ -724,6 +749,8 @@ pub(super) fn index_activity(
                 _ => continue,
             };
             if history.agent_tools.contains_key(&identity) {
+                // Its agent reported something, so there was one.
+                history.failed_launches.remove(&identity);
                 if outcome.is_some() {
                     continue;
                 }

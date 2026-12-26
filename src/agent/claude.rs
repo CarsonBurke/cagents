@@ -1,7 +1,8 @@
 use super::{Provider, ProviderAdapter};
-#[cfg(any(feature = "ui", feature = "host"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 #[cfg(feature = "host")]
 pub mod attribution;
@@ -72,10 +73,28 @@ pub(crate) fn without_report_plugin<'a>(
     (!paths.is_empty()).then(|| Cow::Owned(std::ffi::OsString::from_vec(paths.join(&b':'))))
 }
 
+/// Whether `path` is the npm package's native executable, `bin/claude.exe` on
+/// every system. An update first renames the package's directory, so a Claude
+/// that is still running is in `.claude-code-` and up to eight characters.
+fn is_npm_program(path: &Path) -> bool {
+    let mut names = path.iter().rev();
+    names.next() == Some(OsStr::new("claude.exe"))
+        && names.next() == Some(OsStr::new("bin"))
+        && names.next().and_then(OsStr::to_str).is_some_and(|package| {
+            package == "claude-code"
+                || package.strip_prefix(".claude-code-").is_some_and(|hash| {
+                    matches!(hash.len(), 1..=8)
+                        && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                })
+        })
+        && names.next() == Some(OsStr::new("@anthropic-ai"))
+}
+
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     provider: Provider::Claude,
     executable: "claude",
     aliases: &[],
+    packaged_program: is_npm_program,
     label: "Claude Code",
     recognizes_script: |path| match path.file_name().and_then(|name| name.to_str()) {
         Some("claude") => true,
@@ -322,6 +341,40 @@ pub fn transcript_presence(
     })
 }
 
+/// Whether the account directory `config` certainly has no transcript of `id`
+/// left, in any project: a working directory that is now found under another
+/// path left it in another one. The folder of projects has to be there and hold
+/// something, as an empty one can be where a disk is yet to be mounted, and
+/// each project has to be looked into, which a link isn't.
+#[cfg(feature = "host")]
+pub fn transcript_is_gone(config: &Path, id: &str) -> bool {
+    use crate::fs_safety;
+
+    let Ok(lookup) = TranscriptLookup::new(Path::new("/"), id) else {
+        return false;
+    };
+    let Ok(projects) = config
+        .join("projects")
+        .canonicalize()
+        .and_then(|projects| fs_safety::Root::open(&projects))
+    else {
+        return false;
+    };
+    let mut projects_seen = 0;
+    let undecided = fs_safety::any_entry_within(&projects, |entry| {
+        if fs_safety::metadata_beneath(&projects, Path::new(entry))
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            return false;
+        }
+        projects_seen += 1;
+        projects_seen > 4096
+            || !fs_safety::metadata_beneath(&projects, &Path::new(entry).join(&lookup.filename))
+                .is_err_and(|error| error.is_not_found())
+    });
+    projects_seen > 0 && undecided.is_ok_and(|undecided| !undecided)
+}
+
 /// Whether Claude Code has a transcript for `id` in `cwd`, even one that
 /// [`transcript`] refuses, such as a symlink. Claude Code resumes from any
 /// file it finds there; with none, it has nothing to resume.
@@ -517,27 +570,46 @@ pub fn stop_record(message: &serde_json::Value) -> bool {
 }
 
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn root_input(value: &serde_json::Value) -> bool {
-    let origin = value.get("origin").filter(|origin| !origin.is_null());
-    if value["message"]["role"] != "user"
-        || stop_record(&value["message"])
-        || value["uuid"].as_str().is_none_or(str::is_empty)
-        || !value["parent_tool_use_id"].is_null()
-        || !value["sourceToolUseID"].is_null()
-        || value["teamName"]
-            .as_str()
-            .is_some_and(|name| !name.is_empty())
-        || origin.is_some_and(|origin| origin["kind"] != "human")
-        || [
-            "isMeta",
+/// Whether a user record is a message in the main conversation, whoever sent
+/// it, rather than a tool's, a subagent's, a replay or a summary.
+fn root_message(value: &serde_json::Value) -> bool {
+    value["message"]["role"] == "user"
+        && !stop_record(&value["message"])
+        && value["uuid"].as_str().is_some_and(|id| !id.is_empty())
+        && value["parent_tool_use_id"].is_null()
+        && value["sourceToolUseID"].is_null()
+        && value["teamName"].as_str().is_none_or(str::is_empty)
+        && ![
             "isSidechain",
-            "isSynthetic",
             "isReplay",
             "isCompactSummary",
             "isVisibleInTranscriptOnly",
         ]
         .iter()
         .any(|key| value[*key] == true)
+}
+
+#[cfg(feature = "host")]
+/// Whether a user record says it began a turn, whoever wrote it. Claude Code
+/// begins turns itself for a wakeup, a scheduled run, a background task that
+/// ended or another agent's message. The record that begins the turn names
+/// what did in `turnOrigin`, or only its sender in `origin`.
+pub(crate) fn begins_turn(value: &serde_json::Value) -> bool {
+    root_message(value)
+        && (value["turnOrigin"].is_string()
+            || matches!(
+                value["origin"]["kind"].as_str(),
+                Some("task-notification" | "peer")
+            ))
+}
+
+#[cfg(any(feature = "ui", feature = "host"))]
+pub(crate) fn root_input(value: &serde_json::Value) -> bool {
+    let origin = value.get("origin").filter(|origin| !origin.is_null());
+    if !root_message(value)
+        || value["isMeta"] == true
+        || value["isSynthetic"] == true
+        || origin.is_some_and(|origin| origin["kind"] != "human")
     {
         return false;
     }
@@ -919,6 +991,42 @@ mod transcript_lookup_tests {
             Path::new("/project"),
             "not-a-uuid"
         ));
+    }
+
+    #[test]
+    fn a_transcript_is_gone_only_where_every_project_was_looked_into() {
+        let root = crate::test_fixture::tempdir().unwrap();
+        let gone = || transcript_is_gone(root.path(), ID);
+        let projects = root.path().join("projects");
+        assert!(!gone(), "without the folder of projects");
+        std::fs::create_dir(&projects).unwrap();
+        assert!(!gone(), "an empty one can be where a disk belongs");
+        std::fs::write(projects.join("a-file"), b"").unwrap();
+        assert!(!gone(), "and so can one without a project");
+        std::fs::create_dir(projects.join("-project")).unwrap();
+        assert!(gone());
+        assert!(!transcript_is_gone(root.path(), "not-a-uuid"));
+
+        // The working directory had another path when it was saved.
+        let elsewhere = projects.join("-mnt-project");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let transcript = elsewhere.join(format!("{ID}.jsonl"));
+        std::fs::write(&transcript, b"{}").unwrap();
+        assert!(!gone());
+        std::fs::remove_file(&transcript).unwrap();
+        std::os::unix::fs::symlink("nowhere", &transcript).unwrap();
+        assert!(!gone(), "a link has its name");
+        std::fs::remove_file(transcript).unwrap();
+        assert!(gone());
+
+        let unmounted = projects.join("-linked");
+        std::os::unix::fs::symlink("/nowhere/project", &unmounted).unwrap();
+        assert!(!gone(), "what a link leads to can come back");
+        std::fs::remove_file(unmounted).unwrap();
+        let kept = root.path().join("kept");
+        std::fs::rename(&projects, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &projects).unwrap();
+        assert!(gone(), "the folder of projects can be a link that works");
     }
 
     #[test]

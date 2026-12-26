@@ -14,7 +14,7 @@ use cagents::{
         steward::{self, Entry, Mode, Queue, State},
     },
     control::{ControlClient, ControlError},
-    work::{Board, Item},
+    work::{Board, Item, Project},
 };
 
 use super::{
@@ -85,21 +85,21 @@ impl Request {
             None => queue,
         };
         Ok(api::Reply {
-            stewarding: Some(Box::new(stewarding(&queue, item))),
+            stewarding: Some(Box::new(stewarding(&queue, item, &board.projects))),
             ..Default::default()
         })
     }
 }
 
 /// How `item` stands in `queue`, in the desktop's words.
-fn stewarding(queue: &Queue, item: &Item) -> api::Stewarding {
+fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewarding {
     let Some(entry) = queue.of(&ItemRef::of(item)) else {
         return api::Stewarding {
             can_mark: true,
             ..Default::default()
         };
     };
-    let merged = steward::merged(item);
+    let landing = steward::landing(entry, item, projects);
     api::Stewarding {
         state: Some(match entry.state {
             State::Queued => api::StewardState::Queued,
@@ -108,11 +108,8 @@ fn stewarding(queue: &Queue, item: &Item) -> api::Stewarding {
             State::Done => api::StewardState::Finished,
             State::Failed => api::StewardState::Failed,
         }),
-        text: steward::line(queue, entry, merged),
-        notes: steward::taken(entry, merged)
-            .into_iter()
-            .chain(entry.note.clone())
-            .collect(),
+        text: steward::line(queue, entry, landing),
+        notes: steward::notes(entry, landing),
         can_mark: ended(entry),
         can_remove: !entry.is_held(),
     }

@@ -146,11 +146,16 @@ fn human(report: &Report, names: &BTreeMap<String, String>) -> String {
     let _ = writeln!(text, "\nBy account and window");
     for window in &report.windows {
         let calibration = &window.calibration;
+        let label = if window.label.eq_ignore_ascii_case("session") {
+            "5-hour"
+        } else {
+            window.label.as_str()
+        };
         let _ = write!(
             text,
             "  {}, {}: {} periods, {} ran out",
             name(names, &window.account),
-            window.label,
+            label,
             calibration.periods,
             calibration.exhausted,
         );
@@ -210,11 +215,16 @@ fn rates(text: &mut String, report: &Report, names: &BTreeMap<String, String>) {
         "\nLearned rates, in shares of the window one working chat spends per hour"
     );
     for rate in &report.rates {
+        let label = if rate.label.eq_ignore_ascii_case("session") {
+            "5-hour"
+        } else {
+            rate.label.as_str()
+        };
         let _ = writeln!(
             text,
             "  {}, {}: {} (assumed before measuring: {}), from {:.1} chat-hours; other use {} per hour",
             name(names, &rate.account),
-            rate.label,
+            label,
             percent(rate.learned_per_hour),
             percent(rate.prior_per_hour),
             rate.work_hours,

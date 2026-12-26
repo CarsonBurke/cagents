@@ -1,6 +1,6 @@
-//! What the person did with an item of the Work board: the comments they left
-//! on it, and when they last looked at it. A comment is only kept: it is sent
-//! to nobody and starts nothing.
+//! What was said about an item of the Work board, by the person or by an agent
+//! with Full approvals, and when the person last looked at it. A comment is
+//! only kept: it is sent to nobody and starts nothing.
 
 use std::path::PathBuf;
 
@@ -75,7 +75,9 @@ impl ItemRef {
 
 /// A request of `candidate.items.v1`. Each but [`Self::Waiting`] is answered
 /// with the record of every item it names, in that order, as it is
-/// afterwards. Any session can read them; only the person writes.
+/// afterwards. Any session can read them. The person writes, and so do agents
+/// with Full approvals, in their own name; only the person has [`Self::Seen`]
+/// an item.
 ///
 /// A comment is known by its ID alone: changing or removing one works
 /// whichever item it is filed under by now, and the records of several items
@@ -150,6 +152,13 @@ pub enum ItemRequest {
     },
 }
 
+impl ItemRequest {
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(self, Self::Read { .. } | Self::Waiting { .. })
+    }
+}
+
 /// What the person did with one item.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemRecord {
@@ -186,6 +195,10 @@ pub struct Comment {
     /// used for something else, and a branch's name again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// The agent whose words it has, in the session it wrote them in. Absent
+    /// for the person's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<TerminalId>,
     /// The address of the pull request it is filed under. One left on a
     /// branch gets the first from it that was still open afterwards, once a
     /// poll finds that. It can be another than the item's: what still waits
@@ -475,6 +488,12 @@ mod tests {
                 request
             );
         }
+        let agents = serde_json::json!({
+            "id": id_json, "at_unix_ms": 5, "text": "Why?", "by": id_json,
+        });
+        let comment: Comment = serde_json::from_value(agents.clone()).unwrap();
+        assert_eq!(comment.by, Some(id.into()));
+        assert_eq!(serde_json::to_value(comment).unwrap(), agents);
         let later = serde_json::json!({
             "item": branch_json,
             "comments": [{
@@ -502,6 +521,7 @@ mod tests {
                     revision: 2,
                     place: Some(Place::Other),
                     head: Some("abc".into()),
+                    by: None,
                     pull_request: Some("https://github.com/me/app/pull/6".into()),
                     given: Some(Given {
                         revision: 1,

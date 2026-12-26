@@ -152,7 +152,11 @@ impl Window {
         // Non-resizable implies that the min and max sizes are set to the same value.
         window_state.set_resizable(attributes.resizable);
 
-        // Set startup mode.
+        // Set startup mode. A window that is both stays maximized when it leaves
+        // full screen.
+        if attributes.maximized {
+            window.set_maximized();
+        }
         match attributes.fullscreen {
             Some(Fullscreen::Exclusive(..)) => {
                 warn!("`Fullscreen::Exclusive` is ignored on Wayland");
@@ -164,8 +168,7 @@ impl Window {
 
                 window.set_fullscreen(output)
             },
-            _ if attributes.maximized => window.set_maximized(),
-            _ => (),
+            None => (),
         };
 
         match attributes.cursor {

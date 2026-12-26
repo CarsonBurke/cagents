@@ -447,6 +447,9 @@ fn downloads_follow_the_page_s_requests_into_the_folder_given() {
 fn a_download_at_the_address_opened_goes_ahead_but_not_one_it_leads_to() {
     let base = serve();
     let host = Host::start("opened");
+    // The blank page the pane opens on may arrive long after the first
+    // address was asked for, which counts as having arrived elsewhere.
+    host.show(&format!("{base}/place"));
     let folder = tempfile::tempdir().unwrap();
     for (path, name, unasked) in [
         ("report.zip", "report.zip", false),

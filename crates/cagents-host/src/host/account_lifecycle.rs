@@ -5,7 +5,7 @@
 //! pending/failed homes remain intact. Historical namespace enrollment and
 //! complete actor/reader retirement census belong to that separate cut.
 mod removal;
-pub(super) use removal::admit_pane_edit;
+pub(super) use removal::{admit_agent, admit_pane_edit};
 
 use super::state::SharedHost;
 use crate::chat::protocol::SetupError;
@@ -655,7 +655,7 @@ impl Reservation {
         if removing {
             let held = reservation.current().map_err(refusal)?;
             if let Some((source, target)) = held.homes.split_first() {
-                removal::ensure_unoccupied(host, accounts[0].provider, source, target)?;
+                removal::ensure_unoccupied(host, &accounts[0], source, target)?;
             }
         }
         if create.is_some()
@@ -1148,17 +1148,40 @@ pub(super) fn reserve_restore(
 /// when a caller requests restoration of a specific account.
 pub(super) fn repair_released_home_markers(
     host: std::sync::Weak<super::state::HostLock>,
-) -> std::io::Result<()> {
+    wake: Arc<super::wake::Wake>,
+    initial_delay: std::time::Duration,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    repair_released_home_markers_with(
+        host,
+        wake,
+        initial_delay,
+        std::time::Duration::from_secs(60),
+        repair_released_home_markers_pass,
+    )
+}
+
+fn repair_released_home_markers_with(
+    host: std::sync::Weak<super::state::HostLock>,
+    wake: Arc<super::wake::Wake>,
+    initial_delay: std::time::Duration,
+    interval: std::time::Duration,
+    mut pass: impl FnMut() -> bool + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
     use super::service::Next;
-    let interval = std::time::Duration::from_secs(60);
-    super::service::periodic("cagents-account-releases", interval, move || {
-        if host.strong_count() == 0 || !repair_released_home_markers_pass() {
-            Next::Stop
-        } else {
-            Next::Continue
+    let mut next_wait = initial_delay;
+    super::service::spawn("cagents-account-releases", interval, move || {
+        if !super::wait_for_deferred_maintenance(&wake, next_wait) || host.strong_count() == 0 {
+            return Next::Stop;
         }
+        // If the pass panics, `service::spawn` already waits out its backoff
+        // before calling this step again.
+        next_wait = std::time::Duration::ZERO;
+        if !pass() {
+            return Next::Stop;
+        }
+        next_wait = interval;
+        Next::Continue
     })
-    .map(drop)
 }
 
 /// One repair pass. Returns false when this installation has no account store.
@@ -1485,6 +1508,44 @@ pub(crate) mod tests {
         host.lock().unwrap().register_client(1);
         host
     }
+
+    #[test]
+    fn a_page_being_opened_to_read_keeps_its_account_from_removal() {
+        use crate::host::chat::capacity::Holder;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("account");
+        std::fs::create_dir(&path).unwrap();
+        let home = Home::capture(path.clone()).unwrap();
+        let mut session = crate::chat::fresh_session(
+            Provider::Claude,
+            crate::model::TerminalId::new(),
+            root.path().into(),
+            &Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let variable = crate::account::home_variable(Provider::Claude).unwrap();
+        session.launch.recipe.unset_environment.remove(variable);
+        session
+            .launch
+            .recipe
+            .environment
+            .insert(variable.into(), path.to_str().unwrap().into());
+        let host = host();
+        for holder in [Holder::Owner, Holder::Reader] {
+            host.lock()
+                .unwrap()
+                .chat_spawning
+                .hold(session.id, session.clone(), holder);
+            let account = Account::system(Provider::Claude);
+            let refused = removal::ensure_unoccupied(&host, &account, &home, &[]).unwrap_err();
+            assert!(
+                refused.message.contains("still starting on this account"),
+                "{holder:?}: {refused:?}"
+            );
+        }
+    }
+
     #[test]
     fn startup_account_home_absence_can_be_repaired_but_replacement_is_invalid() {
         let root = tempfile::tempdir().unwrap();
@@ -2291,7 +2352,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn automatic_worktree_cleanup_refuses_while_account_operands_are_reserved() {
+    fn the_account_lifecycle_is_idle_only_while_nothing_is_reserved() {
         let root = tempfile::tempdir().unwrap();
         let homes = Homes::at(root.path().join("homes"));
         let store = Store::at(root.path().join("registry"));
@@ -2305,21 +2366,8 @@ pub(crate) mod tests {
         let gate = host.lock().unwrap().control_gate.clone();
         let _writer = gate.try_exclusive().unwrap();
         assert!(ensure_idle(&host).unwrap_err().retryable);
-        let error = host
-            .lock()
-            .unwrap()
-            .allow_automatic_worktree_cleanup(1, &[])
-            .unwrap_err();
-        assert!(error.contains("account operation"));
         drop(reservation);
         assert!(ensure_idle(&host).is_ok());
-        assert_eq!(
-            host.lock()
-                .unwrap()
-                .allow_automatic_worktree_cleanup(1, &[])
-                .unwrap_err(),
-            "A window has not established directory protection"
-        );
     }
     #[test]
     fn empty_codex_home_never_proves_foreign_home_for_a_reserved_working_directory() {
@@ -2518,5 +2566,61 @@ pub(crate) mod tests {
         drop(stuck);
         Reservation::test_install(&host, &[account], store, &homes).unwrap();
         drop(unrelated);
+    }
+
+    #[test]
+    fn released_home_marker_repair_defers_initial_delay_and_cancels_promptly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let host = host();
+        let wake = Arc::new(super::super::wake::Wake::default());
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_in_worker = Arc::clone(&ran);
+        let worker = repair_released_home_markers_with(
+            Arc::downgrade(&host),
+            Arc::clone(&wake),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move || {
+                ran_in_worker.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(Arc::strong_count(&host), 1);
+        let stopping = Instant::now();
+        wake.stop();
+        worker.join().unwrap();
+        assert!(stopping.elapsed() < Duration::from_secs(5));
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+        let wake = Arc::new(super::super::wake::Wake::default());
+        let (passes, passed) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let worker = repair_released_home_markers_with(
+            Arc::downgrade(&host),
+            Arc::clone(&wake),
+            Duration::from_millis(150),
+            Duration::from_secs(60),
+            move || {
+                passes.send(Instant::now()).unwrap();
+                true
+            },
+        )
+        .unwrap();
+        let ran_at = passed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("marker repair should run after initial delay");
+        assert!(ran_at.saturating_duration_since(started) >= Duration::from_millis(100));
+        assert_eq!(Arc::strong_count(&host), 1);
+        let stopping = Instant::now();
+        wake.stop();
+        worker.join().unwrap();
+        assert!(stopping.elapsed() < Duration::from_secs(5));
+        assert_eq!(
+            passed.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
     }
 }

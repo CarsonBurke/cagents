@@ -1080,13 +1080,16 @@ impl Editor {
             tab.suppress_editor_focus = None;
         }
         if RepoPath::parse(&path).is_err() {
-            return Task::none();
+            return self.apply_carried_text(id);
         }
         // Leaving waits for a save already owed; edits that need the reader
         // stay where they are, and the file opens beside them.
         let Some(save) = self.leave_file(id) else {
             let beside_focus = focus_sidebar.map(|(_, target, opener)| (target, opener));
-            return self.open_beside_with_focus(id, path, None, line, beside_focus);
+            return Task::batch([
+                self.apply_carried_text(id),
+                self.open_beside_with_focus(id, path, None, line, beside_focus),
+            ]);
         };
         let awaits_save = self
             .tab(id)
@@ -1328,12 +1331,14 @@ impl Editor {
                 if let OpenOrigin::History(_, epoch) = pending.origin
                     && epoch != self.selection_epoch
                 {
+                    tasks.push(self.apply_carried_text(id));
                     continue;
                 }
                 if let Ok(path) = RepoPath::parse(&pending.path) {
                     tasks.push(self.open_working_change(id, &path, area, pending.origin));
                     tasks.push(self.drain(id));
                 }
+                tasks.push(self.apply_carried_text(id));
                 continue;
             }
             let owner = self.file_owner(&canonical).filter(|owner| *owner != id);
@@ -1343,6 +1348,7 @@ impl Editor {
                 OpenOrigin::History(direction, epoch) => {
                     if epoch != self.selection_epoch {
                         self.tab_mut(id).unwrap().pending_file = None;
+                        tasks.push(self.apply_carried_text(id));
                         continue;
                     }
                     let Some(from) = self.current().map(Tab::location) else {
@@ -1374,6 +1380,7 @@ impl Editor {
                 if let Some(line) = line {
                     tasks.push(self.go_to_line_when_open(owner, &canonical, line));
                 }
+                tasks.push(self.apply_carried_text(id));
                 continue;
             }
             let Some(tab) = self.tab_mut(id) else {
@@ -1389,6 +1396,7 @@ impl Editor {
                 if pending.focus_editor && self.active == Some(id) {
                     tasks.push(self.focus_active_editor());
                 }
+                tasks.push(self.apply_carried_text(id));
                 continue;
             }
             let file_name = pending
@@ -1415,8 +1423,12 @@ impl Editor {
             if let Some(line) = line {
                 tab.runtime.go_to_line_on_open(line.line, line.column);
             }
+            let settled_carried = tab.carried_text.is_some() && !tab.runtime.document_opening();
             if travel {
                 self.active = Some(id);
+            }
+            if settled_carried {
+                tasks.push(self.apply_carried_text(id));
             }
             tasks.push(self.drain(id));
         }
@@ -1504,6 +1516,17 @@ impl Editor {
                 LspIntent::Save { text } => {
                     if let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) {
                         tab.attachment.save_document(&mut self.lsp, &text);
+                    }
+                }
+                LspIntent::FilesChanged(paths) => self.lsp.files_changed(&paths),
+                LspIntent::ConfirmRefactor { purpose, files } => {
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                        tab.attachment.confirm_refactor(
+                            &mut self.lsp,
+                            &mut tab.runtime,
+                            purpose,
+                            &files,
+                        );
                     }
                 }
                 LspIntent::Close => {
@@ -1663,7 +1686,14 @@ impl Editor {
             .tabs
             .iter()
             .filter(|tab| id.is_none_or(|id| tab.id == id) && tab.carried_text.is_some())
-            .map(|tab| (tab.id, tab.pending_file.is_some()))
+            .map(|tab| {
+                let opening = tab.pending_file.is_some()
+                    || (tab.runtime.document_opening()
+                        && tab.carried_text.as_ref().is_some_and(|(path, _)| {
+                            tab.runtime.selected_path() == Some(path.as_path())
+                        }));
+                (tab.id, opening)
+            })
             .collect();
         if carrying.is_empty() {
             return None;
@@ -1689,6 +1719,20 @@ impl Editor {
     pub(super) fn continue_exit(&mut self) -> Task<Message> {
         if let Some(task) = self.block_close_if_carrying_edits(None) {
             return task;
+        }
+        // A save that began since the close was asked for counts as a file
+        // change below. It only has to land, and settling it comes back here.
+        let saving: Vec<CardId> = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.runtime.is_saving())
+            .map(|tab| tab.id)
+            .collect();
+        for id in saving {
+            if let Some(save) = self.close_after_save(id) {
+                self.decline_pending_launches();
+                return save;
+            }
         }
         if self.note_operation_recovery_close_blocked() {
             self.push_notice(
@@ -2266,18 +2310,12 @@ impl Editor {
             Some(EditorShortcut::GoToLine) => return Some(self.update(Message::GoToLine)),
             _ => {}
         }
-        match key {
-            keyboard::Key::Named(keyboard::key::Named::ArrowDown) => {
-                Some(self.update(Message::QuickOpenNext))
-            }
-            keyboard::Key::Named(keyboard::key::Named::ArrowUp) => {
-                Some(self.update(Message::QuickOpenPrevious))
-            }
-            keyboard::Key::Named(keyboard::key::Named::Enter) => {
-                Some(self.update(Message::QuickOpenActivate))
-            }
-            _ => None,
+        if *key == keyboard::Key::Named(keyboard::key::Named::Enter) {
+            return Some(self.update(Message::QuickOpenActivate));
         }
+        let field_empty = self.quick_open.as_ref()?.query.is_empty();
+        let step = cagents_ui_kit::interaction::ListStep::pressed_in_field(event, field_empty)?;
+        Some(self.update(Message::QuickOpenStep(step)))
     }
 
     pub(super) fn stage(&mut self, id: CardId, stage: bool) -> Task<Message> {
@@ -2322,6 +2360,37 @@ impl Editor {
             .map_err(|error| error.to_string())
             .and_then(|result| result.map_err(|error| error.to_string()));
             Message::Mutation(id, result)
+        })
+    }
+
+    pub(super) fn resolve_conflict(
+        &mut self,
+        id: CardId,
+        shown: &cagents::repository::ShownConflict,
+        keep: cagents::repository::ConflictSide,
+    ) -> Task<Message> {
+        let Some(request) = self
+            .tab(id)
+            .and_then(|tab| tab.runtime.conflict_resolution(shown, keep))
+        else {
+            return Task::none();
+        };
+        if self
+            .begin_mutation(id, MutationKind::ResolveConflict)
+            .is_none()
+        {
+            return Task::none();
+        }
+        cosmic::task::future(async move {
+            let paths = vec![request.path.clone()];
+            let result = tokio::task::spawn_blocking(move || {
+                Index::new(&changing_git())
+                    .resolve_conflict(&request, &CancellationToken::default())
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result.map_err(|error| error.to_string()));
+            Message::Discarded(id, paths, result)
         })
     }
 

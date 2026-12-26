@@ -431,8 +431,22 @@ impl PinnedProcess {
         self.while_running(self.pin.holds_open(self.pid, expected))
     }
 
-    /// The arguments the pinned process was started with, each followed by a
-    /// NUL, the program first: what Linux's `/proc/<pid>/cmdline` holds.
+    /// The pinned process's arguments and environment, and whether it wrote
+    /// over them.
+    ///
+    /// # Errors
+    ///
+    /// Returns `NotFound` when the process has exited, so the answer can never
+    /// describe a successor.
+    #[cfg(all(target_os = "macos", feature = "host"))]
+    pub fn arguments(&self) -> io::Result<crate::process::inspect::Arguments> {
+        self.while_running(crate::process::inspect::arguments(self.pid).map_err(vanished))
+    }
+
+    /// The pinned process's arguments, each followed by a NUL, the program
+    /// first: what Linux's `/proc/<pid>/cmdline` holds. A process that renamed
+    /// itself shows that name instead, so to conclude anything from what is
+    /// missing here, read [`Self::arguments`].
     ///
     /// # Errors
     ///
@@ -440,7 +454,7 @@ impl PinnedProcess {
     /// describe a successor.
     #[cfg(all(target_os = "macos", feature = "host"))]
     pub fn command_line(&self) -> io::Result<Vec<u8>> {
-        self.while_running(imp::command_line(self.pid))
+        self.arguments().map(|read| read.command_line())
     }
 
     #[cfg(all(target_os = "linux", feature = "host"))]
@@ -649,25 +663,35 @@ impl PinnedChild {
 /// Whether `descriptor` polls readable within `timeout`, rounding a
 /// sub-millisecond rest up so a short wait cannot spin.
 fn ready(descriptor: BorrowedFd<'_>, timeout: Duration) -> io::Result<bool> {
-    let mut poll = libc::pollfd {
-        fd: descriptor.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let milliseconds = timeout
-        .as_nanos()
-        .div_ceil(1_000_000)
-        .min(libc::c_int::MAX as u128) as libc::c_int;
-    // SAFETY: one initialized pollfd for a descriptor the caller borrows for
-    // the whole call.
-    if unsafe { libc::poll(&mut poll, 1, milliseconds) } < 0 {
-        return Err(io::Error::last_os_error());
+    let deadline = (!timeout.is_zero()).then(|| std::time::Instant::now() + timeout);
+    loop {
+        let remaining = deadline.map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(std::time::Instant::now())
+        });
+        let mut poll = libc::pollfd {
+            fd: descriptor.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let milliseconds = remaining
+            .as_nanos()
+            .div_ceil(1_000_000)
+            .min(libc::c_int::MAX as u128) as libc::c_int;
+        // SAFETY: one initialized pollfd for a descriptor the caller borrows for
+        // the whole call.
+        if unsafe { libc::poll(&mut poll, 1, milliseconds) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(error);
+        }
+        // An unobservable pin proves nothing, least of all an exit.
+        if poll.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
+            return Err(io::Error::other("process exit cannot be observed"));
+        }
+        return Ok(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0);
     }
-    // An unobservable pin proves nothing, least of all an exit.
-    if poll.revents & (libc::POLLNVAL | libc::POLLERR) != 0 {
-        return Err(io::Error::other("process exit cannot be observed"));
-    }
-    Ok(poll.revents & (libc::POLLIN | libc::POLLHUP) != 0)
 }
 
 /// A Darwin ancestry observation for a process outside the account. It is
@@ -818,6 +842,53 @@ fn vanished(error: io::Error) -> io::Error {
     }
 }
 
+const HELD_FD_CACHE_CAPACITY: usize = 256;
+type HeldFdKey = (u32, u64, u64);
+
+fn held_fd_cache() -> &'static std::sync::Mutex<std::collections::VecDeque<(HeldFdKey, i32)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(HeldFdKey, i32)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::Mutex::new(std::collections::VecDeque::with_capacity(
+            HELD_FD_CACHE_CAPACITY,
+        ))
+    })
+}
+
+fn lookup_held_fd(key: HeldFdKey) -> Option<i32> {
+    let mut cache = held_fd_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let position = cache
+        .iter()
+        .position(|&(cached_key, _)| cached_key == key)?;
+    let (_, fd) = cache.remove(position)?;
+    cache.push_back((key, fd));
+    Some(fd)
+}
+
+fn remember_held_fd(key: HeldFdKey, fd: i32) {
+    let mut cache = held_fd_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(position) = cache.iter().position(|&(cached_key, _)| cached_key == key) {
+        cache.remove(position);
+    } else if cache.len() >= HELD_FD_CACHE_CAPACITY {
+        cache.pop_front();
+    }
+    cache.push_back((key, fd));
+}
+
+fn forget_held_fd(key: HeldFdKey) {
+    let mut cache = held_fd_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(position) = cache.iter().position(|&(cached_key, _)| cached_key == key) {
+        cache.remove(position);
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
@@ -923,11 +994,121 @@ mod imp {
         }
 
         pub(super) fn holds_open(&self, pid: u32, expected: &Metadata) -> io::Result<bool> {
-            Ok(fs::read_dir(format!("/proc/{pid}/fd"))?
-                .filter_map(Result::ok)
-                .filter_map(|entry| fs::metadata(entry.path()).ok())
-                .any(|actual| actual.dev() == expected.dev() && actual.ino() == expected.ino()))
+            let key = (pid, expected.dev(), expected.ino());
+            if let Some(cached_fd) = lookup_held_fd(key)
+                && fd_matches_metadata(pid, cached_fd, expected)
+            {
+                return Ok(true);
+            }
+            let dir_path = proc_fd_path(pid, None);
+            let raw_fd = loop {
+                // SAFETY: `dir_path` is NUL-terminated; `openat` returns a fresh
+                // close-on-exec directory descriptor or -1.
+                let descriptor = unsafe {
+                    libc::openat(
+                        libc::AT_FDCWD,
+                        dir_path.as_ptr().cast(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if descriptor >= 0 {
+                    break descriptor;
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    forget_held_fd(key);
+                    return Err(error);
+                }
+            };
+            // SAFETY: `raw_fd` is fresh and owned only here; on success
+            // `fdopendir` takes ownership, and on failure we close it at once.
+            let stream = unsafe { libc::fdopendir(raw_fd) };
+            if stream.is_null() {
+                let error = io::Error::last_os_error();
+                // SAFETY: `fdopendir` failed, so `raw_fd` is still owned here.
+                drop(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+                forget_held_fd(key);
+                return Err(error);
+            }
+            let stream = DirectoryStream(stream);
+            // SAFETY: `stream.0` is an open `DIR*` owned by `stream`.
+            let dirfd = unsafe { libc::dirfd(stream.0) };
+            loop {
+                // SAFETY: `stream.0` is exclusively owned for this loop.
+                let entry = unsafe { libc::readdir(stream.0) };
+                if entry.is_null() {
+                    break;
+                }
+                // SAFETY: `d_name` in a non-null `dirent` is NUL-terminated
+                // until the next `readdir` on this stream. Project with
+                // `&raw const` so no reference is formed past `d_reclen`.
+                let name_ptr = unsafe { (&raw const (*entry).d_name).cast::<libc::c_char>() };
+                let name = unsafe { std::ffi::CStr::from_ptr(name_ptr) }.to_bytes();
+                if name == b"." || name == b".." {
+                    continue;
+                }
+                let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+                // SAFETY: `dirfd` is open, `name_ptr` is NUL-terminated, and
+                // `stat` is writable. Flag 0 follows `/proc/<pid>/fd/<n>`.
+                if unsafe { libc::fstatat(dirfd, name_ptr, stat.as_mut_ptr(), 0) } != 0 {
+                    continue;
+                }
+                // SAFETY: `fstatat` returned 0, initializing `stat`.
+                let stat = unsafe { stat.assume_init() };
+                if stat.st_dev == expected.dev() && stat.st_ino == expected.ino() {
+                    if let Some(fd) = parse_fd_name(name) {
+                        remember_held_fd(key, fd);
+                    }
+                    return Ok(true);
+                }
+            }
+            forget_held_fd(key);
+            Ok(false)
         }
+    }
+
+    struct DirectoryStream(*mut libc::DIR);
+
+    impl Drop for DirectoryStream {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `fdopendir` and is closed once.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+
+    /// Formats `/proc/{pid}/fd` or `/proc/{pid}/fd/{fd}` as a NUL-terminated
+    /// byte buffer on the stack without heap allocation.
+    fn proc_fd_path(pid: u32, fd: Option<i32>) -> [u8; 48] {
+        use std::io::Write as _;
+        let mut buffer = [0_u8; 48];
+        let mut cursor = io::Cursor::new(&mut buffer[..47]);
+        let result = match fd {
+            Some(fd) => write!(cursor, "/proc/{pid}/fd/{fd}"),
+            None => write!(cursor, "/proc/{pid}/fd"),
+        };
+        debug_assert!(result.is_ok(), "proc fd path fits in 47 bytes");
+        buffer
+    }
+
+    fn fd_matches_metadata(pid: u32, fd: i32, expected: &Metadata) -> bool {
+        let path = proc_fd_path(pid, Some(fd));
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: `path` is NUL-terminated and `stat` is writable; flag 0
+        // follows `/proc/<pid>/fd/<fd>` to the target inode.
+        if unsafe { libc::fstatat(libc::AT_FDCWD, path.as_ptr().cast(), stat.as_mut_ptr(), 0) } != 0
+        {
+            return false;
+        }
+        // SAFETY: `fstatat` returned 0, initializing `stat`.
+        let stat = unsafe { stat.assume_init() };
+        stat.st_dev == expected.dev() && stat.st_ino == expected.ino()
+    }
+
+    fn parse_fd_name(name: &[u8]) -> Option<i32> {
+        std::str::from_utf8(name)
+            .ok()
+            .and_then(|text| text.parse::<i32>().ok())
+            .filter(|&fd| fd >= 0)
     }
 }
 
@@ -949,14 +1130,6 @@ mod imp {
     #[cfg(feature = "host")]
     pub(super) fn open_files(pid: u32) -> io::Result<Vec<crate::process::inspect::OpenFile>> {
         crate::process::inspect::open_files(pid, usize::MAX).map_err(vanished)
-    }
-
-    /// `pid`'s arguments, each followed by a NUL, the program first.
-    #[cfg(feature = "host")]
-    pub(super) fn command_line(pid: u32) -> io::Result<Vec<u8>> {
-        crate::process::inspect::arguments(pid)
-            .map(|arguments| arguments.command_line())
-            .map_err(vanished)
     }
 
     /// When a process started, in `mach_absolute_time` ticks since boot, which
@@ -1361,16 +1534,34 @@ mod imp {
         }
 
         pub(super) fn holds_open(&self, pid: u32, expected: &Metadata) -> io::Result<bool> {
-            let descriptors = crate::process::inspect::descriptors(pid)?;
-            let found = descriptors
+            let key = (pid, expected.dev(), expected.ino());
+            if let Some(cached_fd) = lookup_held_fd(key)
+                && vnode_identity(pid, cached_fd).is_ok_and(|(device, inode)| {
+                    device == expected.dev() && inode == expected.ino()
+                })
+            {
+                return Ok(true);
+            }
+            let descriptors = match crate::process::inspect::descriptors(pid) {
+                Ok(descriptors) => descriptors,
+                Err(error) => {
+                    forget_held_fd(key);
+                    return Err(error);
+                }
+            };
+            for descriptor in descriptors
                 .iter()
                 .filter(|descriptor| descriptor.proc_fdtype == libc::PROX_FDTYPE_VNODE as u32)
-                .any(|descriptor| {
-                    vnode_identity(pid, descriptor.proc_fd).is_ok_and(|(device, inode)| {
-                        device == expected.dev() && inode == expected.ino()
-                    })
-                });
-            Ok(found)
+            {
+                if vnode_identity(pid, descriptor.proc_fd).is_ok_and(|(device, inode)| {
+                    device == expected.dev() && inode == expected.ino()
+                }) {
+                    remember_held_fd(key, descriptor.proc_fd);
+                    return Ok(true);
+                }
+            }
+            forget_held_fd(key);
+            Ok(false)
         }
     }
 
@@ -1854,5 +2045,190 @@ mod tests {
             process.command_line().unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn holds_open_caches_hint_updates_on_move_invalidates_on_reassignment_and_rejects_exited() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+
+        let directory = tempfile::tempdir().unwrap();
+        let held = directory.path().join("held");
+        let other = directory.path().join("other");
+        std::fs::write(&held, b"a").unwrap();
+        std::fs::write(&other, b"b").unwrap();
+        let held_meta = std::fs::metadata(&held).unwrap();
+        let other_meta = std::fs::metadata(&other).unwrap();
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(
+                "exec 9<\"$1\"; printf '1\\n'; read _; \
+                 exec 8<&9 9>&-; printf '2\\n'; read _; \
+                 exec 8<\"$2\"; printf '3\\n'; read _",
+            )
+            .arg("sh")
+            .arg(&held)
+            .arg(&other)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let process = PinnedProcess::open(pid).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+
+        // Phase 1: `held` is open on fd 9 -> populates cache and hits on repeat.
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "1");
+        let held_key = (pid, held_meta.dev(), held_meta.ino());
+        let other_key = (pid, other_meta.dev(), other_meta.ino());
+        assert!(process.holds_open(&held_meta).unwrap());
+        assert_eq!(lookup_held_fd(held_key), Some(9));
+        assert!(process.holds_open(&held_meta).unwrap());
+        assert_eq!(lookup_held_fd(held_key), Some(9));
+
+        // Phase 2: `held` moves from fd 9 to fd 8 -> stale hint misses, scan
+        // finds fd 8 and updates the cached hint.
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "2");
+        assert!(process.holds_open(&held_meta).unwrap());
+        assert_eq!(lookup_held_fd(held_key), Some(8));
+
+        // Phase 3: fd 8 is reassigned to `other` -> `held` returns false and
+        // clears its hint; `other` returns true and caches fd 8.
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+        line.clear();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "3");
+        assert!(!process.holds_open(&held_meta).unwrap());
+        assert_eq!(lookup_held_fd(held_key), None);
+        assert!(process.holds_open(&other_meta).unwrap());
+        assert_eq!(lookup_held_fd(other_key), Some(8));
+
+        // Phase 4: once the child exits, `while_running` returns NotFound even
+        // though `other_key` was cached at fd 8.
+        drop(stdin);
+        assert!(process.wait_for_exit(Duration::from_secs(10)).unwrap());
+        child.wait().unwrap();
+        assert_eq!(
+            process.holds_open(&other_meta).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn ready_and_exited_retry_eintr_on_signal_delivery() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        const CHILD: &str = "CAGENTS_TEST_PINNED_PROCESS_EINTR";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "pinned_process::tests::ready_and_exited_retry_eintr_on_signal_delivery",
+                    "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "child test failed ({}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
+            return;
+        }
+
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn record_signal(_: libc::c_int) {
+            HITS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        struct TargetThread(libc::pthread_t);
+        // SAFETY: `pthread_t` is passed to `pthread_kill` while `Guard` keeps
+        // this thread alive until the sender thread has been joined.
+        unsafe impl Send for TargetThread {}
+
+        struct Guard {
+            stop: Arc<AtomicBool>,
+            sender: Option<std::thread::JoinHandle<()>>,
+            child: std::process::Child,
+        }
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                if let Some(sender) = self.sender.take() {
+                    let _ = sender.join();
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        // SAFETY: async-signal-safe handler writing one atomic counter, and
+        // unblocking SIGUSR1 on this thread so thread-directed signals arrive.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_sigaction = record_signal as *const () as libc::sighandler_t;
+            assert_eq!(
+                libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()),
+                0
+            );
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            assert_eq!(
+                libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut()),
+                0
+            );
+        }
+
+        let child = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let process = PinnedProcess::open(child.id()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let started = Arc::new(std::sync::Barrier::new(2));
+        let started_sender = Arc::clone(&started);
+        // SAFETY: returns this thread's own pthread identifier.
+        let target = TargetThread(unsafe { libc::pthread_self() });
+        let sender = std::thread::spawn(move || {
+            started_sender.wait();
+            while !stop_sender.load(Ordering::Relaxed) {
+                // SAFETY: `Guard::drop` joins this thread before `target` exits.
+                unsafe { libc::pthread_kill(target.0, libc::SIGUSR1) };
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+        let _guard = Guard {
+            stop,
+            sender: Some(sender),
+            child,
+        };
+
+        started.wait();
+        let before = HITS.load(Ordering::Relaxed);
+        assert!(!ready(process.exit_readiness(), Duration::from_millis(60)).unwrap());
+        assert!(
+            HITS.load(Ordering::Relaxed) > before,
+            "expected SIGUSR1 delivery during ready()"
+        );
+        for _ in 0..20 {
+            assert!(!process.exited().unwrap());
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }

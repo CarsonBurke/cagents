@@ -114,6 +114,7 @@ pub(in crate::host) enum ReadPlan {
         after: Option<u64>,
         overlay_gen: u64,
         pending: Vec<Request>,
+        mode_untaken: Option<String>,
     },
 }
 
@@ -136,6 +137,8 @@ struct PendingEntry {
     id: String,
     request: Request,
     reading: RequestReading,
+    /// Unix milliseconds when this approval prompt was created, when known.
+    asked_at_ms: Option<u64>,
     /// Whether a notice has told of it. The thread that began it does so
     /// first; only then can it be announced again.
     announced: bool,
@@ -146,6 +149,9 @@ struct ChatOverlay {
     /// Monotonically increasing counter bumped on every prompt insert/removal.
     generation: u64,
     pending: Vec<PendingEntry>,
+    /// What the reader is told while the chat's process doesn't take the
+    /// permission mode it is to have.
+    mode_untaken: Option<String>,
     /// Last `generation` served to each subscribed client, so any overlay
     /// change forces a full snapshot resync instead of a mismatched delta.
     client_seen: HashMap<ClientId, u64>,
@@ -182,7 +188,12 @@ impl ChatOverlay {
             Some(&entry.reading),
         );
         // The journal drops a key it has seen, so this needs its own.
-        let key = format!("sandbox:{}:{}", entry.id, uuid::Uuid::new_v4());
+        let key = format!(
+            "{}{}:{}",
+            super::notifications::SANDBOX_WAIT_PREFIX,
+            entry.id,
+            uuid::Uuid::new_v4()
+        );
         notifications.record(approval_event(session, key, summary));
         self.notice = Notice::Approval(entry.id.clone());
     }
@@ -250,6 +261,7 @@ impl SandboxApprovals {
             id: id.clone(),
             request: request.clone(),
             reading,
+            asked_at_ms: chat::now_ms(),
             announced: false,
         });
         (id, generation, request)
@@ -459,6 +471,38 @@ impl SandboxApprovals {
         }
     }
 
+    /// Has `chat_id` say that its process doesn't take the permission mode it
+    /// is to have, or no longer. Returns whether that changed, so that the
+    /// caller should broadcast a chat update.
+    pub(in crate::host) fn say_mode_untaken(
+        &self,
+        chat_id: TerminalId,
+        said: Option<String>,
+    ) -> bool {
+        let mut inner = self.lock();
+        if said.is_none() && !inner.chats.contains_key(&chat_id) {
+            return false;
+        }
+        let overlay = inner.chats.entry(chat_id).or_default();
+        if overlay.mode_untaken == said {
+            return false;
+        }
+        overlay.mode_untaken = said;
+        overlay.generation = overlay.generation.saturating_add(1);
+        true
+    }
+
+    /// The chats that [say](Self::say_mode_untaken) their process doesn't take
+    /// its permission mode.
+    pub(in crate::host) fn modes_untaken(&self) -> Vec<TerminalId> {
+        let inner = self.lock();
+        let said = inner
+            .chats
+            .iter()
+            .filter(|(_, overlay)| overlay.mode_untaken.is_some());
+        said.map(|(chat, _)| *chat).collect()
+    }
+
     /// Atomically reads `(overlay_generation, has_pending)` for `chat_id`.
     pub(in crate::host) fn activity_overlay(&self, chat_id: TerminalId) -> (u64, bool) {
         let inner = self.lock();
@@ -486,11 +530,27 @@ impl SandboxApprovals {
             return (false, None);
         };
         let has_pending = !overlay.pending.is_empty();
-        let summary = overlay
-            .pending
-            .first()
-            .and_then(|entry| entry.request.summary(directory, Some(&entry.reading)));
+        let summary = overlay.pending.first().and_then(|entry| {
+            let mut summary = entry.request.summary(directory, Some(&entry.reading))?;
+            summary.asked_at_ms = entry.asked_at_ms;
+            Some(summary)
+        });
         (has_pending, summary)
+    }
+
+    /// Unix milliseconds when each currently pending sandbox approval was
+    /// created, across all chats.
+    pub(in crate::host) fn pending_asked_at(&self) -> Vec<(TerminalId, String, u64)> {
+        let inner = self.lock();
+        let mut times = Vec::new();
+        for (&chat_id, overlay) in &inner.chats {
+            for entry in &overlay.pending {
+                if let Some(asked_at_ms) = entry.asked_at_ms {
+                    times.push((chat_id, entry.id.clone(), asked_at_ms));
+                }
+            }
+        }
+        times
     }
 
     /// Atomically reads `(overlay_generation, has_pending, added_summary)` for
@@ -561,6 +621,7 @@ impl SandboxApprovals {
             after,
             overlay_gen,
             pending,
+            mode_untaken: overlay.mode_untaken.clone(),
         }
     }
 
@@ -592,6 +653,7 @@ impl SandboxApprovals {
         let ReadPlan::Overlay {
             overlay_gen,
             pending,
+            mode_untaken,
             ..
         } = plan
         else {
@@ -620,12 +682,14 @@ impl SandboxApprovals {
             } => {
                 snapshot.generation = snapshot.generation.saturating_add(*overlay_gen);
                 snapshot.requests.extend(pending.iter().cloned());
+                add_to_error(&mut snapshot.error, mode_untaken.as_deref());
             }
             ServerResponse::ChatUpdate { update, .. } => {
                 update.base_generation = update.base_generation.saturating_add(*overlay_gen);
                 update.metadata.generation =
                     update.metadata.generation.saturating_add(*overlay_gen);
                 update.metadata.requests.extend(pending.iter().cloned());
+                add_to_error(&mut update.metadata.error, mode_untaken.as_deref());
             }
             _ => {}
         }
@@ -646,10 +710,26 @@ impl SandboxApprovals {
             return 0;
         }
         snapshot.generation = snapshot.generation.saturating_add(overlay.generation);
-        snapshot
-            .requests
-            .extend(overlay.pending.iter().map(|entry| entry.request.clone()));
+        for entry in &overlay.pending {
+            snapshot.requests.push(entry.request.clone());
+            if let Some(asked_at_ms) = entry.asked_at_ms {
+                snapshot
+                    .request_asked_at
+                    .insert(entry.id.clone(), asked_at_ms);
+            }
+        }
+        add_to_error(&mut snapshot.error, overlay.mode_untaken.as_deref());
         overlay.generation
+    }
+}
+
+/// Says `more` under what the provider reported, which can be why.
+fn add_to_error(error: &mut Option<String>, more: Option<&str>) {
+    if let Some(more) = more {
+        *error = Some(match error.take() {
+            Some(error) => format!("{error}\n{more}"),
+            None => more.to_owned(),
+        });
     }
 }
 
@@ -731,7 +811,7 @@ pub(in crate::host) fn notify_chat_changed(
         );
         if let Some(notifications) = host.services().notifications() {
             if let (Some(request_id), Some(summary)) = (added_request_id, added_summary) {
-                let key = format!("sandbox:{request_id}");
+                let key = format!("{}{request_id}", super::notifications::SANDBOX_WAIT_PREFIX);
                 notifications.record(approval_event(&stream.session, key, summary));
             } else {
                 settle_approvals(&approvals, &stream, &notifications);
@@ -1216,6 +1296,7 @@ mod tests {
                 after: None,
                 overlay_gen: 2,
                 ref pending,
+                ..
             } if pending.is_empty()
         ));
 
@@ -1237,6 +1318,33 @@ mod tests {
             approvals.finish_wait(chat, &id_removed),
             (Decision::Withdrawn, None)
         );
+    }
+
+    #[test]
+    fn a_mode_the_process_does_not_take_is_said_until_it_does() {
+        let approvals = SandboxApprovals::default();
+        let chat = TerminalId::new();
+        let shown = || {
+            let mut snapshot = chat::Snapshot {
+                error: Some("not now".into()),
+                ..Default::default()
+            };
+            approvals.apply_to_snapshot(chat, &mut snapshot);
+            snapshot.error.unwrap()
+        };
+        assert!(!approvals.say_mode_untaken(chat, None));
+        assert_eq!(shown(), "not now");
+        assert!(approvals.say_mode_untaken(chat, Some("Choose a mode.".into())));
+        assert!(!approvals.say_mode_untaken(chat, Some("Choose a mode.".into())));
+        assert_eq!(shown(), "not now\nChoose a mode.");
+        assert_eq!(approvals.modes_untaken(), [chat]);
+        assert!(matches!(
+            approvals.prepare_read(1, chat, Some(5)),
+            ReadPlan::Overlay { after: None, .. }
+        ));
+        assert!(approvals.say_mode_untaken(chat, None));
+        assert!(approvals.modes_untaken().is_empty());
+        assert_eq!(shown(), "not now");
     }
 
     #[test]
@@ -1436,6 +1544,7 @@ mod tests {
             after: None,
             overlay_gen: 1,
             pending: Vec::new(),
+            mode_untaken: None,
         };
         let (_, applied) = SandboxApprovals::apply_to_response(
             &plan,
@@ -1445,5 +1554,41 @@ mod tests {
             },
         );
         assert!(!applied);
+    }
+
+    #[test]
+    fn pending_sandbox_approval_records_and_exposes_asked_at_ms() {
+        let approvals = SandboxApprovals::default();
+        let chat_id = TerminalId::new();
+        let prepared = SandboxApprovals::prepare_prompt(
+            &SandboxRequest::BrowserOpen {
+                url: "https://example.com".into(),
+            },
+            "inside Claude's sandbox",
+        )
+        .unwrap();
+        let (request_id, _, _) = approvals.begin(chat_id, Lineage(chat_id), prepared);
+
+        let times = approvals.pending_asked_at();
+        assert_eq!(times.len(), 1);
+        assert_eq!(times[0].0, chat_id);
+        assert_eq!(times[0].1, request_id);
+        let asked_at_ms = times[0].2;
+
+        let (has_pending, summary) = approvals.directory_overlay(chat_id, None);
+        assert!(has_pending);
+        assert_eq!(summary.unwrap().asked_at_ms, Some(asked_at_ms));
+
+        let mut snapshot = chat::Snapshot::default();
+        approvals.apply_to_snapshot(chat_id, &mut snapshot);
+        assert_eq!(
+            snapshot.request_asked_at.get(&request_id),
+            Some(&asked_at_ms)
+        );
+
+        approvals
+            .answer_by_id(chat_id, &request_id, ACTION_ALLOW)
+            .unwrap();
+        assert!(approvals.pending_asked_at().is_empty());
     }
 }

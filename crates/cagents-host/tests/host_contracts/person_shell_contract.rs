@@ -73,6 +73,14 @@ fn the_persons_shell_acts_for_them_but_an_agent_in_it_does_not() {
         .as_str()
         .unwrap_or_else(|| panic!("a spawned terminal's ID: {opened}"))
         .to_owned();
+    // Its output is kept, so that it is still there after a restart.
+    let kept = opened["terminal"]["session"]["transcript_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("where its output is kept: {opened}"));
+    assert_eq!(
+        Path::new(kept).file_name().unwrap().to_str().unwrap(),
+        format!("{id}.log")
+    );
     fixture.cli(&[
         "terminal",
         "write",

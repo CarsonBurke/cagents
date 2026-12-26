@@ -1,0 +1,27 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::WorkShow"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::WorkShowReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::WorkShow": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "asked",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::WorkShowReply": {
+      "Newtype": "Str"
+    }
+  }
+}

@@ -45,8 +45,16 @@ pub(super) fn items(
         ItemRequest::Comment { .. }
         | ItemRequest::Reword { .. }
         | ItemRequest::Remove { .. }
-        | ItemRequest::Give { .. }
-        | ItemRequest::Seen { .. } => candidate_writer(host, client_id, &request.authority)?,
+        | ItemRequest::Give { .. } => {
+            candidate_writer(host, client_id, &request.authority, reviewing())?
+        }
+        ItemRequest::Seen { .. } => {
+            let looking = crate::candidates::Request::MarkViewed {
+                id: uuid::Uuid::nil(),
+                through_ms: 0,
+            };
+            candidate_writer(host, client_id, &request.authority, looking)?
+        }
     };
     let records = candidates.process_items(host, request.authority, request.request)?;
     reply::<CandidateItems>(frame, proof, CandidateItemsReply(records), Vec::new())
@@ -68,10 +76,18 @@ pub(super) fn steward(
     match &request.request {
         Request::Read => candidate_reader(host, client_id)?,
         Request::Mark { .. } | Request::Move { .. } | Request::Remove { .. } => {
-            candidate_writer(host, client_id, &request.authority)?
+            candidate_writer(host, client_id, &request.authority, reviewing())?
         }
     };
     let queue =
         crate::host::candidates::steward::process(host, &request.authority, request.request)?;
     reply::<StewardQueue>(frame, proof, StewardQueueReply(queue), Vec::new())
+}
+
+/// The baseline request whose admission every write takes that the person and
+/// agents with Full approvals make.
+fn reviewing() -> crate::candidates::Request {
+    crate::candidates::Request::EnsureChannel {
+        id: uuid::Uuid::nil(),
+    }
 }

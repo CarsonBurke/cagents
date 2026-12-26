@@ -587,6 +587,13 @@ fn page_rows<D: Document + ?Sized>(
     rows
 }
 
+/// What Escape does in a document while some of it is selected.
+pub const CLEARS_SELECTION: &str = "clear the selection";
+
+/// Handed to an operation by a document that has the keyboard, under its
+/// identity, while some of it is selected.
+pub(crate) struct FocusedSelection;
+
 struct BodyState {
     identity: u64,
     focused: bool,
@@ -1240,6 +1247,13 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
         state.tab_stop = self.document.has_caret();
         operation.focusable(Some(&self.id), layout.bounds(), state);
         if tree.state.downcast_ref::<BodyState>().focused {
+            if self
+                .document
+                .selection()
+                .is_some_and(|selection| !selection.is_empty())
+            {
+                operation.custom(Some(&self.id), layout.bounds(), &mut FocusedSelection);
+            }
             let mut menu = crate::interaction::MenuPlace::default();
             operation.custom(Some(&self.id), layout.bounds(), &mut menu);
             if menu.wanted {
@@ -1420,6 +1434,10 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Body<'a, Message> {
             .selection()
             .filter(|_| self.document.has_keyboard())
         {
+            // Whatever Escape does around the document waits for that.
+            if !selection.is_empty() {
+                node.set_description(format!("Escape: {CLEARS_SELECTION}"));
+            }
             // The line the caret is on, while it is drawn: naming one that
             // isn't in the tree would leave the reader nowhere.
             let line = A11yId::from(self.document.row_id(selection.side, selection.head.row));

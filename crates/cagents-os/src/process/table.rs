@@ -248,12 +248,15 @@ fn check_record_size(written: libc::c_int, expected: libc::c_int) -> io::Result<
     Ok(())
 }
 
-/// Whether the kernel has installed a task-wide suspension and no thread
-/// remains runnable. XNU publishes SSTOP before acquiring the task hold,
-/// and reports some suspended threads as waiting, so neither BSD status
-/// nor a thread's run state alone proves the stop.
+/// How many task-wide suspensions the kernel holds on `pid`. A stopped
+/// process has one, taken only after its status says it is stopped.
+///
+/// # Errors
+///
+/// Returns an error when the kernel does not name or describe the task, as
+/// for a process that has gone.
 #[cfg(feature = "host")]
-pub fn task_stopped(pid: libc::pid_t) -> io::Result<bool> {
+pub fn suspensions(pid: libc::pid_t) -> io::Result<libc::integer_t> {
     unsafe extern "C" {
         static mach_task_self_: libc::mach_port_t;
         fn task_name_for_pid(
@@ -303,7 +306,16 @@ pub fn task_stopped(pid: libc::pid_t) -> io::Result<bool> {
             "cannot inspect terminal task suspension: Mach error {status}"
         )));
     }
-    if info.suspend_count == 0 {
+    Ok(info.suspend_count)
+}
+
+/// Whether the kernel has installed a task-wide suspension and no thread
+/// remains runnable. XNU publishes SSTOP before acquiring the task hold,
+/// and reports some suspended threads as waiting, so neither BSD status
+/// nor a thread's run state alone proves the stop.
+#[cfg(feature = "host")]
+pub fn task_stopped(pid: libc::pid_t) -> io::Result<bool> {
+    if suspensions(pid)? == 0 {
         return Ok(false);
     }
 

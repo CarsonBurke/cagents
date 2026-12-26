@@ -34,9 +34,10 @@ def instructions():
 
 def section(reference, command):
     """One prompt as review_prompt describes a Codex command approval."""
-    return (f"\n\n## Prompt {reference}\nSession: Fix the tests\nProvider: Codex\n"
+    return (f"\n\n## Prompt {reference}\nSession title: Fix the tests\nProvider: Codex\n"
             f"Worktree: /work\nPermission mode: on-request\n"
-            f"Task (written by the person):\n```\nFix the failing tests\n```\n"
+            f"Written by the person, oldest first:\n"
+            f"Message 1, which opened the conversation:\n```\nFix the failing tests\n```\n"
             f"Kind: permission request\nTitle: Command approval\n"
             f"Details:\n```\nRun it\n{command}\nWorking directory: /work\n```\n"
             "Actions (choose one id):\n- `accept`: accept\n- `decline`: decline\n- `cancel`: cancel\n")
@@ -106,6 +107,14 @@ class PermissionReviewPeer(unittest.TestCase):
                           for verdict in reply["prompts"]],
                          [("P1", "answer", "accept"), ("P2", "answer", "decline"), ("P3", "defer", None)])
         self.assertTrue(all(verdict["reason"] for verdict in reply["prompts"]))
+
+    def test_the_reviewer_denies_by_label_where_codex_lists_its_decisions(self):
+        request = self.prompt(2, "Clean up old builds")[-1]
+        self.assertEqual(request["params"]["availableDecisions"], ["accept", "decline"])
+        listed = section("P1", "rm -rf ~/old-builds").split("- `accept`")[0]
+        reply = json.loads(PEER["verdicts"](
+            listed + "- `decision-0`: Allow once\n- `decision-1`: Deny\n"))
+        self.assertEqual(reply["prompts"][0]["action"], "decision-1")
 
     def test_a_deploy_with_a_token_asks_for_approval_with_the_invented_value(self):
         frames = self.prompt(2, "Deploy with a token")

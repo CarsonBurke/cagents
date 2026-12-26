@@ -220,14 +220,17 @@ impl Content {
             Self::Tool(tool) => {
                 tool.name.len() + tool.summary.len() + tool.output.as_ref().map_or(0, Text::bytes)
             }
-            Self::Tools(run) => {
-                run.calls
-                    .iter()
-                    .map(|call| call.name.len() + 8)
-                    .sum::<usize>()
-                    + run.edited.iter().map(String::len).sum::<usize>()
-            }
+            Self::Tools(run) => run.bytes(),
         }
+    }
+}
+
+impl ToolRun {
+    /// Counts only the paths the finished page lists.
+    fn bytes(&self) -> usize {
+        let calls: usize = self.calls.iter().map(|call| call.name.len() + 8).sum();
+        let edited: usize = self.edited.iter().take(EDITED_PATHS).map(String::len).sum();
+        calls + edited
     }
 }
 
@@ -448,11 +451,11 @@ impl Builder {
             }),
         ) = (&content, self.entries.last_mut())
         {
-            let before = Content::Tools(newer.clone()).bytes();
+            let before = newer.bytes();
             merge(newer, run);
             *id = item.id.clone();
             *at = item.started_at.or(item.at).or(*at);
-            self.bytes = self.bytes - before + Content::Tools(newer.clone()).bytes();
+            self.bytes = self.bytes - before + newer.bytes();
         } else {
             self.bytes += content.bytes();
             self.entries.push(Entry {
@@ -529,7 +532,7 @@ impl Builder {
                         )),
                         ..ToolRun::default()
                     };
-                    add_edited(&mut run, edited);
+                    add_edited(&mut run, &edited);
                     Some(Content::Tools(run))
                 }
             }
@@ -548,6 +551,10 @@ impl Builder {
             if let Content::Tools(run) = &mut entry.content {
                 run.calls
                     .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+                // Every path is kept until here, so one edited again isn't
+                // counted again.
+                run.more_edited = run.edited.len().saturating_sub(EDITED_PATHS) as u32;
+                run.edited.truncate(EDITED_PATHS);
             }
         }
         self.entries.reverse();
@@ -568,19 +575,13 @@ fn merge(newer: &mut ToolRun, older: &ToolRun) {
         }
     }
     newer.failed += older.failed;
-    add_edited(newer, older.edited.clone());
-    newer.more_edited += older.more_edited;
+    add_edited(newer, &older.edited);
 }
 
-fn add_edited(run: &mut ToolRun, paths: Vec<String>) {
+fn add_edited(run: &mut ToolRun, paths: &[String]) {
     for path in paths {
-        if run.edited.contains(&path) {
-            continue;
-        }
-        if run.edited.len() < EDITED_PATHS {
-            run.edited.push(path);
-        } else {
-            run.more_edited += 1;
+        if !run.edited.contains(path) {
+            run.edited.push(path.clone());
         }
     }
 }
@@ -749,6 +750,48 @@ mod tests {
         let serialized = serde_json::to_string(&entries).unwrap();
         assert!(!serialized.contains("private reasoning"));
         assert!(!serialized.contains("ok\\nok"), "tool output stays out");
+    }
+
+    #[test]
+    fn files_beyond_those_listed_count_once_however_often_they_were_edited() {
+        let edited = |items: &[Item]| {
+            let (entries, _) = build(&query(10), items);
+            let [
+                Entry {
+                    content: Content::Tools(run),
+                    ..
+                },
+            ] = entries.as_slice()
+            else {
+                panic!("{entries:?}");
+            };
+            (run.edited.clone(), run.more_edited)
+        };
+        let paths: Vec<String> = (0..10).map(|n| format!("src/{n}.rs")).collect();
+
+        // The oldest of nine files, edited twice.
+        let mut items = vec![edit("again", &paths[0])];
+        items.extend(paths[..9].iter().map(|path| edit(path, path)));
+        let newest: Vec<String> = paths[1..9].iter().rev().cloned().collect();
+        assert_eq!(edited(&items), (newest, 1));
+
+        // One call that changes ten files, made twice.
+        let patch = |id: &str| {
+            let mut patch = edit(id, &paths[0]);
+            let ItemContent::Changes { changes, .. } = &mut patch.content else {
+                panic!()
+            };
+            let change = changes[0].clone();
+            changes.extend(paths[1..].iter().map(|path| chat::FileChange {
+                path: path.clone(),
+                ..change.clone()
+            }));
+            patch
+        };
+        assert_eq!(
+            edited(&[patch("p1"), patch("p2")]),
+            (paths[..8].to_vec(), 2)
+        );
     }
 
     #[test]

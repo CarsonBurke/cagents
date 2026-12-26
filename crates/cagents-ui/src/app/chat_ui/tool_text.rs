@@ -290,10 +290,13 @@ impl ToolText {
             None,
             None,
             false,
+            design::sunken,
+            design::RADIUS_S - design::BORDER_WIDTH,
         )
     }
 
-    /// Patches and read results open at their first line.
+    /// Patches and read results open at their first line, rendered directly on
+    /// the Changes drawer's `component_base` surface without a `code_frame`.
     pub(super) fn view_from_start(
         &self,
         theme: crate::settings::SyntaxTheme,
@@ -309,6 +312,8 @@ impl ToolText {
             None,
             None,
             false,
+            design::component_base,
+            0.0,
         )
     }
 
@@ -333,6 +338,8 @@ impl ToolText {
             Some(logical),
             Some((memory, context, identity)),
             false,
+            design::sunken,
+            design::RADIUS_S - design::BORDER_WIDTH,
         )
     }
 
@@ -358,6 +365,8 @@ impl ToolText {
             Some(logical),
             Some((memory, context, identity)),
             true,
+            design::sunken,
+            design::RADIUS_S - design::BORDER_WIDTH,
         )
     }
 
@@ -428,6 +437,8 @@ impl ToolText {
         logical: Option<selectable_prose::Logical>,
         reader: Option<(scroll::Memory, Option<String>, u64)>,
         wrap: bool,
+        surface: fn(&cosmic::Theme) -> iced::Color,
+        frame_corner_radius: f32,
     ) -> Element<'static, Message> {
         let wrap = wrap && self.wraps;
         let reader =
@@ -459,6 +470,8 @@ impl ToolText {
                 &self.reader_source,
             )
         });
+        let base_padding =
+            design::with_vertical_rail(iced::Padding::from([step::GAP_S, step::GAP_M]));
         let body = widget::container(prose::code_text(
             self.text.clone(),
             highlight,
@@ -470,10 +483,22 @@ impl ToolText {
             Some(self.flow_cache.clone()),
             Some(self.reader_source.clone()),
         ))
-        .padding(design::with_vertical_rail(iced::Padding::from([
-            step::GAP_S,
-            step::GAP_M,
-        ])));
+        .padding(if wrap {
+            base_padding
+        } else {
+            design::with_horizontal_rail(base_padding)
+        });
+        // Find reveals the matching source in the outer transcript. A nested
+        // viewport would otherwise keep a deep match hidden at its old offset.
+        let limit = limit.filter(|_| {
+            find.is_none()
+                || !find_navigation::tool_uncapped(target, self.reader_identity, &self.text)
+        });
+        let horizontal_radius = if limit.is_some() {
+            frame_corner_radius
+        } else {
+            0.0
+        };
         let body: Element<'static, Message> = if wrap {
             body.width(Length::Fill).into()
         } else {
@@ -483,18 +508,23 @@ impl ToolText {
                 target,
                 logical_id,
                 reader.as_ref(),
+                surface,
+                horizontal_radius,
             )
         };
-        // Find reveals the matching source in the outer transcript. A nested
-        // viewport would otherwise keep a deep match hidden at its old offset.
-        let limit = limit.filter(|_| {
-            find.is_none()
-                || !find_navigation::tool_uncapped(target, self.reader_identity, &self.text)
-        });
         let Some((height, follows)) = limit else {
             return body;
         };
-        self.bounded(body, height, follows, target, logical_id, reader)
+        self.bounded(
+            body,
+            height,
+            follows,
+            target,
+            logical_id,
+            reader,
+            surface,
+            frame_corner_radius,
+        )
     }
 
     /// `body` scrolling sideways, its offset kept in the reader's memory.
@@ -505,6 +535,8 @@ impl ToolText {
         target: Target,
         logical_id: Option<u64>,
         reader: Option<&(scroll::Memory, Option<String>, u64)>,
+        surface: fn(&cosmic::Theme) -> iced::Color,
+        bottom_corner_radius: f32,
     ) -> Element<'static, Message> {
         let body = scroll::minimum_width(body, previous_width);
         let mut horizontal = widget::scrollable(body)
@@ -522,6 +554,17 @@ impl ToolText {
                 scroll::reader_key(identity, scroll::ReaderAxis::Horizontal),
             ));
         }
+        let radius = iced::border::Radius {
+            bottom_left: bottom_corner_radius,
+            bottom_right: bottom_corner_radius,
+            ..iced::border::Radius::from(0.0)
+        };
+        let horizontal = crate::interaction::overflow_fade_x_with_rail_rounded(
+            horizontal,
+            surface,
+            design::SCROLLBAR_GUTTER,
+            radius,
+        );
         match reader {
             Some((memory, context, identity)) => scroll::block_source(
                 horizontal,
@@ -531,7 +574,7 @@ impl ToolText {
                 false,
                 Some(self.reader_source.clone()),
             ),
-            None => horizontal.into(),
+            None => horizontal,
         }
     }
 
@@ -545,6 +588,8 @@ impl ToolText {
         target: Target,
         logical_id: Option<u64>,
         reader: Option<(scroll::Memory, Option<String>, u64)>,
+        surface: fn(&cosmic::Theme) -> iced::Color,
+        bottom_left_radius: f32,
     ) -> Element<'static, Message> {
         let mut scrolled = widget::scrollable(body)
             .direction(iced::widget::scrollable::Direction::Vertical(
@@ -561,10 +606,20 @@ impl ToolText {
                 scroll::reader_key(identity, scroll::ReaderAxis::Vertical),
             ));
         }
+        let radius = iced::border::Radius {
+            bottom_left: bottom_left_radius,
+            ..iced::border::Radius::from(0.0)
+        };
         let scrolled: Element<'static, Message> = if follows {
-            scroll::tool_output(scrolled.anchor_bottom())
+            scroll::tool_output(crate::interaction::overflow_fade_y_rounded(
+                scrolled.anchor_bottom(),
+                surface,
+                radius,
+            ))
         } else {
-            scroll::viewport(scrolled)
+            scroll::viewport(crate::interaction::overflow_fade_y_rounded(
+                scrolled, surface, radius,
+            ))
         };
         let scrolled = match reader {
             Some((memory, context, identity)) => scroll::block_source(

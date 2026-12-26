@@ -7,9 +7,13 @@ use std::{
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
+    time::SystemTime,
 };
 
-use super::super::saved;
+use super::super::{
+    recorded_mode::{RecordedMode, milliseconds},
+    saved,
+};
 use crate::{agent::Provider, model::LaunchRecipe};
 
 #[derive(Deserialize, Serialize)]
@@ -163,10 +167,23 @@ impl Records {
 
     /// The conversation's saved mode, and whether the reader chose it.
     pub fn permission_choice(&self, session: &str) -> Option<(String, bool)> {
-        match saved::find::<PermissionRecord>(&self.root, &self.scope(session)?, "mode") {
-            Ok(record) => record
-                .filter(|record| known_mode(&record.mode))
-                .map(|record| (record.mode, record.chosen)),
+        let (record, _) = self.permission_record(session)?;
+        Some((record.mode, record.chosen))
+    }
+
+    /// The conversation's saved mode with when it was saved, which is at every
+    /// opening and every change.
+    pub fn recorded_mode(&self, session: &str) -> Option<RecordedMode> {
+        let (record, saved) = self.permission_record(session)?;
+        Some(RecordedMode {
+            mode: Some(record.mode),
+            at: milliseconds(saved),
+        })
+    }
+
+    fn permission_record(&self, session: &str) -> Option<(PermissionRecord, SystemTime)> {
+        match saved::find_dated::<PermissionRecord>(&self.root, &self.scope(session)?, "mode") {
+            Ok(found) => found.filter(|(record, _)| known_mode(&record.mode)),
             Err(error) => {
                 tracing::warn!(%error, "Cannot load Antigravity permission mode");
                 None

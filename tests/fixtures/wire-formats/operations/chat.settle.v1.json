@@ -1,0 +1,16 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatSettle"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatUnfinishedReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatSettle": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::ChatUnfinishedReply": {
+      "Newtype": "Str"
+    }
+  }
+}

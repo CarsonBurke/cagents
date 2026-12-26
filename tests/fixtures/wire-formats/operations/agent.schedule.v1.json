@@ -1,0 +1,238 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AgentSchedule"
+  },
+  "server": {
+    "Container": "cagents::agent_execution::schedule::Outcome"
+  },
+  "containers": {
+    "cagents::agent_execution::schedule::Outcome": {
+      "Enum": [
+        [
+          "Created",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::schedule::ScheduledJob"
+            }
+          }
+        ],
+        [
+          "Deleted",
+          {
+            "Struct": [
+              [
+                "id",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Listed",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::schedule::Schedule"
+            }
+          }
+        ],
+        [
+          "Woken",
+          {
+            "Struct": [
+              [
+                "wakeup",
+                {
+                  "Container": "cagents::chat::schedule::Wakeup"
+                }
+              ],
+              [
+                "requested",
+                "U64"
+              ]
+            ]
+          }
+        ],
+        [
+          "WakeupStopped",
+          {
+            "Struct": [
+              [
+                "pending",
+                "Bool"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::agent_execution::schedule::Request": {
+      "Enum": [
+        [
+          "Create",
+          {
+            "Struct": [
+              [
+                "cron",
+                "Str"
+              ],
+              [
+                "prompt",
+                "Str"
+              ],
+              [
+                "recurring",
+                "Bool"
+              ]
+            ]
+          }
+        ],
+        [
+          "Delete",
+          {
+            "Struct": [
+              [
+                "id",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "List",
+          "Unit"
+        ],
+        [
+          "Wakeup",
+          {
+            "Struct": [
+              [
+                "seconds",
+                "U64"
+              ],
+              [
+                "reason",
+                "Str"
+              ],
+              [
+                "prompt",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "StopWakeup",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Schedule": {
+      "Struct": [
+        [
+          "jobs",
+          {
+            "Seq": {
+              "Container": "cagents::chat::schedule::ScheduledJob"
+            }
+          }
+        ],
+        [
+          "wakeup",
+          {
+            "Option": {
+              "Container": "cagents::chat::schedule::Wakeup"
+            }
+          }
+        ],
+        [
+          "paused",
+          "Bool"
+        ],
+        [
+          "kept",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::ScheduledJob": {
+      "Struct": [
+        [
+          "id",
+          "Str"
+        ],
+        [
+          "cron",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "recurring",
+          "Bool"
+        ],
+        [
+          "durable",
+          "Bool"
+        ],
+        [
+          "next_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "expires_at",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "missed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::schedule::Wakeup": {
+      "Struct": [
+        [
+          "at",
+          "U64"
+        ],
+        [
+          "reason",
+          "Str"
+        ],
+        [
+          "prompt",
+          "Str"
+        ],
+        [
+          "missed",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AgentSchedule": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "request",
+          {
+            "Container": "cagents::agent_execution::schedule::Request"
+          }
+        ]
+      ]
+    }
+  }
+}

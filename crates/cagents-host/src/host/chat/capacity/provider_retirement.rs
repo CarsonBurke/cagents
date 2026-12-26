@@ -8,26 +8,109 @@ use std::{
 };
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(60);
+#[cfg(target_os = "macos")]
+const IMMEDIATE_REPLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(target_os = "macos")]
+static WAKE: std::sync::LazyLock<(Mutex<u64>, Condvar)> =
+    std::sync::LazyLock::new(|| (Mutex::new(0), Condvar::new()));
+
+#[cfg(target_os = "macos")]
+pub(in crate::host) fn wake() {
+    let (lock, changed) = &*WAKE;
+    let mut generation = lock.lock().unwrap_or_else(|p| p.into_inner());
+    *generation = generation.wrapping_add(1);
+    changed.notify_all();
+}
+
+#[cfg(target_os = "macos")]
+fn actionable_immediate_replacement(
+    id: TerminalId,
+    record: &Record,
+    retry_at: &BTreeMap<TerminalId, Instant>,
+) -> bool {
+    if !needs_immediate_helper_replacement(record) || retry_at.contains_key(&id) {
+        return false;
+    }
+    let handle = record.handle();
+    if handle.is_close_only()
+        || handle.confirmed_session_id().is_none()
+        || handle.failure().is_some()
+    {
+        return false;
+    }
+    if handle.is_completed() {
+        !has_ui_subscribers(record)
+    } else {
+        matches!(
+            record.session().launch.provider,
+            Provider::Claude | Provider::Antigravity
+        )
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_actionable_immediate_replacement(
+    host: &SharedHost,
+    retry_at: &BTreeMap<TerminalId, Instant>,
+) -> bool {
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .chats
+        .iter()
+        .any(|(&id, record)| actionable_immediate_replacement(id, record, retry_at))
+}
 
 pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
     let host = Arc::downgrade(host);
     let mut sweep = Sweep::default();
-    service::periodic("cagents-provider-retirement", CHECK_INTERVAL, move || {
-        let Some(host) = host.upgrade() else {
-            return service::Next::Stop;
-        };
-        if host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .shutting_down()
-        {
-            return service::Next::Stop;
-        }
-        sweep.collect(&host, agent_execution::now());
-        service::Next::Continue
-    })?;
+    #[cfg(not(target_os = "macos"))]
+    {
+        service::periodic("cagents-provider-retirement", CHECK_INTERVAL, move || {
+            let Some(host) = host.upgrade() else {
+                return service::Next::Stop;
+            };
+            if host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shutting_down()
+            {
+                return service::Next::Stop;
+            }
+            sweep.collect(&host, agent_execution::now());
+            service::Next::Continue
+        })?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        service::spawn("cagents-provider-retirement", CHECK_INTERVAL, move || {
+            let (lock, changed) = &*WAKE;
+            let observed = *lock.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(host) = host.upgrade() else {
+                return service::Next::Stop;
+            };
+            if host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shutting_down()
+            {
+                return service::Next::Stop;
+            }
+            sweep.collect(&host, agent_execution::now());
+            let wait = if has_actionable_immediate_replacement(&host, &sweep.retry_at) {
+                IMMEDIATE_REPLACEMENT_INTERVAL
+            } else {
+                CHECK_INTERVAL
+            };
+            let generation = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if *generation == observed {
+                let _ = changed.wait_timeout(generation, wait);
+            }
+            service::Next::Continue
+        })?;
+    }
     Ok(())
 }
 
@@ -38,6 +121,31 @@ fn deadline(finished_at: u64, cache_expires_at: Option<u64>) -> u64 {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImmediateHelperReplacement {
+    /// Follow the ordinary prompt-cache idle schedule.
+    Normal,
+    /// Pre-#11296 macOS helper has a live turn in flight; wait for it to finish.
+    WaitForTurnEnd,
+    /// Pre-#11296 macOS helper has no turn in flight; replace it immediately.
+    ReplaceNow,
+}
+
+fn immediate_helper_replacement(
+    record: &crate::daemon::holder_registry::Record,
+    is_macos: bool,
+    turn_active: bool,
+) -> ImmediateHelperReplacement {
+    if !record.predates_macos_watch_fix_on(is_macos) {
+        return ImmediateHelperReplacement::Normal;
+    }
+    if turn_active {
+        ImmediateHelperReplacement::WaitForTurnEnd
+    } else {
+        ImmediateHelperReplacement::ReplaceNow
+    }
+}
+
 struct Candidate {
     id: TerminalId,
     instance: uuid::Uuid,
@@ -46,6 +154,7 @@ struct Candidate {
     generation: u64,
     finished_at: Option<u64>,
     outdated_actor: bool,
+    replace_immediately: bool,
 }
 
 struct ExitedOutdated {
@@ -58,23 +167,16 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
-    if state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
-        || !match record.session().launch.provider {
-            Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
-            _ => false,
-        }
-        || !can_stop(state, id, record)
+    let replace_immediately = handle.native_continuity().is_retained_actor()
+        && handle.actor_identity().is_some_and(|identity| {
+            immediate_helper_replacement(&identity.record, cfg!(target_os = "macos"), false)
+                == ImmediateHelperReplacement::ReplaceNow
+        });
+    if !match record.session().launch.provider {
+        Provider::Claude | Provider::Antigravity => true,
+        Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
+        _ => false,
+    } || !can_stop(state, id, record)
         || (!outdated_actor && !handle.supports_provider_retirement())
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
@@ -89,6 +191,7 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
         generation,
         finished_at: handle.finished_at(),
         outdated_actor,
+        replace_immediately,
     })
 }
 
@@ -114,17 +217,7 @@ fn exited_outdated_candidate(
         || state.native_closing.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || state.chat_close_reservations.contains_key(&id)
-        || state.held_followups.is_held(id)
-        || state
-            .services
-            .mailbox()
-            .is_some_and(|courier| courier.has_pending_compaction(id))
-        || state
-            .chat_work_instances
-            .get(&id)
-            .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance() && work.has_pending()
-            })
+        || input_waits(state, id, record)
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
     {
@@ -138,8 +231,12 @@ fn exited_outdated_candidate(
 }
 
 impl Candidate {
+    /// Whether the provider has been idle past its prompt cache. A helper from
+    /// another version waits as long as any other: after an update every helper
+    /// is one, and stopping them all then would have every chat start its
+    /// provider again for its next prompt.
     fn due(&self, state: &HostState, now: u64, observed_idle_at: u64) -> bool {
-        if self.outdated_actor {
+        if self.replace_immediately {
             return true;
         }
         let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
@@ -249,6 +346,9 @@ impl Sweep {
     }
 }
 
+/// How often a wait for an idle close checks whether this daemon is parting.
+const PARTING_CHECK: Duration = Duration::from_millis(20);
+
 /// Lets a send that raced an idle close wait for its disposition without
 /// holding the host lock or entering the provider's command queue.
 #[derive(Default)]
@@ -263,17 +363,33 @@ impl Completion {
         self.changed.notify_all();
     }
 
-    pub(in crate::host) fn wait(&self, until: Instant) -> bool {
-        let finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
-        let (finished, _) = self
-            .changed
-            .wait_timeout_while(
-                finished,
-                until.saturating_duration_since(Instant::now()),
-                |finished| !*finished,
-            )
-            .unwrap_or_else(|p| p.into_inner());
-        *finished
+    /// Wakes waiters so they recheck their stop condition without marking the
+    /// close finished.
+    pub(in crate::host) fn wake(&self) {
+        drop(self.finished.lock().unwrap_or_else(|p| p.into_inner()));
+        self.changed.notify_all();
+    }
+
+    pub(in crate::host) fn wait(&self, until: Instant, mut stop: impl FnMut() -> bool) -> bool {
+        let mut finished = self.finished.lock().unwrap_or_else(|p| p.into_inner());
+        while !*finished {
+            if stop() {
+                return false;
+            }
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            // A condition variable wakes for completion, not gate changes.
+            // Sample `stop` while waiting so parting ends the wait promptly
+            // even when nothing wakes this condvar directly.
+            finished = self
+                .changed
+                .wait_timeout(finished, remaining.min(PARTING_CHECK))
+                .unwrap_or_else(|p| p.into_inner())
+                .0;
+        }
+        true
     }
 }
 
@@ -320,7 +436,10 @@ impl Retirement {
         // well as the composer admission shared by all panes.
         let agent = agent.map(|agent| agent.id);
         let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
-        let _starts = gate.as_ref().map(|gate| gate.try_lock()).transpose().ok()?;
+        let _starts = match gate.as_deref().map(agent_execution::begin_start) {
+            Some(None) => return None,
+            starts => starts.flatten(),
+        };
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let waiting = registry.pending_message_lineages().ok()?;
         let lineage = registry
@@ -379,30 +498,14 @@ impl Retirement {
                 return false;
             }
         };
-        let supports_retirement = self.candidate.handle.supports_provider_retirement() && {
-            #[cfg(test)]
-            {
-                !super::outdated_test_override::forces_legacy_stop(id)
-            }
-            #[cfg(not(test))]
-            {
-                true
-            }
-        };
-        let handle = &self.candidate.handle;
-        let retired = super::ask_while_idle(handle, self.candidate.generation, |generation| {
-            if supports_retirement {
-                handle.try_retire_idle_provider(generation, detached)
-            } else {
-                // Older retained helpers (such as 0.2.9) predate
-                // `try_retire_idle_provider` but support `try_stop_if_idle`,
-                // which enforces all helper-side `IdleClose::Capacity` safety
-                // checks (background tasks, scheduled work, queued messages,
-                // pending inputs). Never fall back to `try_close_if_idle`,
-                // which skips them.
-                handle.try_stop_if_idle(generation, detached)
-            }
-        });
+        let retired = super::stop_while_idle(
+            id,
+            &self.candidate.handle,
+            self.candidate.generation,
+            true,
+            detached,
+        )
+        .map_err(chat::runtime::RetirementUnconfirmed::wait);
         if retired.is_err() {
             stopping.defer_until_settled();
         } else {
@@ -410,6 +513,9 @@ impl Retirement {
         }
         match retired {
             Ok(true) => {
+                if self.candidate.handle.provider_confirmed_stopped() {
+                    agent_execution::note_interrupted_provider_ended(host, self.fence.source());
+                }
                 if self.candidate.outdated_actor {
                     match retained_actor::finish_outdated_exited_attachment(
                         host,
@@ -472,8 +578,9 @@ fn retire_exited_outdated(
         agent.map(|agent| agent.id)
     };
     let gate = agent.map(|agent| agent_execution::start_gate(host, agent));
-    let Ok(_starts) = gate.as_ref().map(|gate| gate.try_lock()).transpose() else {
-        return false;
+    let _starts = match gate.as_deref().map(agent_execution::begin_start) {
+        Some(None) => return false,
+        starts => starts.flatten(),
     };
     let fence = {
         // Hold `registry` across `host.lock()` and `Reservation::closing`
@@ -584,7 +691,33 @@ mod tests {
         }
     }
 
-    /// Sweeps until the outdated provider of chat `id` has stopped. The helper
+    /// Parks the provider of `handle` once the settings it confirmed settle.
+    fn park_after_settings(host: &SharedHost, handle: &Handle) {
+        let park_by = Instant::now() + Duration::from_secs(5);
+        while !handle.is_completed() {
+            // A snapshot can see setting replies before the daemon's
+            // resident state and the helper's input journal settle. Each
+            // test tick represents another collection after retry backoff.
+            handle.refresh_retained_state().unwrap();
+            Sweep::default().collect(host, u64::MAX);
+            if !handle.is_completed() {
+                assert!(
+                    Instant::now() < park_by,
+                    "the provider did not park after settings settled"
+                );
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+        assert!(handle.provider_parked());
+    }
+
+    /// A time by which any idle provider is due.
+    fn long_idle() -> u64 {
+        agent_execution::now() + Duration::from_secs(24 * 60 * 60).as_millis() as u64
+    }
+
+    /// Sweeps until the outdated provider of chat `id` has stopped, as if it had
+    /// been idle for long. The helper
     /// refuses a conversation that moved on since the daemon last read it, and
     /// the app then sweeps again later. One that doesn't answer is a failure.
     fn stop_outdated(host: &SharedHost, id: TerminalId, handle: &Handle) {
@@ -593,7 +726,7 @@ mod tests {
         loop {
             let mut sweep = Sweep::default();
             let started = Instant::now();
-            sweep.collect(host, agent_execution::now());
+            sweep.collect(host, long_idle());
             if handle.is_completed() {
                 return;
             }
@@ -631,6 +764,79 @@ mod tests {
     }
 
     #[test]
+    fn completion_wait_ends_promptly_when_stopped_or_finished() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Finishes normally before deadline.
+        let completion = Arc::new(Completion::default());
+        let waiter = Arc::clone(&completion);
+        let handle =
+            thread::spawn(move || waiter.wait(Instant::now() + Duration::from_secs(6), || false));
+        thread::sleep(Duration::from_millis(10));
+        completion.finish();
+        assert!(handle.join().unwrap());
+
+        // Already stopped returns immediately without waiting for `until`.
+        let completion = Completion::default();
+        let started = Instant::now();
+        assert!(!completion.wait(started + Duration::from_secs(6), || true));
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Wakes promptly when `stop` becomes true and `wake` is called.
+        let completion = Arc::new(Completion::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let stop_flag = Arc::clone(&stopped);
+        let handle = thread::spawn(move || {
+            waiter.wait(Instant::now() + Duration::from_secs(6), || {
+                stop_flag.load(Ordering::Acquire)
+            })
+        });
+        thread::sleep(Duration::from_millis(10));
+        let woken = Instant::now();
+        stopped.store(true, Ordering::Release);
+        completion.wake();
+        assert!(!handle.join().unwrap());
+        assert!(woken.elapsed() < Duration::from_secs(1));
+
+        // Wakes promptly via `PARTING_CHECK` even if nothing calls `wake`.
+        let completion = Arc::new(Completion::default());
+        let stopped = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let stop_flag = Arc::clone(&stopped);
+        let handle = thread::spawn(move || {
+            waiter.wait(Instant::now() + Duration::from_secs(6), || {
+                stop_flag.load(Ordering::Acquire)
+            })
+        });
+        thread::sleep(Duration::from_millis(10));
+        let woken = Instant::now();
+        stopped.store(true, Ordering::Release);
+        assert!(!handle.join().unwrap());
+        assert!(woken.elapsed() < Duration::from_secs(1));
+
+        // A `wake` while `stop` stays false does not cut the wait short.
+        let completion = Arc::new(Completion::default());
+        let finished = Arc::new(AtomicBool::new(false));
+        let waiter = Arc::clone(&completion);
+        let finished_check = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            let result = waiter.wait(Instant::now() + Duration::from_secs(6), || false);
+            (result, finished_check.load(Ordering::Acquire))
+        });
+        thread::sleep(Duration::from_millis(10));
+        completion.wake();
+        thread::sleep(Duration::from_millis(40));
+        finished.store(true, Ordering::Release);
+        completion.finish();
+        assert_eq!(handle.join().unwrap(), (true, true));
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn an_ordinary_saved_pane_parks_and_queued_work_can_reopen_it() {
         use crate::{
             model::{CardId, CardKind},
@@ -770,17 +976,70 @@ mod tests {
             },
             "the persisted ordinary pane's provider did not park",
         );
+        // Linked devices watching the parked chat or session list must be
+        // notified when reopening retires the old half, and the saved pane
+        // must move to the successor so other windows follow it.
+        let conversation_watcher = host.lock().unwrap().register_client(19);
+        let sessions_watcher = host.lock().unwrap().register_client(20);
+        let conversation_topic = crate::terminal_ipc::MobileWatch::Conversation(source.id);
+        let sessions_topic = crate::terminal_ipc::MobileWatch::Sessions;
+        crate::host::chat::process(
+            &host,
+            19,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(19, conversation_topic)
+            .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(20, sessions_topic)
+            .unwrap();
         let (successor, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
             .unwrap()
             .expect("queued work must be able to reopen the ordinary pane");
+        assert!(
+            !host.lock().unwrap().chats.contains_key(&source.id),
+            "reopening an ordinary parked pane must retire its superseded parked predecessor"
+        );
+        conversation_watcher.close_after_drain();
+        sessions_watcher.close_after_drain();
+        assert!(
+            std::iter::from_fn(|| conversation_watcher.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic } if topic == conversation_topic
+            )),
+            "retiring the superseded parked half must wake linked devices watching it"
+        );
+        assert!(
+            std::iter::from_fn(|| sessions_watcher.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic } if topic == sessions_topic
+            )),
+            "retiring the superseded parked half must refresh linked-device session lists"
+        );
         assert_eq!(replacement.confirmed_session_id(), source.launch.session_id);
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(source.id)
+                .unwrap()
+                .is_none(),
+            "the saved pane must no longer point at the retired half"
+        );
         assert!(
             registry
                 .lock()
                 .unwrap()
                 .chat_pane_descriptor(successor)
                 .unwrap()
-                .is_some()
+                .is_some(),
+            "the saved pane must point at the live successor so other windows follow it"
         );
         let reopened = host.lock().unwrap().chats[&successor].current_session();
         call(ClientRequest::ChatAttach { session: reopened }).unwrap();
@@ -796,12 +1055,250 @@ mod tests {
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn mailbox_reopens_paned_half_when_older_paneless_parked_half_comes_first() {
+        use crate::{
+            agent_execution::mailbox::{Message, Party, Seal, State as MailState},
+            model::{CardId, CardKind, MessageId},
+            terminal_ipc::PaneChatStart,
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane, Scope},
+            },
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let client = 19;
+        let registry = agent_execution::registry(&host).unwrap();
+        {
+            let frames = Arc::new(registry.lock().unwrap().open_delivered_frames().unwrap());
+            let mut state = host.lock().unwrap();
+            state.register_client(client);
+            state.services.set_chat_deliveries(Some(Arc::new(
+                chat::runtime::Deliveries::in_memory().unwrap(),
+            )));
+            state
+                .services
+                .set_mailbox_seal(Some(Arc::new(Seal::new([9; 32]))));
+            state.services.set_delivered_frames(Some(frames));
+        }
+        let Destination::New(spec) = request.destination else {
+            unreachable!();
+        };
+        let older_id: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
+        let paned_id: TerminalId = "ffffffff-0000-4000-8000-000000000002".parse().unwrap();
+        let draft = chat::fresh_session(
+            Provider::Claude,
+            paned_id,
+            spec.target.directory.clone(),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let card = CardId::new();
+        let scope = Scope::Worktree {
+            repository: spec.target.repository,
+            path: spec.target.directory,
+        };
+        let mut store = registry.lock().unwrap();
+        let lineage = store
+            .succeed(paned_id, older_id, None, |_| false)
+            .unwrap()
+            .lineage;
+        assert_eq!(lineage, crate::agent_execution::Lineage(older_id));
+        store
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![Pane {
+                    id: card,
+                    title: "Ordinary pane".into(),
+                    user_title: None,
+                    agent_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 0.5,
+                    kind: CardKind::Chat(draft.clone()),
+                    scope: None,
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+        let identity = store.model().unwrap().identity;
+        drop(store);
+        let call = |request| crate::host::chat::process(&host, client, request);
+        let ServerResponse::ChatAttached { session, .. } = call(ClientRequest::ChatStartInPane {
+            pane: PaneChatStart {
+                registry: identity,
+                card,
+                source: draft.clone(),
+                allow_local: false,
+            },
+            session: draft,
+            execution_environment: Default::default(),
+        })
+        .unwrap() else {
+            panic!("first Send did not start its pane");
+        };
+        assert_eq!(session.id, paned_id);
+        let handle = host.lock().unwrap().chats[&paned_id].handle();
+        agent_execution::tests::eventually(
+            || handle.is_ready(),
+            "first provider did not become ready",
+        );
+        call(ClientRequest::ChatDeliver {
+            chat_id: paned_id,
+            command: chat::Command::Prompt {
+                text: "Start ordinary pane".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            },
+            delivery: chat::DeliveryKey::new_v4(),
+        })
+        .unwrap();
+        agent_execution::tests::eventually(
+            || handle.finished_at().is_some() && handle.confirmed_session_id().is_some(),
+            "first turn did not finish",
+        );
+        let source = host.lock().unwrap().chats[&paned_id].current_session();
+        agent_execution::tests::save_confirmed_claude_history(
+            &path,
+            source.launch.session_id.as_deref().unwrap(),
+            "Start ordinary pane",
+        );
+        let view = registry
+            .lock()
+            .unwrap()
+            .view_snapshot(&scope)
+            .unwrap()
+            .0
+            .unwrap();
+        let before = view.panes[0].clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Chat(source.clone());
+        crate::host::workspace::edit(
+            &host,
+            client,
+            ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update { before, pane },
+            },
+        )
+        .unwrap();
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the persisted ordinary pane's provider did not park",
+        );
+
+        // Place an older pane-less parked half in the same lineage with a
+        // smaller UUID so it comes first in `live_availabilities()`.
+        let older_snapshot = chat::Snapshot {
+            exited: true,
+            provider_parked: true,
+            session_id: source.launch.session_id.clone(),
+            ..chat::Snapshot::default()
+        };
+        let older_handle = chat::runtime::Handle::fixture_ended_showing(older_snapshot, None);
+        let older_session = Session {
+            id: older_id,
+            ..source.clone()
+        };
+        let older_stream = crate::host::chat::presentation::ChatStream::shared(
+            older_handle,
+            uuid::Uuid::new_v4(),
+            &older_session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            older_id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream: older_stream,
+            },
+        );
+        let live_order: Vec<TerminalId> = host
+            .chat_presentation()
+            .live_availabilities()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(live_order, vec![older_id, paned_id]);
+
+        let courier = agent_execution::mailbox::Courier::start(&host).unwrap();
+        let message_id = MessageId::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        registry
+            .lock()
+            .unwrap()
+            .post_message(&Message {
+                id: message_id,
+                from: Party {
+                    lineage: Some(crate::agent_execution::Lineage(TerminalId::new())),
+                    ..Party::user()
+                },
+                to: Party {
+                    lineage: Some(lineage),
+                    ..Party::user()
+                },
+                reply_to: None,
+                body: "Reach the open half".into(),
+                wait_until_ms: None,
+                state: MailState::Pending,
+                created_ms: now_ms,
+            })
+            .unwrap();
+        agent_execution::mailbox::wake(&host);
+        agent_execution::tests::eventually(
+            || {
+                registry
+                    .lock()
+                    .unwrap()
+                    .message(message_id)
+                    .unwrap()
+                    .is_some_and(|message| message.state == MailState::Delivered)
+            },
+            "message did not reopen the paned half and arrive",
+        );
+        {
+            let state = host.lock().unwrap();
+            assert!(
+                !state.chats.contains_key(&older_id),
+                "older pane-less parked half must be retired once the successor runs"
+            );
+            assert!(
+                !state.chats.contains_key(&paned_id),
+                "superseded parked half must be retired once the successor runs"
+            );
+        }
+        drop(courier);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_parked_codex_successor_keeps_its_account_when_the_window_selects_another() {
         parked_codex_account(
             "a_parked_codex_successor_keeps_its_account_when_the_window_selects_another",
             false,
+            Meanwhile::Nothing,
         );
     }
 
@@ -811,45 +1308,111 @@ mod tests {
         parked_codex_account(
             "a_parked_codex_reopens_after_explicit_prepare_on_the_replacement_daemon",
             true,
+            Meanwhile::Nothing,
+        );
+    }
+
+    /// The mode it was parked in came from the project's own file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_in_the_persons_own_mode_once_its_project_is_off() {
+        parked_codex_account(
+            "a_parked_codex_reopens_in_the_persons_own_mode_once_its_project_is_off",
+            false,
+            Meanwhile::ProjectOff,
         );
     }
 
     #[cfg(target_os = "linux")]
-    fn parked_codex_account(test_name: &str, replace_daemon: bool) {
-        use crate::agent_execution::HostedSession;
-        use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn a_parked_codex_reopens_on_the_replacement_daemon_once_its_project_is_off() {
+        parked_codex_account(
+            "a_parked_codex_reopens_on_the_replacement_daemon_once_its_project_is_off",
+            true,
+            Meanwhile::ProjectOff,
+        );
+    }
 
-        let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
-        if agent_execution::tests::isolated(&exact).is_some() {
-            return;
-        }
-        let (mut host, mut request, path) = fixture();
-        let mut host_lease = lease(&host);
-        let mut broker = notifications(&host);
-        let root = path.parent().unwrap();
-        std::fs::write(root.join(".cagents-fixture-root"), "").unwrap();
+    /// Codex restores the sandbox a thread was saved with, the project's
+    /// network access with it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_without_the_network_of_a_project_that_is_off() {
+        parked_codex_account(
+            "a_parked_codex_reopens_without_the_network_of_a_project_that_is_off",
+            false,
+            Meanwhile::ProjectWithNetworkOff,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_reopens_on_the_replacement_daemon_without_the_projects_network() {
+        parked_codex_account(
+            "a_parked_codex_reopens_on_the_replacement_daemon_without_the_projects_network",
+            true,
+            Meanwhile::ProjectWithNetworkOff,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_that_stays_shut_opens_from_resume_once_it_is_closed() {
+        parked_codex_account(
+            "a_parked_codex_that_stays_shut_opens_from_resume_once_it_is_closed",
+            false,
+            Meanwhile::OpensLooser,
+        );
+    }
+
+    /// What happens while a Codex chat is parked.
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Nothing,
+        /// The project's file allows more than the person's own mode, and they
+        /// turn the project off.
+        ProjectOff,
+        /// The same where the project lets commands use the network.
+        ProjectWithNetworkOff,
+        /// Codex comes to open it with full access, whatever it is told.
+        OpensLooser,
+    }
+
+    /// The thread of this process's one test, which no other test's Codex has:
+    /// a daemon looks through every process for one that still writes to the
+    /// thread it opens again.
+    #[cfg(target_os = "linux")]
+    fn codex_thread() -> &'static str {
+        static THREAD: std::sync::LazyLock<String> =
+            std::sync::LazyLock::new(|| uuid::Uuid::new_v4().to_string());
+        &THREAD
+    }
+
+    /// An idle Codex agent on the fixture server, in [`codex_thread`], that
+    /// has finished its first run.
+    #[cfg(target_os = "linux")]
+    fn codex_agent(
+        host: &SharedHost,
+        request: Submit,
+        root: &std::path::Path,
+    ) -> (crate::model::AgentId, chat::Session, Handle) {
+        codex_agent_of(host, &Authority::default(), request, root)
+    }
+
+    /// The same, started by whoever `owner` stands for.
+    #[cfg(target_os = "linux")]
+    fn codex_agent_of(
+        host: &SharedHost,
+        owner: &Authority,
+        mut request: Submit,
+        root: &std::path::Path,
+    ) -> (crate::model::AgentId, chat::Session, Handle) {
+        use crate::agent_execution::HostedSession;
+
         let home = root.join("home/.codex");
-        let alternate = root.join("home/alternate-codex");
-        std::fs::create_dir(&alternate).unwrap();
-        std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
-        let program = root.join("bin/codex");
-        let peer = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/codex-tool-rows.py");
-        std::fs::write(
-            &program,
-            format!(
-                r#"#!/bin/sh
-set -eu
-export CODEX_HOME=${{CODEX_HOME:-"$HOME/.codex"}}
-export CAGENTS_TOOL_ROWS_FIXTURE_ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.stderr"
-"#,
-                peer.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let thread = "72200000-1111-4111-8111-111111111111";
+        agent_execution::tests::install_codex(root);
+        let thread = codex_thread();
         std::fs::write(
             home.join("fixture-turn.json"),
             serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
@@ -863,15 +1426,15 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             unreachable!();
         };
         spec.provider = Provider::Codex;
-        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
-        let run = settled(&host, accepted.run.id);
+        let accepted = agent_execution::submit(host, owner, request).unwrap();
+        let run = settled(host, accepted.run.id);
         assert_eq!(
             run.state,
             State::Succeeded,
             "{run:?}\n{}",
             std::fs::read_to_string(root.join("codex.stderr")).unwrap_or_default()
         );
-        let agent = agent_execution::registry(&host)
+        let agent = agent_execution::registry(host)
             .unwrap()
             .lock()
             .unwrap()
@@ -887,6 +1450,727 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         };
         assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
         super::super::require_reproducible_codex_account(&source, &handle).unwrap();
+        (accepted.agent.id, source, handle)
+    }
+
+    /// A message, a press and `cagents resume` all wait for proof that the old
+    /// server is gone, and the next one must take up the same permissions.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_reopens_once_its_owner_is_gone_with_the_same_permissions() {
+        use crate::daemon::holder_registry::{self as registry, Kind};
+        use crate::host::chat::{CrashResume, crash_resume};
+
+        struct Stopped(i32);
+        impl Drop for Stopped {
+            fn drop(&mut self) {
+                unsafe { libc::kill(self.0, libc::SIGKILL) };
+            }
+        }
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_reopens_once_its_owner_is_gone_with_the_same_permissions").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let (_, source, handle) = codex_agent(&host, request, root);
+        let current = || host.lock().unwrap().chats[&source.id].current_session();
+        let resume = || {
+            crate::host::chat::process(
+                &host,
+                17,
+                ClientRequest::ChatResumeDirect {
+                    source: current(),
+                    execution_environment: Default::default(),
+                },
+            )
+        };
+        let resumed = || std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap();
+        assert_eq!(crash_resume(&host, &current()), None);
+
+        // The server is gone, but what owned it can't say so yet.
+        let owner = registry::recovery_candidate(
+            &registry::socket(&registry::directory(Kind::Native).unwrap(), source.id),
+            Kind::Native,
+        )
+        .unwrap()
+        .unwrap();
+        let holder = Stopped(owner.holder.pid);
+        unsafe {
+            libc::kill(owner.holder.pid, libc::SIGSTOP);
+            libc::kill(owner.root.pid, libc::SIGKILL);
+        }
+        // Saying why it stopped waits for that owner, which takes longer than
+        // this test does.
+        agent_execution::tests::eventually(
+            || owner.root.exited() && handle.worker_stopped(),
+            "the chat did not notice that its server crashed",
+        );
+        handle.settle_lost_native_owner();
+        assert_eq!(crash_resume(&host, &current()), None);
+        assert!(resume().is_err());
+        assert_eq!(resumed(), "");
+        assert!(!owner.holder.exited());
+
+        drop(holder);
+        agent_execution::tests::eventually(
+            || {
+                handle.settle_lost_native_owner();
+                crash_resume(&host, &current()) == Some(CrashResume::Ready)
+            },
+            "the crashed chat never became ready to reopen",
+        );
+
+        // The next server doesn't open the thread.
+        let refused = home.join("fixture-refuse-thread-resume");
+        std::fs::write(&refused, "").unwrap();
+        assert!(resume().is_err());
+        assert!(
+            host.lock().unwrap().chats[&source.id]
+                .handle()
+                .same_actor(&handle)
+        );
+        std::fs::remove_file(refused).unwrap();
+        // That was the one start a message gets after this crash.
+        agent_execution::tests::eventually(
+            || crash_resume(&host, &current()) == Some(CrashResume::Repeated),
+            "the failed attempt was not counted",
+        );
+
+        let ServerResponse::ChatAttached { session, snapshot } = resume().unwrap() else {
+            panic!("the crashed Codex chat did not reopen");
+        };
+        assert_eq!(session.id, source.id);
+        assert!(!snapshot.exited);
+        let successor = host.lock().unwrap().chats[&source.id].handle();
+        assert!(!successor.same_actor(&handle));
+        assert_eq!(
+            successor.confirmed_session_id().as_deref(),
+            Some(codex_thread())
+        );
+        assert_eq!(resumed(), format!("{}\n", codex_thread()));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// A chat that was never used opens under the ID it has, and gets a thread
+    /// of another once something begins in it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chat_never_used_is_kept_across_daemons_only_once_its_thread_is_started() {
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_chat_never_used_is_kept_across_daemons_only_once_its_thread_is_started").is_some() {
+            return;
+        }
+        const UNUSED: &str = "72200000-2222-4222-8222-222222222222";
+        const STARTED: &str = "72200000-3333-4333-8333-333333333333";
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let (_, source, _) = codex_agent(&host, request, root);
+        std::fs::write(
+            root.join("home/.codex/fixture-turn.json"),
+            serde_json::json!({"threadId":STARTED,"name":"New Codex","items":[],"answer":"Done."})
+                .to_string(),
+        )
+        .unwrap();
+        let mut unused = chat::Session {
+            id: TerminalId::new(),
+            proof: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            ..source
+        };
+        unused.launch.session_id = Some(UNUSED.into());
+        unused.launch.recipe.arguments = ["resume", UNUSED, "--yolo"].map(String::from).into();
+        host.lock().unwrap().register_client(17);
+        let ServerResponse::ChatAttached { session, .. } =
+            crate::host::chat::start(&host, 17, unused, None, false, None, Default::default())
+                .unwrap()
+        else {
+            panic!("the chat that was never used did not open");
+        };
+        let handle = host.lock().unwrap().chats[&session.id].handle();
+        let durable = || {
+            matches!(
+                handle.native_continuity(),
+                chat::NativeContinuity::Durable { .. }
+            )
+        };
+        agent_execution::tests::eventually(
+            || handle.is_ready(),
+            "the chat that was never used did not become ready",
+        );
+        assert_eq!(handle.confirmed_session_id().as_deref(), Some(UNUSED));
+        assert_eq!(handle.permission_mode().as_deref(), Some("yolo"));
+        assert!(!durable());
+
+        handle
+            .command(chat::Command::Prompt {
+                text: "Begin".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        agent_execution::tests::eventually(
+            || handle.finished_at().is_some() && durable(),
+            "the first message did not start the chat's thread",
+        );
+        assert_eq!(handle.failure(), None);
+        assert_eq!(handle.confirmed_session_id().as_deref(), Some(STARTED));
+        assert_eq!(handle.permission_mode().as_deref(), Some("yolo"));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// Kills the server of `source`'s chat, and waits until the chat can be
+    /// resumed as `then` says.
+    #[cfg(target_os = "linux")]
+    fn crash_codex(
+        host: &SharedHost,
+        source: &chat::Session,
+        handle: &Handle,
+        then: &crate::host::chat::CrashResume,
+    ) {
+        use crate::daemon::holder_registry::{self as registry, Kind};
+
+        let owner = registry::recovery_candidate(
+            &registry::socket(&registry::directory(Kind::Native).unwrap(), source.id),
+            Kind::Native,
+        )
+        .unwrap()
+        .unwrap();
+        unsafe { libc::kill(owner.root.pid, libc::SIGKILL) };
+        agent_execution::tests::eventually(
+            || {
+                handle.settle_lost_native_owner();
+                let current = host.lock().unwrap().chats[&source.id].current_session();
+                crate::host::chat::crash_resume(host, &current).as_ref() == Some(then)
+            },
+            "the crashed chat never became ready to reopen",
+        );
+    }
+
+    /// Queues `texts` behind a turn that is still going when Codex crashes.
+    #[cfg(target_os = "linux")]
+    fn queue_messages(handle: &Handle, root: &std::path::Path, texts: &[&str]) {
+        std::fs::write(root.join("home/.codex/fixture-turn-pause"), "60").unwrap();
+        let queued = texts.iter().map(|text| (*text, chat::PromptMode::Queue));
+        for (text, mode) in std::iter::once(("Fix the test", chat::PromptMode::Send)).chain(queued)
+        {
+            handle
+                .command(chat::Command::Prompt {
+                    text: text.into(),
+                    attachments: Vec::new(),
+                    mode,
+                })
+                .unwrap();
+        }
+        agent_execution::tests::eventually(
+            || {
+                handle
+                    .snapshot(None)
+                    .is_some_and(|snapshot| snapshot.queued_messages.len() == texts.len())
+            },
+            "the messages were not queued",
+        );
+    }
+
+    /// Its history would run what is queued, so the way there says so.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_that_cannot_reopen_says_that_its_queue_will_run() {
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_that_cannot_reopen_says_that_its_queue_will_run").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("home/.codex/fixture-queue.json"), "[]").unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        queue_messages(&handle, root, &["Then update the docs"]);
+        // An account move still owes the conversation another mode.
+        {
+            let registry = agent_execution::registry(&host).unwrap();
+            let mut registry = registry.lock().unwrap();
+            registry
+                .save_owed_modes(&[(codex_thread().to_owned(), "yolo".to_owned())].into())
+                .unwrap();
+            host.services().owed_modes().load(&registry).unwrap();
+        }
+        crash_codex(
+            &host,
+            &source,
+            &handle,
+            &CrashResume::Refused("Codex stopped, and this chat can't start it again. Close the chat, then reopen it with Resume chat in the new tab (+) menu; Codex then runs the messages still queued in it".into()),
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// The next server has forgotten the mode chosen in the chat, and the
+    /// account's config allows more in it than the chat had.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_reopens_in_the_mode_chosen_in_the_chat() {
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_reopens_in_the_mode_chosen_in_the_chat").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(
+            root.join("home/.codex/fixture-permissions.json"),
+            r#"{"approvalPolicy":"on-request","sandbox":{"type":"readOnly"},"forgetsPermissions":true,
+                "sandbox_workspace_write":{"network_access":true,"writable_roots":["/srv/shared"]}}"#,
+        )
+        .unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        at_rest(&host, source.id);
+        assert_eq!(handle.permission_mode().as_deref(), Some("readOnly"));
+        handle
+            .command(chat::Command::SetPermissionMode {
+                mode: "workspaceWrite".into(),
+            })
+            .unwrap();
+        agent_execution::tests::eventually(
+            || handle.permission_mode().as_deref() == Some("workspaceWrite"),
+            "Codex did not take the chosen mode",
+        );
+        crash_codex(&host, &source, &handle, &CrashResume::Ready);
+
+        let current = host.lock().unwrap().chats[&source.id].current_session();
+        let ServerResponse::ChatAttached { snapshot, .. } = crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatResumeDirect {
+                source: current,
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap() else {
+            panic!("the crashed Codex chat did not reopen");
+        };
+        assert!(!snapshot.exited);
+        assert_eq!(snapshot.permission_mode.as_deref(), Some("workspaceWrite"));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// The person chooses `mode` for the chat of `handle`, past what admits a
+    /// window's command.
+    #[cfg(target_os = "linux")]
+    fn choose_mode(host: &SharedHost, chat: TerminalId, handle: &Handle, mode: &str) {
+        let choosing = agent_execution::continuation::choosing_mode(host, chat, mode).unwrap();
+        handle
+            .command(chat::Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        drop(choosing);
+    }
+
+    /// Starts a turn in the chat of `handle` that goes on for a minute.
+    #[cfg(target_os = "linux")]
+    fn long_turn(handle: &Handle, root: &std::path::Path) {
+        std::fs::write(root.join("home/.codex/fixture-turn-pause"), "60").unwrap();
+        handle
+            .command(chat::Command::Prompt {
+                text: "Fix the test".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        agent_execution::tests::eventually(
+            || handle.turn_state().running,
+            "the turn did not begin",
+        );
+    }
+
+    /// What a turn under way still has is nobody's last choice, so it can't
+    /// take the place of the narrower one Codex has for the next.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wider_mode_chosen_again_during_a_turn_counts_only_once_codex_has_it() {
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_wider_mode_chosen_again_during_a_turn_counts_only_once_codex_has_it").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        at_rest(&host, source.id);
+        choose_mode(&host, source.id, &handle, "yolo");
+        agent_execution::tests::eventually(
+            || handle.permission_mode().as_deref() == Some("yolo"),
+            "Codex did not take full access",
+        );
+        long_turn(&handle, root);
+        choose_mode(&host, source.id, &handle, "readOnly");
+        agent_execution::tests::eventually(
+            || handle.permission_modes() == (Some("yolo".into()), Some("readOnly".into())),
+            "the narrower mode was not told as the next turn's",
+        );
+
+        // Codex is yet to be told of this one.
+        let choosing =
+            agent_execution::continuation::choosing_mode(&host, source.id, "yolo").unwrap();
+        let next = agent_execution::owed_modes::OwedModes::default();
+        next.load(&agent_execution::registry(&host).unwrap().lock().unwrap())
+            .unwrap();
+        assert_eq!(
+            next.get(codex_thread()).as_deref(),
+            Some("readOnly"),
+            "the next process is given the one Codex took last"
+        );
+        assert!(
+            !next.chose(codex_thread(), |mode| mode == "yolo"),
+            "the narrower choice ended the one before"
+        );
+        drop(choosing);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// Pausing a goal leaves Codex less to do, whichever mode the chat has.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_goal_can_be_paused_while_codex_does_not_answer_for_the_mode() {
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_goal_can_be_paused_while_codex_does_not_answer_for_the_mode").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        std::fs::write(home.join("fixture-goals"), "").unwrap();
+        std::fs::write(
+            home.join("fixture-permissions.json"),
+            r#"{"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"}}"#,
+        )
+        .unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        at_rest(&host, source.id);
+        assert_eq!(handle.permission_mode().as_deref(), Some("workspaceWrite"));
+        std::fs::write(home.join("fixture-mode-updates"), "unanswered").unwrap();
+        let session = host.lock().unwrap().chats[&source.id].current_session();
+        // It has more than this. A chat goes on without one that allows more.
+        agent_execution::continuation::opens(&host, &session, Some("readOnly"));
+        assert_eq!(
+            host.services().owed_modes().get(codex_thread()).as_deref(),
+            Some("readOnly")
+        );
+        host.lock()
+            .unwrap()
+            .chats
+            .get_mut(&source.id)
+            .unwrap()
+            .stream()
+            .subscribers
+            .insert(17, false);
+        let says = |command: &str| {
+            crate::host::chat::process(
+                &host,
+                17,
+                ClientRequest::ChatCommand {
+                    chat_id: source.id,
+                    command: chat::Command::Slash {
+                        command: command.into(),
+                    },
+                },
+            )
+        };
+        let refused = says("/goal ship it").unwrap_err();
+        assert!(refused.message.contains("permission mode"), "{refused:?}");
+        let paused = says("/goal pause");
+        // There is none, which Codex says itself.
+        if let Err(error) = &paused {
+            assert!(!error.message.contains("permission mode"), "{error:?}");
+        }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// Codex saves its queue, and its next server runs that as soon as the
+    /// thread resumes, though the stopped chat still holds it for the person.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_crashed_codex_does_not_run_what_it_had_queued() {
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_crashed_codex_does_not_run_what_it_had_queued").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let queue = home.join("fixture-queue.json");
+        std::fs::write(&queue, "[]").unwrap();
+        let (agent, source, handle) = codex_agent(&host, request, root);
+        let current = || host.lock().unwrap().chats[&source.id].current_session();
+        queue_messages(&handle, root, &["Then update the docs"]);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued(1));
+
+        // A message to the agent gives the queued one to nobody.
+        let prompt = agent_execution::submit(
+            &host,
+            &Authority::default(),
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: "Carry on".into(),
+                idempotency_key: "carry on".into(),
+            },
+        )
+        .unwrap();
+        let refused = settled(&host, prompt.run.id);
+        assert_eq!(refused.state, State::Failed, "{refused:?}");
+        let way_on = format!(
+            "Resuming keeps them for the chat's draft, unsent. Run `cagents resume {}`, then send the message again",
+            source.id
+        );
+        assert!(format!("{refused:?}").contains(&way_on), "{refused:?}");
+        assert!(
+            std::fs::read_to_string(&queue)
+                .unwrap()
+                .contains("Then update the docs")
+        );
+
+        keep_receipts(&host, &root.join("receipts"));
+        let ServerResponse::ChatAttached { snapshot, .. } = crate::host::chat::process(
+            &host,
+            17,
+            ClientRequest::ChatResumeDirect {
+                source: current(),
+                execution_environment: Default::default(),
+            },
+        )
+        .unwrap() else {
+            panic!("the crashed Codex chat did not reopen");
+        };
+        assert!(!snapshot.exited);
+        assert!(snapshot.queued_messages.is_empty());
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
+        assert!(!home.join("fixture-queue-ran.json").exists());
+        // The window may end before it has saved its draft.
+        assert_eq!(kept_messages(&host, source.id), ["Then update the docs"]);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// Gives the host somewhere to keep queued messages, or a new reader of
+    /// what is there, as a daemon that has just started has.
+    #[cfg(target_os = "linux")]
+    fn keep_receipts(host: &SharedHost, runtime: &std::path::Path) {
+        std::fs::create_dir_all(runtime).unwrap();
+        let state = host.lock().unwrap();
+        let boot = state.proof().boot_id.clone();
+        state.exited_queue_archive.replace(Arc::new(
+            crate::host::chat::queue_transfer::Archive::new(runtime, boot),
+        ));
+    }
+
+    /// What the next window to show chat `id`, which runs, is told was kept.
+    #[cfg(target_os = "linux")]
+    fn kept_messages(host: &SharedHost, id: TerminalId) -> Vec<String> {
+        let (current, resident) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&id];
+            assert!(!record.handle().is_completed());
+            (record.current_session(), record.execution_instance())
+        };
+        let ended = host
+            .exited_queue_archive()
+            .prior_execution(&current, &current, resident)
+            .expect("nothing says that messages were kept");
+        let ServerResponse::ChatExitedQueue {
+            queued: Some(page), ..
+        } = crate::host::chat::process(
+            host,
+            17,
+            ClientRequest::ChatReadExitedQueue {
+                source: current,
+                execution: Some(ended),
+            },
+        )
+        .unwrap()
+        else {
+            panic!("the queued messages were not kept");
+        };
+        let kept: chat::ExitedQueue = postcard::from_bytes(&page.bytes).unwrap();
+        kept.messages
+            .into_iter()
+            .map(|message| message.text)
+            .collect()
+    }
+
+    /// `cagents resume` shows nobody the queued messages, so they are saved for
+    /// the next window that does before Codex loses them.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_resumes_a_crashed_codex_and_its_queued_messages_go_to_the_draft() {
+        use crate::agent_execution::{Operation, Reply};
+        use crate::host::chat::CrashResume;
+
+        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::an_agent_resumes_a_crashed_codex_and_its_queued_messages_go_to_the_draft").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let queue = home.join("fixture-queue.json");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(&queue, "[]").unwrap();
+        // What an agent that asks for approval gives its Codex agents.
+        std::fs::write(
+            home.join("fixture-permissions.json"),
+            r#"{"approvalPolicy":"untrusted","sandbox":{"type":"workspaceWrite","writableRoots":[],
+                "networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}}"#,
+        )
+        .unwrap();
+        let mut starts = request.clone();
+        starts.idempotency_key = "its owner".into();
+        let Destination::New(spec) = &mut starts.destination else {
+            unreachable!();
+        };
+        spec.permission_mode = Some("default".into());
+        let owner = agent_execution::submit(&host, &Authority::default(), starts).unwrap();
+        assert_eq!(settled(&host, owner.run.id).state, State::Succeeded);
+        let owner = agent_execution::tests::agent_authority(&host, owner.agent.id);
+        let (_, source, handle) = codex_agent_of(&host, &owner, request, root);
+        let texts = ["Then update the docs", "Then open a pull request"];
+        queue_messages(&handle, root, &texts);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued(2));
+        let kept = std::fs::read_to_string(&queue).unwrap();
+        let resume = || {
+            let operation = Operation::Resume(source.id.to_string());
+            match agent_execution::process(&host, owner.clone(), operation) {
+                Ok(Reply::Resumed(resumed)) => Ok(resumed),
+                Ok(reply) => panic!("{reply:?}"),
+                Err(refused) => Err(refused),
+            }
+        };
+
+        // This daemon has nowhere to save them yet.
+        let unsaved = resume().unwrap_err();
+        assert!(unsaved.contains("they stay queued"), "{unsaved}");
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), kept);
+        assert_eq!(
+            std::fs::read_to_string(home.join("fixture-resume-audit")).unwrap(),
+            ""
+        );
+
+        let runtime = root.join("receipts");
+        keep_receipts(&host, &runtime);
+        let resumed = resume().unwrap();
+        assert!(!resumed.already_running);
+        assert_eq!(
+            resumed.note.as_deref(),
+            Some("The 2 messages still queued are kept for the chat's draft, unsent.")
+        );
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
+        assert!(!home.join("fixture-queue-ran.json").exists());
+
+        // The next window to show the chat hears of them, also from a daemon
+        // that has started since.
+        for _ in 0..2 {
+            assert_eq!(kept_messages(&host, source.id), texts);
+            keep_receipts(&host, &runtime);
+        }
+
+        // No window has shown it when it crashes again with others queued.
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let later = ["Then update the changelog"];
+        queue_messages(&handle, root, &later);
+        crash_codex(&host, &source, &handle, &CrashResume::Queued(1));
+        let resumed = resume().unwrap();
+        assert_eq!(
+            resumed.note.as_deref(),
+            Some("The message still queued is kept for the chat's draft, unsent.")
+        );
+        assert_eq!(std::fs::read_to_string(&queue).unwrap(), "[]");
+        assert!(!home.join("fixture-queue-ran.json").exists());
+        let all = [texts[0], texts[1], later[0]];
+        assert_eq!(kept_messages(&host, source.id), all);
+        assert_eq!(
+            std::fs::read_dir(runtime.join("chat-exited-queues-v1"))
+                .unwrap()
+                .count(),
+            1
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// Parks a Codex chat and opens it again, on another daemon with
+    /// `replace_daemon`.
+    #[cfg(target_os = "linux")]
+    fn parked_codex_account(test_name: &str, replace_daemon: bool, meanwhile: Meanwhile) {
+        use std::io::Write as _;
+
+        let network = meanwhile == Meanwhile::ProjectWithNetworkOff;
+        let turn_off = network || meanwhile == Meanwhile::ProjectOff;
+        let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
+        if agent_execution::tests::isolated(&exact).is_some() {
+            return;
+        }
+        let (mut host, request, path) = fixture();
+        let mut host_lease = lease(&host);
+        let mut broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let alternate = root.join("home/alternate-codex");
+        std::fs::create_dir(&alternate).unwrap();
+        std::fs::write(alternate.join("fixture-idle-goal.json"), "null").unwrap();
+        let project = root.join("project");
+        if turn_off {
+            std::fs::create_dir(project.join(".codex")).unwrap();
+            std::fs::write(
+                project.join(".codex/config.toml"),
+                if network {
+                    "[sandbox_workspace_write]\nnetwork_access = true\n"
+                } else {
+                    "sandbox_mode = \"workspace-write\"\n"
+                },
+            )
+            .unwrap();
+            if network {
+                let own = "sandbox_mode = \"workspace-write\"\n";
+                std::fs::write(home.join("config.toml"), own).unwrap();
+            }
+            std::fs::write(
+                home.join("fixture-permissions.json"),
+                serde_json::json!({
+                    "approvalPolicy": "on-request",
+                    "sandbox": {"type": "workspaceWrite", "networkAccess": network},
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let (agent, source, handle) = codex_agent(&host, request, root);
+        let thread = codex_thread();
 
         agent_execution::tests::eventually(
             || {
@@ -897,6 +2181,30 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             },
             "Codex did not park after confirming its goal was absent",
         );
+        if turn_off {
+            assert_eq!(handle.permission_mode().as_deref(), Some("workspaceWrite"));
+            // Codex records what a turn ran with.
+            let turn = serde_json::json!({
+                "timestamp": "2020-01-01T00:00:00.000Z", "type": "turn_context", "payload": {
+                    "approval_policy": "on-request",
+                    "sandbox_policy": {"type": "workspace-write", "network_access": network},
+                },
+            });
+            let rollouts = crate::account::handoff::codex_histories(&home, thread).unwrap();
+            let [rollout] = &rollouts[..] else {
+                panic!("Codex did not save its thread once");
+            };
+            let mut rollout = std::fs::File::options().append(true).open(rollout).unwrap();
+            writeln!(rollout, "{turn}").unwrap();
+            let mut settings = crate::settings::AppSettings::default();
+            let project = project.canonicalize().unwrap();
+            settings
+                .project_trust
+                .insert(project.to_str().unwrap().to_owned(), false);
+            let path = crate::instance::settings_path().unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            crate::settings::save(&path, &settings).unwrap();
+        }
         let client = 17;
         let ServerResponse::ChatAttached { session, snapshot } = crate::host::chat::process(
             &host,
@@ -914,6 +2222,71 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         {
             let state = host.lock().unwrap();
             assert!(state.provider_ended(source.id, &state.chats[&source.id]));
+        }
+        if meanwhile == Meanwhile::OpensLooser {
+            std::fs::write(
+                home.join("fixture-permissions.json"),
+                serde_json::json!({
+                    "approvalPolicy": "on-request",
+                    "sandbox": {"type": "dangerFullAccess"},
+                    "ignoresResume": true,
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let refused = crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatResumeDirect {
+                    source: source.clone(),
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap_err();
+            assert_eq!(
+                refused.message,
+                chat::protocol::codex::OPENS_DIFFERENTLY,
+                "{refused:?}"
+            );
+            // What it says to do.
+            agent_execution::process(
+                &host,
+                Authority::default(),
+                crate::agent_execution::Operation::Close(agent),
+            )
+            .unwrap();
+            let mut again = source.clone();
+            // As the Resume list offers it: its old server's address goes.
+            again.reset_owned_codex_listener();
+            again.id = TerminalId::new();
+            again.proof = None;
+            again.native_continuity = Default::default();
+            again.launch.session_id = Some(thread.into());
+            let ServerResponse::ChatAttached { session, .. } = crate::host::chat::process(
+                &host,
+                client,
+                ClientRequest::ChatStart {
+                    session: again,
+                    source: None,
+                    terminate_source: false,
+                    execution_environment: Default::default(),
+                },
+            )
+            .unwrap() else {
+                panic!("the closed conversation did not open from Resume");
+            };
+            let reopened = host.lock().unwrap().chats[&session.id].handle();
+            agent_execution::tests::eventually(
+                || {
+                    reopened.confirmed_session_id().as_deref() == Some(thread)
+                        && reopened.permission_mode().as_deref() == Some("readOnly")
+                },
+                "the closed conversation did not open in the mode it had",
+            );
+            crate::host::finish_chat_shutdown(&host).unwrap();
+            drop(broker);
+            drop(host_lease);
+            return;
         }
         if replace_daemon {
             use crate::{
@@ -952,6 +2325,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
         }
         let session = if replace_daemon {
+            use crate::{
+                host::chat::codex_reconnect::CONFIRMING,
+                upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+            };
             let prepare = || -> chat::Session {
                 let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
                     &host,
@@ -965,7 +2342,24 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 };
                 session
             };
+            // A long conversation: Codex is asked for the thread, and has not
+            // answered after the whole wait an update allows it.
+            let hold = home.join("fixture-hold-thread-resume");
+            std::fs::write(&hold, "").unwrap();
+            CONFIRMING.set(Some(Box::new(move |patience: Duration| {
+                assert_eq!(patience, crate::host::chat::OPENING_SAVED);
+                agent_execution::tests::eventually(
+                    || std::fs::read_to_string(&hold).unwrap() == format!("{thread}\n"),
+                    "Codex was not asked for its original thread",
+                );
+                std::fs::remove_file(&hold).unwrap();
+                patience.saturating_sub(CODEX_RECONNECT_CONFIRMATION)
+            })));
             let reopened = prepare();
+            assert!(
+                CONFIRMING.take().is_none(),
+                "the reopening never waited for Codex"
+            );
             assert_ne!(reopened.proof, source.proof);
             assert_eq!(
                 prepare(),
@@ -1009,6 +2403,29 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             || successor.confirmed_session_id().as_deref() == Some(thread),
             "Codex did not confirm its original thread",
         );
+        if network {
+            assert_eq!(
+                successor.permission_mode().as_deref(),
+                Some("workspaceWrite")
+            );
+            let policies = [&handle, &successor].map(|chat| chat.codex_idle_policy().unwrap());
+            let [had, has] = policies;
+            assert!(had.is_kept_by(&has) && !has.is_kept_by(&had));
+        } else if turn_off {
+            assert_eq!(successor.permission_mode().as_deref(), Some("readOnly"));
+            let says = |item: &chat::Item| {
+                matches!(&item.content, chat::ItemContent::Delivery { body, .. }
+                    if body.contains("doesn’t start in it"))
+            };
+            agent_execution::tests::eventually(
+                || {
+                    successor
+                        .snapshot(None)
+                        .is_some_and(|snapshot| snapshot.items.iter().any(|item| says(item)))
+                },
+                "the chat doesn't say which mode it is held to",
+            );
+        }
         assert_eq!(
             successor.launch_account_scope().unwrap().canonical_home,
             home.canonicalize().unwrap()
@@ -1028,6 +2445,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_resumed_provider_can_retire_without_receiving_a_turn() {
         if isolated_retained() {
             return;
@@ -1174,6 +2595,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     /// Text and items are not announced to the daemon, which then holds an
     /// older generation than the provider's helper.
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn output_after_the_turn_does_not_put_off_a_retirement() {
         if isolated_retained() {
             return;
@@ -1203,6 +2628,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_settled_turn_with_a_pending_permission_keeps_its_provider() {
         if isolated_retained() {
             return;
@@ -1238,6 +2667,41 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
             thread::sleep(Duration::from_millis(10));
         }
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// Its provider couldn't start again before a newer version is back.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn an_agent_that_needs_a_newer_version_keeps_its_idle_provider() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, _) = confirmed_conversation(&host, &path, &accepted);
+        at_rest(&host, source.id);
+        agent_execution::registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .hold_for_newer(&accepted.agent.id.to_string());
+
+        Sweep::default().collect(&host, u64::MAX);
+        let (session, handle) = {
+            let state = host.lock().unwrap();
+            let record = &state.chats[&source.id];
+            (record.current_session(), record.handle())
+        };
+        assert!(handle.provider_process().unwrap().is_current());
+        // A window that opens the chat gets the one that runs.
+        crate::host::chat::process(&host, 17, ClientRequest::ChatAttach { session }).unwrap();
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
@@ -1366,6 +2830,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_visible_chat_parks_and_refuses_fresh_input_before_delivery() {
         if isolated_retained() {
             return;
@@ -1453,6 +2921,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_phone_keeps_following_a_parked_chat_and_resumes_it_by_name() {
         use crate::{
             control::{ControlClient, ControlError},
@@ -1553,6 +3025,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_prompt_racing_an_idle_close_reopens_the_same_conversation_once() {
         if isolated_retained() {
             return;
@@ -1631,6 +3107,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_author_gets_exact_feedback_posted_during_and_after_retirement() {
         use crate::{
             agent::ActivityState,
@@ -1667,8 +3147,14 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let key = uuid::Uuid::new_v4();
             let message = MessageId::from_uuid(key);
             assert_eq!(
-                agent_execution::candidates::deliver_author(&host, &author, key, text.into())
-                    .unwrap(),
+                agent_execution::candidates::deliver_author(
+                    &host,
+                    &author,
+                    None,
+                    key,
+                    &agent_execution::candidates::FeedbackText::plain(text),
+                )
+                .unwrap(),
                 FeedbackDelivery::Sent { message },
             );
             message
@@ -1748,6 +3234,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_compaction_reopens_a_parked_provider() {
         use crate::agent_execution::{CompactionState, Operation, Reply};
 
@@ -1814,7 +3304,91 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
+    /// The gate of `agent`'s starts after one panicked, which poisons it and
+    /// holds it no longer. It is forgotten once nobody has it, so keep it.
+    fn panicked_start(host: &SharedHost, agent: crate::model::AgentId) -> Arc<Mutex<()>> {
+        let gate = agent_execution::start_gate(host, agent);
+        let starting = Arc::clone(&gate);
+        thread::spawn(move || {
+            let _start = starting.lock().unwrap();
+            panic!("a start fails");
+        })
+        .join()
+        .unwrap_err();
+        assert!(gate.is_poisoned());
+        gate
+    }
+
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_start_that_panicked_keeps_no_provider_from_making_room() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, _path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        let done = settled(&host, accepted.run.id);
+        assert_eq!(done.state, State::Succeeded);
+        let handle = {
+            let mut state = host.lock().unwrap();
+            state.native_chat_capacity = 1;
+            assert_eq!(state.chats.len(), 1);
+            state.chats.values().next().unwrap().handle()
+        };
+        let _gate = panicked_start(&host, accepted.agent.id);
+        agent_execution::tests::eventually(
+            || make_room(&host),
+            "the idle provider did not make room",
+        );
+        assert!(handle.is_completed());
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_start_that_panicked_keeps_no_provider_from_parking_or_reopening() {
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let _gate = panicked_start(&host, accepted.agent.id);
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the idle provider did not park",
+        );
+        let (reopened, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
+            .unwrap()
+            .expect("nothing else starts the agent");
+        assert_ne!(reopened, source.id);
+        assert_eq!(
+            replacement.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn a_parked_provider_restores_confirmed_settings_before_the_next_prompt() {
         if isolated_retained() {
             return;
@@ -1866,22 +3440,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
             thread::sleep(Duration::from_millis(10));
         }
-        let park_by = Instant::now() + Duration::from_secs(5);
-        while !handle.is_completed() {
-            // A snapshot can see setting replies before the daemon's
-            // resident state and the helper's input journal settle. Each
-            // test tick represents another collection after retry backoff.
-            handle.refresh_retained_state().unwrap();
-            Sweep::default().collect(&host, u64::MAX);
-            if !handle.is_completed() {
-                assert!(
-                    Instant::now() < park_by,
-                    "the provider did not park after settings settled"
-                );
-                thread::sleep(Duration::from_millis(25));
-            }
-        }
-        assert!(handle.provider_parked());
+        park_after_settings(&host, &handle);
         let frames = root.join("settings-frames");
         std::fs::write(&frames, "").unwrap();
 
@@ -1917,7 +3476,358 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
-    fn outdated_idle_retained_actor_rotates_immediately_and_resumes_on_current_helper() {
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_parked_claude_chat_resumed_by_id_keeps_changed_settings() {
+        use crate::agent_execution::{Operation, Reply};
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("runtime-settings"), "").unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("acceptEdits".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let settings_applied = |snapshot: &chat::Snapshot| {
+            snapshot.permission_mode.as_deref() == Some("plan")
+                && snapshot
+                    .fast_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.enabled())
+                && snapshot.selected_model.as_deref() == Some("updated-model")
+                && snapshot.reasoning.as_deref() == Some("high")
+        };
+        for command in [
+            chat::Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+            chat::Command::SetModel {
+                model: "updated-model".into(),
+                reasoning: Some("high".into()),
+            },
+            chat::Command::SetFastMode { enabled: true },
+        ] {
+            handle.command(command).unwrap();
+        }
+        let confirm_by = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = handle.snapshot(None).unwrap();
+            if snapshot.ready && !snapshot.busy && settings_applied(&snapshot) {
+                break;
+            }
+            assert!(
+                Instant::now() < confirm_by,
+                "fixture did not confirm updated settings: mode={:?}, fast={:?}, model={:?}, effort={:?}",
+                snapshot.permission_mode,
+                snapshot.fast_mode,
+                snapshot.selected_model,
+                snapshot.reasoning,
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        park_after_settings(&host, &handle);
+
+        let Reply::Resumed(resumed) =
+            agent_execution::process(&host, authority, Operation::Resume(source.id.to_string()))
+                .unwrap()
+        else {
+            panic!("expected resume reply for resting Claude chat");
+        };
+        assert!(!resumed.already_running);
+        let reopened_handle = host.lock().unwrap().chats[&resumed.session].handle();
+        agent_execution::tests::eventually(
+            || {
+                reopened_handle
+                    .snapshot(None)
+                    .is_some_and(|snapshot| snapshot.ready && settings_applied(&snapshot))
+            },
+            "resumed resting Claude chat did not keep settings changed after launch",
+        );
+        assert_eq!(
+            reopened_handle.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_chat_resumed_by_id_keeps_changed_settings() {
+        use crate::agent_execution::{Operation, Reply};
+
+        if agent_execution::tests::isolated(
+            "host::chat::capacity::provider_retirement::tests::a_parked_codex_chat_resumed_by_id_keeps_changed_settings",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("fixture-permissions.json"),
+            r#"{"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"forgetsPermissions":true}"#,
+        )
+        .unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.permission_mode = Some("never/danger-full-access".into());
+        let (_, source, handle) = codex_agent(&host, request, root);
+        at_rest(&host, source.id);
+        assert_eq!(handle.permission_mode().as_deref(), Some("yolo"));
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "Codex chat did not park",
+        );
+        // Change the setting while parked, then resume by exact ID.
+        let choosing =
+            agent_execution::continuation::choosing_mode(&host, source.id, "readOnly").unwrap();
+        drop(choosing);
+
+        let Reply::Resumed(resumed) = agent_execution::process(
+            &host,
+            Authority::default(),
+            Operation::Resume(source.id.to_string()),
+        )
+        .unwrap() else {
+            panic!("expected resume reply for resting Codex chat");
+        };
+        assert!(!resumed.already_running);
+        let reopened = host.lock().unwrap().chats[&resumed.session].handle();
+        agent_execution::tests::eventually(
+            || reopened.permission_mode().as_deref() == Some("readOnly"),
+            "resumed resting Codex chat did not keep settings changed after launch",
+        );
+        // Also verify a stopped Codex chat whose setting changed while running
+        // keeps that setting when resumed by exact ID.
+        choose_mode(&host, resumed.session, &reopened, "workspaceWrite");
+        agent_execution::tests::eventually(
+            || reopened.permission_mode().as_deref() == Some("workspaceWrite"),
+            "Codex did not confirm updated setting before stopping",
+        );
+        choose_mode(&host, resumed.session, &reopened, "readOnly");
+        agent_execution::tests::eventually(
+            || reopened.permission_mode().as_deref() == Some("readOnly"),
+            "Codex did not confirm narrower setting before stopping",
+        );
+        let current = host.lock().unwrap().chats[&resumed.session].current_session();
+        crash_codex(
+            &host,
+            &current,
+            &reopened,
+            &crate::host::chat::CrashResume::Ready,
+        );
+        let Reply::Resumed(after_stop) = agent_execution::process(
+            &host,
+            Authority::default(),
+            Operation::Resume(resumed.session.to_string()),
+        )
+        .unwrap() else {
+            panic!("expected resume reply for stopped Codex chat");
+        };
+        assert!(!after_stop.already_running);
+        let reopened_after_stop = host.lock().unwrap().chats[&after_stop.session].handle();
+        agent_execution::tests::eventually(
+            || reopened_after_stop.permission_mode().as_deref() == Some("readOnly"),
+            "resumed stopped Codex chat did not keep settings changed while running",
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
+    }
+
+    /// An Antigravity chat runs under its own copy of the account's tool
+    /// rules, so it goes on under that copy whatever the account allows by then.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_parked_antigravity_chat_keeps_its_settings_when_its_account_allows_more() {
+        use agent_execution::tests::acp_mode;
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        acp_mode::install_fixture_scripts(root);
+        acp_mode::install_fixture_provider(root, "agy", "agy");
+        let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(&account, r#"{"toolPermission":"strict"}"#).unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("plan".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        handle
+            .command(chat::Command::SetModel {
+                model: "gemini-3.8-flash".into(),
+                reasoning: Some("medium".into()),
+            })
+            .unwrap();
+        let has_its_settings = |handle: &Handle| {
+            let snapshot = handle.snapshot(None).unwrap();
+            snapshot.permission_mode.as_deref() == Some("plan")
+                && snapshot.selected_model.as_deref() == Some("gemini-3.8-flash")
+                && snapshot.reasoning.as_deref() == Some("medium")
+                && handle.delegation_restrictions()
+                    == [crate::agent_execution::permission::Restriction::StrictReview]
+        };
+        agent_execution::tests::eventually(
+            || has_its_settings(&handle),
+            "Antigravity did not confirm its settings",
+        );
+        park_after_settings(&host, &handle);
+
+        std::fs::write(&account, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let (next, _) = agent_execution::prompt(
+            &host,
+            &authority,
+            Submit {
+                name: None,
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "Continue as before".into(),
+                idempotency_key: "keep-antigravity-settings".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+        let (reopened, resumed) = confirmed_conversation(&host, &path, &next);
+        assert_eq!(resumed, conversation);
+        let reopened = host.lock().unwrap().chats[&reopened.id].handle();
+        assert!(has_its_settings(&reopened));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    /// A chat goes on under what its last helper ran it under. When that one was
+    /// killed it left no record, and an older helper's may allow more than the
+    /// person has allowed since.
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn an_antigravity_chat_told_to_ask_still_asks_after_its_helper_was_killed() {
+        use agent_execution::tests::{acp_mode, eventually};
+
+        if isolated_retained() {
+            return;
+        }
+        // The helper saves the choice, and the daemon reads it.
+        chat::protocol::save_facts_in_this_test();
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        acp_mode::install_fixture_scripts(root);
+        acp_mode::install_fixture_provider(root, "agy", "agy");
+        let account = crate::agent::antigravity::settings_path(None, &root.join("home"));
+        std::fs::create_dir_all(account.parent().unwrap()).unwrap();
+        std::fs::write(&account, r#"{"toolPermission":"strict"}"#).unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("acceptEdits".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let in_mode = |handle: &Handle, mode: &str| {
+            handle.snapshot(None).unwrap().permission_mode.as_deref() == Some(mode)
+        };
+        let first = host.lock().unwrap().chats[&source.id].handle();
+        eventually(
+            || in_mode(&first, "acceptEdits"),
+            "Antigravity did not confirm its mode",
+        );
+        park_after_settings(&host, &first);
+
+        let go_on = |key: &str| {
+            let (next, _) = agent_execution::prompt(
+                &host,
+                &authority,
+                Submit {
+                    name: None,
+                    destination: Destination::Existing(accepted.agent.id),
+                    prompt: "Continue as before".into(),
+                    idempotency_key: key.into(),
+                },
+                false,
+            )
+            .unwrap();
+            assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
+            let (session, resumed) = confirmed_conversation(&host, &path, &next);
+            assert_eq!(resumed, conversation);
+            host.lock().unwrap().chats[&session.id].handle()
+        };
+        let second = go_on("after-parking");
+        assert!(in_mode(&second, "acceptEdits"));
+        second
+            .command(chat::Command::SetPermissionMode {
+                mode: "default".into(),
+            })
+            .unwrap();
+        eventually(
+            || in_mode(&second, "default"),
+            "Antigravity did not go back to asking",
+        );
+
+        let helper = second.actor_identity().unwrap().record;
+        // SAFETY: the PID names this chat's own helper, which is still running
+        // until this signal ends it.
+        assert_eq!(unsafe { libc::kill(helper.holder.pid, libc::SIGKILL) }, 0);
+        eventually(
+            || !helper.holder.is_current() && !helper.root.is_current(),
+            "the helper and its provider never exited",
+        );
+        eventually(|| second.lost_helper(), "the loss was never noticed");
+        drop(second);
+        assert!(!crate::host::chat::retained_actor::settle_lost_helpers(
+            &host
+        ));
+
+        let third = go_on("after-the-kill");
+        assert!(in_mode(&third, "default"));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn outdated_actor_stays_until_long_idle_then_rotates_and_resumes_on_current_helper() {
         if isolated_retained() {
             return;
         }
@@ -1944,9 +3854,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         at_rest(&host, source.id);
 
         // Even with stale terminal-origin metadata (no live terminal attached),
-        // an outdated idle actor is eligible immediately on startup. Restore
-        // the real helper's issued session before retiring so final receipt
-        // verification matches the helper's actual issued source.
+        // an outdated idle actor is eligible once it is due. Restore the real
+        // helper's issued session before retiring so final receipt verification
+        // matches the helper's actual issued source.
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
@@ -1964,7 +3874,12 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let candidate = idle_candidate(&state, source.id, &state.chats[&source.id])
                 .expect("stale terminal-origin metadata must not pin an outdated idle actor");
             assert!(candidate.outdated_actor);
-            assert!(candidate.due(&state, agent_execution::now(), agent_execution::now()));
+            let now = agent_execution::now();
+            assert!(
+                !candidate.due(&state, now, now),
+                "an update must not stop a provider that just finished"
+            );
+            assert!(candidate.due(&state, long_idle(), now));
             state
                 .chats
                 .get_mut(&source.id)
@@ -1972,9 +3887,13 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .set_terminal(saved_terminal);
         }
 
-        // Rotating at the current timestamp (no 30-minute idle wait) stops the
-        // provider, exits the outdated helper process, and records deliberate close.
+        // The sweep after an update leaves it running.
+        Sweep::default().collect(&host, agent_execution::now());
         assert!(!handle.is_completed());
+        assert!(provider.is_current());
+
+        // Once long idle, its provider stops, the outdated helper process exits,
+        // and the close is recorded as deliberate.
         stop_outdated(&host, source.id, &handle);
         assert!(handle.is_completed());
         assert!(
@@ -2019,6 +3938,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_stops_while_subscribed_and_reaps_helper_once_detached() {
         if isolated_retained() {
             return;
@@ -2075,6 +3998,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_preserves_pending_permission_and_active_work() {
         if isolated_retained() {
             return;
@@ -2090,7 +4017,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let _outdated = super::outdated_test_override::mark(source.id);
         assert_eq!(handle.requests().len(), 1);
 
-        Sweep::default().collect(&host, agent_execution::now());
+        Sweep::default().collect(&host, long_idle());
         assert!(
             handle.provider_process().unwrap().is_current(),
             "outdated actor with a pending permission must never be retired"
@@ -2115,6 +4042,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn legacy_outdated_actor_uses_try_stop_if_idle_and_reaps_helper() {
         if isolated_retained() {
             return;
@@ -2167,6 +4098,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
     }
 
     #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
     fn outdated_actor_rejects_unconfirmed_session_and_returning_terminal() {
         if isolated_retained() {
             return;
@@ -2231,5 +4166,93 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             );
         }
         crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    fn immediate_helper_replacement_decision_matrix() {
+        use crate::daemon::holder_registry::{
+            BuildIdentity, Kind, Process, RETAINED_WATCH_HANDSHAKE_CAPABILITY, Record,
+        };
+
+        let process = Process::read(std::process::id() as i32).unwrap();
+        let make = |version: Option<&str>, caps: &[&str]| Record {
+            version: 4,
+            build: version.map(|version| BuildIdentity {
+                version: version.into(),
+                commit: None,
+                capabilities: caps.iter().map(|cap| (*cap).into()).collect(),
+            }),
+            kind: Kind::Native,
+            application: crate::instance::APPLICATION_ID.into(),
+            boot: crate::daemon::read_boot_id().unwrap(),
+            terminal: TerminalId::new(),
+            holder: process.clone(),
+            root: process.clone(),
+        };
+
+        let pre_fix_19 = make(Some("0.2.19"), &[]);
+        let pre_fix_18 = make(Some("0.2.18"), &[]);
+        let pre_fix_none = make(None, &[]);
+        let fixed_20 = make(Some("0.2.20"), &[]);
+        let fixed_21 = make(Some("0.2.21"), &[]);
+        let fixed_cap = make(Some("0.2.19"), &[RETAINED_WATCH_HANDSHAKE_CAPABILITY]);
+
+        // On Linux, nothing changes regardless of helper version or turn state.
+        for record in [
+            &pre_fix_19,
+            &pre_fix_18,
+            &pre_fix_none,
+            &fixed_20,
+            &fixed_21,
+            &fixed_cap,
+        ] {
+            for turn_active in [false, true] {
+                assert_eq!(
+                    immediate_helper_replacement(record, false, turn_active),
+                    ImmediateHelperReplacement::Normal
+                );
+            }
+        }
+
+        // On macOS, pre-#11296 helpers replace immediately when idle and wait
+        // when a turn is active.
+        for record in [&pre_fix_19, &pre_fix_18, &pre_fix_none] {
+            assert_eq!(
+                immediate_helper_replacement(record, true, false),
+                ImmediateHelperReplacement::ReplaceNow
+            );
+            assert_eq!(
+                immediate_helper_replacement(record, true, true),
+                ImmediateHelperReplacement::WaitForTurnEnd
+            );
+        }
+
+        // On macOS, 0.2.20+ helpers and helpers advertising the handshake
+        // capability stay on the normal prompt-cache idle schedule.
+        for record in [&fixed_20, &fixed_21, &fixed_cap] {
+            for turn_active in [false, true] {
+                assert_eq!(
+                    immediate_helper_replacement(record, true, turn_active),
+                    ImmediateHelperReplacement::Normal
+                );
+            }
+        }
+
+        // Candidate::due bypasses prompt-cache idle wait only when replace_immediately is set.
+        let host = service::test_host();
+        let state = host.lock().unwrap();
+        let now = agent_execution::now();
+        let make_candidate = |replace_immediately| Candidate {
+            id: TerminalId::new(),
+            instance: uuid::Uuid::new_v4(),
+            provider: Provider::Claude,
+            handle: Handle::fixture_ended_remote(),
+            generation: 1,
+            finished_at: Some(now),
+            outdated_actor: true,
+            replace_immediately,
+        };
+        assert!(!make_candidate(false).due(&state, now, now));
+        assert!(make_candidate(true).due(&state, now, now));
     }
 }

@@ -277,6 +277,9 @@ pub(crate) fn seed_store(
         saw_disk_is_full: false,
         slots: Default::default(),
         put_away: Vec::new(),
+        frame: Default::default(),
+        slots_offset: None,
+        unknown: None,
     };
     store
         .save_window_view(&serde_json::to_string(&view).map_err(|error| error.to_string())?)

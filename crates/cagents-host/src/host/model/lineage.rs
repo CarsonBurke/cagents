@@ -21,21 +21,26 @@ struct ResumePreparation<'a> {
 }
 
 impl ResumePreparation<'_> {
-    fn pane(self, db: &Connection) -> Result<Option<ResumePane>, String> {
+    fn pane(
+        self,
+        db: &Connection,
+        cookie_cache: &super::schema::CookieCache,
+    ) -> Result<Option<ResumePane>, String> {
         match self.origin {
-            Some(origin) if self.require_open => ResumePane::captured_open(db, origin).map(Some),
-            Some(origin) => ResumePane::captured(db, origin),
+            Some(origin) if self.require_open => {
+                ResumePane::captured_open(db, cookie_cache, origin).map(Some)
+            }
+            Some(origin) => ResumePane::captured(db, cookie_cache, origin),
             None => ResumePane::find(db, self.source),
         }
     }
 }
 
 pub(super) fn lineage_recorded_in(db: &Connection, id: TerminalId) -> Result<bool, String> {
-    db.query_row(
+    db.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM session_lineages WHERE session_id = ?1 OR lineage = ?1)",
-        [id.to_string()],
-        |row| row.get(0),
     )
+    .and_then(|mut statement| statement.query_row([id.to_string()], |row| row.get(0)))
     .map_err(|error| error.to_string())
 }
 
@@ -246,6 +251,39 @@ impl Registry {
     /// The lineage a session joined when it was registered.
     pub(crate) fn session_lineage(&self, session: TerminalId) -> Result<Option<Lineage>, String> {
         lineage_in(&self.db, session)
+    }
+
+    /// The lineage of the recorded sessions whose ID starts with `prefix`,
+    /// lowercase hexadecimal digits and hyphens. More than one is an error.
+    pub(in crate::host) fn lineage_with_id_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Option<Lineage>, String> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT DISTINCT lineage FROM session_lineages
+                 WHERE session_id >= ?1 AND session_id < ?2 LIMIT 2",
+            )
+            .map_err(|error| error.to_string())?;
+        // Canonical UUIDs contain only ASCII digits, hyphens and a-f.
+        let found = statement
+            .query_map([prefix, &format!("{prefix}g")], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|error| error.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())?;
+        match found.as_slice() {
+            [] => Ok(None),
+            [lineage] => lineage
+                .parse()
+                .map(|root| Some(Lineage(root)))
+                .map_err(|_| "Stored session lineage is invalid".to_owned()),
+            _ => Err(format!(
+                "Several earlier sessions match {prefix}; give more of the ID"
+            )),
+        }
     }
 
     /// The open agents bound to another session of `successor`'s lineage: the
@@ -460,7 +498,7 @@ impl Registry {
         origin: &PaneResumeOrigin,
     ) -> Result<(), String> {
         let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
-        ResumePane::captured(&snapshot, origin).map(drop)
+        ResumePane::captured(&snapshot, &self.validated_schema_cookie, origin).map(drop)
     }
 
     pub(in crate::host) fn require_open_pane_resume_origin(
@@ -468,7 +506,7 @@ impl Registry {
         origin: &PaneResumeOrigin,
     ) -> Result<(), String> {
         let snapshot = self.db.transaction().map_err(|error| error.to_string())?;
-        ResumePane::captured_open(&snapshot, origin).map(drop)
+        ResumePane::captured_open(&snapshot, &self.validated_schema_cookie, origin).map(drop)
     }
 
     fn record_succession(
@@ -488,7 +526,7 @@ impl Registry {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|error| error.to_string())?;
             if let Some(prepared) = prepared.filter(|prepared| prepared.origin.is_some()) {
-                prepared.pane(&tx)?;
+                prepared.pane(&tx, &self.validated_schema_cookie)?;
             }
             super::pane_chat_starts::advance(&tx, predecessor, successor)?;
             tx.commit().map_err(|error| error.to_string())?;
@@ -500,7 +538,7 @@ impl Registry {
         // pane's actual current allocation is quiescent. An already-recorded
         // successor above is a replay and never gets this authority.
         let resume_pane = prepared
-            .map(|prepared| prepared.pane(&self.db))
+            .map(|prepared| prepared.pane(&self.db, &self.validated_schema_cookie))
             .transpose()?
             .flatten();
         let pane_current = if prepared.is_some() {
@@ -545,7 +583,7 @@ impl Registry {
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         let current_resume_pane = prepared
-            .map(|prepared| prepared.pane(&tx))
+            .map(|prepared| prepared.pane(&tx, &self.validated_schema_cookie))
             .transpose()?
             .flatten();
         if let Some(refused) = super::pane_chat_starts::prepared_resume(&tx, predecessor)? {
@@ -800,7 +838,7 @@ fn exact_predecessors(
     Ok((Some(lineage), predecessors))
 }
 
-fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
+pub(super) fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<Lineage>, String> {
     db.query_row(
         "SELECT lineage FROM session_lineages WHERE session_id = ?1",
         [session.to_string()],
@@ -830,6 +868,11 @@ fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalI
             .map_err(|_| "Stored session lineage is invalid".to_owned())
     })
     .collect()
+}
+
+/// The only open agent bound to a session of the lineage `session` is in.
+pub(super) fn open_agent_in(db: &Connection, session: TerminalId) -> Result<Option<Agent>, String> {
+    lineage_agent_in(db, lineage_in(db, session)?.unwrap_or(Lineage(session)))
 }
 
 fn lineage_agent_in(db: &Connection, lineage: Lineage) -> Result<Option<Agent>, String> {
@@ -1175,6 +1218,29 @@ mod tests {
             registry.lineage_succession(Lineage(root)).unwrap(),
             [second, first, root]
         );
+    }
+
+    #[test]
+    fn an_earlier_sessions_id_or_its_start_finds_its_lineage() {
+        let (mut registry, _directory, _request) = fixture();
+        let id = |start: &str| -> TerminalId {
+            format!("{start}-0000-4000-8000-000000000001")
+                .parse()
+                .unwrap()
+        };
+        let root = id("face0000");
+        let (first, second) = (id("fade0001"), id("fade0002"));
+        for (root, session) in [(root, first), (id("0dd00000"), second)] {
+            registry
+                .fresh_agent_authority(&terminal(root, None))
+                .unwrap();
+            drop(registry.succeed(session, root, None, |_| false).unwrap());
+        }
+        let find = |prefix: &str| registry.lineage_with_id_prefix(prefix);
+        assert_eq!(find("fade0001").unwrap(), Some(Lineage(root)));
+        assert_eq!(find(&first.to_string()).unwrap(), Some(Lineage(root)));
+        assert_eq!(find("fade0003").unwrap(), None);
+        assert!(find("fade").unwrap_err().contains("give more of the ID"));
     }
 
     #[test]

@@ -1,0 +1,45 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AutomationRunDetail"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::AutomationRunDetailReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::AutomationRunDetail": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "lookup",
+          {
+            "Container": "cagents::terminal::ipc::named::AutomationRunLookup"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AutomationRunDetailReply": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::AutomationRunLookup": {
+      "Enum": [
+        [
+          "Firing",
+          {
+            "Newtype": "Bytes"
+          }
+        ],
+        [
+          "Run",
+          {
+            "Newtype": "Bytes"
+          }
+        ]
+      ]
+    }
+  }
+}

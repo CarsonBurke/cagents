@@ -33,7 +33,7 @@ const FAKE_AUTHORITY: &str = "d261c6ec-12f5-4ba6-a5bc-1277849491a3";
 fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
     let selector = thread::current().name().unwrap().to_owned();
     let Some(role) = std::env::var_os(ROLE) else {
-        for role in ["non-unicode", "empty", "utf8", "user"] {
+        for role in ["non-unicode", "empty", "utf8", "full", "user"] {
             let private = tempfile::Builder::new().prefix("ae-").tempdir().unwrap();
             for leaf in ["home", "runtime", "config", "data", "cache"] {
                 let path = private.path().join(leaf);
@@ -66,7 +66,7 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
                 "empty" => {
                     command.env(AUTHORITY_ENV, "");
                 }
-                "utf8" => {
+                "utf8" | "full" => {
                     command.env(AUTHORITY_ENV, FAKE_AUTHORITY);
                 }
                 "user" => {}
@@ -101,9 +101,9 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
             assert_eq!(
                 errors.len(),
                 match role {
-                    "user" => 0,
-                    "utf8" => 3,
-                    _ => 6,
+                    "user" | "full" => 0,
+                    "utf8" => 5,
+                    _ => 8,
                 }
             );
             assert!(errors.iter().all(|error| error["ok"] == false
@@ -127,11 +127,20 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
         let mut authenticated = 0;
         let mut operations = 0;
         let mut reads = 0;
-        for operation in ["spawn", "write", "close", "pin", "unpin", "plan", "remove"] {
+        // An agent that may change only its own sessions hears so before a
+        // removal or restore is prepared, so it asks for nothing more.
+        let others: &[&str] = if permits_work(&peer_role) {
+            &["plan", "remove"]
+        } else {
+            &["plan", "landed", "restore"]
+        };
+        for &operation in ["spawn", "write", "close", "pin", "unpin"]
+            .iter()
+            .chain(others)
+        {
             // Every caller, User --no-start included, makes its request on the
-            // connection that first reached the daemon (#3951); scoped terminal
-            // and service contexts also use it for the unauthenticated Work
-            // removal-plan read.
+            // connection that first reached the daemon (#3951), once a scoped
+            // terminal or service context named itself on it.
             let mut stream = accept(&listener);
             let connect: ClientEnvelope = read_frame(&mut stream).unwrap().unwrap();
             assert_eq!(connect.version, PROTOCOL_VERSION);
@@ -149,20 +158,20 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
             );
             let mut next = 2;
             let mut request = receive(&mut stream, &proof, &mut next);
-            if peer_role != "user" && operation != "plan" {
+            if peer_role != "user" {
                 let ClientRequest::Authenticate { authority } = &request.request else {
                     panic!("mutation skipped authentication");
                 };
                 authenticated += 1;
                 assert_eq!(
                     authority.token(),
-                    Some(if peer_role == "utf8" {
+                    Some(if matches!(peer_role.as_str(), "utf8" | "full") {
                         FAKE_AUTHORITY
                     } else {
                         ""
                     })
                 );
-                if peer_role != "utf8" {
+                if !matches!(peer_role.as_str(), "utf8" | "full") {
                     refuse(&mut stream, &proof, request.request_id);
                     assert!(
                         read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none(),
@@ -177,6 +186,22 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
                     ServerResponse::Accepted,
                 );
                 request = receive(&mut stream, &proof, &mut next);
+                if matches!(operation, "plan" | "landed" | "restore") {
+                    assert!(matches!(
+                        request.request,
+                        ClientRequest::ChatCapacityInspect
+                    ));
+                    if peer_role == "utf8" {
+                        refuse(&mut stream, &proof, request.request_id);
+                        assert!(
+                            read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none(),
+                            "a refused agent's removal was prepared"
+                        );
+                        continue;
+                    }
+                    respond(&mut stream, &proof, request.request_id, capacity_fixture());
+                    request = receive(&mut stream, &proof, &mut next);
+                }
             } else {
                 assert!(!matches!(
                     request.request,
@@ -283,7 +308,7 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
             };
             if operation != "plan" {
                 operations += 1;
-                if peer_role == "utf8" && matches!(operation, "pin" | "unpin" | "remove") {
+                if peer_role == "utf8" && matches!(operation, "pin" | "unpin") {
                     // The fake actor can use its terminal controls, but cannot
                     // mutate Work. This proves framing/refusal, not a daemon grant.
                     refuse(&mut stream, &proof, request.request_id);
@@ -314,21 +339,18 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
             }
             assert!(read_frame::<ClientEnvelope>(&mut stream).unwrap().is_none());
         }
-        assert_eq!(reads, 1);
-        assert_eq!(authenticated, if peer_role == "user" { 0 } else { 6 });
-        assert_eq!(
-            operations,
-            if matches!(peer_role.as_str(), "non-unicode" | "empty") {
-                0
-            } else {
-                6
-            }
-        );
+        let (read, named, done) = match peer_role.as_str() {
+            "user" => (1, 0, 6),
+            "full" => (1, 7, 6),
+            "utf8" => (0, 8, 5),
+            _ => (0, 8, 0),
+        };
+        assert_eq!((reads, authenticated, operations), (read, named, done));
     });
     let id = TerminalId::new().to_string();
     let cwd = std::env::current_dir().unwrap();
     let cwd = cwd.to_str().unwrap();
-    let commands = [
+    let mut commands = vec![
         vec!["terminal", "spawn", "--cwd", cwd, "--", "/bin/true"],
         vec!["terminal", "write", &id, "fixture-input"],
         vec!["terminal", "close", &id],
@@ -336,9 +358,13 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
         vec!["work", "unpin", "fixture-branch"],
         vec!["work", "rm", "fixture-branch", "--yes"],
     ];
+    if !permits_work(&role) {
+        commands.push(vec!["work", "rm", "--landed", "--project", cwd, "--yes"]);
+        commands.push(vec!["work", "restore", "1-abc"]);
+    }
     for command in commands {
         let mut argv = vec!["cagents", "--json", "--no-start"];
-        let permitted = role == "user" || (role == "utf8" && command[0] == "terminal");
+        let permitted = permits_work(&role) || (role == "utf8" && command[0] == "terminal");
         argv.extend(command);
         assert_eq!(
             super::run_from(argv),
@@ -359,6 +385,87 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
             "Authority::Session(<redacted>)"
         }
     );
+}
+
+/// The saved Linear key opens to an agent on the daemon's word alone: one it
+/// refuses, whether by its authority or by its approvals, stays refused.
+#[test]
+fn only_the_daemon_says_an_agent_has_full_approvals() {
+    for (authenticates, permitted) in [(true, true), (true, false), (false, false)] {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        let server = thread::spawn(move || {
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let proof = HostSessionProof {
+                host_session_id: HostSessionId::new("fixture-host"),
+                boot_id: BootId::new("fixture-boot"),
+                host_incarnation: HostIncarnation::new("fixture-incarnation"),
+            };
+            let connect: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+            respond(
+                &mut peer,
+                &proof,
+                connect.request_id,
+                ServerResponse::Connected {
+                    proof: proof.clone(),
+                    resumed: Vec::new(),
+                },
+            );
+            let mut next = connect.request_id + 1;
+            let request = receive(&mut peer, &proof, &mut next);
+            let ClientRequest::Authenticate { authority } = &request.request else {
+                panic!("the caller must name itself first");
+            };
+            assert_eq!(authority.token(), Some(FAKE_AUTHORITY));
+            if authenticates {
+                respond(
+                    &mut peer,
+                    &proof,
+                    request.request_id,
+                    ServerResponse::Accepted,
+                );
+                let request = receive(&mut peer, &proof, &mut next);
+                assert!(matches!(
+                    request.request,
+                    ClientRequest::ChatCapacityInspect
+                ));
+                if permitted {
+                    respond(&mut peer, &proof, request.request_id, capacity_fixture());
+                } else {
+                    refuse(&mut peer, &proof, request.request_id);
+                }
+            } else {
+                refuse(&mut peer, &proof, request.request_id);
+            }
+            assert!(read_frame::<ClientEnvelope>(&mut peer).unwrap().is_none());
+        });
+        let client = ControlClient::from_stream(stream).unwrap();
+        assert_eq!(
+            has_full_approvals(client, Authority::session(FAKE_AUTHORITY.into())),
+            permitted
+        );
+        server.join().unwrap();
+    }
+}
+
+/// Whether the fake peer lets `role` change the Work board, as the daemon
+/// lets the person and an agent with Full approvals.
+fn permits_work(role: &str) -> bool {
+    matches!(role, "user" | "full")
+}
+
+fn capacity_fixture() -> ServerResponse {
+    ServerResponse::ChatCapacity {
+        capacity: cagents::terminal::ipc::ChatCapacity {
+            used: 0,
+            resident: 0,
+            spawning: 0,
+            limit: 1,
+            residents: Vec::new(),
+            omitted_residents: 0,
+        },
+        persistence_warning: None,
+    }
 }
 
 fn accept(listener: &UnixListener) -> UnixStream {

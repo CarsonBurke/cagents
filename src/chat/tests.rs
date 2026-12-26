@@ -76,6 +76,28 @@ fn a_better_user_prompt_replaces_an_automatic_conversation_placeholder() {
     assert_eq!(current, Some(OpeningTitle::Prompt("status?".into())));
 }
 
+#[test]
+fn a_goal_whose_words_were_lost_names_no_chat() {
+    use super::{Item, ItemContent, OpeningTitle, Role};
+
+    let asks = |text: &str| Item {
+        id: "fixture".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text: text.into(),
+            thinking: false,
+            phase: Default::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let mut current = None;
+    OpeningTitle::observe(&mut current, &asks(crate::agent::codex::LONG_GOAL));
+    assert_eq!(current, None);
+    OpeningTitle::observe(&mut current, &asks("Tidy the settings loader"));
+    assert_eq!(current, OpeningTitle::from_text("Tidy the settings loader"));
+}
+
 /// The prompt that carries a conversation on under another account reads as
 /// the line it opens with. What it says of ended commands is for the agent.
 #[test]
@@ -127,11 +149,16 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
             assert_eq!(summary, notice);
             assert!(body.starts_with(why));
             assert_eq!(super::OpeningTitle::from_text(&sent), None);
+            // With more after it, somebody else wrote some of it.
+            let more = format!("{sent}\n\nNow the tests.");
+            assert_eq!(internal_prompt(&item(&more)), None);
+            assert_eq!(super::OpeningTitle::from_text(&more), None);
         }
     }
     for other in [
         format!("Two\nlines\n\n{CONTINUE_ON_ACCOUNT}"),
         format!("What does this mean?\n\n> {CONTINUE_ON_ACCOUNT}"),
+        format!("What does this mean?\n\n{CONTINUE_ON_ACCOUNT}"),
         CONTINUE_ON_ACCOUNT.to_owned(),
     ] {
         assert_eq!(internal_prompt(&item(&other)), None, "{other:?}");
@@ -159,6 +186,102 @@ fn a_move_to_another_account_reads_as_the_line_it_opens_with() {
         Some(ItemContent::Delivery { summary, .. })
             if summary == super::CONTINUED_AFTER_CUT_NOTICE
     ));
+}
+
+/// The reader sees that cagents did it, when and how many times, and not the
+/// words meant for the agent.
+#[test]
+#[cfg(feature = "host")]
+fn going_on_after_a_cut_says_that_nobody_asked_for_it() {
+    use super::{
+        CARRY_ON, CUT_OFF_NOTICE, Item, ItemContent, Phase, Role, continue_after_cut,
+        internal_prompt, stop_explained_by,
+    };
+    for went_down in [false, true] {
+        let cut = crate::agent_execution::CutOff {
+            times: 2,
+            went_on_ms: None,
+            went_down,
+        };
+        let text = continue_after_cut("15:03 on 24 December", &cut);
+        assert!(text.contains(CARRY_ON));
+        assert_eq!(text.contains("went down"), went_down);
+        let more = format!("{text}\n\nNow the tests.");
+        assert_eq!(super::prompt_end(&more), Some(text.len()));
+        let asked = Item {
+            id: "prompt".into(),
+            role: Role::User,
+            content: ItemContent::Text {
+                text,
+                thinking: false,
+                phase: Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        };
+        let Some(ItemContent::Delivery { summary, .. }) = internal_prompt(&asked) else {
+            panic!("it reads as the person's own message");
+        };
+        assert_eq!(
+            summary,
+            "Carried on after being cut off. cagents did this by itself at 15:03 on 24 December (attempt 2 of 3)."
+        );
+        assert_eq!(stop_explained_by(&asked), Some(CUT_OFF_NOTICE));
+    }
+}
+
+/// The reader sees what they asked, as they asked it, and not what cagents
+/// told the agent about it.
+#[test]
+#[cfg(feature = "host")]
+fn a_prompt_given_again_reads_as_it_was_asked() {
+    use super::{
+        CONTINUE_AFTER_CUT, CONTINUE_ON_ACCOUNT, Item, ItemContent, Phase, Role, ask_again,
+        continue_after_cut, continue_on_account, internal_prompt, recognize_internal_prompt,
+    };
+    let item = |text: String| Item {
+        id: "prompt".into(),
+        role: Role::User,
+        content: ItemContent::Text {
+            text,
+            thinking: false,
+            phase: Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let cut = |went_down| {
+        let cut = crate::agent_execution::CutOff {
+            times: 1,
+            went_on_ms: None,
+            went_down,
+        };
+        continue_after_cut("15:03 on 24 December", &cut)
+    };
+    let moved = continue_on_account("Continued on Work", CONTINUE_ON_ACCOUNT, 2);
+    for notice in [cut(true), cut(false), moved, CONTINUE_AFTER_CUT.to_owned()] {
+        for prompt in ["Fix [Image 1].\n\nThen push.", "/review the branch"] {
+            let text = ask_again(prompt, &notice);
+            assert!(text.starts_with(prompt) && text.contains(&notice), "{text}");
+            assert_eq!(
+                super::OpeningTitle::from_text(&text),
+                super::OpeningTitle::from_text(prompt)
+            );
+            let mut asked = item(text);
+            assert!(recognize_internal_prompt(&mut asked));
+            assert_eq!(asked, item(prompt.into()));
+            assert!(!recognize_internal_prompt(&mut asked));
+        }
+        // Only files were sent.
+        let alone = ask_again("", &notice);
+        assert_eq!(super::prompt_end(&alone), Some(alone.len()));
+        assert!(matches!(
+            internal_prompt(&item(alone)),
+            Some(ItemContent::Delivery { .. })
+        ));
+    }
+    let quoted = format!("Why did it say {:?}?", ask_again("Go", &cut(true)));
+    assert_eq!(internal_prompt(&item(quoted)), None);
 }
 
 /// The prompt the daemon sends to carry on a turn an update stopped
@@ -217,9 +340,9 @@ fn only_the_prompt_cagents_sent_reads_as_its_note() {
 #[test]
 fn a_stop_is_explained_by_what_cagents_asked_next() {
     use super::{
-        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE, Item,
-        ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop, is_stopped_notice,
-        recognize_internal_prompt, stop_explained_by, stopped_notice,
+        CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CONTINUE_PAST_LIMIT, CUT_OFF_NOTICE,
+        CUT_SHORT_NOTICE, Item, ItemContent, Phase, Role, STOPPED_BY_UPDATE_NOTICE, explain_stop,
+        is_stopped_notice, recognize_internal_prompt, stop_explained_by, stopped_notice,
     };
     let asked = |role, text: &str| Item {
         id: "next".into(),
@@ -253,6 +376,8 @@ fn a_stop_is_explained_by_what_cagents_asked_next() {
     assert!(explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
     assert!(is_stopped_notice(&marker.content));
     assert!(!explain_stop(&mut marker, STOPPED_BY_UPDATE_NOTICE));
+    assert!(explain_stop(&mut marker, CUT_SHORT_NOTICE));
+    assert!(is_stopped_notice(&marker.content));
     let mut other = asked(Role::User, "Carry on");
     assert!(!explain_stop(&mut other, STOPPED_BY_UPDATE_NOTICE));
 }
@@ -1082,6 +1207,41 @@ fn antigravity_recovery_changes_only_the_selected_home() {
     assert!(!is_account_recovery(&source, &replacement));
 }
 
+/// A Codex chat that a person began by hand names no server, and on another
+/// account it can be given one of its own.
+#[test]
+#[cfg(any(feature = "host", feature = "ui"))]
+fn a_codex_chat_begun_by_hand_is_recovered_on_another_account_with_its_own_server() {
+    let provider = Provider::Codex;
+    let account = crate::account::Account::system(provider);
+    let mut source = fresh_session(
+        provider,
+        crate::model::TerminalId::new(),
+        "/work".into(),
+        &account,
+    )
+    .unwrap();
+    let thread = uuid::Uuid::new_v4().to_string();
+    source.launch.session_id = Some(thread.clone());
+    source.launch.recipe.arguments = vec!["resume".into(), thread];
+    let mut replacement = source.account_successor();
+    let account = crate::account::Account::linked(provider, uuid::Uuid::new_v4(), "/linked".into());
+    account.bind_home(&mut replacement.launch.recipe).unwrap();
+    assert!(is_account_recovery(&source, &replacement));
+    let allocator = crate::model::HostSessionProof {
+        host_session_id: "session".into(),
+        boot_id: "boot".into(),
+        host_incarnation: "incarnation".into(),
+    };
+    assert!(replacement.claim_owned_codex_listener_for_unserved_thread(
+        std::path::Path::new("/run/cagents"),
+        &allocator
+    ));
+    assert!(is_account_recovery(&source, &replacement));
+    replacement.launch.recipe.arguments.push("--search".into());
+    assert!(!is_account_recovery(&source, &replacement));
+}
+
 /// A conversation on the system login exports the home its sign-in
 /// does, and its probe reads: none unless cagents was started with one,
 /// so the CLI keeps one record of who the login is, in `~/.claude.json`.
@@ -1329,12 +1489,24 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Enabled);
-    // `--setting-sources ""` and `--bare` skip user/project/local layers.
+    // `--setting-sources ""` skips the user/project/local layers, also beside
+    // `--bare` or `--safe-mode`, which skip none themselves.
     assert_eq!(
         check(&recipe, &["--setting-sources", ""]),
         ClaudeSandbox::Disabled
     );
-    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    for switch in ["--bare", "--safe-mode"] {
+        assert_eq!(
+            check(&recipe, &[switch]),
+            ClaudeSandbox::Enabled,
+            "{switch}"
+        );
+        assert_eq!(
+            check(&recipe, &[switch, "--setting-sources", ""]),
+            ClaudeSandbox::Disabled,
+            "{switch}"
+        );
+    }
 
     // 2. Project layer (ancestor and cwd `.claude/settings.json`).
     std::fs::create_dir_all(parent.join(".claude")).unwrap();
@@ -1344,6 +1516,12 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    // Beside `--bare`, the project layer counts unless the sources leave it out.
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
+    assert_eq!(
+        check(&recipe, &["--bare", "--setting-sources", "user"]),
+        ClaudeSandbox::Enabled
+    );
     std::fs::create_dir_all(project.join(".claude")).unwrap();
     std::fs::write(
         project.join(".claude/settings.json"),
@@ -1364,6 +1542,7 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(check(&recipe, &[]), ClaudeSandbox::Disabled);
+    assert_eq!(check(&recipe, &["--bare"]), ClaudeSandbox::Disabled);
     std::fs::write(
         user_config.join("settings.local.json"),
         r#"{"sandbox":{"enabled":true}}"#,
@@ -1378,12 +1557,41 @@ fn claude_settings_sandbox_reads_all_four_layers_and_fails_closed() {
     )
     .unwrap();
     assert_eq!(
-        check(&recipe_at(child_of_home), &[]),
+        check(&recipe_at(child_of_home.clone()), &[]),
         ClaudeSandbox::Disabled
     );
     // Running directly in HOME does read HOME/.claude/settings.local.json.
     assert_eq!(check(&recipe_at(home.clone()), &[]), ClaudeSandbox::Enabled);
     std::fs::remove_file(user_config.join("settings.local.json")).unwrap();
+    // With a settings directory of its own, a session running directly in HOME
+    // reads HOME/.claude/settings.json as its project's; a descendant doesn't.
+    let with_own_settings = |cwd: std::path::PathBuf| {
+        let mut recipe = recipe_at(cwd);
+        recipe.unset_environment.remove("CLAUDE_CONFIG_DIR");
+        recipe.environment.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            directory.path().join("account").display().to_string(),
+        );
+        recipe
+    };
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":true}}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        check(&with_own_settings(home.clone()), &[]),
+        ClaudeSandbox::Enabled
+    );
+    assert_eq!(
+        check(&with_own_settings(child_of_home), &[]),
+        ClaudeSandbox::Disabled
+    );
+    std::fs::write(
+        user_config.join("settings.json"),
+        r#"{"sandbox":{"enabled":false}}"#,
+    )
+    .unwrap();
 
     // 4. CLI `--settings`: inline attribution JSON does not false-positive,
     // inline sandbox JSON enables, file path works, missing file fails closed.
@@ -1944,4 +2152,71 @@ fn codex_pane_allocation_preserves_external_endpoints_and_resume_identity() {
         .allocator
         .host_incarnation = "".into();
     assert!(!unrelated.owns_codex_listener());
+}
+
+#[test]
+fn only_a_goal_command_that_starts_nothing_leaves_codex_at_rest() {
+    for text in ["/goal", "/goal pause", " /GOAL  Clear "] {
+        assert!(super::rests_codex_goal(text), "{text}");
+    }
+    for text in [
+        "/goal resume",
+        "/goal pause it",
+        "/goals",
+        "/ goal",
+        "goal pause",
+    ] {
+        assert!(!super::rests_codex_goal(text), "{text}");
+    }
+}
+
+#[test]
+fn displayed_field_keys_prefer_unique_short_labels_and_fall_back_to_ids() {
+    let field = |id: &str, label: &str| Field {
+        id: id.into(),
+        label: label.into(),
+        description: String::new(),
+        choices: Vec::new(),
+        multiple: false,
+        secret: false,
+        initial: String::new(),
+        choices_only: false,
+    };
+    let request = Request {
+        kind: RequestKind::Question,
+        id: "req-1".into(),
+        title: "Questions".into(),
+        description: String::new(),
+        fields: vec![
+            field("Which style should it use?", "Style"),
+            field("engine", "Engine"),
+            field("Which header?", "Area"),
+            field("Which footer?", "Area"),
+            field("a=b", "Equation"),
+            field("mode", "Mode"),
+            field("Which mode?", "Mode"),
+            field("Need a value?", "bad=label"),
+            field("Need another?", "bad\nlabel"),
+        ],
+        actions: Vec::new(),
+        subject: None,
+    };
+    let keys: Vec<(&str, bool)> = request
+        .displayed_field_keys()
+        .map(|(_, key, used_label)| (key, used_label))
+        .collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("Style", true),
+            ("engine", false),
+            ("Which header?", false),
+            ("Which footer?", false),
+            ("Equation", true),
+            ("mode", false),
+            ("Which mode?", false),
+            ("Need a value?", false),
+            ("Need another?", false),
+        ]
+    );
 }

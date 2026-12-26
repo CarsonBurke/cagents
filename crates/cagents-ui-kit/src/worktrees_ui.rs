@@ -114,12 +114,12 @@ impl AgentState {
         }
     }
 
-    fn waits_on_user(self) -> bool {
+    pub const fn waits_on_user(self) -> bool {
         matches!(self, Self::Agent(standing) if standing.waits_on_user())
     }
 
     /// Where a session sorts: what needs the user, then what is running.
-    fn rank(self) -> u8 {
+    pub const fn rank(self) -> u8 {
         match self {
             Self::Agent(
                 Standing::Approval
@@ -232,12 +232,12 @@ fn sessions(agents: &[Agent]) -> Vec<Session> {
     let mut sorted: Vec<&Agent> = agents.iter().collect();
     sorted.sort_by_cached_key(|agent| agent_order(agent));
     let mut sessions: Vec<Session> = Vec::new();
-    let mut alike: HashMap<(ChannelId, &str), usize> = HashMap::new();
+    let mut alike: HashMap<(ChannelId, Option<Provider>, &str), usize> = HashMap::new();
     for agent in sorted {
         if let Some(channel) = agent.channel
             && !matches!(agent.state, AgentState::Setup(_))
         {
-            match alike.entry((channel.id, agent.title.as_str())) {
+            match alike.entry((channel.id, agent.provider, agent.title.as_str())) {
                 hash_map::Entry::Occupied(index) => {
                     sessions[*index.get()].panes += 1;
                     continue;
@@ -292,6 +292,11 @@ impl Menu {
         self.control_id("open")
     }
 
+    /// The control that opens this menu.
+    pub fn actions_id(self) -> widget::Id {
+        self.control_id("actions")
+    }
+
     /// One of this row's controls, by `role`, for focus to return to.
     fn control_id(self, role: &str) -> widget::Id {
         use std::hash::{Hash, Hasher};
@@ -326,6 +331,8 @@ pub enum Action {
         row: (ProjectId, WorktreeId),
         all: bool,
     },
+    /// A row has shown why its worktree wasn't created.
+    CreationReasonShown(crate::model::OperationId),
     /// A row has shown why its worktree is still there.
     DeletionReasonShown(WorktreeId),
 }
@@ -346,12 +353,17 @@ pub enum Effect {
     /// Hand the keyboard back to this control, which opened a popover just
     /// dismissed, as [`crate::ui_controls::return_focus`] does.
     ReturnFocus(widget::Id),
+    /// Put the keyboard in the menu just opened, whose container this is,
+    /// if a key opened it: see [`crate::ui_controls::enter_popover`].
+    EnterMenu(widget::Id),
     Layout(Layout),
     Sidebar(SidebarAction),
     FocusPane(CardId),
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     OpenCandidate(CandidateId),
+    /// The person can read on its row why this creation made no worktree.
+    CreationReasonShown(crate::model::OperationId),
     /// The person can read on its row why this worktree wasn't deleted.
     DeletionReasonShown(WorktreeId),
 }
@@ -408,6 +420,18 @@ impl Entry {
         }
         hasher.finish()
     }
+
+    /// The menu of this line's actions, if it has one.
+    fn menu(&self) -> Option<Menu> {
+        match *self {
+            Self::Project { id, .. } => Some(Menu::Project(id)),
+            Self::Folder { id, .. } => Some(Menu::Folder(id)),
+            Self::Worktree {
+                id, worktree_id, ..
+            } => Some(Menu::Worktree(id, worktree_id)),
+            Self::Operation { .. } | Self::Empty { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -441,7 +465,7 @@ pub struct State {
 
 impl State {
     /// The control `menu` returns the keyboard to when dismissed: the row
-    /// a right click opened it on, or the row's actions control.
+    /// a right click or key opened it on, or the row's actions control.
     fn menu_opener(&self, menu: Menu) -> widget::Id {
         menu.control_id(if self.menu_from_row && self.menu == Some(menu) {
             "open"
@@ -486,17 +510,44 @@ impl State {
     }
 
     /// Lists the rows again if the projects or the query changed since.
-    pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) {
+    ///
+    /// A menu closes with the row it opened from, and with it goes the
+    /// keyboard inside: this returns the control nearest that row, for the
+    /// keyboard to go to.
+    pub fn refresh(&mut self, revision: u64, projects: &[SidebarProject]) -> Option<widget::Id> {
         if self.listed.as_ref().is_some_and(|(listed, query, filter)| {
             *listed == revision && *query == self.filter.query() && *filter == self.pull_requests
         }) {
-            return;
+            return None;
         }
-        self.entries = list(projects, self.filter.query(), self.pull_requests);
+        let before = std::mem::replace(
+            &mut self.entries,
+            list(projects, self.filter.query(), self.pull_requests),
+        );
         self.listed = Some((revision, self.filter.query().to_owned(), self.pull_requests));
-        if self.menu.is_some_and(|menu| !self.lists(menu)) {
-            self.menu = None;
-        }
+        let gone = self.menu.filter(|menu| !self.lists(*menu))?;
+        self.menu = None;
+        self.beside(&before, gone)
+    }
+
+    /// The control nearest the row of `gone`, which is no longer listed as it
+    /// was in `before`: that of the next row of its project, else of the one
+    /// above, else of whatever is left below.
+    fn beside(&self, before: &[Entry], gone: Menu) -> Option<widget::Id> {
+        let at = before.iter().position(|entry| entry.menu() == Some(gone))?;
+        let (above, below) = (&before[..at], &before[at + 1..]);
+        below
+            .iter()
+            .take_while(|entry| !matches!(entry, Entry::Project { .. }))
+            .chain(above.iter().rev())
+            .chain(below)
+            .filter_map(Entry::menu)
+            .find(|menu| self.lists(*menu))
+            .map(|menu| match menu {
+                // A project's heading isn't pressed itself.
+                Menu::Project(_) => menu.control_id("actions"),
+                _ => menu.row_id(),
+            })
     }
 
     /// Renames the listed panes whose titles changed since they were
@@ -584,17 +635,7 @@ impl State {
         if menu == Menu::PullRequests {
             return true;
         }
-        self.entries.iter().any(|entry| match (entry, menu) {
-            (Entry::Project { id, .. }, Menu::Project(project))
-            | (Entry::Folder { id, .. }, Menu::Folder(project)) => *id == project,
-            (
-                Entry::Worktree {
-                    id, worktree_id, ..
-                },
-                Menu::Worktree(project, worktree),
-            ) => *id == project && *worktree_id == worktree,
-            _ => false,
-        })
+        self.entries.iter().any(|entry| entry.menu() == Some(menu))
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
@@ -618,7 +659,9 @@ impl State {
             Action::RowMenu(menu) => {
                 self.menu = Some(menu);
                 self.menu_from_row = true;
-                None
+                Some(Effect::EnterMenu(crate::ui_controls::popover_scope(
+                    &self.menu_opener(menu),
+                )))
             }
             // A dismissal queued behind another close moves nothing.
             Action::Dismiss(opener) => self.menu.take().map(|_| Effect::ReturnFocus(opener)),
@@ -629,6 +672,7 @@ impl State {
                 Some(Effect::Sidebar(action))
             }
             Action::FocusPane(card) => Some(Effect::FocusPane(card)),
+            Action::CreationReasonShown(creation) => Some(Effect::CreationReasonShown(creation)),
             Action::DeletionReasonShown(worktree) => Some(Effect::DeletionReasonShown(worktree)),
             Action::PullRequests(filter) => {
                 self.menu = None;
@@ -1045,6 +1089,7 @@ impl<'a> View<'a> {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("worktrees.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -1111,21 +1156,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Whether the list has a row for the folder `project` is known by.
-    fn lists_folder(&self, project: &SidebarProject) -> bool {
-        let folder = project.folder();
-        project
-            .worktrees
-            .iter()
-            .find(|worktree| worktree.path == folder)
-            .is_some_and(|row| {
-                self.state.entries.iter().any(|entry| {
-                    matches!(entry, Entry::Worktree { id, worktree_id, .. }
-                        if *id == project.id && *worktree_id == row.id)
-                })
-            })
-    }
-
     /// The project's name and path, how many worktrees it has and how many
     /// agents work in its checkouts, and its own actions.
     fn project_heading(&self, project: &'a SidebarProject, first: bool) -> Element<'a, Action> {
@@ -1136,14 +1166,17 @@ impl<'a> View<'a> {
             design::ROW_ICON_SIZE,
         ));
         let (mut working, mut waiting) = (0, 0);
-        for worktree in &project.worktrees {
-            for agent in self
-                .state
-                .agents
-                .get(&(project.id, worktree.id))
-                .into_iter()
-                .flatten()
-            {
+        let rows = project
+            .worktrees
+            .iter()
+            .map(|worktree| (project.id, worktree.id))
+            .chain(
+                project
+                    .folder_key()
+                    .map(|key| (key.project_id, key.worktree_id)),
+            );
+        for row in rows {
+            for agent in self.state.agents.get(&row).into_iter().flatten() {
                 match agent.state {
                     AgentState::Agent(Standing::Working | Standing::Stopping) => working += 1,
                     state if state.waits_on_user() => waiting += 1,
@@ -1156,17 +1189,11 @@ impl<'a> View<'a> {
             design::heading(project.name.as_str())
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            // The folder's own row, nearly always the first below, says it,
-            // unless a search or filter leaves it out.
-            if self.lists_folder(project) {
-                widget::Space::new().width(Length::Fill).into()
-            } else {
-                crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
-                    .edge(crate::ui_controls::FadeEdge::Start)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .width(Length::Fill)
-                    .into()
-            },
+            crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
+                .edge(crate::ui_controls::FadeEdge::Start)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .width(Length::Fill)
+                .into(),
         ];
         if project.kind == ProjectKind::Git {
             identity.push(
@@ -1190,6 +1217,11 @@ impl<'a> View<'a> {
             .clip(true)
             .into(),
         ];
+        let place = if project.kind == ProjectKind::Git {
+            "this project's worktrees"
+        } else {
+            "this project"
+        };
         if working > 0 {
             title.push(crate::interaction::tooltip(
                 widget::row::with_children(vec![
@@ -1198,16 +1230,21 @@ impl<'a> View<'a> {
                 ])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center),
-                format!("{working} working in this project's worktrees"),
+                format!("{working} working in {place}"),
             ));
         }
         if waiting > 0 {
+            let tip = if waiting == 1 {
+                format!("1 agent waiting for you in {place}")
+            } else {
+                format!("{waiting} agents waiting for you in {place}")
+            };
             title.push(crate::interaction::tooltip(
                 badge(
                     format!("{waiting} waiting"),
                     Tone::Themed(design::warning_color),
                 ),
-                "Agents waiting for you in this project's worktrees",
+                tip,
             ));
         }
         // Its pull requests open as a pane listing them, from which any can be
@@ -1280,7 +1317,7 @@ impl<'a> View<'a> {
         let open = self.state.menu == Some(menu);
         let anchor = icon_button(Icon::More, label)
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(self.gated(Action::Menu((!open).then_some(menu))));
         let content = (open && !self.modal_open).then(|| {
@@ -1383,6 +1420,29 @@ impl<'a> View<'a> {
         })
     }
 
+    /// Why something failed, as its row says it. Read in the focused pane it
+    /// reports `shown`, and the status bar stops saying it too. `key` tells
+    /// one reason from another.
+    fn reason(
+        &self,
+        said: impl Into<Element<'a, Action>>,
+        key: impl Clone + PartialEq + 'static,
+        shown: Action,
+    ) -> Element<'a, Action> {
+        let said: Element<'a, Action> = said.into();
+        // A dialog over the pane refuses the report. The sensor is made
+        // afresh each time the reason can be read again.
+        if self.focused && !self.modal_open {
+            iced::widget::sensor(said)
+                .key(key)
+                .delay(std::time::Duration::from_secs(1))
+                .on_show(move |_| shown.clone())
+                .into()
+        } else {
+            said
+        }
+    }
+
     /// A worktree being created, or whose creation stopped.
     fn operation(&self, operation: &'a WorktreeOperationRow) -> Element<'a, Action> {
         let failed = operation.phase == WorktreeOperationPhase::Failed;
@@ -1401,26 +1461,35 @@ impl<'a> View<'a> {
             .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
             .into()
         };
+        let id = operation.id;
+        let detail = design::caption(operation.detail.as_str())
+            .class(cosmic::theme::Text::Custom(if failed {
+                design::warning_text
+            } else {
+                design::muted_text
+            }))
+            .width(Length::Fill);
+        let detail = if failed {
+            self.reason(
+                detail,
+                (id, operation.detail.clone()),
+                Action::CreationReasonShown(id),
+            )
+        } else {
+            detail.into()
+        };
         let mut row = vec![
             glyph,
             widget::column::with_children(vec![
                 design::body(operation.label.as_str())
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
-                design::caption(operation.detail.as_str())
-                    .class(cosmic::theme::Text::Custom(if failed {
-                        design::warning_text
-                    } else {
-                        design::muted_text
-                    }))
-                    .width(Length::Fill)
-                    .into(),
+                detail,
             ])
             .spacing(space::XXS)
             .width(Length::Fill)
             .into(),
         ];
-        let id = operation.id;
         if failed && operation.reopenable {
             row.push(
                 crate::ui_controls::button::secondary("Edit…")
@@ -1522,12 +1591,7 @@ impl<'a> View<'a> {
             .on_press_maybe(self.sidebar(SidebarAction::ActivateRow(Activation::open(
                 Current::Project(project),
             ))));
-        let row = widget::mouse_area(button);
-        if self.modal_open {
-            row.into()
-        } else {
-            row.on_right_press(Action::RowMenu(menu)).into()
-        }
+        crate::interaction::row_menu(button, (!self.modal_open).then_some(Action::RowMenu(menu)))
     }
 
     /// A checkout: its name and the facts about it, then its path and the
@@ -1569,45 +1633,68 @@ impl<'a> View<'a> {
             .size(design::ROW_ICON_SIZE)
             .into()
         };
-        let mut title = vec![
-            glyph,
-            design::heading(worktree.label())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        ];
+        let mut marks: Vec<Element<'a, Action>> = Vec::new();
         let current = self.current == Some((project.id, worktree.id));
         if primary {
-            title.push(mark(Icon::Home, "Main checkout"));
+            marks.push(mark(Icon::Home, "Main checkout"));
         }
         if current {
-            title.push(crate::interaction::tooltip(
+            marks.push(crate::interaction::tooltip(
                 badge("Current", Tone::Themed(design::accent_color)),
                 "The worktree of the pane you were last in",
             ));
         }
         if worktree.detached {
-            title.push(mark(Icon::Info, "Detached HEAD"));
+            marks.push(mark(Icon::Info, "Detached HEAD"));
         }
         if worktree.locked {
-            title.push(mark(Icon::Lock, "Locked worktree"));
+            marks.push(mark(Icon::Lock, "Locked worktree"));
         }
-        title.push(match indicators.pull_request {
-            Some(pr) => crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-            None => widget::Space::new().width(Length::Fill).into(),
-        });
+        let branch: Element<'a, Action> = if marks.is_empty() {
+            crate::ui_controls::FadeText::heading(worktree.label()).into()
+        } else {
+            crate::ui_controls::trailing(
+                crate::ui_controls::FadeText::heading(worktree.label()),
+                widget::row::with_children(marks)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+                space::S,
+            )
+        };
+        let mut identity = vec![glyph, branch];
+        if let Some(pr) = indicators.pull_request {
+            identity.push(
+                crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        // Keep the worktree's facts and actions pinned at the trailing edge
+        // even when a long branch name fills a narrow pane.
+        let mut title = vec![
+            widget::container(
+                widget::row::with_children(identity)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+        ];
         title.extend(self.facts(worktree, &indicators));
         title.push(self.worktree_menu(project, worktree, primary));
 
-        let mut second = vec![
-            crate::ui_controls::fade_text(crate::ui_controls::display_path(&worktree.path))
-                .edge(crate::ui_controls::FadeEdge::Start)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-        ];
+        let mut second: Vec<Element<'a, Action>> = Vec::new();
+        if let Some(path) = worktree_path_label(project, worktree) {
+            second.push(
+                crate::ui_controls::fade_text(path)
+                    .edge(crate::ui_controls::FadeEdge::Start)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         if let Some(candidate) = self.state.candidates.get(&worktree.path) {
             second.push(self.candidate(candidate));
         }
@@ -1657,14 +1744,15 @@ impl<'a> View<'a> {
             }
             None => {}
         }
-        let mut details = vec![
-            widget::row::with_children(second)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-        ];
-        // The row says why. Read in the focused pane, the status bar stops
-        // saying it too.
+        let mut details: Vec<Element<'a, Action>> = Vec::new();
+        if !second.is_empty() {
+            details.push(
+                widget::row::with_children(second)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
+        }
         if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
             let said = design::caption(reason.to_string())
                 .class(cosmic::theme::Text::Custom(if *review {
@@ -1674,17 +1762,7 @@ impl<'a> View<'a> {
                 }))
                 .width(Length::Fill);
             let id = worktree.id;
-            // A dialog over the pane refuses the report. The sensor is made
-            // afresh each time the reason can be read again.
-            details.push(if self.focused && !self.modal_open {
-                iced::widget::sensor(said)
-                    .key((id, reason.clone()))
-                    .delay(std::time::Duration::from_secs(1))
-                    .on_show(move |_| Action::DeletionReasonShown(id))
-                    .into()
-            } else {
-                said.into()
-            });
+            details.push(self.reason(said, (id, reason.clone()), Action::DeletionReasonShown(id)));
         }
         // The panes get a line of their own, so a busy checkout's path keeps
         // its width instead of shrinking to its first characters.
@@ -1696,16 +1774,20 @@ impl<'a> View<'a> {
         if let Some(sessions) = self.sessions((project.id, worktree.id), worktree.label()) {
             details.push(sessions);
         }
-        let lines = widget::column::with_children(vec![
+        let mut rows = vec![
             widget::row::with_children(title)
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .into(),
-            widget::container(widget::column::with_children(details).spacing(space::XXS))
-                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
-                .into(),
-        ])
-        .spacing(space::XS);
+        ];
+        if !details.is_empty() {
+            rows.push(
+                widget::container(widget::column::with_children(details).spacing(space::XXS))
+                    .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
+                    .into(),
+            );
+        }
+        let lines = widget::column::with_children(rows).spacing(space::XS);
         let menu = Menu::Worktree(project.id, worktree.id);
         let selected = current || self.state.menu == Some(menu);
         // A worktree on its way out is not somewhere to go: opening it would
@@ -1726,12 +1808,8 @@ impl<'a> View<'a> {
             .padding([space::XS + space::XXS, ROW_INSET])
             .width(Length::Fill)
             .on_press_maybe(open.and_then(|open| self.sidebar(open)));
-        let row = widget::mouse_area(button);
-        if self.modal_open || deleting {
-            row.into()
-        } else {
-            row.on_right_press(Action::RowMenu(menu)).into()
-        }
+        let offers = !self.modal_open && !deleting;
+        crate::interaction::row_menu(button, offers.then_some(Action::RowMenu(menu)))
     }
 
     /// What is true of the checkout now: its changes, conflicts, how far it
@@ -1825,7 +1903,11 @@ impl<'a> View<'a> {
         .class(crate::ui_controls::control_style(false, None))
         .padding([space::XXS, space::XS])
         .on_press_maybe(self.gated(Action::OpenCandidate(candidate.id)));
-        crate::interaction::tooltip(button, format!("{state} candidate: {}", candidate.title))
+        crate::interaction::tooltip_described(
+            button,
+            format!("{state} candidate: {}", candidate.title),
+            state,
+        )
     }
 
     /// The sessions working in a checkout, the first few of them unless
@@ -1914,34 +1996,67 @@ impl<'a> View<'a> {
             AgentState::Agent(standing) => AttentionState::of_standing(standing),
             AgentState::Shell | AgentState::Setup(_) => None,
         };
-        let glyph: Element<'a, Action> = match (session.state, mark, session.provider) {
-            (AgentState::Setup(setup), ..) => setup.mark(),
-            (_, Some(AttentionState::Working), _) => {
-                crate::sidebar::attention_mark(AttentionState::Working, 12)
+        let mut content: Vec<Element<'a, Action>> = Vec::with_capacity(4);
+        match (session.state, mark, session.provider) {
+            (AgentState::Setup(setup), ..) => content.push(setup.mark()),
+            (_, Some(mark), Some(provider)) => {
+                let mark_size = if mark == AttentionState::Working {
+                    12
+                } else {
+                    design::COMPACT_ICON_SIZE
+                };
+                content.push(crate::sidebar::attention_mark(mark, mark_size));
+                content.push(
+                    widget::icon(crate::ui_controls::provider_icon(provider))
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                );
             }
-            (_, Some(mark), _) => crate::sidebar::attention_mark(mark, design::COMPACT_ICON_SIZE),
-            (_, None, Some(provider)) => widget::icon(crate::ui_controls::provider_icon(provider))
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-            (_, None, None) => widget::icon(Icon::Terminal.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .into(),
-        };
-        let mut description = format!("{}, {}", session.title, session.state.label());
+            (_, Some(mark), None) => {
+                let mark_size = if mark == AttentionState::Working {
+                    12
+                } else {
+                    design::COMPACT_ICON_SIZE
+                };
+                content.push(crate::sidebar::attention_mark(mark, mark_size));
+            }
+            (_, None, Some(provider)) => {
+                content.push(
+                    widget::icon(crate::ui_controls::provider_icon(provider))
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                );
+            }
+            (_, None, None) => {
+                content.push(
+                    widget::icon(Icon::Terminal.handle())
+                        .size(design::COMPACT_ICON_SIZE)
+                        .into(),
+                );
+            }
+        }
+        let mut description = session.title.clone();
+        if let Some(provider) = session.provider
+            && !session.title.eq_ignore_ascii_case(provider.label())
+        {
+            description.push_str(", ");
+            description.push_str(provider.label());
+        }
+        description.push_str(", ");
+        description.push_str(&session.state.label());
         if session.panes > 1 {
             description.push_str(&format!(", {} panes here", session.panes));
         }
-        let mut content = vec![
-            glyph,
-            // Every session is as wide as the others, so a long title fades
-            // at the same length as its neighbours'.
+        // Every session is as wide as the others, so a long title fades
+        // at the same length as its neighbours'.
+        content.push(
             crate::ui_controls::FadeText::caption(match session.state {
                 AgentState::Setup(setup) => setup.words(),
                 _ => session.title.as_str(),
             })
             .width(Length::Fill)
             .into(),
-        ];
+        );
         if session.panes > 1 {
             content.push(
                 design::caption(format!("×{}", session.panes))
@@ -1961,9 +2076,47 @@ impl<'a> View<'a> {
         .width(Length::Fill)
         .on_press_maybe(self.gated(Action::FocusPane(session.lead)));
         // As wide as the others, or as the pane when it is narrower.
-        widget::container(crate::interaction::tooltip(button, description))
-            .width(Length::Fill)
-            .max_width(SESSION_WIDTH)
+        widget::container(crate::interaction::tooltip_described(
+            button,
+            description,
+            "",
+        ))
+        .width(Length::Fill)
+        .max_width(SESSION_WIDTH)
+        .into()
+    }
+
+    /// The way to start a worktree from this checkout's branch, greyed with a
+    /// reason when `HEAD` is detached or unborn.
+    fn new_worktree_from_branch_item(
+        project: &'a SidebarProject,
+        worktree: &'a SidebarWorktree,
+    ) -> Element<'a, Action> {
+        let branch = worktree.branch.as_deref().filter(|_| !worktree.detached);
+        let title = "New worktree from this branch…";
+        let press = Action::Sidebar(SidebarAction::ProjectCommand {
+            project_id: project.id,
+            worktree_id: Some(worktree.id),
+            command: ProjectCommand::NewWorktreeFromBranch,
+        });
+        let (detail, name, action) = match branch {
+            None => {
+                let reason = "Detached HEAD has no branch";
+                (reason.to_owned(), format!("{title}. {reason}"), None)
+            }
+            Some(_) if worktree.unborn => {
+                let reason = "Commit something first";
+                (reason.to_owned(), format!("{title}. {reason}"), None)
+            }
+            Some(branch) => (
+                format!("Starting at {branch}"),
+                title.to_owned(),
+                Some(press.clone()),
+            ),
+        };
+        popover_item(Icon::WorktreeAdd.handle(), title, detail, press)
+            .name(name)
+            .on_press_maybe(action)
             .into()
     }
 
@@ -1981,17 +2134,21 @@ impl<'a> View<'a> {
         }
         let known = worktree.pull_request();
         let refusal = offer.refusal(self.device).filter(|_| known.is_none());
+        let detached = known.is_none() && (worktree.detached || worktree.branch.is_none());
         let title = if known.is_some() {
             "Open pull request"
         } else {
             "Create pull request…"
         };
-        let name = match &refusal {
-            Some(refusal) => format!("{title}. {refusal}"),
+        let blocked = refusal
+            .as_deref()
+            .or_else(|| detached.then_some("Detached HEAD has no branch"));
+        let name = match blocked {
+            Some(reason) => format!("{title}. {reason}"),
             None => title.to_owned(),
         };
-        let pressable = refusal.is_none() && worktree.branch.is_some() && !worktree.detached;
-        let detail = refusal.unwrap_or_else(|| {
+        let pressable = blocked.is_none();
+        let detail = blocked.map(str::to_owned).unwrap_or_else(|| {
             known.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number))
         });
         let press = Action::Sidebar(SidebarAction::ProjectCommand {
@@ -2018,7 +2175,7 @@ impl<'a> View<'a> {
         let deleting = worktree.deletion == Some(RowDeletion::Deleting);
         let anchor = icon_button(Icon::More, format!("{} actions", worktree.label()))
             .compact()
-            .id(menu.control_id("actions"))
+            .id(menu.actions_id())
             .selected(open)
             .on_press_maybe(
                 self.gated(Action::Menu((!open).then_some(menu)))
@@ -2083,18 +2240,7 @@ impl<'a> View<'a> {
                 .into(),
             );
             if git {
-                items.push(
-                    popover_item(
-                        Icon::WorktreeAdd.handle(),
-                        "New worktree from this branch…",
-                        branch.map_or("Detached HEAD has no branch".into(), |branch| {
-                            format!("Starting at {branch}")
-                        }),
-                        command(ProjectCommand::NewWorktreeFromBranch),
-                    )
-                    .on_press_maybe(branch.map(|_| command(ProjectCommand::NewWorktreeFromBranch)))
-                    .into(),
-                );
+                items.push(Self::new_worktree_from_branch_item(project, worktree));
                 items.extend(self.pull_request_item(project, worktree));
             }
             items.push(self.reveal_item(command(ProjectCommand::Reveal)));
@@ -2167,6 +2313,27 @@ fn worktree_count(project: &SidebarProject) -> String {
         1 => "1 worktree".to_owned(),
         count => format!("{count} worktrees"),
     }
+}
+
+/// The path caption shown on a worktree row, or `None` when the project
+/// heading's path and the worktree's own branch already tell the reader where
+/// it lives.
+fn worktree_path_label(project: &SidebarProject, worktree: &SidebarWorktree) -> Option<String> {
+    let folder = project.folder();
+    if worktree.path == folder {
+        return None;
+    }
+    if let Ok(relative) = worktree.path.strip_prefix(folder) {
+        if let Ok(rest) = relative.strip_prefix(".worktrees") {
+            let label = worktree.label();
+            let slug = label.replace('/', "-");
+            if rest == std::path::Path::new(label) || rest == std::path::Path::new(&slug) {
+                return None;
+            }
+        }
+        return Some(relative.display().to_string());
+    }
+    Some(crate::ui_controls::display_path(&worktree.path).into_owned())
 }
 
 #[cfg(test)]

@@ -372,14 +372,20 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
                         member = payload.getmember(prefix + shipped_path(product))
                         self.assertEqual(member.mode, 0o755)
                         self.assertEqual(payload.extractfile(member).read(), expected)
+            entry = "share/applications/dev.cagents.Cagents.desktop"
+            menu = b"\nExec=env CAGENTS_FROM_MENU=1 "
+            self.assertIn(menu + b"cagents ui\n",
+                          portable.extractfile(f"{name}-{version}/{entry}").read())
+            self.assertIn(menu + b"/usr/bin/cagents ui\n",
+                          debian.extractfile(f"./usr/{entry}").read())
             editor_entry = f"share/applications/{EDITOR_ID}.desktop"
             editor_icon = f"share/icons/hicolor/scalable/apps/{EDITOR_ID}.svg"
             if variant == "full":
                 self.assertEqual(debian.getmember("./usr/bin/ceditor").linkname,
                                  "../libexec/cagents/ceditor")
-                self.assertIn(b"Exec=ceditor %F\n", portable.extractfile(
+                self.assertIn(menu + b"ceditor %F\nTryExec=ceditor\n", portable.extractfile(
                     f"{name}-{version}/{editor_entry}").read())
-                self.assertIn(b"Exec=/usr/bin/ceditor %F\n", debian.extractfile(
+                self.assertIn(menu + b"/usr/bin/ceditor %F\nTryExec=/usr/bin/ceditor\n", debian.extractfile(
                     f"./usr/{editor_entry}").read())
                 expected_icon = (ROOT / f"packaging/{EDITOR_ID}.svg").read_bytes()
                 self.assertEqual(portable.extractfile(f"{name}-{version}/{editor_icon}").read(), expected_icon)
@@ -558,8 +564,10 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         deb = self.dist / f"cagents_{VERSION}_amd64.deb"
         with tarfile.open(deb) as debian:
             self.assertEqual(full["ceditor"], debian.extractfile("./usr/libexec/cagents/ceditor").read())
-            preinst = debian.extractfile("./DEBIAN/preinst").read().decode()
-            self.assertIn("other_package=cagents-browserless\n", preinst)
+            for phase, mode in (("preinst", "upgrade"), ("prerm", "remove")):
+                script = debian.extractfile(f"./DEBIAN/{phase}").read().decode()
+                self.assertIn(f"\nmode={mode}\npackage=cagents\n", script)
+                self.assertNotIn("@", script)
         for product in ("cagents", "cagentsd"):
             self.assertEqual(full[product], editor[product])
         report = (self.dist / f"cagents-{VERSION}-sizes.txt").read_text()

@@ -61,6 +61,11 @@ pub struct Opened {
 }
 
 impl State {
+    /// Whether `card` is on its way here, asked of the daemon.
+    pub(super) fn opening(&self, card: CardId) -> bool {
+        self.pending.contains_key(&card)
+    }
+
     pub(super) fn protects(&self, card: CardId) -> bool {
         self.pending.contains_key(&card) || self.opened.contains(&card)
     }

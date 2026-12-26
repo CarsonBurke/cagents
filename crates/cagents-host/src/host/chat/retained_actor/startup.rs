@@ -28,6 +28,21 @@ pub(in crate::host::chat) struct ClosedStartup {
 }
 
 impl Startup {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(in crate::host) fn for_test(
+        source: Session,
+        context: Arc<chat::protocol::ExecutionContext>,
+    ) -> Self {
+        Self {
+            requested: source.clone(),
+            source,
+            context,
+            local: false,
+            owned_codex: None,
+            failed_close: None,
+        }
+    }
+
     pub(in crate::host) fn working_directory(&self) -> &std::path::Path {
         &self.source.launch.recipe.working_directory
     }
@@ -166,6 +181,100 @@ pub(in crate::host) fn startups_settled_for_exit(state: &HostState) -> bool {
         .all(|pending| pending.local)
 }
 
+/// Ends a retained helper created by a refused start and removes its pending
+/// census row once teardown is proved. Shutdown-owned, killed, or already
+/// committed startups stay with their own custody paths.
+pub(in crate::host::chat) fn cleanup_refused_start(
+    host: &SharedHost,
+    source: &Session,
+    context: &Arc<chat::protocol::ExecutionContext>,
+) {
+    let shutting_down = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .shutting_down();
+    if shutting_down
+        || context.startup_cancel_requested()
+        || context.startup_needs_semantic_cleanup()
+    {
+        return;
+    }
+    match context.reconcile_cleanup() {
+        Ok(chat::protocol::LaunchOutcome::NoProvider) => {
+            forget_startup(host, source, context);
+        }
+        Ok(chat::protocol::LaunchOutcome::TeardownProved) => {
+            match clear_uninstalled_startup(host, context) {
+                Ok(true) => forget_startup(host, source, context),
+                Ok(false) if context.startup_census_source().is_none() => {
+                    forget_startup(host, source, context);
+                }
+                Ok(false) => {
+                    tracing::warn!(
+                        chat = %source.id,
+                        "Refused retained start proved teardown, but its pending row stayed on disk"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        chat = %source.id,
+                        %error,
+                        "Refused retained start proved teardown, but its pending row was not removed"
+                    );
+                }
+            }
+        }
+        Ok(chat::protocol::LaunchOutcome::Uncertain) => {
+            tracing::warn!(
+                chat = %source.id,
+                "Refused retained start could not confirm helper teardown; ownership remains retained"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                chat = %source.id,
+                %error,
+                "Refused retained start could not settle its helper; ownership remains retained"
+            );
+        }
+    }
+}
+
+/// Closes and retires an installed helper whose start was refused before host
+/// publication (outside daemon shutdown), then releases its startup record once
+/// reaped.
+pub(in crate::host::chat) fn retire_refused_installed_start(
+    host: &SharedHost,
+    handle: &Handle,
+    startup_source: &Session,
+    published_source: &Session,
+    context: &Arc<chat::protocol::ExecutionContext>,
+) {
+    if let Err(error) = handle.close() {
+        tracing::warn!(
+            chat = %startup_source.id,
+            %error,
+            "Refused installed start could not close its helper; ownership remains retained"
+        );
+        return;
+    }
+    if let Err(error) = publish_retirement(host, handle, published_source) {
+        tracing::warn!(
+            chat = %startup_source.id,
+            %error,
+            "Refused installed start closed its helper, but retirement was not published"
+        );
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !context.startup_reaped() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if context.startup_reaped() {
+        forget_startup(host, startup_source, context);
+    }
+}
+
 /// Runs outside the accept loop after the admitted readers have returned.
 /// Keep an installed actor on the semantic path across retries, including
 /// when its helper reaps before the last Registry write succeeds.
@@ -177,24 +286,60 @@ pub(in crate::host) fn settle_startups_for_exit(host: &SharedHost) {
             .values()
             .filter(|startup| !startup.local)
             .cloned()
-            .map(|startup| (startup, ExitStartup::Waiting))
+            .map(|startup| (startup, ExitStartup::Waiting, None::<String>))
             .collect::<Vec<_>>()
     };
     let mut wait = Duration::from_millis(25);
     while !pending.is_empty() {
-        pending.retain_mut(|(startup, phase)| {
+        host.lifecycle()
+            .set_shutdown_waiting(Some(describe_pending_startups(&pending)));
+        pending.retain_mut(|(startup, phase, last_error)| {
             match settle_startup_for_exit(host, startup, phase) {
-                Ok(settled) => !settled,
+                Ok(settled) => {
+                    *last_error = None;
+                    !settled
+                }
                 Err(error) => {
                     tracing::warn!(%error, "Retaining original native startup during daemon exit");
+                    *last_error = Some(error);
                     true
                 }
             }
         });
         if !pending.is_empty() {
+            host.lifecycle()
+                .set_shutdown_waiting(Some(describe_pending_startups(&pending)));
             thread::sleep(wait);
             wait = (wait * 2).min(Duration::from_secs(2));
         }
+    }
+    host.lifecycle().set_shutdown_waiting(None);
+}
+
+fn describe_pending_startups(pending: &[(Startup, ExitStartup, Option<String>)]) -> String {
+    const MAX_ERROR_BYTES: usize = 200;
+    let format_one = |(startup, _, error): &(Startup, ExitStartup, Option<String>)| {
+        let provider = startup.source.launch.provider.label();
+        let id = startup.source.id;
+        match error {
+            Some(error) => {
+                let end = error.floor_char_boundary(MAX_ERROR_BYTES);
+                let detail = &error[..end];
+                format!("pending {provider} helper {id} ({detail})")
+            }
+            None => format!("pending {provider} helper {id} to exit"),
+        }
+    };
+    match pending {
+        [single] => format_one(single),
+        [first, rest @ ..] => {
+            format!(
+                "{} pending helpers (e.g. {})",
+                rest.len() + 1,
+                format_one(first)
+            )
+        }
+        [] => "pending helpers".into(),
     }
 }
 
@@ -404,6 +549,95 @@ pub(in crate::host) fn release_ended_startups(
     Ok(())
 }
 
+/// Lets go of starts of `source`, or of its conversation, whose daemon ended
+/// before it installed their helper. The helper leaves with that daemon and
+/// has no retirement to give, so its pending census entry would hold the
+/// conversation until this computer restarts.
+///
+/// Promotion precedes any input, so an entry still pending never ran a turn.
+/// Its helper, its provider and everything in their process groups and
+/// sessions must be gone; while anything is left, or that cannot be read, the
+/// entry stays and the checks that follow refuse as before. This grants nothing
+/// and refuses nothing itself, so what it cannot read is left to those checks.
+pub(in crate::host::chat) fn forget_lost_startups(host: &SharedHost, source: &Session) {
+    if !chat::runtime::supports_retained_json_lines(source.launch.provider) {
+        return;
+    }
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down() {
+            return;
+        }
+        state.proof().clone()
+    };
+    let Ok(registry) = crate::host::agent_execution::registry(host) else {
+        return;
+    };
+    let mut after = None;
+    loop {
+        let page = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id));
+        let page = match page {
+            Ok(page) if page.is_empty() => return,
+            Ok(page) => page,
+            Err(error) => {
+                tracing::warn!(session = %source.id, %error, "Starts lost with an earlier daemon could not be read; they stay recorded");
+                return;
+            }
+        };
+        for ownership in page {
+            after = Some(ownership.actor());
+            let id = ownership.source().id;
+            if !ownership.is_pending()
+                || ownership.owner().boot != proof.boot_id
+                || !(id == source.id
+                    || same_conversation(&ownership.source().launch, &source.launch))
+            {
+                continue;
+            }
+            {
+                // A start this daemon knows of settles itself.
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if state.native_actor_startups.contains_key(&id)
+                    || state.chat_spawning.contains_key(&id)
+                    || state.chats.contains_key(&id)
+                {
+                    continue;
+                }
+            }
+            match Handle::inspect_abandoned_actor(ownership.owner(), &proof) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(actor = %ownership.actor(), %error, "Whether an uninstalled helper ended is unknown; its start stays recorded");
+                    continue;
+                }
+            }
+            // This keeps an entry that has a journal or a retirement.
+            if let Err(error) = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .forget_uninstalled_native_actor(
+                    &chat::runtime::ActorIdentity {
+                        instance: ownership.actor(),
+                        record: ownership.owner().clone(),
+                    },
+                    ownership.source(),
+                )
+            {
+                tracing::warn!(actor = %ownership.actor(), %error, "An uninstalled helper's start was not released");
+                continue;
+            }
+            // Its record would otherwise read as an owner to reconnect to.
+            if let Err(error) = chat::native_holder::retire_abandoned(ownership.owner()) {
+                tracing::warn!(actor = %ownership.actor(), %error, "An uninstalled helper's record was not retired");
+            }
+        }
+    }
+}
+
 /// Lets go of starts in the directories `within` names whose helper ended or
 /// was killed and that no agent, launch or pane names. A start that was to
 /// reopen a conversation is one once it fails: opening the conversation again
@@ -542,6 +776,26 @@ pub(in crate::host) fn reconcile_startup_cleanup(
     Ok(outcome)
 }
 
+/// Ends the helper of a start that failed before its installation, so that the
+/// conversation can be started again. One that isn't proved to have ended keeps
+/// its registration, for the next start or a close to settle. The daemon's exit
+/// settles its own.
+pub(in crate::host::chat) fn end_uninstalled_startup(
+    host: &SharedHost,
+    source: &Session,
+    context: &Arc<chat::protocol::ExecutionContext>,
+) {
+    if context.startup_cancel_requested() {
+        return;
+    }
+    match prove_startup_cleanup(host, context) {
+        Ok(_) => forget_startup(host, source, context),
+        Err(error) => {
+            tracing::warn!(chat = %source.id, %error, "The helper of a failed start was not released");
+        }
+    }
+}
+
 pub(super) fn installed_source_for_exit(
     host: &SharedHost,
     startup: &Startup,
@@ -559,7 +813,7 @@ pub(super) fn installed_source_for_exit(
             // A still-private helper can leave on EOF while we inspect it.
             return Ok(None);
         }
-        Err(error) => match Handle::inspect_retained_retirement(&identity.record, proof)? {
+        Err(error) => match inspect_or_retire_dead_discovery(&identity.record, proof)? {
             RetirementInspection::Verified(retired) if &retired.receipt().identity == identity => (
                 retired.receipt().source.clone(),
                 retired.receipt().previous_sources.clone(),

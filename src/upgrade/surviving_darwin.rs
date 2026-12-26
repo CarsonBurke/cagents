@@ -1,9 +1,9 @@
 use super::{
     LineageBirth, ScanError, SurvivingProcess, SurvivorEvidence, SurvivorLink, TerminalSession,
-    UnreadableProcess, process_error, settle,
+    UnreadableProcess, left_running::live_record, process_error, settle,
 };
 use crate::process::{inspect, table};
-use std::{collections::BTreeMap, ffi::OsStr, io, os::unix::ffi::OsStrExt, path::Path};
+use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 pub(super) fn scan(
     evidence: SurvivorEvidence<'_>,
@@ -161,6 +161,7 @@ fn read_invocation(record: &[u8], evidence: &SurvivorEvidence<'_>) -> Option<Inv
             && !evidence
                 .launched_in_another_terminal(arguments.environment.iter().map(Vec::as_slice)),
         marked,
+        // It is empty too for a process that wrote over its arguments.
         environment_visible: !arguments.environment.is_empty(),
     })
 }
@@ -205,17 +206,6 @@ fn observe(
     match invocation {
         Ok(invocation) => Ok(Some((after, invocation))),
         Err(error) => Err(ObservationError::Invocation(after, error)),
-    }
-}
-
-pub(super) fn live_record(pid: u32, uid: u32) -> Result<Option<table::Record>, String> {
-    match table::record(pid as libc::pid_t) {
-        Ok(record) if record.bsd.pbsi_uid == uid && record.bsd.pbsi_status != libc::SZOMB => {
-            Ok(Some(record))
-        }
-        Ok(_) => Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(process_error(error)),
     }
 }
 
@@ -267,7 +257,7 @@ fn owned_by_current_daemon<'a>(
 mod tests {
     use super::*;
     use crate::model::{BootId, LaunchRecipe, TerminalContinuity, TerminalId};
-    use std::process::Stdio;
+    use std::{io, process::Stdio};
 
     fn source() -> TerminalSession {
         let launch = LaunchRecipe::shell(std::env::current_dir().unwrap()).unwrap();
@@ -311,9 +301,38 @@ mod tests {
         }
     }
 
+    const RECOVERY_CAT_NAME: &str = "recovery-cat";
+
+    extern "C" fn hold_recovery_cat() {
+        let Some(program) = std::env::args_os().next() else {
+            return;
+        };
+        if Path::new(&program).file_name() != Some(OsStr::new(RECOVERY_CAT_NAME)) {
+            return;
+        }
+        use std::io::Read;
+        let mut buffer = [0_u8; 64];
+        loop {
+            match io::stdin().read(&mut buffer) {
+                Ok(0) => std::process::exit(0),
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => std::process::exit(0),
+            }
+        }
+    }
+
+    #[used]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    static RECOVERY_CAT_FIXTURE: extern "C" fn() = hold_recovery_cat;
+
     fn signed_cat(directory: &Path, restricted: bool) -> std::path::PathBuf {
-        let cat = directory.join("recovery-cat");
-        std::fs::copy("/bin/cat", &cat).unwrap();
+        std::hint::black_box(hold_recovery_cat as extern "C" fn());
+        // Copying an Apple platform arm64e binary like `/bin/cat` and ad-hoc
+        // re-signing it causes AMFI to SIGKILL it on Apple Silicon. Copy the
+        // arm64 test binary instead so ad-hoc and restricted signing run.
+        let cat = directory.join(RECOVERY_CAT_NAME);
+        std::fs::copy(std::env::current_exe().unwrap(), &cat).unwrap();
         let mut sign = std::process::Command::new("/usr/bin/codesign");
         sign.args(["--force", "--sign", "-"]);
         if restricted {
@@ -361,6 +380,18 @@ mod tests {
         record.extend_from_slice(evidence.markers[0].as_bytes());
         record.push(0);
         assert!(read_invocation(&record, &evidence).unwrap().marked);
+    }
+
+    #[test]
+    fn a_process_that_wrote_over_its_arguments_is_not_cleared() {
+        let evidence = SurvivorEvidence::new(&source());
+        let mut record = 2_i32.to_ne_bytes().to_vec();
+        record.extend_from_slice(b"/bin/node\0\0claude\0\0\0\0\0HOME=/h\0PATH=/bin\0");
+        assert!(
+            !read_invocation(&record, &evidence)
+                .unwrap()
+                .environment_visible
+        );
     }
 
     #[test]

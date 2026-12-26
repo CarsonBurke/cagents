@@ -29,6 +29,42 @@ pub fn readable(bytes: &[u8]) -> impl Iterator<Item = String> + '_ {
         .filter(|line| !matches!(line.trim(), "" | "remote:"))
 }
 
+/// `bytes` as printed, except that a line quoting a credential is as
+/// [`readable`] shows it, however long. Each line keeps its place and its end.
+/// `cut` says that the last one may be missing its end.
+pub(super) fn quoting_no_credential(bytes: &[u8], cut: bool) -> Vec<u8> {
+    let mut quoted = Vec::with_capacity(bytes.len());
+    for printed in bytes.split_inclusive(|byte| matches!(byte, b'\n' | b'\r')) {
+        let ended = printed.ends_with(b"\n") || printed.ends_with(b"\r");
+        let (line, end) = printed.split_at(printed.len() - usize::from(ended));
+        let cut = cut && !ended;
+        let text = String::from_utf8_lossy(line);
+        let plain = without_escapes(&text);
+        let shown = hiding_credentials(&plain, cut);
+        // An escape sequence, which isn't shown, can hold a link's address.
+        if shown == plain && hiding_credentials(&text, cut) == text {
+            quoted.extend_from_slice(line);
+        } else {
+            quoted.extend_from_slice(shown.as_bytes());
+        }
+        quoted.extend_from_slice(end);
+    }
+    quoted
+}
+
+/// [`without_credentials`], which knows a cut line by the mark at its end,
+/// for one that may be `cut` without a mark.
+fn hiding_credentials(line: &str, cut: bool) -> String {
+    if !cut {
+        return without_credentials(line);
+    }
+    let shown = without_credentials(&format!("{line}\u{2026}"));
+    match shown.strip_suffix('\u{2026}') {
+        Some(line) => line.to_owned(),
+        None => shown,
+    }
+}
+
 /// Whether Git printed `line` to say what it is doing, rather than why it
 /// stopped.
 pub(super) fn is_git_progress(line: &str) -> bool {
@@ -205,6 +241,58 @@ mod tests {
                 "fatal: unable to access 'https://[redacted]@example.invalid/a.git/'",
             ]
         );
+    }
+
+    #[test]
+    fn only_a_line_that_quotes_a_credential_is_changed() {
+        let kept = |bytes: &[u8]| {
+            assert_eq!(
+                quoting_no_credential(bytes, false),
+                bytes,
+                "{}",
+                String::from_utf8_lossy(bytes)
+            );
+        };
+        kept(b"");
+        kept(b"\x1b[31mlint\x1b[0m:\tsrc/main.rs\r\n\nWriting: 10%\rWriting: 100%\r\nno end");
+        kept(b"not text: \xff\xfe\nhttps://example.invalid");
+        for (printed, shown) in [
+            (
+                &b"a\xff\n\nx \xff https://me:pa\xffss@example.invalid/\r\nz\xff"[..],
+                "a\u{fffd}\n\nx \u{fffd} https://[redacted]@example.invalid/\r\nz\u{fffd}",
+            ),
+            (
+                &b"https://me:pa\x1b[0mss@example.invalid/a.git\n"[..],
+                "https://[redacted]@example.invalid/a.git\n",
+            ),
+            (
+                &b"\x1b]8;;https://me:pass@example.invalid\x1b\\link\x1b]8;;\x07\n"[..],
+                "link\n",
+            ),
+            (
+                &b"Authorization: opaque\rWriting: 100%\n"[..],
+                "Authorization: [redacted]\rWriting: 100%\n",
+            ),
+        ] {
+            let quoted = quoting_no_credential(printed, false);
+            assert_eq!(String::from_utf8_lossy(&quoted), shown);
+            assert_eq!(quoting_no_credential(&quoted, false), quoted);
+        }
+        // Output that stopped anywhere may end within an address.
+        for (printed, shown) in [
+            ("one\nto https://me:pas", "one\nto https://[redacted]"),
+            (
+                "one\nto https://example.invalid/a",
+                "one\nto https://example.invalid/a",
+            ),
+            (
+                "to https://example.invalid\n",
+                "to https://example.invalid\n",
+            ),
+        ] {
+            let quoted = quoting_no_credential(printed.as_bytes(), true);
+            assert_eq!(String::from_utf8(quoted).unwrap(), shown);
+        }
     }
 
     #[test]

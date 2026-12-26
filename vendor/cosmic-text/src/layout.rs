@@ -126,6 +126,20 @@ pub struct LayoutLine {
     pub decorations: Vec<DecorationSpan>,
 }
 
+impl LayoutLine {
+    /// A line with nothing on it, as tall as its buffer's lines.
+    pub(crate) const fn blank() -> Self {
+        Self {
+            w: 0.0,
+            max_ascent: 0.0,
+            max_descent: 0.0,
+            line_height_opt: None,
+            glyphs: Vec::new(),
+            decorations: Vec::new(),
+        }
+    }
+}
+
 /// Wrapping mode
 #[derive(Debug, Eq, PartialEq, Clone, Copy)]
 pub enum Wrap {

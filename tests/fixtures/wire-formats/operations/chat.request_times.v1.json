@@ -1,0 +1,23 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatRequestTimes"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatRequestTimesReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatRequestTimes": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatRequestTimesReply": {
+      "Newtype": "Str"
+    }
+  }
+}

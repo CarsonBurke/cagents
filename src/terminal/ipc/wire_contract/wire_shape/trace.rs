@@ -189,8 +189,25 @@ struct Tracer {
 }
 
 /// Strings that satisfy the validating types here, tried in order where a
-/// pass fails right after decoding a string.
-const STRINGS: &[&str] = &["", "#000000", "https://example.invalid/", "a", "0", "/"];
+/// pass fails right after decoding a string. The last ones are the JSON that
+/// some operations by name carry before their other fields.
+const STRINGS: &[&str] = &[
+    "",
+    "#000000",
+    "https://example.invalid/",
+    "a",
+    "0",
+    "/",
+    ACCOUNT_QUERY,
+    SUBMIT,
+    ACCEPTED,
+];
+/// A [`crate::account::info::Query`].
+const ACCOUNT_QUERY: &str = r#"{"provider":null,"account":null,"refresh":false}"#;
+/// A [`crate::agent_execution::Submit`].
+const SUBMIT: &str = r#"{"name":null,"destination":{"Existing":"00000000-0000-0000-0000-000000000001"},"prompt":"","idempotency_key":"key"}"#;
+/// A [`crate::agent_execution::Accepted`].
+const ACCEPTED: &str = r#"{"agent":{"name":null,"id":"00000000-0000-0000-0000-000000000001","origin":"User","spec":{"provider":"Codex","account":null,"target":{"repository":"/","directory":"/","placement":null},"surface":"Chat","model":null,"permission_mode":null,"reasoning_effort":null},"placement":{"Channel":"00000000-0000-0000-0000-000000000002"},"session":null,"console":null,"created_ms":0,"closed":false},"run":{"id":"00000000-0000-0000-0000-000000000003","agent":"00000000-0000-0000-0000-000000000001","state":"Accepted","revision":1,"accepted_ms":0,"started_ms":null,"finished_ms":null,"provider_key":null,"result":{"text":"","truncated":false,"usage":{"input_tokens":0,"output_tokens":0,"context_tokens":0,"context_limit":0,"cost_microusd":null,"cost_estimate":null,"compact_limit":null},"diagnostic":null}},"created":true}"#;
 
 impl Tracer {
     /// A pass failed: when a string was the last value decoded, the next pass
@@ -563,7 +580,12 @@ impl<'de> SeqAccess<'de> for Elements<'_> {
         };
         self.tracer.position = format!("{}#{}", self.base, self.next);
         self.next += 1;
-        seed.deserialize(Trace::new(self.tracer, slot)).map(Some)
+        let value = seed.deserialize(Trace::new(self.tracer, slot))?;
+        if matches!(slot, Shape::Unknown) {
+            *slot = Shape::Nothing;
+            self.tracer.progressed = true;
+        }
+        Ok(Some(value))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -996,6 +1018,31 @@ mod tests {
         #[serde(alias = "nested")]
         outer: Outer,
         next: Option<Box<Top>>,
+    }
+
+    /// A field that its reader takes from no byte, as one that messages of an
+    /// older protocol are without.
+    fn unsent<'de, D: de::Deserializer<'de>>(_: D) -> std::result::Result<u8, D::Error> {
+        Ok(0)
+    }
+
+    #[derive(Deserialize)]
+    #[allow(dead_code)]
+    struct Older {
+        first: bool,
+        #[serde(deserialize_with = "unsent")]
+        later: u8,
+        last: u16,
+    }
+
+    #[test]
+    fn a_field_its_reader_does_not_read_is_nothing() {
+        let shapes = Shapes::trace::<Older, bool>().unwrap();
+        let Some(Container::Struct(older)) = shapes.containers.get(type_name::<Older>()) else {
+            panic!("Older was not traced");
+        };
+        let shapes: Vec<_> = older.iter().map(|(_, shape)| shape.clone()).collect();
+        assert_eq!(shapes, [Shape::Bool, Shape::Nothing, Shape::U16]);
     }
 
     #[test]

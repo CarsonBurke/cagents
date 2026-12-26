@@ -206,6 +206,44 @@ class LedgerContractTests(unittest.TestCase):
         (self.root / CHECK.FIXTURES / "127.json").unlink()
         self.refuses("--base-ref", base, contains="snapshots are immutable")
 
+    def test_a_number_never_goes_back(self):
+        self.bump()
+        self.ok("--record")
+        base = self.base()
+        self.replace("src/terminal/ipc.rs", "u16 = 128", "u16 = 127")
+        self.refuses("--base-ref", base, contains="older than a recorded snapshot")
+        (self.root / CHECK.FIXTURES / "128.json").unlink()
+        self.refuses("--base-ref", base, contains="snapshots are immutable")
+        # A base that took the number without recording it.
+        self.replace("src/terminal/ipc.rs", "u16 = 127", "u16 = 128")
+        base = self.commit()
+        self.replace("src/terminal/ipc.rs", "u16 = 128", "u16 = 127")
+        self.refuses("--base-ref", base, contains="cannot move backwards")
+
+    def test_main_returns_from_a_withdrawn_number_and_never_takes_it_again(self):
+        withdrawn = max(CHECK.WITHDRAWN)
+        self.bump(withdrawn - 1)
+        self.ok("--record")
+        # The base took the number before the guard listed it.
+        self.replace("src/terminal/ipc.rs", f"u16 = {withdrawn - 1}", f"u16 = {withdrawn}")
+        record = f"{CHECK.FIXTURES}/{withdrawn}.json"
+        self.write(record, CHECK.encoded(CHECK.contract(lambda path: (self.root / path).read_text())))
+        base = self.base()
+        self.refuses("--base-ref", base, contains=f"Protocol {withdrawn} was withdrawn")
+
+        self.replace("src/terminal/ipc.rs", f"u16 = {withdrawn}", f"u16 = {withdrawn - 1}")
+        self.ok("--base-ref", base)
+        returned = self.commit()
+        # Only the withdrawn number may be left, and its record stays.
+        self.replace("src/terminal/ipc.rs", f"u16 = {withdrawn - 1}", "u16 = 127")
+        self.refuses("--base-ref", base, contains="older than a recorded snapshot")
+        self.replace("src/terminal/ipc.rs", "u16 = 127", f"u16 = {withdrawn - 1}")
+        (self.root / record).unlink()
+        self.refuses("--base-ref", returned, contains="snapshots are immutable")
+        self.git("checkout", "-q", "--", record)
+        self.replace("src/terminal/ipc.rs", f"u16 = {withdrawn - 1}", f"u16 = {withdrawn + 1}")
+        self.ok("--record", "--base-ref", returned)
+
     def test_unreadable_comparison_base_fails_explicitly(self):
         self.base()
         self.refuses("--base-ref", "f" * 40, contains="Cannot read trusted comparison base")

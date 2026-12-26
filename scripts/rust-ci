@@ -3,8 +3,9 @@
 
   scripts/rust-ci plan LANE --event workflow_run
   scripts/rust-ci plan LANE --event workflow_dispatch --lanes LANE,... --sha SHA
-        print `true` when LANE has to run, else `false`. A commit of main that
-        compiled needs every lane. A dispatch needs the lanes it names, and is
+        print `true` when LANE has to run, else `false`. A commit of main needs
+        every lane, and one that `Rust compile` found not to compile there is
+        refused with its verdict. A dispatch needs the lanes it names, and is
         refused unless it runs on a branch at exactly SHA
   scripts/rust-ci request NUMBER|BRANCH [--lanes LANE,...]
         start that dispatch, for the `ui` and `host` lanes unless --lanes says
@@ -13,7 +14,9 @@
         command's version of the workflow. A lane that already ran at that head,
         or is going to, is named and not started again. Requests for the
         branch's older heads that have not started are cancelled if this one
-        has all their lanes.
+        has all their lanes. Branches take turns on 12 of the account's 20
+        machines, so that main finds one; a lane that has to wait for that is
+        named with the number of jobs before it.
         Nothing that lands a pull request looks at a run, so read its verdict
   scripts/rust-ci hide-scripts LANE
         take the files under scripts/ that LANE is not known to use out of this
@@ -45,6 +48,9 @@
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
+  scripts/rust-ci retry-program PLAN PROGRAM...
+        what Cargo runs in place of each test program on a single retry: only
+        the failed tests in the harnesses PLAN names
   scripts/rust-ci verdict [--compile] LANE
         write verdict.json from what these steps left, and the same as the
         job's summary. Exits 0 whatever the verdict. With --compile, the steps
@@ -60,13 +66,16 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  to fail: run it again, and blame no change unless `stopped`
                  names the same test twice
   step           the step that decided it: null, `setup`, `build`, `tests`,
-                 `check`, `lint` when only warnings failed the lane, or `shipped`
-                 when only the check of the executable as it ships did
+                 `check`, `lint` when only warnings failed the lane, `shipped`
+                 when only the check of the executable as it ships did, or
+                 `compile` when the lane was not tested as `Rust compile` failed it
   diagnostics    [{level, message, path, line}] from the compiler
   failed_tests   [{target, test}]; `target` is Cargo's selection of the
-                 harness, or null when the log does not settle which it was
+                 harness, or null when that was stopped before its end
   failed_targets Cargo's selection of each harness that failed, including one
                  that crashed without naming a test
+  retried_tests  [{target, test}]: each test that failed on the first pass and
+                 passed when run once more on the same machine
   skipped_tests  [{test, says}]: each test that passed without checking what it is
                  for, by what it printed, as when a tool it needs is missing.
                  The lane still passes, but a run of main fails on one
@@ -75,20 +84,24 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  harness, and the tests that had run there for over a minute
   hidden_scripts what `hide-scripts` took away and a failed lane's log names
 
-Only the lanes in LANES run here, and on main nowhere else. The rest need the
-build host.
+Every test lane runs here, and on main nowhere else.
 """
 import argparse
 import json
 import os
 from pathlib import Path
+import random
 import re
 import resource
+import shlex
 import signal
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from urllib.parse import quote, urlencode
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = str(Path(__file__).resolve().parent)
@@ -100,21 +113,27 @@ import script_reads
 import warm_target
 
 # Every push to main runs them all; a request names some.
-LANES = ("cli", "editor", "ui", "host")
+LANES = lane_manifest.GITHUB_LANES
 REQUESTED_LANES = ("ui", "host")
 # The steps that judge a lane.
 RUST_STEPS = {"Build and lint", "Test"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
-# machine's memory together, one to a core.
-JOBS = {"ui": 3}
+# machine's memory together, one to a core. Three compilers in `ui` spill
+# >6 GiB into swap when root `cagents` and `cagents-ui` build together; two
+# cut swap by >60% and finish ~3.5 min faster on 16 GiB GitHub runners.
+JOBS = {"ui": 2, "host": 3}
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"
 REPOSITORY = "CarsonBurke/cagents"
 # How GitHub calls a run or job that no runner has taken up.
 WAITING = ("queued", "pending", "requested", "waiting")
+# Branches' jobs run in this many concurrency groups, one at a time in each. GitHub
+# runs 20 jobs of the account at once and gives a free machine to any that waits, so
+# without them the lanes of main would wait among all of those.
+PLACES = tuple(f"place-{number}" for number in range(1, 13))
 # The step that decides whether a lane has to run, and refuses a bad request.
 PLAN_STEP = "Decide whether the lane has to run"
 # The longest, in seconds, that GitHub gets to answer, and to list a run it has started.
@@ -127,9 +146,13 @@ HOST_HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
 # The test program that takes the most of a lane's time. It runs beside the
 # lane's others, as together they leave cores idle.
 LONGEST = {"ui": "cagents_ui", "host": "cagents_host"}
-# How many of its tests run at once where that is more than there are cores,
-# since most of their time goes to waiting for processes.
-LONGEST_THREADS = {"cagents_host": 8}
+# What it runs with. More of the daemon's tests at once than there are cores,
+# since most of their time goes to waiting for processes. The UI's tests change
+# and draw the whole window, which the application does on its main thread, so
+# each gets that thread's stack in place of the 2 MiB of any other: one that
+# overflows ends the program, and the tests after it never run.
+LONGEST_SETTINGS = {"cagents_host": {"RUST_TEST_THREADS": "8"},
+                    "cagents_ui": {"RUST_MIN_STACK": str(lane_manifest.WINDOW_STACK)}}
 # What makes Cargo start a test program through another.
 RUNNER = "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER"
 # What stands in a part's log for a test program the other part runs.
@@ -138,6 +161,18 @@ OTHER_PART = "rust-ci: runs in the other part of this lane"
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
+# At most this many failed tests in a lane are tried once more on the same machine.
+RETRY_LIMIT = 5
+# `rust-ci build` samples /proc/meminfo, logging each new low-memory watermark under
+# 1 GiB (stepped so slow pressure does not flood the log) and a summary line at the end.
+MEMINFO = Path("/proc/meminfo")
+MEMORY_POLL_SECONDS = 0.5
+LOW_MEMORY_KIB = 1024 * 1024
+LOW_MEMORY_STEP_KIB = 64 * 1024
+CRITICAL_MEMORY_KIB = 256 * 1024
+CRITICAL_MEMORY_STEP_KIB = 16 * 1024
+_STDOUT_LOCK = threading.Lock()
+_ACTIVE_CHILD_PID = None
 
 
 class Refused(Exception):
@@ -165,9 +200,34 @@ def dispatched_lanes(names, sha, environment):
     return lanes
 
 
+def uncompiled(lane, run):
+    """The verdict on LANE where main's `Rust compile` RUN found that it does not compile, else None.
+    The tests run beside warnings, so those are no reason, and a lane it left no answer for is built to see."""
+    if run["conclusion"] != "failure":
+        return None
+    github = warm_target.GitHub(REPOSITORY)
+    try:
+        [kept] = github.read(f"actions/runs/{run['id']}/artifacts?name=rust-compile-{lane}-{run['run_attempt']}")["artifacts"]
+        with tempfile.TemporaryDirectory() as scratch:
+            github.download(kept, packed := Path(scratch, "kept.zip"))
+            with zipfile.ZipFile(packed) as files:
+                found = json.loads(files.read("verdict.json"))
+        if (found["result"], found["step"]) != ("failed", "check"):
+            return None
+        return found | {"result": "none", "step": "compile", "diagnostics": []}
+    except (warm_target.Cold, zipfile.BadZipFile, subprocess.SubprocessError, OSError, ValueError, KeyError) as error:
+        print(f"rust-ci: building the lane to see whether it compiles: {error}", file=sys.stderr)
+        return None
+
+
 def needed(lane, event, names, sha, environment):
     """Whether the event calls for LANE."""
     if event == "workflow_run":
+        run = json.loads(Path(environment["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+        if found := uncompiled(lane, run):
+            # The job's log then ends with its verdict, as any other's does.
+            print(json.dumps(found), file=sys.stderr)
+            raise Refused(f"the {lane} lane does not compile at {run['head_sha']}, as {run['html_url']} says")
         return True
     if event == "workflow_dispatch":
         return lane in dispatched_lanes(names, sha, environment)
@@ -257,10 +317,23 @@ class Requests:
     def unstarted(self, branch, sha, lanes):
         """BRANCH's requests for a commit other than SHA that no runner has
         taken up, where LANES has all they ask for."""
-        return [run for run in self.runs(event="workflow_dispatch", status="queued", branch=branch)
-                if run["head_branch"] == branch and run["head_sha"] != sha
+        return [run for run in self.runs(event="workflow_dispatch", branch=branch)
+                if run["status"] in WAITING and run["head_branch"] == branch and run["head_sha"] != sha
                 and (jobs := self.jobs(run)) and set(jobs) <= set(lanes)
                 and all(job["status"] in WAITING for job in jobs.values())]
+
+    def places(self, leaving):
+        """How many jobs run or wait in each place, but for those of the runs LEAVING."""
+        ahead = dict.fromkeys(PLACES, 0)
+        for run in self.runs(event="workflow_dispatch"):
+            taken = re.findall(r'"(\w+)": "([\w-]+)"', run["display_title"])
+            if not taken or run["status"] == "completed" or any(run["id"] == old["id"] for old in leaving):
+                continue
+            jobs = {} if run["status"] in WAITING else self.jobs(run)
+            for lane, place in taken:
+                if place in ahead and (lane not in jobs or jobs[lane]["status"] != "completed"):
+                    ahead[place] += 1
+        return ahead
 
 
 def request(root, target, names):
@@ -295,10 +368,28 @@ def request(root, target, names):
     if not wanted:
         return
     chosen = ",".join(wanted)
-    shown = ask.github("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        ahead = ask.places(older)
+    except Unread as error:
+        print(f"taking any place, as GitHub does not say which are free: {error}", file=sys.stderr)
+        ahead = dict.fromkeys(PLACES, 0)
+    # Among equals any, so that two requests made at once seldom take the same.
+    places = dict(zip(wanted, sorted(random.sample(PLACES, len(PLACES)), key=ahead.get)))
+    start = ("workflow", "run", "rust.yml", "-R", REPOSITORY, "--ref", branch, "-f", f"lanes={chosen}", "-f", f"sha={sha}")
+    try:
+        shown = ask.github(*start, "-f", f"places={json.dumps(places)}")
+    except Unread as error:
+        if "Unexpected inputs" not in str(error):
+            raise
+        print(f"{branch} has the workflow from before branches took turns; merge main into it", file=sys.stderr)
+        shown, places = ask.github(*start), {}
     # gh may follow the address with advice.
     run = next((line for line in shown.splitlines() if line.startswith("https://")), None)
     print(f"{chosen} at {sha} ({branch}): {run or f'started; see gh run list -R {REPOSITORY} --commit {sha}'}", flush=True)
+    for lane, place in places.items():
+        if ahead[place]:
+            print(f"{lane} starts after {ahead[place]} other job{'s' if ahead[place] > 1 else ''}: "
+                  f"branches take turns on {len(PLACES)} machines, so that main finds one")
     for old in older:
         what = f"{old['html_url']}, this branch's request at {old['head_sha'][:12]}"
         try:
@@ -330,8 +421,10 @@ def shipped_command(root, lane):
     dev-dependencies turn on features in the packages it is made of, with the
     product's own identity, and with this workspace's code as a release has it."""
     package, executable = lane_manifest.PRODUCTS[lane]
+    features = lane_manifest.PRODUCT_FEATURES.get(lane, ())
+    selected = ["--features", ",".join(features)] if features else []
     return [str(root / "scripts/cargo-lane"), "--gate", "cargo", "check", "--locked", *RELEASE_CODE,
-            "--package", package, "--bin", executable]
+            "--package", package, *selected, "--bin", executable]
 
 
 def members(root):
@@ -367,17 +460,134 @@ def open_files():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
 
+def _write_stdout(data):
+    with _STDOUT_LOCK:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def read_meminfo(path=None):
+    """Returns (available_kib, swap_used_kib) from Linux /proc/meminfo, or None if unreadable."""
+    try:
+        text = Path(MEMINFO if path is None else path).read_text(errors="replace")
+    except OSError:
+        return None
+    fields = {}
+    for line in text.splitlines():
+        key, sep, rest = line.partition(":")
+        if not sep:
+            continue
+        parts = rest.split()
+        if not parts:
+            continue
+        try:
+            fields[key] = int(parts[0])
+        except ValueError:
+            continue
+    if "MemAvailable" in fields:
+        available = fields["MemAvailable"]
+    elif "MemFree" in fields:
+        available = fields["MemFree"] + fields.get("Buffers", 0) + fields.get("Cached", 0)
+    else:
+        return None
+    swap_used = max(0, fields["SwapTotal"] - fields["SwapFree"]) if "SwapTotal" in fields and "SwapFree" in fields else 0
+    return max(0, available), swap_used
+
+
+class MemoryWatch:
+    """Watches /proc/meminfo during `rust-ci build`, logging low-memory watermarks and a summary."""
+
+    def __init__(self, path=None, *, interval=MEMORY_POLL_SECONDS, low_kib=LOW_MEMORY_KIB,
+                 step_kib=LOW_MEMORY_STEP_KIB, critical_kib=CRITICAL_MEMORY_KIB,
+                 critical_step_kib=CRITICAL_MEMORY_STEP_KIB, write=None):
+        self.path = Path(MEMINFO if path is None else path)
+        self.interval = interval
+        self.low_kib = low_kib
+        self.step_kib = step_kib
+        self.critical_kib = critical_kib
+        self.critical_step_kib = critical_step_kib
+        self._write = write or _write_stdout
+        self.min_available_kib = None
+        self.max_swap_used_kib = 0
+        self._reported_low_kib = None
+        self._summary_printed = False
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def sample(self):
+        reading = read_meminfo(self.path)
+        if reading is None:
+            return
+        available, swap_used = reading
+        line = None
+        with self._lock:
+            if self.min_available_kib is None or available < self.min_available_kib:
+                self.min_available_kib = available
+            if swap_used > self.max_swap_used_kib:
+                self.max_swap_used_kib = swap_used
+            if available < self.low_kib:
+                step = self.critical_step_kib if available < self.critical_kib else self.step_kib
+                crossed_zero = (self._reported_low_kib is not None
+                                and available // 1024 == 0 and self._reported_low_kib // 1024 > 0)
+                if self._reported_low_kib is None or available <= self._reported_low_kib - step or crossed_zero:
+                    self._reported_low_kib = available
+                    line = f"rust-ci: memory low: {available // 1024} MiB available, {swap_used // 1024} MiB swap used\n"
+        if line is not None:
+            self._write(line.encode())
+
+    def format_summary(self):
+        min_available = self.min_available_kib
+        if min_available is None:
+            return None
+        return (f"rust-ci: memory: least available {min_available // 1024} MiB, "
+                f"most swap used {self.max_swap_used_kib // 1024} MiB\n")
+
+    def emit_summary(self):
+        with self._lock:
+            if self._summary_printed:
+                return
+            line = self.format_summary()
+            if line is None:
+                return
+            self._summary_printed = True
+        self._write(line.encode())
+
+    def _loop(self):
+        while not self._stop.wait(self.interval):
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self._thread = threading.Thread(target=self._loop, name="rust-ci-meminfo", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        self.sample()
+        self.emit_summary()
+
+
 def run(command, log, environment, answer=None):
     """Runs COMMAND, copying its output to LOG; returns its exit status, which
     it leaves beside LOG for the verdict. With ANSWER, that file gets what the
     command answers, and LOG, after what it holds, the rest."""
+    global _ACTIVE_CHILD_PID
+    open_files()
     with open(log, "ab" if answer else "wb") as copy, open(answer or os.devnull, "wb") as answered, subprocess.Popen(
             command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=answered if answer else subprocess.PIPE,
-            stderr=subprocess.PIPE if answer else subprocess.STDOUT, preexec_fn=open_files) as process:
-        for line in process.stderr if answer else process.stdout:
-            copy.write(line)
-            sys.stdout.buffer.write(line)
-            sys.stdout.buffer.flush()
+            stderr=subprocess.PIPE if answer else subprocess.STDOUT) as process:
+        _ACTIVE_CHILD_PID = process.pid
+        try:
+            for line in process.stderr if answer else process.stdout:
+                copy.write(line)
+                copy.flush()
+                _write_stdout(line)
+        finally:
+            _ACTIVE_CHILD_PID = None
     log.with_suffix(".exit").write_text(f"{process.returncode}\n")
     return process.returncode
 
@@ -394,18 +604,34 @@ def program(part, longest, command):
     os.execve(command[0], command, {name: value for name, value in os.environ.items() if name != RUNNER})
 
 
+def retry_program(plan_path, command):
+    """Becomes COMMAND for the single retry of failed tests, running only the
+    harnesses and exact test names listed in PLAN_PATH."""
+    plan = json.loads(Path(plan_path).read_text())
+    binary = Path(command[0]).name
+    tests = plan.get("binaries", {}).get(binary)
+    if not tests:
+        print(OTHER_PART, flush=True)
+        return 0
+    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(ignored, signal.SIG_DFL)
+    environment = {name: value for name, value in os.environ.items() if name != RUNNER}
+    environment.update(LONGEST_SETTINGS.get(binary.rpartition("-")[0], {}))
+    os.execve(command[0], [command[0], "--exact", "--show-output", *tests], environment)
+
+
 def run_in_two(command, out, environment, longest):
     """Runs COMMAND, a `cargo test`, twice at once: for the test program LONGEST,
     and for the others. Each has its own log and exit status, and the job's
     output has the others' once both have ended."""
     def part(name):
-        threads = {"RUST_TEST_THREADS": str(LONGEST_THREADS[longest])} if name == "longest" and longest in LONGEST_THREADS else {}
-        return {**environment, **threads, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
+        settings = LONGEST_SETTINGS.get(longest, {}) if name == "longest" else {}
+        return {**environment, **settings, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
+    open_files()
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(
-            command, cwd=ROOT, env=part("others"), stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT,
-            preexec_fn=open_files) as others:
+            command, cwd=ROOT, env=part("others"), stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT) as others:
         status = run(command, out / "test.log", part("longest"))
     log.with_suffix(".exit").write_text(f"{others.returncode}\n")
     sys.stdout.buffer.write(log.read_bytes())
@@ -421,12 +647,21 @@ def worst(statuses):
 
 
 DIAGNOSTIC = re.compile(r"^(error|warning)(?:\[\w+\])?: (.+)\n\s*--> ([^:\n]+):(\d+)", re.MULTILINE)
-# A harness ends with its failed tests' names, then its result.
-FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED", re.MULTILINE)
-# Cargo ends with every harness that failed, in the order they ran.
+# A harness ends with its failed tests' names and its result, and Cargo then names it. A test
+# that runs a harness of its own prints such names too, but another result follows those.
+FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED.*\n(?:(?!test result: ).*\n)*?"
+                      r"error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
+# Cargo ends with every harness that failed, also one that crashed.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
-# Cargo says this of a harness that ended other than by reporting failed tests.
-CRASHED = "process didn't exit successfully"
+# Every failed target Cargo reports, including single-target failures and crashes.
+ALL_FAILED_TARGETS = re.compile(r"^error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
+# Cargo prints this when a test harness terminated by signal rather than exiting normally.
+HARNESS_SIGNAL = re.compile(r"^  process didn't exit successfully: .* \(signal:", re.MULTILINE)
+# Unspanned compile or link errors that carry no `--> path:line` diagnostic.
+UNSPANNED_ERROR = re.compile(r"^error: (?:could not compile|linking with|aborting due to|failed to )", re.MULTILINE)
+# Cargo prints the exact compiled binary under target/debug/deps/ before running each harness.
+STARTED_BINARY = re.compile(r"^ {5}Running .*\((?:[^()\n]*/)?target/debug/deps/([^\s()]+)\)$", re.MULTILINE)
+RESULT_OK = re.compile(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", re.MULTILINE)
 # How Cargo ends when a compile or a test failed.
 CARGO_FAILED = 101
 # How cargo-lane ends when only the workspace's own warnings failed the lane.
@@ -471,13 +706,119 @@ def failures(log):
     """The failed tests, each with its harness, and the failed harnesses."""
     listed = TARGETS.findall(log)
     targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
-    blocks = [[name.strip() for name in block.splitlines()] for block in FAILURES.findall(log)]
-    # Cargo and the harnesses write to different streams, so only their order
-    # pairs them; a harness that crashed, or one whose test printed another
-    # harness's result, leaves the pairing unknown.
-    paired = len(targets) == len(blocks) and CRASHED not in log
-    owners = targets if paired else [None] * len(blocks)
-    return [{"target": owner, "test": test} for owner, block in zip(owners, blocks) for test in block], targets
+    return [{"target": target, "test": name.strip()} for names, target in FAILURES.findall(log) for name in names.splitlines()], targets
+
+
+def failed_by_binary(log):
+    """Failed tests paired with the exact compiled harness binary Cargo started for them."""
+    found = []
+    parts = STARTED_BINARY.split(log)
+    for binary, chunk in zip(parts[1::2], parts[2::2]):
+        for names, target in FAILURES.findall(chunk):
+            for raw in names.splitlines():
+                raw_name = raw.strip()
+                clean = raw_name.removesuffix(" - should panic").strip()
+                found.append({"binary": binary, "target": target, "test": clean, "raw_test": raw_name})
+    return found
+
+
+def retryable_failures(lane, out, status):
+    """The failed tests to retry once on the same machine, or [] when the lane must not be retried.
+    Refuses compile/link errors, workspace warnings, harness crashes, interrupted runs, or >RETRY_LIMIT failures."""
+    if status != CARGO_FAILED:
+        return []
+    parts = ["test", "test-others"] if lane in LONGEST else ["test"]
+    statuses = [ended(out, part) for part in parts]
+    if any(part_status not in (0, CARGO_FAILED) for part_status in statuses):
+        return []
+    entries = []
+    for part, part_status in zip(parts, statuses):
+        log = read(out / f"{part}.log")
+        if WARNED.search(log) or HARNESS_SIGNAL.search(log) or UNSPANNED_ERROR.search(log) or interrupted(log)[0]:
+            return []
+        if any(entry["level"] == "error" for entry in diagnostics(log)):
+            return []
+        part_tests, part_targets = failures(log)
+        part_entries = failed_by_binary(log)
+        if len(part_entries) != len(part_tests):
+            return []
+        named_targets = {entry["target"] for entry in part_entries}
+        reported_targets = set(part_targets) | set(ALL_FAILED_TARGETS.findall(log))
+        if reported_targets - named_targets:
+            return []
+        if part_status == CARGO_FAILED and not part_entries:
+            return []
+        if part_status == 0 and (part_entries or reported_targets):
+            return []
+        entries.extend(part_entries)
+    if not (1 <= len(entries) <= RETRY_LIMIT):
+        return []
+    for entry in entries:
+        name = entry["test"]
+        if not name or name.startswith("-") or any(ch.isspace() for ch in name):
+            return []
+    return entries
+
+
+def all_retried_passed(log, binaries):
+    """Whether every planned (binary, test) in BINARIES actually ran cleanly once and passed in LOG,
+    ignoring `--show-output` test stdout and verifying the closing `test result: ok.` summary."""
+    parts = STARTED_BINARY.split(log)
+    seen = {}
+    for binary, chunk in zip(parts[1::2], parts[2::2]):
+        if binary not in binaries:
+            continue
+        header = chunk.split("\nsuccesses:\n", 1)[0]
+        if header.strip() == OTHER_PART:
+            continue
+        expected = set(binaries[binary])
+        running = re.search(r"^running (\d+) tests?$", header, re.MULTILINE)
+        ended_rows = ENDED.findall(header)
+        results = RESULT_OK.findall(chunk)
+        if (not running or int(running[1]) != len(expected)
+                or any(result != "ok" for _, result in ended_rows)
+                or {test for test, _ in ended_rows} != expected
+                or not results):
+            return False
+        passed_count, failed_count, ignored_count, _ = map(int, results[-1])
+        if passed_count != len(expected) or failed_count != 0 or ignored_count != 0:
+            return False
+        seen[binary] = seen.get(binary, 0) + 1
+    return seen == {binary: 1 for binary in binaries}
+
+
+def run_retry(lane, command, out, environment, entries):
+    """Runs only the failed tests in ENTRIES once more under Cargo's exact feature graph."""
+    binaries = {}
+    for entry in entries:
+        bucket = binaries.setdefault(entry["binary"], [])
+        if entry["test"] not in bucket:
+            bucket.append(entry["test"])
+    plan_path = out / "retry-plan.json"
+    plan_path.write_text(json.dumps({"lane": lane, "binaries": binaries}, indent=2) + "\n")
+    names = ", ".join(entry["test"] for entry in entries)
+    print(f"rust-ci: retrying {len(entries)} failed test{'s' * (len(entries) != 1)} once: {names}", flush=True)
+    runner = shlex.join([sys.executable, "-I", "-B", str(ROOT / "scripts/rust-ci"), "retry-program", str(plan_path)])
+    retry_env = {**environment, RUNNER: runner}
+    status = run(command, out / "retry.log", retry_env)
+    retry_log = read(out / "retry.log")
+    passed = status == 0 and not WARNED.search(retry_log) and all_retried_passed(retry_log, binaries)
+    if not passed and status == 0:
+        status = CARGO_FAILED
+        (out / "retry.exit").write_text(f"{status}\n")
+    (out / "retried.json").write_text(json.dumps({
+        "passed": passed,
+        "tests": [{"target": entry["target"], "test": entry["raw_test"]} for entry in entries],
+    }, indent=2) + "\n")
+    return 0 if passed else status
+
+
+def merge_skips(*groups):
+    found = {}
+    for group in groups:
+        for entry in group:
+            found.setdefault(entry["test"], entry["says"])
+    return [{"test": test, "says": says} for test, says in found.items()]
 
 
 def skips(log):
@@ -552,7 +893,7 @@ def verdict(sha, lane, out):
     test_log = "\n".join(test_logs)
     build, statuses = ended(out, "build"), [ended(out, part) for part in parts]
     result, step = judge(build, worst(statuses), build_log, test_log)
-    # Cargo's closing list pairs only with the results in its own log.
+    # Each log ends with a closing list of its own.
     tests, targets = (sum(found, []) for found in zip(*map(failures, test_logs)))
     judged = [judge(build, status, build_log, log) for status, log in zip(statuses, test_logs)]
     unanswered = [(part, status, log) for part, status, log, found in zip(parts, statuses, test_logs, judged)
@@ -564,10 +905,50 @@ def verdict(sha, lane, out):
             result = "failed"
         elif ("failed", "lint") in judged:
             result, step = "failed", "lint"
+    retried_tests = []
+    skipped_tests = skips(test_log)
+    stopped_entries = [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]}
+                       for part, status, log in unanswered]
+    retry_log = read(out / "retry.log")
+    retry_status = ended(out, "retry")
+    retried_path = out / "retried.json"
+    if retried_path.is_file():
+        try:
+            retried = json.loads(retried_path.read_text())
+        except ValueError:
+            retried = None
+        if isinstance(retried, dict):
+            if retried.get("passed") is True and retry_status == 0 and not WARNED.search(retry_log):
+                result, step = "passed", None
+                tests, targets, stopped_entries = [], [], []
+                retried_tests = retried.get("tests") or []
+                # Judge retried tests for skipping by their passing second run, not failed pass-1 stdout.
+                retried_names = {entry["test"].removesuffix(" - should panic").strip()
+                                 for entry in retried_tests if isinstance(entry, dict) and entry.get("test")}
+                base_skips = [entry for entry in skipped_tests if entry["test"] not in retried_names]
+                skipped_tests = merge_skips(base_skips, skips(retry_log))
+            else:
+                skipped_tests = merge_skips(skipped_tests, skips(retry_log))
+                if retry_status == 1 and WARNED.search(retry_log):
+                    result, step = "failed", "lint"
+                else:
+                    result, step = "failed", "tests"
+                    retry_tests, retry_targets = failures(retry_log)
+                    retry_targets = list(dict.fromkeys([*retry_targets, *ALL_FAILED_TARGETS.findall(retry_log)]))
+                    if retry_tests or retry_targets:
+                        tests, targets = retry_tests, retry_targets
+                    elif retry_status != CARGO_FAILED:
+                        stopped_entries.append({"part": "retry", "says": stopped(retry_status, retry_log),
+                                                "running": interrupted(retry_log)[2]})
+    elif (out / "retry-plan.json").is_file():
+        # Retry started and was interrupted/timed out before writing retried.json.
+        result, step = "failed", "tests"
+        stopped_entries.append({"part": "retry", "says": stopped(retry_status, retry_log),
+                                "running": interrupted(retry_log)[2]})
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
-            "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
-            "stopped": [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]} for part, status, log in unanswered],
-            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+            "failed_tests": tests, "failed_targets": targets, "retried_tests": retried_tests,
+            "skipped_tests": skipped_tests, "stopped": stopped_entries,
+            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log + retry_log)
             if result == "failed" else []}
 
 
@@ -589,7 +970,8 @@ def compile_verdict(sha, lane, out):
     else:
         result = "passed"
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics("".join(logs.values())),
-            "failed_tests": [], "failed_targets": [], "skipped_tests": [], "stopped": [], "hidden_scripts": []}
+            "failed_tests": [], "failed_targets": [], "retried_tests": [], "skipped_tests": [], "stopped": [],
+            "hidden_scripts": []}
 
 
 def summary(found):
@@ -600,6 +982,8 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    lines += [f"- passed only on the second try: `{entry['test']}`" + (f" in `{entry['target']}`" if entry["target"] else "")
+              for entry in found.get("retried_tests", [])]
     for entry in found["stopped"]:
         lines += [f"- `{entry['part']}` {entry['says']}",
                   *(f"  - `{test}` had been running for over a minute" for test in entry["running"])]
@@ -631,9 +1015,14 @@ def main(arguments=None):
     command.add_argument("part", choices=("longest", "others"))
     command.add_argument("longest")
     command.add_argument("words", nargs=argparse.REMAINDER)
+    command = commands.add_parser("retry-program")
+    command.add_argument("plan")
+    command.add_argument("words", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
     if options.command == "program":
         return program(options.part, options.longest, options.words)
+    if options.command == "retry-program":
+        return retry_program(options.plan, options.words)
     try:
         if options.command == "request":
             request(ROOT, options.target, options.lanes)
@@ -661,11 +1050,40 @@ def main(arguments=None):
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
-            status = run(command, out / "build.log", environment)
-            if status or options.lane != "host":
-                return status
-            helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
-            return run(helper, out / "build.log", environment, answer=out / "host-helper")
+            open_files()
+            with MemoryWatch() as watch:
+                previous = signal.getsignal(signal.SIGTERM)
+
+                def on_sigterm(signum, _frame):
+                    # Lock-free fd-1 write so an abrupt runner shutdown still logs peak pressure.
+                    if not watch._summary_printed:
+                        line = watch.format_summary()
+                        if line is not None:
+                            watch._summary_printed = True
+                            try:
+                                os.write(1, line.encode())
+                            except OSError:
+                                pass
+                    if (child_pid := _ACTIVE_CHILD_PID) is not None:
+                        try:
+                            os.kill(child_pid, signal.SIGTERM)
+                        except OSError:
+                            pass
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                if previous != signal.SIG_IGN:
+                    signal.signal(signal.SIGTERM, on_sigterm)
+                try:
+                    status = run(command, out / "build.log", environment)
+                    if status or options.lane != "host":
+                        return status
+                    helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
+                              *lane_command(ROOT, "host")[2:]]
+                    return run(helper, out / "build.log", environment, answer=out / "host-helper")
+                finally:
+                    if previous != signal.SIG_IGN:
+                        signal.signal(signal.SIGTERM, previous)
         if options.command == "check":
             return run(lane_command(ROOT, options.lane, does=("check",)), out / "check.log", lane_environment(options.lane))
         if options.command == "shipped":
@@ -677,12 +1095,26 @@ def main(arguments=None):
                 if not os.access(helper, os.X_OK):
                     raise Refused(f"no daemon for the tests to start: {helper!r}")
             # A passing test that skipped what it is for says so only in its own output.
-            command = [*USER_SCOPE, *lane_command(ROOT, options.lane), "--", "--show-output"]
+            command = [*USER_SCOPE, *lane_command(ROOT, options.lane, "--in-order"), "--", "--show-output"]
             if options.lane in LONGEST:
-                return run_in_two(command, out, environment, LONGEST[options.lane])
-            return run(command, out / "test.log", environment)
+                status = run_in_two(command, out, environment, LONGEST[options.lane])
+            else:
+                status = run(command, out / "test.log", environment)
+            if entries := retryable_failures(options.lane, out, status):
+                return run_retry(options.lane, command, out, environment, entries)
+            return status
         found = (compile_verdict if options.compile else verdict)(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
+        if (not options.compile and found.get("result") == "passed"
+                and found.get("retried_tests") and not found.get("skipped_tests")):
+            (out / "retried-report.json").write_text(json.dumps({
+                "sha": found["sha"],
+                "lane": found["lane"],
+                "retried_tests": found["retried_tests"],
+            }, indent=2) + "\n")
+            if os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output_file:
+                    output_file.write("retried=true\n")
         # Only its artifact may have these: the job's log gets a part's output once it ends.
         for entry in found["stopped"]:
             print(f"The end of {entry['part']}.log:")

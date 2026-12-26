@@ -1,4 +1,3 @@
-use super::LIMIT_HELP;
 use crate::account::reference::AccountRef;
 use crate::usage::{Breakdown, MAX_DAYS};
 
@@ -17,6 +16,8 @@ pub struct UsageArgs {
     /// Count only cagents chats, not agents in terminals or what ran outside.
     #[arg(long)]
     pub cagents_only: bool,
-    #[arg(long, value_name = "N", help = LIMIT_HELP)]
+    /// Show at most this many groups and top chats, or 0 for all of them.
+    /// [default: 20 groups, 5 chats; with --json, all]
+    #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
 }

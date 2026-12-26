@@ -131,12 +131,29 @@ impl Drop for ThreadWriter {
     }
 }
 
-/// A Codex stand-in that records its arguments and stays running.
+const CODEX_ARGS_END: &str = "__END__";
+
+/// Read a fake `bin/codex` receipt only once its trailing sentinel line is
+/// present so the shell script needs no external `mv` fork (on macOS, a
+/// `NOTE_FORK` marks `Tracker::lost_coverage = true` and blocks proved cleanup).
+fn read_codex_arguments(path: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.pop()? != CODEX_ARGS_END {
+        return None;
+    }
+    Some(lines.into_iter().map(str::to_owned).collect())
+}
+
+/// A Codex stand-in that records its arguments and stays running without
+/// forking a child process before `exec`.
 fn install_codex(root: &Path) {
     let program = root.join("bin/codex");
     std::fs::write(
         &program,
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"$HOME/../codex-arguments.partial\"\nmv \"$HOME/../codex-arguments.partial\" \"$HOME/../codex-arguments\"\nexec /bin/sleep 60\n",
+        format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" '{CODEX_ARGS_END}' > \"$HOME/../codex-arguments\"\nexec /bin/sleep 60\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -197,7 +214,8 @@ fn serve_until(
             "initialize" => json!({"userAgent":"codex/0.166.0","codexHome":home}),
             "thread/resume" => json!({"thread":thread,"model":"fixture-model"}),
             // The adapter reads Codex's effective configuration for where it compacts.
-            "config/read" => json!({"config":{}}),
+            "config/read" => json!({"config":{},"layers":[]}),
+            "thread/goal/get" => json!({"goal":null}),
             "model/list" | "skills/list" => json!({"data":[]}),
             "thread/queue/list"
             | "thread/backgroundTerminals/list"
@@ -293,14 +311,14 @@ fn starts_on_its_own_listener(by_hand: bool) {
         thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             let arguments = loop {
-                if let Ok(arguments) = std::fs::read_to_string(root.join("codex-arguments")) {
+                if let Some(arguments) = read_codex_arguments(&root.join("codex-arguments")) {
                     break arguments;
                 }
                 assert!(Instant::now() < deadline, "no Codex server was launched");
                 thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(
-                arguments.lines().collect::<Vec<_>>(),
+                arguments,
                 [
                     "app-server",
                     "--listen",
@@ -414,17 +432,18 @@ fn resume_paired_fixture(mode: PairedResume) {
     let program = root.join("bin/codex");
     std::fs::write(
         &program,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
 case "$1" in
     app-server) receipt="$HOME/../codex-server" ;;
     resume|--remote) receipt="$HOME/../codex-view" ;;
     *) exit 1 ;;
 esac
-printf '%s\n' "$@" > "$receipt.partial"
-mv "$receipt.partial" "$receipt"
+printf '%s\n' "$@" '{CODEX_ARGS_END}' > "$receipt"
 exec /bin/sleep 60
-"#,
+"#
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -520,9 +539,9 @@ exec /bin/sleep 60
         thread::spawn(move || {
             let arguments =
                 crate::test_timing::wait_for("the resumed Codex server to start", || {
-                    std::fs::read_to_string(server_root.join("codex-server")).ok()
+                    read_codex_arguments(&server_root.join("codex-server"))
                 });
-            let arguments: Vec<_> = arguments.lines().collect();
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
             let ["app-server", "--listen", address] = arguments.as_slice() else {
                 panic!("unexpected server arguments {arguments:?}");
             };
@@ -686,19 +705,22 @@ exec /bin/sleep 60
         .unwrap();
     assert_eq!(current, persisted);
     let arguments = crate::test_timing::wait_for("the paired CLI to record its arguments", || {
-        std::fs::read_to_string(root.join("codex-view")).ok()
+        read_codex_arguments(&root.join("codex-view"))
     });
     // The CLI joins the thread in the mode it is in, whatever the launch
     // recorded: Codex refuses permission options on another server's thread.
     assert_eq!(
-        arguments.lines().collect::<Vec<_>>(),
+        arguments,
         current
             .launch
             .terminal_recipe_with_permission_mode(None)
             .unwrap()
             .arguments,
     );
-    assert!(!arguments.contains("dangerously"), "{arguments}");
+    assert!(
+        !arguments.iter().any(|arg| arg.contains("dangerously")),
+        "{arguments:?}"
+    );
     let Reply::Resumed(again) = request(Operation::Resume(saved.id.to_string())).unwrap() else {
         panic!("expected already running");
     };
@@ -1005,7 +1027,7 @@ fn long_stale_shared_endpoint_waits_for_writer(name: &str, missing_row: bool) {
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let arguments = loop {
-            if let Ok(arguments) = std::fs::read_to_string(server_root.join("codex-arguments")) {
+            if let Some(arguments) = read_codex_arguments(&server_root.join("codex-arguments")) {
                 break arguments;
             }
             assert!(
@@ -1014,12 +1036,7 @@ fn long_stale_shared_endpoint_waits_for_writer(name: &str, missing_row: bool) {
             );
             thread::sleep(Duration::from_millis(10));
         };
-        let socket = arguments
-            .lines()
-            .last()
-            .unwrap()
-            .strip_prefix("unix://")
-            .unwrap();
+        let socket = arguments.last().unwrap().strip_prefix("unix://").unwrap();
         serve(
             crate::descriptor::bind(socket).unwrap(),
             server_home,
@@ -1596,13 +1613,59 @@ fn a_reopened_codex_thread_with_uninspectable_writer_evidence_refuses_retryably(
 
 #[test]
 fn reconnect_restarts_only_the_exact_managed_codex_chat() {
-    use crate::agent_execution::{Destination, HostedSession, Origin};
-
     const NAME: &str =
         "host::chat::unserved_resume_tests::reconnect_restarts_only_the_exact_managed_codex_chat";
     if isolated(NAME).is_some() {
         return;
     }
+    reconnect_managed_codex(Reconnected::Window);
+}
+
+#[test]
+fn a_resume_reconnects_a_managed_codex_chat_with_the_patience_of_any_other() {
+    const NAME: &str = "host::chat::unserved_resume_tests::a_resume_reconnects_a_managed_codex_chat_with_the_patience_of_any_other";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    reconnect_managed_codex(Reconnected::Resume);
+}
+
+/// An agent whose daemon was killed under it goes on without anybody opening
+/// its pane.
+#[test]
+fn a_prompt_reconnects_a_managed_codex_chat_as_its_pane_would() {
+    const NAME: &str = "host::chat::unserved_resume_tests::a_prompt_reconnects_a_managed_codex_chat_as_its_pane_would";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    reconnect_managed_codex(Reconnected::Prompt);
+}
+
+/// The update counts on this shorter wait for each of its conversations.
+#[test]
+fn an_update_reconnects_a_managed_codex_chat_within_its_allowance() {
+    const NAME: &str = "host::chat::unserved_resume_tests::an_update_reconnects_a_managed_codex_chat_within_its_allowance";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    reconnect_managed_codex(Reconnected::Update);
+}
+
+/// Who has a managed Codex chat reopened after its daemon died.
+#[derive(Clone, Copy)]
+enum Reconnected {
+    Window,
+    Resume,
+    Prompt,
+    Update,
+}
+
+fn reconnect_managed_codex(by: Reconnected) {
+    use crate::{
+        agent_execution::{Destination, HostedSession, Origin},
+        upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
+    };
+
     let (host, mut request, path) = fixture();
     let root = path.parent().unwrap();
     install_codex(root);
@@ -1643,7 +1706,6 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
                 crate::chat::Intent::RestoreExisting,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()
@@ -1750,7 +1812,37 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
             );
         })
     };
-    let recovered = resolve(&source).unwrap();
+    let expected = match by {
+        Reconnected::Window | Reconnected::Resume | Reconnected::Prompt => OPENING_SAVED,
+        Reconnected::Update => CODEX_RECONNECT_CONFIRMATION,
+    };
+    codex_reconnect::CONFIRMING.set(Some(Box::new(move |patience: Duration| {
+        assert_eq!(patience, expected);
+        patience
+    })));
+    let recovered = match by {
+        Reconnected::Window => resolve(&source).unwrap(),
+        Reconnected::Resume => {
+            assert!(
+                codex_reconnect::restore_under_start_gate(&host, &source, registry.clone(), agent)
+                    .unwrap()
+            );
+            resolve_upgrade(&host, &source).unwrap()
+        }
+        Reconnected::Prompt => {
+            super::super::agent_execution::reopen_for_prompt(&host, &source).unwrap()
+        }
+        Reconnected::Update => {
+            assert!(
+                codex_reconnect::restore(&host, &source, CODEX_RECONNECT_CONFIRMATION).unwrap()
+            );
+            resolve_upgrade(&host, &source).unwrap()
+        }
+    };
+    assert!(
+        codex_reconnect::CONFIRMING.take().is_none(),
+        "the reconnect never waited for its provider"
+    );
     resumed(&received);
     assert_eq!(recovered.id, source.id);
     assert_eq!(recovered.launch, source.launch);
@@ -1773,5 +1865,241 @@ fn reconnect_restarts_only_the_exact_managed_codex_chat() {
     .unwrap();
     assert_eq!(started(attached), recovered);
     process(&host, 1, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
+    server.join().unwrap();
+}
+
+/// A run finished under a daemon that is gone. Its transcript opens without a
+/// provider, and somebody's answer from there resumes the thread under the
+/// agent that ran it.
+#[test]
+fn a_finished_codex_run_is_answered_after_a_restart() {
+    const NAME: &str =
+        "host::chat::unserved_resume_tests::a_finished_codex_run_is_answered_after_a_restart";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    answer_a_finished_codex_run(chat::NativeContinuity::ReconnectOnly);
+}
+
+/// One whose provider could have outlived its daemon ended all the same, and
+/// another version of Codex takes its thread up.
+#[test]
+fn a_finished_durable_codex_run_is_answered_after_a_restart() {
+    const NAME: &str = "host::chat::unserved_resume_tests::a_finished_durable_codex_run_is_answered_after_a_restart";
+    if isolated(NAME).is_some() {
+        return;
+    }
+    answer_a_finished_codex_run(chat::NativeContinuity::Durable {
+        provider_version: "0.172.0".into(),
+    });
+}
+
+fn answer_a_finished_codex_run(continuity: chat::NativeContinuity) {
+    use crate::{
+        agent_execution::{Destination, HostedSession, State, Update},
+        automations::{Definition, Schedule, SchedulePattern, SessionMode, Trigger, When},
+    };
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_codex(root);
+    let _lease = daemon_lease(&host);
+    let (proof, listeners) = {
+        let state = host.lock().unwrap();
+        (state.proof().clone(), state.codex_listeners.get())
+    };
+    let mut source = reopened(root);
+    source.launch.session_id = None;
+    source.launch.recipe.arguments = vec!["--remote".into(), "unix://".into()];
+    // A real launch names its home, where the transcript is looked up.
+    source
+        .launch
+        .recipe
+        .environment
+        .insert("HOME".into(), root.join("home").to_str().unwrap().into());
+    let mut former = proof.clone();
+    former.host_incarnation = crate::model::HostIncarnation::new("former-daemon");
+    source.proof = Some(former.clone());
+    assert!(listeners.claim(&mut source, &former));
+    source.launch.session_id = Some(thread_id().into());
+    source.native_continuity = continuity;
+
+    let Destination::New(mut spec) = request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Codex;
+    let registry = super::super::agent_execution::registry(&host).unwrap();
+    let agent = {
+        let identity = crate::host::automations::target::Identity::capture(
+            &std::fs::File::open(root.join("project")).unwrap(),
+        )
+        .unwrap();
+        let mut store = registry.lock().unwrap();
+        let automation = store
+            .create_automation(
+                Definition {
+                    name: "Finished Codex fixture".into(),
+                    prompt: "Look for one bug".into(),
+                    agent: spec,
+                    when: When::Schedule(Schedule {
+                        pattern: SchedulePattern::Daily { hour: 3, minute: 0 },
+                        timezone: "UTC".into(),
+                    }),
+                    builtin: None,
+                    visibility: None,
+                    session_mode: SessionMode::Fresh,
+                    reuse_minutes: None,
+                    account_chosen: false,
+                    precheck: None,
+                    command: None,
+                },
+                1,
+                identity,
+            )
+            .unwrap();
+        let accepted = store
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                Trigger::Manual {
+                    request: uuid::Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                2,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert!(store.claim_agent_dispatch(&accepted, 2).unwrap());
+        let ran = HostedSession::Chat(source.clone());
+        store
+            .bind_agent(accepted.agent.id, None, ran.clone())
+            .unwrap();
+        assert!(
+            store
+                .publish_automation_dispatch(accepted.agent.id, accepted.run.id)
+                .unwrap()
+                .is_some()
+        );
+        let mut run = accepted.run;
+        for update in [
+            Update::Started {
+                provider_key: "codex-turn".into(),
+            },
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+        ] {
+            run = store
+                .update_agent_run(run.id, run.revision, update, 3)
+                .unwrap();
+        }
+        assert!(store.stop_agent_process(&ran, 4).unwrap());
+        accepted.agent.id
+    };
+    let saved = root.join("home/.codex/sessions/2026/12/10");
+    std::fs::create_dir_all(&saved).unwrap();
+    let thread = thread_id();
+    let records = [
+        json!({"type":"session_meta","payload":{"id":thread}}),
+        json!({"type":"response_item","payload":{
+            "type":"message","role":"assistant",
+            "content":[{"type":"output_text","text":"One bug, in the export"}]
+        }}),
+    ];
+    std::fs::write(
+        saved.join(format!("rollout-2026-12-10T00-00-00-{thread}.jsonl")),
+        records.map(|record| record.to_string()).join("\n") + "\n",
+    )
+    .unwrap();
+
+    const WINDOW: ClientId = 90;
+    host.lock().unwrap().register_client(WINDOW);
+    let reader = upgrade_resolution::resolve(&host, WINDOW, &source).unwrap();
+    assert_eq!(reader.proof.as_ref(), Some(&proof));
+    let reads = || {
+        let state = host.lock().unwrap();
+        state.chats[&source.id].handle().is_read_only_history()
+    };
+    let ended = || registry.lock().unwrap().agent_process_ended(agent).unwrap();
+    let start = |session: &Session| {
+        process(
+            &host,
+            WINDOW,
+            ClientRequest::ChatStart {
+                session: session.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+    };
+    assert!(reads() && ended());
+    let mut other = reader.clone();
+    other.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+    start(&other).expect_err("another conversation is not this run's");
+    let project = root.join("project");
+    let away = root.join("project-away");
+    std::fs::rename(&project, &away).unwrap();
+    let refused = start(&reader).expect_err("its folder is gone");
+    assert!(refused.message.contains("project"), "{refused:?}");
+    std::fs::rename(&away, &project).unwrap();
+    assert!(!root.join("codex-arguments").exists());
+    assert!(reads() && ended(), "the refused start left the transcript");
+
+    let (methods, received) = mpsc::channel();
+    let server = {
+        let root = root.to_owned();
+        let socket = source.owned_codex_listener.as_ref().unwrap().socket.clone();
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !root.join("codex-arguments").exists() {
+                assert!(Instant::now() < deadline, "no Codex server was launched");
+                thread::sleep(Duration::from_millis(10));
+            }
+            serve(
+                crate::descriptor::bind(&socket).unwrap(),
+                root.join("home/.codex"),
+                methods,
+            );
+        })
+    };
+    let _wire = super::retained_admission_tests::HostClientWire::start_native(&host, &proof);
+    let answering = crate::chat::client::ClientHandle::connect(
+        crate::device::registry().primary(),
+        reader.clone(),
+        crate::chat::Intent::Start,
+        None,
+        false,
+        |_| {},
+    )
+    .unwrap_or_else(|failure| panic!("the finished run was not resumed: {}", failure.message));
+    resumed(&received);
+    assert!(!reads() && !ended());
+    let Some(HostedSession::Chat(running)) = registry.lock().unwrap().agent(agent).unwrap().session
+    else {
+        panic!("the agent lost its conversation");
+    };
+    assert_eq!(running.id, source.id);
+    assert_eq!(running.launch, source.launch);
+    assert_eq!(running.proof.as_ref(), Some(&proof));
+    start(&reader).expect_err("the run already goes on");
+    drop(answering);
+    process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatAttach { session: running },
+    )
+    .expect("the window that read the run follows it");
+    process(
+        &host,
+        WINDOW,
+        ClientRequest::ChatClose { chat_id: source.id },
+    )
+    .unwrap();
     server.join().unwrap();
 }

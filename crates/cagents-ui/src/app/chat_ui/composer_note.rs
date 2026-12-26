@@ -46,13 +46,46 @@ pub(super) struct Notes {
 /// which the conversation may have. It lasts until the conversation shows the
 /// message, or the draft no longer holds it.
 #[derive(Debug)]
-struct MaybeSent {
+pub(super) struct MaybeSent {
     /// Lines the message may consist of: its first, where the draft is known
     /// to begin with it, or else every line put back. None where only its
     /// attachments were.
     lines: Vec<String>,
-    /// The draft it was last found in.
-    revision: u64,
+    /// Whether attachments of the draft may be the message, or part of it.
+    files: bool,
+    /// The live composer revision it was last found in, if verified there.
+    revision: Option<u64>,
+}
+
+impl MaybeSent {
+    /// A mark for attachments alone, such as files carried from a marked draft
+    /// onto an edited recalled prompt.
+    pub(super) fn files_only() -> Self {
+        Self {
+            lines: Vec::new(),
+            files: true,
+            revision: None,
+        }
+    }
+
+    /// Whether attachments of the draft may be the message, or part of it.
+    pub(super) fn has_files(&self) -> bool {
+        self.files
+    }
+
+    /// Whether `text` or `attachments` still hold the message this marks.
+    pub(super) fn holds(&self, text: &str, attachments: &[Attachment]) -> bool {
+        (self.files && !attachments.is_empty())
+            || self.lines.iter().any(|line| {
+                text.match_indices(line.as_str())
+                    .any(|(at, _)| stands_alone(text, at, line))
+            })
+    }
+
+    /// What moves as [`Self::holds`] may, along with its draft.
+    pub(super) fn mark(&self) -> (usize, bool, Option<u64>) {
+        (self.lines.len(), self.files, self.revision)
+    }
 }
 
 /// The draft a refusal answers.
@@ -99,6 +132,10 @@ pub(super) enum Standing {
     /// changed under it. The message stays for the reader to send again,
     /// which ends it, as taking the draft away does.
     SendAgain,
+    /// An attachment for the draft couldn't be saved while these others were
+    /// loading. Writing on doesn't bring it, nor do they; one started since
+    /// that lands ends it, as do a send and Dismiss.
+    Unattached(Vec<draft_input::InputId>),
     /// What this new chat starts with in place of the person's choices for
     /// new chats. Picking the agent, model or permissions for it ends what
     /// that settles, as does the choice being offered again.
@@ -120,7 +157,7 @@ impl Standing {
     /// together.
     fn rank(&self) -> u8 {
         match self {
-            Self::Unshared | Self::Held(_) | Self::SendAgain => 0,
+            Self::Unshared | Self::Held(_) | Self::SendAgain | Self::Unattached(_) => 0,
             Self::Replaced(_) => Self::REPLACED_RANK,
             Self::Unlisted { .. } => 2,
         }
@@ -339,10 +376,17 @@ impl Runtime {
             _ => {}
         }
         // What is written once that message is gone was never sent.
-        if !self.may_have_arrived() {
+        if !self.draft_may_have_arrived() {
             self.composer_notes.sent = None;
-        } else if let Some(sent) = &mut self.composer_notes.sent {
-            sent.revision = self.revision;
+        } else if self.history.draft().is_none()
+            && let Some(sent) = &mut self.composer_notes.sent
+        {
+            sent.revision = Some(self.revision);
+        }
+        for waiting in self.history.set_aside_mut() {
+            waiting
+                .mark
+                .take_if(|sent| !sent.holds(&waiting.prompt.text, &waiting.prompt.attachments));
         }
     }
 
@@ -387,37 +431,131 @@ impl Runtime {
         notes.dismissed.retain(|dismissed| dismissed != state);
     }
 
-    /// Says that the draft just put back here may have been sent already:
-    /// what it begins with where it `leads`, or else some part of it.
-    pub(super) fn note_may_have_arrived(&mut self, leads: bool) {
-        let text = self.unsent_text();
-        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-        let lines = lines
-            .take(if leads { 1 } else { usize::MAX })
-            .map(str::to_owned)
-            .collect();
-        self.composer_notes.sent = Some(MaybeSent {
-            lines,
-            revision: self.revision,
+    /// Attachment `landed` is in the draft. Started after another couldn't be
+    /// saved, it is the person's answer to that.
+    pub(super) fn end_unattached(&mut self, landed: draft_input::InputId) {
+        self.composer_notes.standing.retain(|(state, _)| {
+            !matches!(state, Standing::Unattached(loading) if !loading.contains(&landed))
         });
     }
 
-    /// Whether the draft still holds a message that may have been sent
-    /// already. Looking through sent prompts sets the draft aside, with that.
-    pub(super) fn may_have_arrived(&self) -> bool {
+    /// Says that the draft just put back here may have been sent already:
+    /// what it begins with where it `leads`, or else some part of it.
+    pub(super) fn note_may_have_arrived(&mut self, leads: bool) {
+        self.composer_notes.sent = None;
+        let text = self.unsent_text();
+        let files = !self.unsent_attachments().is_empty();
+        self.note_returned_may_have_arrived(&text, files, leads);
+    }
+
+    /// The same of `text`, just put back ahead of what the draft held, and of
+    /// the `files` that came with it. What was already in doubt stays so.
+    pub(super) fn note_returned_may_have_arrived(&mut self, text: &str, files: bool, leads: bool) {
+        let held = self.draft_may_have_arrived();
+        let held = self.composer_notes.sent.take().filter(|_| held);
+        let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+        let mut lines: Vec<String> = lines
+            .take(if leads { 1 } else { usize::MAX })
+            .map(str::to_owned)
+            .collect();
+        let mut files = lines.is_empty() || (files && !leads);
+        if let Some(held) = held {
+            lines.extend(held.lines);
+            files |= held.files;
+        }
+        self.composer_notes.sent = Some(MaybeSent {
+            lines,
+            files,
+            revision: self.history.draft().is_none().then_some(self.revision),
+        });
+    }
+
+    /// Whether the live composer currently holds attachments that may have been
+    /// sent already.
+    pub(super) fn live_maybe_sent_files(&self) -> bool {
+        !self.attachments.is_empty()
+            && self
+                .composer_notes
+                .sent
+                .as_ref()
+                .is_some_and(MaybeSent::has_files)
+    }
+
+    /// Takes the current draft's maybe-sent mark when its text or files still
+    /// hold that message, clearing its cached revision so it can wait aside.
+    pub(super) fn take_live_maybe_sent(&mut self) -> Option<MaybeSent> {
+        let holds = self.draft_may_have_arrived();
+        let mut sent = self.composer_notes.sent.take().filter(|_| holds)?;
+        sent.revision = None;
+        Some(sent)
+    }
+
+    /// Gives the live draft `sent`, without caching the current revision so an
+    /// edit about to run on it is still checked against it.
+    pub(super) fn adopt_maybe_sent(&mut self, mut sent: MaybeSent) {
+        sent.revision = None;
+        self.composer_notes.sent = Some(sent);
+    }
+
+    /// Sets the live draft's maybe-sent mark to `sent` after restoring it into
+    /// the composer at the current revision.
+    pub(super) fn restore_maybe_sent(&mut self, sent: Option<MaybeSent>) {
+        self.composer_notes.sent = sent.map(|mut sent| {
+            sent.revision = Some(self.revision);
+            sent
+        });
+    }
+
+    /// Merges a set-aside draft's maybe-sent mark ahead of what the current
+    /// draft already holds in doubt.
+    pub(super) fn merge_maybe_sent(&mut self, sent: Option<MaybeSent>) {
+        let Some(mut returned) = sent else {
+            return;
+        };
+        let held = self.draft_may_have_arrived();
+        if let Some(held) = self.composer_notes.sent.take().filter(|_| held) {
+            returned.lines.extend(held.lines);
+            returned.files |= held.files;
+        }
+        returned.revision = Some(self.revision);
+        self.composer_notes.sent = Some(returned);
+    }
+
+    /// What moves as [`Self::may_have_arrived`] may, along with the draft.
+    pub(super) fn maybe_sent_mark(&self) -> Option<(usize, bool, Option<u64>)> {
+        self.composer_notes.sent.as_ref().map(MaybeSent::mark)
+    }
+
+    /// Whether the current (or parked) draft still holds a message that may
+    /// have been sent already.
+    pub(super) fn draft_may_have_arrived(&self) -> bool {
         self.composer_notes.sent.as_ref().is_some_and(|sent| {
-            if sent.lines.is_empty() {
-                !self.unsent_attachments().is_empty()
-            } else if sent.revision == self.revision {
+            if sent.files && !self.unsent_attachments().is_empty() {
                 true
+            } else if self.history.draft().is_none() && sent.revision == Some(self.revision) {
+                !sent.lines.is_empty()
             } else {
                 let text = self.unsent_text();
-                sent.lines.iter().any(|line| {
-                    text.match_indices(line.as_str())
-                        .any(|(at, _)| stands_alone(&text, at, line))
-                })
+                sent.holds(&text, self.unsent_attachments())
             }
         })
+    }
+
+    /// Whether any waiting draft set aside behind an edited prompt still holds
+    /// a message that may have been sent already.
+    pub(super) fn set_aside_may_have_arrived(&self) -> bool {
+        self.history.set_aside().iter().any(|waiting| {
+            waiting
+                .mark
+                .as_ref()
+                .is_some_and(|sent| sent.holds(&waiting.prompt.text, &waiting.prompt.attachments))
+        })
+    }
+
+    /// Whether any unsent draft here — the current one or one waiting aside —
+    /// still holds a message that may have been sent already.
+    pub(super) fn may_have_arrived(&self) -> bool {
+        self.draft_may_have_arrived() || self.set_aside_may_have_arrived()
     }
 
     /// Whether the draft still begins with the message that may have been
@@ -439,10 +577,19 @@ impl Runtime {
         self.composer_notes.sent = None;
     }
 
-    /// Whether the composer says that its draft may have been sent already.
-    /// A sent prompt shown in its place is another message.
+    /// Whether the composer says that what it shows may have been sent
+    /// already. A sent prompt or refused submission shown in its place is
+    /// another message; a waiting draft shown by a walk speaks for itself.
     fn shows_maybe_sent(&self) -> bool {
-        self.history.draft().is_none() && self.may_have_arrived()
+        if self.history.draft().is_none() {
+            self.draft_may_have_arrived()
+        } else {
+            self.history.recalled_set_aside().is_some_and(|waiting| {
+                waiting.mark.as_ref().is_some_and(|sent| {
+                    sent.holds(&waiting.prompt.text, &waiting.prompt.attachments)
+                })
+            })
+        }
     }
 
     /// Says what stands in here for the person's choices for new chats, or
@@ -532,7 +679,11 @@ impl Runtime {
                 self.stay_from_own_message();
             }
         } else if self.shows_maybe_sent() {
-            self.composer_notes.sent = None;
+            if let Some(waiting) = self.history.recalled_set_aside_mut() {
+                waiting.mark = None;
+            } else {
+                self.composer_notes.sent = None;
+            }
         } else {
             let shown: Vec<Standing> = self
                 .shown_standing()
@@ -565,10 +716,24 @@ impl Runtime {
         self.composer_notes.attempt = None;
     }
 
+    /// Puts away what answered an earlier send, such as a refused account
+    /// switch, once sending again is under way or no longer the way on.
+    pub(super) fn withdraw_send_answer(&mut self) {
+        self.error
+            .take_if(|error| chat::failure::answers_one_send(error));
+        self.composer_notes
+            .attempt
+            .take_if(|(note, _)| chat::failure::answers_one_send(note));
+    }
+
     /// Whether what a note about `cause` says is still so.
     fn lasts(&self, cause: Cause) -> bool {
         match cause {
-            Cause::Stopping => self.commands.stopping(),
+            Cause::Stopping => {
+                self.snapshot.stopping()
+                    || self.commands.stopping()
+                    || (self.stop_on_return.is_some() && self.reconnects_quietly())
+            }
             Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
@@ -579,7 +744,7 @@ impl Runtime {
     /// Whether `state` still holds of this pane.
     fn still(&self, state: &Standing) -> bool {
         match state {
-            Standing::Unshared => true,
+            Standing::Unshared | Standing::Unattached(_) => true,
             // Once they are on their way, they could be sent after all.
             Standing::Held(ids) => {
                 !self.followups_sending()

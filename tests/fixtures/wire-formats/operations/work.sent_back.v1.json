@@ -1,0 +1,21 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::WorkSentBack"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::WorkSentBackReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::WorkSentBack": {
+      "Struct": [
+        [
+          "scope",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::WorkSentBackReply": {
+      "Newtype": "Str"
+    }
+  }
+}

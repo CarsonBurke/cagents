@@ -17,8 +17,8 @@ use crate::{
     },
     persistence::{
         PriorTerminalTranscript, RestoreWarning, SnapshotBase, StateStore, StoreError,
-        StoredGenerations, TranscriptListing, TranscriptOwners, TranscriptPruneReport,
-        TranscriptRetention,
+        StoredGenerations, TRANSCRIPT_PRUNE_GRACE, TranscriptListing, TranscriptPruneReport,
+        TranscriptRetention, collect_window_transcript_owners,
     },
 };
 
@@ -70,6 +70,13 @@ impl From<Arc<WorkspaceState>> for SnapshotOffer {
 const PERSIST_RETRY_INITIAL: Duration = Duration::from_millis(100);
 const PERSIST_RETRY_MAX: Duration = Duration::from_secs(2);
 const PERSIST_MAX_AUTOMATIC_ATTEMPTS: u32 = 4;
+
+/// How long the lane waits between attempts once it has reported that it
+/// cannot save, while the cause is one that can clear without the reader.
+///
+/// A disk that was full for a moment, or a mount that came back, otherwise
+/// left the window unsaved until someone pressed Retry.
+const PERSIST_RETRY_EXHAUSTED: Duration = Duration::from_secs(10);
 
 /// How many times one batch may be rebased onto freshly read generations.
 ///
@@ -169,7 +176,7 @@ impl SaveFailureCategory {
         match self {
             Self::Busy => "database busy or locked",
             Self::ReadOnly => "database is read-only",
-            Self::DiskFull => "storage is full",
+            Self::DiskFull => "the disk is full",
             Self::PermissionDenied => "permission denied",
             Self::StorageUnavailable => "storage path is unavailable",
             Self::Corrupt => "database is corrupt",
@@ -192,7 +199,7 @@ impl SaveFailureCategory {
                 "Restore the database directory or mounted storage, then retry."
             }
             Self::Corrupt => {
-                "Back up the database, then repair it or restore a healthy backup before retrying. Editing the item cannot repair stored data."
+                "Restart cagents. If the file is damaged, cagents keeps it and restores what can still be read. Editing the item cannot repair stored data."
             }
             // Restarting is no longer the remedy: the writer re-reads the
             // stored generations and retries the same snapshot itself, so a
@@ -211,6 +218,24 @@ impl SaveFailureCategory {
             Self::Io | Self::Database => {
                 "Check the database directory and system storage, then retry."
             }
+        }
+    }
+
+    /// Whether the cause can clear while the window stays as it is, so the
+    /// lane goes on trying after it has reported the failure.
+    ///
+    /// Damaged data, a conflict a fresh read did not resolve and content
+    /// storage cannot take stay as they are until someone acts.
+    pub fn clears_by_itself(self) -> bool {
+        match self {
+            Self::Busy
+            | Self::ReadOnly
+            | Self::DiskFull
+            | Self::PermissionDenied
+            | Self::StorageUnavailable
+            | Self::Io
+            | Self::Database => true,
+            Self::Corrupt | Self::Conflict | Self::Serialization | Self::InvalidData => false,
         }
     }
 
@@ -383,6 +408,7 @@ struct PersistenceConfig {
     retry_initial: Duration,
     retry_max: Duration,
     max_automatic_attempts: u32,
+    exhausted_retry: Duration,
     shutdown_flush_budget: Duration,
 }
 
@@ -394,6 +420,7 @@ impl Default for PersistenceConfig {
             retry_initial: PERSIST_RETRY_INITIAL,
             retry_max: PERSIST_RETRY_MAX,
             max_automatic_attempts: PERSIST_MAX_AUTOMATIC_ATTEMPTS,
+            exhausted_retry: PERSIST_RETRY_EXHAUSTED,
             shutdown_flush_budget: SHUTDOWN_FLUSH_BUDGET,
         }
     }
@@ -534,6 +561,7 @@ enum ConversionCheckpoint {
         restorations: Vec<crate::persistence::TerminalPaneRestoration>,
     },
     IdentityReplacement(Box<IdentityReplacement>),
+    ChatReturn(CardId),
     ChatRecovery(Box<ChatRecoveryWrite>),
     RetainedChatCopy {
         copy: Box<crate::persistence::RetainedChatCopy>,
@@ -607,15 +635,41 @@ struct QueueState {
     projects: HashMap<ProjectId, ProjectState>,
     worktrees: HashMap<WorktreeId, WorktreeState>,
     identity_replacements: HashMap<CardId, IdentityReplacement>,
+    chat_returns: HashSet<CardId>,
     /// Conversations shared views re-pointed chat cards to, waiting for the
     /// write that shows them. The writer never takes them on its own: they
     /// are queued ahead of that write under its lock, so the writer can pair
     /// them neither with an older state that still shows the replaced
     /// conversations nor with a state that shows a change queued after them.
     staged_adoptions: Vec<IdentityReplacement>,
+    /// Closed chat or terminal cards whose close must be retracted ahead of
+    /// the write that shows them open as a chat.
+    staged_chat_returns: Vec<CardId>,
     retry_requested: bool,
     checkpoints: Vec<Checkpoint>,
+    /// Writes wait until a taking-over window has presented its first frame so
+    /// the previous process can take the lent database back if it withdraws or
+    /// this one fails before showing.
+    held: bool,
     shutdown: bool,
+}
+
+/// Keeps a [`SessionRuntime`]'s writer lane from modifying its database until
+/// [`WriteHold::release`] is called. Dropping it without releasing leaves the
+/// database untouched through shutdown.
+pub struct WriteHold {
+    queue: Arc<(Mutex<QueueState>, Condvar)>,
+}
+
+impl WriteHold {
+    /// Lets queued and later writes reach storage.
+    pub fn release(self) {
+        let (lock, changed) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.held = false;
+            changed.notify_one();
+        }
+    }
 }
 
 /// A barrier waiting for the writer's next flush, and what it vouches for.
@@ -709,6 +763,19 @@ impl QueueState {
         }
     }
 
+    fn queue_chat_return(&mut self, card: CardId) {
+        if self.ordered_identities {
+            if let Some(previous) = self.latest.take() {
+                self.conversions
+                    .push_back(ConversionCheckpoint::Snapshot(previous));
+            }
+            self.conversions
+                .push_back(ConversionCheckpoint::ChatReturn(card));
+        } else {
+            self.chat_returns.insert(card);
+        }
+    }
+
     /// Switches the lane to keeping writes in order, behind everything
     /// already offered: the merged replacements, which arrived with the
     /// pending snapshot that shows them, then that snapshot, then the staged
@@ -721,6 +788,10 @@ impl QueueState {
                     replacement,
                 )));
         }
+        for card in std::mem::take(&mut self.chat_returns) {
+            self.conversions
+                .push_back(ConversionCheckpoint::ChatReturn(card));
+        }
         if let Some(previous) = self.latest.take() {
             self.conversions
                 .push_back(ConversionCheckpoint::Snapshot(previous));
@@ -728,10 +799,13 @@ impl QueueState {
         self.admit_staged_adoptions();
     }
 
-    /// Queues the staged adoptions ahead of the write being queued.
+    /// Queues the staged adoptions and returns ahead of the write being queued.
     fn admit_staged_adoptions(&mut self) {
         for adoption in std::mem::take(&mut self.staged_adoptions) {
             self.queue_identity_replacement(adoption);
+        }
+        for card in std::mem::take(&mut self.staged_chat_returns) {
+            self.queue_chat_return(card);
         }
     }
 }
@@ -754,6 +828,8 @@ pub struct SessionRuntime {
     restore_warnings: Vec<RestoreWarning>,
     /// How many other devices' layouts storage held but could not restore.
     unread_device_layouts: usize,
+    /// Where the database is kept that this one replaced as it was damaged.
+    damaged_copy: Option<PathBuf>,
     operation_store: Arc<StateStore>,
 }
 
@@ -761,8 +837,9 @@ pub struct SessionRuntime {
 ///
 /// Session lifecycle owns this because only the session databases know which
 /// terminal ids a window still shows, and only the daemon knows which it is
-/// still writing. It does a single directory scan, one daemon request and one
-/// read-only query per other window, and no database writes.
+/// still writing. It does a single directory scan, daemon requests before and
+/// after reading the window stores, one read-only query per other window, and
+/// no database writes.
 ///
 /// Every window writes into one transcript directory, and a window records a
 /// new terminal only after the daemon has started it and its writer has
@@ -772,7 +849,8 @@ pub struct SessionRuntime {
 /// the window databases name the rest. Owners claim files by name, because a
 /// terminal returned from a conversation appends to its predecessor's. If the
 /// daemon cannot answer, nothing is removed; if any window's claims are
-/// incomplete, no transcript is removed as orphaned.
+/// incomplete, or its database replaced a damaged one that is still kept, no
+/// transcript is removed as orphaned.
 pub struct TranscriptPruner {
     store: Arc<StateStore>,
     database_path: PathBuf,
@@ -781,10 +859,11 @@ pub struct TranscriptPruner {
 impl TranscriptPruner {
     pub fn run(self) -> Result<TranscriptPruneReport, SessionError> {
         let directories = instance::project_dirs().ok_or(SessionError::DataDirectoryUnavailable)?;
-        let report = self.prune(
+        let report = self.prune_with_grace(
             &directories.data_dir().join("transcripts"),
             resident_transcript_names,
             instance::window_database_paths,
+            TRANSCRIPT_PRUNE_GRACE,
         )?;
         if report.removed() > 0 || report.refused > 0 {
             tracing::info!(
@@ -800,11 +879,22 @@ impl TranscriptPruner {
         Ok(report)
     }
 
+    #[cfg(test)]
     fn prune<E: std::fmt::Display>(
         &self,
         transcripts: &Path,
-        resident: impl FnOnce() -> Result<HashSet<String>, String>,
+        resident: impl FnMut() -> Result<HashSet<String>, String>,
         window_databases: impl FnOnce() -> Result<Vec<PathBuf>, E>,
+    ) -> Result<TranscriptPruneReport, SessionError> {
+        self.prune_with_grace(transcripts, resident, window_databases, Duration::ZERO)
+    }
+
+    fn prune_with_grace<E: std::fmt::Display>(
+        &self,
+        transcripts: &Path,
+        mut resident: impl FnMut() -> Result<HashSet<String>, String>,
+        window_databases: impl FnOnce() -> Result<Vec<PathBuf>, E>,
+        grace: Duration,
     ) -> Result<TranscriptPruneReport, SessionError> {
         let listing = TranscriptListing::scan(transcripts)?;
         if listing.is_empty() {
@@ -813,45 +903,21 @@ impl TranscriptPruner {
                 ..TranscriptPruneReport::default()
             });
         }
-        // Ask before reading the stores, but let their compatibility
-        // backfill finish even if the daemon cannot supply an inventory.
-        let resident = resident().map_err(SessionError::ResidentTerminalsUnknown);
-        let mut owners = TranscriptOwners {
-            every_window_read: true,
-            ..TranscriptOwners::default()
-        };
-        match window_databases() {
-            Ok(paths) => {
-                for path in paths {
-                    if path == self.database_path {
-                        continue;
-                    }
-                    match crate::persistence::read_claimed_transcript_names_for_pruning(&path) {
-                        Ok(claims) => owners.add_window(claims),
-                        Err(error) => {
-                            tracing::warn!(
-                                database = %path.display(),
-                                %error,
-                                "could not read another window's terminals; \
-                                 keeping every unclaimed transcript"
-                            );
-                            owners.every_window_read = false;
-                        }
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(
-                    %error,
-                    "could not enumerate window databases; keeping every unclaimed transcript"
-                );
-                owners.every_window_read = false;
-            }
-        }
-        owners.resident = resident?;
-        Ok(self
-            .store
-            .prune_transcripts(listing, owners, TranscriptRetention::default())?)
+        // Ask before reading the stores so a terminal that exits and is saved
+        // during the scan is still accounted for, while still letting peer
+        // compatibility backfill finish if the daemon cannot answer.
+        let resident_before = resident().map_err(SessionError::ResidentTerminalsUnknown);
+        let mut owners =
+            collect_window_transcript_owners(window_databases, Some(&self.database_path));
+        let mut resident_names = resident_before?;
+        owners.add_window(self.store.claimed_transcript_names()?);
+        // Ask again after every window store has been read so a live terminal
+        // started or attached while peer databases were scanned is protected
+        // too (`resident_before ∪ resident_after`).
+        let resident_after = resident().map_err(SessionError::ResidentTerminalsUnknown)?;
+        resident_names.extend(resident_after);
+        owners.resident = resident_names;
+        Ok(listing.prune_with_grace(&owners, TranscriptRetention::default(), grace))
     }
 }
 
@@ -930,6 +996,44 @@ impl SessionRuntime {
         Self::open(Self::default_database_path()?, current_boot_id()?)
     }
 
+    /// As [`Self::open_default`], and replaces a damaged database: see
+    /// [`Self::open_or_repair`].
+    pub fn open_or_repair_default() -> Result<(Self, Option<WorkspaceState>), SessionError> {
+        Self::open_or_repair(Self::default_database_path()?, current_boot_id()?)
+    }
+
+    /// Opens the database, or one with what can still be read of it where the
+    /// file is damaged, which is [kept](Self::damaged_copy). Nothing else may
+    /// have it open for writing.
+    pub fn open_or_repair(
+        database_path: impl AsRef<Path>,
+        boot_id: BootId,
+    ) -> Result<(Self, Option<WorkspaceState>), SessionError> {
+        let path = database_path.as_ref();
+        let kept = if let Some(kept) =
+            crate::damaged_database::finish(path).map_err(StoreError::Io)?
+        {
+            kept
+        } else {
+            let damage = match crate::damaged_database::noted(path) {
+                Some(damage) => damage,
+                None => match Self::open(path, boot_id.clone()) {
+                    Err(SessionError::Store(error)) if crate::persistence::is_damaged(&error) => {
+                        error.to_string()
+                    }
+                    opened => return opened,
+                },
+            };
+            tracing::error!(database = %path.display(), %damage, "a window's database is damaged");
+            crate::persistence::replace_damaged(path, &boot_id, |store| {
+                restore_session(store).map(drop)
+            })?
+        };
+        let (mut session, restored) = Self::open(path, boot_id)?;
+        session.damaged_copy = Some(kept);
+        Ok((session, restored))
+    }
+
     pub fn open(
         database_path: impl AsRef<Path>,
         boot_id: BootId,
@@ -977,6 +1081,7 @@ impl SessionRuntime {
                 restored_worktrees: worktrees,
                 restore_warnings,
                 unread_device_layouts,
+                damaged_copy: None,
                 operation_store,
             },
             restored,
@@ -1251,6 +1356,20 @@ impl SessionRuntime {
         }
     }
 
+    /// Records closed chat or terminal cards that something new reopened as a
+    /// chat. Snapshots never reopen an explicit close on their own.
+    ///
+    /// They are staged for the next write of the window's state, which must
+    /// follow: it queues them ahead of itself under its own lock.
+    pub fn stage_chat_returns(&self, cards: impl IntoIterator<Item = CardId>) {
+        let (lock, _) = &*self.queue;
+        if let Ok(mut queue) = lock.lock()
+            && !queue.shutdown
+        {
+            queue.staged_chat_returns.extend(cards);
+        }
+    }
+
     /// Commit an exact account transition once, in order with queued snapshots.
     /// The caller keeps its candidate inactive until this receipt succeeds;
     /// failures are returned without retaining an automatic retry.
@@ -1415,6 +1534,12 @@ impl SessionRuntime {
         self.unread_device_layouts
     }
 
+    /// Where the damaged database is kept that this session's replaced, if it
+    /// did as it was opened.
+    pub fn damaged_copy(&self) -> Option<&Path> {
+        self.damaged_copy.as_deref()
+    }
+
     /// What reclaims the terminal transcripts nothing owns any more, to run
     /// off the UI thread once the session is open.
     pub fn transcript_pruner(&self) -> TranscriptPruner {
@@ -1453,6 +1578,18 @@ impl SessionRuntime {
 
     pub fn database_path(&self) -> &Path {
         &self.database_path
+    }
+
+    /// Holds database writes in the writer queue until [`WriteHold::release`]
+    /// is called. Used while a taking-over window prepares its first frame.
+    pub fn hold_writes(&self) -> WriteHold {
+        let (lock, _changed) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.held = true;
+        }
+        WriteHold {
+            queue: Arc::clone(&self.queue),
+        }
     }
 
     /// A writer-lane barrier. Failure leaves pending writes retryable and never
@@ -1537,6 +1674,7 @@ struct PendingWrites {
     projects: HashMap<ProjectId, ProjectState>,
     worktrees: HashMap<WorktreeId, WorktreeState>,
     identity_replacements: HashMap<CardId, IdentityReplacement>,
+    chat_returns: HashSet<CardId>,
     workspace_generation: u64,
     card_generations: BTreeMap<CardId, u64>,
     /// Doubles as the set of projects storage holds a row for, which is what
@@ -2097,6 +2235,11 @@ trait SessionStore {
             "This store does not support shared chat identities"
         ))
     }
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        Err(invalid_state!(
+            "This store does not support reopening closed chats"
+        ))
+    }
     fn save_workspace(
         &self,
         state: &WorkspaceState,
@@ -2142,10 +2285,14 @@ trait SessionStore {
     fn shutdown(&self) -> Result<(), StoreError>;
     /// Makes what a flush committed survive a power loss as well as a crash,
     /// before anyone is told that it was saved.
-    fn sync_log(&self) {}
+    fn sync_log(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
     /// Housekeeping the writer lane runs after a flush lands. Storage with no
     /// write-ahead log of its own has nothing to do here.
     fn checkpoint_wal_if_large(&self) {}
+    /// Has the window's next start repair storage a write found damaged.
+    fn note_damage(&self) {}
 }
 
 impl SessionStore for StateStore {
@@ -2229,6 +2376,10 @@ impl SessionStore for StateStore {
         Self::adopt_chat_identity(self, card_id, expected_id, canonical)
     }
 
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError> {
+        Self::retract_chat_close(self, card_id)
+    }
+
     fn save_workspace(
         &self,
         state: &WorkspaceState,
@@ -2278,12 +2429,16 @@ impl SessionStore for StateStore {
         Self::shutdown(self)
     }
 
-    fn sync_log(&self) {
-        report_sync(Self::sync_log(self));
+    fn sync_log(&self) -> Result<(), StoreError> {
+        Self::sync_log(self)
     }
 
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(Self::checkpoint_wal_if_large(self));
+    }
+
+    fn note_damage(&self) {
+        Self::note_damage(self);
     }
 }
 
@@ -2364,6 +2519,10 @@ impl SessionStore for Arc<StateStore> {
     ) -> Result<(), StoreError> {
         StateStore::adopt_chat_identity(self, card_id, expected_id, canonical)
     }
+
+    fn retract_chat_close(&self, card_id: CardId) -> Result<(), StoreError> {
+        StateStore::retract_chat_close(self, card_id)
+    }
     fn save_workspace(
         &self,
         state: &WorkspaceState,
@@ -2406,18 +2565,14 @@ impl SessionStore for Arc<StateStore> {
     fn shutdown(&self) -> Result<(), StoreError> {
         StateStore::shutdown(self)
     }
-    fn sync_log(&self) {
-        report_sync(StateStore::sync_log(self));
+    fn sync_log(&self) -> Result<(), StoreError> {
+        StateStore::sync_log(self)
     }
     fn checkpoint_wal_if_large(&self) {
         report_checkpoint(StateStore::checkpoint_wal_if_large(self));
     }
-}
-
-/// What was saved still survives everything but a power loss.
-fn report_sync(outcome: Result<(), StoreError>) {
-    if let Err(error) = outcome {
-        tracing::warn!(%error, "what a window saved may not survive a power loss");
+    fn note_damage(&self) {
+        StateStore::note_damage(self);
     }
 }
 
@@ -2447,7 +2602,7 @@ struct RestoredSession {
 /// A card storage cannot decode is dropped with a warning rather than failing
 /// the open: the writer thread must exist even then, or one unreadable card
 /// would disable saving for the whole run.
-fn restore_session(store: &StateStore) -> Result<RestoredSession, SessionError> {
+fn restore_session(store: &StateStore) -> Result<RestoredSession, StoreError> {
     let restored = store
         .list_workspaces()?
         .into_iter()
@@ -2510,6 +2665,7 @@ impl PendingWrites {
             projects: HashMap::new(),
             worktrees: HashMap::new(),
             identity_replacements: HashMap::new(),
+            chat_returns: HashSet::new(),
             workspace_generation,
             card_generations,
             project_generations,
@@ -2532,6 +2688,7 @@ impl PendingWrites {
             && self.conversions.is_empty()
             && self.projects.is_empty()
             && self.identity_replacements.is_empty()
+            && self.chat_returns.is_empty()
             && self
                 .worktrees
                 .values()
@@ -2606,6 +2763,7 @@ impl PendingWrites {
                 }
                 ConversionCheckpoint::RetainedChatCopy { copy, .. } => Some(copy.workspace),
                 ConversionCheckpoint::IdentityReplacement(_)
+                | ConversionCheckpoint::ChatReturn(_)
                 | ConversionCheckpoint::ChatRecovery(_) => None,
             })
             .or_else(|| self.workspace.as_ref().map(|snapshot| snapshot.id))
@@ -2796,6 +2954,7 @@ impl PendingWrites {
                                 })
                                 .map(|(state, _)| Arc::clone(state))
                         });
+                    let mut sync_error = None;
                     let result = match refused {
                         None => Err("The exact refused terminal pane changed; review the current save notice.".into()),
                         Some(refused) => match store.recover_terminal_ownership(
@@ -2818,12 +2977,19 @@ impl PendingWrites {
                                 }
                                 self.quarantine.snapshot_landed(&snapshot, &commit.refused);
                                 self.acknowledge_retained_copy_closures(&snapshot);
-                                Ok(())
+                                match store.sync_log() {
+                                    Ok(()) => Ok(()),
+                                    Err(error) => {
+                                        let message = repair(&error);
+                                        sync_error = Some(error);
+                                        Err(message)
+                                    }
+                                }
                             }
                             Err(error) => Err(repair(&error)),
                         },
                     };
-                    if result.is_err() {
+                    if result.is_err() && sync_error.is_none() {
                         // Preserve the work captured by the reviewed action,
                         // but let ordinary identity validation guard every
                         // later retry. Only a new reviewed action can transfer.
@@ -2833,21 +2999,40 @@ impl PendingWrites {
                     // A failed reviewed action is one-shot. It cannot become
                     // an unreviewed later transfer after an I/O retry.
                     let _ = reply.send(result);
+                    if let Some(error) = sync_error {
+                        return Err(error);
+                    }
                 }
                 ConversionCheckpoint::RetainedChatCopy { copy, reply } => {
+                    let copy_id = copy.copy.id;
                     match store.preserve_chat_copy(&copy) {
                         Ok(commit) => {
                             self.workspace_generation = commit.generation;
                             self.card_generations = commit.card_generations;
-                            self.retained_chat_copies.insert(copy.copy.id, *copy);
-                            if let Some(reply) = reply {
-                                let _ = reply.send(Ok(()));
+                            self.retained_chat_copies.insert(copy_id, *copy);
+                            match store.sync_log() {
+                                Ok(()) => {
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(Ok(()));
+                                    }
+                                }
+                                Err(error) => {
+                                    record_one_shot_refusal(
+                                        crate::diagnostics::RefusedWrite::RetainedChatCopy,
+                                        copy_id.as_uuid(),
+                                        &error,
+                                    );
+                                    if let Some(reply) = reply {
+                                        let _ = reply.send(Err(error.to_string()));
+                                    }
+                                    return Err(error);
+                                }
                             }
                         }
                         Err(error) => {
                             record_one_shot_refusal(
                                 crate::diagnostics::RefusedWrite::RetainedChatCopy,
-                                copy.copy.id.as_uuid(),
+                                copy_id.as_uuid(),
                                 &error,
                             );
                             if let Some(reply) = reply {
@@ -2866,6 +3051,19 @@ impl PendingWrites {
                     }
                 }
                 ConversionCheckpoint::ChatRecovery(recovery) => {
+                    let card = recovery.card;
+                    let report_error = |error: &StoreError| {
+                        record_one_shot_refusal(
+                            crate::diagnostics::RefusedWrite::ConversationRecovery,
+                            card.as_uuid(),
+                            error,
+                        );
+                        if save_failure_category(error) == SaveFailureCategory::Busy {
+                            ChatRebindError::Busy(error.to_string())
+                        } else {
+                            ChatRebindError::Failed(error.to_string())
+                        }
+                    };
                     let result = match recovery.kind {
                         ChatRecoveryKind::Account => store.rebind_chat_account(
                             recovery.card,
@@ -2894,25 +3092,27 @@ impl PendingWrites {
                             }
                         }
                     };
-                    if result.is_ok() {
-                        self.chat_rebindings
-                            .insert(recovery.card, (recovery.source, recovery.replacement));
-                    }
-                    // An explicit identity change is one-shot. In particular an
-                    // I/O failure must not silently commit after the UI has
-                    // refused activation and retired its candidate.
-                    let _ = recovery.reply.send(result.map_err(|error| {
-                        record_one_shot_refusal(
-                            crate::diagnostics::RefusedWrite::ConversationRecovery,
-                            recovery.card.as_uuid(),
-                            &error,
-                        );
-                        if save_failure_category(&error) == SaveFailureCategory::Busy {
-                            ChatRebindError::Busy(error.to_string())
-                        } else {
-                            ChatRebindError::Failed(error.to_string())
+                    match result {
+                        Ok(()) => {
+                            self.chat_rebindings
+                                .insert(recovery.card, (recovery.source, recovery.replacement));
+                            match store.sync_log() {
+                                Ok(()) => {
+                                    let _ = recovery.reply.send(Ok(()));
+                                }
+                                Err(error) => {
+                                    let _ = recovery.reply.send(Err(report_error(&error)));
+                                    return Err(error);
+                                }
+                            }
                         }
-                    }));
+                        Err(error) => {
+                            // An explicit identity change is one-shot. In particular an
+                            // I/O failure must not silently commit after the UI has
+                            // refused activation and retired its candidate.
+                            let _ = recovery.reply.send(Err(report_error(&error)));
+                        }
+                    }
                 }
                 ConversionCheckpoint::IdentityReplacement(mut replacement) => {
                     self.quarantine.continue_refused(&mut replacement);
@@ -2926,6 +3126,13 @@ impl PendingWrites {
                                 .push_front(ConversionCheckpoint::IdentityReplacement(replacement));
                             return Err(error);
                         }
+                    }
+                }
+                ConversionCheckpoint::ChatReturn(card) => {
+                    if let Err(error) = store.retract_chat_close(card) {
+                        self.conversions
+                            .push_front(ConversionCheckpoint::ChatReturn(card));
+                        return Err(error);
                     }
                 }
                 ConversionCheckpoint::Snapshot(mut snapshot) => {
@@ -2984,7 +3191,8 @@ impl PendingWrites {
             ConversionCheckpoint::RetainedChatCopy { reply, .. } => reply.is_some(),
             ConversionCheckpoint::Snapshot(_)
             | ConversionCheckpoint::PaneAdoptions { .. }
-            | ConversionCheckpoint::IdentityReplacement(_) => false,
+            | ConversionCheckpoint::IdentityReplacement(_)
+            | ConversionCheckpoint::ChatReturn(_) => false,
         })
     }
 
@@ -3044,9 +3252,19 @@ impl PendingWrites {
             }
         }
 
+        // Retracting a close carries no content storage could refuse, so any
+        // failure is retried, ahead of the snapshot that depends on it.
+        for card in std::mem::take(&mut self.chat_returns) {
+            if let Err(error) = store.retract_chat_close(card) {
+                errors.push(error);
+                self.chat_returns.insert(card);
+            }
+        }
+
         // Conversion checkpoints precede the coalesced autosave, and every one
-        // of them follows the unordered replacements.
+        // of them follows the unordered replacements and returns.
         if self.identity_replacements.is_empty()
+            && self.chat_returns.is_empty()
             && let Err(error) = self.flush_checkpoints(store)
         {
             errors.push(error);
@@ -3299,7 +3517,9 @@ fn persistence_loop(
     let mut retry_delay = config.retry_initial;
     let mut attempts_this_cycle = 0_u32;
     let mut retry_exhausted = false;
+    let mut reported: Option<SaveFailureCategory> = None;
     let mut rebases_remaining = PERSIST_REBASES_PER_BATCH;
+    let mut log_unsynced = false;
 
     loop {
         let (lock, changed) = &*queue;
@@ -3307,16 +3527,18 @@ fn persistence_loop(
             Ok(state) => state,
             Err(_) => return WriterExit::Unavailable,
         };
-        while state.latest.is_none()
-            && state.conversions.is_empty()
-            && state.projects.is_empty()
-            && state.worktrees.is_empty()
-            && state.identity_replacements.is_empty()
-            && !state.retry_requested
-            && state.checkpoints.is_empty()
+        while (state.held
+            || (state.latest.is_none()
+                && state.conversions.is_empty()
+                && state.projects.is_empty()
+                && state.worktrees.is_empty()
+                && state.identity_replacements.is_empty()
+                && state.chat_returns.is_empty()
+                && !state.retry_requested
+                && state.checkpoints.is_empty()))
             && !state.shutdown
         {
-            state = if let Some(deadline) = due {
+            state = if let Some(deadline) = due.filter(|_| !state.held) {
                 let timeout = deadline.saturating_duration_since(Instant::now());
                 match changed.wait_timeout(state, timeout) {
                     Ok((next, result)) => {
@@ -3335,12 +3557,58 @@ fn persistence_loop(
                 }
             };
         }
+        if state.held && state.shutdown {
+            // The taking-over window never showed; leave the lent database
+            // untouched so the previous process can take it back cleanly,
+            // while releasing every queued waiter immediately.
+            state.latest = None;
+            state.snapshot_changes = None;
+            for conversion in state.conversions.drain(..) {
+                match conversion {
+                    ConversionCheckpoint::ChatRecovery(recovery) => {
+                        let _ = recovery
+                            .reply
+                            .send(Err(ChatRebindError::Failed(WRITER_CLOSED.into())));
+                    }
+                    ConversionCheckpoint::RetainedChatCopy {
+                        reply: Some(reply), ..
+                    }
+                    | ConversionCheckpoint::TerminalOwnershipRecovery { reply, .. } => {
+                        let _ = reply.send(Err(WRITER_CLOSED.into()));
+                    }
+                    _ => {}
+                }
+            }
+            state.projects.clear();
+            state.worktrees.clear();
+            state.identity_replacements.clear();
+            state.chat_returns.clear();
+            state.staged_adoptions.clear();
+            state.staged_chat_returns.clear();
+            for checkpoint in state.checkpoints.drain(..) {
+                match checkpoint {
+                    Checkpoint::Window(reply) => {
+                        let _ = reply.send(Err(WRITER_CLOSED.into()));
+                    }
+                    Checkpoint::Pane(_, reply) => {
+                        let _ = reply.send(Err(PaneSaveRefusal::Unsaved(WRITER_CLOSED.into())));
+                    }
+                }
+            }
+            return WriterExit::Shutdown(crate::diagnostics::Event::FinalFlush {
+                complete: true,
+                unsaved: 0,
+                refused: 0,
+                category: None,
+            });
+        }
 
         let received_changes = state.latest.is_some()
             || !state.conversions.is_empty()
             || !state.projects.is_empty()
             || !state.worktrees.is_empty()
-            || !state.identity_replacements.is_empty();
+            || !state.identity_replacements.is_empty()
+            || !state.chat_returns.is_empty();
         // Producers preserve their enqueue times. Drain time is not new
         // activity; using it would add a second debounce to a prepared offer.
         let incoming_changes = state
@@ -3366,9 +3634,14 @@ fn persistence_loop(
         for replacement in std::mem::take(&mut state.identity_replacements).into_values() {
             merge_identity_replacement(&mut writes.identity_replacements, replacement);
         }
+        writes
+            .chat_returns
+            .extend(std::mem::take(&mut state.chat_returns));
         let retry_requested = std::mem::take(&mut state.retry_requested);
         let retry_answered_after = retry_requested.then_some(health.revision);
-        if retry_requested && !(writes.is_settled() && writes.quarantine.is_empty()) {
+        if retry_requested
+            && !(writes.is_settled() && !log_unsynced && writes.quarantine.is_empty())
+        {
             // An explicit retry is also the one way a refused write is offered
             // to storage again: the reader may have fixed what storage refused.
             writes.rearm_quarantine();
@@ -3407,11 +3680,22 @@ fn persistence_loop(
         // so it travels to a dialog and to the log safely.
         let mut failure = None;
         if should_persist {
-            let errors = flush_rebasing_stale_bases(&mut writes, &store, &mut rebases_remaining);
+            let mut errors =
+                flush_rebasing_stale_bases(&mut writes, &store, &mut rebases_remaining);
+            if errors.is_empty() && writes.is_settled() {
+                if let Err(error) = store.sync_log() {
+                    tracing::warn!(%error, "what a window saved may not survive a power loss");
+                    log_unsynced = true;
+                    errors.push(error);
+                } else {
+                    log_unsynced = false;
+                }
+            } else if !errors.is_empty() && writes.is_settled() {
+                log_unsynced = true;
+            }
             record_flush_errors(&last_error, &errors);
             health.quarantine(writes.quarantined());
-            if writes.is_settled() {
-                store.sync_log();
+            if writes.is_settled() && !log_unsynced {
                 health.flushed();
                 // Commits accumulate in the WAL, which SQLite never shrinks on
                 // its own; this costs one `stat` per flush and only does real
@@ -3424,29 +3708,48 @@ fn persistence_loop(
                 rebases_remaining = PERSIST_REBASES_PER_BATCH;
                 retry_exhausted = false;
             } else {
+                let category = select_failure_category(&errors);
+                // The reader already knows of this failure, and an attempt
+                // nobody asked for that ends the same way tells them nothing.
+                let repeated = retry_exhausted
+                    && reported == Some(category)
+                    && checkpoints.is_empty()
+                    && !shutdown;
                 attempts_this_cycle = attempts_this_cycle.saturating_add(1);
                 retry_exhausted = attempts_this_cycle >= config.max_automatic_attempts;
-                failure = Some(select_failure_category(&errors));
+                failure = Some(category);
+                reported = failure;
                 // A failing write lane used to be entirely silent: the error
                 // reached `last_error` for the UI alone, so a window that had
                 // stopped saving left nothing in the log to explain it after
                 // the fact. One line per attempt would be a flood, so only the
-                // first failure of a cycle and the attempt that gives up are
+                // first failure of a cycle and the attempt that reports it are
                 // recorded.
-                if attempts_this_cycle == 1 || retry_exhausted {
+                if attempts_this_cycle == 1 || (retry_exhausted && !repeated) {
+                    if errors.iter().any(crate::persistence::is_damaged) {
+                        store.note_damage();
+                    }
                     crate::diagnostics::record(crate::diagnostics::Event::PersistenceFailed {
-                        category: failure.unwrap_or(SaveFailureCategory::Database).into(),
+                        category: category.into(),
                         exhausted: retry_exhausted,
                     });
                     tracing::warn!(
                         attempts = attempts_this_cycle,
                         exhausted = retry_exhausted,
-                        category = failure.map(SaveFailureCategory::label),
+                        category = category.label(),
                         "a cagents workspace write could not be stored"
                     );
                 }
-                health.failed(&errors, retry_exhausted);
-                due = (!retry_exhausted).then(|| Instant::now() + retry_delay);
+                if !repeated {
+                    health.failed(&errors, retry_exhausted);
+                }
+                due = if !retry_exhausted {
+                    Some(Instant::now() + retry_delay)
+                } else if category.clears_by_itself() {
+                    Some(Instant::now() + config.exhausted_retry)
+                } else {
+                    None
+                };
                 retry_delay = retry_delay.saturating_mul(2).min(config.retry_max);
             }
         }
@@ -3456,7 +3759,7 @@ fn persistence_loop(
         for checkpoint in checkpoints {
             match checkpoint {
                 Checkpoint::Window(reply) => {
-                    let result = if !writes.is_settled() {
+                    let result = if !writes.is_settled() || log_unsynced {
                         Err(save_refusal(failure))
                     } else if let Some(category) = writes.quarantine.window_state() {
                         // A barrier vouches for the window's state - a terminal
@@ -3473,7 +3776,7 @@ fn persistence_loop(
                     let _ = reply.send(result);
                 }
                 Checkpoint::Pane(card, reply) => {
-                    let result = if !writes.is_settled() {
+                    let result = if !writes.is_settled() || log_unsynced {
                         Err(PaneSaveRefusal::Unsaved(save_refusal(failure)))
                     } else if let Some(refusal) = writes.quarantine.pane_state(card) {
                         tracing::warn!(%card, %refusal, "a pane's save barrier was refused");
@@ -3498,7 +3801,7 @@ fn persistence_loop(
             // snapshot to a base that fell behind is exactly the loss this
             // retry loop exists to prevent.
             let mut shutdown_rebases = PERSIST_REBASES_PER_BATCH;
-            while !writes.is_settled() {
+            while !writes.is_settled() || log_unsynced {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -3507,13 +3810,25 @@ fn persistence_loop(
                 // process holds, so retrying instantly would only burn the
                 // budget; the steady-state backoff already paces that wait.
                 thread::sleep(retry_delay.min(remaining));
-                let errors = flush_rebasing_stale_bases(&mut writes, &store, &mut shutdown_rebases);
+                let mut errors =
+                    flush_rebasing_stale_bases(&mut writes, &store, &mut shutdown_rebases);
+                if errors.is_empty() && writes.is_settled() {
+                    if let Err(error) = store.sync_log() {
+                        tracing::warn!(%error, "what a window saved may not survive a power loss");
+                        log_unsynced = true;
+                        errors.push(error);
+                    } else {
+                        log_unsynced = false;
+                    }
+                } else if !errors.is_empty() && writes.is_settled() {
+                    log_unsynced = true;
+                }
                 if !errors.is_empty() {
                     failure = Some(select_failure_category(&errors));
                 }
                 record_flush_errors(&last_error, &errors);
                 health.quarantine(writes.quarantined());
-                if writes.is_settled() {
+                if writes.is_settled() && !log_unsynced {
                     health.flushed();
                 } else {
                     health.failed(&errors, false);
@@ -3541,7 +3856,7 @@ fn persistence_loop(
             // refused catalog row does not undo that: it is lost either way,
             // and nothing a recovery reconciles depends on it.
             let mut clean_marker = false;
-            if writes.is_settled() && writes.quarantine.window_state().is_none() {
+            if writes.is_settled() && !log_unsynced && writes.quarantine.window_state().is_none() {
                 match store.shutdown() {
                     Ok(()) => clean_marker = true,
                     Err(error) => {
@@ -3556,7 +3871,8 @@ fn persistence_loop(
                 .saturating_add(writes.conversions.len())
                 .saturating_add(writes.projects.len())
                 .saturating_add(writes.worktrees.len())
-                .saturating_add(writes.identity_replacements.len());
+                .saturating_add(writes.identity_replacements.len())
+                .saturating_add(writes.chat_returns.len());
             let complete = clean_marker && unsaved == 0 && refused.is_empty();
             let final_flush = crate::diagnostics::Event::FinalFlush {
                 complete,

@@ -86,6 +86,8 @@ fn exercise() {
             fs::remove_file(socket).unwrap();
         }
         let socket = daemon_socket_path().unwrap();
+        // Whoever holds the lock may be about to serve, so it is waited for.
+        let _time = cagents::control::takeover_time::quick();
         for busy in [false, true] {
             let lock = OpenOptions::new()
                 .read(true)

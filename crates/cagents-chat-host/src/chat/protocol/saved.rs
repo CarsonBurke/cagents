@@ -3,6 +3,8 @@ use crate::digest::sha256_hex;
 use crate::fs_safety::{self, ResolveError, Root};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
+#[cfg(any(test, feature = "test-support"))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::HashMap,
     ffi::{CString, OsStr, OsString},
@@ -21,6 +23,7 @@ pub(super) mod retention;
 pub(super) const BLOCKED_CALLS: &str = "claude-blocked-calls";
 pub(super) const STOP_MARKERS: &str = "claude-stop-markers";
 pub(super) const QUESTIONS: &str = "antigravity-question-records";
+pub(super) const STOPPED_COMMANDS: &str = "codex-stopped-commands";
 
 const SOURCE: &str = ".provider";
 const ACCESSED: &str = ".accessed";
@@ -57,6 +60,9 @@ pub(super) enum Source {
         device: Option<u64>,
         session: uuid::Uuid,
     },
+    Codex {
+        home: PathBuf,
+    },
 }
 
 impl Source {
@@ -79,12 +85,32 @@ impl Source {
     }
 }
 
+/// See [`super::save_facts_in_this_test`].
+#[cfg(any(test, feature = "test-support"))]
+pub(super) static IN_THIS_TEST: AtomicBool = AtomicBool::new(false);
+
+fn saves_nothing() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    if IN_THIS_TEST.load(Ordering::Relaxed) {
+        return false;
+    }
+    cfg!(test) || crate::test_binary::is_test_binary()
+}
+
 pub(super) fn root() -> Option<PathBuf> {
     // Tests, including other crates' harnesses, supply their own private roots.
-    if cfg!(test) || crate::test_binary::is_test_binary() {
+    if saves_nothing() {
         return None;
     }
     Some(crate::instance::project_dirs()?.data_local_dir().to_owned())
+}
+
+/// Whether `id` is a session as Claude Code and Codex name one, which is also
+/// safe as a directory's name.
+pub(super) fn is_session_id(id: &str) -> bool {
+    id.len() == 36
+        && uuid::Uuid::try_parse(id).is_ok()
+        && !id.bytes().any(|byte| byte.is_ascii_uppercase())
 }
 
 fn file_name(identity: &str) -> String {
@@ -203,6 +229,17 @@ impl Scope {
     }
 
     fn read<T: Fact>(&mut self, name: &OsStr) -> io::Result<T> {
+        read_fact(name, self.open_record::<T>(name)?)
+    }
+
+    /// The fact with when it was saved.
+    fn read_dated<T: Fact>(&mut self, name: &OsStr) -> io::Result<(T, SystemTime)> {
+        let file = self.open_record::<T>(name)?;
+        let saved = file.metadata()?.modified()?;
+        Ok((read_fact(name, file)?, saved))
+    }
+
+    fn open_record<T: Fact>(&mut self, name: &OsStr) -> io::Result<File> {
         let (file, repaired) =
             open_fact_record::<T>(&self.directory, name, &mut self.abandoned_links, || {
                 let lock = self.lock.take().ok_or_else(unsafe_record)?;
@@ -218,7 +255,7 @@ impl Scope {
         if repaired {
             fs_safety::sync_directory(&self.directory)?;
         }
-        read_fact(name, file)
+        Ok(file)
     }
 }
 
@@ -477,7 +514,12 @@ fn read_source(directory: &Root) -> Option<Source> {
 }
 
 fn renew_loaded<T: Fact>(scope: &Scope) {
-    if scope.lock.is_none() || !matches!(T::KIND, BLOCKED_CALLS | STOP_MARKERS | QUESTIONS) {
+    if scope.lock.is_none()
+        || !matches!(
+            T::KIND,
+            BLOCKED_CALLS | STOP_MARKERS | QUESTIONS | STOPPED_COMMANDS
+        )
+    {
         return;
     }
     let path = Path::new(ACCESSED);
@@ -605,16 +647,26 @@ pub(super) fn load<T: Fact>(root: &Path, session: &str) -> io::Result<Vec<T>> {
 }
 
 pub(super) fn find<T: Fact>(root: &Path, session: &str, identity: &str) -> io::Result<Option<T>> {
+    let found = find_dated(root, session, identity)?;
+    Ok(found.map(|(fact, _)| fact))
+}
+
+/// The fact with when it was saved.
+pub(super) fn find_dated<T: Fact>(
+    root: &Path,
+    session: &str,
+    identity: &str,
+) -> io::Result<Option<(T, SystemTime)>> {
     T::validate_scope(session).map_err(io::Error::other)?;
     let mut scope = match Scope::open(root, T::KIND, session, false, libc::LOCK_SH) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    match scope.read(OsStr::new(&file_name(identity))) {
+    match scope.read_dated(OsStr::new(&file_name(identity))) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Ok(fact) => {
+        Ok(found) => {
             renew_loaded::<T>(&scope);
-            Ok(Some(fact))
+            Ok(Some(found))
         }
         Err(error) => Err(error),
     }

@@ -17,7 +17,7 @@ use super::host;
 pub struct Devices {
     pub known: Vec<(DeviceId, Device)>,
     pub introductions: Introductions,
-    /// Where a phone removed here may still be let in.
+    /// Those that haven't confirmed what the person last chose for a phone.
     pub left: Vec<Left>,
     /// Why some of this couldn't be read, if it couldn't.
     pub unreadable: Option<String>,
@@ -28,7 +28,7 @@ impl Devices {
         let introductions = introductions::path().map(|path| Introductions::load(&path));
         // Without them nothing can be offered: it would be refused.
         let introductions = match introductions.unwrap_or_else(|| Ok(Introductions::default())) {
-            Ok(introductions) => introductions,
+            Ok(introductions) => caught_up(introductions),
             Err(error) => {
                 return Self {
                     unreadable: Some(error),
@@ -54,6 +54,22 @@ impl Devices {
     /// Those that the phone with this key can be let in on.
     pub fn offers(&self, key: &PublicKey) -> Vec<Offer> {
         self.introductions.offers(key, &self.known)
+    }
+
+    /// All of them, for the question of whether to pair the phone with this
+    /// key. `None` while they, or where it is let in, can't be read.
+    pub fn choices(&self, key: &PublicKey) -> Option<Vec<Offer>> {
+        self.unreadable
+            .is_none()
+            .then(|| self.introductions.choices(key, &self.known))
+    }
+}
+
+/// See [`Introductions::caught_up`].
+fn caught_up(introductions: Introductions) -> Introductions {
+    match AuthorizedKeys::of_user() {
+        Ok(keys) => introductions.caught_up(host::daemon, &keys),
+        Err(_) => introductions,
     }
 }
 
@@ -107,21 +123,38 @@ pub(super) fn introduce(reaching: &Reaching) -> Vec<String> {
     introduce().unwrap_or_else(|error| vec![error])
 }
 
-/// Has the devices that may still let in a phone removed here remove it.
+/// Has the devices that haven't confirmed what the person last chose for a
+/// phone do it.
 pub(super) fn withdraw() -> Withdrawal {
     let Some(path) = introductions::path() else {
         return Withdrawal::default();
     };
-    let known = cagents::device::known().unwrap_or_default();
-    introductions::withdraw_left(&path, None, &known, &cagents::device::run_cli).unwrap_or_else(
-        |error| {
-            tracing::warn!("{error}");
-            Withdrawal::default()
-        },
-    )
+    // Usually none is left to ask, which spares the rest.
+    if Introductions::load(&path).is_ok_and(|kept| caught_up(kept).left().is_empty()) {
+        return Withdrawal::default();
+    }
+    let run = &cagents::device::run_cli;
+    let asked = match (AuthorizedKeys::of_user(), cagents::device::known()) {
+        (Ok(keys), Ok(known)) => {
+            let host_key = reach::own_host_key();
+            let here = Here {
+                path: &path,
+                keys: &keys,
+                known: &known,
+                host_key: host_key.as_deref(),
+            };
+            introductions::ask_left(here, host::daemon, run)
+        }
+        // Allowing a phone less needs both; removing one doesn't.
+        (_, known) => introductions::withdraw_left(&path, None, &known.unwrap_or_default(), run),
+    };
+    asked.unwrap_or_else(|error| {
+        tracing::warn!("{error}");
+        Withdrawal::default()
+    })
 }
 
-/// Stops asking a device to remove a phone.
+/// Stops asking a device about a phone.
 pub(super) fn forget(left: &Left) -> Result<(), String> {
     introductions::path().map_or(Ok(()), |path| introductions::forget(&path, left))
 }

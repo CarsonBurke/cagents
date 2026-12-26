@@ -124,8 +124,10 @@ impl Members {
             [Standing::Approval, Standing::Plan, Standing::Question].map(agents);
         let [failed, crashed, cut_off] = [Failure::Failed, Failure::Crashed, Failure::CutOff]
             .map(|how| agents(Standing::Failed(how)));
+        let stopping = agents(Standing::Stopping);
         AttentionSummary {
-            working: agents(Standing::Working) + agents(Standing::Stopping),
+            working: agents(Standing::Working) + stopping,
+            stopping,
             waiting: approval + plan + question + agents(Standing::Waiting),
             approval,
             plan,
@@ -647,6 +649,7 @@ mod tests {
         let summary = members(
             &[
                 (Codex, Standing::Working),
+                (Codex, Standing::Stopping),
                 (Claude, Standing::Approval),
                 (Claude, Standing::Limited),
                 (Omp, Standing::Failed(Failure::Crashed)),
@@ -658,7 +661,8 @@ mod tests {
         assert_eq!(
             summary,
             AttentionSummary {
-                working: 1,
+                working: 2,
+                stopping: 1,
                 waiting: 1,
                 approval: 1,
                 limited: 1,

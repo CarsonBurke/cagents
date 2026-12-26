@@ -1271,6 +1271,106 @@ fn hover_and_activation_focus_keep_a_control_the_person_is_using() {
     }
 }
 
+/// Leaving a closing container hands focus directly to the target for the
+/// focused container, reports a message for a secondary container, keeps
+/// focus on controls outside every closing container, and falls back only
+/// when nothing holds focus and the fallback is mounted.
+#[test]
+fn leaving_a_focused_container_returns_focus_only_from_closing_containers() {
+    use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
+    use cosmic::iced::futures::{StreamExt, executor::block_on};
+
+    struct Focus(bool);
+    impl Focusable for Focus {
+        fn is_focused(&self) -> bool {
+            self.0
+        }
+        fn focus(&mut self) {
+            self.0 = true;
+        }
+        fn unfocus(&mut self) {
+            self.0 = false;
+        }
+    }
+
+    let primary_panel = widget::Id::new("primary.inspector");
+    let primary_field = widget::Id::new("primary.inspector.field");
+    let primary_pane = widget::Id::new("primary.pane");
+    let secondary_panel = widget::Id::new("secondary.inspector");
+    let secondary_field = widget::Id::new("secondary.inspector.field");
+    let sidebar_search = widget::Id::new("sidebar.search");
+
+    // (focused control, fallback mounted, expected primary_pane focused, expected notified)
+    for (held, mounted, focused_primary, notified) in [
+        (Some(&primary_field), true, true, None),
+        (Some(&secondary_field), true, false, Some("secondary")),
+        (Some(&sidebar_search), true, false, None),
+        (None, true, true, None),
+        (None, false, false, None),
+    ] {
+        let mut primary_in = Focus(held == Some(&primary_field));
+        let mut primary_out = Focus(false);
+        let mut secondary_in = Focus(held == Some(&secondary_field));
+        let mut outside = Focus(held == Some(&sidebar_search));
+
+        let task = leave_focused_container(
+            vec![
+                (
+                    primary_panel.clone(),
+                    ContainerExit::Focus(primary_pane.clone()),
+                ),
+                (secondary_panel.clone(), ContainerExit::Notify("secondary")),
+            ],
+            Some(primary_pane.clone()),
+        );
+        let mut reported = None;
+        let mut stream = cosmic::iced::runtime::task::into_stream(task)
+            .expect("closing containers must issue a widget operation");
+        while let Some(action) = block_on(stream.next()) {
+            let mut operation = match action {
+                cosmic::iced::runtime::Action::Widget(operation) => operation,
+                cosmic::iced::runtime::Action::Output(message) => {
+                    reported = Some(message);
+                    continue;
+                }
+                _ => continue,
+            };
+            loop {
+                let bounds = Rectangle::default();
+                operation.container(Some(&widget::Id::new("sidebar")), bounds);
+                operation.traverse(&mut |operation| {
+                    operation.focusable(Some(&sidebar_search), bounds, &mut outside);
+                });
+                operation.container(Some(&primary_panel), bounds);
+                operation.traverse(&mut |operation| {
+                    operation.focusable(Some(&primary_field), bounds, &mut primary_in);
+                });
+                if mounted {
+                    operation.focusable(Some(&primary_pane), bounds, &mut primary_out);
+                }
+                operation.container(Some(&secondary_panel), bounds);
+                operation.traverse(&mut |operation| {
+                    operation.focusable(Some(&secondary_field), bounds, &mut secondary_in);
+                });
+                match operation.finish() {
+                    Outcome::Chain(next) => operation = next,
+                    _ => break,
+                }
+            }
+        }
+        assert_eq!(
+            primary_out.0, focused_primary,
+            "held={held:?} mounted={mounted}"
+        );
+        assert_eq!(reported, notified, "held={held:?} mounted={mounted}");
+        assert_eq!(
+            outside.0,
+            held == Some(&sidebar_search),
+            "outside control keeps focus: held={held:?}"
+        );
+    }
+}
+
 /// A control drawn late takes the keyboard only from what stood in for it.
 #[test]
 fn a_late_control_is_offered_the_keyboard_only_while_nothing_else_took_it() {
@@ -3965,6 +4065,63 @@ fn review_chords_are_reserved_only_while_a_review_pane_has_focus() {
 }
 
 #[test]
+fn f7_and_shift_f7_step_changes_only_in_review_scope() {
+    use keyboard::key::{Code, Named, Physical};
+
+    for platform in [
+        crate::settings::ShortcutPlatform::Linux,
+        crate::settings::ShortcutPlatform::MacOs,
+    ] {
+        let shortcuts = KeyboardShortcuts::for_platform(platform);
+        for (modifiers, expected) in [
+            (
+                keyboard::Modifiers::empty(),
+                GlobalShortcut::ReviewNextChange,
+            ),
+            (
+                keyboard::Modifiers::SHIFT,
+                GlobalShortcut::ReviewPreviousChange,
+            ),
+        ] {
+            for repeat in [false, true] {
+                let press = named_key_press(Named::F7, Code::F7, modifiers, repeat);
+                assert_eq!(
+                    global_shortcut(&press, &shortcuts, FocusedPane::Review),
+                    Some(expected),
+                    "{platform:?} {modifiers:?} repeat={repeat} must match {expected:?} in review"
+                );
+                for outside in [
+                    TERMINAL,
+                    FocusedPane::Other,
+                    FocusedPane::Chat,
+                    FocusedPane::Editor { inspector: false },
+                ] {
+                    assert_eq!(
+                        global_shortcut(&press, &shortcuts, outside),
+                        None,
+                        "{platform:?} {modifiers:?} must not steal F7 from {outside:?}"
+                    );
+                }
+            }
+            assert!(is_global_shortcut_chord(
+                &keyboard::Key::Named(Named::F7),
+                Physical::Code(Code::F7),
+                modifiers,
+                &shortcuts,
+                FocusedPane::Review,
+            ));
+            assert!(!is_global_shortcut_chord(
+                &keyboard::Key::Named(Named::F7),
+                Physical::Code(Code::F7),
+                modifiers,
+                &shortcuts,
+                TERMINAL,
+            ));
+        }
+    }
+}
+
+#[test]
 fn held_page_navigation_crosses_four_cards_and_stops_at_edges() {
     use keyboard::key::{Code, Named};
 
@@ -4617,7 +4774,7 @@ fn a_field_beside_the_pane_keeps_editing_chords_and_the_pane_gets_none() {
         ("Ctrl+Z", SHELL, Pane, true, false),
     ] {
         let input = InputTrace::default();
-        input.set_keyboard(place);
+        input.set_keyboard(place, place.in_field());
         let mut element: Element<'_, Option<CardId>> = WorkspaceSurface::new(
             Element::new(KeyProbe(card)),
             &shortcuts,

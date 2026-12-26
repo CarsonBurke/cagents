@@ -119,6 +119,14 @@ impl Claude {
         }
     }
 
+    /// The call that started a background shell task, where one is known.
+    pub(super) fn level_task_call(&self, task: &str) -> Option<&str> {
+        self.command_task_calls
+            .iter()
+            .find(|(known, _)| known == task)
+            .map(|(_, tool)| tool.as_str())
+    }
+
     /// Reports what runs in the background besides agents, once that
     /// changes. Only the level says so: a task whose end went unseen leaves
     /// it all the same, so nothing is said to run after it stopped.
@@ -127,11 +135,7 @@ impl Claude {
             return;
         }
         let tasks = self.level_tasks.iter().map(|(id, task)| Task {
-            item: self
-                .command_task_calls
-                .iter()
-                .find(|(known, _)| known == id)
-                .map(|(_, tool)| tool.clone()),
+            item: self.level_task_call(id).map(str::to_owned),
             ..task.clone()
         });
         let tasks = Tasks::new(tasks);
@@ -1017,6 +1021,14 @@ impl Claude {
             .iter()
             .find(|(known, _)| known == tool)
             .map(|(_, status)| *status)
+    }
+    /// Whether the agent the call `tool` makes is known to have started:
+    /// Claude Code reported its task, gave its ID, or forwarded something it
+    /// said or did.
+    pub(super) fn agent_started(&self, tool: &str) -> bool {
+        self.agent_task(tool).is_some()
+            || self.addressed_agents.contains(tool)
+            || self.carrier_parent.values().any(|parent| parent == tool)
     }
     pub(super) fn track_carrier(&mut self, carrier: &str, ids: Vec<String>, parent: Option<&str>) {
         if !self.carrier_items.contains_key(carrier) {

@@ -29,14 +29,15 @@ use super::*;
 mod owners;
 #[cfg(target_os = "linux")]
 use crate::browser::DocumentArrival;
+use crate::{
+    agent::Provider,
+    browser_agent::{BrowserAgent, BrowserControl, Request},
+    model::BrowserId,
+};
 #[cfg(any(test, target_os = "linux"))]
 use crate::{
     agent_execution::Lineage,
     workspace_model::{WorkspaceModel, views::Scope},
-};
-use crate::{
-    browser_agent::{BrowserAgent, BrowserControl, Request},
-    model::BrowserId,
 };
 
 /// A load the person asked for from a page warning of its agent's code: how
@@ -71,11 +72,9 @@ pub(super) struct State {
     wait_started: bool,
     /// Hand-overs this window asked for that the model doesn't show yet.
     requested: HashMap<BrowserId, BrowserControl>,
-    /// Agent panes whose take-over failed. Pressing in one again no longer
-    /// asks, so a refusal that lasts doesn't repeat with every key; its
-    /// button still does. Cleared when the pane's control changes.
-    #[cfg(target_os = "linux")]
-    refused: HashSet<BrowserId>,
+    /// When the person's last try at taking over each page that is still its
+    /// agent's failed.
+    refused: HashMap<BrowserId, Instant>,
     /// The notices under a browser pane's toolbar, oldest first, while any
     /// show: at most that the person took the page over, and one other.
     #[cfg(target_os = "linux")]
@@ -133,7 +132,7 @@ pub(super) struct State {
     /// whose owner is unknown, so a later start waits for it again, and an
     /// agent's page reopens in the agent's profile where it was. Until the
     /// window learns whose the page is, what the person does in the pane is
-    /// this run's only.
+    /// this run's only: see [`Cagents::settle_stand_in`].
     #[cfg(target_os = "linux")]
     standing_in: HashMap<CardId, crate::model::BrowserSession>,
 }
@@ -165,13 +164,6 @@ impl State {
     /// The window joined another registry, whose edges are not this one's.
     pub(super) fn forget_registry(&mut self) {
         self.through = None;
-    }
-
-    /// The window connected to the daemon again: a take-over it refused
-    /// before may be granted now.
-    pub(super) fn reconnected(&mut self) {
-        #[cfg(target_os = "linux")]
-        self.refused.clear();
     }
 
     /// The state of a window whose workspace is saved at `database`, with
@@ -229,6 +221,10 @@ impl State {
 /// window answers first.
 #[cfg(target_os = "linux")]
 pub(super) const OWNERS_OVERDUE: Duration = Duration::from_secs(5);
+
+/// How long after a take-over failed input in the page asks again, so a full
+/// disk isn't asked at every key.
+const TAKE_OVER_PAUSE: Duration = Duration::from_secs(1);
 
 /// Points `session` at the blank page, with no history, and answers the
 /// address it had.
@@ -513,6 +509,8 @@ pub enum Action {
         pressed: bool,
         result: Result<(), super::request_failure::Failure>,
     },
+    /// Focuses the open chat or terminal pane that owns an agent's browser pane.
+    FocusOwner(CardId),
     /// A page in an agent's pane opened a popup, which the daemon was asked
     /// to open as another of the agent's panes.
     #[cfg(target_os = "linux")]
@@ -833,7 +831,8 @@ impl Cagents {
     /// comes from a runtime the pane no longer runs, in a profile other than
     /// its owner's now: one closed as an agent's page found running in the
     /// person's profile, whose last reports may still be on their way. What
-    /// it reports of its page isn't the pane's to save.
+    /// it reports of its page isn't the pane's to save. Nor is anything
+    /// reported while the pane opens again, before its next page runs.
     #[cfg(target_os = "linux")]
     pub(super) fn browser_event_is_stale(
         &self,
@@ -855,6 +854,9 @@ impl Cagents {
         else {
             return true;
         };
+        if matches!(self.cards.get(&card), Some(CardRuntime::Loading)) {
+            return true;
+        }
         // A runtime stays its pane's while the window can't tell whose the
         // page is, as when a view runs ahead of its edges: only a verdict
         // that runs the pane elsewhere makes its reports another's. A stand-in
@@ -912,20 +914,16 @@ impl Cagents {
         let mut projection = Projection::Unchanged;
         // Before an agent's page is reopened, so it reopens at its own page.
         #[cfg(target_os = "linux")]
-        self.settle_stand_ins();
+        if self.settle_stand_ins() {
+            tasks.push(cosmic::task::message(Message::LifecycleSweep));
+            tasks.push(self.sync_chrome());
+            projection = Projection::Full;
+        }
         if self.browser_agents.seen != self.workspace_model.browser_agents {
             let agents = self.workspace_model.browser_agents.clone();
             self.browser_agents.labels = agents
                 .iter()
-                .map(|agent| {
-                    (
-                        agent.browser,
-                        crate::agent_execution::agent_label(
-                            &agent.name,
-                            Some(crate::model::BrowserSession::UNSITED),
-                        ),
-                    )
-                })
+                .map(|agent| (agent.browser, browser_agent_label(&agent.name)))
                 .collect();
             // A hand-over the model now shows, or can no longer show, is
             // no longer waited on.
@@ -936,17 +934,21 @@ impl Cagents {
                         && agent.control != BrowserControl::Ended
                 })
             });
-            #[cfg(target_os = "linux")]
-            let seen = &self.browser_agents.seen;
-            #[cfg(target_os = "linux")]
-            self.browser_agents.refused.retain(|browser| {
-                let control = |list: &[BrowserAgent]| {
-                    list.iter()
-                        .find(|agent| agent.browser == *browser)
-                        .map(|agent| agent.control)
-                };
-                control(&agents).is_some() && control(&agents) == control(seen)
-            });
+            let settled: Vec<BrowserId> = self
+                .browser_agents
+                .refused
+                .keys()
+                .copied()
+                .filter(|browser| {
+                    !agents.iter().any(|agent| {
+                        agent.browser == *browser && agent.control == BrowserControl::Agent
+                    })
+                })
+                .collect();
+            for browser in settled {
+                self.browser_agents.refused.remove(&browser);
+                self.resolve_notice(NoticeKey::BrowserTakeOver(browser));
+            }
             #[cfg(target_os = "linux")]
             self.remember_agents_browsers(&agents);
             #[cfg(target_os = "linux")]
@@ -972,39 +974,111 @@ impl Cagents {
         (task, projection)
     }
 
-    /// Ends the stand-in of each pane the person opened blank whose owner
-    /// the window now knows. An agent's goes back to its saved page, in the
-    /// agent's profile; the person's runs on, and saves what it shows.
+    /// Settles every stand-in: see [`Self::settle_stand_in`]. Answers
+    /// whether any pane is to open again.
     #[cfg(target_os = "linux")]
-    fn settle_stand_ins(&mut self) {
+    fn settle_stand_ins(&mut self) -> bool {
         let cards: Vec<CardId> = self.browser_agents.standing_in.keys().copied().collect();
+        let mut reopened = false;
         for card in cards {
-            // A closed pane's stand-in goes with it: reopened, it is a copy.
-            let owner = match self.card_state(card) {
-                Some(state) if state.existence.is_open() => match &state.kind {
-                    CardKind::Browser(session) => Some(self.browser_pane_owner(card, session.id)),
-                    _ => None,
-                },
+            reopened |= self.settle_stand_in(card);
+        }
+        reopened
+    }
+
+    /// Ends the stand-in of pane `card`, which the person opened blank, once
+    /// the window knows its owner. An agent's goes back to its saved page, in
+    /// the agent's profile. The person's runs on and saves what it shows if
+    /// they went anywhere in it; one still blank opens its saved page, but
+    /// not over another address they are typing or opening. Answers whether the pane is
+    /// to open again, for which the caller asks a lifecycle sweep.
+    #[cfg(target_os = "linux")]
+    pub(super) fn settle_stand_in(&mut self, card: CardId) -> bool {
+        let Some(stand_in) = self.browser_agents.standing_in.get(&card) else {
+            return false;
+        };
+        // A closed pane's stand-in goes with it: reopened, it is a copy.
+        let saved = self
+            .card_state(card)
+            .filter(|state| state.existence.is_open())
+            .and_then(|state| match &state.kind {
+                CardKind::Browser(session) => Some(session),
                 _ => None,
-            };
-            if owner == Some(Owner::Unknown) {
-                continue;
+            });
+        let owner = saved.map(|saved| self.browser_pane_owner(card, saved.id));
+        let blank = stand_in.current_url.as_str() == crate::browser_agent::BLANK_PAGE
+            && stand_in.history.len() <= 1;
+        // An address opened before the blank page was there takes its place in
+        // the history, and shows nowhere else until its page is there.
+        let opening = stand_in
+            .history
+            .iter()
+            .any(|url| url.as_str() != crate::browser_agent::BLANK_PAGE);
+        let going_elsewhere =
+            blank && (opening || saved.is_some_and(|saved| self.other_address(card, saved)));
+        if owner == Some(Owner::Unknown) || (owner == Some(Owner::Person) && going_elsewhere) {
+            return false;
+        }
+        let live = self.browser_agents.standing_in.remove(&card);
+        self.browser_agents.unloaded.remove(&card);
+        if owner != Some(Owner::Person) {
+            return false;
+        }
+        if blank {
+            let running = matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)));
+            if running {
+                self.reopen_browser(card);
             }
-            let live = self.browser_agents.standing_in.remove(&card);
-            self.browser_agents.unloaded.remove(&card);
-            if owner == Some(Owner::Person)
-                && let Some(live) = live
-                && let Some(CardKind::Browser(session)) =
-                    self.card_state_mut(card).map(|state| &mut state.kind)
-            {
-                *session = live;
-                let browser = session.id;
-                self.persist();
-                // This window made the session it stood in with, which no
-                // agent's page ever ran.
-                self.remember_persons_browser(browser);
+            return running;
+        }
+        if let Some(live) = live
+            && let Some(CardKind::Browser(session)) =
+                self.card_state_mut(card).map(|state| &mut state.kind)
+        {
+            *session = live;
+            let browser = session.id;
+            self.persist();
+            // This window made the session it stood in with, which no
+            // agent's page ever ran.
+            self.remember_persons_browser(browser);
+        }
+        false
+    }
+
+    /// Whether the address bar of pane `card`, standing in blank for `saved`,
+    /// holds an address of the person's own: one they are typing, or one they
+    /// opened that the page hasn't reached yet.
+    #[cfg(target_os = "linux")]
+    fn other_address(&self, card: CardId, saved: &crate::model::BrowserSession) -> bool {
+        let Some(CardRuntime::Browser(browser)) = self.cards.get(&card) else {
+            return false;
+        };
+        match &browser.address {
+            BrowserAddress::UserInput(text) => text != saved.current_url.as_str(),
+            BrowserAddress::Location { authoritative, .. } => {
+                *authoritative != saved.current_url
+                    && authoritative.as_str() != crate::browser_agent::BLANK_PAGE
             }
         }
+    }
+
+    /// Closes browser pane `card`'s page and returns the pane to the
+    /// lifecycle, whose next sweep starts it again from its saved session.
+    #[cfg(target_os = "linux")]
+    fn reopen_browser(&mut self, card: CardId) {
+        if let Some(CardRuntime::Browser(browser)) = self.cards.remove(&card) {
+            let _ = browser.handle.set_visible(false);
+            self.begin_browser_teardown(browser.handle);
+        }
+        self.resolve_notice(NoticeKey::PaneUnload(card));
+        self.cards.insert(card, CardRuntime::Loading);
+        self.lifecycle.register(
+            card,
+            self.exposure(card),
+            Residency::Hibernated,
+            Instant::now(),
+        );
+        self.set_residency(card, Residency::Hibernated);
     }
 
     /// Closes each agent's page found running in the person's profile and
@@ -1029,19 +1103,7 @@ impl Cagents {
                 ?card,
                 "an agent's browser pane ran in the person's profile; reopening it in the agent's"
             );
-            if let Some(CardRuntime::Browser(browser)) = self.cards.remove(card) {
-                let _ = browser.handle.set_visible(false);
-                self.begin_browser_teardown(browser.handle);
-            }
-            self.resolve_notice(NoticeKey::PaneUnload(*card));
-            self.cards.insert(*card, CardRuntime::Loading);
-            self.lifecycle.register(
-                *card,
-                self.exposure(*card),
-                Residency::Hibernated,
-                Instant::now(),
-            );
-            self.set_residency(*card, Residency::Hibernated);
+            self.reopen_browser(*card);
         }
         !misplaced.is_empty()
     }
@@ -1083,19 +1145,29 @@ impl Cagents {
 
     /// The message the person's first press or key in agent pane `card`
     /// sends, while the agent controls it: it takes the page over, and the
-    /// input still reaches the page.
+    /// input still reaches the page. If that fails, the next one asks again:
+    /// see [`Self::browser_holds_input`].
     #[cfg(target_os = "linux")]
     pub(super) fn browser_take_over_on_input(&self, card: CardId) -> Option<Message> {
         let agent = self.card_browser_agent(card)?;
         (agent.control == BrowserControl::Agent
             && !self.workspace_write_held()
-            && !self.browser_agents.requested.contains_key(&agent.browser)
-            && !self.browser_agents.refused.contains(&agent.browser))
+            && !self.browser_agents.requested.contains_key(&agent.browser))
         .then_some(Message::BrowserAgent(Action::SetControl {
             browser: agent.browser,
             control: BrowserControl::Person,
             pressed: true,
         }))
+    }
+
+    /// Whether what the person presses and types in agent pane `card` is kept
+    /// from the page: taking it over failed, and it is still the agent's.
+    #[cfg(target_os = "linux")]
+    pub(super) fn browser_holds_input(&self, card: CardId) -> bool {
+        self.card_browser_agent(card).is_some_and(|agent| {
+            agent.control == BrowserControl::Agent
+                && self.browser_agents.refused.contains_key(&agent.browser)
+        })
     }
 
     /// Input in an agent-controlled page needs the same hand-over as its button.
@@ -1186,6 +1258,15 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if pressed
+                    && self
+                        .browser_agents
+                        .refused
+                        .get(&browser)
+                        .is_some_and(|refused| refused.elapsed() < TAKE_OVER_PAUSE)
+                {
+                    return Task::none();
+                }
                 if self.refuse_workspace_write() {
                     return Task::none();
                 }
@@ -1205,6 +1286,18 @@ impl Cagents {
                 pressed,
                 result,
             } => {
+                // The daemon may save a hand-over and then fail to read the
+                // pane back. What the model shows happened didn't fail.
+                let result = match result {
+                    Err(_)
+                        if self
+                            .browser_agent(browser)
+                            .is_some_and(|agent| agent.control == control) =>
+                    {
+                        Ok(())
+                    }
+                    result => result,
+                };
                 // Granted: the model already shows it, or its edge will.
                 if result.is_ok()
                     && self.browser_agent(browser).is_none_or(|agent| {
@@ -1231,24 +1324,25 @@ impl Cagents {
                     if self.browser_agents.requested.get(&browser) == Some(&control) {
                         self.browser_agents.requested.remove(&browser);
                     }
-                    #[cfg(target_os = "linux")]
-                    if control == BrowserControl::Person {
-                        self.browser_agents.refused.insert(browser);
-                    }
                     tracing::warn!(%browser, ?control, message = %failure.message, details = failure.details, "an agent browser pane's hand-over failed");
-                    self.status = Some(
-                        TransientNotice::error(
-                            Raised::Asked,
-                            match control {
-                                BrowserControl::Person => "Couldn't take over this page",
-                                _ => "Couldn't return this page",
-                            },
-                        )
-                        .with_details(failure.cause()),
-                    );
+                    let notice = match control {
+                        BrowserControl::Person => {
+                            if self
+                                .browser_agent(browser)
+                                .is_some_and(|agent| agent.control == BrowserControl::Agent)
+                            {
+                                self.browser_agents.refused.insert(browser, Instant::now());
+                            }
+                            TransientNotice::error(Raised::Asked, "Couldn't take over this page")
+                                .with_key(NoticeKey::BrowserTakeOver(browser))
+                        }
+                        _ => TransientNotice::error(Raised::Asked, "Couldn't return this page"),
+                    };
+                    self.status = Some(notice.with_details(failure.cause()));
                 }
                 Task::none()
             }
+            Action::FocusOwner(owner) => self.focus_attention_card(owner),
             #[cfg(target_os = "linux")]
             Action::PopupOpened { opener, result } => {
                 let Err(failure) = result else {
@@ -1752,6 +1846,65 @@ impl Cagents {
         }
     }
 
+    /// The provider, open pane card, and kind (chat vs terminal) of the agent
+    /// that owns `agent`'s browser pane, resolved from its lineage.
+    fn browser_agent_owner(
+        &self,
+        agent: &BrowserAgent,
+    ) -> (Option<Provider>, Option<(CardId, bool)>) {
+        let lineage = agent.lineage.0;
+        let matches_terminal = |terminal: &crate::model::TerminalSession| {
+            terminal.id == lineage
+                || terminal.recovery_origin == Some(lineage)
+                || terminal.predecessor == Some(lineage)
+        };
+        let known_provider = || {
+            self.workspace_model
+                .agents
+                .iter()
+                .find(|known| {
+                    known.session.as_ref().is_some_and(|session| match session {
+                        crate::agent_execution::HostedSession::Chat(session) => {
+                            session.id == lineage
+                                || session.terminal.as_deref().is_some_and(matches_terminal)
+                        }
+                        crate::agent_execution::HostedSession::Terminal(session) => {
+                            matches_terminal(session)
+                        }
+                    }) || known.console.as_ref().is_some_and(matches_terminal)
+                })
+                .map(|known| known.spec.provider)
+        };
+        let open = self.durable.cards.iter().find(|card| {
+            card.existence.is_open()
+                && !self.closes_out_of_sight(card.id)
+                && match &card.kind {
+                    CardKind::Chat(session) => {
+                        session.id == lineage
+                            || session.terminal.as_deref().is_some_and(matches_terminal)
+                    }
+                    CardKind::Terminal(session) => matches_terminal(session),
+                    _ => false,
+                }
+        });
+        if let Some(card) = open {
+            let (provider, is_terminal) = match &card.kind {
+                CardKind::Chat(session) => (Some(session.launch.provider), false),
+                CardKind::Terminal(session) => (
+                    self.sidebar_state
+                        .card_activity(card.id)
+                        .map(|activity| activity.provider)
+                        .or_else(|| Provider::recognize_launch(&session.launch))
+                        .or_else(known_provider),
+                    true,
+                ),
+                _ => (None, false),
+            };
+            return (provider, Some((card.id, is_terminal)));
+        }
+        (known_provider(), None)
+    }
+
     /// The indicator for an agent's browser pane, beside its address bar.
     pub(super) fn browser_agent_indicator<'a>(
         &'a self,
@@ -1759,6 +1912,7 @@ impl Cagents {
         browser: BrowserId,
     ) -> Option<Element<'a, Message>> {
         let agent = self.browser_agent(browser)?;
+        let (owner_provider, owner_target) = self.browser_agent_owner(agent);
         let Indicator {
             chip,
             tip,
@@ -1776,8 +1930,14 @@ impl Cagents {
                 design::Tone::Themed(design::muted_color)
             }
         };
+        let icon: Element<'a, Message> = match owner_provider {
+            Some(provider) => widget::icon(crate::ui_controls::provider_icon(provider))
+                .size(12)
+                .into(),
+            None => widget::icon(Icon::Agent.handle()).size(12).into(),
+        };
         let mut parts = vec![
-            widget::icon(Icon::Agent.handle()).size(12).into(),
+            icon,
             design::caption(chip)
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .class(cosmic::theme::Text::Default)
@@ -1788,34 +1948,114 @@ impl Cagents {
         if agent.control == BrowserControl::Agent && agent_pages() == AgentPages::Run {
             parts.push(live_dot(tone, live));
         }
-        let chip = widget::container(
-            widget::row::with_children(parts)
-                .align_y(Alignment::Center)
-                .spacing(space::XXS),
-        )
-        .padding([1.0, space::XS + space::XXS])
-        .class(cosmic::theme::Container::custom(move |theme| {
-            let color = tone.resolve(theme);
-            let mut wash = color;
-            wash.a *= 0.18;
-            widget::container::Style {
-                background: Some(cosmic::iced::Background::Color(wash)),
-                text_color: Some(color),
-                icon_color: Some(color),
-                border: cosmic::iced::Border {
-                    radius: design::RADIUS_XS.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
+        let chip_row = widget::row::with_children(parts)
+            .align_y(Alignment::Center)
+            .spacing(space::XXS);
+        let chip: Element<'a, Message> = match owner_target {
+            Some((owner_card, _)) => {
+                let owner_name = match crate::names::normalize_card_name(&agent.name) {
+                    Some(name) => format!("Open {name}"),
+                    None => "Open owning agent".to_owned(),
+                };
+                widget::button::custom(chip_row)
+                    .id(card_control_id(card, "browser.agent-owner"))
+                    .name(owner_name)
+                    .padding([1.0, space::XS + space::XXS])
+                    .class(cosmic::theme::Button::Custom {
+                        active: Box::new(move |focused, theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.18;
+                            crate::ui_controls::focus_ring(
+                                widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(wash)),
+                                    text_color: Some(color),
+                                    icon_color: Some(color),
+                                    border_radius: design::RADIUS_XS.into(),
+                                    ..design::button_style()
+                                },
+                                focused,
+                                theme,
+                            )
+                        }),
+                        hovered: Box::new(move |focused, theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.28;
+                            crate::ui_controls::focus_ring(
+                                widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(wash)),
+                                    text_color: Some(color),
+                                    icon_color: Some(color),
+                                    border_radius: design::RADIUS_XS.into(),
+                                    ..design::button_style()
+                                },
+                                focused,
+                                theme,
+                            )
+                        }),
+                        pressed: Box::new(move |focused, theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.34;
+                            crate::ui_controls::focus_ring(
+                                widget::button::Style {
+                                    background: Some(cosmic::iced::Background::Color(wash)),
+                                    text_color: Some(color),
+                                    icon_color: Some(color),
+                                    border_radius: design::RADIUS_XS.into(),
+                                    ..design::button_style()
+                                },
+                                focused,
+                                theme,
+                            )
+                        }),
+                        disabled: Box::new(move |theme| {
+                            let color = tone.resolve(theme);
+                            let mut wash = color;
+                            wash.a *= 0.18;
+                            widget::button::Style {
+                                background: Some(cosmic::iced::Background::Color(wash)),
+                                text_color: Some(color),
+                                icon_color: Some(color),
+                                border_radius: design::RADIUS_XS.into(),
+                                ..design::button_style()
+                            }
+                        }),
+                    })
+                    .on_press(Message::BrowserAgent(Action::FocusOwner(owner_card)))
+                    .into()
             }
-        }));
+            None => widget::container(chip_row)
+                .padding([1.0, space::XS + space::XXS])
+                .class(cosmic::theme::Container::custom(move |theme| {
+                    let color = tone.resolve(theme);
+                    let mut wash = color;
+                    wash.a *= 0.18;
+                    widget::container::Style {
+                        background: Some(cosmic::iced::Background::Color(wash)),
+                        text_color: Some(color),
+                        icon_color: Some(color),
+                        border: cosmic::iced::Border {
+                            radius: design::RADIUS_XS.into(),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                }))
+                .into(),
+        };
         let wait_reason = self
             .workspace_write_hold_reason()
             .filter(|_| action.is_some());
-        let tip = match wait_reason {
+        let mut tip = match wait_reason {
             Some(reason) => format!("{tip} {reason}."),
             None => tip,
         };
+        if let Some(note) = browser_agent_owner_tip(&agent.name, owner_target, owner_provider) {
+            tip.push('\n');
+            tip.push_str(&note);
+        }
         let mut row = vec![crate::interaction::tooltip_above(chip, tip)];
         if let Some(HandOver {
             label,
@@ -1896,6 +2136,48 @@ impl Cagents {
         )
         .center(Length::Fill)
         .into()
+    }
+}
+
+/// Extra tooltip line naming what clicking the browser agent chip opens and/or
+/// which provider owns the page, without repeating a provider already stated by
+/// `name`.
+fn browser_agent_owner_tip(
+    name: &str,
+    owner_target: Option<(CardId, bool)>,
+    owner_provider: Option<Provider>,
+) -> Option<String> {
+    let trimmed = name.trim();
+    let names_provider = |provider: Provider| {
+        trimmed.eq_ignore_ascii_case(provider.label())
+            || trimmed.eq_ignore_ascii_case(provider.chat_title())
+    };
+    match (owner_target, owner_provider) {
+        (Some((_, is_terminal)), Some(provider)) if !names_provider(provider) => {
+            let kind = if is_terminal { "terminal" } else { "chat" };
+            Some(format!("Opens its {} {kind}", provider.label()))
+        }
+        (Some((_, is_terminal)), _) => Some(
+            if is_terminal {
+                "Opens its terminal"
+            } else {
+                "Opens its chat"
+            }
+            .to_owned(),
+        ),
+        (None, Some(provider)) if !names_provider(provider) => Some(provider.label().to_owned()),
+        (None, _) => None,
+    }
+}
+
+/// The title an agent's browser pane shows: its owner's name plus `Browser`, or
+/// `"An agent · Browser"` when the owner name is blank or normalizes to nothing
+/// so it never collides with a user-opened bare `"Browser"` pane.
+fn browser_agent_label(name: &str) -> String {
+    if crate::names::normalize_card_name(name).is_some() {
+        crate::agent_execution::agent_label(name, Some(crate::model::BrowserSession::UNSITED))
+    } else {
+        format!("An agent · {}", crate::model::BrowserSession::UNSITED)
     }
 }
 

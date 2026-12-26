@@ -14,7 +14,8 @@
 //                   with the turn started and not finished, which is what
 //                   cagents reads a Codex terminal's activity from. Any other
 //                   prompt, or a line typed at the prompt, gets an invented
-//                   reply and finishes its turn. See docs/fixtures.md.
+//                   reply and finishes its turn, which the app-server peer that
+//                   next resumes the conversation shows. See docs/fixtures.md.
 //   codex resume ID
 //                   shows the saved native fixture turn for ID when its
 //                   app-server peer wrote one beside the rollout.
@@ -210,12 +211,31 @@ function startTurn(text) {
     return true;
 }
 
+// Keeps the finished turns beside the rollout, as codex-tool-rows.py does, for
+// the app-server peer that next resumes this conversation.
+const finished = [];
+function saveTurn(text, answer) {
+    const turn = crypto.randomUUID();
+    const at = Math.floor(Date.now() / 1000);
+    finished.push({
+        id: turn, status: 'completed', error: null, startedAt: at, completedAt: at, durationMs: 0,
+        items: [
+            { id: `${turn}-user`, type: 'userMessage', content: [{ type: 'text', text }] },
+            { id: `${turn}-answer`, type: 'agentMessage', text: answer },
+        ],
+    });
+    fs.writeFileSync(path.join(path.dirname(rolloutPath), `turn-${id}.json`), JSON.stringify({
+        thread: id, child: crypto.randomUUID(), latest: finished.at(-1), earlier: finished.slice(0, -1),
+    }), { mode: 0o600 });
+}
+
 function reply(text) {
     record('event_msg', { type: 'task_started', started_at: Math.floor(Date.now() / 1000) });
     record('event_msg', { type: 'user_message', message: text });
     const answer = `Fixture reply: ${text}`;
     record('event_msg', { type: 'agent_message', message: answer });
     record('event_msg', { type: 'task_complete', last_agent_message: answer });
+    saveTurn(text, answer);
     out(`\n\n${dim('•')} ${answer}\n`);
 }
 

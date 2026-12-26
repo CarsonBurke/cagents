@@ -32,10 +32,10 @@ impl Running {
     }
 
     /// Makes way for another session. One that was told to stop keeps its
-    /// speech: its capture ends promptly, its last finals are queued ahead
-    /// of the next session's work, and they are all reported.
+    /// speech: its capture ends a moment after the stop, its last finals are
+    /// queued ahead of the next session's work, and they are all reported.
     fn supersede(self) {
-        if self.control.stop.load(Ordering::Acquire) {
+        if self.control.stop.get().is_some() {
             let _ = self.thread.join();
         } else {
             self.cancel();
@@ -101,7 +101,7 @@ pub fn run() -> std::process::ExitCode {
                 if let Some(current) = running.take_if(|current| current.session == session) {
                     // The thread finishes on its own: the last finals and
                     // the end follow through the recognizer.
-                    current.control.stop.store(true, Ordering::Release);
+                    let _ = current.control.stop.set(Instant::now());
                     running = Some(current);
                 }
             }

@@ -19,16 +19,28 @@ pub(super) enum TabMark {
     Own,
 }
 
+/// The mark `status` puts in the place of a tab's own. A page can ask
+/// something before it has loaded, and goes no further until it is answered,
+/// so on a shrunk tab, which has room for one mark, what it asks comes before
+/// a spinner.
+fn status_mark(
+    status: Option<&TabStatus>,
+    marked: sidebar::AttentionSummary,
+    compact: bool,
+) -> Option<TabMark> {
+    status
+        .map(|status| status.mark)
+        .filter(|mark| !(compact && marked.pages != 0 && *mark == TabMark::Spinner))
+}
+
+mod kept;
 mod notice_visibility;
 
-/// What a tab spends beside its title at its natural width: its frame and
-/// mark, then room for a close control, a chat switch and an attention mark
-/// with its count, so none of them cuts into a title the tab was sized for.
-const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
-    + design::ROW_ICON_SIZE as f32
-    + space::S
-    + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
-    + 40.0;
+/// What a tab spends beside its title at its natural width: its frame,
+/// leading provider/card icon, and optional trailing state mark. Hover
+/// actions (`switch`, `×`) overlay the trailing end on pointer hover or
+/// keyboard focus and take no resting room.
+const TAB_CHROME_WIDTH: f32 = 144.0;
 
 /// The room a page's title asks for, whatever it says: a page may change its
 /// title every second, and the tabs share the width of the longest.
@@ -271,6 +283,7 @@ impl State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Popup {
     NewTab,
+    TitleBarOverflow,
     Notices,
     /// The waiting update's list of who it waits for.
     Update,
@@ -287,6 +300,7 @@ impl Popup {
     pub(super) fn opener(self) -> widget::Id {
         widget::Id::new(match self {
             Self::NewTab => TOOLBAR_FOCUS_ID,
+            Self::TitleBarOverflow => TITLEBAR_OVERFLOW_CONTROL_ID,
             Self::Notices => NOTICES_CONTROL_ID,
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
@@ -304,6 +318,7 @@ impl Popup {
             // from wherever the keyboard is rather than from a count of
             // their own.
             Self::NewTab => Some(widget::Id::new("chrome.new-tab.menu")),
+            Self::TitleBarOverflow => Some(widget::Id::new("chrome.overflow.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
             Self::Accounts => Some(widget::Id::new("account.popover")),
@@ -320,6 +335,20 @@ impl Popup {
     /// [`crate::ui_controls::scrolling_popover`]'s frame.
     pub(super) fn scrolls(self) -> bool {
         matches!(self, Self::Phone | Self::Accounts)
+    }
+
+    /// Whether plain Up and Down arrows step through the popup's controls
+    /// alongside Tab.
+    fn steps_with_arrows(self) -> bool {
+        matches!(
+            self,
+            Self::NewTab
+                | Self::TitleBarOverflow
+                | Self::Device
+                | Self::Accounts
+                | Self::Phone
+                | Self::Notices
+        )
     }
 
     /// How the popup closes: see [`crate::ui_controls::Close`]. An account
@@ -344,45 +373,27 @@ pub enum NewTab {
     Editor,
 }
 
-// Threads choose their model in the composer; backend details are automatic.
-const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
-    (
-        "New chat",
-        "Choose a model and start a chat",
-        NewTab::Thread,
-        "chrome.new-tab.thread",
-    ),
-    (
-        "Resume chat",
-        "Pick up an earlier chat in this project or another",
-        NewTab::Resume,
-        "chrome.new-tab.resume",
-    ),
-    (
-        "Terminal",
-        "Shell in the current worktree",
-        NewTab::Terminal,
-        "chrome.new-tab.terminal",
-    ),
-    (
-        "Editor",
-        // The menu names the worktree, or what it needs; see `new_tab_menu`.
-        "Browse and edit files in the current worktree",
-        NewTab::Editor,
-        "chrome.new-tab.editor",
-    ),
-    (
-        "Browser",
-        "Open a browser tab",
-        NewTab::Browser,
-        "chrome.new-tab.browser",
-    ),
+const NEW_TAB_CHOICES: [(&str, NewTab, &str); 5] = [
+    ("New chat", NewTab::Thread, "chrome.new-tab.thread"),
+    ("Resume chat", NewTab::Resume, "chrome.new-tab.resume"),
+    ("Terminal", NewTab::Terminal, "chrome.new-tab.terminal"),
+    ("Editor", NewTab::Editor, "chrome.new-tab.editor"),
+    ("Browser", NewTab::Browser, "chrome.new-tab.browser"),
 ];
 
 /// The new-tab menu's choices.
-pub(super) fn new_tab_choices()
--> impl Iterator<Item = (&'static str, &'static str, NewTab, &'static str)> {
+pub(super) fn new_tab_choices() -> impl Iterator<Item = (&'static str, NewTab, &'static str)> {
     NEW_TAB_CHOICES.into_iter()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverflowCommand {
+    AddSlot,
+    ToggleWorkspace,
+    ToggleInspectors,
+    Commands,
+    Worktrees,
+    Candidates,
 }
 
 #[derive(Debug, Clone)]
@@ -409,6 +420,7 @@ pub enum Action {
     Reveal(CardId),
     ToggleProjects,
     ToggleNewTab,
+    ToggleOverflow,
     ToggleNotices,
     NoticeVisible(u64),
     /// Opens or closes the waiting update's popover.
@@ -426,6 +438,7 @@ pub enum Action {
     /// The pointer came over the tab strip, or left it.
     TabsHover(bool),
     Launch(NewTab),
+    RunOverflow(OverflowCommand),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,6 +475,7 @@ enum PaneMenuCommand {
     MoveToChannel,
     MoveToAnotherProject,
     MoveBack(crate::model::ProjectId),
+    PickSlotPane,
     OpenInChannel,
     RemoveFromWorkspace,
 }
@@ -537,6 +551,9 @@ impl widget::menu::Action for PaneMenu {
             PaneMenuCommand::CloseToRight => Action::CloseToRight(id),
             PaneMenuCommand::Close => return Message::CloseCard(id),
             PaneMenuCommand::EndChat => return Message::EndCard(id),
+            PaneMenuCommand::PickSlotPane => {
+                return Message::Slots(slots::Action::Pick(slots::Pick::Replace(id)));
+            }
             PaneMenuCommand::OpenInChannel => {
                 return Message::Slots(slots::Action::OpenInChannel(id));
             }
@@ -567,8 +584,10 @@ impl widget::menu::Action for PaneMenu {
 }
 
 const NOTICES_CONTROL_ID: &str = "chrome.notices";
-/// The rename's field, and how wide the rename is drawn.
+/// The rename's controls, and how wide the rename is drawn.
 pub(super) const RENAME_INPUT: &str = "chrome.rename.input";
+const RENAME_CANCEL: &str = "chrome.rename.cancel";
+const RENAME_SUBMIT: &str = "chrome.rename.submit";
 pub(super) const RENAME_WIDTH: f32 = 400.0;
 const RETIRING_NOTICES_ID: &str = "chrome.notices.retiring";
 /// What Notices keeps free around its notices, beside the scrollbar's rail.
@@ -658,6 +677,26 @@ pub(super) fn notice_restore_id(id: u64) -> String {
     format!("chrome.notices.restore.{id}")
 }
 
+pub(super) fn notice_release_notes_id(id: u64) -> String {
+    format!("chrome.notices.release-notes.{id}")
+}
+
+pub(super) fn notice_show_window_id(id: u64) -> String {
+    format!("chrome.notices.show-window.{id}")
+}
+
+pub(super) fn notice_edit_creation_id(id: u64) -> String {
+    format!("chrome.notices.edit-creation.{id}")
+}
+
+pub(super) fn notice_sign_in_id(id: u64) -> String {
+    format!("chrome.notices.sign-in.{id}")
+}
+
+pub(super) fn notice_reopen_id(id: u64) -> String {
+    format!("chrome.notices.reopen.{id}")
+}
+
 pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
@@ -669,6 +708,23 @@ pub(super) fn notice_open_pane_id(id: u64) -> String {
 fn notice_copy_id(id: u64) -> String {
     format!("chrome.notices.copy.{id}")
 }
+
+fn directory_label(path: &Path) -> Cow<'_, str> {
+    path.file_name()
+        .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
+}
+
+/// Window width below which the title bar's right-hand workflow tools fold
+/// into a single `···` menu so narrow windows keep readable tabs.
+const NARROW_TITLEBAR_WIDTH: f32 = 1000.0;
+
+const TITLEBAR_OVERFLOW_CONTROL_ID: &str = "chrome.overflow.control";
+
+/// Narrowest tab width that still shows a close control on hover for an
+/// unfocused tab: enough for the leading mark, a readable title prefix, and
+/// the compact close target without crowding out clicks to select the tab.
+/// The focused tab keeps its close control at every width.
+const COMPACT_HOVER_CLOSE_MIN_WIDTH: f32 = 84.0;
 
 fn command<'a>(
     icon: impl Into<widget::icon::Handle>,
@@ -698,13 +754,26 @@ impl Cagents {
         self.leave_window_overlay()
     }
 
-    /// Keep Tab traversal and global shortcuts inside the open popup.
-    /// Answers a key a rename or an open popup owns, with the projection
-    /// the answer needs: typing into the rename and moving focus within a
-    /// popup project nothing. `None` when neither owns the key.
+    /// Answers a key a rename or an open popup owns, when no control inside
+    /// captured it first.
+    #[cfg(test)]
     pub(super) fn chrome_key_event(
         &mut self,
         event: &keyboard::Event,
+    ) -> Option<(Task<Message>, Projection)> {
+        self.chrome_key_event_captured(event, false)
+    }
+
+    /// Keep Tab traversal and global shortcuts inside the open popup.
+    /// Answers a key a rename or an open popup owns, with the projection
+    /// the answer needs: typing into the rename and moving focus within a
+    /// popup project nothing. `None` when neither owns the key. `captured` is
+    /// whether a control inside the popup already answered the key, such as a
+    /// nested keyboard list stepping on Up or Down.
+    pub(super) fn chrome_key_event_captured(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
     ) -> Option<(Task<Message>, Projection)> {
         if self.chrome_ui.rename.is_some() {
             if is_escape_press(event) {
@@ -713,10 +782,6 @@ impl Cagents {
             return Some((Task::none(), Projection::Unchanged));
         }
         let popup = self.chrome_ui.popup?;
-        if self.modal_is_open() {
-            self.chrome_ui.close();
-            return None;
-        }
         // Its keys are still the reader's, wherever they were.
         if self.chrome_ui.popup_opened_itself {
             return None;
@@ -733,7 +798,7 @@ impl Cagents {
                 key: keyboard::Key::Named(key),
                 modifiers,
                 ..
-            } if popup == Popup::NewTab && modifiers.is_empty() => match key {
+            } if !captured && popup.steps_with_arrows() && modifiers.is_empty() => match key {
                 keyboard::key::Named::ArrowUp => Some(true),
                 keyboard::key::Named::ArrowDown => Some(false),
                 _ => None,
@@ -841,7 +906,11 @@ impl Cagents {
             }
             Popup::Update => self.waiting_focus_ring(),
             // Their Tab walks what they draw: see `Popup::focus_scope`.
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => Vec::new(),
+            Popup::NewTab
+            | Popup::TitleBarOverflow
+            | Popup::Device
+            | Popup::Phone
+            | Popup::Accounts => Vec::new(),
         }
     }
 
@@ -867,6 +936,23 @@ impl Cagents {
         Task::none()
     }
 
+    /// Closes the narrow-window overflow popover once the workspace widens past
+    /// [`NARROW_TITLEBAR_WIDTH`] and its opener button unmounts, so keyboard
+    /// focus is never stranded inside an unanchored popup.
+    pub(super) fn reconcile_overflow_popup(&mut self) -> Task<Message> {
+        if self.chrome_ui.popup != Some(Popup::TitleBarOverflow) || self.titlebar_overflow_folded()
+        {
+            return Task::none();
+        }
+        if self.modal_is_open() {
+            self.chrome_ui.close();
+            return Task::none();
+        }
+        let opened_for = self.popup_opened_for();
+        self.chrome_ui.close();
+        self.leave_popup(opened_for, self.notice_focus_fallback())
+    }
+
     /// Focuses the control popup `popup`'s keyboard is on again, as once
     /// its surface has opened.
     #[cfg(target_os = "linux")]
@@ -875,11 +961,15 @@ impl Cagents {
     }
 
     /// Puts the keyboard on the control popup `popup` is on, or opens on:
-    /// the first one, for a popup whose Tab walks what it draws. A popup
-    /// that opened by itself leaves the keyboard where it is.
+    /// the first one, for a popup whose Tab walks what it draws, but for the
+    /// phone popover, whose first can change a phone. A popup that opened by
+    /// itself leaves the keyboard where it is.
     fn focus_chrome_popup(&mut self, popup: Popup) -> Task<Message> {
         if self.chrome_ui.popup_opened_itself {
             return Task::none();
+        }
+        if popup == Popup::Phone {
+            return self.enter_phone_popover();
         }
         if let Some(scope) = popup.focus_scope() {
             return crate::ui_controls::focus_within(scope, crate::ui_controls::FocusStep::First);
@@ -979,6 +1069,7 @@ impl Cagents {
                     && !self.adopt_automation_approval_keyboard_nav(restore)
                     && !self.adopt_session_recovery_keyboard_nav(restore)
                     && !self.adopt_resume_keyboard_nav(restore)
+                    && !self.adopt_settings_reset_keyboard_nav(restore)
                 {
                     self.core.set_keyboard_nav(restore);
                 }
@@ -1272,24 +1363,10 @@ impl Cagents {
                     focus
                 }
             }
-            Action::CopyPath(id) => match self.cards.get(&id) {
-                Some(CardRuntime::Repository(runtime)) => runtime
-                    .selected_path()
-                    .map(|path| runtime.descriptor.worktree.join(path))
-                    .or_else(|| Some(runtime.descriptor.worktree.clone())),
-                _ => self
-                    .card_state(id)
-                    .and_then(super::worktree_ui::card_directory)
-                    .map(Path::to_path_buf),
-            }
-            .map_or_else(Task::none, |path| {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(path.display().to_string())
+            Action::CopyPath(id) => self.pane_path(id).map_or_else(Task::none, |path| {
+                chat_ui::copy_saying(path.display().to_string(), "Copied path")
             }),
-            Action::CopyCommand(command) => {
-                chat_ui::invalidate_copy_intent();
-                iced::clipboard::write(command)
-            }
+            Action::CopyCommand(command) => chat_ui::copy_saying(command, "Copied command"),
             Action::Reveal(id) => {
                 let was_collapsed = self.chrome_ui.projects_collapsed;
                 self.chrome_ui.projects_collapsed = false;
@@ -1327,11 +1404,17 @@ impl Cagents {
                 }
             }
             Action::ToggleNewTab
+            | Action::ToggleOverflow
             | Action::ToggleNotices
             | Action::ToggleUpdate
             | Action::ShowNoticesFor(_) => {
                 let popup = if matches!(action, Action::ToggleNewTab) {
                     Popup::NewTab
+                } else if matches!(action, Action::ToggleOverflow) {
+                    if !self.titlebar_overflow_folded() {
+                        return Task::none();
+                    }
+                    Popup::TitleBarOverflow
                 } else if matches!(action, Action::ToggleUpdate) {
                     if self.idle_wait().is_none() {
                         return Task::none();
@@ -1381,6 +1464,33 @@ impl Cagents {
                     NewTab::Resume => self.update_resume(resume_ui::Action::Open),
                     NewTab::Browser => cosmic::task::message(Message::NewBrowser),
                     NewTab::Editor => cosmic::task::message(Message::NewEditor),
+                }
+            }
+            Action::RunOverflow(command) => {
+                let opened_for = self.popup_opened_for();
+                self.chrome_ui.close();
+                match command {
+                    OverflowCommand::AddSlot => {
+                        cosmic::task::message(Message::Slots(slots::Action::Pick(slots::Pick::Add)))
+                    }
+                    OverflowCommand::ToggleWorkspace => {
+                        cosmic::task::message(Message::Slots(slots::Action::Toggle))
+                    }
+                    OverflowCommand::ToggleInspectors => Task::batch([
+                        self.leave_popup(opened_for, Popup::TitleBarOverflow.opener()),
+                        cosmic::task::message(Message::RunCommand(
+                            workspace_widget::GlobalShortcut::ToggleAllInspectors,
+                        )),
+                    ]),
+                    OverflowCommand::Commands => cosmic::task::message(Message::RunCommand(
+                        workspace_widget::GlobalShortcut::RunSavedCommand,
+                    )),
+                    OverflowCommand::Worktrees => cosmic::task::message(Message::RunCommand(
+                        workspace_widget::GlobalShortcut::OpenWorktrees,
+                    )),
+                    OverflowCommand::Candidates => cosmic::task::message(Message::RunCommand(
+                        workspace_widget::GlobalShortcut::OpenCandidates,
+                    )),
                 }
             }
             Action::TabsScrolled(offset) => {
@@ -1575,7 +1685,11 @@ impl Cagents {
         // first stop when "Dismiss all" precedes it.
         let ring = self.popup_focus_ring(popup);
         self.chrome_ui.focus_index = match popup {
-            Popup::NewTab | Popup::Device | Popup::Phone | Popup::Accounts => 0,
+            Popup::NewTab
+            | Popup::TitleBarOverflow
+            | Popup::Device
+            | Popup::Phone
+            | Popup::Accounts => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -1625,6 +1739,11 @@ impl Cagents {
                     .focus_scope()
                     .expect("the new-tab menu has a scope"))
                 .into(),
+            Popup::TitleBarOverflow => widget::container(self.titlebar_overflow_menu())
+                .id(Popup::TitleBarOverflow
+                    .focus_scope()
+                    .expect("the title bar overflow menu has a scope"))
+                .into(),
             Popup::Notices => self.notices_list(),
             Popup::Update => self.idle_wait().map_or_else(
                 || iced::widget::Space::new().into(),
@@ -1648,40 +1767,69 @@ impl Cagents {
         }
     }
 
+    /// Where a new terminal starts, described for the new-tab menu: the folder
+    /// or worktree it will open in, or the home folder when it opens there.
+    pub(super) fn new_tab_terminal_description(&self) -> Cow<'static, str> {
+        let directory = self
+            .terminal_directory()
+            .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+        if crate::ui_controls::home_folder().is_some_and(|home| directory.as_path() == home) {
+            if crate::device::is_remote() {
+                Cow::Borrowed("Shell in the home folder")
+            } else {
+                Cow::Borrowed("Shell in your home folder")
+            }
+        } else {
+            Cow::Owned(format!("Shell in {}", directory_label(&directory)))
+        }
+    }
+
     /// The new-tab menu's content: a heading and a row for each kind of tab.
     pub(super) fn new_tab_menu(&self) -> Element<'_, Message> {
-        // Read once: the row says where an editor would open, so choosing it
-        // is never a surprise, or else what the person has to do first.
-        let editor = match self.editor_worktree() {
-            Some(key) => format!(
+        // Read once: each row says where it would open, so choosing it is
+        // never a surprise, or else what the person has to do first.
+        let terminal = self.new_tab_terminal_description();
+        let editor = self.editor_worktree().map(|key| {
+            format!(
                 "Browse and edit files in {}",
-                key.canonical_path.file_name().map_or_else(
-                    || key.canonical_path.to_string_lossy(),
-                    |name| name.to_string_lossy()
-                )
-            ),
-            None => self.editor_unavailable_reason().to_owned(),
-        };
+                directory_label(&key.canonical_path)
+            )
+        });
         let tip = |action| {
             crate::interaction::RichTip::new(workspace_widget::shortcut_descriptor(action).label)
                 .shortcut_maybe(self.shortcut_here(action))
-                .into()
         };
-        let items = new_tab_choices().map(|(label, description, kind, id)| {
-            let description: std::borrow::Cow<'_, str> = match kind {
-                NewTab::Editor => editor.clone().into(),
-                _ => description.into(),
-            };
+        let items = new_tab_choices().map(|(label, kind, id)| {
             let icon = match kind {
                 NewTab::Terminal => Icon::Terminal.handle(),
                 NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
                 NewTab::Browser => Icon::Browser.handle(),
                 NewTab::Editor => Icon::TextFile.handle(),
             };
+            let description: Cow<'static, str> = match kind {
+                // Threads choose their model in the composer; backend details are automatic.
+                NewTab::Thread => Cow::Borrowed("Choose a model and start a chat"),
+                NewTab::Resume => {
+                    Cow::Borrowed("Pick up an earlier chat in this project or another")
+                }
+                NewTab::Terminal => terminal.clone(),
+                NewTab::Editor => match &editor {
+                    Some(description) => Cow::Owned(description.clone()),
+                    None => {
+                        let reason = self.editor_unavailable_reason();
+                        return crate::interaction::disabled_tooltip(
+                            crate::ui_controls::popover_item_unavailable(icon, label, reason)
+                                .id(widget::Id::new(id)),
+                            tip(workspace_widget::GlobalShortcut::NewEditor).note(reason),
+                        );
+                    }
+                },
+                NewTab::Browser => Cow::Borrowed("Open a browser tab"),
+            };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
-                NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread),
-                NewTab::Terminal => tip(workspace_widget::GlobalShortcut::NewTerminal),
-                NewTab::Editor => tip(workspace_widget::GlobalShortcut::NewEditor),
+                NewTab::Thread => tip(workspace_widget::GlobalShortcut::NewThread).into(),
+                NewTab::Terminal => tip(workspace_widget::GlobalShortcut::NewTerminal).into(),
+                NewTab::Editor => tip(workspace_widget::GlobalShortcut::NewEditor).into(),
                 NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
@@ -1691,8 +1839,7 @@ impl Cagents {
                     description,
                     Message::ChromeUi(Action::Launch(kind)),
                 )
-                .id(widget::Id::new(id))
-                .name(format!("New {label} tab")),
+                .id(widget::Id::new(id)),
                 tooltip,
             )
         });
@@ -2203,7 +2350,7 @@ impl Cagents {
                         design::scrollbar(),
                     ))
                     .height(Length::Shrink),
-                    design::component_base,
+                    design::floating_fill,
                 ),
             ])
             .spacing(space::S),
@@ -2235,22 +2382,32 @@ impl Cagents {
             .on_right_click(Message::NativeWindowAction(
                 cosmic::app::Action::ShowWindowMenu,
             ));
-        if let Some(end) = end {
-            header = header.end(end);
-        }
+        let mut has_window_controls = false;
         if window_controls {
             if self.core.window.show_close
                 && let Some(window) = self.core.main_window_id()
             {
                 header = header.on_close(Message::WindowCloseRequested(window));
+                has_window_controls = true;
             }
             if self.core.window.show_maximize && cosmic::config::show_maximize() {
                 header =
                     header.on_maximize(Message::NativeWindowAction(cosmic::app::Action::Maximize));
+                has_window_controls = true;
             }
             if self.core.window.show_minimize && cosmic::config::show_minimize() {
                 header =
                     header.on_minimize(Message::NativeWindowAction(cosmic::app::Action::Minimize));
+                has_window_controls = true;
+            }
+        }
+        if let Some(end) = end {
+            header = header.end(end);
+            if has_window_controls {
+                header = header.end(
+                    Self::workflow_header_divider()
+                        .id(widget::Id::new("chrome.window-controls-divider")),
+                );
             }
         }
         // The header holding the window controls is the rightmost one: its
@@ -2280,10 +2437,18 @@ impl Cagents {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
+        let header_gap = f32::from(cosmic::theme::spacing().space_xxs);
         let controls = count as f32 * design::WINDOW_CONTROL_SIZE
             // libcosmic's header bar lays the controls out on the
             // desktop's density, so this gap has to follow it too.
-            + count.saturating_sub(1) as f32 * f32::from(cosmic::theme::spacing().space_xxs)
+            + count.saturating_sub(1) as f32 * header_gap
+            + if count > 0 {
+                // Vertical separator between app toolbar controls and OS
+                // window controls, plus the extra `HeaderBar` end-row gap.
+                Self::workflow_header_divider_width() + header_gap
+            } else {
+                0.0
+            }
             + 12.0;
         let update = self.update_control_width();
         // Same predicate `workflow_header` mounts the notice control behind.
@@ -2292,6 +2457,10 @@ impl Cagents {
         } else {
             0.0
         };
+        if self.titlebar_overflow_folded() {
+            let overflow = design::PRIMARY_CONTROL_SIZE + 2.0;
+            return controls + update + notice + overflow + 16.0;
+        }
         let worktrees = design::PRIMARY_CONTROL_SIZE + 2.0;
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `header_controls` mounts.
@@ -2348,7 +2517,7 @@ impl Cagents {
         2.0 * space::XS + design::BORDER_WIDTH
     }
 
-    fn workflow_header_divider<'a>() -> Element<'a, Message> {
+    fn workflow_header_divider<'a>() -> widget::Container<'a, Message, cosmic::Theme> {
         widget::container(
             widget::container(iced::widget::Space::new())
                 .width(Length::Fixed(design::BORDER_WIDTH))
@@ -2362,7 +2531,6 @@ impl Cagents {
         )
         .padding([0.0, space::XS])
         .center_y(Length::Shrink)
-        .into()
     }
 
     /// The active channel's Git checkout branch when no on-screen pane
@@ -2411,12 +2579,15 @@ impl Cagents {
     }
 
     /// Maximum horizontal width allowed for the quiet channel-branch caption in
-    /// the top bar while keeping room for at least four tabs at narrow widths.
+    /// the top bar while keeping room for readable tabs at narrow widths.
     fn channel_branch_budget(&self) -> Option<f32> {
         const MIN_WIDTH: f32 = 92.0;
         const MAX_WIDTH: f32 = 160.0;
-        // Room for four narrowest tabs, the `+` button, and strip insets.
-        const MIN_TABS_RESERVE: f32 = 340.0;
+        // Room for three readable (~12-letter) tabs, the `+` button, and strip insets.
+        const MIN_TABS_RESERVE: f32 = 3.0
+            * (crate::tab_strip::SHRUNK_TAB_WIDTH + crate::tab_strip::SPACING)
+            + 2.0 * crate::tab_strip::EDGE_INSET
+            + design::PRIMARY_CONTROL_SIZE;
 
         self.active_channel_branch()?;
         let viewport = self.workspace.viewport_width();
@@ -2647,10 +2818,14 @@ impl Cagents {
             |width| Message::ChromeUi(Action::TabsMeasured(width)),
             |width| self.tab_strip(width),
         );
-        let actions = widget::row::with_children(self.workflow_header())
-            .spacing(space::XXS)
-            .align_y(Alignment::Center);
-        let header = self.native_header(tabs, Some(actions.into()), true);
+        let workflow = self.workflow_header();
+        let actions = (!workflow.is_empty()).then(|| {
+            widget::row::with_children(workflow)
+                .spacing(space::XXS)
+                .align_y(Alignment::Center)
+                .into()
+        });
+        let header = self.native_header(tabs, actions, true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
         #[cfg(target_os = "linux")]
@@ -2661,16 +2836,236 @@ impl Cagents {
             .into()
     }
 
+    /// Whether the workspace header is narrow enough (`< 1000 px`) to fold the
+    /// title bar's right-hand workflow tools into a single `···` overflow menu.
+    pub(super) fn titlebar_overflow_folded(&self) -> bool {
+        let width = self.workspace.viewport_width();
+        width > 0.0 && width < NARROW_TITLEBAR_WIDTH
+    }
+
+    /// Single `···` button that holds the folded title-bar tools on narrow
+    /// windows, preserving mouse, keyboard, and screen-reader access to every
+    /// action.
+    fn titlebar_overflow_control(&self) -> Element<'_, Message> {
+        let reviews = self.review_requests_waiting();
+        let name: Cow<'static, str> = match reviews {
+            0 => Cow::Borrowed("More window tools"),
+            1 => Cow::Borrowed("More window tools, 1 pull request needs your review"),
+            count => Cow::Owned(format!(
+                "More window tools, {count} pull requests need your review"
+            )),
+        };
+        let enabled = !self.modal_is_open();
+        let button = crate::ui_controls::counted(
+            crate::ui_controls::icon_button(Icon::More, name)
+                .id(widget::Id::new(TITLEBAR_OVERFLOW_CONTROL_ID))
+                .selected(self.chrome_ui.popup == Some(Popup::TitleBarOverflow))
+                .on_press_maybe(enabled.then_some(Message::ChromeUi(Action::ToggleOverflow))),
+            reviews,
+        );
+        self.chrome_popover(
+            Popup::TitleBarOverflow,
+            button,
+            self.chrome_ui.popup == Some(Popup::TitleBarOverflow) && enabled,
+        )
+    }
+
+    /// The narrow-window `···` popover menu carrying every folded title-bar
+    /// tool as a compact single-line row with its icon, clear label, and
+    /// shortcut or waiting count when relevant.
+    pub(super) fn titlebar_overflow_menu(&self) -> Element<'_, Message> {
+        let tip = |action, label: &str| {
+            crate::interaction::RichTip::new(label.to_owned())
+                .shortcut_maybe(self.shortcut_here(action))
+        };
+        let menu_row = |icon: Icon,
+                        label: &'static str,
+                        id: &'static str,
+                        trailing: Option<String>,
+                        disabled_reason: Option<String>,
+                        action: Option<Message>|
+         -> Element<'_, Message> {
+            let mut row = widget::row::with_children(vec![
+                widget::icon::icon(icon.handle())
+                    .size(design::ROW_ICON_SIZE)
+                    .into(),
+                design::body(label).width(Length::Fill).into(),
+            ])
+            .align_y(Alignment::Center)
+            .spacing(space::S);
+            if let Some(trailing) = trailing {
+                row = row.push(design::caption(trailing));
+            }
+            let mut button = widget::button::custom(row)
+                .id(widget::Id::new(id))
+                .name(label)
+                .class(crate::sidebar::menu_row_style())
+                .padding([space::XS, space::S])
+                .width(Length::Fill);
+            if let Some(reason) = disabled_reason {
+                button = button.description(reason).focus_stop(true);
+            }
+            button.on_press_maybe(action).into()
+        };
+        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(6);
+        if self.slots_enabled() {
+            if self.slots_ui.installed {
+                let used = self.slots_ui.slots.cards().len();
+                let most = self.panes_side_by_side();
+                let count = Some(format!("{used}/{most}"));
+                if self.slots_full() {
+                    let reason = format!(
+                        "Slots full ({used} of {most}): raise Most panes side by side in Settings > Appearance"
+                    );
+                    items.push(crate::interaction::disabled_tooltip(
+                        menu_row(
+                            Icon::Plus,
+                            "Add workspace slot",
+                            "chrome.overflow.add-slot",
+                            count,
+                            Some(reason.clone()),
+                            None,
+                        ),
+                        crate::interaction::RichTip::new("Add workspace slot").note(reason),
+                    ));
+                } else {
+                    items.push(menu_row(
+                        Icon::Plus,
+                        "Add workspace slot",
+                        "chrome.overflow.add-slot",
+                        count,
+                        None,
+                        Some(Message::ChromeUi(Action::RunOverflow(
+                            OverflowCommand::AddSlot,
+                        ))),
+                    ));
+                }
+            }
+            let workspace_label = if self.slots_ui.installed {
+                "Leave workspace"
+            } else {
+                "Enter workspace"
+            };
+            items.push(crate::interaction::tooltip(
+                menu_row(
+                    Icon::Grid,
+                    workspace_label,
+                    "chrome.overflow.workspace",
+                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleWorkspace),
+                    None,
+                    Some(Message::ChromeUi(Action::RunOverflow(
+                        OverflowCommand::ToggleWorkspace,
+                    ))),
+                ),
+                tip(
+                    workspace_widget::GlobalShortcut::ToggleWorkspace,
+                    workspace_label,
+                ),
+            ));
+        }
+        if let Some(open) = self.strip_inspectors_state() {
+            let label = if open {
+                "Hide all inspectors"
+            } else {
+                "Show all inspectors"
+            };
+            items.push(crate::interaction::tooltip(
+                menu_row(
+                    Icon::SplitPanel,
+                    label,
+                    "chrome.overflow.inspectors",
+                    self.shortcut_here(workspace_widget::GlobalShortcut::ToggleAllInspectors),
+                    None,
+                    Some(Message::ChromeUi(Action::RunOverflow(
+                        OverflowCommand::ToggleInspectors,
+                    ))),
+                ),
+                tip(workspace_widget::GlobalShortcut::ToggleAllInspectors, label),
+            ));
+        }
+        items.push(crate::interaction::tooltip(
+            menu_row(
+                Icon::Command,
+                "Saved commands",
+                "chrome.overflow.commands",
+                self.shortcut_here(workspace_widget::GlobalShortcut::RunSavedCommand),
+                None,
+                Some(Message::ChromeUi(Action::RunOverflow(
+                    OverflowCommand::Commands,
+                ))),
+            ),
+            tip(
+                workspace_widget::GlobalShortcut::RunSavedCommand,
+                "Saved commands",
+            ),
+        ));
+        let reviews = self.review_requests_waiting();
+        let worktrees_trailing = if reviews > 0 {
+            Some(reviews.to_string())
+        } else {
+            self.shortcut_here(workspace_widget::GlobalShortcut::OpenWorktrees)
+        };
+        let worktrees_tip = match reviews {
+            0 => tip(workspace_widget::GlobalShortcut::OpenWorktrees, "Worktrees"),
+            1 => tip(workspace_widget::GlobalShortcut::OpenWorktrees, "Worktrees")
+                .note("1 pull request needs your review"),
+            count => tip(workspace_widget::GlobalShortcut::OpenWorktrees, "Worktrees")
+                .note(format!("{count} pull requests need your review")),
+        };
+        items.push(crate::interaction::tooltip(
+            menu_row(
+                Icon::Worktree,
+                "Worktrees",
+                "chrome.overflow.worktrees",
+                worktrees_trailing,
+                None,
+                Some(Message::ChromeUi(Action::RunOverflow(
+                    OverflowCommand::Worktrees,
+                ))),
+            ),
+            worktrees_tip,
+        ));
+        if self.candidates_enabled() {
+            items.push(crate::interaction::tooltip(
+                menu_row(
+                    Icon::DraftPullRequest,
+                    "Candidates",
+                    "chrome.overflow.candidates",
+                    self.shortcut_here(workspace_widget::GlobalShortcut::OpenCandidates),
+                    None,
+                    Some(Message::ChromeUi(Action::RunOverflow(
+                        OverflowCommand::Candidates,
+                    ))),
+                ),
+                tip(
+                    workspace_widget::GlobalShortcut::OpenCandidates,
+                    "Candidates",
+                ),
+            ));
+        }
+        widget::container(crate::ui_controls::pointer_moves_focus(
+            widget::column::with_children(items).spacing(space::XXS),
+        ))
+        .width(design::COMMAND_POPOVER_WIDTH)
+        .into()
+    }
+
     /// The header's controls beside the window controls: the workspace
     /// controls (separated from global tools by a crisp hairline), the pane
-    /// tools and notices, then the update control right of them. The tab strip
-    /// names every pane and marks the focused one, so there is no separate
-    /// pager, and each pane carries its own inspector toggle.
+    /// tools and notices, then the update control right of them. Below
+    /// [`NARROW_TITLEBAR_WIDTH`] the workflow tools fold into a single `···`
+    /// button so narrow windows keep readable tabs.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if let Some(branch) = self.channel_branch_caption() {
             items.push(branch);
-            items.push(Self::workflow_header_divider());
+            items.push(Self::workflow_header_divider().into());
+        }
+        if self.titlebar_overflow_folded() {
+            items.push(self.titlebar_overflow_control());
+            items.extend(self.notice_control());
+            items.extend(self.update_control());
+            return items;
         }
         let slots: Vec<Element<'_, Message>> = self
             .slots_add_control()
@@ -2679,10 +3074,10 @@ impl Cagents {
             .collect();
         if !slots.is_empty() {
             items.extend(slots);
-            items.push(Self::workflow_header_divider());
+            items.push(Self::workflow_header_divider().into());
         }
         items.push(self.header_controls());
-        items.push(widget::row::with_children(self.update_control()).into());
+        items.extend(self.update_control());
         items
     }
 
@@ -2748,10 +3143,10 @@ impl Cagents {
                     context.connect_for(false, transport::Purpose::Mutation, activity)?;
                 match client.remove_agent_name(target) {
                     Ok(Some(_)) => Ok(()),
-                    Ok(None) => Err(
-                        "This computer's cagents service is older than this window. Restart cagents, then try again."
-                            .into(),
-                    ),
+                    Ok(None) => Err(crate::device_service::selected_outdated(
+                        "can't remove a name an agent gave",
+                    )
+                    .into()),
                     Err(error) => Err(super::request_failure::Failure::control(
                         error, activity, scoped,
                     )),
@@ -3003,7 +3398,9 @@ impl Cagents {
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);
         let submit = submit.filter(|_| hold.is_none());
-        Some(
+        // Tab stays within the rename overlay while shell traversal is off,
+        // while arrows and typing remain the text field's own.
+        Some(crate::interaction::form_focus_scope(
             widget::container(
                 widget::column::with_children(vec![
                     design::heading(match target {
@@ -3019,8 +3416,10 @@ impl Cagents {
                     design::caption(caption).into(),
                     dialog_ui::confirmation_actions(
                         crate::ui_controls::button::secondary("Cancel")
+                            .id(widget::Id::new(RENAME_CANCEL))
                             .on_press(Message::ChromeUi(Action::RenameCancel)),
                         crate::ui_controls::button::primary(submit.unwrap_or("Rename"))
+                            .id(widget::Id::new(RENAME_SUBMIT))
                             .on_press_maybe(
                                 submit.map(|_| Message::ChromeUi(Action::RenameSubmit)),
                             ),
@@ -3030,9 +3429,22 @@ impl Cagents {
             )
             .padding(space::M)
             .width(RENAME_WIDTH)
-            .class(super::palette_ui::overlay_card())
-            .into(),
-        )
+            .class(super::palette_ui::overlay_card()),
+        ))
+    }
+
+    /// The agent provider running in `id`, whether native chat or recognized
+    /// terminal agent.
+    pub(super) fn card_provider(&self, id: CardId) -> Option<crate::agent::Provider> {
+        match self.card_state(id).map(|card| &card.kind)? {
+            CardKind::Chat(session) => Some(session.launch.provider),
+            CardKind::Terminal(session) => self
+                .sidebar_state
+                .card_activity(id)
+                .map(|activity| activity.provider)
+                .or_else(|| crate::agent::Provider::recognize_launch(&session.launch)),
+            _ => None,
+        }
     }
 
     /// The mark that names a card wherever the card itself is shown: its tab
@@ -3041,19 +3453,11 @@ impl Cagents {
     pub(super) fn card_icon(&self, id: CardId) -> widget::icon::Handle {
         let kind = self.card_state(id).map(|card| &card.kind);
         let generic = || self.card_labels(kind).icon.handle();
-        match kind {
-            Some(CardKind::Repository(_)) => crate::ui_controls::ceditor_icon(),
-            Some(CardKind::Chat(session)) => {
-                crate::ui_controls::provider_icon(session.launch.provider)
-            }
-            Some(CardKind::Terminal(session)) => self
-                .sidebar_state
-                .card_activity(id)
-                .map(|activity| activity.provider)
-                .or_else(|| crate::agent::Provider::recognize_launch(&session.launch))
-                .map_or_else(generic, crate::ui_controls::provider_icon),
-            _ => generic(),
+        if matches!(kind, Some(CardKind::Repository(_))) {
+            return crate::ui_controls::ceditor_icon();
         }
+        self.card_provider(id)
+            .map_or_else(generic, crate::ui_controls::provider_icon)
     }
 
     /// What a tab says about its pane besides its title, if anything: the
@@ -3079,7 +3483,9 @@ impl Cagents {
             _ if self.first_send_held(id) => Some(busy("Waiting to send")),
             _ if self.terminal_switch_pending(id) => Some(busy("Switching to chat")),
             _ if self.chat_account_move_pending(id) => Some(busy("Moving account")),
-            _ if self.chat_start_pending(id) => Some(busy("Updating chat")),
+            _ if self.chat_start_pending(id) && !self.chat_reconnects_quietly(id) => {
+                Some(busy("Updating chat"))
+            }
             _ if self.saved_terminal_current(id).is_some() => {
                 self.saved_terminal_status(id).map(from_pair)
             }
@@ -3185,14 +3591,13 @@ impl Cagents {
         let status = self.tab_status(id, labels.starting);
         let attention = self.sidebar_state.card_attention(id);
         let marked = self.tab_attention(id);
-        // A status takes the place of the tab's mark, as a browser's loading
-        // or crashed tab does, rather than a slot after the title: on a
-        // shrunk tab every trailing icon is title the reader cannot see. So
-        // does what the agent is up to there, which a wider tab shows after
-        // its title: only a failure beside something it asks for keeps a
-        // mark there, since neither hides the other. The tab's tip says it.
-        let mut trailing_attention = sidebar::attention_indicator(marked);
-        let mark: Element<'_, Message> = match status.as_ref().map(|status| status.mark) {
+        // At rest a tab keeps its provider/card icon on the left, its name in
+        // the middle, and any agent state mark at the trailing end (only a
+        // lifecycle status spinner/warning replaces the leading mark). Hover
+        // and keyboard actions (`switch`, `×`) overlay the trailing end via
+        // `row_end` and never steal resting room from the open tab's name.
+        let trailing_attention = sidebar::pane_attention_indicator(marked);
+        let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
                 design::accent_color,
@@ -3202,19 +3607,9 @@ impl Cagents {
                 .icon()
                 .size(design::TAB_STATUS_ICON_SIZE)
                 .into(),
-            Some(TabMark::Own) | None => match marked.state().filter(|_| compact) {
-                Some(state) => {
-                    let failed_too = state.waits_on_user() && marked.failure().is_some();
-                    trailing_attention = failed_too.then(|| {
-                        sidebar::attention_mark(
-                            crate::sidebar::AttentionState::Failed,
-                            design::ROW_ICON_SIZE,
-                        )
-                    });
-                    sidebar::attention_mark(state, design::ROW_ICON_SIZE)
-                }
-                None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
-            },
+            Some(TabMark::Own) | None => {
+                self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
+            }
         };
         let mut title_children = vec![
             widget::container(mark)
@@ -3231,7 +3626,11 @@ impl Cagents {
                     .into(),
             );
         }
-        let name = chrome.map_or_else(
+        let provider_label = self
+            .card_provider(id)
+            .map(crate::agent::Provider::label)
+            .filter(|provider| !visible_title.eq_ignore_ascii_case(provider));
+        let mut name = chrome.map_or_else(
             || {
                 Cow::Owned(card_accessible_name(
                     labels.type_label,
@@ -3242,6 +3641,14 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.accessible_name(focused)),
         );
+        if let Some(provider) = provider_label
+            && !name.contains(provider)
+        {
+            name = Cow::Owned(format!("{name}, {provider}"));
+        }
+        if marked.state().is_some() {
+            name = Cow::Owned(format!("{name}, {}", marked.pane_description()));
+        }
         let title_control = widget::button::custom(
             widget::row::with_children(title_children)
                 .spacing(if compact { space::XS } else { space::S })
@@ -3250,17 +3657,19 @@ impl Cagents {
         )
         .id(focus_id.clone())
         // No mark has a name of its own.
-        .name(if marked.state().is_some() {
-            Cow::Owned(format!("{name}, {}", marked.description()))
-        } else {
-            name
-        })
+        .name(name)
         .class(crate::tab_strip::title_style())
-        .padding([0.0, space::XS])
+        // A compact tab relies on the outer container's horizontal inset so
+        // its title does not pay double padding beside the close target.
+        .padding(if compact {
+            [0.0, 0.0]
+        } else {
+            [0.0, space::XS]
+        })
         .width(Length::Fill)
         .height(Length::Fill)
         .on_press(Message::FocusCard(id));
-        let tip = chrome.map_or_else(
+        let mut tip = chrome.map_or_else(
             || {
                 Cow::Owned(match caption {
                     Some(caption) => format!("{title}\n{caption}"),
@@ -3269,31 +3678,45 @@ impl Cagents {
             },
             |chrome| Cow::Borrowed(chrome.tooltip.as_str()),
         );
-        let tip = if attention != sidebar::AttentionSummary::default() {
-            let mut tip = format!("{tip}\n{}", attention.description());
+        // The name already says the title, the caption and the marks, so a
+        // screen reader hears only what the tip adds to them.
+        let mut unsaid: Vec<Cow<'_, str>> = Vec::new();
+        let mut add = |line: &str| {
+            let tip = tip.to_mut();
+            tip.push('\n');
+            tip.push_str(line);
+        };
+        if let Some(provider) = provider_label {
+            add(provider);
+        }
+        if attention != sidebar::AttentionSummary::default() {
+            add(&attention.pane_description());
+            // The one mark a tab leaves out, for being in sight elsewhere.
+            if attention.limited != marked.limited {
+                let limited = sidebar::AttentionSummary {
+                    limited: attention.limited,
+                    ..Default::default()
+                };
+                unsaid.push(Cow::Owned(limited.pane_description()));
+            }
             if attention.unread != 0
                 && self.settings.notifications.message_previews
                 && let Some(preview) = card
                     .and_then(super::notification_ui::card_session)
                     .and_then(|session| self.notification_ui.previews.get(&session))
             {
-                tip.push('\n');
-                tip.push_str(&preview.text);
+                add(&preview.text);
+                unsaid.push(Cow::Borrowed(preview.beyond(visible_title)));
             }
-            Cow::Owned(tip)
-        } else {
-            tip
-        };
+        }
         // The mark the status replaced had no tip of its own, so the tab's
         // says what the status is.
-        let tip = match status {
-            Some(TabStatus { label, .. }) => Cow::Owned(format!("{tip}\n{label}")),
-            None => tip,
-        };
-        let tip = match self.slots_tab_note(id) {
-            Some(note) => Cow::Owned(format!("{tip}\n{note}")),
-            None => tip,
-        };
+        let status = status.map(|status| status.label);
+        let slot = self.slots_tab_note(id).map(Cow::Owned);
+        for line in status.into_iter().chain(slot) {
+            add(&line);
+            unsaid.push(line);
+        }
         // A key on it may be meant for the pane this one replaced: the tab
         // then takes it, or Tab and Enter would act on it here. Otherwise Down
         // goes from the tab into its pane, as Enter does.
@@ -3306,38 +3729,64 @@ impl Cagents {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
             }
         });
-        let mut children = vec![tooltip(crate::reorder::handle(title_control, id), tip)];
+        let title_entry: Element<'_, Message> = crate::interaction::tooltip_described(
+            crate::reorder::handle(title_control, id),
+            tip,
+            unsaid.join("\n"),
+        );
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.
-        if let Some(mark) = self.slots_tab_mark(id) {
-            children.insert(0, mark);
-        }
+        let leading: Element<'_, Message> = match self.slots_tab_mark(id) {
+            Some(mark) => widget::row::with_children(vec![mark, title_entry])
+                .align_y(Alignment::Center)
+                .height(Length::Fill)
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into(),
+            None => title_entry,
+        };
+
+        // Resting trailing state marks: zero width when absent, replaced on
+        // hover or keyboard focus by the tab's action controls.
+        let mut mark_items: Vec<Element<'_, Message>> = Vec::new();
         // A pane shown in another project than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
-        if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
-            children.push(tooltip(
-                crate::ui_controls::passive_icon(
-                    Icon::Folder.handle(),
-                    design::TAB_STATUS_ICON_SIZE,
-                ),
-                works_in,
+        // The tab's own tooltip already carries `works_in`.
+        if chrome
+            .and_then(|chrome| chrome.works_in.as_deref())
+            .is_some()
+        {
+            mark_items.push(crate::ui_controls::passive_icon(
+                Icon::Folder.handle(),
+                design::TAB_STATUS_ICON_SIZE,
             ));
         }
-        if let Some(target) = self.dictation_microphone_in(id) {
-            // The microphone is on for this chat, wherever its tab is.
-            children.push(
+        mark_items.extend(trailing_attention);
+        let marks = (!mark_items.is_empty()).then(|| {
+            widget::row::with_children(mark_items)
+                .align_y(Alignment::Center)
+                .spacing(space::XXS)
+                .into()
+        });
+        // An active dictation microphone control stays live outside `RowEnd`
+        // so hovering the tab never hides or disables the button that stops
+        // recording.
+        let stop_dictating: Option<Element<'_, Message>> =
+            self.dictation_microphone_in(id).map(|target| {
                 crate::ui_controls::icon_button(Icon::Microphone, "Microphone on: stop dictating")
                     .selected(true)
                     .tone(crate::design::Tone::Themed(design::accent_color))
                     .id(card_control_id(id, "stop-dictating"))
                     .on_press(Message::ChatUi(chat_ui::Action::DictationStop(target)))
-                    .into(),
-            );
-        }
-        children.extend(trailing_attention);
-        // A shrunk tab keeps its room for the title: the switch stays in
-        // the tab's menu, where the close control has no equivalent.
-        if focused && !compact && self.chat_switch_available(id) {
+                    .into()
+            });
+
+        // Hover / keyboard-focus actions overlaid over the trailing end of the
+        // tab (taking any resting state mark's place) so the open tab's title
+        // is never truncated more than its neighbors'.
+        let mut action_items: Vec<Element<'_, Message>> = Vec::with_capacity(2);
+        let show_actions = focused || width >= COMPACT_HOVER_CLOSE_MIN_WIDTH;
+        if show_actions && self.chat_switch_available(id) {
             let blocker = self.chat_switch_blocker(id);
             let ready = blocker.is_none();
             let switch = crate::ui_controls::icon_button(
@@ -3350,56 +3799,79 @@ impl Cagents {
             )
             .id(card_control_id(id, "switch"))
             .on_press_maybe(ready.then_some(Message::ChatUi(chat_ui::Action::Switch(id))));
+            let switch = if compact {
+                switch.compact()
+            } else {
+                switch.dense()
+            };
             // A tooltip hides on a disabled control unless it says why, and
             // the reason is what someone pointing at it needs.
-            children.push(match blocker {
+            action_items.push(match blocker {
                 Some(reason) => switch.disabled_reason(reason).into(),
                 None => switch.into(),
             });
         }
-        if (focused || self.chrome_ui.hovered_tab == Some(id))
-            && width >= crate::tab_strip::SHRUNK_TAB_WIDTH
-        {
-            children.push(command(
-                Icon::Close,
-                {
-                    let label = if self.is_workspace_slot(id) {
-                        Cow::Owned(format!("Remove {title} from workspace"))
-                    } else {
-                        chrome.map_or_else(
-                            || Cow::Owned(card_close_name(labels.type_label, title)),
-                            |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+        if show_actions {
+            let close_label: crate::interaction::TipBody<'_> = {
+                let label = if self.is_workspace_slot(id) {
+                    Cow::Owned(format!("Remove {title} from workspace"))
+                } else {
+                    chrome.map_or_else(
+                        || Cow::Owned(card_close_name(labels.type_label, title)),
+                        |chrome| Cow::Borrowed(chrome.close_name.as_str()),
+                    )
+                };
+                if focused {
+                    crate::interaction::RichTip::new(label.into_owned())
+                        .shortcut_maybe(
+                            self.shortcut_here(workspace_widget::GlobalShortcut::CloseFocusedCard),
                         )
-                    };
-                    if focused {
-                        crate::interaction::RichTip::new(label.into_owned())
-                            .shortcut_maybe(
-                                self.shortcut_here(
-                                    workspace_widget::GlobalShortcut::CloseFocusedCard,
-                                ),
-                            )
-                            .into()
-                    } else {
-                        crate::interaction::TipBody::from(label)
-                    }
-                },
-                chrome.map_or_else(
+                        .into()
+                } else {
+                    crate::interaction::TipBody::from(label)
+                }
+            };
+            let close = crate::ui_controls::icon_button(Icon::Close, close_label)
+                .on_press_maybe(
+                    self.close_control_enabled(id)
+                        .then(|| self.close_control_message(id)),
+                )
+                .id(chrome.map_or_else(
                     || card_control_id(id, "close"),
                     |chrome| chrome.close_id.clone(),
-                ),
-                self.close_control_enabled(id)
-                    .then(|| self.close_control_message(id)),
-            ));
+                ));
+            action_items.push(if compact {
+                close.compact().into()
+            } else {
+                close.dense().into()
+            });
         }
-        let tab = crate::tab_strip::middle_click_close(
-            widget::container(
-                widget::row::with_children(children)
+
+        let tab_hovered = self.chrome_ui.hovered_tab == Some(id);
+        let region = crate::ui_controls::hover_reveal::Region::new();
+        let mut body = crate::ui_controls::row_end(leading, marks)
+            .gap(space::XXS)
+            .end_inset(space::XS)
+            .height(Length::Fill);
+        if !action_items.is_empty() {
+            let actions = widget::container(
+                widget::row::with_children(action_items)
                     .align_y(Alignment::Center)
-                    .height(Length::Fill)
-                    .spacing(space::XXS)
-                    .width(Length::Fill),
+                    .spacing(0.0),
             )
-            .padding([0.0, space::XS])
+            .padding(Padding::ZERO.right(space::XXS));
+            body = body.tab_actions(actions, &region, focused, tab_hovered);
+        }
+        let tab_content: Element<'_, Message> = match stop_dictating {
+            Some(mic) => widget::row::with_children(vec![body.into(), mic])
+                .align_y(Alignment::Center)
+                .height(Length::Fill)
+                .spacing(space::XXS)
+                .into(),
+            None => body.into(),
+        };
+        let tab_box = widget::container(tab_content)
+            .padding(Padding::ZERO.left(space::XS))
             .height(design::PRIMARY_CONTROL_SIZE)
             .id(chrome.map_or_else(
                 || card_control_id(id, "tab"),
@@ -3407,8 +3879,10 @@ impl Cagents {
             ))
             .width(width)
             .class(cosmic::theme::Container::custom(move |theme| {
-                crate::tab_strip::tab_style(theme, focused, self.chrome_ui.hovered_tab == Some(id))
-            })),
+                crate::tab_strip::tab_style(theme, focused, tab_hovered)
+            }));
+        let tab = crate::tab_strip::middle_click_close(
+            crate::ui_controls::hover_reveal::region(tab_box, &region),
             self.close_control_message(id),
         );
         let tab = crate::tab_strip::focus_outline(tab, focus_id);
@@ -3426,6 +3900,24 @@ impl Cagents {
                 self.pane_menu_entries(id),
             )
         })
+    }
+
+    /// What Copy path copies for pane `id`: the file it shows, or else the
+    /// folder it works in.
+    pub(super) fn pane_path(&self, id: CardId) -> Option<PathBuf> {
+        match self.cards.get(&id) {
+            Some(CardRuntime::Repository(runtime)) => {
+                let worktree = &runtime.descriptor.worktree;
+                Some(match runtime.selected_path() {
+                    Some(path) => worktree.join(path),
+                    None => worktree.clone(),
+                })
+            }
+            _ => self
+                .card_state(id)
+                .and_then(super::worktree_ui::card_directory)
+                .map(Path::to_path_buf),
+        }
     }
 
     /// The tab menu of pane `id`.
@@ -3534,6 +4026,11 @@ impl Cagents {
         // them all from here would end sessions this pane has nothing to do
         // with.
         if self.is_workspace_slot(id) {
+            entries.push(widget::menu::Item::Button(
+                "Choose another pane\u{2026}".into(),
+                Some(Icon::Repeat.handle()),
+                PaneMenu(id, PaneMenuCommand::PickSlotPane),
+            ));
             if let Some(label) = self.slot_home_label(id) {
                 entries.push(widget::menu::Item::Button(
                     label.into(),

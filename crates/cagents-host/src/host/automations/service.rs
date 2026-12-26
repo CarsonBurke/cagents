@@ -183,8 +183,7 @@ fn process_user(
         }
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automation = registry.automation(id)?;
-            registry.explain_pause(&mut automation);
+            let automation = registry.shown_automation(id)?;
             return Ok(Response::Automation(Box::new(automation)));
         }
         Request::History { id, before, limit } => {
@@ -219,7 +218,11 @@ fn process_user(
                 .map(|detail| Response::Detail(Box::new(detail)))
                 .map_err(Into::into);
         }
-        Request::Create { definition } => Response::Automation(Box::new(create(host, definition)?)),
+        Request::Create { id, definition } => Response::Automation(Box::new(create_as(
+            host,
+            id.unwrap_or_else(Uuid::new_v4),
+            definition,
+        )?)),
         Request::Edit {
             id,
             revision,
@@ -230,15 +233,14 @@ fn process_user(
             revision,
             enabled: value,
             confirmed,
+            shown_command,
         } => {
             if value {
                 handle()?;
             }
-            let automation = enabled(host, id, revision, value, confirmed)?;
-            if !value {
-                // A run of it that waits to go on no longer does.
-                agent_execution::mailbox::wake(host);
-            }
+            let automation = enabled(host, id, revision, value, confirmed, shown_command)?;
+            // A run of it that waits to go on may no longer do so.
+            agent_execution::mailbox::wake(host);
             Response::Automation(Box::new(automation))
         }
         Request::Remove { id, revision } => {
@@ -250,11 +252,13 @@ fn process_user(
             execution_revision,
             request,
             confirmed,
+            shown_command,
         } => Response::Firing(Box::new(handle()?.run_now(
             id,
             execution_revision,
             request,
             confirmed,
+            shown_command,
         )?)),
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
@@ -363,6 +367,9 @@ fn process_hosted(
             if definition.when.is_event() || definition.builtin.is_some() {
                 return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
             }
+            if definition.command.is_some() {
+                return Err(Error::PermissionDenied(COMMAND_IS_PERSONS.into()));
+            }
             let requested = definition.clone();
             let project = crate::project_location::resolve(
                 &definition.agent.target.repository, Some(&model),
@@ -385,9 +392,8 @@ fn process_hosted(
             .project_automations(&repository, after, limit).map(Response::Listed).map_err(Into::into),
         Request::Show { id } => {
             let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let mut automation = registry.automation(id)?;
+            let automation = registry.shown_automation(id)?;
             require_scope(&automation.definition.agent.target.repository)?;
-            registry.explain_pause(&mut automation);
             Ok(Response::Automation(Box::new(automation)))
         }
         Request::History { id: Some(id), before, limit } => registry.lock().unwrap_or_else(|p| p.into_inner())
@@ -417,15 +423,21 @@ fn proposals_changed(host: &SharedHost, repository: &std::path::Path) {
     host.watchers().automation_proposals_changed(repository);
 }
 
+#[cfg(test)]
 pub(in crate::host) fn create(
     host: &SharedHost,
     definition: Definition,
 ) -> Result<Automation, String> {
+    create_as(host, Uuid::new_v4(), definition)
+}
+
+/// Creates it under `id`, or returns what `id` already made of `definition`.
+fn create_as(host: &SharedHost, id: Uuid, definition: Definition) -> Result<Automation, String> {
     let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .create_automation(definition, now()?, identity)
+        .create_automation_as(id, definition, now()?, identity)
 }
 
 pub(super) fn edit(
@@ -445,7 +457,7 @@ pub(super) fn edit(
     definition.visibility = definition.visibility.or(previous.definition.visibility);
     definition.settle_account(Some(&previous.definition));
     let material = !definition.same_execution_as(&previous.definition)
-        || (definition == previous.definition && target_changed);
+        || (definition.saved_as(&previous.definition) && target_changed);
     let new_agent =
         !definition.same_launch_as(&previous.definition) || (material && target_changed);
     if new_agent {
@@ -511,16 +523,17 @@ fn retire_reuse_under_control(
         agent_execution::AutomationRelease::Close,
     )? {
         agent_execution::Reconciliation::Closed => Ok(()),
-        agent_execution::Reconciliation::Idle => Err("The provider did not confirm its close".into()),
+        agent_execution::Reconciliation::Idle | agent_execution::Reconciliation::ExitedAgain => Err("The provider did not confirm its close".into()),
         agent_execution::Reconciliation::Busy | agent_execution::Reconciliation::LeftAtWork | agent_execution::Reconciliation::AwaitingConsoleOutput => Err("The provider is still busy; wait until it is idle before changing or removing the automation.".into()),
         agent_execution::Reconciliation::UserOwned => Err("Interactive work owns this provider. Close it before changing or removing the automation.".into()),
     }
 }
 
-/// Keeps the saved reuse time on an edit from a peer whose positional
-/// layout has no place for one, which would otherwise clear it without the
-/// person having changed it.
-pub(in crate::host) fn keep_saved_reuse_time(
+/// Keeps the saved reuse time and saved command on an edit from a peer whose
+/// positional layout has no place for them, which would otherwise clear them
+/// without the person having changed them. Instructions they changed there
+/// take the command's place.
+pub(in crate::host) fn keep_what_older_peers_lack(
     host: &SharedHost,
     operation: &mut crate::automations::Request,
 ) {
@@ -528,17 +541,21 @@ pub(in crate::host) fn keep_saved_reuse_time(
     let Request::Edit { id, definition, .. } = operation else {
         return;
     };
-    if definition.session_mode != SessionMode::Reuse || definition.reuse_minutes.is_some() {
+    let Ok((saved, shown)) = agent_execution::registry(host).and_then(|registry| {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        Ok((
+            registry.automation(*id)?.definition,
+            registry.shown_automation(*id)?.definition,
+        ))
+    }) else {
         return;
+    };
+    if definition.session_mode == SessionMode::Reuse && saved.session_mode == SessionMode::Reuse {
+        definition.reuse_minutes = definition.reuse_minutes.or(saved.reuse_minutes);
     }
-    if let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .automation(*id)
-    }) && saved.definition.session_mode == SessionMode::Reuse
+    if definition.command.is_none() && [&saved.prompt, &shown.prompt].contains(&&definition.prompt)
     {
-        definition.reuse_minutes = saved.definition.reuse_minutes;
+        definition.command = saved.command;
     }
 }
 
@@ -597,8 +614,9 @@ pub(in crate::host) fn retire_expired_reuse(
             Ok(Reconciliation::Busy | Reconciliation::AwaitingConsoleOutput) => {
                 done.settling = true;
             }
-            // The person took it over: it is theirs now, not reused.
-            Ok(Reconciliation::UserOwned) => {}
+            // The person took it over: it is theirs now, not reused. Only a
+            // release that keeps the chat for a next run looks at two exits.
+            Ok(Reconciliation::UserOwned | Reconciliation::ExitedAgain) => {}
             Err(error) => done.failed.push((run.agent, error)),
         }
     }
@@ -611,6 +629,7 @@ pub(super) fn enabled(
     revision: u64,
     enabled: bool,
     confirmed: bool,
+    shown_command: Option<u64>,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (automation, identity) = registry
@@ -638,16 +657,51 @@ pub(super) fn enabled(
     } else {
         None
     };
-    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
-    if automation.definition.when.is_event() {
+    if automation.definition.when.answers_prompts() {
+        let waiting = super::prompts::waiting_prompts(host);
+        let waiting = if waiting.is_empty() {
+            Vec::new()
+        } else {
+            let projects = registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .projects()?;
+            waiting
+                .into_iter()
+                .map(|(session, directory, requests)| {
+                    crate::host::model::automation_prompts::WaitingSession {
+                        session,
+                        project: crate::project_location::place_among(&directory, &projects)
+                            .project,
+                        requests,
+                    }
+                })
+                .collect()
+        };
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            registry.require_shown_command(id, shown_command)?;
+        }
+        registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
+    } else if automation.definition.when.is_event() {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            registry.require_shown_command(id, shown_command)?;
+        }
         registry.set_event_automation_enabled(id, revision, enabled, confirmed, now)
     } else {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            registry.require_shown_command(id, shown_command)?;
+        }
         registry.set_automation_enabled(id, revision, next, confirmed, now)
     }
 }
 
-/// Refuses to turn on work in a Git directory whose checkout can't be found,
-/// where a built-in is still added, off.
+/// Refuses to turn on work in a project's Git directory, where a built-in is
+/// still added, off, while its checkout can't be found, and where earlier
+/// releases saved a submodule's automations. Moving one is for the person to
+/// do, since they consent to where it runs.
 fn refuse_without_checkout(
     host: &SharedHost,
     target: &crate::agent_execution::Target,
@@ -657,8 +711,15 @@ fn refuse_without_checkout(
         .unwrap_or_else(|p| p.into_inner())
         .model()?;
     let project = crate::project_location::resolve(&target.repository, Some(&model))?;
-    crate::project_location::start_directory(target.directory.clone(), &project, &project.key)
-        .map(drop)
+    let start =
+        crate::project_location::start_directory(target.directory.clone(), &project, &project.key)?;
+    if start != target.directory {
+        return Err(format!(
+            "This automation would run in the folder where Git keeps the project's data. Edit it and choose the project's main folder, {}, then turn it on",
+            start.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Where an automation added to, or moved to, the open project at
@@ -764,6 +825,9 @@ pub(super) fn next_after(
 /// that answers permission prompts for the person, or for a built-in: the
 /// person sets them up.
 const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
+/// Why an agent can't ask for an automation that runs a saved command: the
+/// request would show what it says now, not what it may say later.
+const COMMAND_IS_PERSONS: &str = "Only the person can have an automation run a saved command. Put the instructions in the request itself";
 
 fn prepare(
     host: &SharedHost,
@@ -829,6 +893,7 @@ fn proposal_refusal((why, problem): target::Refusal) -> String {
     match problem {
         StartProblem::FolderUnconfirmed => "cagents can't tell whether the folder is still the one this request named. Decline it, then ask the agent to prepare it again.".into(),
         StartProblem::FolderDifferent => "A different folder is now where this request's folder was. Decline it, then ask the agent to prepare it again.".into(),
+        StartProblem::Folder if why == StartProblem::Folder.why_paused() => "This request's folder isn't there: it may have been moved or deleted. Decline it, then ask the agent to prepare it again.".into(),
         _ => why,
     }
 }
@@ -922,6 +987,7 @@ mod tests {
             revision: 1,
             enabled: true,
             confirmed,
+            shown_command: None,
         };
         for request in [
             Request::ResolveProposal {
@@ -958,12 +1024,14 @@ mod tests {
     #[test]
     fn a_request_whose_folder_is_in_doubt_says_to_prepare_it_again() {
         for doubt in [
+            StartProblem::Folder,
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,
         ] {
             let refusal = proposal_refusal((doubt.why_paused().into(), doubt));
             assert!(refusal.ends_with("ask the agent to prepare it again."));
             assert!(!refusal.contains("confirm"), "it has no page to do it on");
+            assert!(!refusal.contains("Edit"), "nor one to change it on");
         }
         assert_eq!(
             proposal_refusal(("Another reason".into(), StartProblem::Folder)),
@@ -1020,7 +1088,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         let look = |automation: &Automation| {
-            enabled(&host, automation.id, automation.revision, true, false).unwrap_err()
+            enabled(&host, automation.id, automation.revision, true, false, None).unwrap_err()
         };
         assert_eq!(look(&same), crate::automations::CONFIRM_ENABLING);
         assert_eq!(look(&old), StartProblem::FolderUnconfirmed.why_paused());
@@ -1086,7 +1154,7 @@ mod tests {
         state.install_model(registry);
         let host = Arc::new(crate::host::state::HostLock::new(state));
         assert_eq!(
-            enabled(&host, automation.id, automation.revision, true, true).unwrap_err(),
+            enabled(&host, automation.id, automation.revision, true, true, None).unwrap_err(),
             "Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, \
              plan or bypassPermissions. Edit the automation's permission mode to run it again."
         );
@@ -1097,6 +1165,40 @@ mod tests {
             .automation(automation.id)
             .unwrap();
         assert!(!saved.enabled);
+    }
+
+    #[test]
+    fn a_create_request_sent_again_makes_no_second_automation() {
+        use crate::automations::Response;
+        let name = "host::automations::service::tests::a_create_request_sent_again_makes_no_second_automation";
+        if crate::host::agent_execution::tests::isolated(name).is_some() {
+            return;
+        }
+        let (host, request, _) = crate::host::agent_execution::tests::fixture();
+        let crate::agent_execution::Destination::New(agent) = request.destination else {
+            unreachable!()
+        };
+        let definition: Definition = serde_json::from_value(serde_json::json!({
+            "name": "Daily check", "prompt": "Fixture prompt", "agent": agent,
+            "schedule": {"pattern": {"daily": {"hour": 9, "minute": 0}}, "timezone": "UTC"},
+            "session_mode": "fresh", "precheck": null
+        }))
+        .unwrap();
+        let id = Uuid::new_v4();
+        let create = |id| {
+            let request = Request::Create {
+                id,
+                definition: definition.clone(),
+            };
+            match process_under_control(&host, Authority::default(), request).unwrap() {
+                Response::Automation(automation) => automation.id,
+                other => panic!("expected the automation, got {other:?}"),
+            }
+        };
+        assert_eq!(create(Some(id)), id);
+        assert_eq!(create(Some(id)), id);
+        // An older app names none.
+        assert_ne!(create(None), id);
     }
 
     #[test]
@@ -1166,6 +1268,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             };
             let own = registry
@@ -1362,6 +1465,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: Some(Precheck {
                     command: "exit 1".into(),
                     timeout_seconds: 1,
@@ -1550,6 +1654,7 @@ mod tests {
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,
                     account_chosen: false,
+                    command: None,
                     precheck: None,
                 },
             },

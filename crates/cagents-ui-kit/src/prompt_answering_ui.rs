@@ -35,7 +35,7 @@ pub struct Effect {
 /// How the automation that answers one session's prompts stands toward them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionReview {
-    /// The automation's name, as its notes in the session say it.
+    /// The automation's name.
     pub name: String,
     /// Answering isn't turned off for the session.
     pub on: bool,
@@ -72,7 +72,7 @@ pub enum PromptReview {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptNote {
     pub review: PromptReview,
-    /// The automation's name.
+    /// The automation's name as it shows.
     pub name: String,
     /// Why the session's own switch didn't change.
     pub error: Option<String>,
@@ -89,7 +89,7 @@ impl SessionReview {
         }
         Some(PromptNote {
             review,
-            name: self.name.clone(),
+            name: crate::hidden_text::shown_line(&self.name).into_owned(),
             error: if review == PromptReview::PersonOnly {
                 None
             } else {
@@ -316,7 +316,7 @@ mod tests {
         assert_eq!(read.request, Request::PromptAnswering);
         receive(&mut state, &read, status(&[session], &[]));
         let review = state.reviews(session).unwrap();
-        assert_eq!(review.name, "Permission reviewer", "named as its notes are");
+        assert_eq!(review.name, "Permission reviewer");
         assert_eq!(review.prompt("P1"), PromptReview::Queued);
         assert_eq!(state.reviews(other), None, "no automation answers it");
     }

@@ -82,6 +82,12 @@ pub(super) fn start_chat(
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let session = normalize_start_session(host, session)?;
+    if source.is_none()
+        && !terminate_source
+        && let Some(resumed) = codex_reconnect::resume_finished_run(host, client, &session)?
+    {
+        return attachment::attach(host, client, resumed);
+    }
     let id = session.id;
     let response = start(
         host,
@@ -96,8 +102,11 @@ pub(super) fn start_chat(
     // bound: its row, pane and channel move to the running successor.
     // The provider already runs, so a refusal leaves the agent with
     // the ended process (still closable) rather than failing the start.
-    if let Some(started) = host.chat_presentation().session(id) {
-        crate::host::agent_execution::follow_restart(host, &started);
+    if let Some(started) = host.chat_presentation().session(id)
+        && crate::host::agent_execution::follow_restart(host, &started)
+        && client != crate::host::agent_execution::EXECUTION_CLIENT
+    {
+        crate::host::agent_execution::send_refused_prompt_once_signed_in(host, started);
     }
     Ok(response)
 }

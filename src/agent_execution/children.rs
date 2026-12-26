@@ -12,8 +12,7 @@ use crate::{
 
 use super::{Agent, Placement, ResultSummary, Run, State, Surface, truncate};
 
-/// The most agents one read returns, newest first. Open children are capped
-/// at [`super::MAX_CHILDREN`]; the rest are closed agents kept for history.
+/// The most agents one read returns, newest first.
 pub const MAX_LISTED: u16 = 128;
 /// The bytes of a run's final report a row carries for its hover. The whole
 /// report stays readable through `cagents agent status`.

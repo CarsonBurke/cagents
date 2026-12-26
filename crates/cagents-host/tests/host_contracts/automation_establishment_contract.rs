@@ -196,6 +196,7 @@ impl Fixture {
         ] {
             command.env(name, root.path().join(leaf));
         }
+        command.env(cagents::daemon::supervision::SUPERVISOR_ENV, "off");
         // No env_clear, HOME override, or authority environment mutation.
         let mut daemon = OriginalDaemon(
             command
@@ -291,6 +292,7 @@ impl Fixture {
             execution_revision: automation.execution_revision,
             request,
             confirmed: true,
+            shown_command: None,
         })? {
             Response::Firing(value) => Ok(*value),
             _ => Err("run-now omitted its accepted firing".into()),
@@ -366,6 +368,7 @@ impl Fixture {
             + 12)
             % 24) as u8;
         let Response::Automation(created) = self.user.automation(Request::Create {
+            id: None,
             definition: Definition {
                 name: "First reusable provider".into(),
                 prompt: "Return the next fixture result".into(),
@@ -391,6 +394,7 @@ impl Fixture {
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
             },
         })?
@@ -403,6 +407,7 @@ impl Fixture {
             revision: created.revision,
             enabled: true,
             confirmed: true,
+            shown_command: None,
         })?
         else {
             return Err("enable omitted its definition".into());
@@ -588,6 +593,7 @@ impl Fixture {
                     revision: automation.revision,
                     enabled: false,
                     confirmed: false,
+                    shown_command: None,
                 })?
                 else {
                     return Err("cleanup disable failed".into());

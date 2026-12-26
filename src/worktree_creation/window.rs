@@ -2,7 +2,11 @@
 //! out here, or asked of the selected device.
 
 use super::*;
-use crate::{device_service::Unanswered, repository::WorktreeOperationState, terminal_ipc::named};
+use crate::{
+    device_service::Unanswered,
+    repository::{WorktreeOperationState, WorktreeOperationStore},
+    terminal_ipc::named,
+};
 use std::time::Duration;
 
 /// Follows "NAME runs an older cagents that".
@@ -15,6 +19,7 @@ fn ask(request: &Request, cancel: &CancellationToken) -> Result<Reply, Unanswere
         | Request::Branches { .. }
         | Request::Compare { .. }
         | Request::Trust { .. }
+        | Request::Untrust { .. }
         | Request::Start { .. }
         | Request::Cancel { .. } => (Duration::from_secs(45), CANNOT_CREATE),
         // Looks for the branch on its remote.
@@ -163,11 +168,16 @@ pub fn prepare_created_setup(
     }
 }
 
+/// `store` holds the creations of this computer's windows.
 pub fn prepare_pull_request(
+    store: Option<&impl WorktreeOperationStore>,
     target: &CheckoutTarget,
     cancel: &CancellationToken,
 ) -> Result<PreparedCheckout, String> {
     if !crate::device::is_remote() {
+        if let Some(store) = store {
+            pull_request::release_interrupted(store, target, cancel)?;
+        }
         return pull_request::prepare(target, cancel);
     }
     match ask(&Request::PreparePullRequest(target.clone()), cancel) {

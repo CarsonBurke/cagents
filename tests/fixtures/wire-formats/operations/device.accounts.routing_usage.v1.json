@@ -1,0 +1,27 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::RoutingUsage"
+  },
+  "server": "Str",
+  "containers": {
+    "cagents::account::AccountId": {
+      "Newtype": "Str"
+    },
+    "cagents::terminal::ipc::named::RoutingUsage": {
+      "Struct": [
+        [
+          "id",
+          {
+            "Container": "cagents::account::AccountId"
+          }
+        ],
+        [
+          "home",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    }
+  }
+}

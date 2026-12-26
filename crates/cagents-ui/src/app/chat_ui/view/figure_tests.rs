@@ -179,7 +179,10 @@ fn a_figure_elsewhere_is_refused_through_the_window_until_it_is_the_primarys() {
 
     let refused = crate::app::device_refusals::elsewhere_notice(crate::app::device_keys::away());
     for (command, note) in [
-        (images::figure::Command::Open, Some(refused.as_str())),
+        (
+            images::figure::Command::Open { answer: 0 },
+            Some(refused.as_str()),
+        ),
         (images::figure::Command::OpenSource, Some(refused.as_str())),
         (images::figure::Command::CopyPath, None),
         (images::figure::Command::CopyLink, None),

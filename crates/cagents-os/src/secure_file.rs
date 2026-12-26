@@ -1,6 +1,6 @@
 use std::{
     fs::{self, DirBuilder},
-    io,
+    io::{self, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::Path,
 };
@@ -286,6 +286,50 @@ pub fn prepare_private_sqlite_file(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Replaces the file at `path` with `bytes`, whole, and returns the new one.
+/// A power cut can't bring the old one back then, unless the filesystem failed
+/// to say so, and whatever relies on the new one may be written next. A link at `path` is replaced
+/// rather than followed.
+///
+/// The caller holds the lock that everything writing `path` takes. That lets
+/// the file be written under one fixed name first, so what a process killed
+/// here leaves behind is replaced by the next write.
+pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<File> {
+    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(storage_error(path, "expected a file name"));
+    };
+    let mut unfinished = std::ffi::OsString::from(".");
+    unfinished.push(name);
+    unfinished.push(".cagents-new");
+    let unfinished = directory.join(unfinished);
+    let remove = || match fs::remove_file(&unfinished) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    };
+    remove()?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(PRIVATE_FILE_MODE)
+        .open(&unfinished)?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&unfinished, path))
+        .inspect_err(|_| {
+            let _ = remove();
+        })?;
+    let directory = if directory.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        directory
+    };
+    // The file is in place, so failing here would only claim that it isn't.
+    if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
+        tracing::warn!(path = %path.display(), %error, "a replaced file may not survive a power cut");
+    }
+    Ok(file)
+}
+
 pub fn open_private_append_file(path: &Path) -> io::Result<File> {
     open_private(path, OpenOptions::new().append(true))
 }
@@ -363,6 +407,25 @@ mod readonly_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replacing_a_private_file_clears_what_a_killed_write_left() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("limits.json");
+        let elsewhere = directory.path().join("elsewhere");
+        fs::write(&elsewhere, "not ours to write").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        fs::write(directory.path().join(".limits.json.cagents-new"), "{\"cut").unwrap();
+
+        replace_private_file(&path, b"whole").unwrap();
+
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o777, PRIVATE_FILE_MODE);
+        assert_eq!(fs::read(&path).unwrap(), b"whole");
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"not ours to write");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
 
     #[test]
     fn sqlite_paths_pass_through_every_link_but_a_sealed_system_one() {

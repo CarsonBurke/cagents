@@ -1,0 +1,110 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::LimitWaits"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::LimitWaitsReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::LimitWaitChange": {
+      "Enum": [
+        [
+          "Stop",
+          "Unit"
+        ],
+        [
+          "Again",
+          "Unit"
+        ],
+        [
+          "Start",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::LimitWaitState": {
+      "Enum": [
+        [
+          "Waiting",
+          "Unit"
+        ],
+        [
+          "Ended",
+          "Unit"
+        ],
+        [
+          "Overdue",
+          "Unit"
+        ],
+        [
+          "Unsure",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::LimitWaitView": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::terminal::ipc::named::LimitWaitState"
+          }
+        ],
+        [
+          "until_ms",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "back",
+          "Bool"
+        ],
+        [
+          "own",
+          "Bool"
+        ],
+        [
+          "account",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::LimitWaits": {
+      "Struct": [
+        [
+          "chats",
+          {
+            "Seq": "Bytes"
+          }
+        ],
+        [
+          "change",
+          {
+            "Option": {
+              "Container": "cagents::terminal::ipc::named::LimitWaitChange"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::LimitWaitsReply": {
+      "Struct": [
+        [
+          "waits",
+          {
+            "Seq": {
+              "Container": "cagents::terminal::ipc::named::LimitWaitView"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

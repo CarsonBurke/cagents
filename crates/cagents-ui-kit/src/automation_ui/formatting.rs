@@ -3,33 +3,6 @@
 use super::*;
 use crate::chat::permission_mode;
 
-/// A schedule as a person reads it, in its own timezone.
-pub(super) fn schedule_phrase(pattern: &SchedulePattern) -> String {
-    match pattern {
-        SchedulePattern::Hourly { minute } => format!("Every hour at :{minute:02}"),
-        SchedulePattern::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
-        SchedulePattern::Weekdays { hour, minute } => {
-            format!("Weekdays at {hour:02}:{minute:02}")
-        }
-        SchedulePattern::Weekly {
-            weekday,
-            hour,
-            minute,
-        } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
-            Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
-            None => "Invalid schedule".into(),
-        },
-        // A cron in words where it has them; the expression is the editor's.
-        SchedulePattern::Cron { .. } => pattern.expression().map_or_else(
-            |_| "Invalid schedule".into(),
-            |cron| {
-                crate::automations::schedule::cadence(&cron)
-                    .unwrap_or_else(|| format!("Cron {cron}"))
-            },
-        ),
-    }
-}
-
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
@@ -142,7 +115,29 @@ pub(super) fn launch_description<'a>(
             ),
         ));
     }
-    facts.push(("Instructions", definition.prompt.clone()));
+    if let Some(command) = &definition.command {
+        facts.push((
+            "Command",
+            format!(
+                "{}{}\nA run follows its instructions as they are when it starts. They now read as below.",
+                command.name,
+                command
+                    .input
+                    .as_ref()
+                    .map(|input| format!(" · {input}"))
+                    .unwrap_or_default()
+            ),
+        ));
+    }
+    // An agent may have written them.
+    let shown = crate::hidden_text::reveal(&definition.prompt);
+    if shown.is_some() {
+        facts.push(("Note", crate::hidden_text::NOTE.to_owned()));
+    }
+    facts.push((
+        "Instructions",
+        shown.unwrap_or_else(|| definition.prompt.clone()),
+    ));
     widget::column::with_children(facts.into_iter().map(|(name, value)| {
         widget::row::with_children(vec![
             widget::container(
@@ -167,16 +162,7 @@ const FACT_NAME_WIDTH: f32 = 84.0;
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
     mode.map_or("The agent's default", |mode| {
-        match (provider, mode) {
-            // An approval policy alone leaves the sandbox to Codex's settings.
-            (Provider::Codex, "never") => "Never ask",
-            (Provider::Codex, "on-request") => "Ask when the agent requests it",
-            (Provider::Codex, "on-failure") => "Ask on failure",
-            (Provider::Codex, "untrusted") => "Ask before unknown commands",
-            (Provider::Omp, "always-ask") => "Always ask",
-            (Provider::Omp, "write") => "Allow writes",
-            _ => permission_mode::label(provider, permission_mode::meaning(provider, mode)),
-        }
+        permission_mode::spec_label(provider, mode)
     })
 }
 
@@ -197,15 +183,7 @@ pub(super) fn while_asking(stewards: bool, merges: bool) -> &'static str {
 pub fn permission_allows(provider: Provider, mode: Option<&str>) -> String {
     match mode {
         None => format!("What {}'s own settings allow", provider.label()),
-        Some(mode) => match (provider, mode) {
-            (Provider::Codex, "never" | "on-request" | "on-failure" | "untrusted") => {
-                "What Codex's own sandbox setting allows".to_owned()
-            }
-            (Provider::Omp, "always-ask") => "Review every tool request".to_owned(),
-            (Provider::Omp, "write") => "Allow file changes; review other tool requests".to_owned(),
-            _ => permission_mode::description(provider, permission_mode::meaning(provider, mode))
-                .to_owned(),
-        },
+        Some(mode) => permission_mode::spec_description(provider, mode).to_owned(),
     }
 }
 
@@ -290,12 +268,11 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
 /// ellipsis with its full text in a tooltip, so the views and the current
 /// page around it always keep their whole labels.
 pub(super) fn breadcrumb<'a>(
-    parents: impl IntoIterator<Item = (&'a str, Option<Action>)>,
+    parents: impl IntoIterator<Item = (Cow<'a, str>, Option<Action>)>,
     current: &'a str,
     name: Option<usize>,
     busy: bool,
 ) -> Element<'a, Action> {
-    let label = |text: &'a str| crate::ui_controls::fade_text(text);
     let mut trail = widget::row::with_capacity(5)
         .spacing(space::XXS)
         .align_y(Alignment::Center);
@@ -305,7 +282,7 @@ pub(super) fn breadcrumb<'a>(
             Some(action) => {
                 let back = format!("Back to {text}");
                 crate::interaction::tooltip(
-                    widget::button::custom(label(text))
+                    widget::button::custom(crate::ui_controls::fade_text(text))
                         .name(back.clone())
                         .class(crumb_style())
                         .padding([space::XXS, space::XS])
@@ -315,7 +292,8 @@ pub(super) fn breadcrumb<'a>(
             }
             None => {
                 let crumb = widget::container(
-                    label(text).class(cosmic::theme::Text::Custom(crate::design::muted_text)),
+                    crate::ui_controls::fade_text(text.clone())
+                        .class(cosmic::theme::Text::Custom(crate::design::muted_text)),
                 )
                 .padding([space::XXS, space::XS]);
                 if named {
@@ -336,7 +314,7 @@ pub(super) fn breadcrumb<'a>(
                 crate::design::COMPACT_ICON_SIZE,
             ));
     }
-    trail.push(label(current)).into()
+    trail.push(crate::ui_controls::fade_text(current)).into()
 }
 
 /// A trail level that leads back: quiet until hovered, as a peer view tab
@@ -346,9 +324,14 @@ pub(super) fn crumb_style() -> cosmic::theme::Button {
     // Focus rings the crumb rather than filling it: a filled crumb reads as
     // the level the trail is on.
     let appearance = |focused: bool, theme: &cosmic::Theme| {
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
         crate::ui_controls::focus_ring(
             widget::button::Style {
-                text_color: Some(crate::design::muted_color(theme)),
+                text_color: Some(if keyboard_focused {
+                    theme.current_container().component.on.into()
+                } else {
+                    crate::design::muted_color(theme)
+                }),
                 ..crate::design::button_style()
             },
             focused,
@@ -361,10 +344,15 @@ pub(super) fn crumb_style() -> cosmic::theme::Button {
             text_color: Some(crate::design::disabled_color(theme)),
             ..appearance(false, theme)
         }),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(Background::Color(crate::ui_controls::hover_fill(theme))),
-            text_color: Some(theme.current_container().component.on.into()),
-            ..appearance(focused, theme)
+        hovered: Box::new(move |focused, theme| {
+            let base = appearance(focused, theme);
+            widget::button::Style {
+                background: base
+                    .background
+                    .or_else(|| Some(Background::Color(crate::ui_controls::hover_fill(theme)))),
+                text_color: Some(theme.current_container().component.on.into()),
+                ..base
+            }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(Background::Color(crate::ui_controls::pressed_fill(theme))),
@@ -595,7 +583,7 @@ pub fn schedule_description(
     zone: Option<&jiff::tz::TimeZone>,
     calendar: &Calendar,
 ) -> String {
-    let phrase = schedule_phrase(&schedule.pattern);
+    let phrase = schedule.pattern.phrase();
     if zone.is_some_and(|zone| !calendar.differs_now(zone)) {
         phrase
     } else {

@@ -6,10 +6,10 @@
 mod support;
 
 use cagents_browser::protocol::{Event, Request};
+use std::time::Duration;
 use support::{Host, PANE};
 
-/// Every title reported until the pane has loaded, the last of which its tab
-/// is left with.
+/// Every title reported until the pane has loaded.
 fn loaded(host: &Host) -> Vec<Option<String>> {
     let mut titles = Vec::new();
     host.until(|event| match event {
@@ -21,6 +21,38 @@ fn loaded(host: &Host) -> Vec<Option<String>> {
         _ => None,
     });
     titles
+}
+
+/// Waits until the pane is at `url`, has loaded and is left with the title
+/// `wanted`. The title can come after the page has loaded, and what is still
+/// said of the page before comes ahead of the new address.
+fn arrives(host: &Host, url: &str, wanted: Option<&str>) {
+    let (mut there, mut loaded, mut last) = (false, false, None);
+    let mut said = Vec::new();
+    let arrived = host.within(Duration::from_secs(30), |event| {
+        match event {
+            Event::Address { url: address, .. } => there = address == url,
+            Event::Loading { loading, .. } => loaded = !loading,
+            Event::Document { .. } => {}
+            Event::Title { title, .. } => {
+                if let Some(title) = title {
+                    assert!(
+                        !title.contains("token") && !title.contains("127.0.0.1"),
+                        "{title}"
+                    );
+                }
+                last = Some(title.clone());
+            }
+            _ => return None,
+        }
+        said.push(format!("{event:?}"));
+        let titled = last.as_ref().is_some_and(|last| last.as_deref() == wanted);
+        (there && loaded && titled).then_some(())
+    });
+    assert!(
+        arrived.is_some(),
+        "{url} isn't left with {wanted:?}: {said:#?}"
+    );
 }
 
 /// A page without a title is one the engine names by its address, which can
@@ -35,35 +67,23 @@ fn each_page_reports_its_own_title_and_an_untitled_one_none() {
         _ => "<p>no title".into(),
     });
     let host = Host::start("titles");
-    let titled = |titles: Vec<Option<String>>, wanted: Option<&str>| {
-        assert_eq!(
-            titles.last().map(Option::as_deref),
-            Some(wanted),
-            "{titles:?}"
-        );
-        for title in titles.into_iter().flatten() {
-            assert!(
-                !title.contains("token") && !title.contains("127.0.0.1"),
-                "{title}"
-            );
-        }
-    };
-    let go = |path: &str| {
+    let untitled = format!("{base}untitled?token=s");
+    let go = |url: &str| {
         host.send(Request::Navigate {
             pane: PANE,
-            url: format!("{base}{path}"),
+            url: url.to_owned(),
             fresh: false,
         });
-        loaded(&host)
     };
 
     host.open(base.clone(), None);
-    titled(loaded(&host), Some("First"));
-    titled(go("untitled?token=s"), None);
+    arrives(&host, &base, Some("First"));
+    go(&untitled);
+    arrives(&host, &untitled, None);
     host.send(Request::Back { pane: PANE });
-    titled(loaded(&host), Some("First"));
+    arrives(&host, &base, Some("First"));
     host.send(Request::Forward { pane: PANE });
-    titled(loaded(&host), None);
+    arrives(&host, &untitled, None);
     host.send(Request::Reload {
         pane: PANE,
         fresh: false,
@@ -73,7 +93,8 @@ fn each_page_reports_its_own_title_and_an_untitled_one_none() {
     let again = loaded(&host);
     assert!(again.iter().all(Option::is_none), "{again:?}");
 
-    titled(go(""), Some("First"));
+    go(&base);
+    arrives(&host, &base, Some("First"));
     host.send(Request::Reload {
         pane: PANE,
         fresh: false,
@@ -85,11 +106,7 @@ fn each_page_reports_its_own_title_and_an_untitled_one_none() {
         "{again:?}"
     );
 
-    host.send(Request::Navigate {
-        pane: PANE,
-        url: format!("{base}moves"),
-        fresh: false,
-    });
+    go(&format!("{base}moves"));
     host.until(|event| match event {
         Event::Title {
             title: Some(title), ..

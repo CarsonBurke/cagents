@@ -10,6 +10,21 @@ pub(super) fn attach(
     if let Some(response) = upgrade_resolution::attach(host, client, &session)? {
         return Ok(response);
     }
+    // Until a client's change of account has ended, the conversation's new
+    // process is closed again if it doesn't open it, and may lack the settings
+    // it had. Moves the service makes itself stay attachable so a window can
+    // line up input while the new process initializes.
+    let moving = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.account_moves.iter().any(|(original, moved)| {
+            *moved == session.id && state.account_move_deadlines.contains_key(original)
+        })
+    };
+    if moving {
+        return Err(retryable_unavailable(
+            "Native chat ownership is changing; retry its normal attach after the transition finishes",
+        ));
+    }
     native_recovery::reconnect_held_agent(host, session.id)?;
     validate_proof(session.proof.as_ref(), host.proof())?;
     if host.chat_presentation().is_close_only(session.id) {
@@ -33,9 +48,7 @@ pub(super) fn attach(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         validate_proof(session.proof.as_ref(), state.proof())?;
         if state.chat_spawning.contains_key(&session.id) {
-            return Err(retryable_unavailable(
-                "Native chat ownership is changing; retry its normal attach after the transition finishes",
-            ));
+            return Err(retryable_unavailable(crate::chat::OWNERSHIP_CHANGING));
         }
         state
             .chats
@@ -49,9 +62,7 @@ pub(super) fn attach(
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     validate_proof(session.proof.as_ref(), state.proof())?;
     if state.chat_spawning.contains_key(&session.id) {
-        return Err(retryable_unavailable(
-            "Native chat ownership is changing; retry its normal attach after the transition finishes",
-        ));
+        return Err(retryable_unavailable(crate::chat::OWNERSHIP_CHANGING));
     }
     if let Some(receipt) = state.chat_handoffs.get_mut(&session.id) {
         receipt.validate_source(&session)?;
@@ -102,6 +113,10 @@ pub(super) fn detach(
         if !outcome.has_subscribers {
             host.claude_settings().unwatch(chat_id);
         }
+        #[cfg(target_os = "macos")]
+        if client != crate::host::agent_execution::EXECUTION_CLIENT {
+            super::super::capacity::provider_retirement::wake();
+        }
         // A message waiting behind what this window held may go now.
         if host.held_followups().set_held(chat_id, client, false) {
             crate::host::agent_execution::mailbox::wake(host);
@@ -128,6 +143,10 @@ pub(super) fn detach(
     // A message waiting behind what this window held may go now.
     if released {
         crate::host::agent_execution::mailbox::wake(host);
+    }
+    #[cfg(target_os = "macos")]
+    if client != crate::host::agent_execution::EXECUTION_CLIENT {
+        super::super::capacity::provider_retirement::wake();
     }
     Ok(ServerResponse::Detached)
 }

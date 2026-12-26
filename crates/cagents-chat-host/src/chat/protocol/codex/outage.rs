@@ -53,7 +53,10 @@ impl Codex {
         let attempt = attempt(message);
         let (id, last) = match self.outage.take() {
             Some(outage) if outage.continues(turn, attempt) => (outage.id, outage.attempt),
-            _ => (format!("codex-retry:{}", uuid::Uuid::new_v4()), None),
+            _ => (
+                format!("{}{}", chat::CODEX_RETRY_PREFIX, uuid::Uuid::new_v4()),
+                None,
+            ),
         };
         let (summary, rest) = headed(message);
         let cause = params["error"]["additionalDetails"]

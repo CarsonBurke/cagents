@@ -33,12 +33,17 @@ struct WidgetState {
     cursor_inside: bool,
     pointer_capture: HashSet<Button>,
     touch_capture: BTreeSet<u64>,
+    /// Keys whose press [`BrowserWidget::holds_input`] kept from the page,
+    /// which hears nothing more of them until they are let go of.
+    held_keys: HashSet<keyboard::key::Physical>,
     last_cursor: Option<Point>,
     last_geometry: Option<(PhysicalViewport, SurfacePlacement)>,
     last_scale_factor: Option<f32>,
     last_presented: Option<bool>,
     geometry_presented: bool,
     preedit: Option<Preedit>,
+    /// The page shows text the input method is still composing.
+    page_composes: bool,
     file_drag: Option<FileDrag>,
 }
 
@@ -145,6 +150,7 @@ pub struct BrowserWidget<'a, Message> {
     file_drop: Option<u64>,
     on_focus: Option<Message>,
     on_direct_input: Option<Message>,
+    holds_input: bool,
     on_shortcut: Option<Box<dyn Fn(keyboard::Event) -> Option<Message> + 'a>>,
     on_error: Option<Arc<ErrorMapper<Message>>>,
     _message: PhantomData<fn() -> Message>,
@@ -176,6 +182,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             file_drop: None,
             on_focus: None,
             on_direct_input: None,
+            holds_input: false,
             on_shortcut: None,
             on_error: None,
             _message: PhantomData,
@@ -285,6 +292,14 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         self
     }
 
+    /// Presses, touches, keys and text are kept from the page. Each still
+    /// publishes [`Self::on_direct_input`], whatever the key. The pointer
+    /// moves and scrolls, and what the page saw pressed is let go of.
+    pub fn holds_input(mut self, holds: bool) -> Self {
+        self.holds_input = holds;
+        self
+    }
+
     fn publish_direct_input(&self, shell: &mut Shell<'_, Message>)
     where
         Message: Clone,
@@ -314,6 +329,13 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         }
     }
 
+    /// Takes back text the page was shown being composed, whose rest is held.
+    fn withdraw_composition(&self, state: &mut WidgetState, shell: &mut Shell<'_, Message>) {
+        if std::mem::take(&mut state.page_composes) {
+            self.send(BrowserInput::Ime(ImeInput::Closed), shell);
+        }
+    }
+
     fn synchronize_focus(&self, state: &mut WidgetState) -> Result<(), BrowserError> {
         let focused = self.model_focused && !self.refuses_input();
         if self.refuses_input() {
@@ -330,7 +352,9 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             state.focus_requested = false;
             state.pointer_capture.clear();
             state.touch_capture.clear();
+            state.held_keys.clear();
             state.preedit = None;
+            state.page_composes = false;
         }
         if focused {
             state.focus_requested = false;
@@ -343,7 +367,9 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         if !focused {
             state.pointer_capture.clear();
             state.touch_capture.clear();
+            state.held_keys.clear();
             state.preedit = None;
+            state.page_composes = false;
         }
         Ok(())
     }
@@ -613,6 +639,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                         shell.publish(message);
                     }
                     self.publish_direct_input(shell);
+                    if self.holds_input {
+                        shell.capture_event();
+                        return;
+                    }
                     state.pointer_capture.insert(*button);
                     state.last_cursor =
                         Some(Point::new(bounds.x + position.x, bounds.y + position.y));
@@ -695,6 +725,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                             shell.publish(message);
                         }
                         self.publish_direct_input(shell);
+                        if self.holds_input {
+                            shell.capture_event();
+                            return;
+                        }
                         state.touch_capture.insert(id.0);
                         (TouchState::Down, id.0, *position)
                     }
@@ -754,8 +788,23 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 if !self.model_focused {
                     return;
                 }
-                if !repeat && edits(plain_key, *physical_key, *modifiers) {
+                if self.holds_input || (!repeat && edits(plain_key, *physical_key, *modifiers)) {
                     self.publish_direct_input(shell);
+                }
+                // A key the page saw pressed stays its to let go of, though
+                // its repeats are held.
+                let held = if *repeat {
+                    self.holds_input || state.held_keys.contains(physical_key)
+                } else if self.holds_input {
+                    state.held_keys.insert(*physical_key);
+                    true
+                } else {
+                    state.held_keys.remove(physical_key);
+                    false
+                };
+                if held {
+                    shell.capture_event();
+                    return;
                 }
                 self.send(
                     iced_key(
@@ -778,6 +827,10 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 modifiers,
                 ..
             }) if self.model_focused => {
+                if state.held_keys.remove(physical_key) {
+                    shell.capture_event();
+                    return;
+                }
                 self.send(
                     iced_key(
                         ButtonState::Released,
@@ -804,6 +857,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                             selection: selection.clone(),
                             text_size: None,
                         });
+                        if self.holds_input {
+                            self.withdraw_composition(state, shell);
+                            shell.capture_event();
+                            return;
+                        }
+                        state.page_composes = !text.is_empty();
                         self.send(
                             BrowserInput::Ime(ImeInput::Preedit {
                                 text: text.clone(),
@@ -815,10 +874,17 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                     input_method::Event::Commit(text) => {
                         self.publish_direct_input(shell);
                         state.preedit = None;
+                        if self.holds_input {
+                            self.withdraw_composition(state, shell);
+                            shell.capture_event();
+                            return;
+                        }
+                        state.page_composes = false;
                         self.send(BrowserInput::Ime(ImeInput::Commit(text.clone())), shell);
                     }
                     input_method::Event::Closed => {
                         state.preedit = None;
+                        state.page_composes = false;
                         self.send(BrowserInput::Ime(ImeInput::Closed), shell);
                     }
                 }
@@ -828,7 +894,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
                 state.focused = false;
                 state.pointer_capture.clear();
                 state.touch_capture.clear();
+                state.held_keys.clear();
                 state.preedit = None;
+                state.page_composes = false;
                 if let Err(error) = self.handle.set_focused(false) {
                     self.publish_error(error, shell);
                 }
@@ -1380,6 +1448,144 @@ mod tests {
         assert_eq!(update(&mut widget, &typed), ["direct"]);
         let pressed = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
         assert!(update(&mut widget, &pressed).contains(&"direct"));
+    }
+
+    #[test]
+    fn held_input_asks_but_reaches_the_page_only_once_it_is_let_through() {
+        use keyboard::{
+            Key, Location, Modifiers,
+            key::{Code, Named, Physical},
+        };
+        let renderer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(Renderer::new(
+                cosmic::iced::Font::default(),
+                cosmic::iced::Pixels(14.0),
+                Some("tiny-skia"),
+            ))
+            .unwrap();
+        let handle = BrowserHandle::fixture();
+        let widget = |holds| {
+            BrowserWidget::<&'static str>::new(&handle)
+                .model_focused(true)
+                .on_direct_input(Some("direct"))
+                .holds_input(holds)
+        };
+        let mut tree = Tree::new(&widget(false) as &dyn Widget<&'static str, Theme, Renderer>);
+        let node = layout::Node::new(Size::new(200.0, 200.0));
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(200.0, 200.0));
+        // Whether the event asked, and what the page got.
+        let mut update = |holds: bool, event: Event| {
+            let mut messages = Vec::new();
+            widget(holds).update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(20.0, 20.0)),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &bounds,
+            );
+            let page = std::iter::from_fn(|| handle.mailbox.try_recv())
+                .flat_map(|command| match command {
+                    super::super::handle::Command::Input(input) => vec![input],
+                    super::super::handle::Command::Keys(inputs) => inputs,
+                    _ => Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            (messages.contains(&"direct"), page)
+        };
+        let down = |key: Key, code, repeat| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat,
+            })
+        };
+        let up = |key: Key, code| {
+            Event::Keyboard(keyboard::Event::KeyReleased {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: Physical::Code(code),
+                location: Location::Standard,
+                modifiers: Modifiers::empty(),
+            })
+        };
+        let a = || Key::Character("a".into());
+        let b = || Key::Character("b".into());
+        let button = |pressed| {
+            Event::Mouse(if pressed {
+                mouse::Event::ButtonPressed(Button::Left)
+            } else {
+                mouse::Event::ButtonReleased(Button::Left)
+            })
+        };
+        let finger = |id, pressed| {
+            let (id, position) = (touch::Finger(id), Point::new(20.0, 20.0));
+            Event::Touch(if pressed {
+                touch::Event::FingerPressed { id, position }
+            } else {
+                touch::Event::FingerLifted { id, position }
+            })
+        };
+        let ime = Event::InputMethod;
+        let held = (true, Vec::new());
+        let nothing = (false, Vec::new());
+
+        // What the page saw pressed before is let go of there.
+        assert_eq!(update(false, down(a(), Code::KeyA, false)).1.len(), 1);
+        assert_eq!(update(false, button(true)).1.len(), 1);
+        assert_eq!(update(false, finger(1, true)).1.len(), 1);
+        assert_eq!(update(true, down(a(), Code::KeyA, true)), held);
+        assert_eq!(update(true, up(a(), Code::KeyA)).1.len(), 1);
+        assert_eq!(update(true, button(false)).1.len(), 1);
+        assert_eq!(update(true, finger(1, false)).1.len(), 1);
+        let preedit = || ime(input_method::Event::Preedit("に".into(), None));
+        assert_eq!(update(false, preedit()).1.len(), 1);
+        assert_eq!(
+            update(true, ime(input_method::Event::Commit("日".into()))),
+            (true, vec![BrowserInput::Ime(ImeInput::Closed)])
+        );
+
+        // Nothing new reaches it, and no release without its press.
+        for (key, code) in [
+            (a(), Code::KeyA),
+            (Key::Character(" ".into()), Code::Space),
+            (Key::Named(Named::Tab), Code::Tab),
+        ] {
+            assert_eq!(update(true, down(key.clone(), code, false)), held);
+            assert_eq!(update(true, down(key.clone(), code, true)), held);
+            assert_eq!(update(true, up(key, code)), nothing);
+        }
+        assert_eq!(update(true, button(true)), held);
+        assert_eq!(update(true, button(false)), nothing);
+        assert_eq!(update(true, finger(2, true)), held);
+        assert_eq!(update(true, finger(2, false)), nothing);
+        assert_eq!(update(true, preedit()), nothing);
+        assert_eq!(
+            update(true, ime(input_method::Event::Commit("日".into()))),
+            held
+        );
+
+        // A key held down through the change stays back until let go of.
+        assert_eq!(update(true, down(b(), Code::KeyB, false)), held);
+        assert_eq!(update(false, down(b(), Code::KeyB, true)), nothing);
+        assert_eq!(update(false, up(b(), Code::KeyB)), nothing);
+        assert_eq!(update(false, down(b(), Code::KeyB, false)).1.len(), 1);
+        assert_eq!(update(false, up(b(), Code::KeyB)).1.len(), 1);
+        assert_eq!(update(false, button(true)).1.len(), 1);
+        assert_eq!(update(false, finger(3, true)).1.len(), 1);
+        assert_eq!(
+            update(false, ime(input_method::Event::Commit("日".into()))),
+            (true, vec![BrowserInput::Ime(ImeInput::Commit("日".into()))])
+        );
     }
 
     #[test]

@@ -16,10 +16,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use url::Url;
 
-use crate::process::{
-    CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
-    ProcessOutput, SystemProcessExecutor,
+use crate::{
+    github_status::classify_failure,
+    process::{
+        CancellationToken, CommandSpec, ProcessExecutor, ProcessFailure, ProcessFailureKind,
+        ProcessOutput, SystemProcessExecutor,
+    },
 };
+use cagents_os::credentials::without_credentials;
 
 mod authored;
 mod base_checks;
@@ -67,6 +71,10 @@ const PR_VIEW_FIELDS: &str = "id,number,title,body,state,isDraft,headRefName,hea
 const REVIEW_COMMENT_FIELDS: &str = "id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state";
 /// One review thread with its first page of comments.
 const REVIEW_THREAD_FIELDS: &str = "id path line originalLine startLine originalStartLine diffSide startDiffSide isOutdated isResolved isCollapsed viewerCanResolve viewerCanUnresolve comments(first:50){nodes{id author{login} body createdAt url viewerDidAuthor viewerCanUpdate viewerCanDelete commentState:state} pageInfo{hasNextPage endCursor}}";
+/// How many pages of review threads one read takes before reporting truncation.
+/// GitHub doesn't say in which order it lists them, so any of the first ones
+/// left out could be the newest.
+const REVIEW_THREAD_PAGES: usize = 12;
 /// How many pages of changed files one listing reads before reporting truncation.
 const FILE_PAGE_LIMIT: usize = 30;
 
@@ -248,6 +256,21 @@ pub struct GitHubHeadRepository {
     pub name: String,
 }
 
+/// What a listing reads of the repository a pull request is opened against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHubBaseRepository {
+    pub is_fork: bool,
+    /// `None` while it has no commits.
+    #[serde(default)]
+    pub default_branch_ref: Option<GitHubBranchName>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitHubBranchName {
+    pub name: String,
+}
+
 /// Source identity is never inferred from the PR's base repository or author.
 impl PullRequest {
     /// Keeps only the first sentence of its description. A listing is held
@@ -312,6 +335,9 @@ pub struct PullRequest {
     /// The base branch tip as the forge last computed the pull request against.
     #[serde(default)]
     pub base_ref_oid: Option<String>,
+    /// The repository `url` names, where a listing asked about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_repository: Option<GitHubBaseRepository>,
     #[serde(default)]
     pub author: Option<GitHubActor>,
     #[serde(default)]
@@ -348,6 +374,24 @@ pub struct PullRequest {
     /// How many checks there are, listed or not, where a listing asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_check_count: Option<u64>,
+    /// When its checks were read, in Unix milliseconds, where a listing took
+    /// them from a read of their own ([`GitHubService::list_failing_checks`]):
+    /// that one can be older than the listing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks_read_at: Option<u64>,
+}
+
+impl PullRequest {
+    /// `read`, which it came with, as it vouches for these checks: they can
+    /// be from an earlier one.
+    pub fn read_with_checks(&self, read: crate::work::Read) -> crate::work::Read {
+        crate::work::Read {
+            checks_at_unix_ms: self
+                .checks_read_at
+                .map_or(read.checks_at_unix_ms, |at| at.min(read.checks_at_unix_ms)),
+            ..read
+        }
+    }
 }
 
 /// An open pull request numbered `number`, for tests here and in the UI crate.
@@ -557,10 +601,33 @@ pub struct PullRequestCheck {
 }
 
 impl PullRequestCheck {
+    /// What this is a run of: the workflow, the check's name and the event. A
+    /// run for a push doesn't stand for a pull request's, as each can check
+    /// different things.
+    fn run_of(&self) -> (&str, &str, &str) {
+        (&self.workflow, &self.name, &self.event)
+    }
+
+    /// The last by `order` of the runs of each check of one commit for each
+    /// event, sorted by workflow, name and event. Of equals, the last listed.
+    pub fn newest_runs<O: Ord>(checks: Vec<Self>, order: impl Fn(&Self) -> O) -> Vec<Self> {
+        let mut newest = BTreeMap::<_, Self>::new();
+        for check in checks {
+            let (workflow, name, event) = check.run_of();
+            let run_of = (workflow.to_owned(), name.to_owned(), event.to_owned());
+            if newest
+                .get(&run_of)
+                .is_none_or(|known| order(known) <= order(&check))
+            {
+                newest.insert(run_of, check);
+            }
+        }
+        newest.into_values().collect()
+    }
+
     /// Whether this is a later run of `cancelled`, a check that was. One that
     /// failed counts however often it runs again, and one that was skipped ran
-    /// nothing in its place. Nor does a run for another event, such as a push,
-    /// stand for a pull request's: each can check different things.
+    /// nothing in its place.
     fn replaces(&self, cancelled: &Self) -> bool {
         // When they finished doesn't order them: an older run can outlast a
         // newer one that was cancelled.
@@ -573,9 +640,7 @@ impl PullRequestCheck {
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
-            && self.workflow == cancelled.workflow
-            && self.event == cancelled.event
-            && self.name == cancelled.name
+            && self.run_of() == cancelled.run_of()
             && later
     }
 
@@ -683,9 +748,15 @@ pub struct PullRequestReviewThread {
 pub struct PullRequestConversation {
     pub threads_truncated: bool,
     pub threads: Vec<PullRequestReviewThread>,
+    /// Never read, like `reviews`: nothing shows either. Both stay for the
+    /// devices this is exchanged with.
     pub comments: Vec<PullRequestComment>,
     pub reviews: Vec<PullRequestReview>,
     pub truncated: bool,
+    /// The account it was read as, whose pending comments are in it. A device
+    /// with an older version doesn't say.
+    #[serde(default)]
+    pub viewer: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -762,6 +833,8 @@ pub enum GhAuthState {
     Authenticated,
     Unauthenticated,
     Invalid,
+    /// gh has a token, and why it couldn't learn from GitHub whether it holds.
+    Unchecked(String),
     Unknown(String),
 }
 
@@ -872,10 +945,91 @@ pub enum PullRequestCreationOutcome {
     },
     NotCreated {
         failure: ProcessFailure,
+        /// The open pull request that was there already, where it could be
+        /// read. An older device never says.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        existing: Option<Box<PullRequest>>,
     },
     OutcomeUnknown {
         failure: ProcessFailure,
     },
+}
+
+impl PullRequestCreationOutcome {
+    /// The outcome with each [`ProcessFailure::without_credentials`], which
+    /// [`CreationRefusal::of`] reads as it does the original.
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning,
+            } => Self::Created {
+                key,
+                url,
+                pull_request,
+                normalization_warning: normalization_warning
+                    .map(|warning| Box::new(warning.without_credentials())),
+            },
+            Self::NotCreated { failure, existing } => Self::NotCreated {
+                failure: naming_open_pull_request(failure),
+                existing,
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: naming_open_pull_request(failure),
+            },
+        }
+    }
+}
+
+/// `failure` without credentials. A window links to the pull request that is
+/// already open, and a repository's name can look like a key, so an address
+/// that would change for it is given as cagents writes that pull request's.
+fn naming_open_pull_request(failure: ProcessFailure) -> ProcessFailure {
+    let printed = {
+        let said = String::from_utf8_lossy(&failure.stderr);
+        open_pull_request(&said).map(|address| said[address].to_owned())
+    };
+    let mut failure = failure.without_credentials();
+    if let Some(printed) = printed {
+        let mut said = String::from_utf8_lossy(&failure.stderr).into_owned();
+        if let Some(shown) = open_pull_request(&said)
+            && said[shown.clone()] != printed
+            && let Some(page) = pull_request_page(&printed)
+        {
+            said.replace_range(shown, &page);
+            failure.stderr = said.into_bytes();
+        }
+    }
+    failure
+}
+
+/// The page of the pull request `address` names, whatever else is written in
+/// it, where the names are ones GitHub gives.
+fn pull_request_page(address: &str) -> Option<String> {
+    let key = PullRequestKey::from_url(address).ok()?;
+    let given = |name: &str| {
+        name.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    (given(&key.repository.owner) && given(&key.repository.name))
+        .then(|| key.repository.pull_request_url(key.number))
+}
+
+/// Where gh gives the address of the branch's open pull request, which it
+/// found before asking GitHub for another.
+fn open_pull_request(said: &str) -> Option<std::ops::Range<usize>> {
+    const FOUND: &str = " already exists:";
+    if !said.contains("a pull request for branch ") {
+        return None;
+    }
+    let after = said.find(FOUND)? + FOUND.len();
+    let rest = &said[after..];
+    let start = after + (rest.len() - rest.trim_start().len());
+    let address = &said[start..];
+    let length = address.find(char::is_whitespace).unwrap_or(address.len());
+    Some(start..start + length)
 }
 
 /// Why no pull request was created, where what gh said proves it.
@@ -896,15 +1050,9 @@ impl CreationRefusal {
             return None;
         }
         let said = String::from_utf8_lossy(&failure.stderr);
-        // gh found it before asking GitHub for another.
-        if said.contains("a pull request for branch ")
-            && let Some((_, rest)) = said.split_once(" already exists:")
-        {
+        if let Some(address) = open_pull_request(&said) {
             return Some(Self::AlreadyOpen {
-                url: rest
-                    .split_whitespace()
-                    .next()
-                    .and_then(|url| Url::parse(url).ok()),
+                url: Url::parse(&said[address]).ok(),
             });
         }
         // gh says "update failed" once there is a pull request.
@@ -1074,9 +1222,9 @@ impl AddReviewThreadRequest {
         validate_comment_body(&self.body)?;
         let ReviewThreadSubject::Lines {
             line,
+            side,
             start_line,
             start_side,
-            ..
         } = self.subject
         else {
             return Ok(());
@@ -1088,9 +1236,10 @@ impl AddReviewThreadRequest {
             });
         }
         // A one-line range (`start_line == line`) is legal; only an inverted
-        // range is not.
+        // same-side range is not. Cross-side ranges compare line numbers from
+        // two versions of the file, where `start > line` can be valid.
         if let Some(start) = start_line
-            && (start == 0 || start > line)
+            && (start == 0 || (start_side.unwrap_or(side) == side && start > line))
         {
             return Err(GitHubValidationError::InvalidField {
                 field: "start_line",
@@ -1168,6 +1317,19 @@ pub enum ReviewMutationOutcome<T> {
 }
 
 impl<T> ReviewMutationOutcome<T> {
+    /// The outcome with its [`ProcessFailure::without_credentials`].
+    pub fn without_credentials(self) -> Self {
+        match self {
+            Self::Applied(value) => Self::Applied(value),
+            Self::NotApplied { failure } => Self::NotApplied {
+                failure: failure.without_credentials(),
+            },
+            Self::OutcomeUnknown { failure } => Self::OutcomeUnknown {
+                failure: failure.without_credentials(),
+            },
+        }
+    }
+
     pub fn map<U>(self, map: impl FnOnce(T) -> U) -> ReviewMutationOutcome<U> {
         match self {
             Self::Applied(value) => ReviewMutationOutcome::Applied(map(value)),
@@ -1523,9 +1685,7 @@ pub enum GitHubError {
     Validation(#[from] GitHubValidationError),
     #[error(transparent)]
     Process(#[from] ProcessFailure),
-    #[error(
-        "GitHub CLI cannot report active accounts as JSON. Upgrade gh from https://cli.github.com."
-    )]
+    #[error("Your GitHub CLI is too old for cagents. Update it from https://cli.github.com.")]
     UnsupportedAuthStatus { failure: Box<ProcessFailure> },
     #[error("GitHub authentication is required for {host}")]
     AuthenticationRequired {
@@ -1542,9 +1702,15 @@ pub enum GitHubError {
     },
     #[error("gh returned no active account for {0}")]
     NoActiveAccount(String),
+    /// Renamed or moved since its name was resolved, to this one.
+    #[error("GitHub now calls this repository {0}")]
+    Renamed(String),
     #[error("{0}")]
     Inspection(String),
 }
+
+const DEVICE_TRANSPORT_UNAVAILABLE: &str =
+    "Lost the connection while reading GitHub. Check your connection and try again.";
 
 /// Whether what `gh` or `git` said about a read of GitHub, as
 /// [`GitHubError::reported_detail`] gives it, is that this computer couldn't
@@ -1566,6 +1732,32 @@ pub fn is_connection_failure(reason: &str) -> bool {
     SAID.iter().any(|said| reason.contains(said))
 }
 
+/// Whether `reason` is that GitHub doesn't accept the token it was sent.
+fn is_token_rejection(reason: &str) -> bool {
+    let reason = reason.to_ascii_lowercase();
+    ["http 401", "error: 401", "bad credentials"]
+        .iter()
+        .any(|said| reason.contains(said))
+}
+
+/// Whether `reason` is that this account can't see or use the repository.
+fn is_access_refusal(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    is_token_rejection(reason)
+        || [
+            "could not resolve to a repository",
+            "http 403",
+            "error: 403",
+            // GitHub's REST answer for a repository this account can't see.
+            // Only reads of a whole repository are asked about here.
+            "http 404",
+            "saml enforcement",
+            "required scopes",
+        ]
+        .iter()
+        .any(|said| lower.contains(said))
+}
+
 impl GitHubError {
     /// What a surface reports about this failure: for a `gh` that exited
     /// non-zero, the line it wrote about why, rather than its exit status.
@@ -1579,28 +1771,29 @@ impl GitHubError {
         }
     }
 
+    /// Whether GitHub answered of another repository than the one asked about,
+    /// as it does once that has been renamed or moved.
+    pub fn answers_another_repository(&self) -> bool {
+        match self {
+            Self::Renamed(_)
+            | Self::Validation(GitHubValidationError::InvalidPullRequestUrl(_)) => true,
+            Self::InvalidResponse { source, .. } => source.answers_another_repository(),
+            _ => false,
+        }
+    }
+
     pub fn rate_limit(&self) -> Option<polling::RateLimit> {
         match self {
             Self::RateLimited { limit } => Some(limit.clone()),
             Self::InvalidResponse { source, process } => source.rate_limit().or_else(|| {
-                polling::classify(
-                    &format!(
-                        "{}\n{}",
-                        String::from_utf8_lossy(&process.stdout),
-                        String::from_utf8_lossy(&process.stderr)
-                    ),
-                    polling::now(),
-                )
+                classify_failure(&process.stdout, &process.stderr, &polling::resource())
             }),
-            Self::Process(failure) => polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    failure.message,
-                    String::from_utf8_lossy(&failure.stdout),
-                    String::from_utf8_lossy(&failure.stderr)
-                ),
-                polling::now(),
-            ),
+            Self::Process(failure) => {
+                classify_failure(&failure.stdout, &failure.stderr, &polling::resource())
+                    .or_else(|| polling::classify(&failure.message, polling::now()))
+            }
+            // They quote names, which can say anything.
+            Self::Renamed(_) | Self::Validation(_) => None,
             _ => polling::classify(&self.to_string(), polling::now()),
         }
     }
@@ -1610,6 +1803,9 @@ impl GitHubError {
 /// completed successful refresh. It therefore survives an in-flight refresh,
 /// which `Loading` carries forward, and is revoked only by a completed refresh
 /// that reports the repository unauthenticated, unassociated or unreadable.
+/// An unreadable one names no repository, so it opens no new mutation, but a
+/// pull request form already open may still create in the one it was opened
+/// for, as long as that is the last one known.
 /// Cached presentation rows deliberately live outside this value and cannot
 /// supply a repository to a mutation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1630,6 +1826,12 @@ pub enum GitHubAvailability {
     RateLimited {
         limit: polling::RateLimit,
     },
+    /// The connection to the daemon or remote device was lost, timed out, or
+    /// reached a daemon that is stopping or updating before GitHub could be
+    /// read.
+    DeviceDisconnected {
+        detail: String,
+    },
     Failed {
         detail: String,
     },
@@ -1637,7 +1839,20 @@ pub enum GitHubAvailability {
 
 impl GitHubAvailability {
     pub fn refresh_succeeded(&self) -> bool {
-        !matches!(self, Self::Failed { .. } | Self::RateLimited { .. })
+        !matches!(
+            self,
+            Self::Failed { .. } | Self::DeviceDisconnected { .. } | Self::RateLimited { .. }
+        )
+    }
+
+    /// Whether the read failed for want of a connection, before GitHub was
+    /// asked anything.
+    pub fn is_out_of_reach(&self) -> bool {
+        match self {
+            Self::DeviceDisconnected { .. } => true,
+            Self::Failed { detail } => is_connection_failure(detail),
+            _ => false,
+        }
     }
 
     /// Whether nothing can be read from GitHub until gh is installed,
@@ -1652,10 +1867,10 @@ impl GitHubAvailability {
     pub fn guidance(&self) -> String {
         match self {
             Self::MissingCli => {
-                "GitHub CLI was not found on PATH. Install it from https://cli.github.com.".into()
+                "GitHub CLI isn't installed. Get it from https://cli.github.com, then sign in with gh auth login.".into()
             }
             Self::UnsupportedCli => {
-                "This GitHub CLI does not support gh auth status --json hosts. Upgrade gh from https://cli.github.com.".into()
+                "Your GitHub CLI is too old for cagents. Update it from https://cli.github.com.".into()
             }
             Self::Unauthenticated => {
                 "GitHub CLI is not signed in. Run gh auth login in a terminal.".into()
@@ -1665,11 +1880,15 @@ impl GitHubAvailability {
             }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
+            Self::DeviceDisconnected { .. } => DEVICE_TRANSPORT_UNAVAILABLE.into(),
             Self::Failed { detail } if is_connection_failure(detail) => {
                 format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
             }
-            Self::Failed { detail } => {
+            Self::Failed { detail } if is_access_refusal(detail) => {
                 format!("GitHub CLI couldn't read this repository: {detail}. Check your access with gh auth status.")
+            }
+            Self::Failed { detail } => {
+                format!("GitHub couldn't be read: {detail}. cagents will try again.")
             }
             Self::Ready { .. } => self.label().into(),
         }
@@ -1685,7 +1904,7 @@ impl GitHubAvailability {
     pub fn label(&self) -> &'static str {
         match self {
             Self::MissingCli => "Install GitHub CLI from cli.github.com.",
-            Self::UnsupportedCli => "Upgrade GitHub CLI from cli.github.com.",
+            Self::UnsupportedCli => "Update GitHub CLI from cli.github.com.",
             Self::Unauthenticated => "Sign in with gh auth login.",
             Self::NotAssociated => "Add a GitHub remote to browse pull requests.",
             Self::Loading { .. } => "Refreshing GitHub.",
@@ -1694,12 +1913,14 @@ impl GitHubAvailability {
             }
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
+            Self::DeviceDisconnected { .. } => DEVICE_TRANSPORT_UNAVAILABLE,
             Self::Failed { detail } if is_connection_failure(detail) => {
                 "Could not connect to GitHub. Check your connection and try again."
             }
-            Self::Failed { .. } => {
+            Self::Failed { detail } if is_access_refusal(detail) => {
                 "GitHub CLI couldn't read this repository. Check your access with gh auth status."
             }
+            Self::Failed { .. } => "GitHub couldn't be read. cagents will try again.",
         }
     }
 
@@ -1711,6 +1932,7 @@ impl GitHubAvailability {
             | Self::UnsupportedCli
             | Self::Unauthenticated
             | Self::RateLimited { .. }
+            | Self::DeviceDisconnected { .. }
             | Self::Failed { .. } => Some(self.label()),
             Self::NotAssociated | Self::Loading { .. } | Self::Ready { .. } => None,
         }
@@ -1745,7 +1967,6 @@ impl GitHubAvailability {
             GitHubError::AuthenticationRequired { .. } | GitHubError::NoActiveAccount(_) => {
                 Self::Unauthenticated
             }
-            GitHubError::Validation(_) => Self::NotAssociated,
             GitHubError::InvalidResponse { source, .. } => Self::from_error(*source),
             error => Self::Failed {
                 detail: error.to_string(),
@@ -1770,6 +1991,84 @@ fn remote_url(remote: &str) -> Option<Url> {
         }
         Url::parse(&format!("ssh://{authority}/{path}")).ok()
     }
+}
+
+/// Where a remote's `address` says who signs in, with the `@` after it.
+fn sign_in(address: &str) -> Option<std::ops::Range<usize>> {
+    let Some((scheme, after)) = address.split_once("://") else {
+        // `user@host:path`, or a path on this computer.
+        let (host, _) = address.split_once(':')?;
+        let at = host.rfind('@').filter(|_| !host.contains('/'))?;
+        return Some(0..at + 1);
+    };
+    let scheme = transport(scheme);
+    if scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = after.trim_start_matches('/');
+    let start = address.len() - rest.len();
+    let host_ends = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let at = rest[..host_ends].rfind('@').or_else(|| {
+        // A password with one of those in it leaves an address nothing can
+        // read.
+        (!is_ssh(scheme) && Url::parse(address).is_err())
+            .then(|| rest.rfind('@'))
+            .flatten()
+    })?;
+    Some(start..start + at + 1)
+}
+
+/// What carries an address of `scheme`: `https` for `helper::https`.
+fn transport(scheme: &str) -> &str {
+    scheme.rsplit(':').next().unwrap_or(scheme)
+}
+
+fn is_ssh(scheme: &str) -> bool {
+    ["ssh", "git+ssh", "ssh+git"]
+        .iter()
+        .any(|ssh| scheme.eq_ignore_ascii_case(ssh))
+}
+
+/// A remote's `address` without what signs in there; any other is returned as
+/// it is. SSH's login stays without its password: like the host, it says
+/// which of its settings apply, and signs nobody in.
+pub fn address_without_credentials(mut address: String) -> String {
+    let Some(mut part) = sign_in(&address) else {
+        return address;
+    };
+    let over_ssh = address
+        .split_once("://")
+        .is_none_or(|(scheme, _)| is_ssh(transport(scheme)));
+    if over_ssh {
+        let Some(login) = address[part.clone()].find(':') else {
+            return address;
+        };
+        part = part.start + login..part.end - 1;
+    }
+    address.replace_range(part, "");
+    address
+}
+
+/// A remote's `address` as a person is shown it, without what signs in there.
+pub fn shown_address(address: &str) -> String {
+    let mut address = address.to_owned();
+    if let Some(part) = sign_in(&address) {
+        address.replace_range(part, "");
+    }
+    if let Some(key) = remote_repository_key(&address) {
+        return key.gh_selector();
+    }
+    if !address.contains("://") {
+        return address;
+    }
+    let Ok(url) = Url::parse(&address) else {
+        return "an address that can't be read".into();
+    };
+    let port = url
+        .port()
+        .map(|port| format!(":{port}"))
+        .unwrap_or_default();
+    format!("{}{port}{}", url.host_str().unwrap_or_default(), url.path())
 }
 
 fn repository_key_from_url(parsed: &Url) -> Option<GitHubRepoKey> {
@@ -1801,17 +2100,10 @@ pub fn remote_for_repository(
 }
 
 fn preferred_remote<'a>(
-    mut matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
+    matching: impl Iterator<Item = &'a crate::git::RemoteRecord>,
 ) -> Option<String> {
-    let first = matching.next()?;
-    Some(
-        std::iter::once(first)
-            .chain(matching)
-            .find(|remote| remote.name == "origin")
-            .unwrap_or(first)
-            .name
-            .clone(),
-    )
+    crate::git::preferred_remote_name(matching.map(|remote| remote.name.as_str()))
+        .map(str::to_owned)
 }
 
 pub(crate) fn review_aliases<'a>(
@@ -1826,6 +2118,20 @@ pub(crate) fn review_aliases<'a>(
             && candidate.owner.eq_ignore_ascii_case(&key.owner)
             && candidate.name.eq_ignore_ascii_case(&key.name))
         .then_some((remote, url))
+    })
+}
+
+/// Whether `address` can be `key`'s repository under a host that SSH's own
+/// configuration names, as `git@work:owner/repo` is.
+pub fn is_ssh_alias(address: &str, key: &GitHubRepoKey) -> bool {
+    let Some(url) = remote_url(address).filter(|url| url.scheme() == "ssh") else {
+        return false;
+    };
+    repository_key_from_url(&url).is_some_and(|candidate| {
+        !candidate.host.eq_ignore_ascii_case(&key.host)
+            && !OTHER_FORGES.contains(&candidate.host.as_str())
+            && candidate.owner.eq_ignore_ascii_case(&key.owner)
+            && candidate.name.eq_ignore_ascii_case(&key.name)
     })
 }
 
@@ -1866,16 +2172,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
 
     /// Public GitHub or an enterprise host already known to gh. Arbitrary HTTPS
     /// remotes are not evidence that a repository belongs to GitHub, and one on
-    /// a public host of another kind doesn't need gh to say so.
+    /// a public host of another kind doesn't need gh to say so. An SSH remote
+    /// is of the host `checkout`'s SSH configuration takes it to.
     pub fn has_associated_remote(
         &self,
+        checkout: &Path,
         remotes: &[crate::git::RemoteRecord],
         cancellation: &CancellationToken,
     ) -> Result<bool, GitHubError> {
         let keys: Vec<_> = remotes
             .iter()
             .filter_map(|remote| remote.fetch_url.as_deref())
-            .filter_map(remote_repository_key)
+            .filter_map(|url| self.remote_repository(checkout, url, cancellation))
             .filter(|key| !OTHER_FORGES.contains(&key.host.as_str()))
             .collect();
         let Some(host) = keys.first().map(|key| key.authority()) else {
@@ -1885,13 +2193,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
             if keys.iter().any(|key| key.host == "github.com") {
                 return Ok(true);
             }
-            if keys.is_empty() {
-                return Ok(false);
+            // One host's rate limit can't refuse a question about several.
+            let authority = keys
+                .iter()
+                .all(|key| key.authority() == host)
+                .then_some(&host);
+            if let Some(limit) = authority.and_then(|authority| polling::rate_limit(authority)) {
+                return Err(GitHubError::RateLimited { limit });
             }
-            Self::check_remote_rate_limits(remotes)?;
-            let authority = unambiguous_remote_authority(remotes);
             let mut command = self.gh_command(["auth", "status", "--json", "hosts"]);
-            if let Some(authority) = &authority {
+            if let Some(authority) = authority {
                 command
                     .arguments
                     .extend(["--hostname".into(), authority.into()]);
@@ -1908,7 +2219,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 )
             {
                 let error = GitHubError::RateLimited { limit };
-                if let Some(authority) = &authority {
+                if let Some(authority) = authority {
                     polling::failed(authority, &error);
                 }
                 return Err(error);
@@ -1982,6 +2293,9 @@ struct GhAuthAccount {
     scopes: Option<String>,
     #[serde(default)]
     git_protocol: Option<String>,
+    /// Why gh couldn't check the account, where it couldn't.
+    #[serde(default)]
+    error: Option<String>,
 }
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2178,12 +2492,18 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Vec<PullRequest>, GitHubError> {
         let command = self.list_command(request);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &request.repository, cancellation)?;
         let pull_requests = attach_process(
             parse_pull_request_list(&output.stdout, &request.repository),
             &output,
         )?;
-        record_discovered_pull_requests(&request.repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(
+            &request.repository,
+            &pull_requests,
+            started_at,
+            cancellation,
+        );
         Ok(pull_requests)
     }
 
@@ -2194,6 +2514,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
     ) -> Result<PullRequest, GitHubError> {
         key.validate()?;
         let command = self.view_command(key);
+        let started_at = polling::now();
         let output = self.run_checked(&command, &key.repository, cancellation)?;
         let pull_request =
             attach_process(parse_pull_request(&output.stdout, &key.repository), &output)?;
@@ -2206,7 +2527,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 process: output,
             });
         }
-        record_discovered_pull_requests(&key.repository, [&pull_request], cancellation);
+        record_discovered_pull_requests(&key.repository, [&pull_request], started_at, cancellation);
         Ok(pull_request)
     }
 
@@ -2398,87 +2719,76 @@ impl<E: ProcessExecutor> GitHubService<E> {
         ]
     }
 
+    /// The pull request's review threads, in the order GitHub lists them.
     pub fn conversation(
         &self,
         key: &PullRequestKey,
         cancellation: &CancellationToken,
     ) -> Result<PullRequestConversation, GitHubError> {
         key.validate()?;
-        // Separate connections prevent an issue-comment page from multiplying
-        // every review-thread page. Explicit caps keep large discussions bounded.
         let mut result = PullRequestConversation::default();
-        for section in ["reviewThreads", "comments", "reviews"] {
-            let fields = match section {
-                "reviewThreads" => REVIEW_THREAD_FIELDS,
-                "reviews" => "id author{login} body createdAt url state viewerDidAuthor",
-                _ => "id author{login} body createdAt url viewerDidAuthor",
-            };
-            let query = format!(
-                "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{repository(owner:$owner,name:$name){{pullRequest(number:$number){{{section}(first:50,after:$cursor){{nodes{{{fields}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-            );
-            let mut cursor: Option<String> = None;
-            for page in 0..4 {
-                let mut variables = Self::pull_request_variables(key);
-                if let Some(cursor) = &cursor {
-                    variables.push(("cursor", cursor.as_str().into()));
-                }
-                let data = self.graphql(&key.repository, &query, variables, cancellation)?;
-                let connection = data
-                    .pointer(&format!("/repository/pullRequest/{section}"))
+        let query = format!(
+            "query($owner:String!,$name:String!,$number:Int!,$cursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{pullRequest(number:$number){{reviewThreads(first:50,after:$cursor){{nodes{{{REVIEW_THREAD_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+        );
+        let mut cursor: Option<String> = None;
+        for page in 1..=REVIEW_THREAD_PAGES {
+            let mut variables = Self::pull_request_variables(key);
+            if let Some(cursor) = &cursor {
+                variables.push(("cursor", cursor.as_str().into()));
+            }
+            let data = self.graphql(&key.repository, &query, variables, cancellation)?;
+            if let Some(viewer) = data
+                .pointer("/viewer/login")
+                .and_then(serde_json::Value::as_str)
+                && result.viewer.get_or_insert_with(|| viewer.to_owned()) != viewer
+            {
+                return Err(GitHubError::Inspection(
+                    "The GitHub account changed while the discussion was read.".into(),
+                ));
+            }
+            let connection: Connection<ReviewThreadPage> = decode_value(
+                data.pointer("/repository/pullRequest/reviewThreads")
                     .ok_or_else(|| {
                         GitHubError::Inspection(
                             "GitHub returned no pull request conversation.".into(),
                         )
-                    })?;
-                let info = if section == "reviewThreads" {
-                    let connection: Connection<ReviewThreadPage> = decode_value(connection)?;
-                    for mut thread in connection.nodes {
-                        let mut comments = std::mem::take(&mut thread.comments.nodes);
-                        let mut truncated = thread.comments.page_info.has_next_page;
-                        if truncated {
-                            let cursor = next_cursor(&thread.comments.page_info, None)?;
-                            let data = self.graphql(
-                                &key.repository,
-                                &format!(
-                                    "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
-                                ),
-                                vec![
-                                    ("id", thread.id.as_str().into()),
-                                    ("cursor", cursor.into()),
-                                ],
-                                cancellation,
-                            )?;
-                            let more: Connection<PullRequestComment> =
-                                decode_value(data.pointer("/node/comments").ok_or_else(|| {
-                                    GitHubError::Inspection(
-                                        "GitHub returned no review thread.".into(),
-                                    )
-                                })?)?;
-                            truncated = more.page_info.has_next_page;
-                            comments.extend(more.nodes);
-                        }
-                        result.threads.push(thread.into_thread(comments, truncated));
-                    }
-                    connection.page_info
-                } else if section == "reviews" {
-                    let connection: Connection<PullRequestReview> = decode_value(connection)?;
-                    result.reviews.extend(connection.nodes);
-                    connection.page_info
-                } else {
-                    let connection: Connection<PullRequestComment> = decode_value(connection)?;
-                    result.comments.extend(connection.nodes);
-                    connection.page_info
-                };
-                if !info.has_next_page {
-                    break;
+                    })?,
+            )?;
+            for mut thread in connection.nodes {
+                let mut comments = std::mem::take(&mut thread.comments.nodes);
+                let mut truncated = thread.comments.page_info.has_next_page;
+                if truncated {
+                    let cursor = next_cursor(&thread.comments.page_info, None)?;
+                    let data = self.graphql(
+                        &key.repository,
+                        &format!(
+                            "query($id:ID!,$cursor:String!){{node(id:$id){{... on PullRequestReviewThread{{comments(first:50,after:$cursor){{nodes{{{REVIEW_COMMENT_FIELDS}}} pageInfo{{hasNextPage endCursor}}}}}}}}}}"
+                        ),
+                        vec![
+                            ("id", thread.id.as_str().into()),
+                            ("cursor", cursor.into()),
+                        ],
+                        cancellation,
+                    )?;
+                    let more: Connection<PullRequestComment> =
+                        decode_value(data.pointer("/node/comments").ok_or_else(|| {
+                            GitHubError::Inspection("GitHub returned no review thread.".into())
+                        })?)?;
+                    truncated = more.page_info.has_next_page;
+                    comments.extend(more.nodes);
                 }
-                if page == 3 {
-                    result.truncated = true;
-                    result.threads_truncated |= section == "reviewThreads";
-                    break;
-                }
-                cursor = Some(next_cursor(&info, cursor.as_deref())?);
+                result.threads.push(thread.into_thread(comments, truncated));
             }
+            let info = connection.page_info;
+            if !info.has_next_page {
+                break;
+            }
+            if page == REVIEW_THREAD_PAGES {
+                result.truncated = true;
+                result.threads_truncated = true;
+                break;
+            }
+            cursor = Some(next_cursor(&info, cursor.as_deref())?);
         }
         Ok(result)
     }
@@ -2499,15 +2809,23 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     return Ok(PullRequestCreationOutcome::OutcomeUnknown { failure });
                 }
                 Err(failure) => {
-                    return Ok(PullRequestCreationOutcome::NotCreated { failure });
+                    return Ok(PullRequestCreationOutcome::NotCreated {
+                        failure,
+                        existing: None,
+                    });
                 }
             };
             if !output.success {
                 let failure = output.require_success(&self.gh).unwrap_err();
-                let refused =
-                    failure.exit_code == Some(4) || CreationRefusal::of(&failure).is_some();
-                return Ok(if refused {
-                    PullRequestCreationOutcome::NotCreated { failure }
+                let refusal = CreationRefusal::of(&failure);
+                return Ok(if failure.exit_code == Some(4) || refusal.is_some() {
+                    let existing = match refusal {
+                        Some(CreationRefusal::AlreadyOpen { url: Some(url) }) => {
+                            self.view_existing(&url, &request.repository)
+                        }
+                        _ => None,
+                    };
+                    PullRequestCreationOutcome::NotCreated { failure, existing }
                 } else {
                     PullRequestCreationOutcome::OutcomeUnknown { failure }
                 });
@@ -2528,6 +2846,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             // known successful result.
             let normalization_token = CancellationToken::new();
             let view = self.view_command(&key);
+            let started_at = polling::now();
             let (pull_request, normalization_warning) =
                 match self.execute(&view, &normalization_token) {
                     Ok(output) if output.success => {
@@ -2536,6 +2855,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                                 record_discovered_pull_requests(
                                     &request.repository,
                                     [&pull_request],
+                                    started_at,
                                     &normalization_token,
                                 );
                                 (Some(pull_request), None)
@@ -2567,6 +2887,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 normalization_warning: normalization_warning.map(Box::new),
             })
         })
+    }
+
+    /// The pull request gh said is at `url` already. Reading it is best-effort,
+    /// with a fresh token as the answer it adds to is known.
+    fn view_existing(&self, url: &Url, repository: &GitHubRepoKey) -> Option<Box<PullRequest>> {
+        let number = pull_request_number(url, repository).ok()?;
+        let key = PullRequestKey::new(repository.clone(), number).ok()?;
+        self.view(&key, &CancellationToken::new())
+            .ok()
+            .map(Box::new)
     }
 
     /// Every `gh` process goes through here so the concurrency bound holds for
@@ -2654,14 +2984,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
         repository: &GitHubRepoKey,
     ) -> Result<ProcessOutput, GitHubError> {
         if !output.success
-            && let Some(limit) = polling::classify(
-                &format!(
-                    "{}\n{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            )
+            && let Some(limit) =
+                classify_failure(&output.stdout, &output.stderr, &polling::resource())
         {
             return Err(GitHubError::RateLimited { limit });
         }
@@ -2796,20 +3120,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 serde_json::from_slice(graphql_body(&output.stdout)).ok();
             let headers =
                 &output.stdout[..output.stdout.len() - graphql_body(&output.stdout).len()];
-            let error_text = body
-                .as_ref()
-                .and_then(|body| body.get("errors").or_else(|| body.get("message")))
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            let limit = polling::classify(
-                &format!(
-                    "{}\n{}\n{}",
-                    String::from_utf8_lossy(headers),
-                    error_text,
-                    String::from_utf8_lossy(&output.stderr)
-                ),
-                polling::now(),
-            );
+            let limit = classify_failure(&output.stdout, &output.stderr, &polling::resource());
             if let Some(limit) = limit.clone() {
                 polling::failed(&repository.authority(), &GitHubError::RateLimited { limit });
             }
@@ -2819,6 +3130,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 .filter(|value| !value.is_null())
                 .cloned();
             if let Some(value) = applied {
+                polling::observed(&repository.authority(), headers);
+                if limit.is_none() {
+                    polling::succeeded(&repository.authority());
+                }
                 return Ok(ReviewMutationOutcome::Applied(value));
             }
             let errors: Vec<&serde_json::Value> = body
@@ -2909,7 +3224,8 @@ impl<E: ProcessExecutor> GitHubService<E> {
                         program: self.gh.clone(),
                         exit_code: Some(0),
                         signal: None,
-                        stdout: excerpt(value.to_string().as_bytes()),
+                        // Before it is cut, which could hide what marks one.
+                        stdout: excerpt(without_credentials(&value.to_string()).as_bytes()),
                         stderr: Vec::new(),
                         message: format!("applied, but the payload was unreadable: {error}"),
                         started: true,
@@ -2980,6 +3296,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         if let Some(cursor) = cursor {
             variables.push(("cursor", cursor.into()));
         }
+        let started_at = polling::now();
         let data = self.graphql(repository, &query, variables, cancellation)?;
         let connection: Connection<serde_json::Value> =
             decode_value(data.pointer("/repository/pullRequests").ok_or_else(|| {
@@ -3001,7 +3318,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
             BROWSING_CHECKS_WAIT,
             cancellation,
         );
-        record_discovered_pull_requests(repository, &pull_requests, cancellation);
+        record_discovered_pull_requests(repository, &pull_requests, started_at, cancellation);
         Ok(PullRequestPage {
             pull_requests,
             next_cursor: next,
@@ -3022,7 +3339,7 @@ impl<E: ProcessExecutor + Send + Sync> GitHubReviewApi for GitHubService<E> {
         head: &str,
         cancellation: &CancellationToken,
     ) -> Result<String, GitHubError> {
-        key.validate()?;
+        key.validate_plain()?;
         validate_review_oid(base)?;
         validate_review_oid(head)?;
         let endpoint = format!(
@@ -3507,10 +3824,29 @@ pub fn parse_auth_status(output: &[u8], host: &str) -> Result<GhAuthStatus, GitH
         .iter()
         .find(|account| account.active)
         .ok_or_else(|| GitHubError::NoActiveAccount(host.into()))?;
+    // Offline, gh reports the account as one it couldn't check. That says
+    // nothing about whether it is signed in.
+    let unreached = match (account.state.as_str(), account.error.as_deref()) {
+        ("timeout", _) => Some("the check of its account timed out"),
+        ("error", Some(error)) if is_connection_failure(error) => Some(error),
+        _ => None,
+    };
+    if let Some(why) = unreached {
+        return Err(GitHubError::Inspection(format!(
+            "error connecting to {host}: {why}"
+        )));
+    }
     let state = match account.state.as_str() {
         "success" => GhAuthState::Authenticated,
         "none" | "unauthenticated" => GhAuthState::Unauthenticated,
-        "error" | "failed" => GhAuthState::Invalid,
+        // gh says "error" of a token GitHub rejected and of a GitHub it
+        // couldn't reach or that returned a server error alike.
+        "error" | "failed" => match &account.error {
+            Some(error) if !error.trim().is_empty() && !is_token_rejection(error) => {
+                GhAuthState::Unchecked(error.clone())
+            }
+            _ => GhAuthState::Invalid,
+        },
         value => GhAuthState::Unknown(value.into()),
     };
     Ok(GhAuthStatus {
@@ -3580,17 +3916,25 @@ pub(crate) fn decode_browser_pull_request(
     Ok(pull_request)
 }
 
+/// Shares `pull_requests`, asked for at `asked_at` in Unix seconds, with other
+/// readers. A change GitHub saw since may not be in them.
 fn record_discovered_pull_requests<'a>(
     repository: &GitHubRepoKey,
     pull_requests: impl IntoIterator<Item = &'a PullRequest>,
+    asked_at: u64,
     cancellation: &CancellationToken,
 ) {
     let items: Vec<&PullRequest> = pull_requests.into_iter().collect();
     if items.is_empty() {
         return;
     }
-    branch_heads::record_discovered_pull_requests(repository, items.iter().copied(), cancellation);
-    numbered::record_discovered_pull_requests(repository, items, cancellation);
+    branch_heads::record_discovered_pull_requests(
+        repository,
+        items.iter().copied(),
+        asked_at,
+        cancellation,
+    );
+    numbered::record_discovered_pull_requests(repository, items, asked_at, cancellation);
 }
 
 fn validate_pull_request(
@@ -3730,7 +4074,7 @@ pub(crate) struct GraphQlRead {
 
 /// The data of a GraphQL envelope whose errors all say a nested object is
 /// missing: each is `NOT_FOUND` at a path whose parent object was found. A
-/// missing top-level object, such as a renamed or inaccessible repository,
+/// missing top-level object, such as a deleted or inaccessible repository,
 /// stays a failure unless `repository_may_be_missing` and it is the
 /// `repository`.
 fn not_found_data(output: &[u8], repository_may_be_missing: bool) -> Option<serde_json::Value> {

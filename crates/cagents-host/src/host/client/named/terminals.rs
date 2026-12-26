@@ -1,6 +1,12 @@
 //! One terminal's recovery, attachment and transcript.
 
 use super::*;
+use crate::terminal::{
+    InputNumber,
+    typing::{TypedInput, TypingReply},
+};
+pub(super) use crate::terminal_ipc::named::EndCodexForChat;
+use crate::terminal_ipc::named::EndCodexForChatReply;
 
 pub(super) fn recover(
     host: &SharedHost,
@@ -60,6 +66,37 @@ pub(super) fn attach_checked(
     )
 }
 
+/// Admitted as closing the terminal is.
+pub(super) fn end_codex_for_chat(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let EndCodexForChat { terminal, end_turn } = payload(frame)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // A daemon that is stopping still closes terminals, but starts no chat.
+    ensure_open(host, None)?;
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::ShutdownTerminal {
+            terminal_id: terminal,
+        },
+    )?;
+    // A daemon that is still taking over closes terminals too, but would refuse
+    // the chat that Codex ends for.
+    crate::host::recovery_admission::admit_target(host, terminal)?;
+    let resume_hint = crate::host::chat::end_codex(host, terminal, end_turn)?;
+    reply::<EndCodexForChat>(
+        frame,
+        proof,
+        EndCodexForChatReply { resume_hint },
+        Vec::new(),
+    )
+}
+
 pub(super) fn prepare_transcript(
     host: &SharedHost,
     client_id: ClientId,
@@ -93,4 +130,78 @@ pub(super) fn prepare_transcript(
         });
     }
     reply::<PrepareTerminalTranscript>(frame, proof, path, Vec::new())
+}
+
+/// Meets a writer, or types one of its inputs, which is admitted as the
+/// request without a number is.
+pub(super) fn typing(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let Typing {
+        terminal,
+        writer,
+        first,
+        input,
+    } = payload::<Typing>(frame)?;
+    let request = match input.as_ref().map(|input| input.input.clone()) {
+        // It changes no more than an attachment does.
+        None => ClientRequest::TerminalAcknowledge {
+            terminal_id: terminal,
+            epoch: 0,
+        },
+        Some(TypedInput::Bytes(bytes)) => ClientRequest::Input {
+            terminal_id: terminal,
+            bytes,
+        },
+        Some(TypedInput::Paste { text, origin }) => ClientRequest::Paste {
+            terminal_id: terminal,
+            text,
+            origin,
+        },
+        Some(TypedInput::Key(input) | TypedInput::HeldKey(input)) => ClientRequest::Key {
+            terminal_id: terminal,
+            input,
+        },
+        Some(TypedInput::Mouse(input) | TypedInput::HeldButton(input)) => ClientRequest::Mouse {
+            terminal_id: terminal,
+            input,
+        },
+    };
+    ensure_request_open(host, &request)?;
+    ensure_startup_recovery_request(host, &request)?;
+    let gate = control_gate(host);
+    let mut shared = Some(gate.terminal_io());
+    admit_shared_request_or_ask(host, client_id, &gate, &mut shared, &request, Some(stream))
+        .map_err(WireFailure::reply)?;
+    let reached = match input {
+        None => host
+            .presentation()
+            .surface_handle(client_id, terminal)?
+            .begin_typing(writer, first),
+        Some(input) => {
+            let (handle, taken) = super::super::dispatch::terminals::type_in(
+                host,
+                client_id,
+                terminal,
+                input.input,
+                Some(InputNumber {
+                    execution: input.execution,
+                    writer,
+                    number: input.number,
+                    after: input.after,
+                    first,
+                }),
+            )?;
+            handle
+                .typing(writer)
+                .map(|reply| TypingReply { taken, ..reply })
+        }
+    };
+    let answer =
+        reached.map_err(|error| super::super::dispatch::terminals::refusal(host, error))?;
+    reply::<Typing>(frame, proof, answer, Vec::new())
 }

@@ -1,0 +1,3 @@
+{"name": "Read", "input": {"file_path": "src/audit/export.rs"}, "result": "     1\tuse axum::response::IntoResponse;\n     2\t\n     3\t/// Builds the whole export in memory.\n     4\tpub async fn export(log: AuditLog) -> impl IntoResponse {\n     5\t    let rows = log.all().await;\n     6\t    to_csv(&rows)\n     7\t}\n"}
+{"name": "Edit", "input": {"file_path": "src/audit/export.rs", "old_string": "    let rows = log.all().await;\n    to_csv(&rows)", "new_string": "    let rows = log.stream().map(csv_line);\n    Body::from_stream(rows)"}, "result": "The file src/audit/export.rs has been updated."}
+{"name": "Bash", "input": {"command": "cargo test audit::", "description": "Run the audit tests"}, "result": "running 7 tests\n..."}

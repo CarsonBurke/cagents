@@ -90,7 +90,7 @@ pub(super) fn settle_lost_execution_after_startup(
 /// retained Claude actor's claim is its issued descriptor, which may predate
 /// the conversation its resident confirmed; its evidence is its own roster.
 pub(super) fn claimed_for_close(state: &HostState, session: &Session) -> bool {
-    state.chat_spawning.get(&session.id).is_some_and(|claim| {
+    state.chat_spawning.owner(&session.id).is_some_and(|claim| {
         session.launch.provider != Provider::Codex
             || same_conversation(&claim.launch, &session.launch)
             || session.launch.session_id.is_none()
@@ -143,6 +143,119 @@ pub(in crate::host) fn fence_lost_automation(
         return Ok(None);
     };
     Ok(nothing_runs(host, session)?.then_some(LostHolderFence(fence)))
+}
+
+/// Holds an automation's unconfirmed launch from an earlier daemon while its
+/// close retires `agent_launches` and closes the agent, when nothing of that
+/// launch still runs. `None` leaves it to the ordinary close or retry.
+pub(in crate::host) fn fence_lost_automation_launch(
+    host: &SharedHost,
+    agent_id: crate::model::AgentId,
+    session: &Session,
+    console: Option<&crate::model::TerminalSession>,
+) -> Result<Option<LostHolderFence>, String> {
+    let Ok(fence) = reserve_unhosted_allocation(host, session, console) else {
+        return Ok(None);
+    };
+    let proof = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if !claimed_for_close(&state, session) {
+            return Ok(None);
+        }
+        state.proof().clone()
+    };
+    Ok(what_holds_for_launch(host, agent_id, session, &proof)?
+        .is_none()
+        .then_some(LostHolderFence(fence)))
+}
+
+fn what_holds_for_launch(
+    host: &SharedHost,
+    agent_id: crate::model::AgentId,
+    session: &Session,
+    proof: &HostSessionProof,
+) -> Result<Option<Holds>, String> {
+    let Some(saved_proof) = session.proof.as_ref().filter(|saved| saved.is_complete()) else {
+        return Ok(Some(Holds::Unproved));
+    };
+    if saved_proof == proof {
+        return Ok(Some(Holds::InProgress));
+    }
+    if host.execution_startups().contains_key(&agent_id) {
+        return Ok(Some(Holds::LaunchUnconfirmed));
+    }
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if codex_terminal_owner(&state, session).is_some()
+            || state.chat_handoffs.contains_key(&session.id)
+            || state.native_actor_startups.values().any(|startup| {
+                startup.source.id == session.id || startup.requested.id == session.id
+            })
+        {
+            return Ok(Some(Holds::InProgress));
+        }
+    }
+    if has_native_owner(session).map_err(|error| error.message)? {
+        return Ok(Some(Holds::InProgress));
+    }
+    // A bare socket without a holder record on the same boot may belong to a
+    // helper killed after spawning its provider and before writing `<id>.json`.
+    if saved_proof.boot_id == proof.boot_id {
+        let directory = crate::daemon::holder_registry::directory(
+            crate::daemon::holder_registry::Kind::Native,
+        )?;
+        let socket = crate::daemon::holder_registry::socket(&directory, session.id);
+        match std::fs::symlink_metadata(&socket) {
+            Ok(_) => {
+                // If `<id>.json` is present as a regular file, `has_native_owner`
+                // above already validated it and proved the holder/provider dead.
+                let record = socket.with_extension("json");
+                if !matches!(
+                    std::fs::symlink_metadata(&record),
+                    Ok(meta) if meta.file_type().is_file()
+                ) {
+                    return Ok(Some(Holds::Unproved));
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Ok(Some(Holds::Unproved)),
+        }
+    }
+    let owners = {
+        let registry = crate::host::agent_execution::registry(host)?;
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        if registry.agent_for_session(session.id)?.is_some() {
+            return Ok(Some(Holds::LaunchUnconfirmed));
+        }
+        let matches_own_launch = matches!(
+            registry.pending_agent_launch(agent_id)?,
+            Some(crate::agent_execution::HostedSession::Chat(pending))
+                if crate::agent_execution::same_chat_process(&pending, session)
+        );
+        if !matches_own_launch {
+            return Ok(Some(Holds::LaunchUnconfirmed));
+        }
+        registry.native_actor_owners_of(session.id)
+    };
+    use crate::host::upgrade_inspect::ExecutionEnd;
+    match crate::host::upgrade_inspect::execution_end(session, &proof.boot_id, owners, None) {
+        ExecutionEnd::Ended => {}
+        ExecutionEnd::Running => return Ok(Some(Holds::Running)),
+        ExecutionEnd::Starting => return Ok(Some(Holds::Starting)),
+        ExecutionEnd::Unproved => return Ok(Some(Holds::Unproved)),
+    }
+    match session
+        .owned_codex_listener
+        .as_ref()
+        .filter(|_| session.owns_codex_listener())
+    {
+        Some(listener)
+            if owned_listener::served(&listener.socket).map_err(|error| error.to_string())? =>
+        {
+            Ok(Some(Holds::Running))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Lets go of what was kept for `session` until its helper answered, once its
@@ -218,10 +331,10 @@ pub(super) fn lost_execution_refusal(session: &Session, holds: Holds) -> String 
             "{provider} is still running for this conversation, but the Cagents helper that controlled it is gone, so the conversation was kept rather than leave {provider} running unseen."
         ),
         Holds::Starting => {
-            "A program on this computer was still starting, so Cagents can't yet tell whether this conversation stopped. Close it again in a moment.".into()
+            "A program on the computer this conversation runs on was still starting, so Cagents can't yet tell whether it stopped. Close it again in a moment.".into()
         }
         Holds::Unproved => format!(
-            "{LOST_EXECUTION_UNPROVED}. Its Cagents helper is gone, and Cagents can't tell whether its {provider} process stopped, so it was kept rather than leave {provider} running unseen. After the computer restarts nothing of it can run, so closing it will work."
+            "{LOST_EXECUTION_UNPROVED}. Its Cagents helper is gone, and Cagents can't tell whether its {provider} process stopped, so it was kept rather than leave {provider} running unseen. After the computer it runs on restarts, nothing of it can run, so closing it will work."
         ),
     }
 }
@@ -434,7 +547,7 @@ pub(super) const LOST_EXECUTION_UNPROVED: &str =
     "Cagents couldn't confirm this conversation stopped";
 
 /// What a Close says of a scheduled agent's conversation whose owner is gone.
-pub(super) const SCHEDULED_AGENT: &str =
+pub(in crate::host) const SCHEDULED_AGENT: &str =
     "A scheduled automation's agent runs this conversation, and only its automation can end it";
 
 /// What still holds a conversation whose native owner ended without its

@@ -349,7 +349,11 @@ fn ambiguous_metadata_never_selects_first_match_for_a_write() {
         "pageInfo":{"hasNextPage":false,"endCursor":null}}}),
     );
     let error = f.failure(&["linear", "create", "--team", "ENG", "--title", "Ambiguous"]);
-    assert!(error["message"].as_str().unwrap().contains("Ambiguous"));
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains(TEAM_ID) && message.contains(ISSUE_ID),
+        "{message}"
+    );
     assert_eq!(f.calls(), 1);
     assert!(!f.request().contains("mutation("));
 }
@@ -674,6 +678,11 @@ fn a_saved_key_is_checked_stored_used_and_removed() {
         assert!(!refused.success);
         let refused = serde_json::from_slice::<Value>(&refused.stderr).unwrap();
         assert_eq!(refused["error"]["kind"], "permission_denied");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("`cagents linear key {change}`")),
+            "{message}"
+        );
     }
 
     let nothing = run(&["linear", "key", "set"], "\n");

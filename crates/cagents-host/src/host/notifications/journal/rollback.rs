@@ -15,6 +15,29 @@ pub(super) fn has_durable_notices(db: &Connection) -> rusqlite::Result<bool> {
     )
 }
 
+/// Numbers what comes next after all that is there. A repaired journal may have
+/// lost how far it had counted, and a number in use is refused.
+pub(super) fn count_on(db: &Connection) -> rusqlite::Result<()> {
+    if !has_durable_notices(db)? {
+        // An earlier version numbered the rows of `seen` itself.
+        return Ok(());
+    }
+    let last: i64 = db.query_row(
+        "SELECT max(
+            coalesce((SELECT max(seq) FROM sqlite_sequence WHERE name = 'seen'), 0),
+            coalesce((SELECT max(ordinal) FROM attention_evidence), 0),
+            coalesce((SELECT max(ordinal) FROM attention_notices), 0))",
+        [],
+        |row| row.get(0),
+    )?;
+    db.execute("DELETE FROM sqlite_sequence WHERE name = 'seen'", [])?;
+    db.execute(
+        "INSERT INTO sqlite_sequence (name, seq) VALUES ('seen', ?1)",
+        [last],
+    )
+    .map(drop)
+}
+
 pub(super) fn install(db: &Connection) -> rusqlite::Result<()> {
     let migrate = !has_durable_notices(db)?;
     db.execute_batch(&format!(

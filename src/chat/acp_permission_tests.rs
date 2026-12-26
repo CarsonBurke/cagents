@@ -361,6 +361,59 @@ fn a_conversation_returned_to_its_terminal_in_any_mode_is_recognized() {
     }
     assert!(!launch.resumes_in_terminal(&recipe(&["--model", "m"])));
 }
+
+/// The switch alone still asks before edits on an organisation's account, so
+/// the terminal gets Antigravity's own mode for them too, and reads as the
+/// one mode the person chose.
+#[test]
+fn an_antigravity_chat_that_asks_nothing_asks_nothing_in_its_terminal() {
+    use crate::agent::antigravity::BYPASS_SWITCH;
+
+    let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
+    for (arguments, mode) in [
+        (&[BYPASS_SWITCH, "--model", "m"][..], None),
+        (
+            &["--mode", "default", "--model", "m"],
+            Some(ANTIGRAVITY_BYPASS),
+        ),
+    ] {
+        let launch = Launch {
+            provider: Provider::Antigravity,
+            recipe: recipe(arguments),
+            session_id: Some(id.into()),
+            draft_model: None,
+        };
+        let terminal = launch.terminal_recipe_with_permission_mode(mode).unwrap();
+        let count = |argument: &str| {
+            terminal
+                .arguments
+                .iter()
+                .filter(|given| *given == argument)
+                .count()
+        };
+        assert_eq!(count(BYPASS_SWITCH), 1, "{:?}", terminal.arguments);
+        assert_eq!(count("--mode"), 1, "{:?}", terminal.arguments);
+        assert_eq!(
+            terminal.arguments[terminal.arguments.len() - 4..],
+            ["--mode", "accept-edits", "--conversation", id]
+        );
+        assert_eq!(
+            acp_permission_mode(&terminal, Provider::Antigravity).as_deref(),
+            Some(ANTIGRAVITY_BYPASS)
+        );
+        assert!(launch.resumes_in_terminal(&terminal));
+
+        // An older daemon left the session mode out.
+        let mut older = terminal.clone();
+        let at = older.arguments.len() - 4;
+        older.arguments.drain(at..at + 2);
+        assert!(launch.resumes_in_terminal(&older));
+        let mut other = terminal;
+        other.arguments[at + 1] = "plan".into();
+        assert!(!launch.resumes_in_terminal(&other));
+    }
+}
+
 #[test]
 fn an_antigravity_terminal_resume_keeps_ask_over_the_account_settings() {
     use crate::agent::antigravity::{TERMINAL_REVIEW_SETTINGS, TERMINAL_STRICT_SETTINGS};

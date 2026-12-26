@@ -195,6 +195,65 @@ fn quota_free_cached_usage_restores_muse_sign_in() {
     assert!(!owner.has_fresh_cached_usage(NOW));
 }
 
+/// A reset used from a terminal or in another window changes only its row in
+/// the cache, dated by the request. A window takes that on, and doesn't let a
+/// report that repeats older resets bring it back.
+#[test]
+fn a_reset_used_elsewhere_leaves_this_window_without_a_new_reading() {
+    use cagents::account::{ResetKind, ResetScope, UsageReset};
+    let identity = |email: &str| Identity {
+        email: Some(email.into()),
+        ..Identity::default()
+    };
+    let read = |observed_at, count, read_at| {
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", observed_at);
+        snapshot.source = cagents::account::UsageSource::Probe;
+        snapshot.resets = vec![UsageReset {
+            id: "weekly".into(),
+            kind: ResetKind::Granted,
+            scopes: vec![ResetScope::AccountWeekly],
+            available_count: count,
+            expires_at: None,
+            usable: true,
+            unused_limit_hold: None,
+            restriction: None,
+            claude_usage: None,
+            read_at,
+        }];
+        snapshot
+    };
+    for (email, left) in [("me@example.test", 0), ("other@example.test", 1)] {
+        let mut owner = ProbeOwner::new(Account::system(Provider::Claude));
+        owner.usage.reading.identity = Some(identity("me@example.test"));
+        owner.usage.reading.snapshot = Some(read(NOW, 1, None));
+        owner.full_observed_at = Some(NOW);
+        let count = |owner: &ProbeOwner| owner.snapshot().unwrap().resets[0].available_count;
+        let used = Entry {
+            identity: Some(identity(email)),
+            snapshot: read(NOW, 0, Some(NOW + 10)),
+            inventory_observed_at: Some(NOW),
+        };
+        owner.restore(true, Some(used), NOW + 20);
+        assert_eq!(count(&owner), left, "{email}");
+        if left == 0 {
+            let repeated = Entry {
+                identity: Some(identity(email)),
+                snapshot: read(NOW + 30, 1, None),
+                inventory_observed_at: Some(NOW),
+            };
+            owner.restore(true, Some(repeated), NOW + 40);
+            assert_eq!(count(&owner), 0);
+            let reported = Entry {
+                identity: Some(identity(email)),
+                snapshot: read(NOW + 50, 1, None),
+                inventory_observed_at: Some(NOW + 50),
+            };
+            owner.restore(true, Some(reported), NOW + 60);
+            assert_eq!(count(&owner), 1);
+        }
+    }
+}
+
 #[test]
 fn unidentified_cached_usage_does_not_satisfy_refocus() {
     for identity in [

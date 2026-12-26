@@ -232,13 +232,16 @@ pub(super) fn search(
         let text = String::from_utf8_lossy(&bytes);
         for (index, text) in text.split('\n').take((end - first) as usize).enumerate() {
             let row = first + index as u64;
+            // Finding a row walks the history from its start, so each is
+            // found once, by the last column its cells are read from.
+            let last = reference(row, columns - 1)?;
             if text.is_ascii() {
                 matcher.append_ascii_row(text, row);
             } else {
                 // Read the owner's real cells for Unicode rows. Width tables
                 // cannot reproduce both grapheme and legacy terminal modes.
                 for x in 0..columns {
-                    let point = reference(row, x)?;
+                    let point = last.at_column(x)?;
                     let cell = point.cell()?;
                     let width = match cell.wide()? {
                         ghostty_vt::screen::CellWide::SpacerTail
@@ -262,7 +265,7 @@ pub(super) fn search(
                     }
                 }
             }
-            let wrapped = reference(row, 0)?.row()?.is_wrapped()? && row + 1 < total;
+            let wrapped = last.row()?.is_wrapped()? && row + 1 < total;
             matcher.finish_row(wrapped);
         }
     }
@@ -525,14 +528,28 @@ mod tests {
                 b"Build STEP completed successfully. Build STEP completed successfully.\r\n",
             );
         }
+        let mut boxes = Terminal::new(TerminalOptions {
+            cols: 128,
+            rows: 24,
+            max_scrollback: 64 * 1024 * 1024,
+        })
+        .unwrap();
+        for _ in 0..60_000 {
+            boxes.vt_write("│ Build completed. ─────────── │\r\n".as_bytes());
+        }
         println!("live rows={}", terminal.scrollbar().unwrap().total);
+        println!("live unicode rows={}", boxes.scrollbar().unwrap().total);
         assert!(terminal.scrollbar().unwrap().total > 5_000);
-        for query in ["missing needle", "STEP"] {
+        for (terminal, name, query) in [
+            (&terminal, "ascii", "missing needle"),
+            (&terminal, "ascii", "STEP"),
+            (&boxes, "unicode", "missing needle"),
+        ] {
             let mut samples = Vec::new();
             for _ in 0..5 {
                 let started = Instant::now();
                 let (matches, truncated) =
-                    search(&terminal, query, false, || false).unwrap().unwrap();
+                    search(terminal, query, false, || false).unwrap().unwrap();
                 let count = matches.len();
                 std::hint::black_box((matches, truncated));
                 samples.push(started.elapsed().as_micros());
@@ -547,7 +564,7 @@ mod tests {
             }
             samples.sort_unstable();
             println!(
-                "live {query:?}: median_us={} samples_us={samples:?}",
+                "live {name} {query:?}: median_us={} samples_us={samples:?}",
                 samples[2]
             );
         }
@@ -592,6 +609,45 @@ mod tests {
         assert!(copied.contains("old hit"), "{copied:?}");
         assert!(copied.contains("https://example.org"), "{copied:?}");
     }
+    #[test]
+    fn wide_combining_and_wrapped_rows_match_throughout_a_long_history() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 2,
+            max_scrollback: 8 * 1024 * 1024,
+        })
+        .unwrap();
+        // One column is left for the second wide character, so it starts the
+        // next row and leaves a spacer behind.
+        let line = format!("日e\u{301}hit{}日日x\r\n", "-".repeat(73));
+        for _ in 0..1_000 {
+            terminal.vt_write(line.as_bytes());
+        }
+        let last = terminal
+            .grid_ref(ghostty_vt::terminal::Point::Screen(
+                ghostty_vt::terminal::PointCoordinate { x: 0, y: 1_999 },
+            ))
+            .unwrap();
+        assert!(last.page_row() < 1_999, "the history spans several pages");
+        for (query, start, end) in [
+            ("hit", (0, 3), (0, 6)),
+            ("e\u{301}", (0, 2), (0, 3)),
+            ("-日日x", (0, 78), (1, 5)),
+        ] {
+            let (matches, truncated) = search(&terminal, query, true, || false).unwrap().unwrap();
+            let expected: Vec<_> = (0..1_000)
+                .map(|line| SearchMatch {
+                    start_row: line * 2 + start.0,
+                    start_column: start.1,
+                    end_row: line * 2 + end.0,
+                    end_column: end.1,
+                })
+                .collect();
+            assert_eq!(matches, expected, "{query}");
+            assert!(!truncated);
+        }
+    }
+
     #[test]
     fn unicode_case_folding_uses_actual_grapheme_cell_columns() {
         let mut terminal = Terminal::new(TerminalOptions {

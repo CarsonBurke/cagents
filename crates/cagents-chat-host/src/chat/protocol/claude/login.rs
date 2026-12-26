@@ -44,6 +44,11 @@ impl Login {
         }
     }
 
+    /// When the answer to the last check no longer counts.
+    pub(super) fn check_given_up_at(&self) -> Option<Instant> {
+        self.asked.map(|asked| asked + CHECK_GRACE)
+    }
+
     /// Where Claude says its key is from. A key that its own sign-in stored,
     /// or none, is its login's.
     pub(super) fn keyed_by(&mut self, source: &str) {
@@ -86,6 +91,13 @@ impl Login {
                 })
                 .unwrap_or(error),
         )
+    }
+
+    /// The conversation was cleared. What Claude signs in with, and a check
+    /// under way, are the process's.
+    pub(super) fn forget_refusal(&mut self) {
+        self.refused = None;
+        self.reopened = None;
     }
 
     /// The history the process resumed has been replayed.
@@ -263,14 +275,22 @@ mod tests {
             ends(keyed("ANTHROPIC_API_KEY")),
             Some(ClaudeLogin::External)
         );
-        let launched = Claude {
+        let launched = || Claude {
             login: Login {
                 launched_with: true,
                 ..Login::default()
             },
             ..Claude::default()
         };
-        assert_eq!(ends(launched), Some(ClaudeLogin::External));
+        assert_eq!(ends(launched()), Some(ClaudeLogin::External));
+        // `/clear` starts another conversation in the same process.
+        let mut cleared = launched();
+        cleared.login.said(Some(&report()));
+        cleared
+            .receive(json!({"type":"conversation_reset"}))
+            .unwrap();
+        assert!(cleared.login.refused.is_none());
+        assert_eq!(ends(cleared), Some(ClaudeLogin::External));
     }
 
     #[test]

@@ -115,6 +115,84 @@ fn retained_history_publishes_one_complete_address_snapshot() {
     );
 }
 
+/// Home in a long conversation: the reader asks for the oldest item there is
+/// until there is nothing before it, as fast as they are answered.
+#[test]
+#[ignore = "timing; run explicitly on fw16 with --ignored --nocapture"]
+fn measure_going_back_to_the_start_of_a_long_conversation() {
+    use crate::chat::{
+        protocol::TransportSpec,
+        runtime::{Handle, preflight},
+    };
+
+    for turns in [2_500, 10_000] {
+        let frames = (0..turns)
+            .flat_map(|turn| {
+                let call = format!("toolu_{turn}");
+                [
+                    json!({"type":"assistant","message":{"content":[
+                        {"type":"text","text":format!("Reading file {turn} next.")}]}}),
+                    json!({"type":"assistant","message":{"content":[
+                        {"type":"tool_use","id":call,"name":"Bash","input":{"command":"cat notes.txt"}}]}}),
+                    json!({"type":"user","message":{"content":[
+                        {"type":"tool_result","tool_use_id":call,"content":"a line of output\n".repeat(60)}]}}),
+                    json!({"type":"user","message":{"content":format!("Go on with {turn}")}}),
+                ]
+            })
+            .collect::<Vec<_>>();
+        let records = frames.len();
+        let history = correlation_history(frames);
+        let cwd = tempfile::tempdir().unwrap();
+        let mut spec = ProcessSpec::from(&crate::model::LaunchRecipe {
+            program: "unused-history-reader".into(),
+            working_directory: cwd.path().into(),
+            arguments: Vec::new(),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        });
+        spec.transport = TransportSpec::History;
+        let session_id = history.session_id.clone();
+        let mut adapter = Claude {
+            session_id: Some(session_id.clone()),
+            history: Some(history),
+            history_only: true,
+            forced_history: true,
+            ..Claude::default()
+        };
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = Handle::start(
+            spec,
+            Box::new(adapter),
+            initial,
+            store,
+            Some(session_id),
+            |_| {},
+        )
+        .unwrap();
+        handle.set_visible(true);
+        let started = std::time::Instant::now();
+        let mut windows = 0;
+        let mut slowest = Duration::ZERO;
+        loop {
+            let asked = std::time::Instant::now();
+            handle.command(Command::Seek { index: 0 }).unwrap();
+            let shown = handle.snapshot(None).unwrap();
+            windows += 1;
+            slowest = slowest.max(asked.elapsed());
+            if !shown.has_earlier {
+                break;
+            }
+            handle.command(Command::LoadEarlier).unwrap();
+        }
+        eprintln!(
+            "{records} records: {:?} to the start, {windows} windows, the slowest {slowest:?}",
+            started.elapsed()
+        );
+        handle.close().unwrap();
+    }
+}
+
 #[test]
 fn history_rewritten_original_root_and_out_of_order_parent_remain_readable() {
     let mut history = correlation_history(vec![
@@ -240,6 +318,30 @@ fn history_reused_agent_ids_keep_outcomes_and_sidecars_with_their_occurrence() {
         })
         .collect::<HashSet<_>>();
     assert_eq!(rows, HashSet::from([old, "reused-agent".to_owned()]));
+}
+
+#[test]
+fn a_named_agents_transcript_and_stop_are_read_back() {
+    const AGENT: &str = "acritic-oracle-ea02dd179a17ceeb";
+    let mut history = correlation_history(vec![
+        json!({"type":"user","uuid":"root","message":{"content":"Root"}}),
+        json!({"type":"assistant","uuid":"call","parentUuid":"root","message":{"content":[{"type":"tool_use","id":"named-agent","name":"Agent","input":{"name":"critic-oracle","run_in_background":true}}]}}),
+        json!({"type":"user","toolUseResult":{"status":"async_launched","agentId":AGENT},"message":{"content":[{"type":"tool_result","tool_use_id":"named-agent","content":"Launched"}]}}),
+    ]);
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join(format!("agent-{AGENT}.meta.json")),
+        json!({"toolUseId":"named-agent","stoppedByUser":true}).to_string(),
+    )
+    .unwrap();
+    std::fs::write(directory.path().join(format!("agent-{AGENT}.jsonl")), format!("{}\n", json!({"type":"assistant","uuid":"answer","sessionId":history.session_id,"agentId":AGENT,"isSidechain":true,"message":{"content":"Child answer"}}))).unwrap();
+    history.subagent_dir = Some(directory.path().into());
+    let children = history.subagent_frames().unwrap();
+    assert_eq!(children.len(), 1);
+    let (parent, _, _, frames, _) = &children[0];
+    assert_eq!((parent.as_str(), frames.len()), ("named-agent", 1));
+    history.settle_stopped();
+    assert_eq!(history.agent_status["named-agent"], ToolStatus::Stopped);
 }
 
 #[test]

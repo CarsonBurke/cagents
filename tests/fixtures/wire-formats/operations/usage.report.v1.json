@@ -1,0 +1,27 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::UsageReport"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::UsageReportReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::UsageReport": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "query",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::UsageReportReply": {
+      "Newtype": "Str"
+    }
+  }
+}

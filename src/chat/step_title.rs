@@ -131,6 +131,8 @@ pub struct Said {
     /// Whether the label is the path of the one file the command read,
     /// which a row shows by its last components.
     pub path: bool,
+    /// The full absolute path of that file when known, for hover tooltips.
+    pub full_path: Option<String>,
 }
 
 impl Said {
@@ -154,7 +156,12 @@ pub fn command_said(
     shown: &dyn Fn(&str) -> String,
     moved: Option<&str>,
 ) -> Said {
-    let said = |verb: &'static str, label: String, path: bool| Said { verb, label, path };
+    let said = |verb: &'static str, label: String, path: bool| Said {
+        verb,
+        label,
+        path,
+        full_path: None,
+    };
     let here = |path: &Option<String>| {
         path.as_deref()
             .is_none_or(|path| matches!(path, "." | "./"))
@@ -312,6 +319,31 @@ pub fn shown_path<'a>(
     }
 }
 
+/// `path` as a clean absolute path, resolved against `working_directory` (or
+/// `home` when written from `~`), without touching the filesystem. Returns
+/// `None` when `path` is empty or relative to a non-absolute directory.
+pub fn full_path(path: &str, working_directory: &Path, home: Option<&Path>) -> Option<String> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let joined = if let Some(rest) = path.strip_prefix("~/") {
+        home?.join(rest)
+    } else if path == "~" {
+        home?.to_path_buf()
+    } else if Path::new(path).is_absolute() {
+        PathBuf::from(path)
+    } else if working_directory.is_absolute() {
+        working_directory.join(path)
+    } else {
+        return None;
+    };
+    let normal = lexical(&joined);
+    normal
+        .is_absolute()
+        .then(|| normal.to_string_lossy().into_owned())
+}
+
 /// `command` with `directory/` taken off the paths it writes in full, where
 /// a path starts: at the start, after a space or a quote, or after `=`, so
 /// `/mnt/backup/home/me/repo/x` keeps its whole path. `None` when it names
@@ -367,11 +399,15 @@ fn lexical(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !normal.pop() {
+            Component::ParentDir => match normal.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normal.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                None | Some(Component::ParentDir | Component::CurDir) => {
                     normal.push(component);
                 }
-            }
+            },
             component => normal.push(component),
         }
     }
@@ -510,6 +546,7 @@ pub fn said_command(
             verb,
             label: label.into_owned(),
             path: false,
+            full_path: None,
         };
     }
     let ran_in = if working_directory.is_empty() {
@@ -526,18 +563,21 @@ pub fn said_command(
         Some(directory) => at(directory),
         None => Some(ran_in.clone()),
     };
-    let shown = |path: &str| match directory.as_ref().map(|directory| {
-        if path.starts_with('~') {
+    let resolve = |path: &str| {
+        if path == "~" || path.starts_with("~/") {
             at(path)
+        } else if Path::new(path).is_absolute() {
+            Some(PathBuf::from(path))
         } else {
-            Some(directory.join(path))
+            directory.as_ref().map(|directory| directory.join(path))
         }
-    }) {
-        Some(Some(full)) => {
+    };
+    let shown = |path: &str| match resolve(path) {
+        Some(full) => {
             let full = full.to_string_lossy();
             shown_path(&full, conversation, home).into_owned()
         }
-        _ => path.to_owned(),
+        None => path.to_owned(),
     };
     // Where a leading `cd` went somewhere other than where the command
     // would have run anyway, the row says so, as the `cd` did.
@@ -551,6 +591,15 @@ pub fn said_command(
         (Some(written), None) => Some(written.clone()),
     };
     let mut said = command_said(reading, *status, &shown, moved.as_deref());
+    if said.path
+        && let Kind::Read(files) = &reading.kind
+        && let [file] = files.as_slice()
+    {
+        said.full_path = resolve(file)
+            .map(|full| lexical(&full))
+            .filter(|full| full.is_absolute())
+            .map(|full| full.to_string_lossy().into_owned());
+    }
     // What ran names its files as written; where it ran in the
     // conversation's own directory, that much of each path says nothing.
     // Elsewhere, a path made relative would read as relative to there.
@@ -564,16 +613,15 @@ pub fn said_command(
     said
 }
 
-/// The verb and file of a step on one file, the file named the way the
-/// agent working in its directory names it, by the part that tells it
-/// apart. A command names the directory it ran in; anything else ran in
-/// `conversation`, the conversation's.
-pub fn named_file(
+/// The verb, displayed path, and full absolute path (when known) of a step
+/// on one file, named relative to the directory it ran in (or `conversation`
+/// when none is recorded).
+pub fn named_file_full(
     content: &ItemContent,
     title: Option<&Title>,
     conversation: &Path,
     home: Option<&Path>,
-) -> Option<(&'static str, String)> {
+) -> Option<(&'static str, String, Option<String>)> {
     if !names_path(content, title) {
         return None;
     }
@@ -584,7 +632,38 @@ pub fn named_file(
         } if !working_directory.is_empty() => Path::new(working_directory.as_str()),
         _ => conversation,
     };
-    Some((verb, shown_path(&label, directory, home).into_owned()))
+    let shown = shown_path(&label, directory, home).into_owned();
+    let is_glob = matches!(
+        content,
+        ItemContent::Command {
+            action: CommandAction::List,
+            ..
+        }
+    ) && label.contains(['*', '?']);
+    let full = if is_glob {
+        None
+    } else {
+        let base = if directory.is_absolute() {
+            Cow::Borrowed(directory)
+        } else {
+            Cow::Owned(conversation.join(directory))
+        };
+        full_path(&label, &base, home)
+    };
+    Some((verb, shown, full))
+}
+
+/// The verb and file of a step on one file, the file named the way the
+/// agent working in its directory names it, by the part that tells it
+/// apart. A command names the directory it ran in; anything else ran in
+/// `conversation`, the conversation's.
+pub fn named_file(
+    content: &ItemContent,
+    title: Option<&Title>,
+    conversation: &Path,
+    home: Option<&Path>,
+) -> Option<(&'static str, String)> {
+    named_file_full(content, title, conversation, home).map(|(verb, shown, _)| (verb, shown))
 }
 
 /// What a step's row says, as the desktop's row says it for a step that
@@ -601,11 +680,12 @@ pub fn step_row(
     if let Some(reading) = reading {
         return said_command(content, reading, conversation, home);
     }
-    match named_file(content, title, conversation, home) {
-        Some((verb, label)) => Said {
+    match named_file_full(content, title, conversation, home) {
+        Some((verb, label, full_path)) => Said {
             verb,
             label,
             path: true,
+            full_path,
         },
         None => {
             let (verb, label) = step_title(content, title);
@@ -613,6 +693,7 @@ pub fn step_row(
                 verb,
                 label: label.into_owned(),
                 path: false,
+                full_path: None,
             }
         }
     }
@@ -1069,5 +1150,120 @@ mod tests {
         // The directory itself, with nothing after it, stays.
         assert_eq!(relative_command("ls /home/user/project/ -la", root), None);
         assert_eq!(relative_command("make", Path::new("/")), None);
+    }
+
+    #[test]
+    fn full_path_and_step_rows_preserve_the_absolute_path_for_tooltips() {
+        let root = Path::new("/work/project");
+        let home = Some(Path::new("/home/user"));
+        assert_eq!(
+            full_path("/work/project/src/a.rs", root, home).as_deref(),
+            Some("/work/project/src/a.rs")
+        );
+        assert_eq!(
+            full_path("src/./a.rs", root, home).as_deref(),
+            Some("/work/project/src/a.rs")
+        );
+        assert_eq!(
+            full_path("~/.config/app.toml", root, home).as_deref(),
+            Some("/home/user/.config/app.toml")
+        );
+        assert_eq!(
+            full_path("/etc/hosts", root, home).as_deref(),
+            Some("/etc/hosts")
+        );
+        assert_eq!(
+            full_path("../../etc/hosts", Path::new("/project"), home).as_deref(),
+            Some("/etc/hosts")
+        );
+        assert_eq!(full_path("src/a.rs", Path::new("relative"), home), None);
+        assert_eq!(full_path("", root, home), None);
+
+        let read = ItemContent::Command {
+            label: "/work/project/src/a.rs".into(),
+            command: "/work/project/src/a.rs".into(),
+            working_directory: "/work/project".into(),
+            action: CommandAction::Read,
+            status: ToolStatus::Succeeded,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        };
+        assert_eq!(
+            named_file_full(&read, None, root, home),
+            Some((
+                "Read",
+                "src/a.rs".into(),
+                Some("/work/project/src/a.rs".into()),
+            ))
+        );
+
+        let glob = ItemContent::Command {
+            label: "**/*.rs".into(),
+            command: "**/*.rs".into(),
+            working_directory: "/work/project".into(),
+            action: CommandAction::List,
+            status: ToolStatus::Succeeded,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        };
+        assert_eq!(
+            named_file_full(&glob, None, root, home),
+            Some(("Listed", "**/*.rs".into(), None))
+        );
+
+        let shell_read = ItemContent::Command {
+            label: String::new(),
+            command: "cd src && sed -n '1,20p' a.rs".into(),
+            working_directory: "/work/project".into(),
+            action: CommandAction::Run,
+            status: ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: String::new(),
+        };
+        let reading = command_reading::read("cd src && sed -n '1,20p' a.rs");
+        let said = said_command(&shell_read, &reading, root, home);
+        assert_eq!(said.label, "src/a.rs");
+        assert!(said.path);
+        assert_eq!(said.full_path.as_deref(), Some("/work/project/src/a.rs"));
+
+        let run_reading = command_reading::read("cargo check");
+        let ran = said_command(&command(ToolStatus::Succeeded), &run_reading, root, home);
+        assert!(!ran.path);
+        assert_eq!(ran.full_path, None);
+
+        // An absolute target still resolves even when a leading `cd ~/` has no home.
+        let abs_after_home_cd = ItemContent::Command {
+            label: String::new(),
+            command: "cd ~/other && cat /etc/hosts".into(),
+            working_directory: "/work/project".into(),
+            action: CommandAction::Run,
+            status: ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: String::new(),
+        };
+        let reading = command_reading::read("cd ~/other && cat /etc/hosts");
+        let said = said_command(&abs_after_home_cd, &reading, root, None);
+        assert_eq!(said.label, "/etc/hosts");
+        assert_eq!(said.full_path.as_deref(), Some("/etc/hosts"));
+
+        // A literal filename starting with `~` (not `~/` or `~`) resolves in the active dir.
+        let tilde_name = ItemContent::Command {
+            label: String::new(),
+            command: "cd src && cat ~foo".into(),
+            working_directory: "/work/project".into(),
+            action: CommandAction::Run,
+            status: ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: String::new(),
+        };
+        let reading = command_reading::read("cd src && cat ~foo");
+        let said = said_command(&tilde_name, &reading, root, home);
+        assert_eq!(said.label, "src/~foo");
+        assert_eq!(said.full_path.as_deref(), Some("/work/project/src/~foo"));
     }
 }

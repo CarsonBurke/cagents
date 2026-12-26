@@ -419,6 +419,16 @@ pub struct LspInspectorContext {
     /// Whether the user restarted or retried the server and it has not yet
     /// settled, so its Starting is worth a line.
     pub restarting: bool,
+    /// The user's tries at what is wrong now, while they change nothing.
+    pub retries: Option<Retries>,
+}
+
+/// How often the user retried or restarted a server in one kind of state and
+/// it came back to that state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retries {
+    state: std::mem::Discriminant<LspStatus>,
+    failed: usize,
 }
 
 impl LspInspectorContext {
@@ -427,13 +437,42 @@ impl LspInspectorContext {
         self.notice = None;
         self.details_open = false;
         self.restarting = false;
+        self.retries = None;
+    }
+
+    /// The user retried or restarted the server from the state it is in.
+    pub fn begin_retry(&mut self) {
+        self.details_open = false;
+        self.restarting = true;
+        if let Some(state) = self.status.as_ref().map(std::mem::discriminant)
+            && self.retries.is_none_or(|retries| retries.state != state)
+        {
+            self.retries = Some(Retries { state, failed: 0 });
+        }
+    }
+
+    /// Goes on with a retry that reopened the document, which cleared this
+    /// context. The document's new state may be known already.
+    pub fn continue_retry(&mut self, retries: Option<Retries>) {
+        self.retries = retries;
+        self.restarting = true;
+        if let Some(status) = self.status.take() {
+            self.set_status(status);
+        }
     }
 
     /// Records the server's state; a settled one ends a restart, and a
     /// different kind of state folds the details read about the last one.
     pub fn set_status(&mut self, status: LspStatus) {
         if !matches!(status, LspStatus::Starting) {
-            self.restarting = false;
+            let retried = std::mem::take(&mut self.restarting);
+            self.retries = self
+                .retries
+                .filter(|retries| retries.state == std::mem::discriminant(&status))
+                .map(|retries| Retries {
+                    failed: retries.failed + usize::from(retried),
+                    ..retries
+                });
         }
         if self
             .status
@@ -693,6 +732,22 @@ pub fn status_lines(card: CardId, lsp: &LspInspectorContext) -> Vec<StatusLine> 
         }),
         Some(LspStatus::Starting | LspStatus::Ready | LspStatus::Disabled) | None => {}
     }
+    // A server that isn't there fails again within a frame or two, too soon
+    // for the spinner to be seen, so the line says that it was tried.
+    if let Some(line) = lines.first_mut()
+        && let Some(action) = &line.action
+        && let Some(failed) = lsp.retries.map(|retries| retries.failed)
+        && failed > 0
+    {
+        let tried = match action.label {
+            "Restart" => "Restarted",
+            _ => "Retried",
+        };
+        line.summary = match failed {
+            1 => format!("{tried}: {}", line.summary),
+            _ => format!("{tried} {failed} times: {}", line.summary),
+        };
+    }
     match &lsp.notice {
         Some(LspNotice::Progress(text)) => lines.push(StatusLine {
             tone: StatusTone::Busy,
@@ -935,6 +990,7 @@ fn status_line_view(
                 .into()
         } else {
             widget::selectable_text(output.join("\n"))
+                .focus_stop(true)
                 .size(design::TEXT_CAPTION)
                 .font(cosmic::iced::Font::MONOSPACE)
                 .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
@@ -1193,7 +1249,7 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
                 crate::ui_controls::on_label_column(
                     widget::column::with_children(vec![
                         design::caption(fact.label).into(),
-                        fact_body(fact.value, false),
+                        pressable_fact(fact.value),
                     ])
                     .width(Length::Fill),
                 )
@@ -1209,7 +1265,7 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
         None => widget::container(
             widget::column::with_children(vec![
                 design::caption(fact.label).into(),
-                fact_body(fact.value, true),
+                selectable_fact(fact.value, copy.is_none()),
             ])
             .width(Length::Fill),
         )
@@ -1239,24 +1295,27 @@ fn fact_element(fact: Fact) -> Element<'static, InspectorAction> {
     }
 }
 
-fn fact_body(value: String, selectable: bool) -> Element<'static, InspectorAction> {
-    if selectable {
-        widget::selectable_text(value)
-            .size(design::TEXT_BODY)
-            .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-                18.0.into(),
-            ))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into()
-    } else {
-        // Selectable text inside a button consumes the press that would
-        // activate the row.
-        design::body(value)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .width(Length::Fill)
-            .into()
-    }
+/// A fact's value inside the button its row is. Selectable text there would
+/// consume the press that activates the row.
+fn pressable_fact(value: String) -> Element<'static, InspectorAction> {
+    design::body(value)
+        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        .width(Length::Fill)
+        .into()
+}
+
+/// A fact's value for the reader to copy from. Tab stops on it where the row
+/// has no Copy of its own.
+fn selectable_fact(value: String, focus_stop: bool) -> Element<'static, InspectorAction> {
+    widget::selectable_text(value)
+        .focus_stop(focus_stop)
+        .size(design::TEXT_BODY)
+        .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
+            18.0.into(),
+        ))
+        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        .width(Length::Fill)
+        .into()
 }
 
 #[cfg(test)]

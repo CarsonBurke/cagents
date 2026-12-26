@@ -42,6 +42,57 @@ impl Cagents {
             })
     }
 
+    /// The last reported health of the service that runs `card`'s agent, on
+    /// whichever device that is. `Ok(None)` means another connected device
+    /// nothing has asked yet; `Err(())` means `card`'s device isn't connected
+    /// to this window.
+    fn card_service_state(&self, card: CardId) -> Result<Option<&State>, ()> {
+        let registry = crate::device::registry();
+        match self.card_endpoint(card) {
+            Ok(endpoint) if endpoint == registry.primary() => {
+                Ok(Some(&self.daemon_health_ui.health))
+            }
+            Ok(endpoint) => Ok(registry
+                .key_of(endpoint)
+                .and_then(|device| self.daemon_health_ui.devices.get(&device))),
+            Err(_) => Err(()),
+        }
+    }
+
+    /// Whether the service that runs `card`'s agent, on whichever device
+    /// that is, can't say for now what the agent does: it can't be reached,
+    /// or it doesn't speak this window's protocol.
+    pub(super) fn card_service_unavailable(&self, card: CardId) -> bool {
+        match self.card_service_state(card) {
+            Ok(Some(state)) => state.unavailable(),
+            Ok(None) => false,
+            Err(()) => true,
+        }
+    }
+
+    /// Whether the service that runs `card`'s agent, on whichever device
+    /// that is, speaks another protocol than this window.
+    pub(super) fn card_service_incompatible(&self, card: CardId) -> bool {
+        matches!(
+            self.card_service_state(card),
+            Ok(Some(State::Incompatible { .. }))
+        )
+    }
+
+    /// Whether the service that runs `card`'s agent, on whichever device
+    /// that is, cannot be reached or is not answering in time, as
+    /// [`Self::daemon_out_of_reach`] says of the primary.
+    pub(super) fn card_service_out_of_reach(&self, card: CardId) -> bool {
+        match self.card_service_state(card) {
+            Ok(Some(state)) => matches!(
+                state,
+                State::Unreachable { .. } | State::Unresponsive { .. } | State::Stopping { .. }
+            ),
+            Ok(None) => false,
+            Err(()) => true,
+        }
+    }
+
     /// Each device's health changed. One that answers again, or for the
     /// first time, has its lost terminals, and the releases owed to it,
     /// asked for now, and the stops of conversations closed meanwhile sent
@@ -61,7 +112,10 @@ impl Cagents {
                 // One that was stopping comes back as another service.
                 None
                 | Some(
-                    State::Unreachable { .. } | State::Incompatible { .. } | State::Stopping { .. },
+                    State::Away { .. }
+                    | State::Unreachable { .. }
+                    | State::Incompatible { .. }
+                    | State::Stopping { .. },
                 ) => Some((*device, true)),
                 Some(State::Unresponsive { .. }) => Some((*device, false)),
                 Some(State::Responsive) => None,

@@ -55,6 +55,7 @@ import dev.cagents.mobile.protocol.TerminalHistory
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.TurnEnd
 import dev.cagents.mobile.protocol.TurnOutcome
+import dev.cagents.mobile.protocol.Unsearched
 import dev.cagents.mobile.protocol.UsageWindow
 import dev.cagents.mobile.protocol.WaitingFor
 import dev.cagents.mobile.protocol.WorkChanges
@@ -207,6 +208,9 @@ class RecordedMessagesTest {
         assertEquals("Bash: rm -rf target/snapshots && cargo test", approval.request?.summary)
         assertEquals(RequestKind.Question, question.request?.kind)
         assertEquals("Which registry should I publish to? (+1 more)", question.request?.summary)
+        val saved = event<Event.Sessions>("event sessions with a saved request").sessions.single()
+        assertEquals("Decide on your computer: Save the command “Release notes”", saved.savedRequest)
+        assertNull(saved.request)
     }
 
     @Test
@@ -247,6 +251,9 @@ class RecordedMessagesTest {
     fun savedConversationsSayWhereEachIsOpenOrWhyItCantGoOn() {
         val saved = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations")).saved)
         assertTrue(saved.more && saved.reading)
+        assertNull(saved.unsearched)
+        val missing = assertNotNull(assertIs<ServerLine.Ok>(server("ok saved conversations while what was said is read")).saved)
+        assertEquals(Unsearched.Reading, missing.unsearched)
         val (open, gone) = saved.conversations
         assertEquals("claude/system:f0e49307-af96-4edd-b23f-60b185fe4fea", open.id)
         assertEquals("8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10", open.session)
@@ -837,6 +844,7 @@ class RecordedMessagesTest {
             "work.steward" to Call.StewardWork(item),
             "work.unsteward" to Call.UnstewardWork(item),
             "conversation.watch" to Call.WatchConversation(session),
+            "conversation.watch returning" to Call.WatchConversation(session, returning = true),
             "conversation.unwatch" to Call.UnwatchConversation(session),
             "terminal.watch" to Call.WatchTerminal(session),
             "terminal.unwatch" to Call.UnwatchTerminal(session),
@@ -857,6 +865,8 @@ class RecordedMessagesTest {
             "conversation.read_checkpoint" to Call.RefreshReadCheckpoint(session),
             "conversation.read" to Call.ReadConversation(session, "1d79da8a-cd02-454c-a74e-411012875f33"),
             "conversation.load_earlier" to Call.LoadEarlier(session),
+            "conversation.latest" to Call.ShowLatest(session),
+            "conversation.latest following" to Call.ShowLatest(session, following = true),
             "conversation.send" to Call.Send(session, "Run the tests", SendMode.Steer),
             "conversation.output" to Call.ReadDetail(session, "c", DetailKind.Output),
             "conversation.diff" to Call.ReadDetail(session, "edit", DetailKind.Diff, "src/lib.rs", "next"),

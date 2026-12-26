@@ -3,7 +3,9 @@ use crate::{
     daemon::holder_registry::{self, Kind},
     model::TerminalId,
     terminal_ipc::StartupState,
+    upgrade::handoff::AbandonedArchive,
 };
+use std::{collections::BTreeSet, sync::Mutex};
 
 use super::{super::model::Registry, SharedHost, journal::Journal};
 
@@ -76,6 +78,9 @@ pub(in crate::host) fn collect(
         return Ok(0);
     }
     let mut saved = model.saved_session_inventory()?;
+    // What goes is an unread mark about a session that is closed. No
+    // conversation, input or work is found through it, so an archive that
+    // can't be decoded doesn't hold it.
     include_update_records(&evidence, &mut saved)?;
 
     let terminals = holder_registry::directory(Kind::Terminal)?;
@@ -109,13 +114,15 @@ pub(in crate::host) fn collect(
 
 /// Adds the sessions that update records can still bring back: unattached
 /// update work, abandoned checkpoints and stopped-update floors. The caller
-/// first checks that no update checkpoint is pending.
+/// first checks that no update checkpoint is pending. Returns whether that is
+/// all of them: an abandoned checkpoint this version can't decode may name
+/// more, so only what no conversation needs may go without looking further.
 pub(in crate::host) fn include_update_records(
     evidence: &crate::upgrade::handoff::Store,
     saved: &mut std::collections::BTreeSet<TerminalId>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     saved.extend(evidence.unattached()?.into_iter().map(|entry| entry.id));
-    include_abandoned(evidence, saved)?;
+    let complete = include_abandoned(evidence, saved)?;
     let floor = crate::upgrade::floor::load()?;
     for record in &floor.records {
         saved.extend(record.terminals.iter().copied());
@@ -130,17 +137,25 @@ pub(in crate::host) fn include_update_records(
             saved.extend(session.terminal.iter().map(|terminal| terminal.id));
         }
     }
-    Ok(())
+    Ok(complete)
 }
 
 fn include_abandoned(
     evidence: &crate::upgrade::handoff::Store,
     saved: &mut std::collections::BTreeSet<TerminalId>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     // Archives remain after identity reconciliation and never replay. Keep
     // attention for the exact sessions each archive names.
-    for checkpoint in evidence.abandoned_checkpoints()? {
-        let checkpoint = checkpoint?;
+    let mut complete = true;
+    for archive in evidence.abandoned_checkpoints()? {
+        let checkpoint = match archive? {
+            AbandonedArchive::Read(checkpoint) => checkpoint,
+            AbandonedArchive::Undecodable { name, error } => {
+                complete = false;
+                warn_once_undecodable(name, &error);
+                continue;
+            }
+        };
         for (current, previous) in checkpoint
             .terminals
             .iter()
@@ -164,7 +179,17 @@ fn include_abandoned(
             }
         }
     }
-    Ok(())
+    Ok(complete)
+}
+
+/// The passes repeat for as long as the daemon runs, and so would the warning.
+fn warn_once_undecodable(name: String, error: &str) {
+    static WARNED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|p| p.into_inner());
+    if !warned.contains(&name) {
+        tracing::warn!(archive = name, %error, "cleanup skips an abandoned update's checkpoint it cannot understand and keeps the records it may still need");
+        warned.insert(name);
+    }
 }
 
 fn without_recovery(
@@ -257,13 +282,38 @@ mod tests {
         upgrade.archive().unwrap();
 
         let mut saved = std::collections::BTreeSet::new();
-        include_abandoned(&upgrade, &mut saved).unwrap();
+        assert!(include_abandoned(&upgrade, &mut saved).unwrap());
         let release = uuid::Uuid::new_v4();
         let candidates = vec![(archived, uuid::Uuid::new_v4()), (unrelated, release)];
         assert_eq!(
-            without_recovery(candidates, &saved, root.path(), root.path()),
+            without_recovery(candidates.clone(), &saved, root.path(), root.path()),
             [(unrelated, release)]
         );
+
+        // One archive this version can't decode hides only what it names.
+        let abandoned = |id: u128| {
+            upgrade.path.with_file_name(format!(
+                "daemon-upgrade.abandoned.{}.json",
+                uuid::Uuid::from_u128(id)
+            ))
+        };
+        let write = |id: u128, mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(abandoned(id), r#"{"version":65535}"#).unwrap();
+            std::fs::set_permissions(abandoned(id), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write(1, 0o600);
+        for _pass in 0..2 {
+            let mut saved = std::collections::BTreeSet::new();
+            assert!(!include_abandoned(&upgrade, &mut saved).unwrap());
+            assert_eq!(
+                without_recovery(candidates.clone(), &saved, root.path(), root.path()),
+                [(unrelated, release)]
+            );
+        }
+        // One that can't be read this time might decode the next.
+        write(2, 0o644);
+        assert!(include_abandoned(&upgrade, &mut Default::default()).is_err());
     }
 
     #[test]

@@ -111,7 +111,7 @@ impl Cagents {
                     move |client| {
                         let revision = work_client::pin_work_card(client, project, item, column)?;
                         Ok(BoardVersion {
-                            daemon: Arc::new(client.proof().clone()),
+                            daemon: Arc::new(client.run().clone()),
                             revision,
                         })
                     },
@@ -396,7 +396,7 @@ fn watch(
         }
         state.hangup = Some(handle);
     }
-    let daemon = Arc::new(client.proof().clone());
+    let daemon = Arc::new(client.run().clone());
     let send = |watch| {
         sender
             .send_blocking(watch)
@@ -635,11 +635,11 @@ mod tests {
             generation,
             Watch::Board {
                 version: BoardVersion {
-                    daemon: Arc::new(HostSessionProof {
+                    daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
                         host_session_id: crate::model::HostSessionId::new("host"),
                         boot_id: crate::model::BootId::new("boot"),
                         host_incarnation: crate::model::HostIncarnation::new("one"),
-                    }),
+                    })),
                     revision,
                 },
                 board: Arc::new(crate::work::Board {
@@ -792,11 +792,11 @@ mod tests {
         // Computer wake replaces even a healthy watch (to drop sleep-stalled
         // sockets) without entering a stuck "Trying again…" state.
         let generation = app.work_ui.watch_generation();
-        let proof_a = HostSessionProof {
+        let run_a = crate::model::DaemonRun::from(HostSessionProof {
             host_session_id: crate::model::HostSessionId::new("host-a"),
             boot_id: crate::model::BootId::new("boot-a"),
             host_incarnation: crate::model::HostIncarnation::new("inc-a"),
-        };
+        });
         let empty_board = || {
             Arc::new(crate::work::Board {
                 generated_at_unix_ms: 1_000,
@@ -810,7 +810,7 @@ mod tests {
             generation,
             Watch::Board {
                 version: BoardVersion {
-                    daemon: Arc::new(proof_a.clone()),
+                    daemon: Arc::new(run_a.clone()),
                     revision: 1,
                 },
                 board: empty_board(),
@@ -825,14 +825,14 @@ mod tests {
             "computer wake replaces even a healthy Work board watch"
         );
 
-        // HostBound with a different daemon incarnation replaces a healthy
+        // HostBound with a later run of the same daemon replaces a healthy
         // watch so a half-open remote socket recovers after a daemon restart.
         let generation = app.work_ui.watch_generation();
         drop(app.update_work_ui(Action::Watched(
             generation,
             Watch::Board {
                 version: BoardVersion {
-                    daemon: Arc::new(proof_a),
+                    daemon: Arc::new(run_a.clone()),
                     revision: 2,
                 },
                 board: empty_board(),
@@ -840,16 +840,15 @@ mod tests {
             },
         )));
         let before_restart = subscription_ids(&app);
-        let proof_b = HostSessionProof {
-            host_session_id: crate::model::HostSessionId::new("host-b"),
-            boot_id: crate::model::BootId::new("boot-b"),
-            host_incarnation: crate::model::HostIncarnation::new("inc-b"),
+        let run_b = crate::model::DaemonRun {
+            turn: Some(crate::model::DaemonTurn::FIRST),
+            ..run_a
         };
-        drop(app.update_notifications(notification_ui::Action::HostBound(proof_b)));
+        drop(app.update_notifications(notification_ui::Action::HostBound(run_b)));
         assert_ne!(
             subscription_ids(&app),
             before_restart,
-            "HostBound with a new daemon incarnation replaces the Work board watch"
+            "HostBound with a new run of the daemon replaces the Work board watch"
         );
 
         // Unfocused/detached Retry is ignored and never leaves retrying stuck.

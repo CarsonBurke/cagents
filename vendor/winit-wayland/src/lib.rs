@@ -47,7 +47,7 @@ mod state;
 mod types;
 mod window;
 
-pub use self::event_loop::{ActiveEventLoop, EventLoop};
+pub use self::event_loop::{ActiveEventLoop, EventLoop, connect_over};
 pub use self::window::Window;
 
 /// Additional methods on [`ActiveEventLoop`] that are specific to Wayland.

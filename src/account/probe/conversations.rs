@@ -26,7 +26,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Pages asked for at most; an agent that keeps offering more is cut off.
 const MAX_PAGES: usize = 64;
-/// Conversations kept from one listing at most.
+/// Conversations kept from one listing at most, the newest.
 pub const MAX_CONVERSATIONS: usize = 5_000;
 const MAX_ID: usize = 256;
 /// Titles longer than this are cut before anything else reads them.
@@ -56,8 +56,9 @@ pub enum Unlisted {
     Failed,
 }
 
-/// Every conversation `account`'s agent lists, newest first. `Ok(None)` when
-/// it is not installed or does not list its conversations.
+/// The conversations `account`'s agent lists, newest first and at most
+/// [`MAX_CONVERSATIONS`]. `Ok(None)` when it is not installed or does not list
+/// its conversations.
 pub async fn list(
     account: &Account,
     search_path: Option<&OsStr>,
@@ -206,9 +207,6 @@ async fn ask(session: &mut Session) -> Result<Option<Vec<Listed>>, Asked> {
             Err(error) => return Err(refusal(&error)),
         };
         for entry in result["sessions"].as_array().into_iter().flatten() {
-            if listed.len() >= MAX_CONVERSATIONS {
-                break;
-            }
             if let Some(conversation) = conversation(entry)
                 && seen.insert(conversation.id.clone())
             {
@@ -216,17 +214,16 @@ async fn ask(session: &mut Session) -> Result<Option<Vec<Listed>>, Asked> {
             }
         }
         match result["nextCursor"].as_str() {
-            Some(next)
-                if !next.is_empty()
-                    && cursor.as_deref() != Some(next)
-                    && listed.len() < MAX_CONVERSATIONS =>
-            {
+            Some(next) if !next.is_empty() && cursor.as_deref() != Some(next) => {
                 cursor = Some(next.to_owned());
             }
             _ => break,
         }
     }
+    // Agents list in no promised order, so only the whole list tells which
+    // conversations are the newest.
     listed.sort_by_key(|conversation| std::cmp::Reverse(conversation.updated_at_unix_ms));
+    listed.truncate(MAX_CONVERSATIONS);
     Ok(Some(listed))
 }
 
@@ -641,6 +638,50 @@ mod tests {
             ]
         );
         assert_eq!(listed[0].directory, Path::new("/work/web"));
+    }
+
+    /// An agent may list its newest conversation last, on one page or on a
+    /// page after the limit is reached.
+    #[tokio::test]
+    async fn the_newest_conversations_are_kept_from_a_list_over_the_limit() {
+        let state = tempfile::tempdir().unwrap();
+        let conversations: serde_json::Map<_, _> = (0..=MAX_CONVERSATIONS)
+            .map(|index| {
+                let updated = format!(
+                    "2026-11-{:02}T{:02}:{:02}:00Z",
+                    1 + index / 1440,
+                    index / 60 % 24,
+                    index % 60
+                );
+                (
+                    format!("c{index}"),
+                    json!({"cwd": "/work", "title": null, "updatedAt": updated}),
+                )
+            })
+            .collect();
+        remember(state.path(), conversations.into());
+        let page = MAX_CONVERSATIONS.to_string();
+        for page in ["0", page.as_str()] {
+            let bin = installed(
+                "agy",
+                state.path(),
+                &[
+                    ("FAKE_ACP_SHAPE", "agy"),
+                    ("FAKE_ACP_LIST_ORDER", "oldest"),
+                    ("FAKE_ACP_LIST_PAGE", page),
+                ],
+            );
+            let listed = list(
+                &Account::system(Provider::Antigravity),
+                Some(bin.path().as_os_str()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(listed.len(), MAX_CONVERSATIONS, "page {page}");
+            assert_eq!(listed[0].id, format!("c{MAX_CONVERSATIONS}"), "page {page}");
+            assert_eq!(listed.last().unwrap().id, "c1", "page {page}");
+        }
     }
 
     /// Muse is asked through its upstream executable, which serves ACP, and

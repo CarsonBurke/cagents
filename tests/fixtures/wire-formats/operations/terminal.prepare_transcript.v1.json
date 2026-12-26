@@ -1,0 +1,24 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::PrepareTerminalTranscript"
+  },
+  "server": {
+    "Option": "Str"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::PrepareTerminalTranscript": {
+      "Struct": [
+        [
+          "terminal",
+          "Bytes"
+        ],
+        [
+          "pending_pane",
+          {
+            "Option": "Bytes"
+          }
+        ]
+      ]
+    }
+  }
+}

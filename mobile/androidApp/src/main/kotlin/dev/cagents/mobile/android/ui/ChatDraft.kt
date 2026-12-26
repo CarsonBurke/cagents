@@ -76,6 +76,14 @@ internal class ChatDraft(
         outgoing.ended(session, delivered)
     }
 
+    /** Adds [words] after what is in the box, a blank line between them, and has the caret behind them. */
+    fun add(words: String) {
+        onReplace.forEach { it() }
+        val all = draft.followedBy(Draft(words)).text
+        input = TextFieldValue(all, TextRange(all.length))
+        keep()
+    }
+
     override fun takeOff(sent: Draft) {
         replace(draft.after(sent) ?: return)
         keep()

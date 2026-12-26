@@ -30,6 +30,8 @@ pub mod magic {
     pub const OVERLAYFS: u64 = 0x794c_7630;
     /// OpenZFS `include/os/linux/zfs/sys/zfs_vfsops_os.h`.
     pub const ZFS: u64 = 0x2fc1_2fc1;
+    /// Synthetic Darwin tag for local APFS volumes (mapped from `statfs.f_fstypename`).
+    pub const APFS: u64 = 0x4150_4653;
 
     pub const NFS: u64 = 0x6969;
     pub const SMB: u64 = 0x517b;
@@ -86,19 +88,31 @@ fn supports_revisions(stat: impl FnOnce(*mut libc::statfs) -> libc::c_int) -> bo
     }
     // SAFETY: successful statfs initialized the complete structure.
     let metadata = unsafe { metadata.assume_init() };
-    #[cfg(target_os = "linux")]
-    {
-        Filesystem(metadata.f_type as u64 & 0xffff_ffff).reports_rewrites()
-    }
-    #[cfg(target_os = "macos")]
-    {
-        // SAFETY: Darwin statfs NUL-terminates the filesystem name.
-        let name = unsafe { std::ffi::CStr::from_ptr(metadata.f_fstypename.as_ptr()) };
-        name.to_bytes() == b"apfs"
-    }
+    Filesystem::from_statfs(&metadata).reports_rewrites()
 }
 
 impl Filesystem {
+    #[cfg(target_os = "linux")]
+    fn from_statfs(stat: &libc::statfs) -> Self {
+        // `f_type` is signed on some targets; the magic is its low 32 bits.
+        Self(stat.f_type as u64 & 0xffff_ffff)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn from_statfs(stat: &libc::statfs) -> Self {
+        // SAFETY: Darwin `statfs` NUL-terminates `f_fstypename`.
+        let name = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) };
+        match name.to_bytes() {
+            b"apfs" => Self(magic::APFS),
+            b"nfs" => Self(magic::NFS),
+            b"smbfs" => Self(magic::SMB),
+            b"afpfs" => Self(magic::AFS),
+            b"osxfuse" | b"macfuse" => Self(magic::FUSE),
+            bytes if bytes.starts_with(b"fuse") => Self(magic::FUSE),
+            _ => Self(0),
+        }
+    }
+
     pub fn of(path: &Path) -> std::io::Result<Self> {
         let path = std::ffi::CString::new(path.as_os_str().as_bytes())
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -108,9 +122,8 @@ impl Filesystem {
             return Err(std::io::Error::last_os_error());
         }
         // SAFETY: successful statfs initialized the complete structure.
-        let magic = unsafe { stat.assume_init() }.f_type;
-        // `f_type` is signed on some targets; the magic is its low 32 bits.
-        Ok(Self(magic as u64 & 0xffff_ffff))
+        let stat = unsafe { stat.assume_init() };
+        Ok(Self::from_statfs(&stat))
     }
 
     /// Whether changes may arrive without this kernel seeing them.
@@ -141,7 +154,7 @@ impl Filesystem {
         use magic::*;
         matches!(
             self.0,
-            EXT4 | BTRFS | XFS | F2FS | TMPFS | BCACHEFS | OVERLAYFS | ZFS
+            EXT4 | BTRFS | XFS | F2FS | TMPFS | BCACHEFS | OVERLAYFS | ZFS | APFS
         )
     }
 }

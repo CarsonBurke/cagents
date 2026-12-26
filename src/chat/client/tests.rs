@@ -407,6 +407,27 @@ fn only_the_daemons_busy_refusal_is_typed_busy() {
     );
 }
 
+/// A window asks again by itself only for the refusals that say the daemon is
+/// still bringing the chat up or taking it over.
+#[test]
+fn only_a_chat_coming_up_is_worth_asking_for_again_unasked() {
+    use super::super::OWNERSHIP_CHANGING;
+    use ipc::ProtocolErrorCode;
+
+    let refused = |message: &str, retryable| {
+        start_failure(ipc::ProtocolError::new(
+            ProtocolErrorCode::TerminalUnavailable,
+            message,
+            retryable,
+        ))
+        .is_ownership_changing()
+    };
+    assert!(refused(OWNERSHIP_CHANGING, true));
+    assert!(refused(ipc::DAEMON_TAKING_OVER, true));
+    assert!(!refused(OWNERSHIP_CHANGING, false));
+    assert!(!refused("Exact native chat not found", true));
+}
+
 /// A request the daemon's startup recovery does not admit is refused with
 /// the daemon's own sentence, as `host::client` words it, and only that
 /// unavailable, non-retryable refusal reads as waiting on update recovery.
@@ -534,7 +555,6 @@ fn recovery_restore_reports_a_conversation_the_update_stopped() {
         Intent::RestoreExisting,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -787,7 +807,6 @@ fn attach_to_a_daemon_that(intent: Intent, refusal: Option<ipc::ProtocolError>) 
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -903,7 +922,6 @@ fn a_device_windows_rejoin_uses_only_the_no_start_bridge_and_says_what_it_found(
                 intent,
                 None,
                 false,
-                None,
                 |_| {},
             )
             .err()
@@ -1105,8 +1123,11 @@ fn switch_on(
             Intent::Start,
             None,
             false,
-            None,
-            Some((source, Some((7, cancel)))),
+            Some(AccountMove {
+                source,
+                automatic: Some((7, cancel)),
+                asked: &Cell::new(None),
+            }),
             None,
             |_| {},
         )
@@ -1191,6 +1212,204 @@ fn a_switch_cancelled_while_waiting_is_withdrawn_through_its_write_side() {
     assert_eq!(failure.message, WITHDRAWN);
     assert_eq!(cancel.cancel(), Cancelled::AfterAnswer);
     daemon.join().unwrap();
+}
+
+/// Only a daemon that answered says what became of a move. One whose
+/// connection ends without an answer may have made it.
+#[test]
+fn a_move_without_an_answer_is_told_from_one_that_was_refused() {
+    use ipc::{ProtocolError, ProtocolErrorCode, read_frame, write_frame};
+    for answers in [true, false] {
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let (proceed, connected) = std::sync::mpsc::channel();
+        let daemon = switch_daemon(peer, connected, move |peer, proof| {
+            let request: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+            if answers {
+                let refusal = ProtocolError::new(ProtocolErrorCode::NotAdmitted, "not now", true);
+                write_frame(
+                    peer,
+                    &ServerEnvelope {
+                        version: PROTOCOL_VERSION,
+                        request_id: Some(request.request_id),
+                        proof: proof.clone(),
+                        message: ServerMessage::Error(refusal),
+                    },
+                )
+                .unwrap();
+            }
+        });
+        proceed.send(()).unwrap();
+        let source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
+        let mut replacement = source.clone();
+        replacement.id = TerminalId::new();
+        replacement.proof = None;
+        let asked = Cell::new(None);
+        let failure = ClientHandle::connect_on(
+            crate::device::registry().primary(),
+            stream,
+            replacement,
+            Intent::Start,
+            None,
+            false,
+            Some(AccountMove {
+                source,
+                automatic: Some((7, SwitchCancel::default())),
+                asked: &asked,
+            }),
+            None,
+            |_| {},
+        )
+        .err()
+        .expect("nothing was attached");
+        assert_eq!(asked.get().is_some(), !answers, "{failure:?}");
+        daemon.join().unwrap();
+    }
+}
+
+/// A conversation that ran on an account with a home of its own, and the
+/// session that takes it over on another.
+fn moved_conversation() -> (Session, Session) {
+    let mut source = omp_card(Some(CONVERSATION), Some(host_proof("switch")));
+    source.launch.provider = crate::agent::Provider::Codex;
+    let mut replacement = source.account_successor();
+    replacement
+        .launch
+        .recipe
+        .environment
+        .insert("CODEX_HOME".into(), "/alternate-account".into());
+    (source, replacement)
+}
+
+/// A move whose answer was lost is found by the conversation it opened, once
+/// that has. A process shows the ID it was launched with from the start, so
+/// one that is still opening the conversation, or failed to, isn't it.
+#[test]
+fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
+    let (source, replacement) = moved_conversation();
+    let successor = replacement.id;
+    let shown = |ready, exited| Snapshot {
+        session_id: Some(CONVERSATION.into()),
+        ready,
+        exited,
+        ..Snapshot::default()
+    };
+    let looks = Arc::new(Mutex::new(VecDeque::from([
+        None,
+        Some(shown(false, false)),
+        Some(shown(false, true)),
+        Some(shown(true, true)),
+        Some(shown(true, false)),
+    ])));
+    let given = Arc::new(AtomicBool::new(false));
+    let look = {
+        let (looks, given) = (Arc::clone(&looks), Arc::clone(&given));
+        move || {
+            assert!(!given.load(Ordering::Acquire));
+            let shown = looks.lock().unwrap().pop_front();
+            match shown.expect("it was found before") {
+                Some(snapshot) => Ok((
+                    ClientHandle::fixture(replacement.clone(), snapshot),
+                    Arc::clone(&given),
+                )),
+                None => Err(StartFailure::retry("not hosted")),
+            }
+        }
+    };
+    let pause = Duration::from_millis(1);
+    let until = Instant::now() + Duration::from_secs(60);
+    let found = find_moved(&source, until, pause, || false, look).expect("it moved");
+    assert_eq!(found.session().id, successor);
+    assert!(given.load(Ordering::Acquire), "the window hears of it");
+    assert!(looks.lock().unwrap().is_empty(), "it took an earlier one");
+
+    let nowhere = find_moved(
+        &source,
+        Instant::now(),
+        pause,
+        || false,
+        || Err(StartFailure::retry("not hosted")),
+    );
+    assert!(nowhere.is_none());
+    let failure = |unanswered| MoveFailure {
+        failure: StartFailure::retry("the daemon did not answer within 70 s"),
+        unanswered,
+    };
+    // The window keeps the original, whose account isn't called removed.
+    assert_eq!(
+        failure(true).of_switch().recovery,
+        super::super::Recovery::Unresponsive
+    );
+    assert_eq!(
+        failure(false).of_switch().recovery,
+        super::super::Recovery::Retry
+    );
+}
+
+/// A look that a daemon never answers, which ends only once the sender goes.
+fn unanswered_look() -> (
+    std::sync::mpsc::Sender<()>,
+    impl Fn() -> Look + Send + Sync + 'static,
+) {
+    let (hung, answer) = std::sync::mpsc::channel::<()>();
+    let answer = Mutex::new(answer);
+    let look = move || {
+        let _ = answer.lock().unwrap().recv();
+        Err(StartFailure::retry("the daemon did not answer within 70 s"))
+    };
+    (hung, look)
+}
+
+/// One look can wait more than a minute for a daemon that hangs. The search
+/// ends when it is due to all the same.
+#[test]
+fn a_look_nobody_answers_does_not_outlast_the_search() {
+    let (source, _) = moved_conversation();
+    let (hung, look) = unanswered_look();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let until = Instant::now() + Duration::from_millis(50);
+        let found = find_moved(&source, until, Duration::from_millis(1), || false, look);
+        let _ = done.send((found.is_some(), Instant::now() >= until));
+    });
+    let answer = ended.recv_timeout(Duration::from_secs(10));
+    drop(hung);
+    assert_eq!(answer, Ok((false, true)), "the search waited for the look");
+}
+
+/// Taking the send back ends the search, during a look and between two.
+#[test]
+fn cancelling_the_send_ends_the_search_for_its_conversation() {
+    for during_a_look in [true, false] {
+        let (source, _) = moved_conversation();
+        let (hung, unanswered) = unanswered_look();
+        let (looking, looked) = std::sync::mpsc::channel();
+        let cancel = SwitchCancel::default();
+        let withdrawn = cancel.clone();
+        let (done, ended) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let hour = Duration::from_secs(3600);
+            let found = find_moved(
+                &source,
+                Instant::now() + 2 * hour,
+                hour,
+                || withdrawn.cancelled(),
+                move || {
+                    let _ = looking.send(());
+                    if during_a_look {
+                        unanswered()
+                    } else {
+                        Err(StartFailure::retry("not hosted"))
+                    }
+                },
+            );
+            let _ = done.send(found.is_some());
+        });
+        looked.recv_timeout(Duration::from_secs(10)).unwrap();
+        cancel.cancel();
+        let answer = ended.recv_timeout(Duration::from_secs(10));
+        drop(hung);
+        assert_eq!(answer, Ok(false), "during a look: {during_a_look}");
+    }
 }
 
 fn outdated_switch() -> StartFailure {
@@ -2037,7 +2256,6 @@ fn pane_first_send_keeps_its_basis_and_candidate_while_publication_is_pending() 
         false,
         None,
         None,
-        None,
         Some(PaneConnection::FirstSend(pane)),
         |_| {},
     )
@@ -2312,7 +2530,6 @@ fn failed_saved_claude_restore_sends_no_start_request() {
         false,
         None,
         None,
-        None,
         |_| {},
     );
     assert!(result.is_err());
@@ -2423,13 +2640,30 @@ fn resume_stranded_exchange(
 }
 
 fn stranded_claude(session_id: Option<&str>) -> Session {
+    stranded(crate::agent::Provider::Claude, session_id)
+}
+
+/// A card whose conversation ran in a helper under an earlier daemon.
+fn stranded(provider: crate::agent::Provider, session_id: Option<&str>) -> Session {
     let mut source = omp_card(session_id, Some(host_proof("previous")));
-    source.launch.provider = crate::agent::Provider::Claude;
-    source.launch.recipe.program = "claude".into();
+    source.launch.provider = provider;
+    source.launch.recipe.program = provider.executable().into();
     source.launch.recipe.arguments = vec!["--model".into(), "haiku".into()];
     source.native_continuity = super::super::NativeContinuity::RetainedClaudeActor { protocol: 2 };
     assert!(source.has_valid_native_continuity());
     source
+}
+
+/// Each provider whose conversations run in helpers, and one it can name.
+fn retained_conversations() -> [(crate::agent::Provider, &'static str); 4] {
+    use crate::agent::Provider::{Antigravity, Claude, Muse, Omp};
+    const NAMED: &str = "6f1f6f1e-4a4b-4c4d-8e8f-909192939495";
+    [
+        (Claude, NAMED),
+        (Omp, NAMED),
+        (Antigravity, NAMED),
+        (Muse, "a-name-of-muse"),
+    ]
 }
 
 #[test]
@@ -2499,7 +2733,6 @@ fn an_explicit_shared_pane_resume_does_not_fall_back_to_history() {
         Intent::Resume,
         None,
         false,
-        None,
         None,
         None,
         Some(PaneConnection::Resume(origin)),
@@ -2613,7 +2846,6 @@ fn direct_same_id_start_waits_for_the_exact_queue_and_keeps_it_on_start_refusal(
             false,
             None,
             None,
-            None,
             move |wake| {
                 if let Wake::ExitedQueue(source, messages) = wake {
                     let _ = send.send((source, messages));
@@ -2700,7 +2932,6 @@ fn acp_sign_in_resume_keeps_its_pane_and_learns_an_unnamed_conversation() {
             Intent::Resume,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -2869,7 +3100,6 @@ fn a_hidden_native_reader_finishes_the_prior_queue_before_reading_a_new_exit() {
         false,
         None,
         None,
-        None,
         move |wake| {
             if let Wake::CompletedQueue {
                 source,
@@ -3016,7 +3246,6 @@ fn a_refused_completed_queue_page_allows_exact_recovery_after_reattach() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -3293,11 +3522,37 @@ fn stranded_retained_claude_card_never_replaces_a_live_or_unproved_owner() {
 }
 
 #[test]
-fn stranded_retained_claude_card_without_a_conversation_id_asks_the_daemon() {
+fn a_stranded_card_of_any_helper_resumes_its_exact_conversation() {
+    for (provider, named) in retained_conversations() {
+        let source = stranded(provider, Some(named));
+        let (result, resumed, asked) = resume_stranded(source.clone(), |source| {
+            let mut successor = source.clone();
+            successor.id = TerminalId::new();
+            successor.proof = None;
+            successor.native_continuity = Default::default();
+            ServerMessage::Response {
+                response: ServerResponse::ChatResumePrepared { session: successor },
+            }
+        });
+        let Ok(ClientRequest::ChatStart { session, .. }) = result else {
+            panic!("the prepared {provider:?} successor must be started: {result:?}");
+        };
+        assert_eq!(asked, 2, "upgrade lineage, then resume preparation");
+        assert_ne!(session.id, source.id);
+        assert_eq!(session.launch, source.launch);
+        assert_eq!(resumed, Some(source));
+    }
+}
+
+#[test]
+fn stranded_retained_card_without_a_conversation_id_asks_the_daemon() {
     // The daemon names what the ended actor confirmed, or proves it
     // confirmed nothing; the card starts that successor either way.
-    for learned in [Some("6f1f6f1e-4a4b-4c4d-8e8f-909192939495"), None] {
-        let source = stranded_claude(None);
+    for (provider, learned) in retained_conversations()
+        .into_iter()
+        .flat_map(|(provider, named)| [(provider, Some(named)), (provider, None)])
+    {
+        let source = stranded(provider, None);
         let (result, resumed, asked) = resume_stranded(source.clone(), move |source| {
             let mut successor = source.clone();
             successor.id = TerminalId::new();
@@ -3665,7 +3920,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         );
         let failure = result.err().expect("missing daemon must refuse attachment");
@@ -3699,7 +3953,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3715,7 +3968,6 @@ fn recovery_restore_does_not_autostart_a_missing_daemon() {
             Intent::Restore,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -3827,7 +4079,6 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     false,
                     None,
                     None,
-                    None,
                     |_| {},
                 );
                 let failure = result.err().expect("missing exact lineage must refuse");
@@ -3919,7 +4170,6 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .err()
@@ -3999,7 +4249,6 @@ fn recovery_restore_keeps_permanent_attach_refusals_as_they_are() {
             Intent::RestoreExisting,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4109,7 +4358,6 @@ fn existing_only_restore_does_not_use_restart_capable_lookup_on_an_older_daemon(
         Intent::RestoreExisting,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -4365,14 +4613,14 @@ fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
             crate::device::registry().primary(),
             ChatStream::Proven {
                 stream,
-                proof: live,
+                run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source.clone(),
             Intent::RetryStart,
             None,
             false,
-            None,
             None,
             None,
             origin.map(PaneConnection::Resume),
@@ -4433,14 +4681,14 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
             crate::device::registry().primary(),
             ChatStream::Proven {
                 stream,
-                proof: live,
+                run: live.into(),
+                protocol: PROTOCOL_VERSION,
                 capabilities: Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
             },
             source,
             intent,
             None,
             false,
-            None,
             None,
             None,
             |_| {},
@@ -4864,7 +5112,6 @@ fn exact_existing_attachment_sends_nothing_past_a_mismatched_daemon_handshake() 
         None,
         false,
         None,
-        None,
         Some(AttachmentTarget::Exact),
         |_| {},
     );
@@ -4990,7 +5237,6 @@ fn canonical_upgrade_requires_exact_lineage_before_attach_and_never_starts() {
             Intent::Restore,
             None,
             false,
-            None,
             None,
             Some(AttachmentTarget::Upgrade(Box::new(expected.clone()))),
             |_| {},
@@ -5383,7 +5629,6 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -5605,7 +5850,6 @@ fn hidden_wire_client_releases_history_and_reveals_at_the_same_generation() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -5841,7 +6085,6 @@ fn a_read_refused_because_the_chat_just_hid_leaves_its_kept_body_unmarked() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6047,7 +6290,6 @@ fn a_read_refused_after_a_hide_the_chat_has_undone_is_made_again() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6275,7 +6517,6 @@ fn read_fails_once(retryable: bool) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -6602,7 +6843,6 @@ fn hidden_control_subscribers_advance_metadata_without_rehydration_loops() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -6792,7 +7032,6 @@ fn final_wire_body_respects_frozen_handoff_and_keeps_ordinary_cold_fallback() {
             Intent::Start,
             None,
             false,
-            None,
             None,
             None,
             move |wake| {
@@ -7039,7 +7278,6 @@ fn paused_wire_publication(visibility: Option<bool>) {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -7329,7 +7567,6 @@ fn second_hide_reveal_fences_full_hydration_derived_from_metadata() {
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7595,7 +7832,6 @@ fn wire_updates_share_retained_items_and_request_full_resync_on_invalid_patch() 
         false,
         None,
         None,
-        None,
         move |wake| {
             let _ = wake_tx.send(wake);
         },
@@ -7801,7 +8037,6 @@ fn a_conversation_prefix_can_visit_pages_over_the_clipboard_limit_and_cancel() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .unwrap();
@@ -7883,7 +8118,6 @@ fn requests_parked_before_reply_admission_fail_after_the_reader_drains() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         move |wake| {
@@ -7980,11 +8214,11 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
     }
 }
 
-/// Shakes hands as a daemon that finds text and takes a Stop for one turn,
-/// or as one that predates both.
+/// Shakes hands as a daemon that finds text and takes a Stop for one turn or
+/// one command, or as one that predates them all.
 fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
     use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -7996,11 +8230,13 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
     let offered = connect.capabilities.unwrap().unwrap();
     assert!(offered.contains(ChatFind::CAPABILITY));
     assert!(offered.contains(ChatStop::CAPABILITY));
+    assert!(offered.contains(ChatTaskStop::CAPABILITY));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
         answered = answered
             .with(ChatFind::CAPABILITY)
-            .with(ChatStop::CAPABILITY);
+            .with(ChatStop::CAPABILITY)
+            .with(ChatTaskStop::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -8054,7 +8290,6 @@ fn attached_for_find(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -8343,6 +8578,66 @@ fn a_stop_says_what_was_on_screen() {
 }
 
 #[test]
+fn stopping_one_command_says_how_it_went() {
+    use crate::chat::TaskStop;
+    use ipc::named::{ChatTaskStop, ChatTaskStopReply, Frame, NamedEnvelope};
+
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        let refused = TaskStop::Refused("It's no longer running".into());
+        for (item, reply) in [
+            (None, ChatTaskStopReply::Able(true)),
+            (Some("server"), ChatTaskStopReply::Stop(TaskStop::Taken)),
+            (Some("tests"), ChatTaskStopReply::Stop(refused)),
+            (Some("lost"), ChatTaskStopReply::Stop(TaskStop::Unanswered)),
+        ] {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatTaskStop::CAPABILITY));
+            let id = frame.request_id;
+            let asked = frame.decode_payload::<ChatTaskStop>().unwrap();
+            assert_eq!(asked.item.as_deref(), item);
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                id,
+                handoff_proof(),
+                ChatTaskStop::CAPABILITY,
+                reply,
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+    });
+    assert!(!client.stops_tasks(), "nobody has asked");
+    assert!(client.should_ask_stops_tasks());
+    assert!(!client.should_ask_stops_tasks(), "it is being asked");
+    client.ask_stops_tasks();
+    assert!(client.stops_tasks());
+    assert!(!client.should_ask_stops_tasks(), "it is known");
+    assert_eq!(client.stop_task("server".into()), TaskStop::Taken);
+    assert_eq!(
+        client.stop_task("tests".into()),
+        TaskStop::Refused("It's no longer running".into())
+    );
+    assert_eq!(client.stop_task("lost".into()), TaskStop::Unanswered);
+    peer.join().unwrap();
+    // The daemon hung up with the request in flight, or before it.
+    assert_ne!(client.stop_task("server".into()), TaskStop::Taken);
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_older_daemon_is_never_asked_to_stop_one_command() {
+    let (client, peer) = attached_for_find(false, |_, _| {});
+    assert!(!client.should_ask_stops_tasks());
+    assert!(!client.stops_tasks());
+    peer.join().unwrap();
+}
+
+#[test]
 fn an_older_daemon_is_sent_the_plain_stop() {
     let (client, peer) = attached_for_find(false, move |server, codec| {
         let request: ClientEnvelope = codec.read(server).unwrap().unwrap();
@@ -8451,7 +8746,6 @@ fn text_copy_pending_requests_fail_on_disconnect_and_explicit_close() {
             false,
             None,
             None,
-            None,
             |_| {},
         )
         .unwrap();
@@ -8552,7 +8846,6 @@ fn manually_retrying_text_copy_after_an_interrupted_page_starts_at_offset_zero()
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -8769,7 +9062,6 @@ fn text_copy_wire_is_request_specific_bounded_and_pages_exact_raw_utf8() {
                 false,
                 None,
                 None,
-                None,
                 |_| {},
             )
             .unwrap(),
@@ -8956,7 +9248,6 @@ fn file_changes_replies_are_request_specific_across_clients_and_coalesced_update
                 Intent::Start,
                 None,
                 false,
-                None,
                 None,
                 None,
                 |_| {},
@@ -9221,7 +9512,6 @@ fn unavailable_presentation_disables_readiness_but_preserves_body_and_copy_autho
         false,
         None,
         None,
-        None,
         move |wake| {
             if matches!(wake, Wake::Changed) {
                 let _ = changed.send(());
@@ -9355,7 +9645,6 @@ fn retirement_wire(
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         wake,
@@ -9593,16 +9882,14 @@ fn retirement_worker_start_failure_refuses_before_handshake_or_payload_admission
         false,
         None,
         None,
-        None,
         |_| {},
     );
     let Err(error) = result else {
         panic!("thread factory failure must refuse the client");
     };
     assert!(error.message.contains("retirement worker startup failed"));
-    let mut byte = [0];
     assert_eq!(
-        server.read(&mut byte).unwrap(),
+        server.read_to_end(&mut Vec::new()).unwrap(),
         0,
         "no Connect/ChatStart or body ownership may precede retirement admission"
     );
@@ -9710,7 +9997,6 @@ fn an_idle_hide_reports_the_installed_policy_without_another_source_frame() {
         Intent::Start,
         None,
         false,
-        None,
         None,
         None,
         |_| {},
@@ -9991,7 +10277,6 @@ fn a_chat_on_its_readiness_connection_handshakes_once() {
         false,
         None,
         None,
-        None,
         |_| {},
     )
     .err()
@@ -10038,7 +10323,6 @@ fn a_proven_connection_to_another_daemon_fails_as_its_refusal_would() {
             Intent::Start,
             Some(expected.clone()),
             false,
-            None,
             None,
             None,
             |_| {},
@@ -10114,7 +10398,6 @@ fn starting_a_chat_connects_to_the_daemon_once() {
             Intent::Start,
             None,
             false,
-            None,
             |_| {},
         )
         .err()
@@ -10166,7 +10449,7 @@ fn starting_a_chat_connects_to_the_daemon_once() {
 fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     use crate::device::{DeviceEndpoint, DeviceId};
     use ipc::capabilities::{Capabilities, Capability, read_hello};
-    use ipc::named::{ChatFind, ChatStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     const CHILD: &str = "CAGENTS_TEST_LOCAL_CHAT_IDENTITY";
     if std::env::var_os(CHILD).is_none() {
@@ -10230,6 +10513,7 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
     let today = Capabilities::only(ResolveExistingChat::CAPABILITY)
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
+        .with(ChatTaskStop::CAPABILITY)
         .with(Capability::ChatClaudeSettings);
 
     assert_eq!(handshake(&socket), (today, None));
@@ -10249,4 +10533,154 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         (today.with(Capability::DeviceIdentity), None)
     );
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), Some(id));
+}
+
+/// A window newer than the daemon greets it once more on the same connection,
+/// in the daemon's protocol, and its codec keeps to that.
+#[test]
+fn a_chat_greets_an_older_daemon_again_in_its_own_protocol() {
+    let next = PROTOCOL_VERSION + 1;
+    let (mut stream, mut server) = UnixStream::pair().unwrap();
+    let daemon = thread::spawn(move || {
+        for version in [next, PROTOCOL_VERSION] {
+            let greeting: ClientEnvelope = ipc::read_frame(&mut server).unwrap().unwrap();
+            assert_eq!(greeting.version, version);
+            let proof = host_proof("older");
+            let message = if version == next {
+                ServerMessage::Error(ipc::ProtocolError::new(
+                    ipc::ProtocolErrorCode::UnsupportedVersion,
+                    "refused",
+                    false,
+                ))
+            } else {
+                ServerMessage::Response {
+                    response: ServerResponse::Connected {
+                        proof: proof.clone(),
+                        resumed: Vec::new(),
+                    },
+                }
+            };
+            ipc::write_frame(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(greeting.request_id),
+                    proof,
+                    message,
+                },
+            )
+            .unwrap();
+        }
+    });
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    codec.speak(next);
+    let (run, _) = connect_handshake(&mut stream, &mut codec, None, CHAT_ATTACH_TIMEOUT)
+        .unwrap_or_else(|_| panic!("the older daemon takes the second greeting"));
+    assert_eq!(run.proof, host_proof("older"));
+    assert_eq!(codec.protocol(), PROTOCOL_VERSION);
+    daemon.join().unwrap();
+}
+
+#[test]
+fn attach_accepts_early_side_answer_before_attached_reply() {
+    let proof = host_proof("live");
+    let session = omp_card(Some(CONVERSATION), Some(proof.clone()));
+    let chat_id = session.id;
+    let expected = crate::chat::SideAnswer::answered("early-side-1", "arrived before attached");
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let server_proof = proof.clone();
+    let server_answer = expected.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let hello = codec.read::<ClientEnvelope>(&mut server).unwrap().unwrap();
+        assert!(matches!(hello.request, ClientRequest::Connect { .. }));
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.request_id),
+                    proof: server_proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: server_proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let attach = codec.read::<ClientEnvelope>(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatAttach { session } = attach.request else {
+            panic!("expected ChatAttach, got {:?}", attach.request);
+        };
+        // Unsolicited SideAnswer arrives ahead of the correlated ChatAttached reply.
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: None,
+                    proof: server_proof.clone(),
+                    message: ServerMessage::ChatSideAnswer {
+                        chat_id,
+                        answer: server_answer,
+                    },
+                },
+            )
+            .unwrap();
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(attach.request_id),
+                    proof: server_proof,
+                    message: ServerMessage::Response {
+                        response: ServerResponse::ChatAttached {
+                            session,
+                            snapshot: Snapshot {
+                                session_id: Some(CONVERSATION.into()),
+                                ready: true,
+                                ..Default::default()
+                            },
+                        },
+                    },
+                },
+            )
+            .unwrap();
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    });
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        session,
+        Intent::RestoreExisting,
+        None,
+        false,
+        None,
+        Some(AttachmentTarget::Exact),
+        move |wake| {
+            if let Wake::SideAnswer(answer) = wake {
+                let _ = wake_tx.send(answer);
+            }
+        },
+    )
+    .expect("early ChatSideAnswer before ChatAttached must not abort attachment");
+    assert_eq!(
+        wake_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        expected
+    );
+    drop(handle);
+    let _ = release_tx.send(());
+    peer.join().unwrap();
 }

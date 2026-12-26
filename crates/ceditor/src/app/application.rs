@@ -312,13 +312,20 @@ impl Application for Editor {
         );
         let task = (|| {
             if self.settings_open
-                && let Message::Key(keyboard::Event::KeyPressed { key, modifiers, .. }, _) =
-                    &message
+                && let Message::Key(
+                    keyboard::Event::KeyPressed {
+                        key,
+                        physical_key,
+                        modifiers,
+                        ..
+                    },
+                    _,
+                ) = &message
                 && modifiers.control()
                 && !modifiers.shift()
                 && !modifiers.alt()
                 && !modifiers.logo()
-                && matches!(key, keyboard::Key::Character(value) if value.eq_ignore_ascii_case("f"))
+                && cagents_ui_kit::interaction::latin_key(key, *physical_key) == Some('f')
             {
                 return iced::widget::operation::focus(
                     cagents_ui_kit::settings_widgets::search_id(),
@@ -697,8 +704,9 @@ impl Application for Editor {
                     {
                         tab.pending_file = None;
                         tab.clear_pending_view();
-                        return Task::none();
+                        return self.apply_carried_text(id);
                     }
+                    let mut failed = false;
                     match result {
                         Ok(resolved) => {
                             pending.canonical = Some(resolved.canonical);
@@ -711,9 +719,14 @@ impl Application for Editor {
                                 self.history.discard(direction);
                             }
                             self.push_notice(error);
+                            failed = true;
                         }
                     }
-                    self.resume_pending_files()
+                    if failed {
+                        Task::batch([self.apply_carried_text(id), self.resume_pending_files()])
+                    } else {
+                        self.resume_pending_files()
+                    }
                 }
                 Message::Navigate(direction) => {
                     self.clear_pending_sidebar_focus();
@@ -1065,6 +1078,9 @@ impl Application for Editor {
                         self.push_notice(format!("{reason}."));
                         return Task::none();
                     }
+                    if let RepositoryAction::ResolveConflict { shown, keep, .. } = &action {
+                        return self.resolve_conflict(id, shown, *keep);
+                    }
                     if let RepositoryAction::RefreshFiles { .. } = action {
                         return self.refresh(id);
                     }
@@ -1165,7 +1181,6 @@ impl Application for Editor {
                         | RepositoryAction::FileLoadedAt { identity, .. } => Some(identity.clone()),
                         _ => None,
                     };
-                    let file_loaded = loaded_file_identity.is_some();
                     let background_loaded =
                         matches!(action, RepositoryAction::DocumentReloaded { .. });
                     let focus_loaded = matches!(
@@ -1179,6 +1194,7 @@ impl Application for Editor {
                         action,
                         RepositoryAction::SaveFinished { .. }
                             | RepositoryAction::RetainedSaveFinished { .. }
+                            | RepositoryAction::WorkspaceEditWritten { .. }
                     );
                     let back_to_files = matches!(action, RepositoryAction::BackToFiles { .. });
                     let previous = self
@@ -1200,7 +1216,16 @@ impl Application for Editor {
                     let accepted_selected = loaded_file_identity
                         .as_ref()
                         .is_none_or(|identity| tab.runtime.accepts_selected(identity));
+                    let accepted_document_read = match &action {
+                        RepositoryAction::FileLoaded { identity, .. }
+                        | RepositoryAction::FileLoadedAt { identity, .. }
+                        | RepositoryAction::DocumentReloaded { identity, .. } => {
+                            tab.runtime.accepts_selected(identity)
+                        }
+                        _ => false,
+                    };
                     let restoring_reload = tab.runtime.retains_reload_buffer();
+                    let measures = action.measures_comments();
                     let suppress_focus = accepted_selected
                         && loaded_file_identity.as_ref().is_some_and(|identity| {
                             if tab.suppress_editor_focus.as_deref() == Some(identity.path.as_path())
@@ -1239,10 +1264,14 @@ impl Application for Editor {
                         && !tab.runtime.file_list_loading();
                     let read = tab
                         .review
-                        .changes_read(&tab.runtime)
+                        .changes_read(id, &tab.runtime)
                         .map(move |action| Message::PullRequestReview(id, action))
                         .map(cosmic::Action::App);
-                    let mut tasks = vec![task, read];
+                    let mut tasks = if measures {
+                        vec![task.chain(read)]
+                    } else {
+                        vec![task, read]
+                    };
                     if focus_loaded {
                         tasks.push(tab.apply_pending_view(id));
                     }
@@ -1270,7 +1299,8 @@ impl Application for Editor {
                         model.set_file_search(search);
                         tab.sidebar.source_control = Some(model);
                     }
-                    if back_to_files && tab.runtime.selected_path().is_none() {
+                    let left_file = back_to_files && tab.runtime.selected_path().is_none();
+                    if left_file {
                         tab.show_folder();
                         tab.suppress_editor_focus = None;
                     }
@@ -1325,7 +1355,7 @@ impl Application for Editor {
                         }
                         tasks.push(self.save_settings(false));
                     }
-                    if file_loaded {
+                    if accepted_document_read || left_file {
                         tasks.push(self.apply_carried_text(id));
                     }
                     if accepted_file_list
@@ -1825,6 +1855,32 @@ impl Application for Editor {
                             FileCommand::Rename | FileCommand::CopyFile | FileCommand::Delete => {
                                 self.begin_file_command(id, path.as_path(), command)
                             }
+                            FileCommand::AddToGitignore => self.git_command_reporting(
+                                id,
+                                MutationKind::AddToGitignore,
+                                move |service, root| {
+                                    cagents_source_control::add_to_gitignore(
+                                        service,
+                                        root,
+                                        path,
+                                        None,
+                                        &CancellationToken::default(),
+                                    )
+                                },
+                                // The rule can be in place and the file still
+                                // listed, which the report has words for.
+                                move |result| {
+                                    let report = sidebar::mutation_report(
+                                        sidebar::MutationOperation::AddToGitignore,
+                                        result,
+                                    );
+                                    let result = match report {
+                                        None => Ok(MutationOutcome::Applied { paths: Vec::new() }),
+                                        Some(report) => Err(report.into_single_text(None)),
+                                    };
+                                    Message::Mutation(id, result)
+                                },
+                            ),
                         },
                         SidebarAction::NewEntry {
                             parent, directory, ..
@@ -2196,8 +2252,7 @@ impl Application for Editor {
                 message @ (Message::QuickOpen
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
-                | Message::QuickOpenNext
-                | Message::QuickOpenPrevious
+                | Message::QuickOpenStep(_)
                 | Message::QuickOpenActivate
                 | Message::QuickOpenPick(_)
                 | Message::QuickOpenListed { .. }
@@ -2300,10 +2355,22 @@ impl Application for Editor {
                     self.set_ui_scale(scale);
                     Task::batch([self.save_settings(false), self.appearance()])
                 }
-                Message::ImageEncoded(copy, _) if copy != self.clipboard_copy => Task::none(),
-                Message::ImageEncoded(_, Ok(png)) => {
-                    self.set_notice(NoticeSource::ImageCopy, Some("Copied image".into()));
-                    iced::clipboard::write_data(png).map(cosmic::Action::App)
+                Message::ImageEncoded(copy, _) | Message::ImageWritten(copy, _)
+                    if copy != self.clipboard_copy =>
+                {
+                    Task::none()
+                }
+                Message::ImageEncoded(copy, Ok(png)) => {
+                    iced::runtime::clipboard::write_data_if_result(png, || true)
+                        .map(move |result| cosmic::Action::App(Message::ImageWritten(copy, result)))
+                }
+                Message::ImageWritten(_, result) => {
+                    let notice = match result {
+                        Ok(()) => "Copied image".into(),
+                        Err(error) => cagents_ui_kit::image_clipboard::not_copied("image", error),
+                    };
+                    self.set_notice(NoticeSource::ImageCopy, Some(notice));
+                    Task::none()
                 }
                 Message::ImageEncoded(_, Err(error)) => {
                     self.set_notice(
@@ -2747,13 +2814,20 @@ impl Application for Editor {
                 .into();
             // Let the shared toolbar own its height: its Find/replace strip
             // is a complete row below the file and shell action groups.
-            if let Some(toolbar) = repository_widget::selected_file_toolbar_mapped_with(
+            if let Some(toolbar) = repository_widget::selected_file_chrome_mapped_with(
                 tab.id,
                 &tab.runtime,
                 Some(trailing),
                 &self.shortcuts.chords(),
                 self.shortcuts.tab_focus(self.tab_moves_focus),
-                [false, true].map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
+                tab.runtime
+                    .shows_diff()
+                    .then(|| repository_widget::DiffReview {
+                        stepper: None,
+                        action: None,
+                        files: [false, true]
+                            .map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
+                    }),
                 Message::Repository,
             ) {
                 editor.push(toolbar);

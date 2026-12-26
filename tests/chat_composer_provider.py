@@ -372,6 +372,29 @@ esac
         self.assertEqual(lines[1], b"\0" * 64)
         self.assertEqual(json.loads(lines[2])["parentUuid"], "prompt-0")
 
+    def test_a_transcript_ending_in_a_title_goes_on_from_its_last_message(self):
+        session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        mangled = "".join(c if c.isalnum() else "-" for c in str(self.project.resolve()))
+        history = self.config / "projects" / mangled / f"{session}.jsonl"
+        history.parent.mkdir(parents=True)
+        history.write_text(json.dumps({**prompt(0), "sessionId": session, "parentUuid": None}) + "\n"
+                           + json.dumps({"type": "custom-title", "customTitle": "Check"}) + "\n")
+        result, _, _ = self.run_provider("--resume", session)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(history.read_text().splitlines()[2])["parentUuid"], "prompt-0")
+
+    def test_a_transcript_that_cannot_be_read_is_refused_and_left_alone(self):
+        session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        mangled = "".join(c if c.isalnum() else "-" for c in str(self.project.resolve()))
+        history = self.config / "projects" / mangled / f"{session}.jsonl"
+        history.parent.mkdir(parents=True)
+        # Claude Code writes an origin as an object.
+        saved = json.dumps({**prompt(0), "origin": "human"}) + "\n"
+        history.write_text(saved)
+        result, _, _ = self.run_provider("--resume", session)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(history.read_text(), saved)
+
     def test_compact_starts_a_new_chain_that_a_resumed_provider_goes_on_from(self):
         session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
         compact = {"type": "user", "uuid": "compact", "origin": {"kind": "human"},
@@ -461,6 +484,20 @@ esac
         calls = [block["name"] for frame in output if frame.get("type") == "assistant"
                  for block in frame["message"]["content"] if block.get("type") == "tool_use"]
         self.assertEqual(calls, ["Write", "ExitPlanMode"])
+
+    def test_bypass_is_refused_unless_the_session_was_launched_in_it(self):
+        frame = {"type": "control_request", "request_id": "mode",
+                 "request": {"subtype": "set_permission_mode", "mode": "bypassPermissions"}}
+        for arguments, expected in [
+            (("--permission-mode", "default"), "error"),
+            (("--permission-mode", "bypassPermissions"), "success"),
+            (("--permission-mode", "default", "--permission-mode", "bypassPermissions"), "success"),
+        ]:
+            with self.subTest(arguments=arguments):
+                result, output, _ = self.run_provider(*arguments, frames=(frame,))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                answers = [f["response"] for f in output if f.get("type") == "control_response"]
+                self.assertEqual([a["subtype"] for a in answers], [expected])
 
     def test_a_denied_tool_call_is_reported_blocked_and_fails_with_its_reason(self):
         (self.config / "fixture-tools.jsonl").write_text(
@@ -555,6 +592,29 @@ esac
             [(frame.get("subtype"), frame.get("task_id"), frame.get("patch")) for frame in after],
             [("task_updated", "fixture-task-toolu_reviewer_1", {"status": "killed"})])
 
+    def test_a_stopped_command_leaves_the_list_of_what_runs_after_its_set_time(self):
+        (self.config / "fixture-stop-task-seconds").write_text("0.5\n")
+        tasks = [{"task_id": name, "task_type": "local_bash", "description": name}
+                 for name in ("serve", "follow")]
+        self.frames(*({"type": "system", "subtype": "task_started", "uuid": f"{task['task_id']}-@TURN@",
+                       "tool_use_id": f"call-{task['task_id']}", **task} for task in tasks),
+                    {"type": "system", "subtype": "background_tasks_changed",
+                     "uuid": "level-@TURN@", "tasks": tasks},
+                    {"type": "result", "uuid": "result-@TURN@", "subtype": "success",
+                     "is_error": False},
+                    {"_end": True})
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.result()
+        asked = time.monotonic()
+        peer.send(control("stop_task", "stop-1", task_id="serve"))
+        self.assertEqual(peer.response("stop-1")["response"]["subtype"], "success")
+        peer.until(lambda frame: frame.get("subtype") == "task_updated")
+        self.assertGreaterEqual(time.monotonic() - asked, 0.5)
+        level = peer.until(lambda frame: frame.get("subtype") == "background_tasks_changed")
+        self.assertEqual([task["task_id"] for task in level["tasks"]], ["follow"])
+        peer.finish()
+
     def test_a_stop_for_a_working_scene_agent_still_reports_it_stopped(self):
         (self.config / "fixture-subagents").touch()
         stop = {"type": "control_request", "request_id": "stop-1",
@@ -603,6 +663,22 @@ esac
         self.assertEqual(len(results), 2)
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["queued-a", "queued-b"])
+
+    def test_a_held_turn_ends_once_its_file_is_removed(self):
+        (self.config / "fixture-first-turn-seconds").write_text("0\n")
+        hold = self.config / "fixture-hold-turn"
+        hold.touch()
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("subtype") == "init")
+        # Its time is up, and it still answers what comes during it.
+        for request in ("first", "second"):
+            peer.send(control("get_context_usage", request))
+            peer.response(request)
+        self.assertFalse(any(frame.get("type") == "result" for frame in peer.frames))
+        hold.unlink()
+        self.assertFalse(peer.result()["is_error"])
+        peer.finish()
 
     def test_every_turn_takes_its_set_time_and_the_turn_log_names_its_process_and_prompts(self):
         (self.config / "fixture-turn-seconds").write_text("1\n")
@@ -669,6 +745,138 @@ esac
         self.assertEqual(len([frame for frame in output if frame.get("type") == "result"]), 2)
         self.assertEqual([frame["uuid"] for frame in output if frame.get("isReplay")],
                          ["steer-a", "later-a"])
+
+    def test_fixture_steer_hook_runs_for_each_next_message_and_preserves_wire_stream(self):
+        interpreter = os.path.realpath(sys.executable)
+        (self.config / "fixture-first-turn-seconds").write_text("0\n")
+        work_hook = self.config / "fixture-work"
+        work_hook.write_text(
+            f"#!{interpreter}\n"
+            "import json, sys\n"
+            "step = int(sys.argv[3])\n"
+            "if step == 1:\n"
+            '    print(json.dumps({"type": "assistant", "uuid": "step-1", "message": {"id": "step-1", "role": "assistant", "content": [{"type": "text", "text": "step-1"}]}}))\n'
+            '    print(json.dumps({"_await": "step1"}))\n'
+            "elif step == 2:\n"
+            '    print(json.dumps({"type": "assistant", "uuid": "step-2", "message": {"id": "step-2", "role": "assistant", "content": [{"type": "text", "text": "step-2"}]}}))\n'
+            '    print(json.dumps({"_await": "step2"}))\n'
+            "elif step == 3:\n"
+            '    print(json.dumps({"type": "assistant", "uuid": "step-3", "message": {"id": "step-3", "role": "assistant", "content": [{"type": "text", "text": "step-3"}]}}))\n'
+        )
+        work_hook.chmod(0o755)
+
+        steer_log = self.root / "steer-log.jsonl"
+        steer_hook = self.config / "fixture-steer"
+        steer_hook.write_text(
+            f"#!{interpreter}\n"
+            "import json, os, sys\n"
+            "try:\n"
+            "    os.fstat(3)\n"
+            "    fd3_open = True\n"
+            "except OSError:\n"
+            "    fd3_open = False\n"
+            f"with open({str(steer_log)!r}, 'a', encoding='utf-8') as out:\n"
+            "    out.write(json.dumps({\n"
+            "        'history': sys.argv[1],\n"
+            "        'turn': sys.argv[2],\n"
+            "        'mode': os.environ.get('FIXTURE_MODE'),\n"
+            "        'prompt': sys.stdin.read(),\n"
+            "        'fd3_open': fd3_open,\n"
+            "    }) + '\\n')\n"
+            "print('non-json stdout noise from fixture-steer')\n"
+        )
+        steer_hook.chmod(0o755)
+
+        steer1 = {"type": "user", "uuid": "steer-1", "priority": "next",
+                  "message": {"role": "user", "content": "First steer text"}}
+        later1 = {"type": "user", "uuid": "later-1", "priority": "later",
+                  "message": {"role": "user", "content": "Later queued text"}}
+        steer2 = {"type": "user", "uuid": "steer-2", "priority": "next",
+                  "message": {"role": "user", "content": [
+                      {"type": "text", "text": "Second "},
+                      {"type": "text", "text": "steer"},
+                  ]}}
+
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("uuid") == "step-1")
+        peer.send(steer1, later1)
+        peer.until(lambda frame: frame.get("type") == "command_lifecycle"
+                   and frame.get("command_uuid") == "later-1"
+                   and frame.get("state") == "queued")
+        (self.config / "fixture-release.step1").touch()
+
+        peer.until(lambda frame: frame.get("uuid") == "step-2")
+        peer.send(steer2)
+        peer.until(lambda frame: frame.get("type") == "command_lifecycle"
+                   and frame.get("command_uuid") == "steer-2"
+                   and frame.get("state") == "queued")
+        (self.config / "fixture-release.step2").touch()
+
+        peer.result()
+        peer.result()
+        output = peer.finish()
+
+        logged = [json.loads(line) for line in steer_log.read_text().splitlines() if line.strip()]
+        self.assertEqual([row["prompt"] for row in logged], ["First steer text", "Second steer"])
+        self.assertEqual([row["turn"] for row in logged], ["1", "1"])
+        self.assertEqual([row["mode"] for row in logged], ["default", "default"])
+        self.assertEqual([row["fd3_open"] for row in logged], [False, False])
+        self.assertTrue(all(row["history"].endswith(".jsonl") for row in logged))
+
+        steered_ids = [frame["uuid"] for frame in output
+                       if frame.get("uuid", "").startswith("fixture-steered-")]
+        self.assertEqual(steered_ids, ["fixture-steered-1-1", "fixture-steered-1-1-2"])
+
+        for steer_uuid, reply_uuid in (("steer-1", "fixture-steered-1-1"),
+                                       ("steer-2", "fixture-steered-1-1-2")):
+            replay_at = next(i for i, f in enumerate(output)
+                             if f.get("uuid") == steer_uuid and f.get("isReplay"))
+            started_at = next(i for i, f in enumerate(output)
+                              if f.get("type") == "command_lifecycle"
+                              and f.get("command_uuid") == steer_uuid
+                              and f.get("state") == "started")
+            reply_at = next(i for i, f in enumerate(output) if f.get("uuid") == reply_uuid)
+            completed_at = next(i for i, f in enumerate(output)
+                                if f.get("type") == "command_lifecycle"
+                                and f.get("command_uuid") == steer_uuid
+                                and f.get("state") == "completed")
+            self.assertLess(replay_at, started_at)
+            self.assertLess(started_at, reply_at)
+            self.assertLess(reply_at, completed_at)
+
+        history_path = next((self.config / "projects").glob("*/*.jsonl"))
+        history_uuids = [json.loads(line)["uuid"] for line in history_path.read_text().splitlines()]
+        self.assertEqual(len(history_uuids), len(set(history_uuids)))
+        self.assertIn("fixture-steered-1-1", history_uuids)
+        self.assertIn("fixture-steered-1-1-2", history_uuids)
+
+        # A failing fixture-steer hook exits 2 and reports the failure on stderr.
+        work_hook.unlink()
+        (self.config / "fixture-first-turn-seconds").unlink()
+        for rel in ("fixture-release.step1", "fixture-release.step2"):
+            (self.config / rel).unlink()
+        self.frames(
+            {"_await": "fail_steer"},
+            {"type": "assistant", "uuid": "after-fail", "message": {
+                "id": "after-fail", "role": "assistant",
+                "content": [{"type": "text", "text": "unreachable"}]}},
+        )
+        steer_hook.write_text("#!/bin/sh\nprintf '%s\\n' 'steer hook failed' >&2\nexit 17\n")
+        steer_hook.chmod(0o755)
+
+        fail_peer = self.start_peer()
+        fail_peer.send(prompt(10))
+        fail_peer.until(lambda frame: frame.get("subtype") == "init")
+        fail_peer.send(dict(prompt(11), uuid="steer-fail", priority="next"))
+        fail_peer.until(lambda frame: frame.get("type") == "command_lifecycle"
+                        and frame.get("command_uuid") == "steer-fail"
+                        and frame.get("state") == "queued")
+        (self.config / "fixture-release.fail_steer").touch()
+        self.assertEqual(fail_peer.process.wait(timeout=HANG_GUARD), 2)
+        stderr_text = fail_peer.process.stderr.read().decode()
+        self.assertIn(f"fixture: {self.config.resolve() / 'fixture-steer'} failed", stderr_text)
+        self.assertIn("steer hook failed", stderr_text)
 
     def test_a_stop_can_take_a_steer_into_its_turn_and_answer_after_its_record(self):
         (self.config / "fixture-stop-takes-steers").touch()
@@ -912,6 +1120,26 @@ esac
         _, answer, after = self.send_now("nothing_waiting")
         self.assertEqual(answer["send_now"], "nothing_waiting")
         self.assertFalse(any(frame.get("type") == "result" for frame in after), after)
+
+    def test_a_lost_send_now_goes_idle_without_the_queue_and_refuses_to_give_it_back(self):
+        (self.config / "fixture-send-now").write_text("lost\n0\n")
+        peer = self.start_peer()
+        peer.send(prompt(1), dict(prompt(2), uuid="queued-a"),
+                  control("interrupt", "now-1", send_now=True, message_uuid="queued-a"))
+        self.assertEqual(peer.response("now-1")["response"]["response"],
+                         {"still_queued": ["queued-a"], "send_now": "delivering"})
+        self.assertEqual(peer.result()["terminal_reason"], "aborted_streaming")
+        peer.until(lambda frame: frame.get("subtype") == "session_state_changed")
+        peer.send(control("cancel_async_message", "back-1", message_uuid="queued-a"))
+        self.assertEqual(peer.response("back-1")["response"]["error"], "Message not found in queue")
+        self.assertFalse(any(frame.get("isReplay") for frame in peer.frames), peer.frames)
+        # One queued since is still there, so it comes back; the lost one never does.
+        peer.send(prompt(3), dict(prompt(4), uuid="queued-b"),
+                  control("cancel_async_message", "back-2", message_uuid="queued-b"),
+                  control("cancel_async_message", "back-3", message_uuid="queued-a"))
+        self.assertEqual(peer.response("back-2")["response"]["subtype"], "success")
+        self.assertEqual(peer.response("back-3")["response"]["error"], "Message not found in queue")
+        peer.finish()
 
     def test_a_send_now_answer_that_is_not_one_is_refused(self):
         (self.config / "fixture-send-now").write_text("soon\n")

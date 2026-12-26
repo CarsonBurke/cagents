@@ -50,6 +50,8 @@ pub(super) fn close_retained(
     crate::host::chat::close_retained_from_pane(host, &session).map_err(|message| {
         ProtocolError::new(ProtocolErrorCode::TerminalUnavailable, message, true)
     })?;
+    // Only a person's close asks this of a conversation that isn't running.
+    crate::host::agent_execution::continuation::closed_for_good(host, session.id);
     Ok((ServerResponse::Accepted, Vec::new(), false))
 }
 

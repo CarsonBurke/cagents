@@ -20,6 +20,7 @@ fn entry(item: ItemRef, state: State) -> Entry {
         firing: runs.then(Uuid::new_v4),
         agent: runs.then(AgentId::new),
         note: None,
+        queued_by: None,
     }
 }
 

@@ -917,6 +917,52 @@ fn a_branch_used_again_belongs_to_who_works_on_it_now() {
     assert_eq!(daemon.makers(), [now]);
 }
 
+#[test]
+fn reused_branch_matches_head_repository_case_insensitively() {
+    let mut daemon = Daemon::new();
+    list(
+        &daemon.work,
+        &daemon.repository(),
+        vec![
+            pull_request(
+                8,
+                "Owner",
+                "patch-1",
+                json!({
+                    "state": "OPEN",
+                    "headRepository": {"name": "Repo"},
+                }),
+            ),
+            pull_request(
+                3,
+                "owner",
+                "patch-1",
+                json!({"state": "MERGED", "mergedAt": stamp(10)}),
+            ),
+        ],
+    );
+    let here = daemon.root.join("app");
+    let earlier = daemon.open(Provider::Claude, FIRST);
+    append(
+        &daemon.claude(FIRST),
+        &ran(9, &here, "git push fork", &sent("owner", "patch-1")),
+    );
+    daemon.turn(earlier);
+    assert_eq!(daemon.holder_of("patch-1"), None);
+
+    let now = daemon.open(Provider::Claude, SECOND);
+    let mixed = sent("Owner", "patch-1").replace("/repo.git", "/Repo.git");
+    append(
+        &daemon.claude(SECOND),
+        &ran(11, &here, "git push fork", &mixed),
+    );
+    daemon.turn(now);
+    assert_eq!(
+        daemon.holder_of("patch-1").map(|holder| holder.session),
+        Some(now)
+    );
+}
+
 /// GitHub can't always reopen a pull request, so another is opened from the
 /// branch, with the commits it had.
 #[test]

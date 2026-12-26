@@ -1,5 +1,5 @@
 //! Non-secret account and caller usage reported by the selected daemon.
-use super::{AccountId, Credits, Identity, UsageSnapshot, UsageWindow};
+use super::{AccountId, Credits, Identity, UsageSnapshot, UsageStatus, UsageWindow, Verdict};
 use crate::{agent::Provider, model::TerminalId};
 use serde::{Deserialize, Serialize};
 
@@ -220,7 +220,8 @@ pub struct AccountInfo {
 pub struct RemainingWindow {
     pub window: UsageWindow,
     pub remaining_fraction: f32,
-    /// A reset which passed makes old occupancy unsuitable for planning.
+    /// A reset which passed since the reading makes its occupancy unsuitable
+    /// for planning.
     pub reset_elapsed: bool,
 }
 
@@ -233,27 +234,65 @@ impl RemainingWindow {
             .iter()
             .map(|window| Self {
                 remaining_fraction: window.left(),
-                reset_elapsed: window
-                    .resets_at
-                    .is_some_and(|at| at >= 0 && (at as u64).saturating_mul(1000) <= now),
+                reset_elapsed: usage.window_has_reset(window, now),
                 window: window.clone(),
             })
             .collect()
     }
 
-    /// The window that limits an account most: the one the provider named
-    /// binding, or else the one with the least left. A window whose reset
-    /// has passed is no longer read as limiting.
-    pub fn tightest(remaining: &[Self]) -> Option<&Self> {
-        let current = || remaining.iter().filter(|window| !window.reset_elapsed);
-        current().find(|window| window.window.binding).or_else(|| {
-            current().min_by(|a, b| a.remaining_fraction.total_cmp(&b.remaining_fraction))
-        })
+    /// How an account last read as `verdict` stands, given which of its
+    /// windows have reset since: see [`UsageSnapshot::summary_status`].
+    pub fn standing(remaining: &[Self], verdict: Verdict) -> UsageStatus {
+        super::standing(verdict, Self::with_resets(remaining))
     }
 
-    /// Whether a reading this old, with these windows, is too stale to plan on.
-    pub fn stale(age_ms: Option<u64>, remaining: &[Self]) -> bool {
-        age_ms.is_none_or(|age| age >= super::schedule::DISPLAY_STALE_AFTER)
+    /// The window that limits the account most (used when choosing an account
+    /// for new work): while limited, the spent window it waits for; otherwise
+    /// the fullest non-reset account-level window.
+    ///
+    /// None where no window says how the account stands: every one has reset
+    /// since it was read, or the account was refused with some left.
+    pub fn tightest(remaining: &[Self], verdict: Option<Verdict>) -> Option<&Self> {
+        let windows = Self::with_resets(remaining);
+        let out = verdict
+            .is_some_and(|verdict| Self::standing(remaining, verdict) == UsageStatus::Limited);
+        let shown = if out {
+            super::holding(windows)
+        } else {
+            super::tightest_lead(windows)
+        }?;
+        remaining
+            .iter()
+            .find(|window| std::ptr::eq(&window.window, shown))
+    }
+
+    /// The summary of `remaining` under `focus` (lead window, shorter limit,
+    /// refill, waiting window, attention); see [`super::UsageSummary`].
+    pub fn summary(
+        remaining: &[Self],
+        verdict: Option<Verdict>,
+        focus: super::AllowanceFocus,
+    ) -> super::UsageSummary<'_> {
+        super::summarize(verdict, Self::with_resets(remaining), focus)
+    }
+
+    fn with_resets(remaining: &[Self]) -> impl Iterator<Item = (&UsageWindow, bool)> + Clone {
+        remaining
+            .iter()
+            .map(|window| (&window.window, window.reset_elapsed))
+    }
+
+    /// Whether every window that could say what an account has left has reset
+    /// since `remaining` was read.
+    pub fn refilled(remaining: &[Self]) -> bool {
+        Self::summary(remaining, None, super::AllowanceFocus::Main).refilled
+    }
+
+    /// Whether `usage`, whose windows are `remaining` at `now`, is too stale
+    /// to plan on. Its age is that of the figures a summary leads with.
+    pub fn stale(usage: &UsageSnapshot, remaining: &[Self], now: u64) -> bool {
+        now.checked_sub(usage.summary_observed_at(now))
+            .is_none_or(|age| age >= super::schedule::DISPLAY_STALE_AFTER)
             || remaining.iter().any(|window| window.reset_elapsed)
     }
 }
@@ -276,7 +315,26 @@ impl AccountInfo {
 
     /// See [`RemainingWindow::tightest`].
     pub fn tightest(&self) -> Option<&RemainingWindow> {
-        RemainingWindow::tightest(&self.remaining)
+        RemainingWindow::tightest(&self.remaining, self.verdict())
+    }
+
+    /// See [`RemainingWindow::summary`].
+    pub fn summary(&self) -> super::UsageSummary<'_> {
+        RemainingWindow::summary(&self.remaining, self.verdict(), super::AllowanceFocus::Main)
+    }
+
+    /// See [`RemainingWindow::standing`]. None without a reading.
+    pub fn standing(&self) -> Option<UsageStatus> {
+        self.verdict()
+            .map(|verdict| RemainingWindow::standing(&self.remaining, verdict))
+    }
+
+    fn verdict(&self) -> Option<Verdict> {
+        self.usage.as_ref().map(|usage| Verdict {
+            status: usage.status,
+            ordinary_usage_allowed: usage.ordinary_usage_allowed,
+            observed_at: Some(usage.observed_at),
+        })
     }
 
     pub fn set_usage(&mut self, mut usage: UsageSnapshot, now: u64) {
@@ -293,7 +351,7 @@ impl AccountInfo {
         }
         self.age_ms = now.checked_sub(usage.observed_at);
         self.remaining = RemainingWindow::of(&usage, now);
-        self.stale = RemainingWindow::stale(self.age_ms, &self.remaining);
+        self.stale = RemainingWindow::stale(&usage, &self.remaining, now);
         self.credits_remaining_fraction = usage
             .credits
             .as_ref()
@@ -325,6 +383,7 @@ fn remaining_credit(credits: &Credits) -> Option<super::Money> {
 #[cfg(all(test, not(any(feature = "host", feature = "ui"))))]
 mod tests {
     use super::*;
+    use crate::account::WindowKind;
     #[test]
     fn caller_context_distinguishes_limit_only_from_occupancy_and_saturates() {
         let id = TerminalId::new();
@@ -425,6 +484,185 @@ mod tests {
         info.set_usage(usage, 2000);
         assert_eq!(info.age_ms, None);
         assert!(info.stale);
+    }
+
+    fn remaining(kind: WindowKind, used: f32, resets_at: i64, reset: bool) -> RemainingWindow {
+        RemainingWindow {
+            window: UsageWindow {
+                key: String::new(),
+                kind,
+                label: String::new(),
+                used,
+                resets_at: Some(resets_at),
+                span_secs: None,
+                binding: kind == WindowKind::Scoped,
+            },
+            remaining_fraction: 1.0 - used,
+            reset_elapsed: reset,
+        }
+    }
+
+    #[test]
+    fn tightest_keeps_least_left_while_lead_prefers_the_main_week() {
+        let tightest = |windows: &[RemainingWindow], status, allowed| {
+            let verdict = Verdict {
+                status,
+                ordinary_usage_allowed: allowed,
+                observed_at: Some(5_000),
+            };
+            RemainingWindow::tightest(windows, Some(verdict))
+                .map(|window| (window.window.kind, window.window.resets_at))
+        };
+        let lead = |windows: &[RemainingWindow], status, allowed| {
+            let verdict = Verdict {
+                status,
+                ordinary_usage_allowed: allowed,
+                observed_at: Some(5_000),
+            };
+            let summary = RemainingWindow::summary(
+                windows,
+                Some(verdict),
+                crate::account::AllowanceFocus::Main,
+            );
+            (!summary.limited_beyond)
+                .then_some(summary.lead)
+                .flatten()
+                .map(|window| (window.kind, window.resets_at))
+        };
+        let session = |used, reset| remaining(WindowKind::Session, used, 10, reset);
+        let weekly = |used| remaining(WindowKind::Weekly, used, 20, false);
+        let model = |used| remaining(WindowKind::Scoped, used, 30, false);
+        // A model's own allowance leaves the account working, even where the
+        // provider marks it.
+        let windows = [session(0.95, false), weekly(0.2), model(1.0)];
+        // Routing's tightest still picks the fullest account-wide window.
+        assert_eq!(
+            tightest(&windows, UsageStatus::Warning, None),
+            Some((WindowKind::Session, Some(10)))
+        );
+        // Summaries lead with the week, and name the shorter window beside it.
+        assert_eq!(
+            lead(&windows, UsageStatus::Warning, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        let summary =
+            RemainingWindow::summary(&windows, None, crate::account::AllowanceFocus::Main);
+        assert_eq!(summary.lead.unwrap().kind, WindowKind::Weekly);
+        assert_eq!(summary.shorter.unwrap().0.kind, WindowKind::Session);
+        assert_eq!(
+            summary.shorter.unwrap().1,
+            crate::account::ShorterState::Critical
+        );
+        assert_eq!(
+            tightest(&windows[2..], UsageStatus::Warning, None),
+            Some((WindowKind::Scoped, Some(30)))
+        );
+        assert_eq!(
+            lead(&windows[2..], UsageStatus::Warning, None),
+            Some((WindowKind::Scoped, Some(30)))
+        );
+        // Refused with some left, no window says how it stands.
+        assert_eq!(tightest(&windows, UsageStatus::Limited, None), None);
+        assert_eq!(tightest(&windows, UsageStatus::Limited, Some(false)), None);
+        assert_eq!(lead(&windows, UsageStatus::Limited, None), None);
+        assert_eq!(lead(&windows, UsageStatus::Limited, Some(false)), None);
+        assert!(!RemainingWindow::refilled(&windows));
+        // An account that is out waits for the last window it used up.
+        let spent = [session(1.0, false), weekly(1.0)];
+        assert_eq!(
+            tightest(&spent, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        assert_eq!(
+            lead(&spent, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        // Session spent with plenty of week left: tightest waits for session,
+        // lead still shows the week.
+        let session_out = [session(1.0, false), weekly(0.4)];
+        assert_eq!(
+            tightest(&session_out, UsageStatus::Limited, None),
+            Some((WindowKind::Session, Some(10)))
+        );
+        assert_eq!(
+            lead(&session_out, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        // One window refilled leaves the other to speak.
+        let refilled = [session(1.0, true), weekly(0.3), model(1.0)];
+        assert_eq!(
+            tightest(&refilled, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        assert_eq!(
+            lead(&refilled, UsageStatus::Limited, None),
+            Some((WindowKind::Weekly, Some(20)))
+        );
+        let refilled = [session(1.0, true), model(0.5)];
+        assert_eq!(tightest(&refilled, UsageStatus::Limited, None), None);
+        assert_eq!(lead(&refilled, UsageStatus::Limited, None), None);
+        assert!(RemainingWindow::refilled(&refilled));
+        assert!(!RemainingWindow::refilled(&[]));
+    }
+
+    /// A reading newer than a window's reset still holds, so a refusal that
+    /// came without figures isn't taken for a refilled account.
+    #[test]
+    fn a_window_has_reset_only_since_it_was_read() {
+        let mut usage = UsageSnapshot::state(UsageStatus::Limited, "", 20_000);
+        usage.windows = vec![
+            remaining(WindowKind::Session, 0.9, 10, false).window,
+            remaining(WindowKind::Weekly, 0.5, 90, false).window,
+        ];
+        let verdict = usage.verdict();
+        let windows = RemainingWindow::of(&usage, 30_000);
+        assert!(windows.iter().all(|window| !window.reset_elapsed));
+        assert_eq!(
+            RemainingWindow::standing(&windows, verdict),
+            usage.summary_status(30_000)
+        );
+        assert_eq!(
+            RemainingWindow::standing(&windows, verdict),
+            UsageStatus::Limited
+        );
+        assert_eq!(RemainingWindow::tightest(&windows, Some(verdict)), None);
+        assert!(RemainingWindow::of(&usage, 90_000)[1].reset_elapsed);
+    }
+
+    #[test]
+    fn figures_a_running_chat_just_reported_are_not_stale() {
+        use crate::account::{LiveReport, codex, schedule::DISPLAY_STALE_AFTER};
+        use serde_json::json;
+
+        let read = 1_000;
+        let mut usage = codex::parse_rate_limits(
+            &json!({"ordinaryUsageAllowed": true, "rateLimits": {
+                "primary": {"usedPercent": 60, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 20, "windowDurationMins": 10_080},
+            }}),
+            read,
+        );
+        let now = read + DISPLAY_STALE_AFTER + 1;
+        let stale = |usage: &UsageSnapshot| {
+            RemainingWindow::stale(usage, &RemainingWindow::of(usage, now), now)
+        };
+        assert!(stale(&usage));
+        // Updating only the shorter window leaves the leading week's figure old.
+        let session_update = codex::parse_update(&json!({"rateLimits": {
+            "primary": {"usedPercent": 65, "windowDurationMins": 300},
+        }}))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(session_update).apply(&mut usage, now, now));
+        assert!(stale(&usage));
+        // Updating the weekly window that leads makes the summary current.
+        let weekly_update = codex::parse_update(&json!({"rateLimits": {
+            "secondary": {"usedPercent": 25, "windowDurationMins": 10_080},
+        }}))
+        .unwrap();
+        assert!(LiveReport::CodexLimits(weekly_update).apply(&mut usage, now, now));
+        // Routing still goes by the full reading's date.
+        assert_eq!(usage.observed_at, read);
+        assert!(!stale(&usage));
     }
 
     #[test]
@@ -541,6 +779,7 @@ mod tests {
             unused_limit_hold: None,
             restriction,
             claude_usage: None,
+            read_at: None,
         };
         let now = 1_800_000_000_i64;
         let starts = now + 86_400;

@@ -1,0 +1,640 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AutomationOpenPane"
+  },
+  "server": {
+    "Container": "cagents::workspace_model::views::Pane"
+  },
+  "containers": {
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::agent_execution::HostedSession": {
+      "Enum": [
+        [
+          "Chat",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::Session"
+            }
+          }
+        ],
+        [
+          "Terminal",
+          {
+            "Newtype": {
+              "Container": "cagents::model::TerminalSession"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::chat::NativeContinuity": {
+      "Enum": [
+        [
+          "ReconnectOnly",
+          "Unit"
+        ],
+        [
+          "Durable",
+          {
+            "Struct": [
+              [
+                "provider_version",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "RetainedClaudeActor",
+          {
+            "Struct": [
+              [
+                "protocol",
+                "U32"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::Session": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "launch",
+          {
+            "Container": "cagents::chat::launch::Launch"
+          }
+        ],
+        [
+          "proof",
+          {
+            "Option": {
+              "Container": "cagents::model::HostSessionProof"
+            }
+          }
+        ],
+        [
+          "terminal",
+          {
+            "Option": {
+              "Container": "cagents::model::TerminalSession"
+            }
+          }
+        ],
+        [
+          "owned_codex_listener",
+          {
+            "Option": {
+              "Container": "cagents::chat::continuity::OwnedCodexListener"
+            }
+          }
+        ],
+        [
+          "native_continuity",
+          {
+            "Container": "cagents::chat::NativeContinuity"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::continuity::OwnedCodexListener": {
+      "Struct": [
+        [
+          "socket",
+          "Str"
+        ],
+        [
+          "allocator",
+          {
+            "Container": "cagents::model::HostSessionProof"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::launch::Launch": {
+      "Struct": [
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "recipe",
+          {
+            "Container": "cagents::model::LaunchRecipe"
+          }
+        ],
+        [
+          "session_id",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "draft_model",
+          {
+            "Option": {
+              "Container": "cagents::model::ChatDraftModel"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::model::BrowserRestoreFidelity": {
+      "Enum": [
+        [
+          "exact_live",
+          "Unit"
+        ],
+        [
+          "history_and_scroll",
+          "Unit"
+        ],
+        [
+          "url_only",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::model::BrowserSession": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "current_url",
+          "Str"
+        ],
+        [
+          "history",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "history_index",
+          "U64"
+        ],
+        [
+          "scroll_x",
+          "F64"
+        ],
+        [
+          "scroll_y",
+          "F64"
+        ],
+        [
+          "fidelity",
+          {
+            "Container": "cagents::model::BrowserRestoreFidelity"
+          }
+        ]
+      ]
+    },
+    "cagents::model::ChatDraftModel": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "provider",
+          {
+            "Container": "cagents::agent::Provider"
+          }
+        ],
+        [
+          "model",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "reasoning",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::model::HostSessionProof": {
+      "Struct": [
+        [
+          "host_session_id",
+          "Str"
+        ],
+        [
+          "boot_id",
+          "Str"
+        ],
+        [
+          "host_incarnation",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::model::LaunchRecipe": {
+      "Struct": [
+        [
+          "program",
+          "Str"
+        ],
+        [
+          "arguments",
+          {
+            "Seq": "Str"
+          }
+        ],
+        [
+          "working_directory",
+          "Str"
+        ],
+        [
+          "environment",
+          {
+            "Map": [
+              "Str",
+              "Str"
+            ]
+          }
+        ],
+        [
+          "unset_environment",
+          {
+            "Seq": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::model::RuntimeError": {
+      "Struct": [
+        [
+          "code",
+          "Str"
+        ],
+        [
+          "message",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::model::TerminalContinuity": {
+      "Enum": [
+        [
+          "live",
+          {
+            "Struct": [
+              [
+                "host_session_id",
+                "Str"
+              ],
+              [
+                "boot_id",
+                "Str"
+              ],
+              [
+                "host_incarnation",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "detached_same_boot",
+          {
+            "Struct": [
+              [
+                "host_session_id",
+                "Str"
+              ],
+              [
+                "boot_id",
+                "Str"
+              ],
+              [
+                "host_incarnation",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "relaunch_available",
+          {
+            "Struct": [
+              [
+                "recipe",
+                {
+                  "Container": "cagents::model::LaunchRecipe"
+                }
+              ],
+              [
+                "last_exit",
+                {
+                  "Option": {
+                    "Container": "cagents::model::TerminalExit"
+                  }
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "exited",
+          {
+            "Struct": [
+              [
+                "last_exit",
+                {
+                  "Container": "cagents::model::TerminalExit"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "failed",
+          {
+            "Struct": [
+              [
+                "typed_error",
+                {
+                  "Container": "cagents::model::RuntimeError"
+                }
+              ],
+              [
+                "retryable",
+                "Bool"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::model::TerminalExit": {
+      "Struct": [
+        [
+          "code",
+          {
+            "Option": "I32"
+          }
+        ],
+        [
+          "signal",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "occurred_at_unix_ms",
+          "I64"
+        ]
+      ]
+    },
+    "cagents::model::TerminalSession": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "owned_codex_listener",
+          {
+            "Option": {
+              "Container": "cagents::chat::continuity::OwnedCodexListener"
+            }
+          }
+        ],
+        [
+          "recovery_origin",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "predecessor",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "launch",
+          {
+            "Container": "cagents::model::LaunchRecipe"
+          }
+        ],
+        [
+          "transcript_path",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "resume_hint",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "continuity",
+          {
+            "Container": "cagents::model::TerminalContinuity"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AutomationOpenPane": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent",
+          "Bytes"
+        ],
+        [
+          "source",
+          {
+            "Container": "cagents::agent_execution::HostedSession"
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::views::Pane": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "user_title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "agent_title",
+          "Nothing"
+        ],
+        [
+          "pending_terminal_start",
+          "Bool"
+        ],
+        [
+          "width_fraction",
+          "F32"
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::workspace_model::views::wire_kind::Kind"
+          }
+        ],
+        [
+          "scope",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::workspace_model::views::wire_kind::Kind": {
+      "Enum": [
+        [
+          "Terminal",
+          {
+            "Newtype": {
+              "Container": "cagents::model::TerminalSession"
+            }
+          }
+        ],
+        [
+          "Chat",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::Session"
+            }
+          }
+        ],
+        [
+          "Browser",
+          {
+            "Newtype": {
+              "Container": "cagents::model::BrowserSession"
+            }
+          }
+        ],
+        [
+          "PullRequests",
+          {
+            "Struct": [
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "selected_number",
+                {
+                  "Option": "U64"
+                }
+              ],
+              [
+                "file_panel_width",
+                {
+                  "Option": "U16"
+                }
+              ],
+              [
+                "file_panel_collapsed",
+                {
+                  "Option": "Bool"
+                }
+              ]
+            ]
+          }
+        ],
+        [
+          "Repository",
+          {
+            "Struct": [
+              [
+                "project",
+                "Bytes"
+              ],
+              [
+                "repository",
+                "Str"
+              ],
+              [
+                "worktree",
+                "Str"
+              ],
+              [
+                "selected_file",
+                {
+                  "Option": "Bytes"
+                }
+              ],
+              [
+                "reveal",
+                "Nothing"
+              ]
+            ]
+          }
+        ],
+        [
+          "Settings",
+          "Unit"
+        ],
+        [
+          "Accounts",
+          "Unit"
+        ],
+        [
+          "Automations",
+          "Unit"
+        ],
+        [
+          "Work",
+          "Unit"
+        ]
+      ]
+    }
+  }
+}

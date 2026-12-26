@@ -183,6 +183,54 @@ impl HostState {
         }
     }
 
+    fn protected_without_handoff_replacements(
+        &self,
+        id: TerminalId,
+        handle: &TerminalHandle,
+    ) -> bool {
+        // A failed startup, held original, or held agent still owns this
+        // recovery slot. Keep the record reachable until explicit Close or
+        // adoption settles that custody.
+        self.startup_custody.protects_terminal(&id)
+            || self.publication_pending.contains_key(&id)
+            || self.presentation.has_subscribers(id)
+            || self.handoff_terminals.contains_key(&id)
+            || self.chats.contains_key(&id)
+            || self.chats.values().any(|record| {
+                record
+                    .paired_terminal
+                    .as_ref()
+                    .is_some_and(|paired| paired.same_worker(handle))
+                    || record
+                        .session()
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|terminal| terminal.id == id)
+            })
+            || self.chat_handoffs.contains_key(&id)
+            || self.chat_spawning.contains_key(&id)
+            || self.chat_bindings.contains_key(&id)
+            || self.native_closing.contains_key(&id)
+            || self.native_actor_startups.contains_key(&id)
+            || super::super::chat::terminal_claim_pending(self, id)
+            || !self.native_adoption_failures.is_empty()
+    }
+
+    /// Whether in-memory daemon custody, holds, handoffs, or chat ownership
+    /// (including cross-ID paired terminals) still protects `id` (`handle`)
+    /// from automatic terminal retirement.
+    pub(in crate::host) fn terminal_retention_protected(
+        &self,
+        id: TerminalId,
+        handle: &TerminalHandle,
+    ) -> bool {
+        self.protected_without_handoff_replacements(id, handle)
+            || self
+                .chat_handoffs
+                .values()
+                .any(|receipt| receipt.replacement().id == id)
+    }
+
     fn retention_candidate(
         &self,
         id: TerminalId,
@@ -194,22 +242,11 @@ impl HostState {
             && self.upgrade.is_none()
             // A failed worker join or holder release can revoke completion.
             && record.handle.is_completed()
-            // A failed startup still owns its original recovery slot. Keep the
-            // record reachable until exact checked Close settles that custody.
-            && !self.startup_custody.contains(&id)
-            && !self.publication_pending.contains_key(&id)
             && !self.terminal_retirements.contains_key(&id)
-            && !self.presentation.has_subscribers(id)
-            && !self.chats.contains_key(&id)
-            && !self.chat_handoffs.contains_key(&id)
             // Return-to-terminal receipts are keyed by the original chat,
             // while their replacement has its own terminal identity.
             && !replacements.contains(&id)
-            && !self.chat_spawning.contains_key(&id)
-            && !self.chat_bindings.contains_key(&id)
-            && !self.native_closing.contains_key(&id)
-            && !self.native_actor_startups.contains_key(&id)
-            && self.native_adoption_failures.is_empty()
+            && !self.protected_without_handoff_replacements(id, &record.handle)
     }
 
     fn retention_candidates<'a>(
@@ -659,5 +696,156 @@ mod tests {
             assert!(host.ensure_retention_available(&[id]).is_ok());
         }
         let _ = handle.shutdown();
+    }
+
+    #[test]
+    fn retention_excludes_held_originals_held_agents_handoffs_and_cross_id_chats() {
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("retention-holds-test"),
+            boot_id: BootId::new("retention-holds-test"),
+            host_incarnation: HostIncarnation::new("retention-holds-test"),
+        });
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 0".into()],
+            working_directory: "/fixture".into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let session = TerminalSession {
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe: recipe.clone(),
+                last_exit: None,
+            },
+        };
+        let id = session.id;
+        let worker = crate::terminal::RenderStreamFixture::new(|_| {});
+        worker.complete();
+        state.register_client(1);
+        state.reserve_spawn(id).unwrap();
+        state
+            .finish_spawn(1, session.clone(), worker.handle.clone(), false)
+            .unwrap();
+        drop(state.unregister_client(1));
+        state.observe_completed_terminals(Instant::now());
+
+        let empty = BTreeSet::new();
+        let expected = BTreeSet::from([id]);
+        assert_eq!(observed_candidates(&state, &empty), expected);
+        assert!(!state.terminal_retention_protected(id, &worker.handle));
+
+        // 1. Individually held original (`held`, not `ids`) stays protected
+        // while `StartupCustody::contains` preserves its exact semantics.
+        state.hold_original(id, "source publication failed".into());
+        assert!(!state.startup_custody.contains(&id));
+        assert!(state.startup_custody.holds_original(&id));
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        assert!(state.startup_custody.remove(&id));
+        assert_eq!(observed_candidates(&state, &empty), expected);
+
+        let held_agent = |sources| HeldAgent {
+            agent: None,
+            title: None,
+            reason: "console reconnect failed".into(),
+            helper: crate::daemon::holder_registry::Process {
+                pid: i32::MAX - 1,
+                start: 1,
+            },
+            sources,
+            runs: None,
+        };
+        let chat_session = |chat_id, paired: Option<TerminalSession>| crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe: recipe.clone(),
+                session_id: Some("retention-cross-id".into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: paired.map(Box::new),
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+
+        // 2. Held agent's same-ID console stays protected until settled.
+        state.hold_agent(id, held_agent(Vec::new()));
+        assert!(!state.startup_custody.contains(&id));
+        assert!(state.startup_custody.holds_agent_terminal(&id));
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        state.settle_native_adoption(id);
+        assert_eq!(observed_candidates(&state, &empty), expected);
+
+        // 3. Held agent referencing a cross-ID paired terminal stays protected.
+        let chat_id = TerminalId::new();
+        assert_ne!(chat_id, id);
+        let paired_chat = chat_session(chat_id, Some(session));
+        state.hold_agent(chat_id, held_agent(vec![paired_chat.clone()]));
+        assert!(state.startup_custody.holds_agent_terminal(&id));
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        state.settle_native_adoption(chat_id);
+        assert_eq!(observed_candidates(&state, &empty), expected);
+
+        // 4. `handoff_terminals` target stays protected until handoff settles.
+        state.handoff_terminals.insert(id, chat_id);
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        state.handoff_terminals.remove(&id);
+        assert_eq!(observed_candidates(&state, &empty), expected);
+
+        // 5. Cross-ID chat referencing the terminal by descriptor or worker.
+        let insert_chat = |state: &mut HostState,
+                           chat: &crate::chat::Session,
+                           paired: Option<TerminalHandle>| {
+            let (chat_handle, _) = crate::chat::runtime::Handle::fixture_remote_attachment_pair();
+            let stream = crate::host::chat::presentation::ChatStream::shared(
+                chat_handle,
+                uuid::Uuid::nil(),
+                chat,
+                Default::default(),
+                Default::default(),
+            );
+            state.chats.insert(
+                chat.id,
+                crate::host::chat::Record {
+                    console_recipe: None,
+                    paired_terminal: paired,
+                    source_process: None,
+                    completion_observed: false,
+                    stream,
+                },
+            );
+        };
+        insert_chat(&mut state, &paired_chat, None);
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        state.chats.remove(&chat_id);
+        assert_eq!(observed_candidates(&state, &empty), expected);
+
+        let worker_chat_id = TerminalId::new();
+        let worker_chat = chat_session(worker_chat_id, None);
+        let handle = worker.handle.clone();
+        insert_chat(&mut state, &worker_chat, Some(handle));
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        state.chats.remove(&worker_chat_id);
+        assert_eq!(observed_candidates(&state, &empty), expected);
+
+        // 6. Cross-ID spawning chat claiming the terminal stays protected.
+        state.chat_spawning.insert(chat_id, paired_chat);
+        assert!(state.terminal_retention_protected(id, &worker.handle));
+        assert!(observed_candidates(&state, &empty).is_empty());
+        state.chat_spawning.remove(&chat_id);
+        assert_eq!(observed_candidates(&state, &empty), expected);
     }
 }

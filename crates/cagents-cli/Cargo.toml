@@ -1,6 +1,6 @@
 [package]
 name = "cagents-cli"
-version = "0.2.20"
+version = "0.2.22"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -45,6 +45,9 @@ url = { workspace = true, features = ["serde"] }
 unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
 unicode-width.workspace = true
 uuid = { workspace = true, features = ["serde", "v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cagents-window-keeper = { path = "../cagents-window-keeper" }
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }

@@ -8,21 +8,21 @@ use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 use cosmic::{Element, Theme, iced, widget};
 use uuid::Uuid;
 
-pub use crate::candidates::steward::{line, merged, words};
+pub use crate::candidates::steward::{Landing, landing, line, words};
 use crate::{
     candidates::{
         items::ItemRef,
-        steward::{Entry, Mode, Queue, Request, State, taken, was_to_merge},
+        steward::{Entry, Mode, Queue, Request, State, left_work, notes, was_to_merge},
     },
     design,
     github_identity::PullRequestKey,
     interaction::{RichTip, tooltip},
     model::AgentId,
-    ui_controls::{Icon, owned, pointer_moves_focus, popover_item},
+    ui_controls::{Icon, owned, pointer_moves_focus, popover_item, popover_item_unavailable},
     work::ItemKey,
 };
 
-const MENU_WIDTH: f32 = 280.0;
+pub(crate) const MENU_WIDTH: f32 = 280.0;
 
 /// What the person asked for, which the application carries out.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -216,21 +216,55 @@ pub fn choices_for_all(queue: &Queue, items: &[ItemRef]) -> Vec<Choice> {
     choices
 }
 
+/// What one key does with `items` together: mark those that aren't on the queue
+/// yet or came off it finished, or once all of them wait there, take them off.
+/// Nothing where an agent has them all.
+pub fn toggle(queue: &Queue, items: &[ItemRef]) -> Option<Command> {
+    let mut waiting = Vec::new();
+    let mut unmarked = Vec::new();
+    for item in items {
+        match queue.of(item) {
+            Some(entry) if entry.is_held() => {}
+            Some(entry) if entry.state == State::Queued => waiting.push(entry.id),
+            Some(_) | None => unmarked.push(item.clone()),
+        }
+    }
+    if !unmarked.is_empty() {
+        // One that is taken up again goes as far as it was to go before.
+        let mode = match &unmarked[..] {
+            [item] => queue.of(item).map_or(Mode::Soft, |entry| entry.mode),
+            _ => Mode::Soft,
+        };
+        Some(Command::Ask(Request::Mark {
+            items: unmarked,
+            mode,
+        }))
+    } else if !waiting.is_empty() {
+        Some(Command::Ask(Request::Remove { ids: waiting }))
+    } else {
+        None
+    }
+}
+
 /// What the state doesn't say by itself: how far it is to be taken, by which
 /// automation, and why it is in that state.
-pub fn tip(entry: &Entry, merged: Option<bool>) -> RichTip<'static> {
-    let mut tip = RichTip::new(entry.mode.label());
-    for note in taken(entry, merged).into_iter().chain(entry.note.clone()) {
-        tip = tip.note(note);
-    }
-    tip
+pub fn tip(entry: &Entry, landing: Option<Landing>) -> RichTip<'static> {
+    notes(entry, landing)
+        .into_iter()
+        .fold(RichTip::new(entry.mode.label()), RichTip::note)
 }
 
 /// How an entry's state is drawn as text.
-fn text_class(entry: &Entry, merged: Option<bool>) -> fn(&Theme) -> iced::widget::text::Style {
+pub fn text_class(
+    entry: &Entry,
+    landing: Option<Landing>,
+) -> fn(&Theme) -> iced::widget::text::Style {
     match entry.state {
         // Green only once it is what was asked for.
-        State::Done if was_to_merge(entry) && merged != Some(true) => design::muted_text,
+        State::Done if was_to_merge(entry) && landing != Some(Landing::Merged) => {
+            design::muted_text
+        }
+        State::Done if !was_to_merge(entry) && left_work(entry) => design::muted_text,
         State::Queued => design::muted_text,
         State::Running => design::accent_text,
         State::NeedsMe => design::warning_text,
@@ -244,21 +278,33 @@ fn text_class(entry: &Entry, merged: Option<bool>) -> fn(&Theme) -> iced::widget
 pub fn state_text<'a, Message: 'a>(
     text: impl Into<Cow<'a, str>> + 'a,
     entry: &Entry,
-    merged: Option<bool>,
+    landing: Option<Landing>,
 ) -> Element<'a, Message> {
     tooltip(
         design::caption(text)
-            .class(cosmic::theme::Text::Custom(text_class(entry, merged)))
+            .class(cosmic::theme::Text::Custom(text_class(entry, landing)))
             .wrapping(iced::widget::text::Wrapping::None),
-        tip(entry, merged),
+        tip(entry, landing),
     )
 }
 
-/// The choices as a popover shows them.
+/// The choices as a popover of their own.
 pub fn popover_choices<'a, Message: Clone + 'static>(
     choices: Vec<Choice>,
     message: impl Fn(Command) -> Message,
 ) -> Element<'a, Message> {
+    pointer_moves_focus(crate::interaction::keyboard_list(
+        widget::column::with_children(popover_rows(choices, message)).width(MENU_WIDTH),
+        true,
+    ))
+}
+
+/// The choices as rows of a popover that may hold others, in one keyboard
+/// list with them.
+pub(crate) fn popover_rows<'a, Message: Clone + 'static>(
+    choices: Vec<Choice>,
+    message: impl Fn(Command) -> Message,
+) -> Vec<Element<'a, Message>> {
     let mut items = Vec::with_capacity(choices.len() + 1);
     for choice in choices {
         if choice.divided {
@@ -267,19 +313,24 @@ pub fn popover_choices<'a, Message: Clone + 'static>(
         items.push(match choice.command {
             Some(command) => owned(
                 choice.label,
-                popover_item(
+                crate::interaction::keyboard_list_row(popover_item(
                     choice.icon.handle(),
                     choice.label,
                     choice.detail,
                     message(command),
-                ),
+                )),
             ),
-            None => design::caption(choice.detail)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
+            None => owned(
+                choice.label,
+                crate::interaction::keyboard_list_row(popover_item_unavailable(
+                    choice.icon.handle(),
+                    choice.label,
+                    choice.detail,
+                )),
+            ),
         });
     }
-    pointer_moves_focus(widget::column::with_children(items).width(MENU_WIDTH))
+    items
 }
 
 /// A choice as the native menu takes one. Choices are told apart by where
@@ -415,6 +466,7 @@ pub(crate) mod test_support {
             mode: Mode::Soft,
             state,
             queued_at_unix_ms: 1,
+            queued_by: None,
             finished_at_unix_ms: ended.then_some(2),
             automation: Some(Taker {
                 id: Uuid::nil(),
@@ -493,17 +545,96 @@ mod tests {
     fn one_to_be_merged_says_whether_it_was() {
         let mut done = entry(branch("one"), State::Done);
         let queue = Queue::default();
-        assert_eq!(words(&queue, &done, Some(false)), "Finished");
+        assert_eq!(words(&queue, &done, Some(Landing::NotMerged)), "Finished");
         done.mode = Mode::Merge;
         assert_eq!(words(&queue, &done, None), "Finished");
-        assert_eq!(words(&queue, &done, Some(true)), "Merged");
-        assert_eq!(words(&queue, &done, Some(false)), "Finished · not merged");
+        assert_eq!(words(&queue, &done, Some(Landing::Merged)), "Merged");
         assert_eq!(
-            tip(&done, Some(false)).plain(),
+            words(&queue, &done, Some(Landing::NotMerged)),
+            "Finished · not merged"
+        );
+        assert_eq!(
+            tip(&done, Some(Landing::NotMerged)).plain(),
             "Steward and merge\n“Nightly” worked on it, and its pull request hasn’t merged. Its chat says how far it came"
         );
+        let none = Some(Landing::NoneFound);
+        assert_eq!(
+            words(&queue, &done, none),
+            "Finished · no pull request found"
+        );
+        assert_eq!(
+            tip(&done, none).plain(),
+            "Steward and merge\n“Nightly” worked on it, and cagents found no pull request from its branch. One opened by another account can take half an hour to show. Its chat says how far it came"
+        );
+        done.mode = Mode::Soft;
+        assert_eq!(words(&queue, &done, none), "Finished", "none was asked for");
+        done.mode = Mode::Merge;
         done.state = State::Failed;
-        assert_eq!(words(&queue, &done, Some(false)), "Failed");
+        assert_eq!(words(&queue, &done, Some(Landing::NotMerged)), "Failed");
+    }
+
+    #[test]
+    fn one_whose_background_work_was_stopped_says_so_beside_what_its_agent_said() {
+        let stopped = format!("{}gh pr checks", crate::automations::STOPPED_WITH_IT);
+        let said = "When its run ended, its agent said: “Waiting for the checks.”";
+        let mut done = entry(branch("one"), State::Done);
+        let queue = Queue::default();
+        done.note = Some(said.into());
+        assert_eq!(words(&queue, &done, None), "Finished");
+        done.note = Some(format!("{stopped}. {said}"));
+        let left = "Finished · background work stopped";
+        assert_eq!(words(&queue, &done, None), left);
+        assert_eq!(
+            tip(&done, None).plain(),
+            format!("Steward\n“Nightly” worked on it\n{stopped}. {said}")
+        );
+        done.mode = Mode::Merge;
+        assert_eq!(words(&queue, &done, None), left);
+        assert_eq!(words(&queue, &done, Some(Landing::Merged)), "Merged");
+    }
+
+    #[test]
+    fn one_key_marks_what_is_not_marked_and_then_takes_it_all_back() {
+        let queue = Queue {
+            entries: vec![
+                entry(branch("runs"), State::Running),
+                entry(branch("one"), State::Queued),
+                entry(branch("done"), State::Done),
+            ],
+        };
+        let of = |names: &[&str]| {
+            let items: Vec<_> = names.iter().map(|name| branch(name)).collect();
+            match toggle(&queue, &items) {
+                Some(Command::Ask(request)) => Some(request),
+                Some(command) => panic!("{command:?}"),
+                None => None,
+            }
+        };
+        let mark = |names: &[&str]| {
+            Some(Request::Mark {
+                items: names.iter().map(|name| branch(name)).collect(),
+                mode: Mode::Soft,
+            })
+        };
+        assert_eq!(of(&["runs", "one", "done", "new"]), mark(&["done", "new"]));
+        let ids = vec![queue.entries[1].id];
+        assert_eq!(of(&["runs", "one"]), Some(Request::Remove { ids }));
+        assert_eq!(of(&["runs"]), None);
+        assert_eq!(of(&[]), None);
+
+        // One taken up again is to go as far as it was before.
+        let mut failed = entry(branch("one"), State::Failed);
+        failed.mode = Mode::Merge;
+        let queue = Queue {
+            entries: vec![failed],
+        };
+        assert_eq!(
+            toggle(&queue, &[branch("one")]),
+            Some(Command::Ask(Request::Mark {
+                items: vec![branch("one")],
+                mode: Mode::Merge,
+            }))
+        );
     }
 
     #[test]
@@ -541,6 +672,11 @@ mod tests {
         assert_eq!(
             tip(&waits, None).plain(),
             "Steward and merge\nNo automation that is on takes the queue"
+        );
+        waits.queued_by = Some(Uuid::nil().into());
+        assert_eq!(
+            tip(&waits, None).plain(),
+            "Steward and merge\nNo automation that is on takes the queue\nAn agent put it in the queue"
         );
         let mut failed = entry(branch("two"), State::Failed);
         failed.note = Some("Its worktree is gone".into());
@@ -662,5 +798,70 @@ mod tests {
                 "{item:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unavailable_popover_choice_keeps_its_title_reason_and_keyboard_stop() {
+        use cosmic::iced::{
+            Rectangle, Size,
+            advanced::{
+                Layout, layout, mouse,
+                widget::{Tree, operation},
+            },
+        };
+
+        let mut starting = entry(branch("starts"), State::Running);
+        starting.agent = None;
+        let queue = Queue {
+            entries: vec![starting],
+        };
+        let mut menu: Element<'_, Command> =
+            popover_choices(choices(&queue, &branch("starts")), |command| command);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(menu.as_widget());
+        let bounds = Rectangle::with_size(Size::new(320.0, 240.0));
+        let node = menu.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let a11y =
+            menu.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let unavailable = a11y
+            .root()
+            .iter()
+            .chain(a11y.children())
+            .map(|entry| entry.node())
+            .find(|entry| entry.label() == Some("Open its chat") && entry.description().is_some())
+            .expect("unavailable steward choice exposes its label and reason");
+        assert_eq!(
+            unavailable.description(),
+            Some("Its agent hasn’t started yet")
+        );
+        assert!(unavailable.is_disabled());
+
+        #[derive(Default)]
+        struct CountFocusables(usize);
+        impl operation::Operation for CountFocusables {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&widget::Id>,
+                _bounds: Rectangle,
+                _state: &mut dyn operation::Focusable,
+            ) {
+                self.0 += 1;
+            }
+        }
+        let mut count = CountFocusables::default();
+        menu.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut count);
+        assert_eq!(
+            count.0, 2,
+            "both the unavailable chat row and Stop its run are keyboard stops"
+        );
     }
 }

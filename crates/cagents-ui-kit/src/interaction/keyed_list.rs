@@ -7,7 +7,7 @@ pub(super) fn view<'a, Message: 'a>(
     rows: Vec<([u8; 32], Element<'a, Message>)>,
     spacing: f32,
 ) -> Element<'a, Message> {
-    vertical_observed(rows, spacing, Padding::ZERO, None, None)
+    vertical_observed(rows, spacing, Padding::ZERO, Length::Fill, None, None)
 }
 
 pub(super) type ListRows = Rc<[Option<(usize, [u8; 32])>]>;
@@ -16,6 +16,7 @@ pub(super) fn vertical_observed<'a, Key, Message: 'a>(
     rows: Vec<(Key, Element<'a, Message>)>,
     spacing: f32,
     padding: Padding,
+    width: Length,
     on_focus: Option<Box<dyn Fn(Option<usize>) + 'a>>,
     accessible_rows: Option<(usize, ListRows)>,
 ) -> Element<'a, Message>
@@ -26,7 +27,7 @@ where
     let mut column = widget::column::with_children(children)
         .spacing(spacing)
         .padding(padding)
-        .width(Length::Fill);
+        .width(width);
     if let Some((count, rows)) = accessible_rows {
         column = column.a11y_keyed_virtual_list(count, rows);
     }

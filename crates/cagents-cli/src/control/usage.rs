@@ -8,13 +8,15 @@ use cagents::{
     account::info::Report as Accounts,
     control::grammar::UsageArgs,
     usage::{
-        Account, Breakdown, Figures, Group, Missing, MissingReason, Query, Report, Split, Week,
-        dollars, percent,
+        Account, Breakdown, Conversation, Figures, Group, Missing, MissingReason, Query, Report,
+        Split, Week, dollars, model_name, percent,
     },
 };
 
 /// How many projects or models an account's limit is put down to in text.
 const NAMED: usize = 3;
+/// How many top chats text mode shows by default; `--limit` overrides it.
+const TOP_CHATS: usize = 5;
 
 pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
     let account = accounts::reference::resolve_optional(arguments.account, None)?;
@@ -36,14 +38,10 @@ pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
             )
         })?;
     if !human_output() {
-        let mut data =
-            serde_json::to_value(&report).map_err(|error| AppError::new("usage", error))?;
-        data["by"] = json!(query.by);
-        data["days"] = json!(query.days);
         return Ok(CommandOutput {
             command: "usage",
             human: String::new(),
-            data,
+            data: json_data(report, &query, arguments.limit)?,
         });
     }
     // Only the names come from it, and the report reads without them.
@@ -62,6 +60,26 @@ pub(super) fn execute(arguments: UsageArgs) -> Result<CommandOutput, AppError> {
     })
 }
 
+fn json_data(mut report: Report, query: &Query, limit: Option<usize>) -> Result<Value, AppError> {
+    // Scripts get every group and chat unless they ask for fewer.
+    let omitted = limit.map(|limit| {
+        let cap = budget::rows(Some(limit));
+        let groups = omitted_groups(&report.groups[cap.min(report.groups.len())..]);
+        let conversations = report.conversations.len().saturating_sub(cap);
+        report.groups.truncate(cap);
+        report.conversations.truncate(cap);
+        (groups, conversations)
+    });
+    let mut data = serde_json::to_value(&report).map_err(|error| AppError::new("usage", error))?;
+    data["by"] = json!(query.by);
+    data["days"] = json!(query.days);
+    if let Some((groups, conversations)) = omitted {
+        data["omitted_groups"] = json!(groups);
+        data["omitted_conversations"] = json!(conversations);
+    }
+    Ok(data)
+}
+
 fn text(
     report: &Report,
     query: &Query,
@@ -73,12 +91,16 @@ fn text(
     let Some(at_ms) = report.coverage.at_ms else {
         return "Nothing has been counted yet. The background service starts reading what agents recorded a minute after it starts.".into();
     };
-    let mut sections = vec![heading(query)];
+    let selected_account = query.account.as_deref();
+    let account_label =
+        selected_account.map(|selected| selected_account_label(selected, report, accounts));
+    let mut sections = vec![heading(query, account_label.as_deref())];
     let what = match query.by {
         Breakdown::Project => "PROJECT",
         Breakdown::Model => "MODEL",
     };
-    let (groups, omitted) = budget::page(report.groups.iter().collect(), limit);
+    let (groups, _) = budget::page(report.groups.iter().collect(), limit);
+    let omitted = omitted_groups(&report.groups[groups.len()..]);
     let mut rows: Vec<[String; 8]> = groups
         .iter()
         .map(|group| row(group_name(group, query.by), &group.figures))
@@ -109,6 +131,9 @@ fn text(
         };
         sections.extend(budget::more(omitted, what, "--limit 0 shows them all"));
     }
+    if let Some(chats) = conversations_section(report, limit, width) {
+        sections.push(chats);
+    }
     if !report.accounts.is_empty() {
         let rows = report
             .accounts
@@ -119,22 +144,31 @@ fn text(
                     .as_ref()
                     .map(|week| (week_used(week, now), week_split(&week.split)))
                     .unwrap_or_default();
+                let mut name = account_name(account, accounts);
+                if selected_account.is_some_and(|selected| is_selected_account(account, selected)) {
+                    name.push_str(" (shown)");
+                }
                 [
                     account.provider.executable().to_owned(),
-                    account_name(account, accounts),
+                    name,
                     percent(account.figures.share),
                     used,
                     by,
                 ]
             })
             .collect();
-        sections.push(budget::fitted_table(
+        let table = budget::fitted_table(
             ["AGENT", "ACCOUNT", "SHARE", "WEEKLY LIMIT", "FILLED BY"],
             rows,
             Fit::flex(4),
             width,
             "",
-        ));
+        );
+        if selected_account.is_some() {
+            sections.push(format!("All accounts (share of all use):\n{table}"));
+        } else {
+            sections.push(table);
+        }
     }
     let notes = notes(report, at_ms, now);
     if !notes.is_empty() {
@@ -143,7 +177,14 @@ fn text(
     sections.join("\n\n")
 }
 
-fn heading(query: &Query) -> String {
+fn omitted_groups(groups: &[Group]) -> usize {
+    groups
+        .iter()
+        .map(|group| usize::try_from(group.others.max(1)).unwrap_or(usize::MAX))
+        .fold(0usize, usize::saturating_add)
+}
+
+fn heading(query: &Query, account: Option<&str>) -> String {
     let days = query.days.len().saturating_sub(1);
     let mut heading = if days == 1 {
         "Used today".to_owned()
@@ -153,17 +194,183 @@ fn heading(query: &Query) -> String {
             date(query.from_ms())
         )
     };
+    if let Some(account) = account {
+        heading.push_str(", on ");
+        heading.push_str(account);
+    }
     if !query.outside {
         heading.push_str(", in cagents chats only");
     }
     heading
 }
 
+fn is_selected_account(account: &Account, selected: &str) -> bool {
+    account.key == selected
+        || account
+            .id
+            .as_ref()
+            .is_some_and(|id| id.as_str() == selected)
+}
+
+fn selected_account_label(selected: &str, report: &Report, accounts: Option<&Accounts>) -> String {
+    if let Some(account) = report
+        .accounts
+        .iter()
+        .find(|account| is_selected_account(account, selected))
+    {
+        return format!(
+            "{} {}",
+            account.provider.executable(),
+            account_name(account, accounts)
+        );
+    }
+    if let Some(accounts) = accounts
+        && let Some(info) = accounts
+            .accounts
+            .iter()
+            .find(|info| info.id.as_str() == selected)
+    {
+        return format!(
+            "{} {}",
+            info.provider.executable(),
+            accounts::reference::called(info, &accounts.accounts)
+        );
+    }
+    match selected.split_once(':') {
+        Some((provider, "")) => format!("{} (a key of its own)", visible(provider)),
+        Some((provider, home)) => format!(
+            "{} {}",
+            visible(provider),
+            format::home_shortened(&visible(home))
+        ),
+        None => visible(selected),
+    }
+}
+
+fn conversations_section(report: &Report, limit: Option<usize>, width: usize) -> Option<String> {
+    if report.conversations.is_empty() {
+        return None;
+    }
+    let chat_limit = match limit {
+        Some(0) => usize::MAX,
+        Some(rows) => rows,
+        None => TOP_CHATS,
+    };
+    let shown = chat_limit.min(report.conversations.len());
+    let omitted = report.conversations.len() - shown;
+    let rows: Vec<[String; 8]> = report.conversations[..shown]
+        .iter()
+        .map(conversation_row)
+        .collect();
+    let table = budget::fitted_table(
+        [
+            "CHAT",
+            "PROJECT",
+            "WORKTREE",
+            "MODEL",
+            "SHARE",
+            "TOKENS",
+            "REPORTED COST",
+            "AT API PRICES",
+        ],
+        rows,
+        Fit {
+            flex: 0,
+            paths: &[1, 2],
+        },
+        width,
+        "",
+    );
+    let total_exceeds_returned = u64::try_from(report.conversations.len())
+        .is_ok_and(|returned| report.total.conversations > returned);
+    let label = if omitted == 0 && total_exceeds_returned {
+        format!(
+            "Top {} of {} chats:",
+            report.conversations.len(),
+            report.total.conversations
+        )
+    } else {
+        "Top chats:".to_owned()
+    };
+    let mut section = format!("{label}\n{table}");
+    let more = if total_exceeds_returned {
+        let detail = format!("--limit 0 shows top {}", report.conversations.len());
+        budget::more(omitted, ["top chat", "top chats"], &detail)
+    } else {
+        budget::more(omitted, ["chat", "chats"], "--limit 0 shows them all")
+    };
+    if let Some(more) = more {
+        section.push('\n');
+        section.push_str(&more);
+    }
+    Some(section)
+}
+
+fn conversation_row(conversation: &Conversation) -> [String; 8] {
+    let project = format::shown(&conversation.project).unwrap_or_else(|| "(not known)".into());
+    let worktree = conversation
+        .worktree
+        .as_deref()
+        .and_then(format::shown)
+        .unwrap_or_default();
+    let cost = |microusd: Option<u64>| microusd.map(dollars).unwrap_or_default();
+    [
+        conversation_name(conversation),
+        project,
+        worktree,
+        conversation_models(&conversation.models),
+        percent(conversation.figures.share),
+        short(conversation.figures.tokens.total()),
+        cost(conversation.figures.reported_microusd),
+        cost(conversation.figures.estimated_microusd),
+    ]
+}
+
+fn conversation_name(conversation: &Conversation) -> String {
+    let name = conversation
+        .title
+        .as_deref()
+        .and_then(format::shown)
+        .unwrap_or_else(|| {
+            let provider = conversation.provider.executable();
+            match format::shown(&conversation.session) {
+                Some(session) => format!(
+                    "{provider} {}",
+                    format::prefix(&session, format::MIN_ABBREVIATION)
+                ),
+                None if !conversation.hosted => provider.to_owned(),
+                None => format!("{provider} (unnamed)"),
+            }
+        });
+    if conversation.hosted {
+        name
+    } else {
+        format!("{name} (outside)")
+    }
+}
+
+fn conversation_models(models: &[String]) -> String {
+    let mut shown = models
+        .iter()
+        .filter_map(|model| format::shown(&model_name(model)));
+    let Some(first) = shown.next() else {
+        return String::new();
+    };
+    let rest = shown.count();
+    if rest > 0 {
+        format!("{} +{rest}", clip(&first, 20))
+    } else {
+        clip(&first, 24)
+    }
+}
+
 fn group_name(group: &Group, by: Breakdown) -> String {
     if group.others > 0 {
-        let what = match by {
-            Breakdown::Project => "projects",
-            Breakdown::Model => "models",
+        let what = match (by, group.others == 1) {
+            (Breakdown::Project, true) => "project",
+            (Breakdown::Project, false) => "projects",
+            (Breakdown::Model, true) => "model",
+            (Breakdown::Model, false) => "models",
         };
         format!("{} smaller {what}", group.others)
     } else if group.name.is_empty() {
@@ -284,7 +491,7 @@ fn notes(report: &Report, at_ms: i64, now: u64) -> Vec<String> {
         let missing: Vec<String> = report.missing.iter().map(missing).collect();
         notes.push(format!("No figures for {}.", missing.join(", ")));
     }
-    if !report.unpriced.is_empty() {
+    if !report.unpriced.is_empty() && report.total.unpriced_tokens > 0 {
         notes.push(format!(
             "No price is known for {}, so {} tokens have no share or cost.",
             report
@@ -487,5 +694,304 @@ mod tests {
             [0, 999, 1_420, 38_400, 912_000_000, 4_200_000_000].map(short),
             ["0", "999", "1.42K", "38.4K", "912M", "4.20B"]
         );
+    }
+
+    #[test]
+    fn an_account_filter_is_named_in_the_heading_and_marked_in_the_accounts_table() {
+        let info = |id: &str, provider, label: Option<&str>| cagents::account::info::AccountInfo {
+            id: id.parse().unwrap(),
+            provider,
+            label: label.map(str::to_owned),
+            registered_identity: None,
+            observed_identity: None,
+            identity_conflict: false,
+            selected_by_caller: false,
+            default_for_new_chats: false,
+            archived: false,
+            usage: None,
+            remaining: vec![],
+            credits: None,
+            credits_remaining_fraction: None,
+            credits_remaining: None,
+            age_ms: None,
+            stale: false,
+            detail: None,
+        };
+        let work_id = "claude/98e4e119-5b1f-4657-a63c-7b3e581dca83";
+        let accounts = Accounts {
+            sampled_at: NOW,
+            caller: None,
+            accounts: vec![
+                info(work_id, Provider::Claude, Some("work")),
+                info("codex/system", Provider::Codex, None),
+            ],
+            diagnostics: vec![],
+        };
+        let mut report = report();
+        report.accounts = vec![
+            Account {
+                id: Some(work_id.parse().unwrap()),
+                key: "claude:/srv/work".into(),
+                provider: Provider::Claude,
+                figures: figures(0.7),
+                week: None,
+            },
+            Account {
+                id: Some("codex/system".parse().unwrap()),
+                key: "codex:/srv/system".into(),
+                provider: Provider::Codex,
+                figures: figures(0.3),
+                week: None,
+            },
+        ];
+        let query = Query {
+            account: Some(work_id.into()),
+            ..query()
+        };
+        let shown = text(&report, &query, Some(&accounts), None, NOW, 120);
+        let heading_line = shown.lines().next().unwrap();
+        assert!(heading_line.contains(", on claude work"), "{shown}");
+        assert!(
+            shown.contains("All accounts (share of all use):"),
+            "{shown}"
+        );
+        assert!(shown.contains("work (shown)"), "{shown}");
+        assert!(!shown.contains("system login (shown)"), "{shown}");
+
+        // When the filtered account had no recorded use in the period, the
+        // heading still names it and the unfiltered table stays clear.
+        report.groups.clear();
+        report.accounts.remove(0);
+        let empty = text(&report, &query, Some(&accounts), None, NOW, 120);
+        assert!(
+            empty.lines().next().unwrap().contains(", on claude work"),
+            "{empty}"
+        );
+        assert!(
+            empty.contains("No use was recorded in these days"),
+            "{empty}"
+        );
+        assert!(
+            empty.contains("All accounts (share of all use):"),
+            "{empty}"
+        );
+    }
+
+    #[test]
+    fn a_truncated_page_counts_folded_small_groups_by_how_many_they_stand_for() {
+        let mut report = report();
+        report.groups.push(Group {
+            others: 3,
+            figures: figures(0.05),
+            ..Group::default()
+        });
+        let one = shown(&report, Some(1));
+        assert!(
+            one.contains("+4 more projects (--limit 0 shows them all)"),
+            "{one}"
+        );
+        let two = shown(&report, Some(2));
+        assert!(
+            two.contains("+3 more projects (--limit 0 shows them all)"),
+            "{two}"
+        );
+        let all = shown(&report, Some(0));
+        assert!(all.contains("3 smaller projects"), "{all}");
+        assert!(!all.contains("more project"), "{all}");
+    }
+
+    #[test]
+    fn top_chats_show_project_worktree_model_and_cost_and_respect_limit() {
+        let chat = |session: &str,
+                    title: Option<&str>,
+                    hosted,
+                    worktree: Option<&str>,
+                    models: &[&str],
+                    share,
+                    output,
+                    reported_microusd,
+                    estimated_microusd| Conversation {
+            provider: Provider::Claude,
+            session: session.into(),
+            title: title.map(str::to_owned),
+            hosted,
+            project: "shop".into(),
+            worktree: worktree.map(str::to_owned),
+            models: models.iter().map(|model| (*model).to_owned()).collect(),
+            from_ms: 0,
+            until_ms: 1,
+            figures: Figures {
+                share,
+                tokens: cagents::usage::Tokens {
+                    output,
+                    ..cagents::usage::Tokens::default()
+                },
+                reported_microusd,
+                estimated_microusd,
+                ..Figures::default()
+            },
+        };
+        let mut report = report();
+        report.total.conversations = 6;
+        report.conversations = vec![
+            chat(
+                "11111111-1111-4111-8111-111111111111",
+                Some("Fix invoice totals"),
+                true,
+                Some("fix-totals"),
+                &["claude-opus-5-6"],
+                0.45,
+                120_000,
+                None,
+                Some(2_400_000),
+            ),
+            chat(
+                "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10",
+                None,
+                false,
+                None,
+                &["claude-sonnet-5-6", "claude-haiku-5-5"],
+                0.25,
+                80_000,
+                Some(500_000),
+                None,
+            ),
+            chat(
+                "22222222-2222-4222-8222-222222222222",
+                Some("Task 3"),
+                true,
+                None,
+                &["claude-opus-5-6"],
+                0.10,
+                20_000,
+                None,
+                Some(400_000),
+            ),
+            chat(
+                "33333333-3333-4333-8333-333333333333",
+                Some("Task 4"),
+                true,
+                None,
+                &["claude-opus-5-6"],
+                0.08,
+                15_000,
+                None,
+                Some(300_000),
+            ),
+            chat(
+                "44444444-4444-4444-8444-444444444444",
+                Some("Task 5"),
+                true,
+                None,
+                &["claude-opus-5-6"],
+                0.07,
+                10_000,
+                None,
+                Some(200_000),
+            ),
+            chat(
+                "55555555-5555-4555-8555-555555555555",
+                Some("Task 6"),
+                true,
+                None,
+                &["claude-opus-5-6"],
+                0.05,
+                5_000,
+                None,
+                Some(100_000),
+            ),
+        ];
+        let default = shown(&report, None);
+        assert!(default.contains("Top chats:\nCHAT"), "{default}");
+        assert!(
+            default.contains("Fix invoice totals")
+                && default.contains("fix-totals")
+                && default.contains("Opus 5.6")
+                && default.contains("45%")
+                && default.contains("120K")
+                && default.contains("$2.40"),
+            "{default}"
+        );
+        assert!(
+            default.contains("claude 8d4f2a8e (outside)")
+                && default.contains("Sonnet 5.6 +1")
+                && default.contains("25%")
+                && default.contains("$0.50"),
+            "{default}"
+        );
+        assert!(!default.contains("Task 6"), "{default}");
+        assert!(
+            default.contains("+1 more chat (--limit 0 shows them all)"),
+            "{default}"
+        );
+
+        let all = shown(&report, Some(0));
+        assert!(all.contains("Task 6"), "{all}");
+        assert!(!all.contains("more chat"), "{all}");
+
+        report.total.conversations = 20;
+        let capped = shown(&report, None);
+        assert!(
+            capped.contains("+1 more top chat (--limit 0 shows top 6)"),
+            "{capped}"
+        );
+        let all_capped = shown(&report, Some(0));
+        assert!(all_capped.contains("Top 6 of 20 chats:"), "{all_capped}");
+    }
+
+    #[test]
+    fn zero_unpriced_tokens_does_not_print_a_zero_token_warning() {
+        let mut report = report();
+        report.unpriced = vec!["house-model".into()];
+        report.total.unpriced_tokens = 0;
+        let shown = shown(&report, None);
+        assert!(!shown.contains("0 tokens"), "{shown}");
+        assert!(!shown.contains("No price is known"), "{shown}");
+    }
+
+    #[test]
+    fn json_respects_explicit_limit_and_keeps_all_by_default() {
+        let chat = |session: &str| Conversation {
+            provider: Provider::Claude,
+            session: session.into(),
+            title: Some(session.into()),
+            hosted: true,
+            project: "shop".into(),
+            worktree: None,
+            models: vec!["claude-opus-5-6".into()],
+            from_ms: 0,
+            until_ms: 1,
+            figures: figures(0.25),
+        };
+        let mut report = report();
+        report.groups.push(Group {
+            others: 3,
+            figures: figures(0.05),
+            ..Group::default()
+        });
+        report.conversations = vec![chat("c1"), chat("c2"), chat("c3")];
+
+        let query = query();
+        let all = json_data(report.clone(), &query, None).unwrap();
+        assert_eq!(all["groups"].as_array().unwrap().len(), 3);
+        assert_eq!(all["conversations"].as_array().unwrap().len(), 3);
+        assert!(all.get("omitted_groups").is_none());
+        assert!(all.get("omitted_conversations").is_none());
+        assert_eq!(all["by"], "project");
+        assert_eq!(all["days"], json!(query.days));
+
+        let limited = json_data(report.clone(), &query, Some(1)).unwrap();
+        assert_eq!(limited["groups"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["groups"][0]["name"], "shop");
+        assert_eq!(limited["conversations"].as_array().unwrap().len(), 1);
+        assert_eq!(limited["conversations"][0]["session"], "c1");
+        assert_eq!(limited["omitted_groups"], 4);
+        assert_eq!(limited["omitted_conversations"], 2);
+
+        let unlimited = json_data(report, &query, Some(0)).unwrap();
+        assert_eq!(unlimited["groups"].as_array().unwrap().len(), 3);
+        assert_eq!(unlimited["conversations"].as_array().unwrap().len(), 3);
+        assert_eq!(unlimited["omitted_groups"], 0);
+        assert_eq!(unlimited["omitted_conversations"], 0);
     }
 }

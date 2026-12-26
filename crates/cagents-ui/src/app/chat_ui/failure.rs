@@ -485,8 +485,8 @@ pub(super) struct State {
     /// for it while the window rejoins the conversation (see
     /// `Runtime::own_error`).
     local_withheld: bool,
-    /// Whether the pane's line above the composer disclosed the local error
-    /// (see `Runtime::connection_offer_discloses_error`).
+    /// Whether the pane's controls above the composer disclosed the local
+    /// error (see `Runtime::pane_discloses_error`).
     local_disclosed: bool,
     /// The item that closed the transcript when the local error was first
     /// reported, with that error: where a local error that no note places
@@ -737,28 +737,30 @@ fn note_destination<'a>(
 }
 
 impl State {
+    /// What `text` says, which cagents or a provider reported.
     fn metadata(
         provider: Provider,
         text: &str,
         known_only: bool,
         context: &str,
     ) -> Option<Metadata> {
+        Self::read(provider, text, known_only, true, context)
+    }
+
+    /// What `text` says. Only where it `can_be_ours` is it taken for a report
+    /// of cagents' own workings.
+    fn read(
+        provider: Provider,
+        text: &str,
+        known_only: bool,
+        can_be_ours: bool,
+        context: &str,
+    ) -> Option<Metadata> {
         if text.trim().is_empty() {
             return None;
         }
         let (key, summary, guidance, kind, reason, explained) =
-            if chat::failure::account_switch_refusal_reason(text).is_some() {
-                // Before any provider wording: the daemon's reason after the
-                // summary is not a provider's report, and is kept for Details.
-                (
-                    diagnostic_key(text),
-                    chat::failure::ACCOUNT_SWITCH_REFUSED.to_owned(),
-                    chat::failure::ACCOUNT_SWITCH_REFUSED_ACTION,
-                    None,
-                    None,
-                    false,
-                )
-            } else if let Some(failure) = Failure::parse(provider, text) {
+            if let Some(failure) = Failure::parse(provider, text) {
                 (
                     diagnostic_key(failure.key.as_ref()),
                     failure.summary,
@@ -780,6 +782,11 @@ impl State {
                 )
             } else if known_only {
                 return None;
+            } else if let Some((summary, action)) = can_be_ours
+                .then(|| chat::failure::internal_failure(provider, text))
+                .flatten()
+            {
+                (diagnostic_key(text), summary, action, None, None, false)
             } else {
                 // Nothing is known about what to do next, so the notice says
                 // only what happened; its details hold the rest. An adapter's
@@ -899,9 +906,11 @@ impl State {
             }
             return Some(meta);
         }
-        Self::metadata(
+        // These are the provider's own words, whatever they are.
+        Self::read(
             runtime.session.launch.provider,
             provider_item_text(runtime.session.launch.provider, item)?,
+            false,
             false,
             context,
         )
@@ -1328,7 +1337,7 @@ impl State {
             })
             .map_or(context.as_str(), |index| note_contexts[index].as_str());
         state.local_withheld = runtime.error_withheld();
-        state.local_disclosed = runtime.connection_offer_discloses_error();
+        state.local_disclosed = runtime.pane_discloses_error();
         state.local_error = if runtime.failure_ui.local_error.as_deref() == runtime.error.as_deref()
         {
             runtime.failure_ui.local_error.clone()
@@ -1399,9 +1408,10 @@ impl State {
         let recovering = runtime.auth_error().is_some();
         // The line above the composer says what the conversation waits for.
         let limit_told = runtime.limit_wait_shown();
-        // The pane's line above the composer says it isn't connected, and
-        // discloses why.
+        // The pane's controls above the composer say when it isn't connected
+        // or its agent CLI isn't installed, and disclose why.
         let unconnected = runtime.connection_offer_stands();
+        let missing_cli = runtime.missing_cli_failed();
         for incident in &mut state.incidents {
             // Drawn where the latest attempt failed.
             if let Some((attempts, first_item)) = exchanges.repeated(incident) {
@@ -1410,7 +1420,7 @@ impl State {
             }
             incident.live_limit_children =
                 live_child_limits.remove(&incident.key).unwrap_or_default();
-            incident.active_recovery = unconnected
+            incident.active_recovery = (unconnected || missing_cli)
                 && !matches!(
                     incident.kind,
                     Some(
@@ -1790,8 +1800,7 @@ impl Runtime {
                             None if !chat::failure::is_preview(text) => None,
                             None => {
                                 return Err(
-                                    "Original diagnostic unavailable: it is no longer retained"
-                                        .into(),
+                                    "Original diagnostic unavailable: it was not kept".into()
                                 );
                             }
                         },
@@ -1811,7 +1820,7 @@ impl Runtime {
     pub(super) fn reconcile_failure_ui(&mut self) -> bool {
         if self.failure_ui.local_error.as_deref() == self.error.as_deref()
             && self.failure_ui.local_withheld == self.error_withheld()
-            && self.failure_ui.local_disclosed == self.connection_offer_discloses_error()
+            && self.failure_ui.local_disclosed == self.pane_discloses_error()
         {
             return false;
         }
@@ -2166,8 +2175,8 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|controls| controls.limit_cleared(&incident.summary));
         // What it says of a limit now, rather than when it was reported.
-        let limit = (incident.limits() && !cleared)
-            .then(|| self.limit_words(incident, &crate::ui_controls::Calendar::now()));
+        let calendar = crate::ui_controls::Calendar::now();
+        let limit = (incident.limits() && !cleared).then(|| self.limit_words(incident, &calendar));
         let summary = if cleared {
             let label = incident
                 .summary
@@ -2216,11 +2225,10 @@ impl Runtime {
         .view();
         let heading = if let Some(reopen) = blocked_start {
             if self.is_draft() {
-                reopen.draft_headline()
+                reopen.draft_headline().to_owned()
             } else {
-                reopen.headline()
+                reopen.headline(&self.computer()).into_owned()
             }
-            .to_owned()
         } else {
             summary
         };
@@ -2253,10 +2261,20 @@ impl Runtime {
                     .into(),
             );
         }
+        let mut below = None;
         if current_limit && let Some(offer) = &self.limit_ways.borrow().offer {
-            controls.push(offer.button(self.target));
+            let still_out = !matches!(
+                self.limit_resets(
+                    &incident.summary,
+                    self.incident_at(incident),
+                    true,
+                    &calendar
+                ),
+                limit_wait::Resets::Passed
+            );
+            controls.push(offer.button(self.target, still_out, true));
             controls.extend(offer.cancel(self.target));
-            body.extend(offer.list(self.target));
+            below = offer.list(self.target, true);
         }
         if incident.kind == Some(FailureKind::AccountLimit)
             && let Some(controls) = reset_controls
@@ -2273,7 +2291,14 @@ impl Runtime {
         let detailed = !incident.explained
             && (failed_reply.is_none() || self.notice_has_details(incident, &incident.summary));
         (
-            self.failure_card(mark, heading, body, controls, detailed.then_some(incident)),
+            self.failure_card_below(
+                mark,
+                heading,
+                body,
+                controls,
+                below,
+                detailed.then_some(incident),
+            ),
             true,
         )
     }
@@ -2287,7 +2312,23 @@ impl Runtime {
         mark: Element<'static, Message>,
         heading: String,
         body: Vec<Element<'static, Message>>,
+        controls: Vec<Element<'static, Message>>,
+        incident: Option<&Incident>,
+    ) -> Element<'static, Message> {
+        self.failure_card_below(mark, heading, body, controls, None, incident)
+    }
+
+    /// As [`Self::failure_card`], placing an expanded disclosure (such as the
+    /// `"Choose another account"` list) directly beneath the `controls` row so
+    /// opening it expands downward instead of shifting the button under the
+    /// pointer.
+    pub(super) fn failure_card_below(
+        &self,
+        mark: Element<'static, Message>,
+        heading: String,
+        body: Vec<Element<'static, Message>>,
         mut controls: Vec<Element<'static, Message>>,
+        below: Option<Element<'static, Message>>,
         incident: Option<&Incident>,
     ) -> Element<'static, Message> {
         let mut rows = vec![
@@ -2313,6 +2354,7 @@ impl Runtime {
                 None => controls,
             });
         }
+        rows.extend(below);
         rows.extend(
             incident.and_then(|incident| self.opened_diagnostics(incident, design::sunken)),
         );
@@ -2497,13 +2539,15 @@ impl Runtime {
 
     /// An incident's Copy details action, with what its last copy said.
     fn details_copy(&self, incident: &Incident) -> Element<'static, Message> {
+        let unavailable = self.failure_originals_retained(&incident.key) == Some(false);
         let copy = crate::ui_controls::button::quiet("Copy details")
             .outdent()
             .name(format!("Copy original diagnostics for {}", incident.name()))
-            .on_press(action(Action::CopyFailure(
-                self.target,
-                incident.key.clone(),
-            )));
+            .disabled_reason("The full diagnostic was not kept.")
+            .on_press_maybe(
+                (!unavailable)
+                    .then(|| action(Action::CopyFailure(self.target, incident.key.clone()))),
+            );
         // What its last copy said, beside it: a copy is the reader's own
         // action, not part of the failure it copies.
         match self.details_copy_state(&incident.key).said() {
@@ -2557,7 +2601,7 @@ impl Runtime {
         let retained = self.failure_originals_retained(&incident.key);
         if let Some(available) = retained {
             let caption = if !available {
-                "Shortened preview. The full diagnostic is no longer available to copy."
+                "Shortened preview. The full diagnostic was not kept."
             } else {
                 "Shortened preview. Copy details copies the full diagnostic."
             };

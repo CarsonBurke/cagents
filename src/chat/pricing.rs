@@ -1,9 +1,12 @@
 //! API-equivalent text token estimates, never provider billing or plan credits.
 //!
-//! Rates verified 2026-12-22; checked primary sources and estimator limitations
-//! are recorded in docs/codex-cost-estimates.md. Unknown models and tiers
-//! deliberately have no inferred fallback price.
+//! Checked primary sources and estimator limitations are recorded in
+//! docs/codex-cost-estimates.md. Unknown models and tiers deliberately have no
+//! inferred fallback price.
 use serde::{Deserialize, Serialize};
+
+/// The day the rates were last checked against those sources.
+pub const RATES_CHECKED: &str = "2026-12-22";
 
 // Only the daemon prices the usage its providers report; every lane shows the result.
 #[cfg(feature = "host")]

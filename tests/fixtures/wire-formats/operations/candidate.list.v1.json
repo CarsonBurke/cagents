@@ -1,0 +1,354 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::CandidateList"
+  },
+  "server": {
+    "Container": "cagents::candidates::ListRowsPage"
+  },
+  "containers": {
+    "cagents::agent::Provider": {
+      "Enum": [
+        [
+          "Omp",
+          "Unit"
+        ],
+        [
+          "Claude",
+          "Unit"
+        ],
+        [
+          "Codex",
+          "Unit"
+        ],
+        [
+          "Antigravity",
+          "Unit"
+        ],
+        [
+          "Muse",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::Activity": {
+      "Enum": [
+        [
+          "Working",
+          "Unit"
+        ],
+        [
+          "Waiting",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::Author": {
+      "Struct": [
+        [
+          "session",
+          "Bytes"
+        ],
+        [
+          "lineage",
+          "Bytes"
+        ],
+        [
+          "channel",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "transcript_item",
+          {
+            "Option": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::AuthorIdentity": {
+      "Struct": [
+        [
+          "title",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "provider",
+          {
+            "Option": {
+              "Container": "cagents::agent::Provider"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::Candidate": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "description",
+          "Str"
+        ],
+        [
+          "project",
+          "Str"
+        ],
+        [
+          "worktree",
+          "Str"
+        ],
+        [
+          "branch",
+          "Str"
+        ],
+        [
+          "base_branch",
+          "Str"
+        ],
+        [
+          "author",
+          {
+            "Option": {
+              "Container": "cagents::candidates::Author"
+            }
+          }
+        ],
+        [
+          "created_ms",
+          "U64"
+        ],
+        [
+          "updated_ms",
+          "U64"
+        ],
+        [
+          "state",
+          {
+            "Container": "cagents::candidates::State"
+          }
+        ],
+        [
+          "channel",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "last_viewed_ms",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "worktree_gone",
+          "Bool"
+        ],
+        [
+          "session_ended",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::candidates::DiffStat": {
+      "Struct": [
+        [
+          "files",
+          "U64"
+        ],
+        [
+          "additions",
+          "U64"
+        ],
+        [
+          "deletions",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::candidates::ListFilter": {
+      "Struct": [
+        [
+          "project",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "state",
+          {
+            "Option": {
+              "Container": "cagents::candidates::ListState"
+            }
+          }
+        ],
+        [
+          "has_pull_request",
+          {
+            "Option": "Bool"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::ListRow": {
+      "Struct": [
+        [
+          "candidate",
+          {
+            "Container": "cagents::candidates::Candidate"
+          }
+        ],
+        [
+          "author_identity",
+          {
+            "Option": {
+              "Container": "cagents::candidates::AuthorIdentity"
+            }
+          }
+        ],
+        [
+          "diff_stat",
+          {
+            "Option": {
+              "Container": "cagents::candidates::DiffStat"
+            }
+          }
+        ],
+        [
+          "activity",
+          {
+            "Option": {
+              "Container": "cagents::candidates::Activity"
+            }
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::ListRowsPage": {
+      "Struct": [
+        [
+          "rows",
+          {
+            "Seq": {
+              "Container": "cagents::candidates::ListRow"
+            }
+          }
+        ],
+        [
+          "earlier",
+          {
+            "Option": "I64"
+          }
+        ]
+      ]
+    },
+    "cagents::candidates::ListState": {
+      "Enum": [
+        [
+          "Active",
+          "Unit"
+        ],
+        [
+          "Closed",
+          "Unit"
+        ],
+        [
+          "Open",
+          "Unit"
+        ],
+        [
+          "Queued",
+          "Unit"
+        ],
+        [
+          "Promoted",
+          "Unit"
+        ],
+        [
+          "Discarded",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::State": {
+      "Enum": [
+        [
+          "Open",
+          "Unit"
+        ],
+        [
+          "Queued",
+          {
+            "Struct": [
+              [
+                "mode",
+                {
+                  "Container": "cagents::candidates::StewardMode"
+                }
+              ],
+              [
+                "attempt",
+                "Bytes"
+              ]
+            ]
+          }
+        ],
+        [
+          "Promoted",
+          {
+            "Struct": [
+              [
+                "pull_request",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Discarded",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::candidates::StewardMode": {
+      "Enum": [
+        [
+          "Soft",
+          "Unit"
+        ],
+        [
+          "Merge",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::CandidateList": {
+      "Struct": [
+        [
+          "filter",
+          {
+            "Container": "cagents::candidates::ListFilter"
+          }
+        ],
+        [
+          "before",
+          {
+            "Option": "I64"
+          }
+        ],
+        [
+          "limit",
+          "U16"
+        ]
+      ]
+    }
+  }
+}

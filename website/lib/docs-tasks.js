@@ -40,7 +40,7 @@ export const TASKS = [
     name: "Fix or change something",
     tasks: [
       { title: "Fix an agent that isn't found or won't start", to: "getting-started.md#if-something-goes-wrong", words: "agent not starting not found not installed missing not signed in cagents app won't open doesn't start nothing happens" },
-      { title: "Fix a daemon that stopped replying", to: "user-guide.md#if-the-daemon-stops-replying", words: "daemon not running not responding disconnected restart daemon frozen stuck" },
+      { title: "Fix a background service that stopped replying", to: "user-guide.md#if-the-daemon-stops-replying", words: "daemon not running not responding disconnected restart daemon frozen stuck" },
       { title: "Report a crash", to: "diagnostics.md", words: "crash crashed bug report issue logs log file error logs log where are the logs app crashes on startup" },
       { title: "Find a keyboard shortcut", to: "user-guide.md#navigation", words: "keyboard shortcuts keys hotkeys keybindings" },
       { title: "Change the theme or text size", to: "user-guide.md#settings", words: "change theme dark light mode colors font size appearance zoom make font text bigger smaller larger dark mode" },

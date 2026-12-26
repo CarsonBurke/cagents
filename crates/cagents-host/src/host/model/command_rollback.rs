@@ -351,6 +351,10 @@ pub(super) fn restore(tx: &Transaction<'_>, database: &Path) -> Result<(), Strin
     Ok(())
 }
 
+pub(super) fn has_no_custody(db: &Connection) -> Result<bool, String> {
+    Ok(Custody::read(db)?.0 == 0)
+}
+
 /// Clear only after the restore commit, while holding writer admission again.
 /// If a downgrade won admission first, its custody flags protect its files.
 pub(super) fn clear_restored(db: &mut Connection, database: &Path) -> Result<(), String> {

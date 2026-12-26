@@ -84,6 +84,12 @@ const BUNDLED: &[&str] = &[
     "3720056af233ab26970761c80fc7059b6c9f67223aad032047d7d4838e166ea4",
     // Agents end their work and wait for others as their user has them.
     "7dcd267d18f5daf66f5748b99aaa76d4200b33940b41719b03d5239de744f999",
+    // An agent with full approvals may answer, stop and close any agent.
+    "0418990a08033e1d2d80a93f1b4e0f765530a1a62760bc3e157a41cd0d9e6701",
+    // #10887: a message that begins with `-` goes after `--`.
+    "78875e586f94c08e323fdc4f988d53b90f784248904e26d4e2f2680716eaa0ae",
+    // #8656: where a file opens for an agent without a pane of its own.
+    "b801b079256801e74e932af6b2a21921ca24f66bacf98f1758e3e1ec6ec050a0",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

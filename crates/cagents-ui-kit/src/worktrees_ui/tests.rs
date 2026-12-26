@@ -182,10 +182,10 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
 }
 
 /// #5703: a Git project's key is its common Git directory. Its heading
-/// names the folder a person opened, and a bare repository, which has no
-/// checkout, keeps its own path. Either is said once: not in the heading
-/// while the folder has a row of its own. The project menu's Copy path item names
-/// the same [`SidebarProject::folder`]; this renders only the heading.
+/// names the folder a person opened once, and a bare repository, which has no
+/// checkout, keeps its own path. The main checkout row omits that path so it
+/// is never repeated underneath. The project menu's Copy path item names the
+/// same [`SidebarProject::folder`].
 #[test]
 fn a_project_is_shown_by_its_folder_not_its_git_directory() {
     use cosmic::iced::advanced::{layout, mouse, widget::Tree};
@@ -195,35 +195,26 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
     // A search for the other worktree leaves the folder's row out.
     let fix = || worktree("/src/acme-api-fix", "fix", 0);
     let main = |folder| worktree(folder, "main", 0);
-    for (key, folder, worktrees, query, listed) in [
-        (
-            "/src/acme-api/.git",
-            "/src/acme-api",
-            vec![fix()],
-            "",
-            false,
-        ),
+    for (key, folder, worktrees, query) in [
+        ("/src/acme-api/.git", "/src/acme-api", vec![fix()], ""),
         (
             "/src/acme-api/.git",
             "/src/acme-api",
             vec![main("/src/acme-api"), fix()],
             "",
-            true,
         ),
         (
             "/src/acme-api/.git",
             "/src/acme-api",
             vec![main("/src/acme-api"), fix()],
             "api-fix",
-            false,
         ),
-        ("/src/mirror.git", "/src/mirror.git", vec![], "", false),
+        ("/src/mirror.git", "/src/mirror.git", vec![], ""),
         (
             "/src/mirror.git",
             "/src/mirror.git",
             vec![main("/src/mirror.git"), fix()],
             "",
-            true,
         ),
     ] {
         let mut entity = project("acme-api", worktrees);
@@ -268,9 +259,8 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             .flatten()
             .map(str::to_owned)
             .collect();
-        assert_eq!(
+        assert!(
             text.iter().any(|text| text.contains(folder)),
-            !listed,
             "{key}: {text:?}"
         );
         if key.ends_with("/.git") {
@@ -735,6 +725,81 @@ fn a_channels_panes_that_read_the_same_are_one_session() {
     assert_eq!(listed[0].state, AgentState::Agent(Standing::Working));
     assert_eq!((listed[1].lead, listed[1].panes), (apart.card, 1));
     assert_eq!((listed[3].lead, listed[3].panes), (alone.card, 1));
+    // Different providers sharing one channel title stay distinct sessions so
+    // neither provider is hidden behind the other's count.
+    let mut codex = in_channel(
+        pane(
+            "Fix the login race",
+            AgentState::Agent(Standing::Working),
+            5,
+        ),
+        login,
+    );
+    codex.provider = Some(Provider::Codex);
+    let mixed = sessions(&[second.clone(), codex.clone()]);
+    assert_eq!(mixed.len(), 2);
+    assert_eq!(
+        mixed
+            .iter()
+            .map(|session| (session.provider, session.panes))
+            .collect::<Vec<_>>(),
+        [(Some(Provider::Claude), 1), (Some(Provider::Codex), 1)]
+    );
+}
+
+#[test]
+fn active_session_chips_keep_their_provider_mark_and_name() {
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    let projects = vec![project("atlas", vec![worktree("/src/atlas", "main", 0)])];
+    let row = (projects[0].id, projects[0].worktrees[0].id);
+    let mut working = pane("Fix auth", AgentState::Agent(Standing::Working), 0);
+    working.provider = Some(Provider::Codex);
+    let mut idle = pane("Fix auth", AgentState::Agent(Standing::Idle), 1);
+    idle.provider = Some(Provider::Codex);
+    let mut state = State::default();
+    state.set_agents(Agents::from([(row, vec![working, idle])]));
+    let view = View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &crate::settings::KeyboardShortcuts::default(),
+    };
+    let listed = &state.sessions[&row];
+    assert_eq!(listed.len(), 2);
+    fn max_row_children(node: &layout::Node) -> usize {
+        let own = node.children().len();
+        node.children()
+            .iter()
+            .map(max_row_children)
+            .fold(own, usize::max)
+    }
+    let chip_children = |session: &Session| {
+        let mut element = view.session(session);
+        let mut tree = Tree::new(element.as_widget());
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(300.0, 40.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        max_row_children(&node)
+    };
+    assert_eq!(
+        (chip_children(&listed[0]), chip_children(&listed[1])),
+        (3, 2),
+        "working session chip should keep provider icon beside status mark"
+    );
+    let spoken = names(view.worktree(&projects[0], &projects[0].worktrees[0]));
+    assert!(
+        spoken
+            .iter()
+            .any(|name| name == "Go to Fix auth, Codex, working"),
+        "{spoken:?}"
+    );
 }
 
 /// A pane renamed in a projection that moved only titles is listed under
@@ -827,7 +892,9 @@ fn showing_all_of_a_checkouts_sessions_lists_every_one_and_folds_again() {
     );
     // In tab order, as none is in a channel or was used.
     assert!(
-        folded.iter().any(|n| n == "Go to session 0, idle"),
+        folded
+            .iter()
+            .any(|n| n == "Go to session 0, Claude Code, idle"),
         "{folded:?}"
     );
 
@@ -1055,6 +1122,39 @@ fn a_refused_pull_request_says_why_unless_it_is_known() {
     cagents.github_refusal = None;
     cagents.github_ready = true;
     assert_eq!(item(&cagents, None), Some((create.to_owned(), false)));
+}
+
+/// An unborn branch in the worktrees popover cannot start a new worktree yet;
+/// its grey reason stays "Commit something first" even when a remote exists
+/// because fetching does not give an unborn `HEAD` branch a commit.
+#[test]
+fn an_unborn_branch_in_worktrees_popover_says_commit_something_first() {
+    let mut cagents = project("cagents", vec![worktree("/src/cagents", "main", 0)]);
+    let item = |project: &SidebarProject| {
+        controls(View::new_worktree_from_branch_item(
+            project,
+            &project.worktrees[0],
+        ))
+        .into_iter()
+        .next()
+    };
+    let title = "New worktree from this branch…";
+    assert_eq!(item(&cagents), Some((title.to_owned(), false)));
+
+    cagents.worktrees[0].unborn = true;
+    assert_eq!(
+        item(&cagents),
+        Some((format!("{title}. Commit something first"), true))
+    );
+
+    cagents.github_ready = true;
+    assert_eq!(
+        item(&cagents),
+        Some((format!("{title}. Commit something first"), true))
+    );
+
+    cagents.worktrees[0].unborn = false;
+    assert_eq!(item(&cagents), Some((title.to_owned(), false)));
 }
 
 /// The pane is where a project's pull requests are listed from: a GitHub
@@ -1354,5 +1454,347 @@ fn a_row_reports_that_it_has_shown_why_its_worktree_is_still_there() {
         assert!(!frame(0), "step {step}: not before a moment");
         assert_eq!(frame(1), focused && !modal_open, "step {step}");
         cache = ui.into_cache();
+    }
+}
+
+/// A creation that made nothing reports the same once its reason can be read,
+/// and one still under way reports nothing.
+#[test]
+fn a_row_reports_that_it_has_shown_why_its_worktree_was_not_created() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Size, mouse, window};
+
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    for (phase, focused, reported) in [
+        (WorktreeOperationPhase::Failed, true, true),
+        (WorktreeOperationPhase::Failed, false, false),
+        (WorktreeOperationPhase::Working, true, false),
+    ] {
+        let id = crate::model::OperationId::new();
+        let mut repo = project("repo", vec![worktree("/src/repo", "main", 0)]);
+        repo.operations.push(WorktreeOperationRow {
+            id,
+            label: "feature/one".into(),
+            detail: "The disk is full.".into(),
+            phase,
+            cancellable: false,
+            reopenable: true,
+        });
+        let projects = vec![repo];
+        let mut state = State::default();
+        state.refresh(1, &projects);
+        let mut ui = UserInterface::build(
+            state.view(&projects, &[], None, None, false, focused, &shortcuts),
+            Size::new(800.0, 600.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let start = std::time::Instant::now();
+        let mut shown = false;
+        for seconds in 0..=1 {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                &[Event::Window(window::Event::RedrawRequested(
+                    start + std::time::Duration::from_secs(seconds),
+                ))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            shown |= messages.iter().any(
+                |message| matches!(message, Action::CreationReasonShown(shown) if *shown == id),
+            );
+        }
+        assert_eq!(shown, reported, "{phase:?}, focused: {focused}");
+    }
+}
+
+/// The Menu key opens the menu of the checkout or folder that has the
+/// keyboard, and puts the keyboard in it.
+#[test]
+fn the_menu_key_opens_the_menu_of_the_focused_row() {
+    use crate::ui_controls::accessibility_probe;
+    let projects = vec![
+        project("cagents", vec![worktree("/src/cagents", "main", 0)]),
+        project("notes", vec![]).with_kind(ProjectKind::Folder),
+    ];
+    let checkout = Menu::Worktree(projects[0].id, projects[0].worktrees[0].id);
+    let folder = Menu::Folder(projects[1].id);
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = |modal_open| View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open,
+        shortcuts: &shortcuts,
+    };
+    let rows = |modal_open| {
+        let view = view(modal_open);
+        [
+            (
+                view.worktree(&projects[0], &projects[0].worktrees[0]),
+                checkout,
+            ),
+            (view.folder(&projects[1]), folder),
+        ]
+    };
+    for (row, menu) in rows(false) {
+        let published = accessibility_probe::press_menu_key(row, menu.control_id("open"));
+        assert!(
+            matches!(published[..], [Action::RowMenu(opened)] if opened == menu),
+            "{published:?}"
+        );
+    }
+    for (row, menu) in rows(true) {
+        assert!(accessibility_probe::press_menu_key(row, menu.control_id("open")).is_empty());
+    }
+    let scope = crate::ui_controls::popover_scope(&checkout.control_id("open"));
+    assert!(matches!(
+        state.update(Action::RowMenu(checkout)),
+        Some(Effect::EnterMenu(entered)) if entered == scope
+    ));
+}
+
+/// A row that goes while its menu is open leaves the keyboard to the row
+/// beneath it, or to the one above where it was its project's last.
+#[test]
+fn a_row_that_goes_with_its_menu_open_leaves_the_keyboard_beside_it() {
+    let mut projects = vec![
+        project(
+            "cagents",
+            vec![
+                worktree("/src/cagents", "main", 0),
+                worktree("/src/newer", "newer", 2),
+                worktree("/src/older", "older", 1),
+            ],
+        ),
+        project("other", vec![worktree("/src/other", "main", 0)]),
+    ];
+    let row = |projects: &[SidebarProject], project: usize, worktree: usize| {
+        Menu::Worktree(
+            projects[project].id,
+            projects[project].worktrees[worktree].id,
+        )
+    };
+    let [main, newer, older] = [0, 1, 2].map(|worktree| row(&projects, 0, worktree));
+    let other = Menu::Project(projects[1].id);
+    let mut state = State::default();
+    assert_eq!(state.refresh(1, &projects), None);
+
+    drop(state.update(Action::RowMenu(newer)));
+    projects[0].worktrees.remove(1);
+    assert_eq!(state.refresh(2, &projects), Some(older.row_id()));
+    assert_eq!(state.menu, None);
+
+    drop(state.update(Action::RowMenu(older)));
+    projects[0].worktrees.remove(1);
+    assert_eq!(state.refresh(3, &projects), Some(main.row_id()));
+
+    // Its whole project gone, the next one's heading has only its actions.
+    drop(state.update(Action::RowMenu(main)));
+    projects.remove(0);
+    assert_eq!(
+        state.refresh(4, &projects),
+        Some(other.control_id("actions"))
+    );
+
+    // With no menu open, the keyboard is nobody's here to move.
+    projects.clear();
+    assert_eq!(state.refresh(5, &projects), None);
+}
+
+#[test]
+fn a_worktree_with_only_untracked_files_shows_dirty_icon_and_label() {
+    let mut dirty = worktree("/src/feat-auth-middleware", "feat/auth-middleware", 1);
+    dirty.apply_status(&crate::repository::StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            untracked: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mut clean = worktree("/src/widgets", "main", 0);
+    clean.apply_status(&crate::repository::StatusSnapshot::default());
+
+    let repo = project("widgets", vec![clean, dirty]);
+    let feature_key = (repo.id, repo.worktrees[1].id);
+    let projects = vec![repo];
+    let mut state = State::default();
+    state.refresh(1, &projects);
+    state.set_agents(Agents::from([(
+        feature_key,
+        vec![Agent {
+            card: CardId::new(),
+            title: "auth".into(),
+            provider: None,
+            state: AgentState::Shell,
+            channel: None,
+            last_used: Some(0),
+            position: 0,
+        }],
+    )]));
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: &projects,
+        editors: &[],
+        device: None,
+        current: Some(feature_key),
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+
+    let clean_names = names(view.worktree(&projects[0], &projects[0].worktrees[0]));
+    assert!(
+        !clean_names.iter().any(|name| name.contains("uncommitted")),
+        "clean worktree should not show dirty icon: {clean_names:?}"
+    );
+    assert!(
+        clean_names
+            .iter()
+            .any(|name| name == "Open main, main checkout"),
+        "{clean_names:?}"
+    );
+
+    let dirty_names = names(view.worktree(&projects[0], &projects[0].worktrees[1]));
+    assert!(
+        dirty_names
+            .iter()
+            .any(|name| name == "1 uncommitted change"),
+        "untracked-only worktree should render the dirty icon: {dirty_names:?}"
+    );
+    assert!(
+        dirty_names
+            .iter()
+            .any(|name| name == "Open feat/auth-middleware, current, 1 change, 1 pane open in it"),
+        "untracked-only worktree row label should include change count: {dirty_names:?}"
+    );
+}
+
+#[test]
+fn worktree_path_label_hides_standard_locations_and_highlights_custom_ones() {
+    let primary = worktree("/src/acme-api", "main", 0);
+    let standard = worktree("/src/acme-api/.worktrees/feat-search", "feat-search", 1);
+    let nested_slashed = worktree("/src/acme-api/.worktrees/fix/cache-key", "fix/cache-key", 2);
+    let slugged = worktree("/src/acme-api/.worktrees/fix-cache-key", "fix/cache-key", 3);
+    let custom_inside = worktree("/src/acme-api/.worktrees/cache-key", "fix/cache-key", 4);
+    let external = worktree("/scratch/acme-hotfix", "hotfix/login", 5);
+    let repo = project(
+        "acme-api",
+        vec![
+            primary,
+            standard,
+            nested_slashed,
+            slugged,
+            custom_inside,
+            external,
+        ],
+    );
+
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[0]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[1]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[2]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[3]), None);
+    assert_eq!(
+        worktree_path_label(&repo, &repo.worktrees[4]).as_deref(),
+        Some(".worktrees/cache-key")
+    );
+    assert_eq!(
+        worktree_path_label(&repo, &repo.worktrees[5]).as_deref(),
+        Some("/scratch/acme-hotfix")
+    );
+}
+
+#[test]
+fn a_detached_worktree_explains_why_create_pull_request_is_disabled() {
+    let mut wt = worktree("/src/cagents/.worktrees/exp", "a1b2c3d", 0);
+    wt.detached = true;
+    wt.branch = None;
+    let mut repo = project("cagents", vec![wt]);
+    repo.github_ready = true;
+    let state = State::default();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: std::slice::from_ref(&repo),
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let item = view
+        .pull_request_item(&repo, &repo.worktrees[0])
+        .expect("GitHub-ready project offers pull request item");
+    assert_eq!(
+        controls(item).into_iter().next(),
+        Some((
+            "Create pull request…. Detached HEAD has no branch".to_owned(),
+            true
+        ))
+    );
+}
+
+#[test]
+fn long_branch_name_keeps_trailing_facts_and_menu_inside_narrow_row() {
+    let long_branch =
+        "fix/auth-token-refresh-race-on-reconnect-with-concurrent-daemon-restart-handoff";
+    let mut wt = worktree(
+        &format!("/src/acme-api/.worktrees/{long_branch}"),
+        long_branch,
+        1,
+    );
+    wt.apply_status(&crate::repository::StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            unstaged: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let repo = project("acme-api", vec![worktree("/src/acme-api", "main", 0), wt]);
+    let state = State::default();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: std::slice::from_ref(&repo),
+        editors: &[],
+        device: None,
+        current: Some((repo.id, repo.worktrees[1].id)),
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let action_name = format!("{long_branch} actions");
+    let control_rect = |width: f32, target: &str| {
+        crate::ui_controls::accessibility_probe::control_bounds(
+            view.worktree(&repo, &repo.worktrees[1]),
+            width,
+        )
+        .into_iter()
+        .find(|(name, _)| name == target)
+        .unwrap_or_else(|| panic!("missing {target:?} at width {width}"))
+        .1
+    };
+    let wide_actions = control_rect(1200.0, &action_name);
+    for width in [900.0, 420.0, 320.0] {
+        let narrow_actions = control_rect(width, &action_name);
+        assert!(
+            narrow_actions.x >= 0.0 && narrow_actions.x + narrow_actions.width <= width + 0.5,
+            "{width}: actions button left row bounds: {narrow_actions:?}"
+        );
+        assert!(
+            (narrow_actions.width - wide_actions.width).abs() < 0.5,
+            "{width}: actions button was cut to {narrow_actions:?} from {wide_actions:?}"
+        );
     }
 }

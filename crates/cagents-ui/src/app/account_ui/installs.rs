@@ -72,31 +72,16 @@ impl Cagents {
         if !self.account_ui.cli_missing(provider) {
             return self.locate_accounts();
         }
-        let home = if crate::device::is_remote() {
-            crate::device::home().cloned()
-        } else {
-            std::env::var_os("HOME").map(PathBuf::from)
-        };
-        let shell = home
-            .ok_or_else(|| "The home folder isn't known".to_owned())
-            .and_then(|home| LaunchRecipe::shell(home).map_err(|error| error.to_string()));
-        let mut shell = match shell {
-            Ok(shell) => shell,
-            Err(error) => {
+        let title = format!("Install {}", install::name(provider));
+        self.open_script_terminal(title, |shell| install::recipe(provider, shell))
+            .unwrap_or_else(|error| {
                 self.status = Some(TransientNotice::failure(
                     Raised::Asked,
                     format!("Couldn't install {}.", install::name(provider)),
                     error,
                 ));
-                return Task::none();
-            }
-        };
-        if let Some(program) = crate::device::shell() {
-            shell.program = program.to_owned();
-        }
-        let session = fresh_terminal_session(install::recipe(provider, shell));
-        let title = format!("Install {}", install::name(provider));
-        self.insert_filed_terminal_card(session, None, None, Some(title))
+                Task::none()
+            })
     }
 
     /// Follows the installs whose tabs are open, at the end of an update.

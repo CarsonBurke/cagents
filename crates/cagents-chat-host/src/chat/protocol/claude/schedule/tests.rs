@@ -645,3 +645,25 @@ fn only_cagents_shows_or_stops_a_schedule_it_keeps() {
             .is_err()
     );
 }
+
+#[test]
+fn a_job_claude_worded_no_schedule_for_says_when_it_ran() {
+    let job = |cron: &str| ScheduledJob {
+        cron: cron.into(),
+        prompt: "Check the build".into(),
+        recurring: true,
+        ..Default::default()
+    };
+    let schedule = Schedule {
+        // No plain words are right for the second: it runs at :00 and :45.
+        jobs: vec![job("*/10 * * * *"), job("*/45 * * * *")],
+        ..Default::default()
+    };
+    assert_eq!(
+        described(&schedule, NOW, |_| true),
+        [
+            "Every 10 min: Check the build",
+            "*/45 * * * *: Check the build",
+        ]
+    );
+}

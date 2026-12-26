@@ -1,6 +1,9 @@
 //! Each pane's own inspector, docked on the pane's trailing edge.
 //!
 //! A pane opens and closes its inspector independently of every other pane.
+//! Only how it starts looks at the others: one opened beside a pane that
+//! already has its inspector open on the same worktree starts closed, so the
+//! two don't squeeze both panes' content to say one thing.
 //! Closed, the pane keeps only the toggle, floating over its content's
 //! top-right corner, so it takes no row of its own. Open, the inspector docks
 //! beside the pane's content, taking a part of the pane that [`width`] works
@@ -52,9 +55,9 @@ pub(super) const TOGGLE_INSET: f32 = CARD_GAP + CARD_PADDING;
 /// width, so it takes a deliberate pull.
 const CLOSE_BELOW: f32 = design::INSPECTOR_MIN_WIDTH - 56.0;
 
-/// Content stops a standard gap before the floating toggle's leading edge,
-/// wherever the pane puts it.
-pub(super) const TOGGLE_CLEARANCE: f32 = TOGGLE_INSET + design::PRIMARY_CONTROL_SIZE + space::S;
+/// Height of the top-of-pane hover trigger band that reveals corner actions
+/// (split-view slot actions and the pane's closed inspector toggle).
+pub(super) const CORNER_TRIGGER_BAND: f32 = 56.0;
 
 /// Whether a pane of `kind` can have an inspector.
 ///
@@ -102,8 +105,9 @@ struct PaneState {
     /// Whether the inspector is open: as the user left it, or, until they
     /// open or close it, as the default says.
     open: bool,
-    /// Whether the user opened or closed it, so `open` is their choice and
-    /// the default no longer applies. This is what is saved.
+    /// Whether the user opened or closed it, or it started closed beside
+    /// one on the same worktree, so the default no longer applies. This is
+    /// what is saved.
     chosen: bool,
     /// Open, but closed for now because the pane is too narrow for it.
     narrowed: bool,
@@ -140,9 +144,10 @@ impl PaneState {
     }
 }
 
-/// The panes whose inspectors the user opened or closed, as a window view
-/// saves them. Every other pane follows the default.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// The panes whose inspectors the user opened or closed, or which started
+/// closed beside another on the same worktree, as a window view saves them.
+/// Every other pane follows the default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Choices {
     pub(super) opened: Vec<CardId>,
@@ -153,9 +158,10 @@ pub(super) struct Choices {
 #[derive(Debug, Default)]
 pub(super) struct PaneInspectors {
     panes: HashMap<CardId, PaneState>,
-    /// What the user chose for panes this window has not seen yet: those
-    /// saved, as a workspace restored after the window view brings them, and
-    /// copies of panes whose inspectors the user opened or closed.
+    /// How panes this window has not seen yet start, other than as the
+    /// default says: those saved, as a workspace restored after the window
+    /// view brings them, copies of panes whose inspectors the user opened or
+    /// closed, and those that [start closed](Self::start_closed).
     restored: HashMap<CardId, bool>,
     /// Whether a pane the user has not opened or closed an inspector in has
     /// it open.
@@ -184,6 +190,8 @@ pub(super) struct PaneInspectors {
     uncovered: Option<CardId>,
     /// The drag resizing an inspector, from its first step to its end.
     drag: Option<WidthDrag>,
+    /// The pane whose inspector has its menu open.
+    menu: Option<CardId>,
 }
 
 /// What an incremental sync of the inspectors depends on besides the durable
@@ -313,19 +321,11 @@ impl PaneInspectors {
     /// cards `known` says still exist and can have an inspector.
     pub(super) fn choices(&self, known: impl Fn(CardId) -> bool) -> Choices {
         let mut choices = Choices::default();
-        let chosen = self
-            .panes
-            .iter()
-            .filter(|(_, pane)| pane.chosen)
-            .map(|(card, pane)| (*card, pane.open))
-            .chain(self.restored.iter().map(|(card, open)| (*card, *open)));
-        for (card, open) in chosen {
-            if known(card) {
-                if open {
-                    choices.opened.push(card);
-                } else {
-                    choices.closed.push(card);
-                }
+        for (card, open) in self.chosen(known) {
+            if open {
+                choices.opened.push(card);
+            } else {
+                choices.closed.push(card);
             }
         }
         for list in [&mut choices.opened, &mut choices.closed] {
@@ -335,9 +335,17 @@ impl PaneInspectors {
         choices
     }
 
+    fn chosen(&self, known: impl Fn(CardId) -> bool) -> impl Iterator<Item = (CardId, bool)> {
+        (self.panes.iter())
+            .filter(|(_, pane)| pane.chosen)
+            .map(|(card, pane)| (*card, pane.open))
+            .chain(self.restored.iter().map(|(card, open)| (*card, *open)))
+            .filter(move |(card, _)| known(*card))
+    }
+
     /// Starts `copy`, a pane split from `source`, with `source`'s inspector
-    /// as the user left it, or, if they never opened or closed it, as the
-    /// default says.
+    /// as the user left it, or, if they never opened or closed it, as any
+    /// new pane's starts.
     pub(super) fn inherit(&mut self, source: CardId, copy: CardId) {
         let choice = match self.panes.get(&source) {
             Some(pane) => pane.chosen.then_some(pane.open),
@@ -347,6 +355,38 @@ impl PaneInspectors {
             self.restored.insert(copy, open);
             self.synced = None;
         }
+    }
+
+    /// Starts `successor`, a pane about to take `replaced`'s place, with
+    /// `replaced`'s inspector: as the user left it, or following the default
+    /// whatever the panes beside it show.
+    pub(super) fn succeed(&mut self, replaced: CardId, successor: CardId) {
+        self.inherit(replaced, successor);
+        if !self.restored.contains_key(&successor) {
+            self.panes.insert(
+                successor,
+                PaneState {
+                    open: self.open_by_default,
+                    ..PaneState::default()
+                },
+            );
+            self.synced = None;
+        }
+    }
+
+    /// Whether `card` is a pane not seen yet, whose inspector would open only
+    /// because the default says so.
+    fn starts_open_by_default(&self, card: CardId) -> bool {
+        self.open_by_default
+            && !self.panes.contains_key(&card)
+            && !self.restored.contains_key(&card)
+    }
+
+    /// Starts `card`, a pane not seen yet, with its inspector closed. It is
+    /// kept as the user's own choice is, so a restart doesn't open it.
+    fn start_closed(&mut self, card: CardId) {
+        self.restored.insert(card, false);
+        self.synced = None;
     }
 
     /// Whether the pane's inspector is open on screen.
@@ -400,6 +440,25 @@ impl PaneInspectors {
         self.drag.is_some_and(|drag| drag.card == card)
     }
 
+    /// The pane whose open inspector shows its menu.
+    pub(super) fn menu(&self) -> Option<CardId> {
+        self.menu.filter(|card| self.is_open(*card))
+    }
+
+    /// Opens the menu of the pane's inspector, or closes it if it is open;
+    /// returns whether it opened.
+    pub(super) fn toggle_menu(&mut self, card: CardId) -> bool {
+        self.menu = (self.menu() != Some(card)).then_some(card);
+        self.menu.is_some()
+    }
+
+    /// Closes the open menu; returns whether one was.
+    pub(super) fn close_menu(&mut self) -> bool {
+        let open = self.menu().is_some();
+        self.menu = None;
+        open
+    }
+
     pub(super) fn finish_drag(&mut self) {
         self.drag = None;
     }
@@ -431,6 +490,7 @@ impl PaneInspectors {
     ) -> bool {
         let from = self.progress(card, frame);
         self.uncovered = None;
+        self.menu = None;
         let pane = self.panes.entry(card).or_default();
         self.restored.remove(&card);
         if pane.shown() == open {
@@ -480,6 +540,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         let mut changed = false;
+        self.menu = None;
         for (card, narrow) in cards {
             let from = self.progress(card, frame);
             let restored = self.restored.remove(&card);
@@ -542,6 +603,7 @@ impl PaneInspectors {
     /// whether anything changed.
     pub(super) fn expand(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -569,6 +631,7 @@ impl PaneInspectors {
     /// anything changed.
     pub(super) fn collapse(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -600,6 +663,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         self.uncovered = None;
+        self.menu = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -950,6 +1014,7 @@ pub(super) fn pane_inspector_toggle_view(
     open: bool,
     toggle_shortcut: Option<&str>,
     modal_open: bool,
+    fade: Option<crate::ui_controls::Fade>,
 ) -> Element<'static, Message> {
     let label = crate::interaction::RichTip::new(
         workspace_widget::shortcut_descriptor(workspace_widget::GlobalShortcut::ToggleInspector)
@@ -959,11 +1024,54 @@ pub(super) fn pane_inspector_toggle_view(
     // A pressed toggle, as the chrome's others are: open, it takes the
     // selected fill with its glyph in the ink, keeps it while a dialog
     // disables it, and is announced as pressed.
-    crate::ui_controls::icon_button(Icon::SplitPanel, label)
+    let mut button = crate::ui_controls::icon_button(Icon::SplitPanel, label)
         .pressed(open)
         .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
-        .id(id)
-        .into()
+        .id(id);
+    if let Some(fade) = fade {
+        button = button.fade(fade);
+    }
+    button.into()
+}
+
+/// Wraps `content` with a unified hover/focus-revealed top-right corner group
+/// holding optional workspace slot actions and/or the closed pane inspector
+/// toggle in a single horizontal row. Keeps the same outer widget shape even
+/// when no actions are mounted so toggling the inspector or workspace never
+/// remounts `content`.
+pub(super) fn pane_corner_actions<'a>(
+    card: CardId,
+    content: Element<'a, Message>,
+    slot: Option<&slots::SlotCornerProps>,
+    toggle: Option<Element<'a, Message>>,
+    fade: crate::ui_controls::Fade,
+    modal_open: bool,
+    inset: Padding,
+    band_height: f32,
+    dense: bool,
+    tip_above: bool,
+) -> Element<'a, Message> {
+    let mut buttons: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    if let Some(slot) = slot {
+        buttons.extend(slots::slot_corner_buttons(
+            card,
+            slot,
+            modal_open,
+            fade.clone(),
+            dense,
+            tip_above,
+        ));
+    }
+    if let Some(toggle) = toggle {
+        buttons.push(toggle);
+    }
+    let actions = (!buttons.is_empty()).then(|| {
+        widget::row::with_children(buttons)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into()
+    });
+    crate::ui_controls::corner_actions(content, actions, fade, band_height, inset)
 }
 
 /// Same tree shape as [`Cagents::with_pane_inspector`] while the inspector is
@@ -973,14 +1081,37 @@ pub(super) fn with_closed_pane_inspector_view(
     card: CardId,
     content: Element<'static, Message>,
     props: &ClosedInspectorProps,
+    slot: Option<&slots::SlotCornerProps>,
     toggle_shortcut: Option<&str>,
     modal_open: bool,
 ) -> Element<'static, Message> {
-    let toggle =
-        pane_inspector_toggle_view(card, props.id.clone(), false, toggle_shortcut, modal_open);
-    let toggle = floating_toggle(toggle, f32::from_bits(props.trailing_gap_bits));
+    let fade = crate::ui_controls::Fade::new();
+    let trailing_gap = f32::from_bits(props.trailing_gap_bits);
+    let inset = Padding::ZERO
+        .top(TOGGLE_INSET)
+        .right(trailing_gap + CARD_PADDING);
+    let toggle = pane_inspector_toggle_view(
+        card,
+        props.id.clone(),
+        false,
+        toggle_shortcut,
+        modal_open,
+        Some(fade.clone()),
+    );
+    let content = pane_corner_actions(
+        card,
+        content,
+        slot,
+        Some(toggle),
+        fade,
+        modal_open,
+        inset,
+        CORNER_TRIGGER_BAND,
+        false,
+        false,
+    );
     let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into());
-    let front = crate::interaction::layer(spanning_space(), toggle);
+    let front = crate::interaction::layer(spanning_space(), iced::widget::Space::new().into());
     let front = crate::interaction::layer(front, iced::widget::Space::new().into());
     crate::interaction::layer(row, front)
 }
@@ -992,24 +1123,6 @@ fn spanning_space<'a>() -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
-}
-
-/// `toggle`, floating over the top-right corner of the pane's content, where
-/// it sits in the open inspector's toolbar.
-fn floating_toggle<'a>(toggle: Element<'a, Message>, trailing_gap: f32) -> Element<'a, Message> {
-    widget::container(
-        widget::container(toggle).class(cosmic::theme::Container::custom(floating_toggle_style)),
-    )
-    .padding(
-        Padding::ZERO
-            .top(TOGGLE_INSET)
-            .right(trailing_gap + CARD_PADDING),
-    )
-    .align_x(Alignment::End)
-    .align_y(Alignment::Start)
-    .width(Length::Fill)
-    .height(Length::Shrink)
-    .into()
 }
 
 impl Cagents {
@@ -1121,6 +1234,17 @@ impl Cagents {
             .choices(|card| self.keep_inspector_choice(card))
     }
 
+    /// A number that stays the same while [`Self::saved_inspector_choices`]
+    /// does.
+    pub(super) fn inspector_choices_stamp(&self) -> u64 {
+        use std::hash::BuildHasher;
+        let hasher = foldhash::fast::FixedState::default();
+        (self
+            .pane_inspectors
+            .chosen(|card| self.keep_inspector_choice(card)))
+        .fold(0, |all, choice| all.wrapping_add(hasher.hash_one(choice)))
+    }
+
     fn keep_inspector_choice(&self, card: CardId) -> bool {
         // The window can save its view before the daemon's panes arrive.
         // Keep choices still waiting to be admitted unless retirement is known.
@@ -1157,8 +1281,11 @@ impl Cagents {
         {
             return self.expand_pane_inspector(card);
         }
-        let closing_overlay =
-            !open && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
+        let closing_layout = if open {
+            None
+        } else {
+            self.pane_inspector_layout(card)
+        };
         if !self.pane_inspectors.set_open(
             card,
             open,
@@ -1171,12 +1298,16 @@ impl Cagents {
         self.frame_clock.reset();
         self.owe_projection(OwedProjection::full().saving_view());
         // An inspector opened over the pane's content takes the keyboard
-        // from it, so typing never lands in content it hides.
-        if closing_overlay
+        // from it, so typing never lands in content it hides. Closing a
+        // docked inspector returns the keyboard to its pane when a control
+        // inside it held focus.
+        if closing_layout == Some(InspectorLayout::Overlay)
             || (open && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay))
         {
             iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
                 .map(cosmic::Action::App)
+        } else if closing_layout == Some(InspectorLayout::Docked) {
+            self.return_focus_from_closing_inspectors([card])
         } else {
             Task::none()
         }
@@ -1200,6 +1331,57 @@ impl Cagents {
         self.set_pane_inspector_open(card, open)
     }
 
+    /// Whether the pane's inspector is open beside its content.
+    fn inspector_docked_open(&self, card: CardId) -> bool {
+        self.pane_inspectors.is_open(card)
+            && self.pane_inspector_layout(card) == Some(InspectorLayout::Docked)
+    }
+
+    /// Answers the inspector shortcut, pressed with the keyboard at `place`.
+    ///
+    /// A docked inspector covers nothing, and is often opened for a glance,
+    /// so what is being typed in the pane goes on. The next Tab leads into
+    /// it. One closed with the keyboard inside gives that back to the pane.
+    pub(super) fn toggle_inspector_by_key(
+        &mut self,
+        place: crate::input_trace::KeyboardPlace,
+    ) -> Task<Message> {
+        let pane = self.focused_inspector_pane();
+        let was_docked = pane.is_some_and(|card| self.inspector_docked_open(card));
+        let toggled = self.run_workspace_command(
+            workspace_widget::GlobalShortcut::ToggleInspector,
+            keyboard::Modifiers::empty(),
+        );
+        match pane {
+            Some(card) if !was_docked && self.inspector_docked_open(card) => {
+                crate::interaction::lead_tab_to(context_sections::section_header_id(
+                    card,
+                    context_sections::Section::Workspace,
+                ));
+                toggled
+            }
+            Some(card)
+                if was_docked && !self.pane_inspectors.is_open(card) && place.in_inspector() =>
+            {
+                Task::batch([toggled, self.focus_pane_keyboard(card)])
+            }
+            _ => toggled,
+        }
+    }
+
+    /// Returns the keyboard from `card`'s docked inspector to the pane's own
+    /// control, and leaves the inspector open.
+    pub(super) fn leave_pane_inspector(&mut self, card: CardId) -> Task<Message> {
+        // The pointer may have activated another pane since.
+        let update = self
+            .workspace
+            .focus_without_scrolling(card)
+            .unwrap_or_else(|_| ViewportUpdate::unchanged());
+        self.workspace.take_widget_focus_request();
+        let viewport = self.apply_viewport(update, false, DurableChange::None);
+        Task::batch([viewport, self.focus_pane_keyboard(card)])
+    }
+
     /// The panes on screen in the strip that have an inspector to show now;
     /// one hidden while it closes counts for neither the button nor the
     /// toggle.
@@ -1217,6 +1399,58 @@ impl Cagents {
         Some(panes.any(|card| self.pane_inspectors.keeps_open(card)))
     }
 
+    /// Moves keyboard focus out of any closing inspector in `closing` that
+    /// currently holds it, leaving focus alone when another control in the
+    /// window holds it.
+    ///
+    /// For the focused pane, focus goes straight to its own control (or its
+    /// toggle while an overlay is sliding away) in the same frame, except when
+    /// a chat's input is still loading so [`Message::LeavePaneInspector`]
+    /// records `keyboard_owed` only if focus actually came from the inspector.
+    /// For a secondary pane, [`Message::LeavePaneInspector`] focuses that pane
+    /// without scrolling and hands it the keyboard. When a click on a toggle
+    /// button already blurred a field inside the closing inspector, focus
+    /// returns to the focused pane's control (or closing overlay's toggle) if
+    /// mounted.
+    fn return_focus_from_closing_inspectors(
+        &self,
+        closing: impl IntoIterator<Item = CardId>,
+    ) -> Task<Message> {
+        let focused = self.workspace.focused();
+        let mut focused_overlay = None;
+        let containers: Vec<(widget::Id, workspace_widget::ContainerExit<Message>)> = closing
+            .into_iter()
+            .map(|card| {
+                let is_overlay = self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
+                if focused == Some(card) && is_overlay {
+                    focused_overlay = Some(card);
+                }
+                let exit = if focused == Some(card) && is_overlay {
+                    workspace_widget::ContainerExit::Focus(self.pane_inspector_toggle_id(card))
+                } else if focused == Some(card) && !self.owes_chat_input(card) {
+                    workspace_widget::ContainerExit::Focus(self.pane_control_for_keys(card))
+                } else {
+                    workspace_widget::ContainerExit::Notify(Message::LeavePaneInspector(card))
+                };
+                (pane_inspector_panel_id(card), exit)
+            })
+            .collect();
+        if containers.is_empty() {
+            return Task::none();
+        }
+        let unheld_fallback = if let Some(card) =
+            focused_overlay.filter(|_| !self.modal_is_open() && !self.workspace_inputs_blocked())
+        {
+            Some(self.pane_inspector_toggle_id(card))
+        } else {
+            focused
+                .filter(|card| !self.modal_is_open() && self.card_holds_keyboard(*card))
+                .map(|card| self.pane_control_for_keys(card))
+        };
+        workspace_widget::leave_focused_container(containers, unheld_fallback)
+            .map(cosmic::Action::App)
+    }
+
     /// Closes the inspector of every pane in the strip if any keeps one
     /// open, and opens every one otherwise. Each pane keeps the result as
     /// its own choice, as its own toggle would make it, so toggling one pane
@@ -1227,13 +1461,20 @@ impl Cagents {
             return Task::none();
         };
         let open = !any_open;
-        let focused_overlay = self.workspace.focused().filter(|card| {
-            !open && self.pane_inspector_layout(*card) == Some(InspectorLayout::Overlay)
-        });
         let cards: Vec<(CardId, bool)> = self
             .strip_inspector_panes()
             .map(|card| (card, self.pane_too_narrow(card)))
             .collect();
+        let closing: Vec<CardId> = if open {
+            Vec::new()
+        } else {
+            cards
+                .iter()
+                .filter_map(|(card, _)| {
+                    self.pane_inspector_layout(*card).is_some().then_some(*card)
+                })
+                .collect()
+        };
         if !self
             .pane_inspectors
             .set_all_open(cards, open, self.frame_clock.frame(), Instant::now())
@@ -1242,12 +1483,10 @@ impl Cagents {
         }
         self.frame_clock.reset();
         self.owe_projection(OwedProjection::full().saving_view());
-        // The inspector covering the focused pane's content held the
-        // keyboard; its toggle takes it back, as closing that one alone does.
-        focused_overlay.map_or_else(Task::none, |card| {
-            iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
-                .map(cosmic::Action::App)
-        })
+        // Any closing inspector that held the keyboard returns it to its pane
+        // (or, for a closing overlay on the focused pane, to its toggle)
+        // before the panel unmounts, while leaving focus elsewhere alone.
+        self.return_focus_from_closing_inspectors(closing)
     }
 
     /// The header's control showing or hiding every pane's inspector, which
@@ -1369,6 +1608,18 @@ impl Cagents {
                 && !self.pane_inspectors.is_open(*card)
                 && self.pane_inspector_layout(*card) == Some(InspectorLayout::Overlay)
         });
+        let closing_other: Vec<CardId> = if self.modal_is_open() {
+            Vec::new()
+        } else {
+            self.workspace
+                .shown()
+                .filter(|card| {
+                    !self.pane_inspectors.is_open(*card)
+                        && self.pane_inspector_layout(*card).is_some()
+                        && Some(*card) != closing_overlay
+                })
+                .collect()
+        };
         if !self.pane_inspectors.advance(now) {
             return Task::none();
         }
@@ -1392,13 +1643,23 @@ impl Cagents {
             }
             Some(card) => workspace_widget::focus_if_unheld(self.pane_inspector_toggle_id(card))
                 .map(cosmic::Action::App),
+            None if closing_other
+                .iter()
+                .any(|card| self.pane_inspector_layout(*card).is_none()) =>
+            {
+                self.workspace
+                    .focused()
+                    .filter(|card| self.card_holds_keyboard(*card))
+                    .map_or_else(Task::none, |card| {
+                        workspace_widget::focus_if_unheld(self.pane_control_for_keys(card))
+                            .map(cosmic::Action::App)
+                    })
+            }
             None => Task::none(),
         };
         Task::batch([self.rebind_source_control(), focus])
     }
 
-    /// Runs at the tail of every update, before the source-control rebind;
-    /// see [`PaneInspectors::sync`].
     /// Opens or closes every inspector the user has not opened or closed,
     /// as the open-by-default setting now says.
     pub(super) fn set_inspectors_open_by_default(&mut self, open: bool) {
@@ -1415,7 +1676,44 @@ impl Cagents {
         });
     }
 
+    /// The worktree whose changes and files `card`'s inspector shows.
+    fn inspector_worktree(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        self.pane_worktree_key(card, &self.work_summary(card).scope)
+    }
+
+    /// Whether another pane in view with `card` keeps its inspector open on
+    /// the worktree `card`'s own would show.
+    fn worktree_shown_beside(&self, card: CardId) -> bool {
+        if !self.workspace.rests_in_view(card) {
+            return false;
+        }
+        let Some(worktree) = self.inspector_worktree(card) else {
+            return false;
+        };
+        self.workspace.shown().any(|other| {
+            other != card
+                && self.pane_inspectors.keeps_open(other)
+                && self.workspace.rests_in_view(other)
+                && self.inspector_worktree(other).as_ref() == Some(&worktree)
+        })
+    }
+
+    /// Runs at the tail of every update, before the source-control rebind;
+    /// see [`PaneInspectors::sync`].
     pub(super) fn sync_pane_inspectors(&mut self) {
+        // Panes opened since the last sync, in the strip that shows them.
+        let beside: Vec<CardId> = self
+            .workspace
+            .shown()
+            .filter(|card| {
+                self.pane_inspectors.starts_open_by_default(*card)
+                    && self.pane_has_inspector(*card)
+                    && self.worktree_shown_beside(*card)
+            })
+            .collect();
+        for card in beside {
+            self.pane_inspectors.start_closed(card);
+        }
         let browsers_available = self.active_workspace.is_some();
         let inputs = SyncInputs {
             focused: self.workspace.focused(),
@@ -1461,6 +1759,13 @@ impl Cagents {
         }) {
             self.pane_inspectors.finish_drag();
         }
+        // Nor does anything close the menu of a pane gone from the screen,
+        // which would keep every browser's page hidden for it.
+        if self.pane_inspectors.menu.is_some_and(|card| {
+            workspace.visibility(card) != Some(crate::workspace::VisibilityClass::Visible)
+        }) {
+            self.pane_inspectors.close_menu();
+        }
         self.release_undrawn_agents_holds();
     }
 
@@ -1486,6 +1791,15 @@ impl Cagents {
         card: CardId,
         open: bool,
     ) -> Element<'static, Message> {
+        self.pane_inspector_toggle_with_fade(card, open, None)
+    }
+
+    fn pane_inspector_toggle_with_fade(
+        &self,
+        card: CardId,
+        open: bool,
+        fade: Option<crate::ui_controls::Fade>,
+    ) -> Element<'static, Message> {
         let shortcut = workspace_widget::primary_shortcut(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
@@ -1496,6 +1810,7 @@ impl Cagents {
             open,
             shortcut.as_deref(),
             self.modal_is_open(),
+            fade,
         )
     }
 
@@ -1508,26 +1823,74 @@ impl Cagents {
         }
     }
 
+    /// Trailing horizontal clearance needed by transient top bars (active Find
+    /// bar, active image viewer toolbar) so their right-edge controls stay
+    /// clickable when the pointer reveals the pane's top-right corner group.
+    /// Resting pane content (chat messages, terminal rows) uses `0.0`.
+    pub(super) fn pane_corner_clearance(&self, card: CardId) -> f32 {
+        let layout = self.pane_inspector_layout(card);
+        let toggle_count = usize::from(self.pane_has_inspector(card) && layout.is_none());
+        let slot_count = if self.is_workspace_slot(card) {
+            2 + usize::from(self.slot_home_label(card).is_some())
+        } else {
+            0
+        };
+        let count = toggle_count + slot_count;
+        if count == 0 {
+            return 0.0;
+        }
+        let right_offset = if layout.is_none() {
+            self.card_trailing_gap(card) + CARD_PADDING
+        } else {
+            space::S
+        };
+        right_offset
+            + count as f32 * design::PRIMARY_CONTROL_SIZE
+            + count.saturating_sub(1) as f32 * space::XXS
+            + space::S
+    }
+
     pub(super) fn with_pane_inspector<'a>(
         &'a self,
         card: CardId,
         content: Element<'a, Message>,
         toolbar_hosts_toggle: bool,
+        slot: Option<&slots::SlotCornerProps>,
     ) -> Element<'a, Message> {
         let layout = self.pane_inspector_layout(card);
         let width = self.pane_inspector_width(card);
         let progress = self.pane_inspector_progress(card);
         let open = self.pane_inspectors.is_open(card);
         let space = || -> Element<'a, Message> { iced::widget::Space::new().into() };
+
+        // Panes with their own top toolbar (Browser, open file in Repository)
+        // mount their inspector toggle in the toolbar and host workspace slot
+        // actions clear of those toolbar buttons, so keep the outer wrapper's
+        // actions empty (preserving constant widget tree shape).
+        let fade = crate::ui_controls::Fade::new();
+        let show_floating_toggle = layout.is_none() && !toolbar_hosts_toggle;
+        let right_offset = if layout.is_none() {
+            self.card_trailing_gap(card) + CARD_PADDING
+        } else {
+            space::S
+        };
+        let toggle = show_floating_toggle
+            .then(|| self.pane_inspector_toggle_with_fade(card, false, Some(fade.clone())));
+        let content = pane_corner_actions(
+            card,
+            content,
+            if toolbar_hosts_toggle { None } else { slot },
+            toggle,
+            fade,
+            self.modal_is_open(),
+            Padding::ZERO.top(TOGGLE_INSET).right(right_offset),
+            CORNER_TRIGGER_BAND,
+            false,
+            false,
+        );
+
         let (docked, front): (Element<'a, Message>, Element<'a, Message>) = match layout {
-            None if toolbar_hosts_toggle => (space(), space()),
-            None => (
-                space(),
-                floating_toggle(
-                    self.pane_inspector_toggle(card, false),
-                    self.card_trailing_gap(card),
-                ),
-            ),
+            None => (space(), space()),
             Some(InspectorLayout::Docked) => {
                 let panel = crate::interaction::reveal_width(
                     self.pane_inspector_panel(card, width, open, InspectorLayout::Docked),
@@ -1664,23 +2027,17 @@ impl Cagents {
     ) -> Element<'_, Message> {
         let trailing = self.card_trailing_gap(card);
         let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
-        // A docked inspector already checks its focus before routing keys.
-        let sections = if layout == InspectorLayout::Overlay {
-            let dismissible = open && !self.modal_is_open();
-            crate::interaction::focused_key(sections, move |event| {
-                (dismissible
-                    && matches!(
-                        event,
-                        keyboard::Event::KeyPressed {
-                            key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                            ..
-                        }
-                    ))
-                .then_some(Message::ClosePaneInspector(card))
+        let dismissible = open && !self.modal_is_open();
+        let overlay = layout == InspectorLayout::Overlay;
+        // Escape acts on the inspector only once no control inside it (such as
+        // a non-empty search field) has a use for the key.
+        let sections = crate::interaction::focused_unclaimed_key(sections, move |event| {
+            (dismissible && is_escape_press(event)).then_some(if overlay {
+                Message::ClosePaneInspector(card)
+            } else {
+                Message::LeavePaneInspector(card)
             })
-        } else {
-            sections
-        };
+        });
         let surface: Element<'_, Message> =
             widget::container(design::floating_primary_layer(sections).width(Length::Fill))
                 .padding(Padding::ZERO.left(CARD_GAP))
@@ -1691,13 +2048,18 @@ impl Cagents {
         crate::input_trace::inspector(
             card,
             widget::container(crate::interaction::opaque(surface))
-                .id(card_control_id(card, "inspector.panel"))
+                .id(pane_inspector_panel_id(card))
                 .padding(Padding::ZERO.top(CARD_GAP).bottom(CARD_GAP).right(trailing))
                 .align_y(Alignment::Start)
                 .width(width)
                 .height(Length::Fill),
         )
     }
+}
+
+/// The container of `card`'s open or closing inspector panel.
+fn pane_inspector_panel_id(card: CardId) -> widget::Id {
+    card_control_id(card, "inspector.panel")
 }
 
 /// The surface the inspector's rows sit on: the floating primary layer's own
@@ -1739,20 +2101,6 @@ fn pane_width(workspace: &crate::workspace::Workspace, card: CardId) -> Option<f
 /// so dragging one wider never closes another.
 fn pane_too_narrow(workspace: &crate::workspace::Workspace, card: CardId, held: bool) -> bool {
     pane_width(workspace, card).is_some_and(|pane| too_narrow_to_dock(pane, held))
-}
-
-/// The floating toggle's surface: the pane's background, so the content it
-/// covers does not show through, with a quiet edge.
-fn floating_toggle_style(theme: &cosmic::Theme) -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
-        border: iced::Border {
-            color: design::muted_icon_color(theme).scale_alpha(0.35),
-            width: design::BORDER_WIDTH,
-            radius: design::RADIUS_S.into(),
-        },
-        ..Default::default()
-    }
 }
 
 #[cfg(test)]

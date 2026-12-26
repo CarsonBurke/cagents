@@ -367,3 +367,30 @@ fn a_child_retains_an_observed_tool_across_inactive_call_eviction() {
         [(CHILD, "", Some(ToolStatus::Ended), Some(false))]
     );
 }
+
+/// The process a permission mode replaces takes its subagents with it, and
+/// the chat says so.
+#[test]
+fn a_restart_for_a_mode_ends_a_child_left_at_work() {
+    let (_directories, mut acp) = restartable();
+    let session = ready(&mut acp);
+    let mut snapshot = chat::Snapshot::default();
+    project(
+        &mut snapshot,
+        acp.receive(update(
+            &session,
+            child_command(CHILD, "check", "make check", "in_progress"),
+        ))
+        .unwrap(),
+    );
+    assert_eq!(snapshot.subagent_activity().working, 1);
+
+    acp.command(Command::SetPermissionMode {
+        mode: BYPASS.into(),
+    })
+    .unwrap();
+    let restart = acp.take_restart().unwrap().unwrap();
+    project(&mut snapshot, restart.initial);
+    assert_eq!(snapshot.subagent_activity().working, 0);
+    assert_eq!(snapshot.subagents[0].status, ToolStatus::Stopped);
+}

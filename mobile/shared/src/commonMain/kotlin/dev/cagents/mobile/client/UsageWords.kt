@@ -101,16 +101,16 @@ fun limitNotice(wait: LimitWait, provider: String, allowed: Boolean, clock: Loca
             "$out $goesOn" to listOf(start("Try now"), stop)
         }
         LimitWaitState.Ended -> if (back) {
-            "Usage is due back. This chat stays stopped until you start it." to listOf(start("Start now"))
+            "Usage is due back. This chat stays stopped until you or another agent writes to it, or you start it." to listOf(start("Start now"))
         } else {
             val again = LimitOffer("Continue by itself again", LimitWaitChange.Again)
             val resets = moment?.let { " Usage resets $it." }.orEmpty()
-            "$out$resets This chat won’t continue by itself." to
+            "$out$resets This chat won’t continue by itself, but a message from another agent can start it." to
                 listOf(again, start("Try now"))
         }
         LimitWaitState.Overdue -> {
             val since = moment?.let { "Usage came back $it" } ?: "Usage has been back for more than a day"
-            "$since, so this chat waits for you to start it." to listOf(start("Start now"))
+            "$since, so this chat waits for you to start it, or for a message." to listOf(start("Start now"))
         }
         LimitWaitState.Unsure ->
             "cagents can’t tell whether this chat was already asked to continue. Look at its last messages before you start it." to

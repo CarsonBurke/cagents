@@ -98,6 +98,7 @@ impl SessionCommand {
         match self {
             Self::Open { text, .. } => text.byte_len(),
             Self::Save { text, .. } => text.len(),
+            Self::Show { files, .. } => files.iter().map(|file| file.text.len()).sum(),
             Self::Change {
                 full, incremental, ..
             } => {
@@ -311,9 +312,8 @@ mod tests {
                 doc: LspDocumentId(1),
                 uri: Arc::clone(&uri),
                 worktree: Arc::from(Path::new("/")),
-                kind: RequestKind::Hover,
+                ask: Ask::Hover,
                 position: lsp_types::Position::new(0, 0),
-                indentation: Default::default(),
                 version: 1,
             }),
             SessionCommand::Close {

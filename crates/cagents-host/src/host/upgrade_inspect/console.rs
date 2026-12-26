@@ -515,8 +515,9 @@ mod tests {
             crate::agent::antigravity::HOME_OPTION.into(),
             agy_home.display().to_string(),
         ];
-        agy.source.native_continuity =
-            crate::chat::NativeContinuity::retained_actor_for(Provider::Antigravity);
+        agy.source.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         let mut issued = agy.source.clone();
         issued.terminal = None;
         agy.agent.spec.provider = Provider::Antigravity;
@@ -540,8 +541,9 @@ mod tests {
         omp.source.launch.provider = Provider::Omp;
         omp.source.launch.recipe.program = Provider::Omp.executable().into();
         omp.source.launch.recipe.environment.clear();
-        omp.source.native_continuity =
-            crate::chat::NativeContinuity::retained_actor_for(Provider::Omp);
+        omp.source.native_continuity = crate::chat::NativeContinuity::RetainedClaudeActor {
+            protocol: crate::chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+        };
         let mut omp_issued = omp.source.clone();
         omp_issued.terminal = None;
         omp.agent.spec.provider = Provider::Omp;

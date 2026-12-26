@@ -1,7 +1,7 @@
 //! A provider identity that can be compared with its saved conversation.
 use crate::{
     agent::Provider,
-    chat::{Item, ItemContent, Role, Snapshot, TranscriptPart},
+    chat::{DeliveryKind, Item, ItemContent, Role, Snapshot, TranscriptPart},
 };
 use serde::{Deserialize, Serialize};
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -132,17 +132,66 @@ impl ResumePoint {
             && Self::snapshot_turns(provider, snapshot).is_some_and(|turns| self.advanced(turns))
     }
 
+    /// The last turn somebody began: the person, cagents for them, or another
+    /// agent. One the provider began by itself is none, as in its own file.
+    pub fn last_sent(provider: Provider, snapshot: &Snapshot) -> Option<Self> {
+        let session = snapshot.session_id.as_ref()?;
+        let turn = Self::snapshot_items(snapshot)?
+            .filter(|item| !Self::begun_by_provider(provider, item))
+            .find_map(|item| Self::item_turn(provider, item))?;
+        Some(Self {
+            provider,
+            session: session.clone(),
+            turn: turn.to_owned(),
+        })
+    }
+
+    /// Whether another turn than this is the last that somebody began, or the
+    /// snapshot is of another conversation. A turn the provider began by
+    /// itself since is no such turn. None where the snapshot doesn't tell.
+    pub fn followed_in(&self, provider: Provider, snapshot: &Snapshot) -> Option<bool> {
+        if self.provider != provider || snapshot.session_id.as_ref()? != &self.session {
+            return Some(true);
+        }
+        Self::snapshot_items(snapshot)?.find_map(|item| {
+            let turn = Self::item_turn(provider, item)?;
+            if turn == self.turn {
+                Some(false)
+            } else {
+                (!Self::begun_by_provider(provider, item)).then_some(true)
+            }
+        })
+    }
+
+    /// Whether Claude Code began the turn of `item` by itself, such as to
+    /// read what its background work came to. What cagents sends there can
+    /// read as a notice too, and is told by its words or its ID.
+    fn begun_by_provider(provider: Provider, item: &Item) -> bool {
+        provider == Provider::Claude
+            && matches!(
+                &item.content,
+                ItemContent::Delivery {
+                    kind: DeliveryKind::Report | DeliveryKind::Notice,
+                    body,
+                    ..
+                } if !body.contains(crate::chat::CARRY_ON)
+            )
+            && Self::item_turn(provider, item)
+                .is_none_or(|turn| crate::chat::schedule::Fired::of_id(turn).is_none())
+    }
+
+    /// The items of a snapshot that reaches the end, the latest first.
+    fn snapshot_items(snapshot: &Snapshot) -> Option<impl Iterator<Item = &Item>> {
+        (!snapshot.has_later && !snapshot.history_loading)
+            .then(|| snapshot.items.iter().rev().map(|item| &**item))
+    }
+
     fn snapshot_turns(
         provider: Provider,
         snapshot: &Snapshot,
     ) -> Option<impl Iterator<Item = &str>> {
-        (!snapshot.has_later && !snapshot.history_loading).then(|| {
-            snapshot
-                .items
-                .iter()
-                .rev()
-                .filter_map(move |item| Self::item_turn(provider, item))
-        })
+        Self::snapshot_items(snapshot)
+            .map(|items| items.filter_map(move |item| Self::item_turn(provider, item)))
     }
 
     /// The provider turn a user-slot input began. What cagents or another
@@ -302,6 +351,17 @@ impl ResumePoint {
             provider: launch.provider,
             session,
             turn,
+        })
+    }
+
+    /// The turn `turn` of `launch`'s conversation, by the ID a message of it was
+    /// sent with.
+    #[cfg(feature = "host")]
+    pub fn of_turn(launch: &crate::chat::Launch, turn: &str) -> Option<Self> {
+        Some(Self {
+            provider: launch.provider,
+            session: launch.session_id.clone()?,
+            turn: Self::provider_id(turn)?.to_owned(),
         })
     }
 
@@ -500,6 +560,62 @@ mod tests {
         };
         assert!(crate::chat::recognize_internal_prompt(carried_on));
         assert!(point.advanced_in(Provider::Claude, &newer));
+    }
+
+    /// Claude Code begins a turn to read how its background work ended, which
+    /// is not someone going on with the conversation.
+    #[test]
+    fn a_turn_begun_by_background_work_does_not_follow_the_stopped_one() {
+        let ids = [BEFORE, AFTER, SESSION].map(|id| format!("{id}:0"));
+        let [stopped, woken, sent] = ids.each_ref().map(String::as_str);
+        let point = ResumePoint::capture(Provider::Claude, &snapshot(&[stopped])).unwrap();
+        let followed = |snapshot: &Snapshot| point.followed_in(Provider::Claude, snapshot);
+        assert_eq!(followed(&snapshot(&[stopped])), Some(false));
+        for kind in [DeliveryKind::Report, DeliveryKind::Notice] {
+            let mut shown = snapshot(&[stopped, woken]);
+            Arc::make_mut(&mut shown.items[1]).content = ItemContent::Delivery {
+                kind,
+                from: String::new(),
+                sender: "task-1".into(),
+                summary: "Agent finished".into(),
+                body: "Done".into(),
+            };
+            assert_eq!(followed(&shown), Some(false));
+            let last = |shown: &Snapshot| ResumePoint::last_sent(Provider::Claude, shown).unwrap();
+            assert_eq!(last(&shown), point);
+            // A stop saved by an earlier version can name that turn itself.
+            let own = ResumePoint::capture(Provider::Claude, &shown).unwrap();
+            assert_ne!(own, point);
+            assert_eq!(own.followed_in(Provider::Claude, &shown), Some(false));
+            shown.items.push(snapshot(&[sent]).items.pop().unwrap());
+            assert_eq!(followed(&shown), Some(true));
+            assert_ne!(last(&shown), point);
+        }
+        // What cagents ran on schedule reads as a notice as well.
+        let fired = crate::chat::schedule::Fired::Job.new_id();
+        let mut scheduled = snapshot(&[stopped, &format!("{fired}:0")]);
+        Arc::make_mut(&mut scheduled.items[1]).content = ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            from: String::new(),
+            sender: String::new(),
+            summary: "Scheduled".into(),
+            body: "Look again".into(),
+        };
+        assert_eq!(followed(&scheduled), Some(true));
+        let mut carried_on = snapshot(&[stopped, sent]);
+        let item = Arc::make_mut(&mut carried_on.items[1]);
+        item.content = ItemContent::Text {
+            text: crate::chat::CONTINUE_PAST_LIMIT.into(),
+            thinking: false,
+            phase: Default::default(),
+        };
+        assert!(crate::chat::recognize_internal_prompt(item));
+        assert_eq!(followed(&carried_on), Some(true));
+        assert_eq!(followed(&snapshot(&[woken])), Some(true));
+        assert_eq!(followed(&snapshot(&[])), None);
+        let mut other = snapshot(&[stopped]);
+        other.session_id = Some(AFTER.into());
+        assert_eq!(followed(&other), Some(true));
     }
 
     #[cfg(feature = "ui")]

@@ -422,9 +422,12 @@ fn handshake(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::sync::mpsc;
+    #[cfg(target_os = "linux")]
     use tungstenite::{Message, client::IntoClientRequest};
 
+    #[cfg(target_os = "linux")]
     fn echo() -> (Arc<Service>, mpsc::Receiver<Grant>) {
         let (sender, grants) = mpsc::channel();
         let sender = Mutex::new(sender);
@@ -439,6 +442,7 @@ mod tests {
         (service, grants)
     }
 
+    #[cfg(target_os = "linux")]
     fn connect(url: &str) -> Result<tungstenite::WebSocket<TcpStream>, tungstenite::Error> {
         let request = url.into_client_request().unwrap();
         let address = format!(
@@ -455,6 +459,7 @@ mod tests {
             })
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_minted_url_connects_once_on_one_port() {
         let (service, grants) = echo();
@@ -482,6 +487,7 @@ mod tests {
         assert!(connect(&second).is_ok());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_page_cannot_connect_and_its_attempt_spends_nothing() {
         let (service, grants) = echo();
@@ -503,6 +509,7 @@ mod tests {
 
     /// A client sending its handshake a byte at a time is cut off at the
     /// deadline, so a few can't keep every agent out.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_handshake_sent_slowly_ends_at_its_deadline() {
         use std::io::{Read, Write};
@@ -533,6 +540,7 @@ mod tests {
 
     /// Sends a handshake for `url` with `key` and answers the response head,
     /// or `None` when the endpoint closed the connection without one.
+    #[cfg(target_os = "linux")]
     fn raw_handshake(url: &str, key: &str) -> Option<String> {
         use std::io::{Read, Write};
         let request = url.into_client_request().unwrap();
@@ -562,6 +570,7 @@ mod tests {
 
     /// RFC 6455's own handshake example (section 1.3) is answered with its
     /// published accept key, which tungstenite derives with SHA-1.
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_rfc_6455_example_handshake_gets_its_published_accept_key() {
         let (service, grants) = echo();
@@ -582,6 +591,7 @@ mod tests {
 
     /// A key that isn't 16 base64-encoded bytes breaks RFC 6455, so the
     /// handshake is refused before its token is looked at.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_handshake_with_a_malformed_key_is_refused_without_spending_its_url() {
         let (service, grants) = echo();
@@ -597,6 +607,7 @@ mod tests {
         assert!(connect(&url).is_ok(), "a refused handshake spent the URL");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_socket_that_is_not_there_has_no_owner() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -633,6 +644,7 @@ mod tests {
         assert_eq!(owner(&table, client(0xD433), server), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_daemons_own_user_is_recognised_on_a_real_connection() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -649,6 +661,7 @@ mod tests {
         assert_eq!(socket_owner(client, server).unwrap(), Some(user));
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pending_grants_stays_continuous_from_mint_through_redeem_until_close() {
         let (entered_tx, entered_rx) = mpsc::channel();

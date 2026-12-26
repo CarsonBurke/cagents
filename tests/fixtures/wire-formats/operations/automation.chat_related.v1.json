@@ -1,0 +1,162 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatAutomations"
+  },
+  "server": {
+    "Container": "cagents::automations::RelatedAutomations"
+  },
+  "containers": {
+    "cagents::automations::FiringState": {
+      "Enum": [
+        [
+          "prechecking",
+          "Unit"
+        ],
+        [
+          "accepted",
+          "Unit"
+        ],
+        [
+          "running",
+          "Unit"
+        ],
+        [
+          "waiting",
+          "Unit"
+        ],
+        [
+          "succeeded",
+          "Unit"
+        ],
+        [
+          "failed",
+          "Unit"
+        ],
+        [
+          "skipped",
+          "Unit"
+        ],
+        [
+          "cancelled",
+          "Unit"
+        ],
+        [
+          "interrupted",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::automations::Occurrence": {
+      "Struct": [
+        [
+          "due_ms",
+          "U64"
+        ],
+        [
+          "local",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::automations::RelatedAutomation": {
+      "Struct": [
+        [
+          "id",
+          "Bytes"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "enabled",
+          "Bool"
+        ],
+        [
+          "next",
+          {
+            "Option": {
+              "Container": "cagents::automations::Occurrence"
+            }
+          }
+        ],
+        [
+          "active_firing",
+          {
+            "Option": "Bytes"
+          }
+        ],
+        [
+          "last_state",
+          {
+            "Option": {
+              "Container": "cagents::automations::FiringState"
+            }
+          }
+        ],
+        [
+          "blocked",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "relation",
+          {
+            "Container": "cagents::automations::Relation"
+          }
+        ]
+      ]
+    },
+    "cagents::automations::RelatedAutomations": {
+      "Struct": [
+        [
+          "automations",
+          {
+            "Seq": {
+              "Container": "cagents::automations::RelatedAutomation"
+            }
+          }
+        ],
+        [
+          "truncated",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::automations::Relation": {
+      "Enum": [
+        [
+          "Requested",
+          "Unit"
+        ],
+        [
+          "RunsHere",
+          "Unit"
+        ],
+        [
+          "Channel",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatAutomations": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "chat",
+          "Bytes"
+        ]
+      ]
+    }
+  }
+}

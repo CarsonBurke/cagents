@@ -13,8 +13,9 @@ use crate::agent_execution::directory::UsageLimit;
 /// How long what GitHub said of a pull request's checks stands. While someone
 /// looks at the work, the daemon reads the checks of their own pull requests
 /// again every five minutes, at its next poll, and may take two more to say that
-/// nothing else changed. An older read of them failed or was never repeated. It
-/// asks after someone else's more rarely, and those are unread in between.
+/// nothing else changed. It reads those of someone else's again before they are
+/// this old where [`turns_on_checks`]. An older read failed or was never
+/// repeated.
 pub const FRESH_FOR_MS: u64 = 8 * 60 * 1000;
 
 /// What comes next for a piece of work, in the order it is shown.
@@ -94,7 +95,7 @@ pub fn next_step(
     // One that moved on to another conversation says nothing of this work.
     let holder = holder.filter(|holder| !holder.moved_on);
     let holder_is = |standing| holder.is_some_and(|holder| holder.state == standing);
-    if agents().any(|session| session.state.waits_on_user()) || holder_is(Standing::Waiting) {
+    if agents().any(Session::waits_on_user) || holder_is(Standing::Waiting) {
         return Some(NextStep::NeedsYou(Need::Answer));
     }
     // Something an agent left running, such as a server, holds nothing up.
@@ -130,6 +131,12 @@ pub fn next_step(
                 checked: pull_request.checks.and_then(Checks::outcome).is_some(),
             })),
     )
+}
+
+/// Whether the next step for `pull_request`, once no agent is on it, depends
+/// on having read its checks lately: nothing else already stands against it.
+pub fn turns_on_checks(pull_request: &PullRequest) -> bool {
+    pull_request.ready() && against(pull_request, None).is_none()
 }
 
 /// What GitHub last said stands against an open `pull_request` that no agent
@@ -525,6 +532,15 @@ mod tests {
         assert_eq!(step(ActivityState::Background), at_work);
         assert_eq!(step(ActivityState::Question), answer);
         assert_eq!(step(ActivityState::Approval), answer);
+        // It asked to save a command and went on, or finished.
+        for state in [ActivityState::Idle, ActivityState::Working] {
+            let mut item = ready();
+            item.sessions = vec![Session {
+                standing: Some(crate::agent::standing::Standing::Approval),
+                ..agent(state)
+            }];
+            assert_eq!(alone(&item), answer, "{state:?}");
+        }
         // A server left running, or an agent that is done, holds nothing up.
         assert_eq!(step(ActivityState::LeftRunning), READY);
         assert_eq!(step(ActivityState::Idle), READY);

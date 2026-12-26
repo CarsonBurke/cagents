@@ -1189,6 +1189,8 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     | keyboard::key::Named::ArrowDown
                     | keyboard::key::Named::ArrowLeft
                     | keyboard::key::Named::ArrowRight
+                    | keyboard::key::Named::PageUp
+                    | keyboard::key::Named::PageDown
                     | keyboard::key::Named::Home
                     | keyboard::key::Named::End => {
                         shell.publish(SidebarAction::NavigateRow { row, key: *key });

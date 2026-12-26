@@ -15,9 +15,9 @@ use cagents::{
     device::{DeviceId, resolve_local_device_id},
     mobile::{
         access::{self, Ability, Allowed, AllowedPhone},
-        introductions::{self, Introductions, Withdrawal},
+        introductions::{self, Introductions, Unsettled, Withdrawal},
         pairing::{self, AuthorizedKeys, Phone},
-        phones::{self, Paired},
+        phones::{self, AccessRecord, Paired},
         reach,
     },
 };
@@ -65,8 +65,13 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
             .map_err(error)?;
             Ok(CommandOutput {
                 command: "mobile.introduce",
+                human: if received.refused {
+                    "The phone was changed here since, so it isn't allowed more."
+                } else {
+                    "The phone is allowed."
+                }
+                .into(),
                 data: serde_json::to_value(received).map_err(error)?,
-                human: "The phone is allowed.".into(),
             })
         }
         MobileCommand::Withdraw => {
@@ -238,7 +243,7 @@ fn allow(
                     return Err(error(unfamiliar(&phone.name, &fingerprint, follow_only)));
                 }
             }
-            introductions::on_its_own(introduced, &fingerprint, || {
+            introductions::on_its_own(introduced, daemon, keys, &fingerprint, None, |daemon| {
                 phones::allow_paired(daemon, keys, phone, &allowed, cli)
             })
             .map_err(error)?;
@@ -247,7 +252,7 @@ fn allow(
         // Set up in a file only sshd reads, or not yet.
         Err(_) if access::is_fingerprint(wanted) => {
             let runs = pairing::bridge_command_for(cli, wanted).map_err(error)?;
-            introductions::on_its_own(introduced, wanted, || {
+            introductions::on_its_own(introduced, daemon, keys, wanted, None, |daemon| {
                 phones::allow(daemon, wanted, &allowed)
             })
             .map_err(error)?;
@@ -282,10 +287,23 @@ fn allow(
             unchanged_on.join(", ")
         ));
     }
+    let unconfirmed_on: Vec<_> = kept
+        .left()
+        .into_iter()
+        .filter(|left| left.what == Unsettled::AllowedAgain && left.phone == phone)
+        .map(|left| left.device)
+        .collect();
+    for device in &unconfirmed_on {
+        human.push_str(&format!(
+            "\n{device} hasn't confirmed it yet, and may still allow what it did. It is asked \
+             again every few minutes while cagents is open."
+        ));
+    }
     Ok(CommandOutput {
         command: "mobile.allow",
         data: json!({
             "unchanged_on": unchanged_on,
+            "unconfirmed_on": unconfirmed_on,
             "name": name,
             "phone": phone,
             "allowed": allowed,
@@ -296,7 +314,7 @@ fn allow(
 }
 
 fn remove(
-    daemon: Result<ControlClient, String>,
+    mut daemon: Result<ControlClient, String>,
     keys: &AuthorizedKeys,
     paired: &[Phone],
     wanted: &str,
@@ -312,7 +330,8 @@ fn remove(
             (Some(phone.name.clone()), fingerprint)
         }
         Err(message) => {
-            let before = removed_before(introduced, wanted);
+            let record = daemon.as_mut().map_err(|error| error.clone());
+            let before = removed_before(introduced, record, keys, wanted);
             let phone = match &before {
                 Some((_, phone)) => phone.clone(),
                 None if access::is_fingerprint(wanted) => wanted.to_owned(),
@@ -370,9 +389,23 @@ fn remove(
 
 /// The name and key fingerprint of the one phone already removed here that
 /// `wanted` names and a device may still let in.
-fn removed_before(introduced: Option<&Path>, wanted: &str) -> Option<(String, String)> {
-    let mut left = Introductions::load(introduced?).ok()?.left();
-    left.retain(|left| left.phone == wanted || left.phone_name == wanted);
+fn removed_before(
+    introduced: Option<&Path>,
+    daemon: Result<impl AccessRecord, String>,
+    keys: &AuthorizedKeys,
+    wanted: &str,
+) -> Option<(String, String)> {
+    let kept = Introductions::load(introduced?).ok()?;
+    let mut left = kept.caught_up(move || daemon, keys).left();
+    // One paired again since goes by the name it has now.
+    let paired = keys.phones().ok()?;
+    left.retain(|left| {
+        left.what == Unsettled::Removal
+            && (left.phone == wanted || left.phone_name == wanted)
+            && !paired
+                .iter()
+                .any(|paired| paired.key.fingerprint() == left.phone)
+    });
     let found = left.pop()?;
     left.iter()
         .all(|left| left.phone == found.phone)
@@ -429,12 +462,45 @@ mod tests {
             } } })
             .to_string()
         };
+        let keys = AuthorizedKeys::in_home(root.path());
+        let removed_before = |record: Result<&[&PublicKey], String>, wanted: &str| {
+            let record =
+                record.map(|allowed| Record(allowed.iter().map(|key| key.fingerprint()).collect()));
+            removed_before(Some(&path), record, &keys, wanted)
+        };
         cagents::mobile::push::write_private(&path, left("withdrawing").as_bytes()).unwrap();
         let found = Some(("Pixel 9".to_owned(), key.fingerprint()));
-        assert_eq!(removed_before(Some(&path), "Pixel 9"), found);
-        assert_eq!(removed_before(Some(&path), &key.fingerprint()), found);
-        assert_eq!(removed_before(Some(&path), "Galaxy"), None);
+        assert_eq!(removed_before(Ok(&[]), "Pixel 9"), found);
+        assert_eq!(removed_before(Ok(&[]), &key.fingerprint()), found);
+        assert_eq!(removed_before(Ok(&[]), "Galaxy"), None);
+
+        // Its removal couldn't be noted: it is gone from here all the same.
         cagents::mobile::push::write_private(&path, left("asked").as_bytes()).unwrap();
-        assert_eq!(removed_before(Some(&path), "Pixel 9"), None);
+        assert_eq!(removed_before(Ok(&[]), "Pixel 9"), found);
+        assert_eq!(removed_before(Ok(&[&key]), "Pixel 9"), None);
+        assert_eq!(removed_before(Err("cut off".into()), "Pixel 9"), None);
+
+        // Paired again under another name, it isn't meant by the old one.
+        cagents::mobile::push::write_private(&path, left("withdrawing").as_bytes()).unwrap();
+        let command = pairing::bridge_command(Path::new("/x/cagents"), &key).unwrap();
+        keys.add_phone(&key, "Pixel 10", &command).unwrap();
+        assert_eq!(removed_before(Ok(&[&key]), "Pixel 9"), None);
+    }
+
+    /// A daemon that allows the phones with these key fingerprints.
+    struct Record(Vec<String>);
+
+    impl AccessRecord for Record {
+        fn phone_access(
+            &mut self,
+            request: access::Request,
+        ) -> Result<Option<access::Reply>, String> {
+            assert!(matches!(request, access::Request::List));
+            let phones = self.0.iter().map(|phone| AllowedPhone {
+                phone: phone.clone(),
+                allowed: Allowed::asked(),
+            });
+            Ok(Some(access::Reply::Phones(phones.collect())))
+        }
     }
 }

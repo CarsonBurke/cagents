@@ -10,7 +10,10 @@ use cosmic::{
 
 use crate::{
     design::{self, Tone, space},
-    interaction::{DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above},
+    interaction::{
+        DisabledReason, TipBody, disabled_tooltip, tooltip, tooltip_above, tooltip_above_described,
+        tooltip_described,
+    },
 };
 
 /// How large an icon target is.
@@ -63,11 +66,15 @@ pub struct IconButton<'a, Message> {
     /// control can't be pressed.
     disabled_reason: Option<Cow<'a, str>>,
     focus_stop: bool,
+    tab_stop: bool,
     tone: Option<Tone>,
     /// Drawn on [`design::soft_lift`] rather than the quiet surface.
     soft: bool,
     /// Whether the tooltip opens above the control rather than below it.
     tip_above: bool,
+    /// Shared opacity handle for hover-revealed corner controls so their
+    /// symbolic SVG glyphs fade smoothly on the GPU.
+    fade: Option<super::Fade>,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -108,9 +115,11 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         name: None,
         disabled_reason: None,
         focus_stop: false,
+        tab_stop: true,
         tone: None,
         soft: false,
         tip_above: false,
+        fade: None,
         on_press: None,
         id: None,
     }
@@ -154,6 +163,14 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
+    /// Whether Tab stops at the control, as it does by default. A chevron
+    /// whose row folds as it does would otherwise be a second stop for one
+    /// action.
+    pub fn tab_stop(mut self, tab_stop: bool) -> Self {
+        self.tab_stop = tab_stop;
+        self
+    }
+
     /// Marks the control as the current choice of its group.
     pub fn selected(mut self, selected: bool) -> Self {
         self.selected = selected;
@@ -171,7 +188,8 @@ impl<'a, Message> IconButton<'a, Message> {
 
     /// The accessible name, for a toggle whose tooltip says what a press
     /// does ("Show all projects") while its name stays the same in either
-    /// state. Defaults to the tooltip's title.
+    /// state, or one that also says what the control acts on ("Dismiss the
+    /// offer for studio" for "Dismiss"). Defaults to the tooltip's title.
     pub fn name(mut self, name: impl Into<Cow<'a, str>>) -> Self {
         self.name = Some(name.into());
         self
@@ -217,6 +235,13 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
+    /// Drives the glyph's GPU opacity from `fade`, for controls hosted inside
+    /// [`super::corner_actions`].
+    pub fn fade(mut self, fade: super::Fade) -> Self {
+        self.fade = Some(fade);
+        self
+    }
+
     /// Shows the chord bound to `action` beside the tooltip's title, read
     /// from the user's bindings, so the tooltip follows a rebind and says
     /// nothing for an action left unbound.
@@ -248,9 +273,11 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             name,
             disabled_reason,
             focus_stop,
+            tab_stop,
             tone,
             soft,
             tip_above,
+            fade,
             on_press,
             id,
         } = control;
@@ -260,7 +287,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         let on = pressed == Some(true);
         let selected = (selected && enabled) || on;
         let glyph: Element<'a, Message> = match glyph {
-            Glyph::Icon(icon) => widget::icon(icon).size(scale.glyph()).into(),
+            Glyph::Icon(icon) => match fade {
+                Some(fade) => super::corner_actions::faded_icon(icon, scale.glyph(), fade),
+                None => widget::icon(icon).size(scale.glyph()).into(),
+            },
             // The spinner draws its own colour, so it takes the disabled
             // glyph's dimming here rather than from the button's style.
             Glyph::Activity(tone) => super::activity_spinner(
@@ -280,6 +310,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .name(name.clone())
             .selected(selected)
             .focus_stop(focus_stop)
+            .tab_stop(tab_stop)
             .class(if soft {
                 soft_control_style(selected, tone)
             } else {
@@ -289,6 +320,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             .height(scale.target())
             .padding(0)
             .on_press_maybe(on_press);
+        let titled = says_in_full(&name, label.title());
         let disabled_reason = DisabledReason::new(disabled_reason, enabled);
         if let Some(description) = disabled_reason
             .description(&name)
@@ -311,6 +343,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         disabled_reason.wrap(button, |button| {
             if focus_stop && !enabled {
                 disabled_tooltip(button, label)
+            } else if titled && tip_above {
+                tooltip_above_described(button, label, "")
+            } else if titled {
+                tooltip_described(button, label, "")
             } else if tip_above {
                 tooltip_above(button, label)
             } else {
@@ -318,6 +354,16 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             }
         })
     }
+}
+
+/// Whether `name` is `title` said in full: every word of the title in its
+/// order, with others among them, as "Copy the command ls" is of "Copy
+/// command". The title then tells a screen reader nothing more.
+fn says_in_full(name: &str, title: &str) -> bool {
+    let mut words = name.split_whitespace();
+    title
+        .split_whitespace()
+        .all(|word| words.any(|said| said == word))
 }
 
 /// Independent toolbar commands, grouped by spacing without a selector surface.
@@ -334,13 +380,32 @@ pub fn toolbar_actions<'a, Message: 'a>(
 pub fn segmented_controls<'a, Message: 'a>(
     controls: Vec<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    segmented_track(controls, space::XXS)
+}
+
+/// [`segmented_controls`] of [`IconButton::dense`] children on a line of
+/// [`design::PRIMARY_CONTROL_SIZE`] controls: its track is as tall as they
+/// are, so it doesn't make the line any taller.
+pub fn inline_segmented_controls<'a, Message: 'a>(
+    controls: Vec<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    segmented_track(
+        controls,
+        (design::PRIMARY_CONTROL_SIZE - design::DENSE_ROW_HEIGHT) / 2.0,
+    )
+}
+
+fn segmented_track<'a, Message: 'a>(
+    controls: Vec<Element<'a, Message>>,
+    inset: f32,
+) -> Element<'a, Message> {
     widget::container(
         widget::row::with_children(controls)
             .spacing(space::XXS)
             .align_y(iced::Alignment::Center),
     )
-    .padding(space::XXS)
-    .class(super::segmented_track_style(space::XXS))
+    .padding(inset)
+    .class(super::segmented_track_style(inset))
     .into()
 }
 
@@ -351,6 +416,45 @@ pub fn segmented_controls<'a, Message: 'a>(
 /// it instead of reaching for a stock button class.
 pub fn control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::Button {
     styled_control(selected, tone, false)
+}
+
+/// [`control_style`] for an opaque media target (such as an inline picture)
+/// whose content fills the button interior so a background focus fill would be
+/// hidden beneath it: draws a subtle neutral edge outside the media on
+/// keyboard focus (nothing after a pointer click) and never uses the accent.
+pub fn media_control_style() -> cosmic::theme::Button {
+    let appearance = |focused: bool, theme: &cosmic::Theme, fill: Option<iced::Color>| {
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        let hc = theme.cosmic().is_high_contrast;
+        widget::button::Style {
+            background: fill.map(iced::Background::Color),
+            outline_width: if keyboard_focused {
+                if hc {
+                    2.0 * design::BORDER_WIDTH
+                } else {
+                    design::BORDER_WIDTH
+                }
+            } else {
+                0.0
+            },
+            outline_color: if keyboard_focused {
+                design::focus_edge(theme)
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            ..design::button_style()
+        }
+    };
+    cosmic::theme::Button::Custom {
+        active: Box::new(move |focused, theme| appearance(focused, theme, None)),
+        disabled: Box::new(move |theme| appearance(false, theme, None)),
+        hovered: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(hover_fill(theme)))
+        }),
+        pressed: Box::new(move |focused, theme| {
+            appearance(focused, theme, Some(pressed_fill(theme)))
+        }),
+    }
 }
 
 /// [`control_style`] with a resting outline, for a control set among text
@@ -371,15 +475,17 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
         } else {
             design::button_style()
         };
-        // Only selection raises the control. Keyboard focus rings it and
-        // brings its glyph to full strength, so a focused peer never reads
-        // as a second selection.
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        // Selection gives the control its quiet fill; keyboard focus gives an
+        // unselected control a distinct neutral fill (and brightens its glyph)
+        // or a subtle neutral edge on an already-selected control. Pointer
+        // clicks never leave a focus ring behind.
         focus_ring(
             widget::button::Style {
                 background: selected.then(|| iced::Background::Color(selected_fill(theme))),
                 icon_color: Some(match tone {
                     Some(tone) => tone.resolve(theme),
-                    None if selected || focused => component.on.into(),
+                    None if selected || keyboard_focused => component.on.into(),
                     None => design::muted_icon_color(theme),
                 }),
                 ..border
@@ -399,14 +505,13 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
         }),
         hovered: Box::new(move |focused, theme| {
             let component = &theme.current_container().component;
+            let base = appearance(focused, theme);
             widget::button::Style {
-                background: Some(iced::Background::Color(if selected {
-                    selected_fill(theme)
-                } else {
-                    hover_fill(theme)
-                })),
+                background: base
+                    .background
+                    .or_else(|| Some(iced::Background::Color(hover_fill(theme)))),
                 icon_color: Some(tone.map_or(component.on.into(), |tone| tone.resolve(theme))),
-                ..appearance(focused, theme)
+                ..base
             }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
@@ -593,41 +698,73 @@ pub fn ring_clip(bounds: iced::Rectangle, viewport: &iced::Rectangle) -> Option<
     bounds.expand(FOCUS_RING_REACH).intersection(viewport)
 }
 
-/// `style` with the shell's keyboard focus ring: an accent outline outside
-/// the control, the same on a selected surface as on a quiet one. Focus is
-/// never drawn as a fill, which would make the focused control read as the
-/// selected one.
+/// `style` with the shell's keyboard focus treatment: nothing after a pointer
+/// press; on a quiet control, a soft neutral fill distinct from hover and
+/// selection (plus a neutral edge in high contrast); on an already-filled or
+/// selected control, a subtle neutral edge outside the control. Never draws an
+/// accent-colored outline.
 pub fn focus_ring(
     style: widget::button::Style,
     focused: bool,
     theme: &cosmic::Theme,
 ) -> widget::button::Style {
-    widget::button::Style {
-        outline_width: if focused { design::BORDER_WIDTH } else { 0.0 },
-        outline_color: if focused {
-            design::accent_color(theme)
-        } else {
-            iced::Color::TRANSPARENT
-        },
-        ..style
+    if !focused || crate::interaction::pointer_pressed_last() {
+        return style;
+    }
+    if style.background.is_none() {
+        let hc = theme.cosmic().is_high_contrast;
+        widget::button::Style {
+            background: Some(iced::Background::Color(design::focus_fill(theme))),
+            outline_width: if hc { design::BORDER_WIDTH } else { 0.0 },
+            outline_color: if hc {
+                design::focus_edge(theme)
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            ..style
+        }
+    } else {
+        widget::button::Style {
+            outline_width: design::BORDER_WIDTH,
+            outline_color: design::focus_edge(theme),
+            ..style
+        }
     }
 }
 
-/// A [`focus_ring`] drawn just inside the control, for one that can sit flush
-/// with the edge of its scroll area, as a header pinned to the top does: that
-/// edge cuts what is drawn outside the control.
+/// [`focus_ring`] drawn inside the control when an edge is needed, for one
+/// that can sit flush with the edge of its scroll area, as a header pinned to
+/// the top does: that edge would clip an outline drawn outside the control.
 pub fn focus_ring_within(
     style: widget::button::Style,
     focused: bool,
     theme: &cosmic::Theme,
 ) -> widget::button::Style {
-    if !focused {
+    if !focused || crate::interaction::pointer_pressed_last() {
         return style;
     }
-    widget::button::Style {
-        border_width: design::BORDER_WIDTH,
-        border_color: design::accent_color(theme),
-        ..style
+    if style.background.is_none() {
+        let hc = theme.cosmic().is_high_contrast;
+        widget::button::Style {
+            background: Some(iced::Background::Color(design::focus_fill(theme))),
+            border_width: if hc {
+                design::BORDER_WIDTH
+            } else {
+                style.border_width
+            },
+            border_color: if hc {
+                design::focus_edge(theme)
+            } else {
+                style.border_color
+            },
+            ..style
+        }
+    } else {
+        widget::button::Style {
+            border_width: design::BORDER_WIDTH,
+            border_color: design::focus_edge(theme),
+            ..style
+        }
     }
 }
 
@@ -719,15 +856,40 @@ mod tests {
 
     #[test]
     fn focus_shows_on_a_selected_control_as_well_as_a_resting_one() {
-        let theme = cosmic::Theme::dark();
-        for selected in [false, true] {
-            let cosmic::theme::Button::Custom { active, .. } = control_style(selected, None) else {
-                panic!("a custom style");
-            };
-            let (rest, focused) = (active(false, &theme), active(true, &theme));
-            assert_eq!(rest.outline_width, 0.0, "selected: {selected}");
-            assert!(focused.outline_width > 0.0, "selected: {selected}");
-            assert_eq!(focused.outline_color, design::accent_color(&theme));
+        for theme in [
+            cosmic::Theme::dark(),
+            cosmic::Theme::light(),
+            cosmic::Theme::dark_hc(),
+            cosmic::Theme::light_hc(),
+        ] {
+            let hc = theme.cosmic().is_high_contrast;
+            let focus_bg = Some(iced::Background::Color(design::focus_fill(&theme)));
+            for selected in [false, true] {
+                let cosmic::theme::Button::Custom { active, .. } = control_style(selected, None)
+                else {
+                    panic!("a custom style");
+                };
+                let (rest, focused) = (active(false, &theme), active(true, &theme));
+                assert_eq!(rest.outline_width, 0.0, "selected: {selected}");
+                assert_ne!(
+                    focused.outline_color,
+                    design::accent_color(&theme),
+                    "never draw an accent focus outline"
+                );
+                if selected {
+                    assert!(
+                        focused.outline_width > 0.0,
+                        "selected control gets neutral edge"
+                    );
+                    assert_eq!(focused.outline_color, design::focus_edge(&theme));
+                } else {
+                    assert_eq!(focused.background, focus_bg);
+                    assert_eq!(focused.outline_width > 0.0, hc);
+                    if hc {
+                        assert_eq!(focused.outline_color, design::focus_edge(&theme));
+                    }
+                }
+            }
         }
     }
 
@@ -1024,6 +1186,31 @@ mod tests {
         assert_eq!(command.toggled(), None, "a command is not a toggle");
     }
 
+    /// A tooltip shorter than the control's name is not read after it; one
+    /// that says something else is.
+    #[test]
+    fn a_name_that_says_the_tooltip_in_full_is_not_followed_by_it() {
+        for (tip, name, description) in [
+            ("Dismiss", "Dismiss the offer for studio", None),
+            ("Copy command", "Copy the command ls", None),
+            (
+                "Show all projects",
+                "Show projects needing attention",
+                Some("Show all projects"),
+            ),
+        ] {
+            for above in [false, true] {
+                let control = icon_button(crate::ui_controls::Icon::Close, tip)
+                    .name(name)
+                    .on_press(());
+                let control = if above { control.tip_above() } else { control };
+                let node = published(control.into());
+                assert_eq!(node.label(), Some(name));
+                assert_eq!(node.description(), description, "{name}");
+            }
+        }
+    }
+
     /// A disabled control's reason is its description, and only while it
     /// can't be pressed; a reason that repeats the name isn't said twice.
     #[test]
@@ -1107,6 +1294,8 @@ mod tests {
     fn only_selection_draws_the_selected_fill() {
         for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
             let selected_fill = Some(iced::Background::Color(selected_fill(&theme)));
+            let focus_fill = Some(iced::Background::Color(design::focus_fill(&theme)));
+            assert_ne!(focus_fill, selected_fill);
             for selected in [false, true] {
                 let cosmic::theme::Button::Custom {
                     active, hovered, ..
@@ -1114,12 +1303,15 @@ mod tests {
                 else {
                     panic!("a custom style");
                 };
-                let expected = if selected { selected_fill } else { None };
-                assert_eq!(active(false, &theme).background, expected);
-                // Focus rings a control; it never raises it.
-                assert_eq!(active(true, &theme).background, expected);
+                let expected_rest = if selected { selected_fill } else { None };
+                assert_eq!(active(false, &theme).background, expected_rest);
+                // Keyboard focus on a quiet control uses its own neutral fill,
+                // distinct from selection and hover, with no accent outline.
+                let expected_focused = if selected { selected_fill } else { focus_fill };
+                assert_eq!(active(true, &theme).background, expected_focused);
                 let hover = hovered(false, &theme).background;
                 assert!(hover.is_some());
+                assert_ne!(hover, focus_fill);
                 assert_eq!(
                     hover == selected_fill,
                     selected,
@@ -1127,5 +1319,70 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pointer_click_draws_no_focus_cue_until_the_keyboard_moves() {
+        use cosmic::iced::advanced::{clipboard, layout, widget::Tree};
+        use cosmic::iced::{Event, Point, Rectangle, Size, keyboard, mouse};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(100.0, 100.0));
+        let mut element: Element<'_, ()> =
+            crate::interaction::window_input(widget::Space::new().width(100).height(100), true);
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let mut send = |event: Event| {
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                cosmic::iced::advanced::Layout::new(&node),
+                mouse::Cursor::Available(Point::new(10.0, 10.0)),
+                &renderer,
+                &mut clipboard::Null,
+                &mut cosmic::iced::advanced::Shell::new(&mut messages),
+                &viewport,
+            );
+        };
+        let theme = cosmic::Theme::dark();
+        send(Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        )));
+        assert!(crate::interaction::pointer_pressed_last());
+        for selected in [false, true] {
+            let cosmic::theme::Button::Custom { active, .. } = control_style(selected, None) else {
+                panic!("a custom style");
+            };
+            let rest = active(false, &theme);
+            let after_click = active(true, &theme);
+            assert_eq!(after_click.background, rest.background);
+            assert_eq!(after_click.outline_width, 0.0);
+            assert_eq!(after_click.border_width, rest.border_width);
+        }
+        let tab = keyboard::Key::Named(keyboard::key::Named::Tab);
+        send(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: tab.clone(),
+            modified_key: tab,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+        assert!(!crate::interaction::pointer_pressed_last());
+        let cosmic::theme::Button::Custom { active, .. } = control_style(false, None) else {
+            panic!("a custom style");
+        };
+        assert_eq!(
+            active(true, &theme).background,
+            Some(iced::Background::Color(design::focus_fill(&theme)))
+        );
     }
 }

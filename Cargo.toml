@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt"]
+members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -18,6 +18,8 @@ single_range_in_vec_init = "allow"
 # Its rewrite folds "A, except when B and C" into one negated disjunction,
 # which reads worse than the exception it replaces.
 nonminimal_bool = "allow"
+# An assertion's expected `[value.clone()]` reads as the value it expects.
+cloned_ref_to_slice_refs = "allow"
 
 [workspace.dependencies]
 # Versions more than one workspace crate uses, kept in one place. Each crate
@@ -57,6 +59,7 @@ rustix = "1.1.4"
 semver = "1.0"
 serde = "1.0"
 serde_json = "1.0"
+serde_path_to_error = "0.1"
 sha2 = "0.11"
 socket2 = "0.6"
 tempfile = "3.21"
@@ -91,7 +94,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c255
 
 [package]
 name = "cagents"
-version = "0.2.20"
+version = "0.2.22"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -113,6 +116,7 @@ full = []
 # package's own dev-dependencies do, so a lane's commands share one library
 # whether or not they include this package's tests.
 test-support = [
+    "cagents-install/test-support",
     "cagents-os/test-support",
     "cagents-repository/test-support",
     "dep:png",
@@ -121,10 +125,10 @@ test-support = [
 ]
 host = [
     "cagents-os/host",
+    "cagents-install/host",
     "cagents-repository/host",
     "dep:blake3",
     "dep:yaml-rust",
-    "dep:croner",
     "dep:jiff",
     "dep:hmac",
     "dep:ignore",
@@ -154,7 +158,6 @@ ui = [
     "cagents-repository/ui",
     "dep:async-channel",
     "dep:blake3",
-    "dep:croner",
     "dep:ignore",
     "dep:jiff",
     "dep:rusqlite",
@@ -179,6 +182,8 @@ cagents-mobile-api = { path = "crates/mobile-api" }
 cagents-os = { path = "crates/cagents-os" }
 # Record and evidence identifiers, re-exported from `model`.
 cagents-ids = { path = "crates/cagents-ids" }
+# The installation on disk: its versions, and moving between them.
+cagents-install = { path = "crates/cagents-install" }
 # GitHub and repository state, re-exported under their old module paths.
 cagents-repository = { path = "crates/cagents-repository" }
 yaml-rust = { workspace = true, optional = true }
@@ -191,7 +196,7 @@ clap = { workspace = true, features = ["derive", "string"] }
 clap_complete.workspace = true
 crossbeam-channel.workspace = true
 directories.workspace = true
-# Verifies the signature on a release's metadata before an update trusts it.
+# Verifies what a phone signs when it pairs.
 ed25519-dalek.workspace = true
 errno = "0.3"
 # The one-time key a phone pairs with; already in the graph through uuid.
@@ -221,7 +226,7 @@ postcard = { workspace = true, features = ["use-std"] }
 # Shared bounded notification excerpts use the same CommonMark parser as the UI.
 pulldown-cmark.workspace = true
 rusqlite = { workspace = true, optional = true }
-croner = { workspace = true, features = ["jiff"], optional = true }
+croner = { workspace = true, features = ["jiff"] }
 jiff = { workspace = true, optional = true }
 # Named by `host` and `ui` for their features alone, as those say.
 num-traits = { version = "0.2", features = ["i128"], optional = true }
@@ -233,7 +238,7 @@ semver = { workspace = true, features = ["serde"] }
 serde_bytes = "0.11"
 serde_ignored = "0.1"
 serde_json = { workspace = true, features = ["raw_value"] }
-serde_path_to_error = "0.1"
+serde_path_to_error.workspace = true
 sha2.workspace = true
 # `cagents device update` sends this computer's installed tree as a release
 # archive and checks the glibc it needs against the device's.
@@ -250,13 +255,14 @@ toml = { workspace = true, features = ["preserve_order"] }
 tungstenite = { workspace = true, features = ["handshake"], optional = true }
 unicode-casefold.workspace = true
 url = { workspace = true, features = ["serde"] }
-uuid = { workspace = true, features = ["serde", "v4"] }
+uuid = { workspace = true, features = ["serde", "v4", "v7"] }
 zstd = { workspace = true, optional = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 # System tray over D-Bus. macOS has no tray yet.
 ksni = { version = "0.3.6", optional = true }
 
 [dev-dependencies]
+cagents-install = { path = "crates/cagents-install", features = ["test-support"] }
 cagents-os = { path = "crates/cagents-os", features = ["test-support"] }
 cagents-repository = { path = "crates/cagents-repository", features = ["test-support"] }
 png.workspace = true
@@ -271,6 +277,27 @@ debug = "line-tables-only"
 # ThinLTO optimizes across codegen units and crates, so Cargo's default
 # 16 codegen units parallelize LLVM across every workspace and dependency
 # crate without giving up cross-unit inlining.
+#
+# Measured against `lto = false` (per-crate thin-local LTO) at 554b7211b40d
+# (0.2.21): keep `lto = "thin"`. Because `lto = "thin"` defers full machine
+# codegen on `.rlib` dependencies until the final binary link, switching to
+# `lto = false` makes the large workspace and dependency `.rlib` crates
+# 1.6-2.6x slower to compile and leaves the slowest Apple Silicon shard (`ui`,
+# macos-15) slower rather than under 25 min: cold 33.99m -> 36.78m Cargo
+# (35m49s -> 39m37s job); warm workspace rebuild (est. from cold `lto = false`
+# timings, since changing `lto` invalidates the warm cache) 4488 -> ~4685
+# core-s (24.95m -> ~26.1m Cargo; `bin "cagents-ui"` drops 730s -> 75s, but
+# `cagents` + `cagents-ui-kit` + `cagents-ui` lib grow more). Apple Silicon
+# `core` shard improves (26.7m -> ~22.6m est. warm Cargo), Linux `full-ui`
+# improves warm (16.3m -> ~12.0m est.) while `editor` regresses (cold 12.8m ->
+# 18.6m, warm 8.0m -> ~9.0m est.). Sizes and v0.2.20 -> 0.2.21 update fetches
+# barely move (Linux installed +0.11%, fetch 120.57 -> 120.30 MB / -0.22%;
+# macOS installed +1.12%, fetch 78.16 -> 78.94 MB / +0.99%). In 4 alternating
+# Linux runtime pairs (400-turn chat, 4 streaming chats, 200 lines/s ANSI
+# terminal), startup and `cagentsd`/`cagents` are flat within repeat noise,
+# while `cagents-ui` frame render medians grow +4.9-7.2% (mean 2.09 -> 2.23 ms,
+# p50 2.18 -> 2.33 ms, p95 3.62 -> 3.80 ms, p99 4.28 -> 4.48 ms) and UI CPU
+# grows +5.0% (3.90 -> 4.10 s over 20s; main thread 3.26 -> 3.42 s).
 lto = "thin"
 
 # Production builds for this workstation: release identity and optimization,
@@ -285,6 +312,10 @@ incremental = true
 [profile.dev.package."*"]
 debug = 0
 
+# A workspace member only so that its tests run.
+[profile.dev.package.iced_wgpu]
+debug = 0
+
 [profile.dev-runtime]
 inherits = "dev"
 
@@ -296,6 +327,11 @@ debug = 0
 # wildcard above leaves out; it runs per cell of every frame.
 [profile.dev-runtime.package.ghostty-vt]
 opt-level = 2
+
+# So is the vendored renderer, which draws every frame.
+[profile.dev-runtime.package.iced_wgpu]
+opt-level = 2
+debug = 0
 
 # With debug assertions, WGPU captures a backtrace whenever it takes its
 # snatch lock, which every rendered frame does. Under the runner's
@@ -311,8 +347,11 @@ debug = "line-tables-only"
 [profile.test.package."*"]
 debug = 0
 
+[profile.test.package.iced_wgpu]
+debug = 0
+
 # The HOST harness re-executes itself as a recovery daemon. Keep linked debug
-# sections from pushing it over the recovery executable's 512 MiB limit.
+# sections from pushing it over the recovery executable's 1 GiB limit.
 [profile.test.package.cagents-host]
 strip = "debuginfo"
 

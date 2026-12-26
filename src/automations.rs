@@ -11,10 +11,13 @@ use crate::{
 };
 
 pub mod builtin;
+mod cadence;
 pub mod merges;
 pub mod prompts;
 #[cfg(any(feature = "host", feature = "ui"))]
 pub mod schedule;
+
+pub use cadence::cadence;
 
 pub const MAX_NAME_BYTES: usize = 160;
 pub const MAX_PRECHECK_BYTES: usize = 16 * 1024;
@@ -26,6 +29,10 @@ pub const MAX_PRECHECK_SECONDS: u32 = 300;
 /// What a run's diagnostic starts with that lists what ended with its chat.
 pub const STOPPED_WITH_IT: &str =
     "What its agent had left running in the background stopped with it: ";
+/// What a finished run's diagnostic starts with, before any it has of its own,
+/// while its agent may still have more to say.
+pub const SUBAGENTS_AT_WORK: &str =
+    "Its subagents are still at work, so its agent may have more to say.";
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
@@ -43,6 +50,11 @@ pub enum Request {
         id: Uuid,
     },
     Create {
+        /// The ID to create it under, so that sending the request again
+        /// returns the automation already made. Its sender chooses it. Only
+        /// [`crate::terminal_ipc::named::AutomationJson`] carries it.
+        #[serde(skip)]
+        id: Option<Uuid>,
         definition: Definition,
     },
     Edit {
@@ -55,6 +67,9 @@ pub enum Request {
         revision: u64,
         enabled: bool,
         confirmed: bool,
+        /// See [`Request::shown_command`].
+        #[serde(skip)]
+        shown_command: Option<u64>,
     },
     Remove {
         id: Uuid,
@@ -65,6 +80,9 @@ pub enum Request {
         execution_revision: u64,
         request: Uuid,
         confirmed: bool,
+        /// See [`Request::shown_command`].
+        #[serde(skip)]
+        shown_command: Option<u64>,
     },
     Cancel {
         id: Uuid,
@@ -127,9 +145,50 @@ pub enum Request {
 }
 
 impl Request {
+    /// For a request that agrees to runs which follow a saved command, the
+    /// revision of the command whose instructions the person was shown. They
+    /// agreed to those, so the daemon refuses it once the command says
+    /// something else.
+    ///
+    /// Carried only by [`crate::terminal_ipc::named::AutomationJson`]: the
+    /// positional layout older peers read has no place for it.
+    pub fn shown_command(&self) -> Option<u64> {
+        match self {
+            Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
+                *shown_command
+            }
+            _ => None,
+        }
+    }
+
+    pub fn shown_command_mut(&mut self) -> Option<&mut Option<u64>> {
+        match self {
+            Self::SetEnabled { shown_command, .. } | Self::RunNow { shown_command, .. } => {
+                Some(shown_command)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether asking twice does no more than asking once.
+    pub fn only_reads(&self) -> bool {
+        matches!(
+            self,
+            Self::List { .. }
+                | Self::Show { .. }
+                | Self::History { .. }
+                | Self::ShowFiring { .. }
+                | Self::ShowRun { .. }
+                | Self::Proposal { .. }
+                | Self::PendingProposals { .. }
+                | Self::Audit { .. }
+                | Self::PromptAnswering
+                | Self::PromptDecisions { .. }
+        )
+    }
     pub fn definition_mut(&mut self) -> Option<&mut Definition> {
         match self {
-            Self::Create { definition }
+            Self::Create { definition, .. }
             | Self::Edit { definition, .. }
             | Self::Propose { definition, .. } => Some(definition),
             _ => None,
@@ -223,6 +282,9 @@ pub enum StartProblem {
     Permission,
     Schedule,
     Request,
+    /// The saved command it runs was removed, or asks for something the
+    /// automation has no value for.
+    Command,
     /// One a newer version records.
     #[serde(other)]
     Other,
@@ -237,6 +299,19 @@ const TARGET_REPLACED: &str =
 /// comes after its folder was looked at, so it also says that the folder is
 /// the one the automation was saved with.
 pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling this automation";
+
+/// The refusal to read or change an automation that isn't there.
+pub const NOT_FOUND: &str = "Automation was removed or does not exist";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// another definition.
+pub const SAVED_OTHERWISE: &str =
+    "This automation is already saved, with other settings. Edit it to change them.";
+
+/// The refusal to create an automation again under an ID whose automation has
+/// been removed. The app then saves what was written under another.
+pub const REMOVED_SINCE: &str =
+    "This automation was saved, and has been removed since. Save again to add it as a new one.";
 
 impl StartProblem {
     /// The doubts about a folder that the person settles by confirming it.
@@ -285,6 +360,9 @@ impl StartProblem {
             }
             Self::Request => {
                 "cagents couldn't send its instructions. Its last run says why. Change them under Edit, then enable the automation again."
+            }
+            Self::Command => {
+                "Its saved command was removed, or now needs something this automation doesn't give it. Its last run says which. Change the command under Edit, then enable the automation again."
             }
             Self::Other => {
                 "Its last run couldn't start. Open that run to see why, then enable the automation again."
@@ -363,13 +441,13 @@ impl LifecycleCause {
             }
             Self::StartPaused => stopped_by.unwrap_or(StartProblem::Other).why_paused(),
             Self::PrecheckInterrupted => {
-                "cagents can't tell whether its first command has ended. Restart this computer, then enable the automation again."
+                "cagents can't tell whether its first command has ended. Restart the computer it runs on, then enable the automation again."
             }
             Self::PrecheckPaused => {
-                "This computer restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
+                "The computer it runs on restarted before the result of its first command was saved. Check what the command did, then enable the automation again."
             }
             Self::RunInterrupted => {
-                "Its last run was cut off, and its agent may still be at work. End its agent, then enable the automation again."
+                "Its last run was cut off. Check what its chat got done, end that chat, then enable the automation again."
             }
             Self::ReleaseBlocked => {
                 "Its last run is over, but its chat is still open. End that chat, then enable the automation again."
@@ -574,7 +652,55 @@ pub enum SchedulePattern {
     },
 }
 
+/// A reuse time as the editor and an automation's page say it.
+pub fn reuse_time_label(minutes: Option<u32>) -> String {
+    const DAY: u32 = 24 * 60;
+    let plural =
+        |count: u32, unit: &str| format!("{count} {unit}{}", if count == 1 { "" } else { "s" });
+    match minutes {
+        None => "Never".into(),
+        Some(minutes) if minutes % (7 * DAY) == 0 => plural(minutes / (7 * DAY), "week"),
+        Some(minutes) if minutes % DAY == 0 => plural(minutes / DAY, "day"),
+        Some(minutes) if minutes % 60 == 0 => plural(minutes / 60, "hour"),
+        Some(minutes) => plural(minutes, "minute"),
+    }
+}
+
+/// The days [`SchedulePattern::Weekly`] counts from 1.
+pub const WEEKDAYS: [&str; 7] = [
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+
 impl SchedulePattern {
+    /// The schedule as a person reads it, in its own timezone: `Weekdays at
+    /// 08:30`, and a cron expression in words where it has them. The
+    /// expression itself is the editor's.
+    pub fn phrase(&self) -> String {
+        match self {
+            Self::Hourly { minute } => format!("Every hour at :{minute:02}"),
+            Self::Daily { hour, minute } => format!("Every day at {hour:02}:{minute:02}"),
+            Self::Weekdays { hour, minute } => format!("Weekdays at {hour:02}:{minute:02}"),
+            Self::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => match WEEKDAYS.get(usize::from(*weekday).wrapping_sub(1)) {
+                Some(day) => format!("Every {day} at {hour:02}:{minute:02}"),
+                None => "Invalid schedule".into(),
+            },
+            Self::Cron { .. } => self.expression().map_or_else(
+                |_| "Invalid schedule".into(),
+                |cron| cadence(&cron).unwrap_or_else(|| format!("Cron {cron}")),
+            ),
+        }
+    }
+
     pub fn expression(&self) -> Result<String, String> {
         let (hour, minute) = match self {
             Self::Hourly { minute } => (0, *minute),
@@ -780,10 +906,29 @@ pub struct UnsentAutomation {
     /// The automation it changes and the revision that was read; none for a
     /// new one.
     pub base: Option<(Uuid, u64)>,
+    /// The saved definition the edit began from, which tells an edit made
+    /// elsewhere since from a revision that only turned it on or off. None
+    /// for a new one, where its path can't be saved, in a record from before
+    /// this was kept, and where another version wrote one this can't read:
+    /// what the person wrote is still theirs.
+    #[serde(
+        default,
+        deserialize_with = "readable_definition",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub saved: Option<Box<Definition>>,
+    /// Whether the person was told that saving it replaces an edit made
+    /// elsewhere.
+    #[serde(default)]
+    pub replaces: bool,
     /// The built-in it began as.
     pub builtin: Option<builtin::Reference>,
     pub name: String,
     pub prompt: String,
+    /// The saved command its runs follow instead, and the answer typed to
+    /// what that asks for.
+    #[serde(default)]
+    pub command: Option<CommandChoice>,
     pub agent: crate::commands::UnsentAgent,
     /// The account chosen or saved; none under Auto.
     pub account: Option<crate::account::AccountId>,
@@ -810,6 +955,13 @@ pub struct UnsentAutomation {
     pub timeout: String,
 }
 
+fn readable_definition<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Box<Definition>>, D::Error> {
+    let saved = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(saved).unwrap_or_default())
+}
+
 /// Whether the automation's agent should appear automatically at its destination.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -817,6 +969,35 @@ pub enum Visibility {
     Headless,
     #[default]
     Headfull,
+}
+
+/// A saved command an automation runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandChoice {
+    pub id: Uuid,
+    /// What it was called at the last save, for when it is gone. The daemon
+    /// fills it in.
+    #[serde(default)]
+    pub name: String,
+    /// The command's revision whose instructions the definition holds. The
+    /// daemon fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u64>,
+    /// What it asks for, when it asks for anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+    /// The question [`Self::input`] answers, as the command put it. Once the
+    /// command asks something else, that is no answer to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+}
+
+impl CommandChoice {
+    /// Whether both run the same command on the same input, however it is
+    /// called now.
+    pub fn same_run_as(&self, other: &Self) -> bool {
+        self.id == other.id && self.input == other.input && self.question == other.question
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -851,6 +1032,15 @@ pub struct Definition {
     /// Carried only as JSON, as [`Self::reuse_minutes`] is.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub account_chosen: bool,
+    /// The saved command whose instructions its runs follow, as the command
+    /// is when each starts. Only its instructions: the agent, its account and
+    /// what it may do stay the ones agreed to here, whatever the command
+    /// says. [`Self::prompt`] then holds them as they were at the last save.
+    ///
+    /// Carried only as JSON, as [`Self::reuse_minutes`] is: a peer from before
+    /// it, or cagents gone back a release, runs what `prompt` has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<CommandChoice>,
     pub precheck: Option<Precheck>,
     /// None on a write from a client that did not specify a mode.
     /// Saved definitions without a mode appear in the workspace by default.
@@ -866,14 +1056,50 @@ pub struct Definition {
 }
 
 impl Definition {
+    /// Which chat each run goes to, as whoever approves it reads.
+    pub fn each_run(&self) -> String {
+        match (self.session_mode, self.reuse_minutes) {
+            (SessionMode::Fresh, _) => "Starts a new chat".into(),
+            (SessionMode::Reuse, None) => "Continues the same chat".into(),
+            (SessionMode::Reuse, minutes) => format!(
+                "Continues the same chat, starting a new one after {} idle",
+                reuse_time_label(minutes)
+            ),
+        }
+    }
+
     /// Name, visibility and reuse time are presentation settings: none
     /// changes what a run may do, so changing one keeps the person's
     /// consent and the automation's schedule.
     pub fn same_execution_as(&self, other: &Self) -> bool {
-        self.prompt == other.prompt
+        self.same_instructions_as(other)
             && self.same_launch_as(other)
             && self.when == other.when
             && self.precheck == other.precheck
+    }
+
+    /// Whether `saved` is what the daemon kept of this one: it fills in what
+    /// a saved command is called and says.
+    pub fn saved_as(&self, saved: &Self) -> bool {
+        let (Some(command), Some(kept)) = (&self.command, &saved.command) else {
+            return self == saved;
+        };
+        command.same_run_as(kept)
+            && Self {
+                command: saved.command.clone(),
+                prompt: saved.prompt.clone(),
+                ..self.clone()
+            } == *saved
+    }
+
+    /// A saved command's instructions are followed as they are when a run
+    /// starts, so a copy of them taken at another time is no change.
+    fn same_instructions_as(&self, other: &Self) -> bool {
+        match (&self.command, &other.command) {
+            (Some(command), Some(others)) => command.same_run_as(others),
+            (None, None) => self.prompt == other.prompt,
+            _ => false,
+        }
     }
 
     /// Whether an agent started for `other` could take this one's runs.
@@ -942,10 +1168,35 @@ impl Definition {
         agent_execution::Submit {
             name: None,
             destination: agent_execution::Destination::New(self.agent.clone()),
-            prompt: self.prompt.clone(),
+            prompt: match &self.command {
+                // The daemon fills in the command's own.
+                Some(_) if self.prompt.is_empty() => self.name.clone(),
+                _ => self.prompt.clone(),
+            },
             idempotency_key: "validate-automation".into(),
         }
         .validate()?;
+        if let Some(command) = &self.command {
+            if !matches!(
+                self.when,
+                When::Schedule(_) | When::PullRequestMerged { .. }
+            ) {
+                return Err(
+                    "Only an automation that runs on a schedule or when a pull request merges can run a saved command"
+                        .into(),
+                );
+            }
+            if let Some(input) = &command.input
+                && (input.trim().is_empty()
+                    || input.len() > crate::commands::MAX_INPUT_BYTES
+                    || input.contains('\0'))
+            {
+                return Err(format!(
+                    "What the command asks for must contain text and fit within {} bytes",
+                    crate::commands::MAX_INPUT_BYTES
+                ));
+            }
+        }
         match &self.when {
             When::Schedule(schedule) => {
                 schedule.pattern.expression()?;
@@ -1313,7 +1564,7 @@ impl FiringState {
             Self::Failed => "Failed",
             Self::Skipped => "Skipped",
             Self::Cancelled => "Cancelled",
-            Self::Interrupted => "Outcome uncertain",
+            Self::Interrupted => "Outcome unknown",
         }
     }
 }
@@ -1405,6 +1656,15 @@ pub struct Firing {
     /// [`Self::account`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<StartProblem>,
+    /// What the saved command it ran was called then. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// The revision of that command which whoever started it by hand had
+    /// read. It starts on no other, however long it waits. Carried as
+    /// [`Self::account`] is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agreed_command: Option<u64>,
 }
 
 /// The account a run went to, and why it was that one.
@@ -1416,6 +1676,11 @@ pub struct RunAccount {
     /// work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instead_of: Option<LeftAccount>,
+    /// Whether each use of the account might be billed when the run went
+    /// there, so that held work goes on by itself only where that is so
+    /// still. `None` where nothing said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billed: Option<bool>,
 }
 
 /// An account a run left, or did not start on.
@@ -1523,6 +1788,39 @@ impl Firing {
         self.state == FiringState::Accepted && self.run.is_none()
     }
 
+    /// Whether its run is over while subagents it left at work may still have
+    /// its agent say more: what that said so far isn't what came of the run.
+    pub fn awaits_subagents(&self) -> bool {
+        self.release_pending
+            && self.state == FiringState::Succeeded
+            && self
+                .diagnostic
+                .as_deref()
+                .is_some_and(|diagnostic| diagnostic.starts_with(SUBAGENTS_AT_WORK))
+    }
+
+    /// What there is to say of it, from its diagnostic. A release that doesn't
+    /// know that a run waits for its subagents lets go of the run and leaves
+    /// that it does there.
+    pub fn note(&self) -> Option<&str> {
+        let says = self.diagnostic.as_deref()?;
+        let note = if self.awaits_subagents() {
+            says
+        } else {
+            says.strip_prefix(SUBAGENTS_AT_WORK)
+                .map_or(says, str::trim_start)
+        };
+        (!note.is_empty()).then_some(note)
+    }
+
+    /// What its run's `result` reports besides, which its note often repeats:
+    /// as it is, or after saying that its subagents are at work.
+    pub fn also_reported<'a>(&self, result: &'a agent_execution::ResultSummary) -> Option<&'a str> {
+        let reported = result.diagnostic.as_deref()?;
+        let repeated = self.note().is_some_and(|note| note.ends_with(reported));
+        (!repeated).then_some(reported)
+    }
+
     /// Why this firing waits, where it does for something other than its turn:
     /// to start, or to go on after its account or model stopped it.
     pub fn waits_for(&self) -> Option<&'static str> {
@@ -1598,9 +1896,90 @@ impl Firing {
     }
 }
 
+/// How long a run took, or has waited, to the unit a reader would give it in:
+/// `41 s`, `14 min`, `2 h 5 min`.
+pub fn took(milliseconds: u64) -> String {
+    let seconds = milliseconds / 1000;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, 0) => "less than a second".into(),
+        (0, 0, seconds) => format!("{seconds} s"),
+        (0, minutes, _) => format!("{minutes} min"),
+        (hours, 0, _) => format!("{hours} h"),
+        (hours, minutes, _) => format!("{hours} h {minutes} min"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_schedule_reads_as_words_and_a_cron_without_them_as_its_expression() {
+        for (pattern, said) in [
+            (SchedulePattern::Hourly { minute: 5 }, "Every hour at :05"),
+            (
+                SchedulePattern::Weekdays { hour: 8, minute: 0 },
+                "Weekdays at 08:00",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 1,
+                    hour: 10,
+                    minute: 15,
+                },
+                "Every Monday at 10:15",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 7,
+                    hour: 20,
+                    minute: 0,
+                },
+                "Every Sunday at 20:00",
+            ),
+            (
+                SchedulePattern::Weekly {
+                    weekday: 8,
+                    hour: 20,
+                    minute: 0,
+                },
+                "Invalid schedule",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0  9 * * 1-5".into(),
+                },
+                "Weekdays at 09:00",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0 9 1 * 1".into(),
+                },
+                "Cron 0 9 1 * 1",
+            ),
+            (
+                SchedulePattern::Cron {
+                    expression: "0 9 * *".into(),
+                },
+                "Invalid schedule",
+            ),
+        ] {
+            assert_eq!(pattern.phrase(), said);
+        }
+    }
+
+    #[test]
+    fn how_long_a_run_took_reads_in_one_or_two_units() {
+        for (milliseconds, said) in [
+            (400, "less than a second"),
+            (41_900, "41 s"),
+            (14 * 60_000 + 59_000, "14 min"),
+            (3_600_000, "1 h"),
+            (2 * 3_600_000 + 5 * 60_000, "2 h 5 min"),
+        ] {
+            assert_eq!(took(milliseconds), said);
+        }
+    }
 
     #[test]
     fn a_run_whose_turn_ended_reads_as_finished_and_keeps_its_saved_state() {
@@ -1687,6 +2066,49 @@ mod tests {
         assert_eq!(read.reuse_minutes, None);
         read.visibility = without.visibility;
         assert_eq!(read, without);
+    }
+
+    /// A saved command is refused where nothing could follow it, and a copy of
+    /// its instructions stands in for it wherever it isn't known.
+    #[test]
+    fn a_saved_command_is_carried_beside_its_instructions() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let plain = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+        assert!(
+            serde_json::to_value(&plain)
+                .unwrap()
+                .get("command")
+                .is_none()
+        );
+        let mut runs = plain.clone();
+        runs.command = Some(CommandChoice {
+            id: Uuid::from_u128(7),
+            name: "Tidy up".into(),
+            revision: Some(1),
+            input: None,
+            question: None,
+        });
+        runs.validate().unwrap();
+        assert!(!runs.same_execution_as(&plain));
+        let mut reworded = runs.clone();
+        reworded.prompt = "Tidy up differently".into();
+        reworded.command.as_mut().unwrap().name = "Tidy".into();
+        assert!(reworded.same_execution_as(&runs));
+        assert!(reworded.saved_as(&runs) && !plain.saved_as(&runs));
+        let saved = serde_json::to_value(&runs).unwrap();
+        assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), runs);
+
+        runs.command.as_mut().unwrap().input = Some(" ".into());
+        assert!(runs.validate().is_err());
+        runs.command.as_mut().unwrap().input = None;
+        runs.when = When::PermissionPrompt {
+            scope: PromptScope::Project,
+        };
+        assert!(runs.validate().unwrap_err().contains("saved command"));
     }
 
     /// Whether an account was chosen is kept only where it was, so that one
@@ -1839,6 +2261,7 @@ mod tests {
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,
+                command: None,
                 precheck: None,
                 visibility: Some(Visibility::Headless),
                 builtin: None,
@@ -1959,6 +2382,9 @@ pub struct Summary {
     /// The built-in it began as, if it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub builtin: Option<builtin::Reference>,
+    /// The saved command it runs, if it runs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<Uuid>,
 }
 
 impl Automation {
@@ -1983,6 +2409,7 @@ impl Automation {
                 .is_event()
                 .then(|| self.definition.when.clone()),
             builtin: self.definition.builtin.clone(),
+            command: self.definition.command.as_ref().map(|command| command.id),
         }
     }
 }

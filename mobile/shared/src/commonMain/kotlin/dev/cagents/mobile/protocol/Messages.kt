@@ -239,6 +239,8 @@ data class Session(
     val standing: AgentStanding? = null,
     /** What its pending request asks, in a line, while it waits on one. */
     val request: RequestSummary? = null,
+    /** What it asked to save or schedule, and that the computer is where to decide it, to show as it is. */
+    @SerialName("saved_request") val savedRequest: String? = null,
     val exited: Boolean = false,
     val failure: String? = null,
     /** The usage limit its [failure] is, when it is one. */
@@ -903,6 +905,9 @@ data class TextAppend(
     val at: Long? = null,
 )
 
+/** The ID of the system item that ends a conversation whose newest items are left out. */
+const val NEWER_ITEMS = "cagents:newer-messages"
+
 @Serializable
 data class ConversationState(
     val title: String? = null,
@@ -918,6 +923,8 @@ data class ConversationState(
     val error: String? = null,
     @SerialName("read_only") val readOnly: String? = null,
     @SerialName("has_earlier") val hasEarlier: Boolean = false,
+    /** Whether newer items than the last one exist: [NEWER_ITEMS] stands for them. */
+    @SerialName("has_later") val hasLater: Boolean = false,
     @SerialName("loading_earlier") val loadingEarlier: Boolean = false,
     val model: String? = null,
     val requests: List<PendingRequest> = emptyList(),
@@ -1481,7 +1488,28 @@ data class SavedConversations(
     val conversations: List<SavedConversation> = emptyList(),
     val more: Boolean = false,
     val reading: Boolean = false,
+    /** Why what was said wasn't all looked through; null when it was, or from a computer that doesn't say. */
+    val unsearched: Unsearched? = null,
 )
+
+/** Why a search may have missed what matches. Each passes, so asking again after a pause may find more. */
+@Serializable(with = Unsearched.Serializer::class)
+enum class Unsearched(override val wire: String) : WireEnum {
+    /** Much of what was said is still to be read for the first time, which can take many minutes. */
+    Reading("reading"),
+
+    /** Only the latest is still to be read, which takes a moment. */
+    Latest("latest"),
+
+    /** Some of it couldn't be read or searched. */
+    Partly("partly"),
+
+    /** None of it could be searched. */
+    Failed("failed"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<Unsearched>("Unsearched", entries, Unknown)
+}
 
 /** A conversation a provider keeps in its history on the computer. */
 @Serializable

@@ -399,8 +399,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
             viewport,
         );
         let revealed = self.revealed(state);
-        let ring = if state.focused {
-            Some(crate::design::accent_color(theme))
+        let keyboard_focused = state.focused && !crate::interaction::pointer_pressed_last();
+        let ring = if keyboard_focused {
+            Some(crate::design::focus_edge(theme))
         } else if self.inline {
             None
         } else if state.hovered || self.marked {
@@ -414,7 +415,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
         if !revealed && ring.is_none() {
             return;
         }
-        let outset = match (state.focused, self.inline) {
+        let outset = match (keyboard_focused, self.inline) {
             (false, _) => 0.0,
             (true, false) => RING,
             (true, true) => INLINE_RING,
@@ -448,7 +449,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
                         bounds: ringed,
                         border: Border {
                             color,
-                            width: if state.focused && !self.inline {
+                            width: if keyboard_focused && !self.inline {
                                 RING
                             } else {
                                 1.0

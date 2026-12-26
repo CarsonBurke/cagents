@@ -20,6 +20,7 @@ FORGE = ROOT / "tests" / "fixtures" / "fixture-gh.sh"
 REVIEW_QUERY = ROOT / "crates" / "cagents-repository" / "src" / "github" / "review_refresh.rs"
 BASE_QUERY = REVIEW_QUERY.with_name("base_checks.rs")
 STATUS_QUERY = REVIEW_QUERY.with_name("issue_status.rs")
+COMMAND_CONTEXT = REVIEW_QUERY.with_name("command_context.rs")
 QUIET_GIT = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
@@ -219,6 +220,44 @@ class ConversationWork(unittest.TestCase):
         self.assertEqual(contexts["nodes"], [{
             "__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "FAILURE",
             "checkSuite": {"workflowRun": {"workflow": {"name": "CI"}}}}])
+
+    def test_a_saved_command_reads_the_pull_request_or_issue_it_runs_on(self):
+        config = self.fixture / "home/.config"
+        (config / "fixture-forge").touch()
+        repository = "https://github.com/octo-org/atlas"
+
+        def pull_request(number, owner):
+            return {"number": number, "url": f"{repository}/pull/{number}", "title": f"Change {number}",
+                    "body": "Why", "state": "OPEN", "headRefName": f"feat/{number}", "baseRefName": "main",
+                    "updatedAt": "2026-11-01T00:00:00Z", "headRepositoryOwner": {"login": owner},
+                    "headRepository": {"name": "atlas"}}
+
+        (config / "fixture-forge-prs.json").write_text(json.dumps([
+            pull_request(7, "octo-org"), pull_request(8, "someone-else")]))
+        (config / "fixture-forge-issues.json").write_text(json.dumps([
+            {"number": 9, "url": f"{repository}/issues/9", "title": "Bug", "state": "OPEN",
+             "updatedAt": "2026-11-01T00:00:00Z"}]))
+        # The app's own projection, with Rust's line continuations joined.
+        [projection] = re.findall(r'"(\{number, url: \.html_url.*?\)\})"', COMMAND_CONTEXT.read_text(), re.S)
+        projection = re.sub(r"\\\n\s*", "", projection)
+
+        def read(resource):
+            return self.gh("api", "--hostname", "github.com", "--method", "GET",
+                           f"repos/octo-org/atlas/{resource}", "--jq", projection)
+
+        self.assertEqual(read("pulls/7"), {
+            "number": 7, "url": f"{repository}/pull/7", "title": "Change 7", "body": "Why",
+            "branch": "feat/7", "own_branch": True})
+        self.assertFalse(read("pulls/8")["own_branch"])
+        self.assertEqual(read("issues/9"), {
+            "number": 9, "url": f"{repository}/issues/9", "title": "Bug", "body": None,
+            "branch": None, "own_branch": False})
+        # GitHub's issues endpoint answers for pull requests as well.
+        self.assertEqual(read("issues/7")["url"], f"{repository}/pull/7")
+        for missing in ("pulls/9", "pulls/10", "issues/10", "pulls/7/files"):
+            with self.assertRaises(subprocess.CalledProcessError) as refused:
+                read(missing)
+            self.assertIn("gh: Not Found (HTTP 404)", refused.exception.stderr)
 
     def test_an_issue_says_what_closed_it_and_what_would(self):
         config = self.fixture / "home" / ".config"

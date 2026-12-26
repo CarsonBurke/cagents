@@ -117,9 +117,12 @@ fn execute_requests(
 
 fn capacity_output(capacity: ChatCapacity, persistence_warning: Option<String>) -> CommandOutput {
     let suffix = if capacity.used >= capacity.limit {
-        "\nFull: a new chat first stops a finished Claude chat that no window shows, and is refused if none can be. Open chats keep working, and saved history still opens. Close a chat you have finished with, or raise the limit with cagents chat capacity set N."
+        format!(
+            "\nFull: a new chat first stops a finished Claude chat that no window shows, and is refused if none can be. Open chats keep working, and saved history still opens. Close a chat you have finished with, or raise the limit with `{} chat capacity set N`.",
+            format::program()
+        )
     } else {
-        ""
+        String::new()
     };
     let warning = persistence_warning
         .as_ref()
@@ -182,7 +185,8 @@ fn inspection_output(
     let status = match (&inspection.release_blocked, dry_run) {
         (Some(reason), _) => format!("Cannot release {id}: {reason}"),
         (None, true) => format!(
-            "Chat {id} is eligible now. To release its resident handle, use cagents chat release {id} --yes. Saved history is preserved; eligibility is checked again."
+            "Chat {id} is eligible now. To release its resident handle, use `{} chat release {id} --yes`. Saved history is preserved; eligibility is checked again.",
+            format::program()
         ),
         (None, false) => format!("Released resident chat {id}; saved history is preserved"),
     };

@@ -1,6 +1,34 @@
 use super::*;
 
 #[test]
+fn a_retained_turn_leaves_a_saved_request_unread() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let session = TerminalId::new();
+    let predecessor = TerminalId::new();
+    let mut asks = event(session, &super::super::saved_request_key(Uuid::new_v4()));
+    asks.evidence.kind = Kind::Waiting;
+    let request = journal.record(asks, false).unwrap().unwrap();
+    let finished = journal
+        .record(event(predecessor, "finished"), false)
+        .unwrap()
+        .unwrap();
+
+    let cleared = journal
+        .acknowledge_retained_turn(session, Uuid::new_v4(), 1, 1, &[predecessor].into())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cleared,
+        [(predecessor.to_string(), finished.id.to_string())]
+    );
+    assert!(journal.list().unwrap().contains(&request));
+    // Someone who looks at the chat has still read it.
+    journal.acknowledge(request.id).unwrap();
+    assert!(!journal.list().unwrap().contains(&request));
+}
+
+#[test]
 fn a_retained_turn_acknowledgement_does_not_replay_over_its_new_outcome() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("attention.sqlite3");
@@ -71,6 +99,42 @@ use crate::{
     notifications::{Evidence, Kind},
 };
 use rusqlite::Connection;
+
+#[test]
+fn a_damaged_journal_opens_and_takes_new_notices() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let done = journal
+        .record(event(TerminalId::new(), "done"), false)
+        .unwrap()
+        .unwrap();
+    drop(journal);
+    crate::host::damaged::tests::with_each_part_damaged(&path, |part, path| {
+        let mut journal = Journal::open_or_repair(path)
+            .unwrap_or_else(|error| panic!("{part} is damaged: {error}"));
+        assert!(
+            journal
+                .list()
+                .unwrap()
+                .iter()
+                .all(|notice| notice.id == done.id),
+            "{part}"
+        );
+        let next = journal
+            .record(event(TerminalId::new(), "next"), false)
+            .unwrap()
+            .unwrap();
+        assert!(
+            journal
+                .list()
+                .unwrap()
+                .iter()
+                .any(|notice| notice.id == next.id),
+            "{part}"
+        );
+    });
+}
 
 #[test]
 fn listing_reads_again_after_any_committed_write() {
@@ -1817,4 +1881,388 @@ fn merged_worktree_notices_stay_out_of_legacy_v3_projection_for_rollback_safety(
         .unwrap();
     assert_eq!(legacy_after, 0);
     let _ = session_notice;
+}
+
+#[test]
+fn a_merged_worktree_back_in_an_earlier_state_says_so_without_a_new_alert() {
+    use crate::notifications::{Content, MergedWorktree, MergedWorktreeReason};
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let found = |reason, key: &str, preview: &str| {
+        Event::merged_worktree(
+            MergedWorktree {
+                repository: "/repo".into(),
+                worktree: "/repo/.worktrees/fix".into(),
+                pull_request_repository: "acme/repo".into(),
+                number: 42,
+                branch: "fix".into(),
+                reason,
+            },
+            key.into(),
+            Some(Content {
+                conversation: "fix".into(),
+                preview: preview.into(),
+                request: None,
+            }),
+        )
+    };
+    let ignored = found(MergedWorktreeReason::Ignored, "ignored", "Ignored files");
+    let edited = found(
+        MergedWorktreeReason::UncommittedAndIgnored,
+        "edited",
+        "Uncommitted changes and ignored files",
+    );
+    journal.record(ignored.clone(), false).unwrap().unwrap();
+    let second = journal.record(edited, false).unwrap().unwrap();
+    journal.acknowledge(second.id).unwrap();
+
+    assert!(journal.record(ignored.clone(), false).unwrap().is_none());
+    let [notice]: [Notice; 1] = journal.list().unwrap().try_into().unwrap();
+    assert_eq!(notice.event, ignored);
+    assert_eq!(notice.id, second.id);
+    assert!(notice.acknowledged);
+}
+
+#[test]
+fn only_what_was_recorded_lately_is_news() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let mut record = |key: &str| {
+        let notice = journal
+            .record(event(TerminalId::new(), key), false)
+            .unwrap()
+            .unwrap();
+        (notice.id, journal.latest_ordinal().unwrap())
+    };
+    let (first, oldest) = record("first");
+    let (second, old) = record("second");
+    let (third, last) = record("third");
+    assert!(is_news(third));
+    assert_eq!(journal.old_through(0).unwrap(), 0);
+
+    let then = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() - NEWS * 2;
+    let hours_ago =
+        uuid::Builder::from_unix_timestamp_millis(then.as_millis() as u64, &[7; 10]).into_uuid();
+    // What an earlier release recorded doesn't say when.
+    let unknown = Uuid::new_v4();
+    for (id, was, through) in [(hours_ago, first, oldest), (unknown, second, old)] {
+        journal
+            .0
+            .execute(
+                "UPDATE attention_notices SET id = ?1 WHERE id = ?2",
+                [id.to_string(), was.to_string()],
+            )
+            .unwrap();
+        assert!(!is_news(id));
+        assert_eq!(journal.old_through(0).unwrap(), through);
+    }
+    assert_eq!(journal.old_through(last).unwrap(), last);
+}
+
+#[test]
+fn a_reader_goes_on_with_the_journal_that_replaced_the_one_it_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let repaired = directory.path().join("repaired.sqlite3");
+    let mut reader = Reader::default();
+    assert!(reader.at(&path).is_err());
+    let damaged = Journal::open(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
+    drop(damaged);
+
+    let mut journal = Journal::open(&repaired).unwrap();
+    journal
+        .record(event(TerminalId::new(), "after the repair"), false)
+        .unwrap();
+    drop(journal);
+    // As the broker replaces a damaged one.
+    for log in ["attention.sqlite3-wal", "attention.sqlite3-shm"] {
+        let _ = std::fs::remove_file(directory.path().join(log));
+    }
+    std::fs::rename(&repaired, &path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    let reopened = reader.at(&path).unwrap();
+    assert!(!reopened.replaced);
+    assert!(!reopened.lineage_changed);
+}
+
+#[test]
+fn reader_reset_retains_identity_across_transient_errors_and_repair() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut writer = Journal::open(&path).unwrap();
+    let first = writer
+        .record(event(TerminalId::new(), "before-repair"), false)
+        .unwrap()
+        .unwrap();
+    let first_lineage = writer.lineage().unwrap().unwrap();
+    assert_eq!(writer.sequence_watermark().unwrap(), 1);
+    // Retiring the newest notice lowers `latest_ordinal` without lowering
+    // `sequence_watermark`.
+    writer.retire(first.event.target()).unwrap();
+    assert_eq!(writer.latest_ordinal().unwrap(), 0);
+    assert_eq!(writer.sequence_watermark().unwrap(), 1);
+    writer
+        .0
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    drop(writer);
+
+    let mut reader = Reader::default();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+
+    // Reopening the same file after a transient read error is not a replacement.
+    reader.reset();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+
+    // Salvaged repair preserves the journal's lineage across an inode swap.
+    {
+        let db = Connection::open(&path).unwrap();
+        let page: usize = db
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'attention_notices_ordinal'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(db);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let page_size = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+        let offset = (page - 1) * page_size;
+        bytes[offset..offset + 512].fill(0xff);
+        std::fs::write(&path, &bytes).unwrap();
+    }
+    crate::damaged_database::note(&path);
+    let salvaged = Journal::open_or_repair(&path).unwrap();
+    drop(salvaged);
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+
+    // A transient open error before an unrecoverable rebuild completes must
+    // retain both the pre-replace identity and lineage.
+    reader.reset();
+    std::fs::write(&path, b"corrupt notification journal").unwrap();
+    assert!(reader.at(&path).is_err());
+
+    let mut repaired = Journal::open_or_repair(&path).unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(opened.replaced);
+    assert!(opened.lineage_changed);
+    assert_ne!(
+        opened.journal.lineage().unwrap().as_deref(),
+        Some(first_lineage.as_str())
+    );
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 0);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 0);
+
+    repaired
+        .record(event(TerminalId::new(), "after-repair"), false)
+        .unwrap()
+        .unwrap();
+    let opened = reader.at(&path).unwrap();
+    assert!(!opened.replaced);
+    assert!(!opened.lineage_changed);
+    assert_eq!(opened.journal.latest_ordinal().unwrap(), 1);
+    assert_eq!(opened.journal.sequence_watermark().unwrap(), 1);
+}
+
+#[test]
+fn a_devices_toasts_are_known_after_reopening_until_they_are_gone() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let (gone, left) = (Uuid::new_v4(), Uuid::new_v4());
+    let mut journal = Journal::open(&path).unwrap();
+    journal.remember_device_toasts([gone, left]).unwrap();
+    journal.remember_device_toasts([left]).unwrap();
+    journal.forget_device_toast(gone).unwrap();
+    drop(journal);
+    let journal = Journal::open(&path).unwrap();
+    assert_eq!(journal.device_toasts(), Ok(BTreeSet::from([left])));
+}
+
+#[test]
+fn a_request_still_unread_after_many_turns_is_known_as_told() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut journal = Journal::open(&directory.path().join("attention.sqlite3")).unwrap();
+    let session = TerminalId::new();
+    let mut asks = event(session, "saved-request:one");
+    asks.evidence.kind = Kind::Waiting;
+    let asked = journal.record(asks.clone(), false).unwrap().unwrap();
+    for turn in 0..KEYS_PER_SESSION {
+        journal
+            .record(event(session, &format!("turn {turn}")), false)
+            .unwrap();
+    }
+    assert_eq!(journal.list().unwrap()[0].id, asked.id);
+    assert_eq!(journal.has_told(&[session], &asks.evidence), Ok(true));
+}
+
+#[test]
+fn newer_release_notice_variants_are_skipped_and_unknown_fields_are_kept() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    let session = TerminalId::new();
+    let mut known = event(session, "known-turn");
+    known.content = Some(crate::notifications::Content {
+        conversation: "Chat".into(),
+        preview: "Secret preview".into(),
+        request: None,
+    });
+    let mut saved = journal.record(known, false).unwrap().unwrap();
+
+    // Simulate a newer release adding an unknown field on the known notice,
+    // plus a second notice with a future Target/Kind variant and a preview.
+    let future_id = Uuid::new_v4().to_string();
+    let future_event = serde_json::json!({
+        "target": { "FutureFeature": { "id": "x" } },
+        "source_session": null,
+        "provider": null,
+        "directory": null,
+        "destination": null,
+        "evidence": { "key": "future:1", "kind": "FutureKind" },
+        "content": { "conversation": "Future", "preview": "Hide me" },
+        "future_field": "keep-me"
+    })
+    .to_string();
+    journal
+        .0
+        .execute(
+            "UPDATE attention_notices
+             SET event = json_set(event, '$.future_field', 'from-0.2.21')
+             WHERE id = ?1",
+            [saved.id.to_string()],
+        )
+        .unwrap();
+    journal
+        .0
+        .execute(
+            "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal)
+             VALUES ('future:1', ?1, ?2, 0, 0, 999)",
+            params![future_id, future_event],
+        )
+        .unwrap();
+
+    // Listing skips the unknown variant instead of failing all notifications.
+    let listed = journal.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, saved.id);
+
+    // Clearing previews removes content from both without losing future_field.
+    journal.clear_content().unwrap();
+    let known_raw: String = journal
+        .0
+        .query_row(
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            [saved.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let known_json: serde_json::Value = serde_json::from_str(&known_raw).unwrap();
+    assert!(known_json.get("content").is_none());
+    assert_eq!(known_json["future_field"], "from-0.2.21");
+
+    let future_raw: String = journal
+        .0
+        .query_row(
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            [&future_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let future_json: serde_json::Value = serde_json::from_str(&future_raw).unwrap();
+    assert!(future_json.get("content").is_none());
+    assert_eq!(future_json["future_field"], "keep-me");
+
+    // Restating the known notice preserves future_field as well.
+    saved.event.content = None;
+    saved.event.directory = Some(PathBuf::from("/updated"));
+    journal.restate(&saved).unwrap();
+    let restated_raw: String = journal
+        .0
+        .query_row(
+            "SELECT event FROM attention_notices WHERE id = ?1",
+            [saved.id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let restated_json: serde_json::Value = serde_json::from_str(&restated_raw).unwrap();
+    assert_eq!(restated_json["directory"], "/updated");
+    assert_eq!(restated_json["future_field"], "from-0.2.21");
+
+    // Unreadable future variants on a known session or automation target do not
+    // fail acknowledge_waiting() or automation_notice().
+    let future_session = TerminalId::new();
+    let future_session_event = serde_json::json!({
+        "target": { "Session": future_session },
+        "source_session": future_session,
+        "provider": null,
+        "directory": null,
+        "destination": null,
+        "evidence": { "key": "future:wait", "kind": "FutureWaiting" }
+    })
+    .to_string();
+    journal
+        .0
+        .execute(
+            "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal)
+             VALUES (?1, ?2, ?3, 0, 0, 1000)",
+            params![
+                future_session.to_string(),
+                Uuid::new_v4().to_string(),
+                future_session_event,
+            ],
+        )
+        .unwrap();
+    assert_eq!(
+        journal
+            .acknowledge_waiting(&Target::Session(future_session), |_| true)
+            .unwrap(),
+        None
+    );
+
+    let future_automation = Uuid::new_v4();
+    let future_automation_event = serde_json::json!({
+        "target": { "Automation": { "id": future_automation, "sequence": 1 } },
+        "source_session": null,
+        "provider": null,
+        "directory": null,
+        "destination": null,
+        "evidence": { "key": "future:auto", "kind": "FutureKind" }
+    })
+    .to_string();
+    journal
+        .0
+        .execute(
+            "INSERT INTO attention_notices(session, id, event, delivered, acknowledged, ordinal)
+             VALUES (?1, ?2, ?3, 0, 0, 1001)",
+            params![
+                format!("automation:{future_automation}"),
+                Uuid::new_v4().to_string(),
+                future_automation_event,
+            ],
+        )
+        .unwrap();
+    assert_eq!(journal.automation_notice(future_automation).unwrap(), None);
 }

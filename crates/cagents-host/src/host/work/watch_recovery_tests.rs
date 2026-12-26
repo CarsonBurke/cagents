@@ -1,6 +1,9 @@
 //! Drive the Work board's scan and watch transitions with real Git checkouts.
 use super::*;
-use notify::{Event, EventKind, RecursiveMode, Watcher, event::CreateKind};
+use notify::{
+    Event, EventKind, RecursiveMode, Watcher,
+    event::{CreateKind, RemoveKind},
+};
 
 type WatchCallback = Box<dyn FnMut(notify::Result<Event>) + Send>;
 
@@ -48,6 +51,10 @@ impl WatchFixture {
 
     fn attempts(&self) -> usize {
         self.0.lock().unwrap().quota.as_ref().unwrap().attempts
+    }
+
+    fn watches(&self, path: &Path) -> bool {
+        self.0.lock().unwrap().registered.contains_key(path)
     }
 
     pub(super) fn emit(&self, kind: EventKind, path: PathBuf) {
@@ -719,5 +726,175 @@ fn an_idle_board_runs_no_git_and_an_event_reads_only_its_worktree() {
             .unwrap()
             .paths,
         1
+    );
+}
+
+/// The index names a folder whether or not it is there, so the plan reads the
+/// same once a deleted one is back. It has to be watched again all the same.
+#[test]
+fn a_tracked_folder_that_comes_back_is_watched_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repository");
+    let folder = root.join("src");
+    std::fs::create_dir_all(&folder).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Watch fixture"]);
+    git(&root, &["config", "user.email", "watch@example.invalid"]);
+    std::fs::write(folder.join("lib.rs"), "tracked\n").unwrap();
+    git(&root, &["add", "src"]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    let root = root.canonicalize().unwrap();
+    let folder = root.join("src");
+    let repository = root.join(".git");
+    let handle = fixture_handle();
+    let id = handle.shared().track(&repository, "fixture", 0, None).id;
+    let watcher = WatchFixture::default();
+    let mut scanner = Scanner {
+        monitor: Some(watcher.start(|| {})),
+        ..Scanner::default()
+    };
+    // Scans and hands over the plan, and says whether it was registered.
+    let rescan = |scanner: &mut Scanner| {
+        handle
+            .shared()
+            .projects
+            .get_mut(&repository)
+            .unwrap()
+            .last_scan = Some(Instant::now() - SCAN_SPACING);
+        let before = scanner.configured.get(&id).map(|last| last.attempted);
+        complete_scan(scanner, &handle);
+        scanner.configure(&handle);
+        scanner.configured.get(&id).map(|last| last.attempted) != before
+    };
+    assert!(rescan(&mut scanner));
+    coverage(&mut scanner, &handle, id, true);
+    assert!(watcher.watches(&folder));
+    if handle.shared().projects[&repository].pending.is_some() {
+        assert!(!rescan(&mut scanner));
+    }
+
+    std::fs::remove_dir_all(&folder).unwrap();
+    watcher.emit(EventKind::Remove(RemoveKind::Folder), folder.clone());
+    scanner.drain(&handle);
+    assert!(!handle.shared().projects[&repository].covered);
+    scanner.configured.get_mut(&id).unwrap().attempted = Instant::now() - ACTIVE_POLL;
+    assert!(rescan(&mut scanner));
+    coverage(&mut scanner, &handle, id, true);
+    assert!(!watcher.watches(&folder));
+    if handle.shared().projects[&repository].pending.is_some() {
+        assert!(!rescan(&mut scanner));
+    }
+
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("lib.rs"), "tracked\n").unwrap();
+    watcher.emit(EventKind::Create(CreateKind::Folder), folder.clone());
+    scanner.drain(&handle);
+    assert!(rescan(&mut scanner));
+    coverage(&mut scanner, &handle, id, true);
+    assert!(watcher.watches(&folder));
+    if handle.shared().projects[&repository].pending.is_some() {
+        assert!(!rescan(&mut scanner));
+    }
+
+    // Git writes the index far more often than folders come and go.
+    watcher.emit(
+        EventKind::Create(CreateKind::File),
+        repository.join("index"),
+    );
+    scanner.drain(&handle);
+    assert!(
+        handle.shared().projects[&repository]
+            .pending
+            .as_ref()
+            .is_some_and(|change| change.membership)
+    );
+    assert!(!rescan(&mut scanner));
+}
+
+/// One checkout that can't be planned keeps the project's last plan, which
+/// knows nothing of a worktree made since.
+#[test]
+fn a_worktree_made_while_another_cannot_be_planned_is_polled() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("repository");
+    std::fs::create_dir(&root).unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.name", "Watch fixture"]);
+    git(&root, &["config", "user.email", "watch@example.invalid"]);
+    std::fs::write(root.join("README"), "tracked\n").unwrap();
+    git(&root, &["add", "README"]);
+    git(&root, &["commit", "-qm", "fixture"]);
+    let add = |name: &str| {
+        let path = directory.path().join(name);
+        let arguments = ["worktree", "add", "-q", "-b", name];
+        git(&root, &[&arguments[..], &[path.to_str().unwrap()]].concat());
+        path.canonicalize().unwrap()
+    };
+    let broken = add("broken");
+    let repository = root.canonicalize().unwrap().join(".git");
+    let handle = fixture_handle();
+    let id = handle.shared().track(&repository, "fixture", 0, None).id;
+    let mut scanner = Scanner {
+        monitor: Some(WatchFixture::default().start(|| {})),
+        ..Scanner::default()
+    };
+    complete_scan(&mut scanner, &handle);
+    scanner.configure(&handle);
+    coverage(&mut scanner, &handle, id, true);
+
+    std::fs::write(
+        broken.join(".git"),
+        "gitdir: /nonexistent/cagents-work-scan\n",
+    )
+    .unwrap();
+    let made = add("made");
+    {
+        let mut shared = handle.shared();
+        let tracked = shared.projects.get_mut(&repository).unwrap();
+        let broken = tracked
+            .local
+            .iter()
+            .flat_map(|local| &local.worktrees)
+            .find(|worktree| worktree.path == broken)
+            .unwrap()
+            .id;
+        tracked.pending = Some(git_watch::Change {
+            worktrees: BTreeSet::from([broken]),
+            topology: true,
+            membership: true,
+            ..git_watch::Change::default()
+        });
+        tracked.last_scan = Some(Instant::now() - SCAN_SPACING);
+    }
+    complete_scan(&mut scanner, &handle);
+
+    let mut shared = handle.shared();
+    shared.session_activity.insert(made.clone(), now_unix_ms());
+    let tracked = &shared.projects[&repository];
+    let local = tracked.local.as_ref().unwrap();
+    assert!(local.plan_error.is_some());
+    let made = local
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.path == made)
+        .unwrap()
+        .id;
+    assert!(!tracked.unwatched.as_ref().unwrap().contains(&made));
+    let later = Instant::now() + SHOWN_STALE.max(ACTIVE_POLL);
+    assert!(shared.next_poll(tracked).is_some_and(|due| due <= later));
+    assert!(
+        shared
+            .due_polls(tracked, later)
+            .unwrap()
+            .worktrees
+            .contains(&made)
+    );
+    assert!(shared.read_stale(later));
+    assert_eq!(
+        shared.projects[&repository]
+            .pending
+            .as_ref()
+            .map(|change| change.worktrees.clone()),
+        Some(BTreeSet::from([made]))
     );
 }

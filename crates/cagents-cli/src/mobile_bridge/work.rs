@@ -11,7 +11,7 @@
 //! a new conversation on the desktop offers, without what the person turned
 //! off or policy on this computer forbids.
 
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use cagents_mobile_api as api;
 
@@ -21,6 +21,7 @@ use cagents::{
         home::Homes,
         observations::{CatalogObservation, Entry},
         registry::Registry,
+        routing,
     },
     agent::Provider,
     agent_execution::{
@@ -33,6 +34,7 @@ use cagents::{
     model::{ChannelId, ChannelTitleSource, LaunchRecipe, ProjectKind, TerminalId},
     names::is_bidi_control,
     new_agents::{self, Computer, Defaults, Harness, Replaced},
+    project_location::files_written,
     settings::AppSettings,
     workspace_model::{self, ModelEdit, ModelProject, WorkspaceModel},
 };
@@ -679,6 +681,16 @@ fn worktree(project: &ModelProject, name: &str) -> Result<PathBuf, api::Error> {
     }
 }
 
+/// Whether the project is a Git repository now. The registry keeps the kind of
+/// one whose `.git` was removed from its folder, which is a plain folder again.
+fn has_repository(project: &ModelProject) -> bool {
+    project.kind == ProjectKind::Git
+        && !matches!(
+            cagents::project_location::recorded_repository(&project.repository),
+            Ok(None)
+        )
+}
+
 /// The project's main checkout: a folder itself, or the checkout of a Git
 /// repository, as `cagents agent spawn` finds it. `None` when the repository
 /// has none it can be found from, such as a bare one, or a separate Git
@@ -687,6 +699,13 @@ pub(super) fn main_checkout(project: &ModelProject) -> Option<PathBuf> {
     let repository = &project.repository;
     if project.kind == ProjectKind::Folder {
         return Some(repository.clone());
+    }
+    if !has_repository(project) {
+        // Without its `HEAD`, a Git directory is no repository either.
+        let metadata = ["objects", "refs"]
+            .iter()
+            .all(|name| repository.join(name).is_dir());
+        return (!metadata).then(|| repository.clone());
     }
     let lexical = workspace_model::primary_checkout(repository);
     if lexical != repository {
@@ -863,14 +882,84 @@ impl Accounts {
     }
 
     /// The models a new agent of `provider` running as `runs_as` can choose
-    /// from.
-    fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<&CatalogObservation> {
-        CatalogObservation::for_account(
+    /// from: those of the account it starts on first, and those only another
+    /// account lists where the daemon would start it there for them.
+    fn catalog(&self, provider: Provider, runs_as: &RunsAs) -> Option<Cow<'_, CatalogObservation>> {
+        let own = CatalogObservation::for_account(
             runs_as
                 .first()
                 .and_then(|account| self.account_catalogs.get(&account.id())),
             self.catalogs.get(&provider),
-        )
+        )?;
+        let mut offered = Cow::Borrowed(own);
+        let RunsAs::Switched(accounts) = runs_as else {
+            return Some(offered);
+        };
+        // Work stays on the person's default, whatever that lists. Where an
+        // Antigravity model starts goes by its quota, which isn't read here.
+        let Some((registry, _)) = self.registry.as_ref().filter(|(registry, _)| {
+            provider != Provider::Antigravity && registry.automatic(provider)
+        }) else {
+            return Some(offered);
+        };
+        let now = cagents::chat::now_ms().unwrap_or_default();
+        let view = AccountView {
+            registry,
+            entries: &self.entries,
+            now,
+        };
+        let lists: Vec<_> = accounts
+            .iter()
+            .filter(|account| {
+                let standing = view.standing(account);
+                !standing.signed_out && !standing.limited
+            })
+            .map(|account| self.account_catalogs.get(&account.id()))
+            .collect();
+        // Work goes to another account only while that is known to have usage
+        // and to be signed in as the login it was added with.
+        let listers = accounts
+            .iter()
+            .skip(1)
+            .filter(|account| {
+                self.entries.get(&account.id()).is_some_and(|entry| {
+                    routing::available(&entry.snapshot, now)
+                        && registry.takes_work_as(account, entry.identity.as_ref())
+                })
+            })
+            .filter_map(|account| self.account_catalogs.get(&account.id()));
+        for list in listers {
+            for model in &list.models {
+                // The daemon passes over an account only where its recent list
+                // lacks the model, so one it can't tell of could be picked.
+                if list.offers(&model.id, now) != Some(true)
+                    || offered.models.iter().any(|known| known.id == model.id)
+                    || !lists
+                        .iter()
+                        .all(|list| list.is_some_and(|list| list.offers(&model.id, now).is_some()))
+                {
+                    continue;
+                }
+                let offered = offered.to_mut();
+                offered.catalog.models.push(model.clone());
+                if let Some(effort) = list.reasoning_defaults.get(&model.id) {
+                    offered
+                        .catalog
+                        .reasoning_defaults
+                        .insert(model.id.clone(), effort.clone());
+                }
+                // Without reports, the levels listed with a model count.
+                if let Some(at) = list
+                    .reasoning_observed_at
+                    .as_ref()
+                    .and_then(|reported| reported.get(&model.id))
+                    && let Some(reported) = &mut offered.reasoning_observed_at
+                {
+                    Arc::make_mut(reported).insert(model.id.clone(), *at);
+                }
+            }
+        }
+        Some(offered)
     }
 
     /// `account` with the daemon's own system home, where a window shows it
@@ -1041,6 +1130,7 @@ fn offer(
     let modes = permission_modes(provider, directory, runs_as);
     let permission = defaults.permission_mode(provider, &modes);
     let catalog = accounts.catalog(provider, runs_as);
+    let catalog = catalog.as_deref();
     let gone = |replaced: Replaced| replaced.sentence();
     let permission_mode_replaced = permission.dropped.map(|chosen| {
         gone(Replaced::Permission {
@@ -1200,7 +1290,7 @@ fn options(
         default_provider: harness
             .provider
             .map(|provider| translate::provider_id(provider).into()),
-        can_create_worktrees: project.kind == ProjectKind::Git && has_main_checkout,
+        can_create_worktrees: has_repository(project) && has_main_checkout,
         worktrees: worktrees(project)
             .into_iter()
             .map(|(name, _)| name)
@@ -1217,7 +1307,7 @@ fn create_worktree(
     project: &ModelProject,
     branch: &str,
 ) -> Result<String, api::Error> {
-    if project.kind != ProjectKind::Git {
+    if !has_repository(project) {
         return Err(bad_request(
             "This project isn't a Git repository, so it can't have worktrees.",
         ));
@@ -1227,12 +1317,24 @@ fn create_worktree(
     let on_branch = |project: &ModelProject| {
         worktrees(project).into_iter().find_map(|(name, checkout)| {
             (workspace_model::checkout_branch(&project.repository, &checkout).as_deref()
-                == Some(branch))
+                == Some(branch)
+                && files_written(&checkout))
             .then_some(name)
         })
     };
-    if let Some(name) = on_branch(project) {
-        return Ok(name);
+    if on_branch(project).is_some() {
+        // The request that made it may still be running its hook or copying
+        // the project's setup files. The daemon lists the worktrees once that
+        // is over.
+        control
+            .device_operation(device_service::Operation::Git {
+                root: root.clone(),
+                operation: device_service::GitOperation::Worktrees,
+            })
+            .map_err(|error| unsure(error, "The worktree may not be ready yet"))?;
+        if let Some(name) = on_branch(project) {
+            return Ok(name);
+        }
     }
     let folder = branch_folder(branch)?;
     let created = control.device_operation(device_service::Operation::Git {
@@ -1426,6 +1528,7 @@ fn submission(
         }
     };
     let catalog = accounts.catalog(provider, &runs_as);
+    let catalog = catalog.as_deref();
     // A model the provider lists, or, while the computer doesn't know its
     // list, the one the desktop would start on: as its picker offers.
     if let Some(model) = &choices.model

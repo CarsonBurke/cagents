@@ -1,6 +1,6 @@
 //! Exact recovery admission for a stopped direct ACP writer whose login failed.
 
-use super::{DirectResume, HostState, ResumeExecution, Session, TerminalId, chat};
+use super::{DirectResume, HostState, ResumeBasis, ResumeExecution, Session, TerminalId, chat};
 use crate::host::{agent_execution, model::Registry};
 
 pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectResume> {
@@ -44,18 +44,23 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
         source: source.clone(),
         execution: ResumeExecution::Stopped(record.execution_instance()),
         permission_mode,
-        login_refusal: true,
-        parked_settings: None,
+        basis: ResumeBasis::SignIn,
         pane: None,
     })
 }
 
+/// Whether [`reopened_unnamed`] can still find the name of this chat.
+pub(super) fn may_be_named(state: &HostState, id: TerminalId) -> bool {
+    reopened_without_name(state, id)
+        && state.chats.get(&id).is_some_and(|record| {
+            let handle = record.handle();
+            !handle.is_completed() && handle.failure().is_none()
+        })
+}
+
 pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Session> {
     let record = state.chats.get(&id)?;
-    let resume = state.direct_chat_resumes.get(&id)?;
-    if !resume.login_refusal
-        || resume.source.launch.session_id.is_some()
-        || resume.execution != ResumeExecution::Reopened(record.execution_instance())
+    if !reopened_without_name(state, id)
         || !record.provider_running()
         || !record.handle().is_ready()
         || record.handle().failure().is_some()
@@ -63,17 +68,32 @@ pub(super) fn reopened_unnamed(state: &HostState, id: TerminalId) -> Option<Sess
         return None;
     }
     let session = record.current_session();
-    if session.launch.provider == crate::agent::Provider::Antigravity
-        && !record
-            .handle()
-            .antigravity_startup_policy()
-            .is_some_and(|policy| policy.preserves_tool_rules())
-    {
-        return None;
-    }
     (session.launch.session_id.is_some()
         && session.launch.session_id == record.handle().confirmed_session_id())
     .then_some(session)
+}
+
+/// Whether this chat was opened again for one whose login failed before its
+/// conversation had a name, and keeps to the same tool rules.
+fn reopened_without_name(state: &HostState, id: TerminalId) -> bool {
+    let Some(record) = state.chats.get(&id) else {
+        return false;
+    };
+    let session = record.current_session();
+    let instance = record.execution_instance();
+    let keeps_tool_rules = || {
+        session.launch.provider != crate::agent::Provider::Antigravity
+            || record
+                .handle()
+                .antigravity_startup_policy()
+                .is_some_and(|policy| policy.preserves_tool_rules())
+    };
+    let in_place = state.direct_chat_resumes.get(&id).is_some_and(|resume| {
+        resume.signs_in()
+            && resume.source.launch.session_id.is_none()
+            && resume.execution == ResumeExecution::Reopened(instance)
+    }) && keeps_tool_rules();
+    in_place || state.unnamed_chat_resumes.get(&id) == Some(&instance)
 }
 
 /// Save the identity learned by the exact restart before making it attachable.

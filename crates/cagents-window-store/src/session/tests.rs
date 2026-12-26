@@ -7,9 +7,12 @@ use rusqlite::{Connection, OptionalExtension};
 
 use tempfile::tempdir;
 
-use crate::model::{
-    CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity, TerminalId,
-    TerminalSession, Tombstone, WorkspaceId,
+use crate::{
+    model::{
+        CardId, CardKind, CardState, Existence, LaunchRecipe, TerminalContinuity, TerminalId,
+        TerminalSession, Tombstone, WorkspaceId,
+    },
+    persistence::TranscriptOwners,
 };
 
 use super::*;
@@ -43,6 +46,8 @@ struct FakeStore {
     /// Counts every write the lane offered, whatever its outcome.
     attempts: Arc<AtomicUsize>,
     shutdown_failure: bool,
+    sync_results: Mutex<VecDeque<Result<(), StoreError>>>,
+    exhausted_sync_failure: bool,
 }
 
 impl FakeStore {
@@ -55,6 +60,8 @@ impl FakeStore {
             syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
+            sync_results: Mutex::new(VecDeque::new()),
+            exhausted_sync_failure: false,
         }
     }
 
@@ -67,6 +74,8 @@ impl FakeStore {
             syncs: Arc::new(AtomicUsize::new(0)),
             attempts: Arc::new(AtomicUsize::new(0)),
             shutdown_failure: false,
+            sync_results: Mutex::new(VecDeque::new()),
+            exhausted_sync_failure: false,
         }
     }
 
@@ -152,6 +161,10 @@ impl SessionStore for FakeStore {
         self.write()
     }
 
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        self.write()
+    }
+
     fn save_workspace(
         &self,
         _state: &WorkspaceState,
@@ -182,8 +195,16 @@ impl SessionStore for FakeStore {
         Ok(None)
     }
 
-    fn sync_log(&self) {
+    fn sync_log(&self) -> Result<(), StoreError> {
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        if let Some(result) = self.sync_results.lock().unwrap().pop_front() {
+            return result;
+        }
+        if self.exhausted_sync_failure {
+            Err(StoreError::Io(std::io::Error::from_raw_os_error(libc::EIO)))
+        } else {
+            Ok(())
+        }
     }
 
     fn shutdown(&self) -> Result<(), StoreError> {
@@ -206,6 +227,8 @@ fn fast_persistence_config(max_automatic_attempts: u32) -> PersistenceConfig {
         retry_initial: Duration::from_millis(1),
         retry_max: Duration::from_millis(1),
         max_automatic_attempts,
+        // Far longer than a test waits, so only one that shortens it sees it.
+        exhausted_retry: Duration::from_secs(3600),
         shutdown_flush_budget: Duration::from_millis(20),
     }
 }
@@ -230,6 +253,7 @@ fn workspace() -> WorkspaceState {
         schema_version: 1,
         id: WorkspaceId::new(),
         generation: 0,
+        carried: None,
         existence: Existence::Open,
         focused: None,
         active_worktree: None,
@@ -853,6 +877,169 @@ fn what_a_checkpoint_vouches_for_is_on_the_disk() {
 }
 
 #[test]
+fn checkpoint_fails_when_sync_log_fails_and_recovers_on_retry() {
+    let (response, receiver) = std::sync::mpsc::sync_channel(1);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            checkpoints: vec![Checkpoint::Window(response)],
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let store = FakeStore::new([FakeWrite::Succeed]);
+    let io_error = StoreError::Io(std::io::Error::from_raw_os_error(libc::EIO));
+    store.sync_results.lock().unwrap().push_back(Err(io_error));
+    let (health_tx, health_rx) = async_channel::unbounded();
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            HealthPublisher::new(health_tx),
+            fast_persistence_config(3),
+        );
+    });
+
+    assert!(
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the checkpoint is answered")
+            .is_err(),
+        "a checkpoint must not report Ok when sync_log failed"
+    );
+    assert!(matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::Healthy
+    ));
+    assert!(matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::Retrying {
+            category: SaveFailureCategory::Io,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+
+    let (ok_response, ok_receiver) = std::sync::mpsc::sync_channel(1);
+    {
+        let (lock, changed) = &*queue;
+        lock.lock()
+            .unwrap()
+            .checkpoints
+            .push(Checkpoint::Window(ok_response));
+        changed.notify_one();
+    }
+    ok_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the follow-up checkpoint is answered")
+        .expect("a recovered sync_log satisfies the checkpoint");
+
+    let (lock, changed) = &*queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
+#[test]
+fn one_shot_receipts_refuse_when_sync_log_fails() {
+    let state = workspace();
+    let source = staged_chat(&state);
+    let mut replacement = source.clone();
+    replacement.id = TerminalId::new();
+    let mut copied = state.cards[0].clone();
+    copied.id = CardId::new();
+    copied.kind = CardKind::Chat(source.clone());
+    let copy = crate::persistence::RetainedChatCopy {
+        workspace: state.id,
+        source_card: state.cards[0].id,
+        source: source.clone(),
+        copy: copied,
+        draft: "Keep exact bytes".into(),
+        attachments: Vec::new(),
+        draft_model: None,
+        scope: None,
+        channel: None,
+    };
+
+    let mut store = FakeStore::new([FakeWrite::Succeed]);
+    store.exhausted_sync_failure = true;
+    let (rebind_reply, rebound) = std::sync::mpsc::sync_channel(1);
+    let mut writes = empty_writes();
+    writes
+        .conversions
+        .push_back(ConversionCheckpoint::ChatRecovery(Box::new(
+            ChatRecoveryWrite {
+                kind: ChatRecoveryKind::Account,
+                card: CardId::new(),
+                source,
+                replacement,
+                reply: rebind_reply,
+            },
+        )));
+    assert_eq!(writes.flush(&store).len(), 1);
+    assert!(matches!(
+        rebound.try_recv().unwrap(),
+        Err(ChatRebindError::Failed(_))
+    ));
+
+    let mut store = FakeStore::new([FakeWrite::Succeed]);
+    store.exhausted_sync_failure = true;
+    let (copy_reply, copied) = std::sync::mpsc::sync_channel(1);
+    let mut writes = empty_writes();
+    writes
+        .conversions
+        .push_back(ConversionCheckpoint::RetainedChatCopy {
+            copy: Box::new(copy),
+            reply: Some(copy_reply),
+        });
+    assert_eq!(writes.flush(&store).len(), 1);
+    assert!(copied.try_recv().unwrap().is_err());
+}
+
+#[test]
+fn shutdown_does_not_mark_clean_when_sync_log_keeps_failing() {
+    let mut store = FakeStore::new([FakeWrite::Succeed]);
+    store.exhausted_sync_failure = true;
+    let shutdowns = Arc::clone(&store.shutdowns);
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            shutdown: true,
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let last_error = Arc::new(Mutex::new(None));
+    let (health_tx, _health_rx) = async_channel::unbounded();
+    let mut health = HealthPublisher::new(health_tx);
+    let outcome = persistence_loop(
+        store,
+        PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+        queue,
+        Arc::clone(&last_error),
+        &mut health,
+        fast_persistence_config(1),
+    );
+    assert_eq!(shutdowns.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        outcome,
+        WriterExit::Shutdown(crate::diagnostics::Event::FinalFlush {
+            complete: false,
+            unsaved: 0,
+            refused: 0,
+            category: Some(crate::diagnostics::Failure::Io),
+        })
+    );
+    assert!(last_error.lock().unwrap().is_some());
+}
+
+#[test]
 fn a_refused_checkpoint_names_the_cause_without_the_store_error() {
     let (response, receiver) = std::sync::mpsc::sync_channel(1);
     let queue = Arc::new((
@@ -975,6 +1162,103 @@ fn health_contract_reports_failure_exhaustion_retry_and_recovery() {
     lock.lock().unwrap().shutdown = true;
     changed.notify_one();
     worker.join().unwrap();
+}
+
+/// Runs the lane over `store` until it reports `RetryExhausted`, trying again
+/// by itself a millisecond after each failure from then on.
+fn exhausted_lane(
+    store: FakeStore,
+) -> (
+    Arc<(Mutex<QueueState>, Condvar)>,
+    async_channel::Receiver<SessionSaveHealthEvent>,
+    thread::JoinHandle<()>,
+) {
+    let queue = Arc::new((
+        Mutex::new(QueueState {
+            latest: Some(Arc::new(workspace())),
+            ..QueueState::default()
+        }),
+        Condvar::new(),
+    ));
+    let (health_tx, health_rx) = async_channel::unbounded();
+    let health = HealthPublisher::new(health_tx);
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            health,
+            PersistenceConfig {
+                exhausted_retry: Duration::from_millis(1),
+                ..fast_persistence_config(2)
+            },
+        );
+    });
+    while !matches!(
+        next_health(&health_rx).health,
+        SessionSaveHealth::RetryExhausted { .. }
+    ) {}
+    (queue, health_rx, worker)
+}
+
+fn end_lane(queue: &(Mutex<QueueState>, Condvar), worker: thread::JoinHandle<()>) {
+    let (lock, changed) = queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+}
+
+#[test]
+fn saving_resumes_by_itself_once_a_full_disk_has_space() {
+    let store = FakeStore::new([FakeWrite::FailDiskFull; 6]);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    // The attempts in between end the same way and are not reported again.
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    assert_eq!(attempts.load(Ordering::Relaxed), 7);
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_new_cause_is_reported_while_the_lane_keeps_trying() {
+    let (queue, health, worker) = exhausted_lane(FakeStore::new([
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::FailDiskFull,
+        FakeWrite::Fail,
+    ]));
+
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::RetryExhausted {
+            category: SaveFailureCategory::PermissionDenied,
+            ..
+        }
+    ));
+    assert!(matches!(
+        next_health(&health).health,
+        SessionSaveHealth::Recovered { .. }
+    ));
+    end_lane(&queue, worker);
+}
+
+#[test]
+fn a_conflict_waits_for_the_reader() {
+    let store = FakeStore::always(FakeWrite::FailStale);
+    let attempts = Arc::clone(&store.attempts);
+    let (queue, health, worker) = exhausted_lane(store);
+
+    let tried = attempts.load(Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(attempts.load(Ordering::Relaxed), tried);
+    assert!(health.try_recv().is_err());
+    end_lane(&queue, worker);
 }
 
 #[test]
@@ -1469,6 +1753,7 @@ fn queue_only_runtime(
         restored_worktrees: Vec::new(),
         restore_warnings: Vec::new(),
         unread_device_layouts: 0,
+        damaged_copy: None,
         operation_store: store,
     }
 }
@@ -2418,6 +2703,10 @@ impl SessionStore for CatalogStore {
         Ok(())
     }
 
+    fn retract_chat_close(&self, _card_id: CardId) -> Result<(), StoreError> {
+        Ok(())
+    }
+
     fn save_workspace(
         &self,
         _state: &WorkspaceState,
@@ -2941,6 +3230,9 @@ fn retained_copy_explicit_retry_commits_real_bytes_after_its_initial_error() {
             canonical: &crate::chat::Session,
         ) -> Result<(), StoreError> {
             self.store.adopt_chat_identity(card, expected, canonical)
+        }
+        fn retract_chat_close(&self, card: CardId) -> Result<(), StoreError> {
+            self.store.retract_chat_close(card)
         }
         fn save_workspace(
             &self,
@@ -3859,12 +4151,19 @@ fn a_closed_pane_offered_open_again_stays_closed_and_fails_no_barrier() {
     state.cards.push(other.clone());
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
-    let closed_card = state.cards.remove(0);
+    let closed_card = state.cards[0].clone();
+    state.cards.get_mut(0).unwrap().existence = Existence::Closed {
+        tombstone: crate::model::Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
     runtime.snapshot(Arc::new(state.clone()));
     runtime.flush(timeout).unwrap();
 
     let resurrected = closed_card.id;
-    state.cards.insert(0, closed_card);
+    state.cards.replace(0, closed_card);
     state.cards[1].title = "renamed beside it".into();
     // Even focused, as a pane back in view would be.
     state.focused = Some(resurrected);
@@ -3908,6 +4207,58 @@ fn a_closed_pane_offered_open_again_stays_closed_and_fails_no_barrier() {
     runtime.shutdown();
     let store = StateStore::open(&path, boot).unwrap();
     assert!(!store.recovery_report().dirty_shutdown);
+}
+
+#[test]
+fn staging_a_chat_return_reopens_a_closed_agent_console_as_a_chat_ahead_of_the_snapshot() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("closed-console-returns.sqlite3");
+    let boot = BootId::new("boot-closed-console-returns");
+    let timeout = Duration::from_secs(5);
+    let (mut runtime, _) = SessionRuntime::open(&path, boot.clone()).unwrap();
+    let health = runtime.health_receiver();
+
+    let mut state = workspace();
+    let card = state.cards[0].id;
+    let agent = crate::model::AgentId::from_uuid(card.as_uuid());
+    if let CardKind::Terminal(terminal) = &mut state.cards[0].kind {
+        terminal.launch.program = "/fixture/bin/cagents".into();
+        terminal.launch.arguments = vec!["agent".into(), "console".into(), agent.to_string()];
+    }
+    state.focused = Some(card);
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.flush(timeout).unwrap();
+
+    state.cards.get_mut(0).unwrap().existence = Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 1,
+            reason: Some("closed by user".into()),
+        },
+    };
+    state.focused = None;
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.flush(timeout).unwrap();
+
+    let chat = staged_chat(&state);
+    state.cards.get_mut(0).unwrap().existence = Existence::Open;
+    state.cards.get_mut(0).unwrap().kind = CardKind::Chat(chat.clone());
+    state.focused = Some(card);
+    state.chat_drafts.insert(card, "unsent reply".into());
+    runtime.stage_chat_returns([card]);
+    runtime.snapshot(Arc::new(state));
+    runtime.flush(timeout).unwrap();
+    assert!(runtime.last_error().is_none());
+    assert!(latest_health(&health).quarantined.is_empty());
+
+    runtime.shutdown();
+    let (mut reopened, restored) = SessionRuntime::open(&path, boot).unwrap();
+    assert!(!reopened.operation_store().recovery_report().dirty_shutdown);
+    let restored = restored.expect("reopened workspace");
+    assert!(restored.cards[0].existence.is_open());
+    assert_eq!(restored.cards[0].kind, CardKind::Chat(chat));
+    assert_eq!(restored.chat_drafts[&card], "unsent reply");
+    reopened.shutdown();
 }
 
 #[test]
@@ -5209,6 +5560,66 @@ fn pruning_removes_nothing_when_the_daemon_cannot_name_its_terminals() {
     assert_eq!(legacy_claims, 0);
 }
 
+#[test]
+fn pruning_keeps_transcripts_resident_only_before_or_only_after_window_scans() {
+    let (_root, runtime, transcripts) = transcript_pruner_fixture();
+    let exited_during_scan = TerminalId::new();
+    let started_during_scan = TerminalId::new();
+    let exited_path = transcript(&transcripts, exited_during_scan);
+    let started_path = transcript(&transcripts, started_during_scan);
+    let orphan_path = transcript(&transcripts, TerminalId::new());
+    let mut calls = 0usize;
+
+    let report = runtime
+        .transcript_pruner()
+        .prune(
+            &transcripts,
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Ok(HashSet::from([exited_during_scan.to_string()]))
+                } else {
+                    Ok(HashSet::from([started_during_scan.to_string()]))
+                }
+            },
+            || Ok::<_, std::io::Error>(Vec::new()),
+        )
+        .unwrap();
+
+    assert_eq!(calls, 2);
+    assert_eq!(report.removed_orphaned, 1);
+    assert!(exited_path.is_file());
+    assert!(started_path.is_file());
+    assert!(!orphan_path.exists());
+}
+
+#[test]
+fn pruning_with_grace_keeps_recently_modified_unclaimed_transcripts() {
+    let (_root, runtime, transcripts) = transcript_pruner_fixture();
+    let fresh = transcript(&transcripts, TerminalId::new());
+    let stale = transcript(&transcripts, TerminalId::new());
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(60))
+        .unwrap();
+
+    let report = runtime
+        .transcript_pruner()
+        .prune_with_grace(
+            &transcripts,
+            || Ok(HashSet::new()),
+            || Ok::<_, std::io::Error>(Vec::new()),
+            TRANSCRIPT_PRUNE_GRACE,
+        )
+        .unwrap();
+
+    assert_eq!(report.removed_orphaned, 1);
+    assert!(fresh.is_file());
+    assert!(!stale.exists());
+}
+
 /// Whether `reason`, as a caller shows it with its first letter capitalized,
 /// reads as whole sentences: each begins with a capital and the last ends.
 fn reads_as_sentences(reason: &str) -> bool {
@@ -5282,4 +5693,351 @@ fn every_reason_the_writer_gives_is_a_complete_sentence() {
     for reason in reasons {
         assert!(reads_as_sentences(&reason), "{reason:?}");
     }
+}
+
+/// A database with one saved window and `notes` further rows, closed.
+fn saved_window(path: &Path, notes: usize) -> WorkspaceState {
+    let state = workspace();
+    let (mut runtime, _) = SessionRuntime::open(path, BootId::new("saved")).unwrap();
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.shutdown();
+    let mut connection = Connection::open(path).unwrap();
+    let transaction = connection.transaction().unwrap();
+    for note in 0..notes {
+        transaction
+            .execute(
+                "INSERT INTO metadata (key, value) VALUES (?1, ?2)",
+                [
+                    format!("note-{note:04}"),
+                    format!("text-{note:04} {}", "x".repeat(200)),
+                ],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .unwrap();
+    state
+}
+
+/// Overwrites the start of the page `at` is in, as a bad sector would.
+fn damage_page(path: &Path, at: usize) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let page = usize::from(u16::from_be_bytes([bytes[16], bytes[17]]));
+    let start = at / page * page;
+    bytes[start..start + 512].fill(0xff);
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn first_page_of(path: &Path, table: &str) -> usize {
+    let connection = Connection::open(path).unwrap();
+    let root = connection
+        .query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap();
+    let page = connection
+        .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+        .unwrap();
+    usize::try_from((root - 1) * page).unwrap()
+}
+
+fn note(path: &Path, note: usize) -> Option<String> {
+    Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM metadata WHERE key = ?1",
+            [format!("note-{note:04}")],
+            |row| row.get(0),
+        )
+        .optional()
+        .unwrap()
+}
+
+/// Losing one table's page costs what was on it, never the window: it opens,
+/// its panes are there if their own rows are, and it saves again.
+#[test]
+fn a_window_opens_and_saves_after_a_page_of_any_table_is_damaged() {
+    for table in [
+        "metadata",
+        "projects",
+        "worktrees",
+        "workspaces",
+        "cards",
+        "terminal_recipes",
+        "pending_operations",
+    ] {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("sessions.sqlite3");
+        let saved = saved_window(&path, 0);
+        damage_page(&path, first_page_of(&path, table));
+        let damaged = std::fs::read(&path).unwrap();
+        // As a save that met the page would leave it.
+        std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+        let boot = BootId::new("saved");
+        let (mut runtime, restored) = SessionRuntime::open_or_repair(&path, boot.clone()).unwrap();
+        let kept = runtime.damaged_copy().unwrap().to_owned();
+        assert_eq!(kept, directory.path().join("sessions.sqlite3.damaged"));
+        assert_eq!(std::fs::read(&kept).unwrap(), damaged, "{table}");
+        let cards = restored.as_ref().map_or(0, |state| state.cards.len());
+        if matches!(table, "cards" | "terminal_recipes") {
+            assert_eq!(cards, 0, "{table}");
+        } else {
+            assert_eq!(cards, saved.cards.len(), "{table}");
+        }
+        let mut next = restored.unwrap_or_else(workspace);
+        for card in &mut next.cards {
+            card.title = "Again".into();
+        }
+        runtime.snapshot(Arc::new(next));
+        runtime.flush(Duration::from_secs(10)).unwrap();
+        runtime.shutdown();
+
+        let (mut reopened, _) = SessionRuntime::open_or_repair(&path, boot).unwrap();
+        assert_eq!(reopened.damaged_copy(), None, "{table}");
+        reopened.shutdown();
+    }
+}
+
+/// What stands before and after a damaged page is kept, and only an ordinary
+/// start replaces the file.
+#[test]
+fn only_the_rows_on_a_damaged_page_are_lost() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    saved_window(&path, 400);
+    let bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0200")
+        .unwrap();
+    damage_page(&path, at);
+    // Damage inside a value, which SQLite doesn't notice.
+    let mut bytes = std::fs::read(&path).unwrap();
+    let at = bytes
+        .windows(9)
+        .position(|text| text == b"text-0300")
+        .unwrap();
+    bytes[at] = 0xff;
+    std::fs::write(&path, bytes).unwrap();
+    let boot = BootId::new("saved");
+
+    // No page a start reads is damaged, so only a save can find it.
+    let (runtime, _) = SessionRuntime::open_or_repair(&path, boot.clone()).unwrap();
+    assert_eq!(runtime.damaged_copy(), None);
+    runtime.operation_store().note_damage();
+    drop(runtime);
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, boot).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), workspace().cards.len());
+    drop(runtime);
+    for kept in [0, 150, 250, 399] {
+        assert!(note(&path, kept).is_some(), "{kept}");
+    }
+    for lost in [200, 300] {
+        assert_eq!(note(&path, lost), None, "{lost}");
+    }
+    assert!(
+        !directory
+            .path()
+            .join("sessions.sqlite3.damage-noted")
+            .exists()
+    );
+}
+
+/// One value that can't be read hides every pane of a window, so the panes come
+/// back without it.
+#[test]
+fn a_bad_value_beside_the_damage_costs_no_pane() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let saved = saved_window(&path, 0);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO metadata (key, value) VALUES (?1, '{')",
+            [format!(
+                "workspace:{}:navigation:pending_chat_admissions",
+                saved.id
+            )],
+        )
+        .unwrap();
+    damage_page(&path, first_page_of(&path, "projects"));
+    std::fs::write(directory.path().join("sessions.sqlite3.damage-noted"), "").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert!(runtime.damaged_copy().is_some());
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+}
+
+/// Stopped just before the new file got the name, the old one has lost its log
+/// there. It isn't read again without it.
+#[test]
+fn a_replacement_cut_short_is_finished() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let kept = directory.path().join("sessions.sqlite3.damaged");
+    let saved = saved_window(&path, 0);
+    std::fs::rename(&path, directory.path().join("sessions.sqlite3.replacement")).unwrap();
+    std::fs::write(&path, "not an SQLite database").unwrap();
+    std::fs::hard_link(&path, &kept).unwrap();
+    let kept_log = directory.path().join("sessions.sqlite3.damaged-wal");
+    std::fs::write(&kept_log, "its log").unwrap();
+
+    let (runtime, restored) = SessionRuntime::open_or_repair(&path, BootId::new("saved")).unwrap();
+    assert_eq!(runtime.damaged_copy(), Some(&*kept));
+    assert_eq!(restored.unwrap().cards.len(), saved.cards.len());
+    assert_eq!(
+        std::fs::read_to_string(&kept).unwrap(),
+        "not an SQLite database"
+    );
+    assert_eq!(std::fs::read_to_string(&kept_log).unwrap(), "its log");
+}
+
+#[test]
+fn a_file_with_nothing_to_read_is_kept_and_the_window_starts_anew() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let text = "not an SQLite database".repeat(400);
+    for copy in ["sessions.sqlite3.damaged", "sessions.sqlite3.damaged-2"] {
+        std::fs::write(&path, &text).unwrap();
+        let refused = SessionRuntime::open(&path, BootId::new("strict"));
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        let (mut runtime, restored) =
+            SessionRuntime::open_or_repair(&path, BootId::new("anew")).unwrap();
+        assert_eq!(restored, None);
+        let kept = directory.path().join(copy);
+        assert_eq!(runtime.damaged_copy(), Some(&*kept));
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), text);
+        runtime.snapshot(Arc::new(workspace()));
+        runtime.flush(Duration::from_secs(10)).unwrap();
+        runtime.shutdown();
+    }
+}
+
+#[test]
+fn held_writes_leave_lent_store_untouched_until_released() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let store = StateStore::open(&path, BootId::new("boot")).unwrap();
+    let mut initial = workspace();
+    initial.focused = None;
+    store
+        .save_workspace(
+            &initial,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    // Old window lends its store; taking-over window opens it, holds writes,
+    // queues startup mutations, and shuts down without showing.
+    let lent = store.lend().unwrap();
+    {
+        let (runtime, _) = SessionRuntime::open(&path, BootId::new("boot")).unwrap();
+        let _hold = runtime.hold_writes();
+        let mut updated = initial.clone();
+        updated.cards.push(CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Startup pane".into(),
+            width_fraction: 1.0,
+            existence: Existence::Open,
+            kind: CardKind::Settings,
+        });
+        runtime.snapshot(Arc::new(updated));
+        runtime.save_project(ProjectState {
+            id: ProjectId::new(),
+            generation: 0,
+            name: "repo".into(),
+            repository: PathBuf::from("/tmp/repo"),
+            kind: Default::default(),
+            existence: Existence::Open,
+        });
+        // Past the default 250ms debounce window; still nothing committed.
+        thread::sleep(Duration::from_millis(350));
+    }
+    assert!(
+        lent.take_back().unwrap(),
+        "lent store must remain untouched so the old window keeps its held input"
+    );
+}
+
+#[test]
+fn held_writes_flush_once_released() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let (mut runtime, _) = SessionRuntime::open(&path, BootId::new("boot")).unwrap();
+    let hold = runtime.hold_writes();
+    let mut saved = workspace();
+    saved.cards.push(CardState {
+        id: CardId::new(),
+        generation: 0,
+        title: "After show".into(),
+        width_fraction: 1.0,
+        existence: Existence::Open,
+        kind: CardKind::Settings,
+    });
+    runtime.snapshot(Arc::new(saved.clone()));
+    thread::sleep(Duration::from_millis(350));
+    assert!(
+        runtime
+            .operation_store()
+            .list_workspaces()
+            .unwrap()
+            .is_empty(),
+        "nothing should reach storage while writes are held"
+    );
+
+    hold.release();
+    runtime.flush(Duration::from_secs(10)).unwrap();
+    let workspaces = runtime.operation_store().list_workspaces().unwrap();
+    assert_eq!(workspaces.len(), 1);
+    assert_eq!(workspaces[0].id, saved.id);
+    runtime.shutdown();
+}
+
+#[test]
+fn held_shutdown_wakes_pending_flush_without_touching_store() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let store = StateStore::open(&path, BootId::new("boot")).unwrap();
+    let mut initial = workspace();
+    initial.focused = None;
+    store
+        .save_workspace(
+            &initial,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+
+    let lent = store.lend().unwrap();
+    let (mut runtime, _) = SessionRuntime::open(&path, BootId::new("boot")).unwrap();
+    let hold = runtime.hold_writes();
+    runtime.snapshot(Arc::new(initial));
+    let pending_flush = runtime.request_flush().unwrap();
+
+    // Shutdown while the WriteHold is still alive (as when held in AFTER_NEXT).
+    runtime.shutdown();
+    let reply = pending_flush
+        .recv_timeout(Duration::from_secs(2))
+        .expect("pending flush must wake immediately when shutting down while held");
+    assert!(reply.is_err());
+    drop(hold);
+    assert!(
+        lent.take_back().unwrap(),
+        "lent store must remain untouched after held shutdown"
+    );
 }

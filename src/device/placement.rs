@@ -95,12 +95,18 @@ fn read(path: &Path) -> io::Result<Placements> {
     let bytes = match bytes {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Placements::default()),
-        Err(error) => return Err(error),
+        Err(error) => {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{} can't be read: {error}", path.display()),
+            ));
+        }
     };
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("window-devices.json exceeds 256 KiB"));
     }
-    let placements: Placements = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    let placements: Placements =
+        serde_json::from_slice(&bytes).map_err(|error| super::unreadable(path, error))?;
     if placements.windows.len() > MAX_WINDOWS {
         return Err(io::Error::other(
             "window-devices.json lists too many windows",
@@ -249,7 +255,8 @@ mod tests {
         assert!(record_at(&path, "primary", Some("bad name")).is_err());
 
         fs::write(&path, b"not json").unwrap();
-        assert!(read(&path).is_err());
+        let error = read(&path).err().unwrap().to_string();
+        assert!(error.contains("window-devices.json"), "{error}");
         record_at(&path, "primary", Some("build-host")).unwrap();
         assert_eq!(read(&path).unwrap().windows["primary"], "build-host");
     }

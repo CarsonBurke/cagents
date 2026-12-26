@@ -266,9 +266,9 @@ impl Editor {
                 }
             }
             Action::Resolve => {
-                if self.checkout_journal.is_none() {
+                let Some(Journal(store)) = self.checkout_journal.clone() else {
                     return Task::none();
-                }
+                };
                 let Some(dialog) = self
                     .checkout_dialog
                     .as_mut()
@@ -284,6 +284,11 @@ impl Editor {
                     let target = dialog.target.clone();
                     return cosmic::task::future(async move {
                         let result = tokio::task::spawn_blocking(move || {
+                            cagents_ui_kit::pull_request_review::checkout::release_interrupted(
+                                store.as_ref(),
+                                &target,
+                                &cancellation,
+                            )?;
                             cagents_ui_kit::pull_request_review::checkout::prepare(
                                 &target,
                                 &cancellation,

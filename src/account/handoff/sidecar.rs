@@ -2,7 +2,9 @@
 //! after it: the transcripts its subagents are resumed from, the output it
 //! saved from tools and the conversation's title.
 
-use super::{STAGED_PREFIX, Temporary, open_directory, open_transcript, prepare_copy, sweep};
+use super::{
+    STAGED_PREFIX, Temporary, create_stage, open_directory, open_transcript, prepare_copy, sweep,
+};
 use crate::fs_safety::{self, FileRevision, ResolveError};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -81,11 +83,8 @@ impl Sidecar {
             copied.open(&parent)?.set_modified(copied.modified)?;
             let name = file.file_name().expect("a listed file has a name");
             if let Some(aside) = &copied.sets_aside {
-                match fs_safety::rename_new_within(&parent, name, aside) {
-                    // Kept already, under a name made of when it was written.
-                    Err(error) if error.is_already_exists() => {}
-                    result => result.map_err(io::Error::other)?,
-                }
+                set_aside(&parent, name, aside)?;
+                fs_safety::sync_directory(&parent)?;
             }
             fs_safety::rename_within(&parent, copied.temporary.name(), name)
                 .map_err(io::Error::other)?;
@@ -228,6 +227,78 @@ impl Sidecar {
             sweep::exclude_other_writers(&open_directory(&self.destination.join(directory))?)?;
         }
         Ok(())
+    }
+}
+
+/// Preserves the divergent file at `name` under `aside` while keeping `name`
+/// in place until the atomic replacement rename succeeds.
+fn set_aside(parent: &fs_safety::Root, name: &OsStr, aside: &OsStr) -> io::Result<()> {
+    set_aside_with(parent, name, aside, fs_safety::link_new_within)
+}
+
+fn set_aside_with(
+    parent: &fs_safety::Root,
+    name: &OsStr,
+    aside: &OsStr,
+    link: impl FnOnce(&fs_safety::Root, &OsStr, &OsStr) -> io::Result<()>,
+) -> io::Result<()> {
+    match link(parent, name, aside) {
+        Ok(()) => Ok(()),
+        // Kept already, under a name made of when it was written.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) if hardlink_unsupported(&error) => copy_aside(parent, name, aside),
+        Err(error) => Err(error),
+    }
+}
+
+fn hardlink_unsupported(error: &io::Error) -> bool {
+    error.raw_os_error().is_some_and(|code| {
+        [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EOPNOTSUPP,
+            libc::ENOTSUP,
+            libc::ENOSYS,
+            libc::EMLINK,
+        ]
+        .contains(&code)
+    })
+}
+
+fn copy_aside(parent: &fs_safety::Root, name: &OsStr, aside: &OsStr) -> io::Result<()> {
+    match fs_safety::metadata_beneath(parent, Path::new(aside)) {
+        // Kept already, under a name made of when it was written.
+        Ok(_) => return Ok(()),
+        Err(error) if error.is_not_found() => {}
+        Err(error) => return Err(io::Error::other(error)),
+    }
+    let mut existing =
+        fs_safety::open_beneath(parent, Path::new(name)).map_err(io::Error::other)?;
+    let metadata = existing.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("Existing sidecar is not a regular file"));
+    }
+    let (temporary, mut backup) = create_stage(parent)?;
+    io::copy(&mut existing, &mut backup)?;
+    backup.set_modified(metadata.modified()?)?;
+    backup.sync_all()?;
+    drop(backup);
+    temporary.require_link(parent)?;
+    match fs_safety::rename_new_within(parent, temporary.name(), aside) {
+        Ok(()) => Ok(()),
+        // Kept already, under a name made of when it was written.
+        Err(error) if error.is_already_exists() => Ok(()),
+        Err(error) if error.lacks_exclusive_rename() => {
+            match fs_safety::metadata_beneath(parent, Path::new(aside)) {
+                Ok(_) => Ok(()),
+                Err(lookup) if lookup.is_not_found() => {
+                    fs_safety::rename_within(parent, temporary.name(), aside)
+                        .map_err(io::Error::other)
+                }
+                Err(lookup) => Err(io::Error::other(lookup)),
+            }
+        }
+        Err(error) => Err(io::Error::other(error)),
     }
 }
 
@@ -736,6 +807,124 @@ mod tests {
         let copy = &copied.temporary;
         let made = fs::metadata(&copy.path).unwrap().modified().unwrap();
         assert!(made.elapsed().unwrap() < Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn setting_aside_a_divergent_file_keeps_it_in_place_before_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("agent-a1.jsonl");
+        let backup = root.path().join("agent-a1.jsonl.replaced-1");
+        fs::write(&target, "old\n").unwrap();
+        let parent = open_directory(root.path()).unwrap();
+        let name = OsStr::new("agent-a1.jsonl");
+        let aside_name = OsStr::new("agent-a1.jsonl.replaced-1");
+
+        set_aside(&parent, name, aside_name).unwrap();
+        let target_meta = fs::symlink_metadata(&target).unwrap();
+        let backup_meta = fs::symlink_metadata(&backup).unwrap();
+        assert_eq!(
+            (target_meta.dev(), target_meta.ino()),
+            (backup_meta.dev(), backup_meta.ino()),
+            "hardlink must share the original inode"
+        );
+        assert_eq!(target_meta.nlink(), 2);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "old\n");
+
+        // Repeating set-aside when the backup already exists succeeds idempotently.
+        set_aside(&parent, name, aside_name).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old\n");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "old\n");
+    }
+
+    #[test]
+    fn setting_aside_falls_back_to_an_atomic_copy_when_hardlinks_are_unsupported() {
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        let codes = [
+            libc::EXDEV,
+            libc::EPERM,
+            libc::EOPNOTSUPP,
+            libc::ENOTSUP,
+            libc::ENOSYS,
+            libc::EMLINK,
+        ];
+        for (index, code) in codes.into_iter().enumerate() {
+            for no_exclusive in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let target = root.path().join("agent-a1.jsonl");
+                let backup_name = format!("agent-a1.jsonl.replaced-{index}");
+                let backup = root.path().join(&backup_name);
+                fs::write(&target, "divergent\n").unwrap();
+                fs::File::options()
+                    .write(true)
+                    .open(&target)
+                    .unwrap()
+                    .set_modified(earlier)
+                    .unwrap();
+                let original_meta = fs::symlink_metadata(&target).unwrap();
+                let parent = open_directory(root.path()).unwrap();
+                let name = OsStr::new("agent-a1.jsonl");
+                let aside_name = OsStr::new(&backup_name);
+
+                let _fault = no_exclusive.then(fs_safety::fixture_no_exclusive_rename);
+                set_aside_with(&parent, name, aside_name, |_, _, _| {
+                    Err(io::Error::from_raw_os_error(code))
+                })
+                .unwrap();
+
+                let target_after = fs::symlink_metadata(&target).unwrap();
+                let backup_meta = fs::symlink_metadata(&backup).unwrap();
+                assert_eq!(
+                    (target_after.dev(), target_after.ino()),
+                    (original_meta.dev(), original_meta.ino()),
+                    "original file must stay in place until replaced"
+                );
+                assert_ne!(backup_meta.ino(), original_meta.ino());
+                assert_eq!(backup_meta.mode() & 0o777, 0o600);
+                assert_eq!(
+                    backup_meta.modified().unwrap(),
+                    original_meta.modified().unwrap()
+                );
+                assert_eq!(fs::read_to_string(&target).unwrap(), "divergent\n");
+                assert_eq!(fs::read_to_string(&backup).unwrap(), "divergent\n");
+
+                // An existing backup is never overwritten on retry.
+                fs::write(&backup, "kept\n").unwrap();
+                set_aside_with(&parent, name, aside_name, |_, _, _| {
+                    Err(io::Error::from_raw_os_error(code))
+                })
+                .unwrap();
+                assert_eq!(fs::read_to_string(&backup).unwrap(), "kept\n");
+
+                let stages: Vec<_> = fs::read_dir(root.path())
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|entry| {
+                        entry
+                            .as_encoded_bytes()
+                            .starts_with(STAGED_PREFIX.as_bytes())
+                    })
+                    .collect();
+                assert!(stages.is_empty(), "leftover stage files: {stages:?}");
+            }
+        }
+
+        // Unrelated link errors are propagated rather than falling back.
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("agent-a1.jsonl");
+        let backup = root.path().join("agent-a1.jsonl.replaced-err");
+        fs::write(&target, "divergent\n").unwrap();
+        let parent = open_directory(root.path()).unwrap();
+        let error = set_aside_with(
+            &parent,
+            OsStr::new("agent-a1.jsonl"),
+            OsStr::new("agent-a1.jsonl.replaced-err"),
+            |_, _, _| Err(io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        assert!(!backup.exists());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "divergent\n");
     }
 
     #[test]

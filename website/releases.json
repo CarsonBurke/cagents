@@ -1,5 +1,44 @@
 [
   {
+    "tag": "v0.2.21",
+    "date": "2026-12-26",
+    "headline": "Messages wake idle chats again, and cagents resume opens the one you name.",
+    "new": [
+      "When an idle chat can't open by itself, whoever sends it a message is told that the message is waiting and how to open the chat."
+    ],
+    "fixed": [
+      "A message to an idle chat no longer waits forever because an earlier session of that chat was left behind.",
+      "cagents resume opens the idle chat you name with the settings it last had, instead of saying it's already running.",
+      "A chat you continued after a usage limit is no longer briefly treated as still limited right as an answer starts or finishes."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything from 0.2.20 and still closes cagents briefly."
+    ]
+  },
+  {
+    "tag": "v0.2.20",
+    "date": "2026-12-26",
+    "headline": "After this update, later ones take one press for all your linked computers, while your chats, terminals and agents keep working.",
+    "new": [
+      "Closing a tab never stops an agent at work; End chat in the tab's menu does.",
+      "Find a Claude, Codex or Oh My Pi chat in Resume chat by anything that was said in it.",
+      "Chats now use the agent settings that come with projects you added, without asking; you can turn a project off in Settings.",
+      "Turn a Codex session you started in a cagents terminal into a chat with one click.",
+      "Agents with Full approvals can merge pull requests, clean up worktrees, answer other agents' questions and stop them."
+    ],
+    "fixed": [
+      "Messages you hadn't sent and edits you hadn't saved come back after a crash or an update.",
+      "If a new version can't start, the one you had takes over again.",
+      "In a Linux terminal, Ctrl+W now deletes a word; Ctrl+Shift+W closes the pane.",
+      "The ring beside an account shows its weekly allowance, so a used-up 5-hour limit no longer makes it look empty."
+    ],
+    "install": [
+      "This update itself still closes cagents briefly and opens it again.",
+      "Agents that this update cuts off can be continued.",
+      "Chats keep the permission mode you chose."
+    ]
+  },
+  {
     "tag": "v0.2.19",
     "date": "2026-12-21",
     "headline": "Triage agent decisions from one Attention queue, follow cleaner folded chat transcripts, and manage files and LSP navigation right in the editor.",

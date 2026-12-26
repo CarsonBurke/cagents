@@ -160,6 +160,7 @@ impl Preview {
         self.release(to);
     }
 
+    /// `letter` with the platform's command key: Ctrl, or Cmd on macOS.
     fn command(&mut self, letter: &str) {
         let key = keyboard::Key::Character(letter.into());
         self.send(Event::Keyboard(keyboard::Event::KeyPressed {
@@ -169,7 +170,7 @@ impl Preview {
                 keyboard::key::NativeCode::Unidentified,
             ),
             location: keyboard::Location::Standard,
-            modifiers: keyboard::Modifiers::CTRL,
+            modifiers: keyboard::Modifiers::COMMAND,
             text: None,
             repeat: false,
         }));
@@ -196,7 +197,7 @@ impl Preview {
             .screenshot(Size::new(480, 600), 1.0, cosmic::iced::Color::TRANSPARENT)
     }
 
-    /// What Ctrl+C copies now, if anything.
+    /// What the copy chord copies now, if anything.
     fn copied(&mut self) -> Option<String> {
         let before = self.clipboard.0.len();
         self.command("c");
@@ -213,9 +214,9 @@ const REPORT: &str = "[Docs](https://example.test/docs) come first.\n\n\
 1. `/llms-full.txt`, **expanded** `/llms.txt` — [#15481](https://example.test/pull/15481)\n   \
 - Expanded `/llms.txt` and `Dataset` JSON-LD.\n";
 
-const ALL: &str = "Docs come first.\n\
-/llms-full.txt, expanded /llms.txt — #15481\n\
-Expanded /llms.txt and Dataset JSON-LD.";
+const ALL: &str = "Docs come first.\n\n\
+1. /llms-full.txt, expanded /llms.txt — #15481\n   \
+- Expanded /llms.txt and Dataset JSON-LD.";
 
 #[test]
 fn a_drag_selects_across_blocks_inline_code_and_links_and_copies_them() {
@@ -278,7 +279,7 @@ fn shift_press_extends_the_selection() {
     preview.release(end);
     assert_eq!(
         preview.copied().as_deref(),
-        Some("First block.\nSecond block.")
+        Some("First block.\n\nSecond block.")
     );
 }
 
@@ -301,6 +302,28 @@ fn a_drag_from_a_blocks_end_copies_no_leading_blank_line() {
     assert_eq!(preview.copied().as_deref(), Some("Second block."));
 }
 
+/// Dragging from inside an item leaves its marker behind, as the words
+/// highlighted say, and the items taken from their beginning keep theirs.
+#[test]
+fn a_list_dragged_from_inside_an_item_keeps_the_markers_after_it() {
+    let mut preview = Preview::new("- First item\n- Second item\n  - Nested item\n- Third item");
+    let first = preview.blocks()[0];
+    let inside = Point::new(first.x + first.width / 2.0, first.y + first.height / 2.0);
+    let end = preview.end_of(2);
+    preview.drag(inside, end);
+    let copied = preview.copied().unwrap();
+    let (rest, after) = copied.split_once('\n').unwrap();
+    assert!(!rest.is_empty() && "First item".ends_with(rest), "{rest}");
+    assert_ne!(rest, "First item");
+    assert_eq!(after, "- Second item\n  - Nested item");
+
+    // One item alone is its text.
+    let start = Point::new(first.x + 0.5, first.y + first.height / 2.0);
+    let end = preview.end_of(0);
+    preview.drag(start, end);
+    assert_eq!(preview.copied().as_deref(), Some("First item"));
+}
+
 #[test]
 fn a_double_press_in_a_tables_second_column_selects_its_word() {
     let mut preview = Preview::new("| Name | Value |\n|---|---|\n| left | right |\n");
@@ -320,7 +343,7 @@ fn text_replaced_under_a_selection_ends_it() {
     preview.drag(Point::new(0.5, 4.0), Point::new(470.0, 590.0));
     assert_eq!(
         preview.copied().as_deref(),
-        Some("First block.\nSecond block.")
+        Some("First block.\n\nSecond block.")
     );
     // A file reloaded from disk: the offsets would land on other words.
     preview.items = crate::code_fence::parse("Another first.\n\nAnother second.");
@@ -623,7 +646,7 @@ fn plain_text_is_selected_on_the_line_that_was_pressed() {
                     keyboard::key::NativeCode::Unidentified,
                 ),
                 location: keyboard::Location::Standard,
-                modifiers: keyboard::Modifiers::CTRL,
+                modifiers: keyboard::Modifiers::COMMAND,
                 text: None,
                 repeat: false,
             }),

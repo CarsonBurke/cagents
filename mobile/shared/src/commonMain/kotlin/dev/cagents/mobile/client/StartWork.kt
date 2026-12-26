@@ -837,7 +837,7 @@ fun ResolvedStart.fixedTo(agent: AgentChoice): ResolvedStart {
     val provider = listed ?: StartProvider(agent.provider, surfaces = listOf(agent.surface))
     val account = agent.account?.let { id -> provider.accounts.firstOrNull { it.id == id } ?: StartAccount(id, "An account no longer listed") }
     val offer = account?.offer ?: provider.offer
-    val mode = agent.permissionMode?.let { id -> offer.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id) }
+    val mode = agent.permissionMode?.let { id -> offer.permissionModes.firstOrNull { it.id == id } ?: PermissionMode(id, "Permissions no longer offered") }
     return copy(
         providers = providers + listOfNotNull(provider.takeIf { listed == null }),
         kind = agent.surface,

@@ -7,7 +7,7 @@ use crate::{
         ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
         ServerMessage,
         capabilities::{Capabilities, read_hello},
-        named::{ChatStop, ChatStopReply, Frame, NamedEnvelope, Operation as _},
+        named::{ChatStop, ChatTaskStop, ChatTaskStopReply, Frame, NamedEnvelope, Operation},
         write_frame,
     },
 };
@@ -144,7 +144,27 @@ fn exercise(host: &SharedHost, request: Submit, root: &Path) -> Handle {
     assert!(matches!(done, ServerResponse::Accepted));
     assert!(owner_keeps_it());
 
-    assert!(stop_by_name(host, &session, EARLY));
+    let late = ChatStop {
+        chat: session.id,
+        seen: EARLY,
+    };
+    assert!(ask_by_name(host, &session, late).late);
+    assert!(owner_keeps_it());
+
+    // Stopping one command it left running is neither a Stop of the turn nor
+    // a takeover, also where that command has gone.
+    let stop_task = |item: Option<&str>| {
+        let stop = ChatTaskStop {
+            chat: session.id,
+            item: item.map(str::to_owned),
+        };
+        ask_by_name(host, &session, stop)
+    };
+    assert_eq!(stop_task(None), ChatTaskStopReply::Able(true));
+    assert_eq!(
+        stop_task(Some("gone")),
+        ChatTaskStopReply::Stop(chat::TaskStop::Refused(chat::TASK_NOT_RUNNING.into()))
+    );
     assert!(owner_keeps_it());
     assert_eq!(handle.parent_activity(), Some(State::Running));
     assert!(!root.join("interrupts").exists());
@@ -163,9 +183,9 @@ fn exercise(host: &SharedHost, request: Submit, root: &Path) -> Handle {
     handle
 }
 
-/// Has a window's own connection stop `session`, and returns whether the
-/// daemon says that it came late.
-fn stop_by_name(host: &SharedHost, session: &chat::Session, seen: u64) -> bool {
+/// Has a window's own connection, attached to `session`, ask `operation` by
+/// name, and returns the daemon's reply.
+fn ask_by_name<O: Operation>(host: &SharedHost, session: &chat::Session, operation: O) -> O::Reply {
     let proof = host.lock().unwrap().proof().clone();
     let (mut client, daemon) = UnixStream::pair().unwrap();
     client
@@ -191,7 +211,7 @@ fn stop_by_name(host: &SharedHost, session: &chat::Session, seen: u64) -> bool {
     );
     write_frame(
         &mut client,
-        &Capabilities::only(ChatStop::CAPABILITY).with_frame(connect),
+        &Capabilities::only(O::CAPABILITY).with_frame(connect),
     )
     .unwrap();
     let hello = read_hello::<ServerEnvelope>(&mut client, MAX_FRAME_BYTES)
@@ -201,31 +221,21 @@ fn stop_by_name(host: &SharedHost, session: &chat::Session, seen: u64) -> bool {
         hello
             .capabilities
             .unwrap()
-            .is_some_and(|names| names.contains(ChatStop::CAPABILITY))
+            .is_some_and(|names| names.contains(O::CAPABILITY))
     );
     let attach = ClientRequest::ChatAttach {
         session: session.clone(),
     };
     write_frame(&mut client, &envelope(2, Some(proof.clone()), attach)).unwrap();
-    let stop = NamedEnvelope::new(
-        PROTOCOL_VERSION,
-        3,
-        proof,
-        ChatStop::CAPABILITY,
-        ChatStop {
-            chat: session.id,
-            seen,
-        },
-    )
-    .unwrap();
-    write_frame(&mut client, &stop.wire()).unwrap();
+    let asked = NamedEnvelope::new(PROTOCOL_VERSION, 3, proof, O::CAPABILITY, operation).unwrap();
+    write_frame(&mut client, &asked.wire()).unwrap();
     // What the conversation publishes to the window comes in between.
     let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
     let reply = loop {
         match codec
             .read_decoding(&mut client, Frame::<ServerEnvelope>::decode)
             .unwrap()
-            .expect("the daemon answers the Stop")
+            .expect("the daemon answers by name")
         {
             Frame::Named(reply) => break reply,
             Frame::Baseline(envelope) => assert!(
@@ -236,8 +246,8 @@ fn stop_by_name(host: &SharedHost, session: &chat::Session, seen: u64) -> bool {
         }
     };
     assert_eq!(reply.request_id, 3);
-    let reply: ChatStopReply = reply.decode_payload().unwrap();
+    let reply = reply.decode_payload().unwrap();
     drop(client);
     server.join().unwrap();
-    reply.late
+    reply
 }

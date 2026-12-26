@@ -67,6 +67,8 @@ pub(in crate::app) struct Missing {
     label: String,
 }
 
+const RETRY_SHARING_ID: &str = "missing-checkout.retry-sharing";
+
 /// The most of a path the banner shows before eliding its middle.
 const SHORT_PATH_CHARS: usize = 40;
 
@@ -234,11 +236,10 @@ impl Cagents {
         let refused = refusal.is_some();
         // A reload keeps the last listing until the new one lands, and that
         // listing still answers: the notice must not lapse for a refresh.
-        if !refused
-            && (project.kind != ProjectKind::Git
-                || project.worktrees.is_empty()
-                || project.unreachable.is_some())
-        {
+        let unread = project.kind != ProjectKind::Git
+            || project.worktrees.is_empty()
+            || project.unreachable.is_some();
+        if !refused && unread {
             return None;
         }
         let listed = listed_worktree(project, &self.known_worktree_roots, path).is_some();
@@ -247,8 +248,13 @@ impl Cagents {
             Absence::Occupied
         } else if listed && refused {
             Absence::Unverified
-        } else if present && refused {
-            Absence::Forgotten
+        } else if present {
+            // Only a listing can say that Git forgot the folder.
+            if unread {
+                Absence::Unverified
+            } else {
+                Absence::Forgotten
+            }
         } else if listed {
             return None;
         } else {
@@ -355,8 +361,14 @@ impl Cagents {
                 channel_id: id,
             })),
             Action::RetrySharing(id) => {
+                let retry = match self.retry_saved_checkout_sharing(id) {
+                    Ok(retry) => retry,
+                    Err(reason) => {
+                        self.status = Some(TransientNotice::warning(Raised::Asked, reason));
+                        return Task::none();
+                    }
+                };
                 self.channel_ui.retrying_checkouts.insert(id);
-                let retry = self.retry_saved_checkout_sharing(id);
                 let shown = cosmic::task::future(async move {
                     tokio::time::sleep(RETRY_FEEDBACK).await;
                     Message::MissingCheckout(Action::RetryShown(id))
@@ -374,6 +386,27 @@ impl Cagents {
                 Task::none()
             }
         }
+    }
+
+    /// `content`, which holds the notice and the panes below it. Once sharing
+    /// works, Retry sharing is gone and the pane in front has the keyboard.
+    pub(in crate::app) fn hand_on_from_missing_checkout<'a>(
+        &self,
+        content: impl Into<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let offered = self
+            .durable
+            .active_channel
+            .and_then(|id| self.missing_checkout(id))
+            .is_some_and(|missing| missing.refused);
+        let next = self.workspace.focused().map_or_else(
+            || widget::Id::new(TOOLBAR_FOCUS_ID),
+            |card| self.card_keyboard_focus(card),
+        );
+        crate::interaction::focus_fallbacks(
+            content,
+            vec![(offered.then(|| widget::Id::new(RETRY_SHARING_ID)), next)],
+        )
     }
 
     /// Recovery controls for the selected channel's missing or refused checkout.
@@ -437,7 +470,7 @@ impl Cagents {
                 } else {
                     "Retry sharing"
                 })
-                .id(widget::Id::new("missing-checkout.retry-sharing"))
+                .id(widget::Id::new(RETRY_SHARING_ID))
                 .class(notice_surface_button())
                 .on_press_maybe(
                     (acts && !missing.retrying && !publishing)

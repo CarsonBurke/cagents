@@ -26,7 +26,7 @@ pub struct LeaseHandoff {
 }
 
 /// Read the last owner without disturbing the cursor shared with the standby.
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host"))]
 pub(crate) fn recorded_owner(lock: &File) -> io::Result<(HostSessionProof, u32)> {
     decode_owner(&read_owner_bytes(lock)?)
 }
@@ -36,7 +36,16 @@ pub(crate) fn recorded_owner(lock: &File) -> io::Result<(HostSessionProof, u32)>
 pub(crate) fn observe_owner(
     paths: &RuntimePaths,
 ) -> Result<crate::pinned_process::PinnedProcess, PlatformError> {
-    let (proof, expected) = recorded_owner(&open_lock(paths)?)?;
+    #[derive(serde::Deserialize)]
+    struct Owner {
+        proof: HostSessionProof,
+        pid: u32,
+    }
+    let mut lock = open_lock(paths)?;
+    let Owner {
+        proof,
+        pid: expected,
+    } = read_lock_metadata_while_held(&mut lock)?;
     let (owner, process) = crate::daemon::lease_owner_process(&paths.lock, &proof)?;
     if owner != expected {
         return Err(io::Error::other("daemon lease owner changed").into());
@@ -44,18 +53,19 @@ pub(crate) fn observe_owner(
     Ok(process)
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host"))]
 pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> {
     #[derive(serde::Deserialize)]
     struct Owner {
         proof: HostSessionProof,
         pid: u32,
     }
-    let owner: Owner = serde_json::from_slice(bytes)?;
+    let owner: Owner = parse_lock_metadata(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok((owner.proof, owner.pid))
 }
 
-#[cfg(any(target_os = "macos", all(test, feature = "host")))]
+#[cfg(any(target_os = "macos", feature = "host", feature = "test-support"))]
 pub(crate) fn read_owner_bytes(lock: &File) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
 
@@ -271,6 +281,24 @@ pub(super) fn validate_inherited(lock: &File, paths: &RuntimePaths) -> Result<()
     validate_inode(lock, paths)?;
     crate::flock::verify_inherited_exclusive(lock)?;
     validate_inode(lock, paths)
+}
+
+/// Verify that a supervisor-handed daemon lease descriptor holds the exclusive
+/// lock on `paths.lock` and records a prior live daemon session.
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub fn validate_supervised_lease(lock: &File, paths: &RuntimePaths) -> Result<(), PlatformError> {
+    validate_inherited(lock, paths)?;
+    let (proof, pid) = recorded_owner(lock).map_err(|error| {
+        io::Error::other(format!(
+            "supervised daemon lease carries no prior owner record: {error}"
+        ))
+    })?;
+    if pid <= 1 || !proof.is_complete() {
+        return Err(
+            io::Error::other("supervised daemon lease carries an incomplete owner record").into(),
+        );
+    }
+    Ok(())
 }
 
 fn read_inherited() -> io::Result<Option<File>> {

@@ -11,6 +11,9 @@ mod discard_recovery;
 mod files;
 mod history_mutations;
 mod index;
+#[cfg(feature = "ui")]
+mod pull_request;
+mod replaced_folders;
 mod stash;
 pub mod upstream;
 
@@ -29,8 +32,13 @@ pub use commit_all::{CommitAll, commit_all};
 pub use device_review::{
     DeviceReview, device_polling_scope, review_outdated, window_picture, window_review,
 };
+pub use files::add_to_gitignore;
 pub use history_mutations::HistoryMutations;
-pub use index::Index;
+pub use index::{DiscardedFile, Index};
+#[cfg(feature = "ui")]
+pub use pull_request::{
+    BranchPush, NotPublished, PullRequestBranch, Sends, publish_branch, read_pull_request_branch,
+};
 
 use cagents::github::{
     BranchHead, BranchPullRequest, GitHubAvailability, GitHubRepoKey, GitHubService, PullRequest,
@@ -130,6 +138,9 @@ fn run<E: ProcessExecutor>(
         RepositoryRequest::DiscardUndoably(request) => {
             RepositoryReply::Discarded(index.discard_in(&request, checkout, cancellation)?)
         }
+        RepositoryRequest::ResolveConflict(request) => RepositoryReply::Discarded(
+            index.resolve_conflict_in(&request, checkout, cancellation)?,
+        ),
         RepositoryRequest::RestoreDiscarded { worktree, recovery } => RepositoryReply::Discarded(
             index.restore_discarded(&worktree, checkout, &recovery, cancellation)?,
         ),
@@ -139,6 +150,20 @@ fn run<E: ProcessExecutor>(
                 .map_err(|error| ValidationError::Io(error.to_string()))?;
             saved.truncate(OFFERED_DISCARDS);
             RepositoryReply::SavedDiscards(saved)
+        }
+        RepositoryRequest::KeptDiscards { worktree } => {
+            let mut kept = index
+                .kept_discards(&worktree)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            kept.undoable.truncate(OFFERED_DISCARDS);
+            kept.stranded.truncate(OFFERED_DISCARDS);
+            RepositoryReply::KeptDiscards(kept)
+        }
+        RepositoryRequest::DismissDiscard { worktree, recovery } => {
+            index
+                .dismiss_discard(&worktree, checkout, &recovery)
+                .map_err(|error| ValidationError::Io(error.to_string()))?;
+            RepositoryReply::DiscardDismissed
         }
         RepositoryRequest::Commit {
             request,
@@ -251,12 +276,28 @@ fn run<E: ProcessExecutor>(
         } => {
             RepositoryReply::WorkRange(service.work_range(&worktree, &base, &head, cancellation)?)
         }
+        RepositoryRequest::InHistory { worktree, commit } => {
+            RepositoryReply::InHistory(service.in_history(&worktree, &commit, cancellation)?)
+        }
         RepositoryRequest::PushRemote { worktree, branch } => {
             RepositoryReply::PushRemote(service.push_remote(&worktree, &branch, cancellation)?)
         }
-        RepositoryRequest::PushPreview { request, commit } => {
-            RepositoryReply::PushPreview(service.push_preview(&request, &commit, cancellation)?)
+        RepositoryRequest::PushPreview {
+            request,
+            commit,
+            default_branch,
+        } => {
+            let mut preview = service.push_preview(&request, &commit, cancellation)?;
+            if default_branch {
+                preview.default_branch = preview.address.as_deref().and_then(|address| {
+                    service.default_branch_at(&request.worktree, address, cancellation)
+                });
+            }
+            RepositoryReply::PushPreview(preview)
         }
+        RepositoryRequest::AddToGitignore { worktree, path } => RepositoryReply::Mutation(
+            add_to_gitignore(service, &worktree, path, checkout, cancellation)?,
+        ),
     })
 }
 
@@ -304,10 +345,23 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     branches: &[(std::path::PathBuf, String)],
     cancellation: &CancellationToken,
 ) -> GitHubRead {
+    // Before GitHub, whose answer can use up the request's time.
+    let head_repositories = cagents::github::worktree_head_repositories(
+        service,
+        github,
+        branches
+            .iter()
+            .map(|(checkout, branch)| (checkout.as_path(), branch.as_str())),
+        cancellation,
+    );
+    let checked_out = branches
+        .iter()
+        .map(|(_, branch)| branch.as_str())
+        .collect::<Vec<_>>();
     let mut availability = match service.remotes(worktree, cancellation) {
         Ok(remotes) => {
             github
-                .read_repository(worktree, &remotes, revalidate, cancellation)
+                .read_repository(worktree, &remotes, &checked_out, revalidate, cancellation)
                 .availability
         }
         Err(error) => GitHubAvailability::Failed {
@@ -316,10 +370,8 @@ fn read_github<E: ProcessExecutor, G: ProcessExecutor>(
     };
     let sources = branches
         .iter()
-        .filter_map(|(checkout, branch)| {
-            let key = cagents::github::worktree_head_repository(checkout, branch, cancellation)?;
-            Some((checkout, branch, key))
-        })
+        .zip(head_repositories)
+        .filter_map(|((checkout, branch), key)| Some((checkout, branch, key?)))
         .collect::<Vec<_>>();
     if let GitHubAvailability::Ready {
         repository_key,
@@ -501,6 +553,32 @@ pub fn answer_repository(
         .map_err(|error| error.to_string());
     }
     ask_device(request, cagents::device_service::request_for_reader)
+}
+
+/// Reads a project's GitHub state where the window's worktrees are: on this
+/// computer with its own Git and gh, or in a device window by the device's,
+/// preserving whether a failure was a lost daemon or device connection rather
+/// than the device's answer.
+#[cfg(feature = "ui")]
+pub fn read_device_github(
+    request: RepositoryRequest,
+    cancellation: &CancellationToken,
+) -> Result<GitHubRead, cagents::device_service::ReaderError> {
+    let reply = if !cagents::device::is_remote() {
+        find_tools(&request);
+        run(
+            request,
+            &RepositoryService::system("git").waits_for_hooks(),
+            None,
+            cancellation,
+        )
+        .map_err(|error| cagents::device_service::ReaderError::Other(error.to_string()))?
+    } else {
+        ask_device(request, cagents::device_service::request_for_reader_typed)?
+    };
+    reply
+        .into_github()
+        .map_err(cagents::device_service::ReaderError::Other)
 }
 
 #[cfg(feature = "ui")]

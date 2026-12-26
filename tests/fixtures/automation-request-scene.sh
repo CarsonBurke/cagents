@@ -174,7 +174,7 @@ require_fixture_home HOME "$second"
 git init -q -b main "$second"
 git -C "$second" -c user.name=Fixture -c user.email=fixture@example.invalid \
     commit -q --allow-empty -m 'Start the project'
-evidence cli channel close "$id" >/dev/null
+evidence cli channel close "$id" --yes >/dev/null
 show 'Notes'
 # The row and the notice both come from one read of the pending requests.
 await "isn't open here" 60

@@ -119,12 +119,7 @@ pub(super) fn extract_and_exec(
     let current = installation.prefix.join("current");
     let previous = fs::read_link(&current)?;
     let source_root = current.canonicalize()?;
-    if source_root
-        != installation
-            .prefix
-            .join("versions")
-            .join(&installation.version)
-    {
+    if source_root != installation.root {
         return Err(invalid(
             "The selected installation changed while downloading the release",
         ));
@@ -279,7 +274,9 @@ fn promote(
     owned_directory(&versions)?;
     let root = versions.join(&release.version);
     let source = stage.join(archive_name);
-    let marker = format!("{}\n", installation.version);
+    // `installed::Selection` compares it with the folder `current` names.
+    let selected = previous.file_name().and_then(|name| name.to_str());
+    let marker = format!("{}\n", selected.ok_or_else(unsupported_install)?);
     let previous_marker = installed::LOCAL_STAGE_MARKER;
     let mut file = private_create(&source.join(previous_marker))?;
     file.write_all(marker.as_bytes())?;

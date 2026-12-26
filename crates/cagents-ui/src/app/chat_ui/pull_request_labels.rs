@@ -212,7 +212,8 @@ impl Cagents {
                 for (index, listed_at, review_at) in stale {
                     projects[index].hold_pull_requests_at(now, listed_at, review_at);
                 }
-                self.refresh_worktrees_pane();
+                // The same rows, so none goes with its menu open.
+                drop(self.refresh_worktrees_pane());
                 self.refresh_candidates_pane();
             }
             let updated_projects_rev =

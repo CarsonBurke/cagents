@@ -92,6 +92,7 @@ cmd_start() {
     done
     wait_streaming 8
     show_project
+    channels_listed
     open "$together"
     together_shown
 }

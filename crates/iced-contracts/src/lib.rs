@@ -301,8 +301,8 @@ mod drawn_identity {
     use iced_core::{Font, Pixels, Size, alignment};
     use iced_graphics::text::{Editor, Paragraph, cache};
 
-    fn paragraph(content: &str) -> Paragraph {
-        Paragraph::with_text(text::Text {
+    fn sample<Content>(content: Content) -> text::Text<Content> {
+        text::Text {
             content,
             bounds: Size::new(200.0, 100.0),
             size: Pixels(14.0),
@@ -313,7 +313,31 @@ mod drawn_identity {
             shaping: text::Shaping::Basic,
             wrapping: text::Wrapping::Word,
             ellipsize: text::Ellipsize::default(),
-        })
+        }
+    }
+
+    fn paragraph(content: &str) -> Paragraph {
+        Paragraph::with_text(sample(content))
+    }
+
+    /// Given other room and another limit at once, a rich paragraph that was
+    /// only resized would keep the old limit.
+    #[test]
+    fn a_paragraph_is_shaped_again_for_another_line_limit() {
+        let lines = |count| text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(count));
+        let shown = Paragraph::with_text(text::Text {
+            ellipsize: lines(2),
+            ..sample("Parser cache work")
+        });
+        let compared = |ellipsize| {
+            shown.compare(text::Text {
+                bounds: Size::new(80.0, 100.0),
+                ellipsize,
+                ..sample(())
+            })
+        };
+        assert_eq!(compared(lines(2)), text::Difference::Bounds);
+        assert_eq!(compared(lines(3)), text::Difference::Shape);
     }
 
     #[test]

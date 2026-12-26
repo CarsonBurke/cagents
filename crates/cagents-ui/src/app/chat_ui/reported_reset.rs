@@ -4,6 +4,7 @@
 //! after "resets Nov 8, 8am" was written. So they are never shown as they
 //! are, only the moment they name, and only while that is still to come.
 
+use crate::chat::failure;
 use jiff::{Timestamp, civil::Date, tz::TimeZone};
 
 /// The moment a provider named.
@@ -14,19 +15,26 @@ pub(super) struct Reported {
     pub(super) day: bool,
 }
 
-/// The moment `words` name, such as "Nov 8, 8am (America/Vancouver)", "3pm"
-/// or "Nov 8th, 2026 11:11 AM".
+/// The moment `words` name, such as "Nov 8, 8am (America/Vancouver)", "3pm",
+/// "Nov 8th, 2026 11:11 AM" or "in 3h 59m".
 ///
 /// `said` is when the provider wrote them. A clock time without a day is the
-/// first one after it, so without it such words name nothing. `now` picks the
-/// year of a date that has none where `said` is unknown. `zone` is read where
-/// the words name no zone. Words this can't read for certain name nothing.
+/// first one after it, and a countdown starts from it, so without it such
+/// words name nothing. `now` picks the year of a date that has none where
+/// `said` is unknown. `zone` is read where the words name no zone. Words this
+/// can't read for certain name nothing.
 pub(super) fn read(
     words: &str,
     said: Option<Timestamp>,
     now: Timestamp,
     zone: Option<&TimeZone>,
 ) -> Option<Reported> {
+    if failure::counts_down(words) {
+        return Some(Reported {
+            at: said?.checked_add(failure::countdown(words)?).ok()?,
+            day: false,
+        });
+    }
     let (words, zone) = match words.split_once(" (") {
         Some((words, named)) => (
             words,
@@ -199,6 +207,9 @@ mod tests {
             ("11:30am (UTC)", "2026-12-02T11:30:00Z", false),
             ("10am (UTC)", "2026-12-03T10:00:00Z", false),
             ("12am (UTC)", "2026-12-03T00:00:00Z", false),
+            // Counted from when it was written.
+            ("in 3d 3h 59m", "2026-12-05T14:59:00Z", false),
+            ("in 1h27m12s", "2026-12-02T12:27:12Z", false),
         ] {
             assert_eq!(
                 read(words, Some(said), now, Some(&TimeZone::UTC)),
@@ -213,6 +224,8 @@ mod tests {
             "tomorrow",
             "Monday 8am",
             "in 3 hours",
+            "in 3min",
+            "in 3m 2h",
             "8",
             "Dec 2026",
             "Feb 31, 8am",
@@ -227,6 +240,7 @@ mod tests {
             );
         }
         assert_eq!(read("3pm (UTC)", None, now, None), None);
+        assert_eq!(read("in 3h", None, now, None), None);
         assert_eq!(read("Dec 8, 8am", Some(said), now, None), None);
     }
 }

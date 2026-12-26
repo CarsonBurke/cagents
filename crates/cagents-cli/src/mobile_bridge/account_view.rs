@@ -150,27 +150,34 @@ impl AccountView<'_> {
                 ..Standing::default()
             };
         }
-        let lead = usage.lead_window(self.now);
+        let limited = usage.summary_status(self.now) == UsageStatus::Limited;
+        let shown = if limited {
+            usage.waiting_window(self.now)
+        } else {
+            usage.lead_window(self.now)
+        };
+        let back_at = usage.back_at(self.now);
         Standing {
-            limited: usage.summary_status(self.now) == UsageStatus::Limited,
-            allowance: lead
-                .filter(|_| !usage.limited_beyond(lead, self.now))
+            limited,
+            // A refused account's figures are shown only where they say when
+            // it is back.
+            allowance: shown
+                .filter(|_| {
+                    !limited || back_at.is_some() || usage.ordinary_usage_allowed != Some(false)
+                })
                 .map(|window| api::Allowance {
                     label: window.label.clone(),
                     left_percent: left_percent(window.used),
-                    resets_at: window.reset_ms(),
+                    resets_at: if limited { back_at } else { window.reset_ms() },
                 }),
             signed_out: false,
         }
     }
 }
 
-/// What is left where the fraction `used` is gone, rounded down, so that
-/// 42.4% used reads as 57% left. Float noise doesn't make an exact figure
-/// one less.
+/// The percentage left that every surface shows, as the phone is sent it.
 pub(super) fn left_percent(used: f32) -> u8 {
-    let used = (used * 100.0 - 0.001).ceil().clamp(0.0, 100.0);
-    100 - used as u8
+    u8::try_from(cagents::account::percent_left(used)).unwrap_or(100)
 }
 
 /// The folder the desktop names a linked account by, whose `home` folder

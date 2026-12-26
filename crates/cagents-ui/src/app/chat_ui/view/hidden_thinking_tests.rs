@@ -124,7 +124,7 @@ fn a_subagent_that_has_only_thought_is_said_to_work_once() {
     agent.status = chat::ToolStatus::Succeeded;
     assert_eq!(
         child_placeholder(&agent, false),
-        Some("No recent subagent activity is available here.")
+        Some("No record of this subagent's work can be read here.")
     );
     // Its first row replaces the placeholder.
     agent.status = chat::ToolStatus::Running;
@@ -132,11 +132,15 @@ fn a_subagent_that_has_only_thought_is_said_to_work_once() {
         .items
         .push(Arc::new(command("child-command", 2_000, 3_000)));
     assert_eq!(child_placeholder(&agent, false), None);
-    // A failure with its own detail says what happened instead.
+    // A failure's own detail says why it failed, not that its steps are
+    // missing.
     agent.items.truncate(1);
     agent.status = chat::ToolStatus::Failed;
     agent.detail = "The provider stopped.".into();
-    assert_eq!(child_placeholder(&agent, false), None);
+    assert_eq!(
+        child_placeholder(&agent, false),
+        Some("No record of this subagent's work can be read here.")
+    );
 }
 
 #[test]

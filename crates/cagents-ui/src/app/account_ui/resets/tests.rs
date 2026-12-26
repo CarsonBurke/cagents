@@ -51,6 +51,7 @@ fn reset(scope: ResetScope) -> UsageReset {
         unused_limit_hold: None,
         restriction: None,
         claude_usage: None,
+        read_at: None,
     }
 }
 
@@ -1522,7 +1523,7 @@ fn reset_feedback_is_plain_and_preserves_actionable_failures_and_refresh_uncerta
     let unconfirmed = reset_feedback(
         ConsumeStatus::Unconfirmed,
         Some("Retry with the same idempotency key"),
-        false,
+        Figures::Unread,
         false,
     );
     assert!(!unconfirmed.contains("idempotency"));
@@ -1531,19 +1532,97 @@ fn reset_feedback_is_plain_and_preserves_actionable_failures_and_refresh_uncerta
     let recurring = reset_feedback(
         ConsumeStatus::Unconfirmed,
         Some("Retry with the same idempotency key"),
-        true,
+        Figures::Current,
         true,
     );
     assert!(recurring.contains("Check usage"));
     assert!(!recurring.contains("Retry same reset"));
     let login = "The account login changed. Refresh usage and confirm again.";
     assert_eq!(
-        reset_feedback(ConsumeStatus::Unavailable, Some(login), true, false),
+        reset_feedback(
+            ConsumeStatus::Unavailable,
+            Some(login),
+            Figures::Current,
+            false
+        ),
         login
     );
-    let used = reset_feedback(ConsumeStatus::Reset, None, false, false);
-    assert!(used.starts_with("Reset used."));
-    assert!(!used.contains("Usage refreshed"));
+    let used = |detail, figures| reset_feedback(ConsumeStatus::Reset, detail, figures, false);
+    assert_eq!(used(None, Figures::Current), "Reset used. Usage refreshed.");
+    for figures in [Figures::Behind, Figures::Unread] {
+        assert_eq!(
+            used(None, figures),
+            "Reset used. The new numbers can take a few minutes to show."
+        );
+        assert_eq!(
+            used(Some("The original reset was already applied."), figures),
+            "The original reset was already applied. The new numbers can take a few minutes to show."
+        );
+    }
+}
+
+/// After a reset: what is said of the figures, and that the one used is no
+/// longer offered, on any account of its login, until a check reports it.
+#[test]
+fn a_used_reset_is_not_offered_again_and_unchanged_figures_are_not_called_refreshed() {
+    const LATER: &str = "Reset used. The new numbers can take a few minutes to show.";
+    let now = now_ms();
+    for (after, expected) in [
+        (None, LATER),
+        (Some((0.97, 0)), LATER),
+        (Some((0.0, 0)), "Reset used. Usage refreshed."),
+        // The provider reports one again, so it is shown.
+        (Some((0.0, 1)), "Reset used. Usage refreshed."),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let id = Account::system(Provider::Claude).id();
+        let twin = app.account_ui.add_managed_fixture(Provider::Claude, 41);
+        let mut grant = reset(ResetScope::AccountWeekly);
+        grant.available_count = 1;
+        let snapshot = |used, count| {
+            let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", now);
+            snapshot.windows = vec![window(account::WindowKind::Weekly, "weekly_all", used)];
+            snapshot.resets = vec![UsageReset {
+                available_count: count,
+                ..grant.clone()
+            }];
+            snapshot
+        };
+        for id in [&id, &twin] {
+            let state = app.account_ui.account_mut(id).unwrap();
+            state.usage_for_test().present = true;
+            state.usage_for_test().identity = Some(reset_identity());
+            state.usage_for_test().snapshot = Some(snapshot(0.97, 1));
+            state.probe.set_inventory_time_for_test(now);
+        }
+        let state = app.account_ui.account_mut(&id).unwrap();
+        state
+            .reset
+            .prepare(grant.clone(), 1, Some(reset_identity()), "accounts".into());
+        let attempt = state
+            .reset
+            .submit(&grant, 1, Some(&reset_identity()))
+            .unwrap();
+        let owner = state.owner;
+        drop(app.finish_usage_reset(
+            id.clone(),
+            owner,
+            attempt.key,
+            Ok(ConsumeOutcome {
+                status: ConsumeStatus::Reset,
+                message: None,
+                snapshot: after.map(|(used, count)| snapshot(used, count)),
+            }),
+        ));
+        let left = |id: &AccountId| {
+            let state = app.account_ui.account(id).unwrap();
+            state.usage().snapshot.as_ref().unwrap().resets[0].available_count
+        };
+        assert_eq!(left(&id), after.map_or(0, |(_, count)| count), "{after:?}");
+        assert_eq!(left(&twin), 0, "{after:?}");
+        let state = app.account_ui.account(&id).unwrap();
+        assert_eq!(state.reset.feedback.as_ref().unwrap().message, expected);
+    }
 }
 
 #[test]
@@ -3026,6 +3105,25 @@ fn a_reset_that_could_not_be_checked_says_why_and_offers_another_check() {
         [
             "1 Weekly reset".to_owned(),
             format!("Some resets couldn't be checked. {reason}."),
+            "Use Weekly reset".to_owned(),
+        ]
+    );
+
+    // One an earlier check read stays offered, with the time of that check.
+    let mut kept = earlier.clone();
+    kept.usable = true;
+    kept.read_at = Some(now - 120_000);
+    let kept_controls = show(&mut app, vec![kept.clone()], true).unwrap();
+    let mut undated = kept_controls.clone();
+    undated.snapshot.resets[0].read_at = None;
+    assert_ne!(undated.fingerprint(), kept_controls.fingerprint());
+    let read = account::format_local_moment(unix_seconds(now - 120_000), unix_seconds(now));
+    let (_, captions) = check_button(kept_controls);
+    assert_eq!(
+        captions,
+        [
+            format!("1 Weekly reset · last checked {read}"),
+            format!("Resets couldn't be checked again. {reason}."),
             "Use Weekly reset".to_owned(),
         ]
     );

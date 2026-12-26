@@ -477,6 +477,22 @@ fn a_replacement_that_was_cut_short_leaves_the_next_console_replaceable() {
 impl Fixture {
     /// Moves the agent to another account, as when its own reached a limit.
     fn moves(&self, daemon: &Daemon) {
+        let (source, moved) = self.try_move(daemon);
+        let Ok(crate::terminal_ipc::ServerResponse::ChatAttached { session, .. }) = moved else {
+            panic!("the agent did not move: {moved:?}");
+        };
+        super::resume::save_pane(&daemon.host, &daemon.registry, &source, &session);
+        consoles::open(&daemon.host, session.id, None);
+    }
+
+    /// What it left, and how its next process started.
+    fn try_move(
+        &self,
+        daemon: &Daemon,
+    ) -> (
+        Session,
+        Result<crate::terminal_ipc::ServerResponse, crate::terminal_ipc::ProtocolError>,
+    ) {
         use crate::account::routing::Hold;
         let home = self.root.join("home/alternate-claude");
         fs::create_dir_all(&home).unwrap();
@@ -501,14 +517,11 @@ impl Fixture {
                 until: std::time::Instant::now(),
                 withdrawn: &|| false,
                 chosen: false,
+                keeps_settings: false,
             }),
             Default::default(),
         );
-        let Ok(crate::terminal_ipc::ServerResponse::ChatAttached { session, .. }) = moved else {
-            panic!("the agent did not move: {moved:?}");
-        };
-        super::resume::save_pane(&daemon.host, &daemon.registry, &source, &session);
-        consoles::open(&daemon.host, session.id, None);
+        (source, moved)
     }
 }
 
@@ -630,6 +643,31 @@ fn an_agent_whose_provider_ended_after_its_console_was_put_away_goes_on() {
     wait(|| handle.is_completed(), "the provider never ended");
     assert!(helper.holder.is_current(), "its helper stays");
     drop(handle);
+    fixture.goes_on(&daemon, 2);
+    fixture.close(daemon);
+}
+
+/// The account it was to go on under can't start it, so it is opened again
+/// where it was, though its record still names the console put away for that.
+#[test]
+fn an_agent_whose_move_failed_after_its_console_was_put_away_goes_on() {
+    let Some((mut fixture, daemon)) = Fixture::start() else {
+        return;
+    };
+    daemon.kill();
+
+    let daemon = Daemon::start(&fixture.root, "two");
+    let home = fixture.root.join("home/alternate-claude");
+    fs::create_dir_all(&home).unwrap();
+    fs::write(home.join("refuse-start"), "").unwrap();
+    let (_, moved) = fixture.try_move(&daemon);
+    assert!(moved.is_err(), "{moved:?}");
+    let agent = daemon.agent(fixture.agent);
+    assert!(agent.console.is_none());
+    let Some(HostedSession::Chat(session)) = &agent.session else {
+        panic!("the agent has no conversation: {agent:?}");
+    };
+    assert!(session.terminal.is_some(), "its record names the console");
     fixture.goes_on(&daemon, 2);
     fixture.close(daemon);
 }

@@ -21,7 +21,7 @@ use cosmic::{
 use crate::{
     agent::{ActivityState, standing::Standing},
     design::{self, space},
-    model::{HostSessionProof, TerminalId},
+    model::{DaemonRun, TerminalId},
     ui_controls::{
         Calendar, Close, Holds, Icon, icon_button, owned, placeholder, pointer_moves_focus,
         popover, popover_choice, popover_item,
@@ -155,10 +155,10 @@ impl Layout {
     }
 }
 
-/// A revision belongs to one daemon incarnation.
+/// A revision belongs to one run of the daemon.
 #[derive(Debug, Clone)]
 pub struct BoardVersion {
-    pub daemon: Arc<HostSessionProof>,
+    pub daemon: Arc<DaemonRun>,
     pub revision: u64,
 }
 
@@ -471,8 +471,8 @@ impl State {
     }
 
     /// Reconnects immediately if the last confirmed board came from a
-    /// different daemon incarnation than `bound`.
-    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&HostSessionProof>) {
+    /// different run of the daemon than `bound`.
+    pub fn reconnect_if_daemon_changed(&mut self, bound: Option<&DaemonRun>) {
         let daemon_changed = matches!(
             (&self.version, bound),
             (Some(version), Some(bound)) if version.daemon.as_ref() != bound
@@ -1606,6 +1606,7 @@ impl State {
                         // draws around a card, at either end of the lane.
                         .padding(design::with_vertical_rail(Padding::new(CARD_LIST_INSET))),
                     )
+                    .id(widget::Id::new(lane_id(column)))
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
                     ))
@@ -1653,6 +1654,7 @@ impl State {
                         space::L,
                     ]))),
                 )
+                .id(widget::Id::new("work.list"))
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
@@ -2075,6 +2077,29 @@ impl State {
             crate::sidebar::MembersGround::Row,
             crate::sidebar::RowInk::Full,
         )?;
+        // `Leading::of` leaves failed and usage-limited agents to this mark so
+        // they never hide an active pull request or another agent at work.
+        let issue = urgent
+            .iter()
+            .filter_map(|session| crate::sidebar::AttentionState::of_standing(session.doing()))
+            .filter(|state| {
+                matches!(
+                    state,
+                    crate::sidebar::AttentionState::Failed
+                        | crate::sidebar::AttentionState::Limited
+                )
+            })
+            .max();
+        let mark: Element<'a, Action> = match issue {
+            Some(issue) => widget::row::with_children(vec![
+                crate::sidebar::attention_mark(issue, design::COMPACT_ICON_SIZE),
+                mark,
+            ])
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into(),
+            None => mark,
+        };
         let names = self.untitled_session_names(item);
         let lead = format!(
             "Focus {}, {}",
@@ -2085,7 +2110,12 @@ impl State {
             1 => lead,
             _ => format!("{lead}; {}", members.description()),
         };
-        Some(crate::interaction::tooltip(
+        let tip = self.sessions_tip(item);
+        // The name says the first of them.
+        let others = tip
+            .split_once('\n')
+            .map_or_else(String::new, |(_, others)| others.to_owned());
+        Some(crate::interaction::tooltip_described(
             owned(
                 first.id,
                 widget::button::custom(mark)
@@ -2094,7 +2124,8 @@ impl State {
                     .padding([space::XXS, space::XS])
                     .on_press(Action::FocusSession(CardRef::of(item), first.id)),
             ),
-            self.sessions_tip(item),
+            tip,
+            others,
         ))
     }
 
@@ -2107,11 +2138,12 @@ impl State {
             .iter()
             .take(MARK_SESSIONS)
             .map(|session| {
-                format!(
-                    "{}: {}",
-                    name_of(&names, session),
-                    session_state(session, self.now_unix_ms)
-                )
+                let label = name_of(&names, session);
+                let state = session_state(session, self.now_unix_ms);
+                match session_provider_note(session, label) {
+                    Some(provider) => format!("{label} · {provider}: {state}"),
+                    None => format!("{label}: {state}"),
+                }
             })
             .collect::<Vec<_>>();
         if urgent.len() > MARK_SESSIONS {
@@ -2138,17 +2170,22 @@ impl State {
                     || Icon::Terminal.handle(),
                     crate::ui_controls::provider_icon,
                 );
-                let label = format!("Focus {}", name_of(&names, session));
+                let display = name_of(&names, session);
+                let label = format!("Focus {display}");
                 let state = session_state(session, self.now_unix_ms);
+                let subtitle = match session_provider_note(session, display) {
+                    Some(provider) => format!("{provider} · {state}"),
+                    None => state.into_owned(),
+                };
                 items.push(owned(
                     MenuTarget::Session(session.id),
                     popover_item(
                         icon,
                         label.clone(),
-                        state.clone(),
+                        subtitle.clone(),
                         Action::FocusSession(card.clone(), session.id),
                     )
-                    .name(format!("{label}, {state}")),
+                    .name(format!("{label}, {subtitle}")),
                 ));
             }
             let agents = items.len();
@@ -2434,6 +2471,16 @@ fn lane_meaning(column: Column) -> &'static str {
     }
 }
 
+fn lane_id(column: Column) -> &'static str {
+    match column {
+        Column::Active => "work.lane.active",
+        Column::InProgress => "work.lane.in-progress",
+        Column::InReview => "work.lane.in-review",
+        Column::Landed => "work.lane.landed",
+        Column::Stale => "work.lane.stale",
+    }
+}
+
 fn empty_lane(column: Column) -> &'static str {
     match column {
         Column::Active => "Nothing changed in the last few hours",
@@ -2593,6 +2640,18 @@ fn name_of<'a>(
     names
         .get(&session.id)
         .map_or_else(|| session_label(session), Cow::as_ref)
+}
+
+/// The provider name to show beside a titled session, when its title does not
+/// already read as the provider's name. Untitled sessions already lead with it.
+fn session_provider_note(session: &crate::work::Session, label: &str) -> Option<&'static str> {
+    session
+        .title
+        .is_some()
+        .then_some(session.provider)
+        .flatten()
+        .map(crate::agent::Provider::label)
+        .filter(|provider| !label.eq_ignore_ascii_case(provider))
 }
 
 /// What a session calls itself: its title, else its provider.
@@ -3084,7 +3143,7 @@ pub(crate) fn card_style(selected: bool) -> cosmic::theme::Button {
                 border_radius: design::RADIUS_S.into(),
                 border_width: design::BORDER_WIDTH,
                 border_color: if selected {
-                    design::accent_color(theme)
+                    design::field_edge_focused(theme)
                 } else {
                     design::hairline(theme)
                 },

@@ -3,9 +3,9 @@
 use cagents::repository::{
     CancellationToken, ChangeArea, CommitOutcome, CommitRequest, MutationOutcome, PathSelection,
     RepositoryReply, RepositoryRequest, ShownCheckout, SnapshotOptions, SnapshotRead, StageRequest,
-    UnstageRequest,
+    UnstageRequest, selection_pathspecs,
 };
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
 /// How far a "commit everything" got.
 pub enum CommitAll {
@@ -33,21 +33,23 @@ pub fn commit_all(
     cancellation: &CancellationToken,
     ask: impl Fn(RepositoryRequest, &CancellationToken) -> Result<RepositoryReply, String>,
 ) -> CommitAll {
-    let read = ask(
-        RepositoryRequest::Snapshot {
-            worktree: worktree.clone(),
-            options: SnapshotOptions {
-                untracked_changes: false,
-                untracked_files: false,
+    let read = |cancellation: &CancellationToken| {
+        ask(
+            RepositoryRequest::Snapshot {
+                worktree: worktree.clone(),
+                options: SnapshotOptions {
+                    untracked_changes: false,
+                    untracked_files: false,
+                },
+                previous: None,
+                files: false,
+                ignored: false,
             },
-            previous: None,
-            files: false,
-            ignored: false,
-        },
-        cancellation,
-    )
-    .and_then(RepositoryReply::into_snapshot);
-    match read {
+            cancellation,
+        )
+        .and_then(RepositoryReply::into_snapshot)
+    };
+    match read(cancellation) {
         Err(error) => return CommitAll::Refused(error),
         Ok(SnapshotRead::Changed { snapshot, .. })
             if snapshot.operation.is_some()
@@ -61,12 +63,12 @@ pub fn commit_all(
         }
         Ok(_) => {}
     }
-    let unstage = || {
+    let unstage = |selection: Vec<PathSelection>| {
         // Cancelling stopped the commit, not this.
         let _ = ask(
             RepositoryRequest::Unstage(UnstageRequest {
                 worktree: worktree.clone(),
-                selection: selection.clone(),
+                selection,
             }),
             &CancellationToken::default(),
         );
@@ -80,8 +82,25 @@ pub fn commit_all(
     )
     .and_then(RepositoryReply::into_mutation);
     if !matches!(staged, Ok(MutationOutcome::Applied { .. })) {
-        if matches!(staged, Ok(MutationOutcome::PartiallyApplied { .. })) {
-            unstage();
+        // Git can stage some files before it refuses one, as it does for a
+        // new file outside a sparse checkout. Nothing was staged before, so
+        // what is now was staged here. An answer that was lost may belong to
+        // a Git still running.
+        if matches!(staged, Ok(MutationOutcome::OutcomeUnknown { .. }))
+            && let Ok(SnapshotRead::Changed { snapshot, .. }) = read(&CancellationToken::default())
+        {
+            let asked: HashSet<_> = selection_pathspecs(&selection).into_iter().collect();
+            // Unstaging refuses all of a selection for one file Git doesn't know.
+            let partial: Vec<_> = snapshot
+                .status
+                .entries
+                .iter()
+                .filter(|entry| entry.area == ChangeArea::Staged && asked.contains(&entry.path))
+                .map(PathSelection::from_changed_path)
+                .collect();
+            if !partial.is_empty() {
+                unstage(partial);
+            }
         }
         return CommitAll::NotStaged(staged);
     }
@@ -104,7 +123,7 @@ pub fn commit_all(
     if matches!(committed, Ok(CommitOutcome::NotCreated { .. }))
         || (committed.is_err() && cancellation.is_cancelled() && !cagents::device::is_remote())
     {
-        unstage();
+        unstage(selection);
     }
     CommitAll::Ran(committed)
 }

@@ -82,6 +82,29 @@ fn clicks_made_while_one_stages_run_together_and_are_read_back_once() {
     );
 }
 
+/// Each result is said, the same one twice in a row included: the last goes
+/// as the next begins, so a screen reader hears it come again.
+#[test]
+fn staging_and_unstaging_say_that_they_worked() {
+    let (mut app, key) = panel();
+    let said = |app: &Cagents| {
+        app.notices
+            .recent()
+            .map(|entry| entry.notice.message.clone())
+            .collect::<Vec<_>>()
+    };
+    for (path, stage, words) in [
+        ("a", true, "Staged the changes"),
+        ("b", true, "Staged the changes"),
+        ("a", false, "Unstaged the changes"),
+    ] {
+        click(&mut app, &key, path, stage);
+        assert!(said(&app).is_empty(), "{words}");
+        settle(&mut app, &key, None);
+        assert_eq!(said(&app), [words]);
+    }
+}
+
 #[test]
 fn a_failed_stage_is_reported_after_the_rest_of_the_queue_ran() {
     let (mut app, key) = panel();
@@ -234,6 +257,7 @@ fn a_question_about_conflict_markers_lets_the_waiting_clicks_run() {
     assert!(waiting(&app, &key).is_empty());
     settle(&mut app, &key, None);
     assert!(app.source_control_mutations.is_empty());
+    assert_eq!(app.notices.len(), 0, "the question is the answer");
 }
 
 /// #8937: by the time a push ends the person is doing something else, so the
@@ -266,6 +290,27 @@ fn conflict_markers_found_after_a_push_are_reported_and_not_asked_about() {
     click(&mut app, &key, "conflicted", true);
     refuse(&mut app);
     assert!(app.sidebar_state.pending_git_confirmation().is_some());
+}
+
+/// The question would be refused under a menu opened while the file was read,
+/// so the markers are reported instead.
+#[test]
+fn conflict_markers_found_under_a_menu_are_reported() {
+    let (mut app, key) = panel();
+    click(&mut app, &key, "conflicted", true);
+    let operation = app.source_control_mutations[&key.canonical_path].id;
+    drop(app.update_chrome(chrome_ui::Action::ToggleNewTab));
+    assert!(app.chrome_ui.is_open());
+    drop(app.update(Message::StageNeedsConfirmation {
+        key: key.clone(),
+        operation,
+        selection: selection("conflicted"),
+        paths: vec![RepoPath::parse("conflicted").unwrap()],
+    }));
+    assert!(app.sidebar_state.pending_git_confirmation().is_none());
+    assert!(app.source_control_mutations.is_empty());
+    assert!(source_control(&app).error.is_some(), "it is reported");
+    assert!(app.chrome_ui.is_open());
 }
 
 #[test]

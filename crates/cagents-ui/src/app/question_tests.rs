@@ -338,7 +338,7 @@ fn existing_checkout_offered(meanwhile: impl FnOnce(&mut Cagents, CardId)) -> Op
 }
 
 /// The existing-checkout offer's dismissal and committing action in
-/// `card`, and Check out pull request, which asks it.
+/// `card`, and the header's menu, whose Check out pull request asks it.
 fn existing_checkout_ids(app: &Cagents, card: CardId) -> (widget::Id, widget::Id, widget::Id) {
     let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
         panic!("a pull request pane");
@@ -388,23 +388,6 @@ fn stop_first_message() -> Opened {
 
 fn discard_unsent_message() -> Opened {
     let (mut app, card) = chat_ui::blocked_recovery_tests::blocked_app(true, true, true);
-    let opening = app.update(Message::CloseCard(card));
-    opened(
-        app,
-        opening,
-        id("dialog.chat-close.cancel"),
-        id("dialog.chat-close.confirm"),
-    )
-}
-
-fn discard_unsent_attachments() -> Opened {
-    let mut app = tests::context_inspector_test_app(false);
-    let card = chat_ui::tests::live_chat_for_provider(
-        &mut app,
-        crate::agent::Provider::Claude,
-        Some("unsent-attachments"),
-    );
-    app.leave_attachment_unsent(card);
     let opening = app.update(Message::CloseCard(card));
     opened(
         app,
@@ -605,7 +588,6 @@ fn open(question: Question) -> Opened {
         Question::SwitchWorkingChat => switch_working_chat(),
         Question::StopSendingFirstMessage => stop_first_message(),
         Question::DiscardUnsentMessage => discard_unsent_message(),
-        Question::DiscardUnsentAttachments => discard_unsent_attachments(),
         Question::CloseActiveTerminal => terminal_close(terminal_close::CloseOutcome::Active),
         Question::LeaveTerminalProcessesRunning => terminal_close(
             terminal_close::CloseOutcome::Kept(daemon_recovery::KeptPane {
@@ -1148,7 +1130,7 @@ fn takes_nothing(task: Task<Message>) -> bool {
 }
 
 /// Preparing goes to GitHub and Git before the offer arrives, so it takes
-/// the keyboard only from Check out pull request, which asked, or from
+/// the keyboard only from the menu Check out pull request is in, or from
 /// nowhere: a control the person moved to in the meantime keeps it.
 #[test]
 fn an_existing_checkout_offer_leaves_a_control_the_person_moved_to() {
@@ -1171,7 +1153,7 @@ fn an_existing_checkout_offer_leaves_a_control_the_person_moved_to() {
     assert_eq!(
         tests::focused(&app, focus(&checkout)),
         Some(checkout.clone()),
-        "Check out pull request is drawn beside the offer"
+        "the menu that asked is drawn beside the offer"
     );
     assert_eq!(
         tests::focused(&app, focus(&checkout).chain(opening)),
@@ -1311,12 +1293,11 @@ fn only_skippable_questions_are_routine() {
     for question in [
         Question::StopSendingFirstMessage,
         Question::DiscardUnsentMessage,
-        Question::DiscardUnsentAttachments,
     ] {
         assert_eq!(
             question.consequence(),
             Consequence::Unexpected,
-            "{question:?} loses something nothing brings back"
+            "{question:?} loses a message nothing brings back"
         );
     }
 }

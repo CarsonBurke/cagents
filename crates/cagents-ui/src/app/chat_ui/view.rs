@@ -1,8 +1,10 @@
 use super::coordination::Coordinated;
 use super::make_default::DefaultFooter;
 use super::*;
+use crate::chat::quotation::Quoted;
 use iced_accessibility::accesskit::Live;
 
+mod composer_surface;
 mod composer_view;
 mod default_footer;
 mod find_bar;
@@ -14,19 +16,22 @@ mod request_plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
+mod task_stops;
 mod transcript_memo;
 mod turn_view;
-use composer_view::send_changes_control;
+use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
 pub(super) use model_picker::{
-    MODEL_LIST, advertised_default, default_display_parts, effort_label, model_choice_label,
+    MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
+pub(in crate::app) use model_picker::{ModelCatalogs, effort_label, resolve_model_label};
 use request_plan::*;
 pub(super) use request_view::{RequestCard, RequestSurface, highlighted_answer};
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
 };
+pub(super) use task_stops::TaskStops;
 pub(super) use transcript_memo::{DirtyTranscript, TranscriptMemo};
 
 #[derive(Clone, Copy)]
@@ -48,11 +53,33 @@ enum ViewTransition<'a> {
     },
     /// Attaching to the conversation again.
     Connecting,
+    /// The conversation's agent is connecting while its page is there to read
+    /// and its message box to write in. See [`Cagents::chat_opens_to_page`].
+    ConnectingToPage {
+        provider: Provider,
+        /// A message waits to go once it has, and is fixed until then.
+        sends: bool,
+        /// It has, and takes over once the file being attached is in.
+        attaching: Option<Attaching>,
+        /// There is more to the conversation than its page, which its agent
+        /// reads first.
+        long: bool,
+        /// It began too lately to say anything of it.
+        quiet: bool,
+    },
     /// The conversation is going back to its terminal.
     Returning,
     Closing,
     WaitingForWorkspace,
     SessionChange,
+}
+
+/// What a file on its way into a draft still needs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attaching {
+    /// The person has the file chooser open.
+    Choice,
+    Loading,
 }
 
 /// A message waiting for its conversation to move to another account.
@@ -61,6 +88,17 @@ enum PendingSend {
     Waiting,
     /// The person cancelled it; the move may still answer that it went ahead.
     Cancelling,
+}
+
+impl ViewTransition<'_> {
+    /// Whether what the pane is in the middle of keeps it from taking
+    /// anything, its draft included.
+    fn holds_pane(&self) -> bool {
+        !matches!(
+            self,
+            Self::Idle | Self::ConnectingToPage { sends: false, .. }
+        )
+    }
 }
 
 impl From<Option<&Phase>> for ViewTransition<'_> {
@@ -111,6 +149,15 @@ impl From<bool> for ViewTransition<'_> {
     }
 }
 
+/// What takes a page's agent so long.
+fn connecting_words(provider: Provider, long: bool) -> Cow<'static, str> {
+    if long {
+        "Reading a long conversation…".into()
+    } else {
+        format!("Connecting to {}…", provider.label()).into()
+    }
+}
+
 /// What a pane in the middle of `transition` says it is doing. A message
 /// waiting for its conversation to move to another account can be taken
 /// back until the move is done.
@@ -134,8 +181,28 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
             },
         ),
         ViewTransition::Connecting => "Connecting to this chat…".into(),
+        ViewTransition::ConnectingToPage {
+            provider,
+            sends,
+            attaching,
+            long,
+            quiet: _,
+        } => {
+            let words = connecting_words(provider, long);
+            let provider = provider.label();
+            match attaching {
+                _ if sends => format!("Your message is sent once {provider} connects."),
+                Some(Attaching::Choice) => {
+                    format!("Finish choosing a file, or cancel it, to connect to {provider}.")
+                }
+                Some(Attaching::Loading) => {
+                    format!("{provider} connects once your file has loaded.")
+                }
+                None => words.into_owned(),
+            }
+        }
         ViewTransition::Resuming => "Resuming chat…".into(),
-        ViewTransition::Returning => "Returning this chat to its terminal…".into(),
+        ViewTransition::Returning => "Opening this chat in a terminal…".into(),
         ViewTransition::Closing => "Closing this chat…".into(),
         ViewTransition::WaitingForWorkspace => WAITING_FOR_WORKSPACE.into(),
         _ => "Updating this chat…".into(),
@@ -143,11 +210,17 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
     let send = match transition {
         ViewTransition::CheckingAccountUsage
         | ViewTransition::ChoosingAccount
-        | ViewTransition::PreparingAutomaticDraft => PendingSend::Waiting,
+        | ViewTransition::PreparingAutomaticDraft => Some(PendingSend::Waiting),
         ViewTransition::MovingAccount {
             send: Some(send), ..
-        } => send,
-        _ => return body(text),
+        } => Some(send),
+        ViewTransition::ConnectingToPage { sends: true, .. } => Some(PendingSend::Waiting),
+        ViewTransition::WaitingForWorkspace
+        | ViewTransition::ConnectingToPage {
+            attaching: Some(Attaching::Choice),
+            ..
+        } => return body(text),
+        _ => None,
     };
     let mut row = widget::row::with_capacity(3)
         .push(crate::ui_controls::activity_spinner(
@@ -160,7 +233,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 .width(Length::Fill),
         );
     // Once cancelled, the move's answer is all that is left to wait for.
-    if send == PendingSend::Waiting {
+    if send == Some(PendingSend::Waiting) {
         row = row.push(
             crate::ui_controls::button::secondary("Cancel")
                 .on_press(action(Action::CancelAutomaticSend(card))),
@@ -188,10 +261,25 @@ pub(super) fn capture_document_link(
 }
 
 pub(super) fn body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).into()
+}
+
+/// The room a scroll area leaves around its content for the focus ring of a
+/// [`copied_body`], which it would cut off otherwise: the ring stands 3 pixels
+/// off the text.
+pub(super) const FOCUS_RING_ROOM: f32 = space::XS;
+
+/// [`body`] that nothing else copies, such as a path or a rule: Tab stops on
+/// it, for Ctrl+A and Ctrl+C. At the edge of a scroll area it needs
+/// [`FOCUS_RING_ROOM`].
+pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    body_text(text).focus_stop(true).into()
+}
+
+fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .size(design::TEXT_BODY)
         .width(Length::Fill)
-        .into()
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
@@ -349,6 +437,15 @@ fn file_chip_face<'a>(name: &str, trailing: f32) -> widget::Container<'a, Messag
     .align_y(iced::alignment::Vertical::Center)
 }
 
+/// What pressing a quote's chip does.
+fn quote_tip(open: bool) -> &'static str {
+    if open {
+        "Hide it"
+    } else {
+        "Show what is quoted"
+    }
+}
+
 /// Quoted lines, folded: a glyph, the file, which lines and of what, and
 /// whether they are shown. `trailing` is the room kept at its end, as for the
 /// composer's ×.
@@ -363,6 +460,11 @@ fn quote_chip_face<'a>(
         Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
         _ => path.to_owned(),
     };
+    let icon = match quote.subject() {
+        Quoted::Lines => Icon::Diff,
+        Quoted::Discussion => Icon::Comment,
+        Quoted::Checks => Icon::Error,
+    };
     let chevron = if open {
         Icon::ChevronDown
     } else {
@@ -370,7 +472,7 @@ fn quote_chip_face<'a>(
     };
     widget::container(
         widget::row::with_children(vec![
-            crate::ui_controls::passive_icon(Icon::Diff, design::ROW_ICON_SIZE),
+            crate::ui_controls::passive_icon(icon, design::ROW_ICON_SIZE),
             design::caption(path)
                 .font(design::transcript_name_font())
                 .class(cosmic::theme::Text::Default)
@@ -393,9 +495,10 @@ fn quote_chip_face<'a>(
 /// The most lines of an opened quote seen at once; the rest scroll.
 const QUOTE_LINES_SHOWN: f32 = 10.0;
 
-/// The lines of an opened quote, as its comparison colours them. `id` names
-/// their scroll position. Those of a sent message are the transcript's block
-/// `sent`, where Find looks in them too; a draft's stand on their own.
+/// An opened quote: its first line, which the chip shortens, then its lines as
+/// its comparison colours them. `id` names their scroll position. Those of a
+/// sent message are the transcript's block `sent`, where Find looks in them
+/// too; a draft's stand on their own.
 fn quoted_lines(
     id: iced::advanced::widget::Id,
     target: Target,
@@ -423,7 +526,11 @@ fn quoted_lines(
         ),
         None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
     };
-    let mut lines = vec![code];
+    // The chip shortens it, and the message says it in full.
+    let heading = design::caption(quote.heading().to_owned())
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .into();
+    let mut lines = vec![heading, code];
     if let Some(note) = quote.note() {
         lines.push(
             design::caption(note.to_owned())
@@ -482,11 +589,7 @@ fn sent_quotes(
                     .padding(0)
                     .on_press(action(toggle(index))),
             ),
-            if open {
-                "Hide these lines"
-            } else {
-                "Show these lines"
-            },
+            quote_tip(open),
         )
     });
     let chips = widget::row::with_children(chips.collect::<Vec<_>>())
@@ -692,11 +795,12 @@ fn inline_chip_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
     let style = |hovered: bool| {
         move |focused: bool, theme: &cosmic::Theme| {
             let component = &theme.current_container().component;
+            let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
             crate::ui_controls::focus_ring(
                 widget::button::Style {
-                    background: hovered
+                    background: (hovered && !keyboard_focused)
                         .then(|| iced::Background::Color(design::soft_lift_pressed(theme))),
-                    icon_color: Some(if hovered {
+                    icon_color: Some(if hovered || keyboard_focused {
                         component.on.into()
                     } else {
                         design::muted_icon_color(theme)
@@ -812,12 +916,18 @@ const MESSAGE_ACTION_HEIGHT: f32 = 24.0;
 const FOOTER_LABEL: usize = 32;
 /// The same, in a split pane.
 const NARROW_FOOTER_LABEL: usize = 20;
-/// The same where the model is named only on hover, for the text drawn in
-/// its place while the session switches.
-const TIGHT_FOOTER_LABEL: usize = 14;
-/// The least room a split pane's footer draws the account's name in: about
-/// four characters of a caption, enough to tell one account from another.
-const ACCOUNT_NAME_LEAST: f32 = 28.0;
+/// The least room a narrow footer draws a name in: about four characters of
+/// a caption, enough to tell one account or model from another.
+const FOOTER_NAME_LEAST: f32 = 28.0;
+/// What the tightest footer keeps for the group at its start: the glyphs of
+/// the account, a blocked permission and the schedule, and what they leave of
+/// the name of the project a pane works in.
+const TIGHT_LEADING_LEAST: f32 = 120.0;
+/// What it keeps for the model: the provider's icon and the chevron.
+const TIGHT_MODEL_LEAST: f32 =
+    2.0 * (design::COMPACT_ICON_SIZE as f32 + CONTROL_PADDING[1]) + step::GAP_XS;
+/// What it keeps for the permission mode, enough to tell it by.
+const TIGHT_PERMISSIONS_LEAST: f32 = 88.0;
 const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
@@ -1128,6 +1238,7 @@ struct MainTranscriptShell {
     catalog: Option<Arc<selection::Catalog>>,
     request_context: Option<selection::RequestContext>,
     bookmark: std::rc::Rc<std::cell::RefCell<selection::Bookmark>>,
+    menu_link: selection::MenuLink,
 }
 
 impl MainTranscriptShell {
@@ -1162,9 +1273,11 @@ impl MainTranscriptShell {
                     self.catalog.clone(),
                     self.request_context,
                     self.bookmark.clone(),
+                    self.menu_link.clone(),
                 ),
                 self.target,
                 self.bookmark.clone(),
+                self.menu_link.clone(),
             ),
         ))
     }
@@ -1388,7 +1501,7 @@ const COMPLETION_CEILING: f32 = 7.0 * COMPLETION_ROW;
 const COMPLETION_INSET: f32 = space::XS;
 /// The `+` menu's width, which fits a row's name beside a few words of what
 /// it does.
-const COMPOSER_MENU_WIDTH: f32 = 340.0;
+const COMPOSER_MENU_WIDTH: f32 = 360.0;
 /// The `+` menu's list scrolls past ten rows, where a provider's commands
 /// and skills would otherwise cover the conversation.
 const COMPOSER_MENU_CEILING: f32 = 10.0 * COMPLETION_ROW;
@@ -1478,9 +1591,9 @@ enum FooterFit {
     /// A split pane: the account's name is cut first, before the model or
     /// the permission mode, as the pane narrows.
     Narrow,
-    /// Narrower still: the account shows as its ring or avatar alone, the
-    /// model as its provider's icon, and the context ring stands without its
-    /// figure, which joins the cost in the ring's tooltip.
+    /// Narrower still: the account shows as its ring or avatar alone, and the
+    /// context ring stands without its figure, which joins the cost in the
+    /// ring's tooltip. The model's name takes the room that leaves.
     Tight,
 }
 
@@ -1498,9 +1611,10 @@ impl FooterFit {
     /// The most characters a footer name shows before it is cut.
     fn label_limit(self) -> usize {
         match self {
-            Self::Wide => FOOTER_LABEL,
+            // The tightest footer names only the model, which is held to the
+            // room the rest leave it rather than to a count.
+            Self::Wide | Self::Tight => FOOTER_LABEL,
             Self::Narrow => NARROW_FOOTER_LABEL,
-            Self::Tight => TIGHT_FOOTER_LABEL,
         }
     }
 }
@@ -1600,6 +1714,15 @@ fn composer_hint(
     }
 }
 
+/// The key that sends what the composer holds, as `enter_sends` binds it.
+fn send_chord(enter_sends: bool) -> String {
+    if enter_sends {
+        "Enter".to_owned()
+    } else {
+        format!("{}+Enter", crate::settings::ModifierNames::CURRENT.primary)
+    }
+}
+
 /// A submit control's icon and its tooltip, whose title is also its name.
 ///
 /// The tooltip shows the chord that presses it, as `enter_sends` binds it,
@@ -1615,11 +1738,7 @@ fn submit_control(
     refusal: Option<String>,
 ) -> (Icon, crate::interaction::RichTip<'static>) {
     let command = crate::settings::ModifierNames::CURRENT.primary;
-    let primary = if enter_sends {
-        "Enter".to_owned()
-    } else {
-        format!("{command}+Enter")
-    };
+    let primary = send_chord(enter_sends);
     let alternate_chord = format!("{command}+Shift+Enter");
     let verb = match mode {
         PromptMode::Send => "Send message",
@@ -1693,6 +1812,9 @@ fn history_key(
 const TASK_CHARS: usize = 160;
 /// How much of a child's name its row and its tooltip say.
 pub(super) const CHILD_LABEL_CHARS: usize = 80;
+/// How much of a failed child's task, and of its error, a screen reader is
+/// told on the control that counts the failures.
+const FAILURE_SPOKEN_CHARS: usize = 160;
 
 /// How much of a waiting message is handed to its row to be laid out. One
 /// line never shows more, and a hundred entries of sixteen kibibytes each
@@ -1718,9 +1840,21 @@ enum QueueTiming {
     AfterUpdate,
     /// Held here until the conversation is on an account with usage.
     WithUsage,
+    /// Held here until the conversation is signed in again.
+    WithSignIn,
+    /// Another's, which the daemon holds until an agent slot is free.
+    ForSlot,
+    /// Another's, held until the agent's account or model takes work again.
+    ForAccess,
+    /// Another's, held until the version of cagents that took it is back.
+    ForNewer,
+    /// Another's, which lets what the reader has queued go first.
+    AfterReader,
     /// Held here until the conversation's provider, which stopped, runs
     /// again.
     OnceRunning,
+    /// Held here until the conversation's agent has connected.
+    OnceConnected,
     /// Held by a stop or a refusal until the reader sends it.
     Held,
     /// Goes by itself once the turn being stopped has.
@@ -1732,6 +1866,8 @@ enum QueueTiming {
     Check,
     /// On its way to the agent.
     Leaving,
+    /// Asked to go now, a while ago, without the agent taking it.
+    Overdue,
     /// On its way back to the composer.
     Returning,
     /// Sent, without the agent confirming it got it.
@@ -1793,9 +1929,30 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's account has usage, or it moves to one that has",
             ),
+            Self::WithSignIn => (
+                Some(Icon::AgentWaiting),
+                "Sent once you sign in again, or with Send now",
+            ),
+            Self::ForSlot => (Some(Icon::Pending), "Sent once an agent slot is free"),
+            Self::ForAccess => (
+                Some(Icon::Pending),
+                "The agent can't take work now. Sent once it can",
+            ),
+            Self::ForNewer => (
+                Some(Icon::Pending),
+                "This, or a message ahead of it, needs a newer version of cagents. It's sent once you update.",
+            ),
+            Self::AfterReader => (
+                Some(Icon::Pending),
+                "Sent once the messages you queued have gone",
+            ),
             Self::OnceRunning => (
                 Some(Icon::Pending),
                 "Sent once this chat's agent is running again",
+            ),
+            Self::OnceConnected => (
+                Some(Icon::Pending),
+                "Sent once this chat's agent has connected",
             ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
@@ -1812,6 +1969,10 @@ impl QueueTiming {
                 "It may already be in this chat. Check, then send it or remove it",
             ),
             Self::Leaving => (None, "On its way to the agent"),
+            Self::Overdue => (
+                Some(Icon::Pending),
+                "Asked to go now, but the agent hasn't taken it",
+            ),
             Self::Returning => (None, "On its way back to the composer"),
             Self::Unconfirmed(standing) => (
                 matches!(standing, commands::Standing::Unknown(_)).then_some(Icon::Warning),
@@ -1829,11 +1990,18 @@ impl QueueTiming {
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
+            Self::WithSignIn => "Waiting for sign-in",
+            Self::ForSlot => "Waiting for an agent slot",
+            Self::ForAccess => "Waiting",
+            Self::ForNewer => "Waiting for a cagents update",
+            Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
+            Self::OnceConnected => "Once connected",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
             Self::HeldByStop => "Waits for you after the stop",
             Self::Leaving => "Sending…",
+            Self::Overdue => "Not gone yet",
             Self::Returning => "Taking back…",
             Self::Unconfirmed(standing) => unconfirmed_words(standing),
         }
@@ -1846,19 +2014,29 @@ impl QueueTiming {
     }
 
     /// Which goes first: a message for this turn, then one for a later.
-    /// `None` for one already on its way somewhere.
+    /// `None` for one already on its way somewhere, or asked to be.
     fn turn(self) -> Option<u8> {
         match self {
             Self::NextStep | Self::AfterCompaction => Some(0),
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
+            | Self::WithSignIn
+            | Self::ForSlot
+            | Self::ForAccess
+            | Self::ForNewer
+            | Self::AfterReader
             | Self::OnceRunning
+            | Self::OnceConnected
             | Self::Held
             | Self::AfterStop
             | Self::HeldByStop
             | Self::Check => Some(1),
-            Self::WithAgent | Self::Leaving | Self::Returning | Self::Unconfirmed(_) => None,
+            Self::WithAgent
+            | Self::Leaving
+            | Self::Overdue
+            | Self::Returning
+            | Self::Unconfirmed(_) => None,
         }
     }
 }
@@ -1868,6 +2046,14 @@ impl QueueTiming {
 enum LocalStatus {
     /// Still on its way, for the reason given.
     Waiting(String),
+    /// Held back longer than a load takes, for this reason, with the button
+    /// that does something about it.
+    Held {
+        why: String,
+        /// Whether it can end without the reader doing anything.
+        passes: bool,
+        control: Option<Element<'static, Message>>,
+    },
     /// Taken by the agent, which has yet to show it.
     Sent,
     /// Sent without the agent confirming it got it, under this key.
@@ -2524,36 +2710,70 @@ fn noting_copy(
 
 /// One row of the composer's completion list.
 ///
-/// A row shows a short skill name, says what it does, and says whether it is a
-/// command or a skill: a command is the whole
-/// message and a skill is part of one, and a reader deciding where to type
-/// next needs to know which they just added.
+/// Commands already start with `/`, and `@` lists only files, so neither
+/// repeats its own kind word on every row. When commands and skills share one
+/// list, skills carry a quiet `"Skill"` tag so a reader knows which entries
+/// become part of a message rather than the whole message.
 ///
 /// It is an option of the list's list box, the selected one when it is
-/// highlighted; `id` is its button's, from [`completion_row_id`].
+/// highlighted; `id` is its button's, from [`completion_row_ids`].
 fn completion_row<'a>(
     row: completion::Candidate<'a>,
     id: widget::Id,
     highlighted: bool,
+    show_skill_badge: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
     let kind = completion_kind(row.kind);
+    let full_label = row.label();
     // Named as the composer's other lists name a row: a reader moving
     // through the suggestions hears each one's kind and name, then what it
     // does.
-    let name = format!("{kind}: {}", row.label());
-    let mut button = menu_row(
-        MenuLead::None,
-        row.label(),
-        row.description,
-        Some(kind),
+    let name = format!("{kind}: {full_label}");
+    let (label, label_edge, description, description_edge): (
+        Cow<'a, str>,
+        crate::ui_controls::FadeEdge,
+        Cow<'a, str>,
+        crate::ui_controls::FadeEdge,
+    ) = if row.kind == completion::Kind::File {
+        match full_label.rsplit_once('/') {
+            Some((dir, file)) if !dir.is_empty() && !file.is_empty() => (
+                Cow::Owned(file.to_owned()),
+                crate::ui_controls::FadeEdge::Middle,
+                Cow::Owned(dir.to_owned()),
+                crate::ui_controls::FadeEdge::Start,
+            ),
+            _ => (
+                full_label,
+                crate::ui_controls::FadeEdge::Middle,
+                Cow::Borrowed(row.description),
+                crate::ui_controls::FadeEdge::End,
+            ),
+        }
+    } else {
+        (
+            full_label,
+            crate::ui_controls::FadeEdge::End,
+            Cow::Borrowed(row.description),
+            crate::ui_controls::FadeEdge::End,
+        )
+    };
+    let badge = (row.kind == completion::Kind::Skill && show_skill_badge).then_some(kind);
+    let accessible_description = row.description;
+    let mut button = menu_row_with_edges(
+        None,
+        label,
+        label_edge,
+        description,
+        description_edge,
+        badge,
         RowCurrent::Highlighted(highlighted),
     )
     .id(id)
     .name(name)
     .on_press_maybe(message);
-    if !row.description.is_empty() {
-        button = button.description(row.description);
+    if !accessible_description.is_empty() {
+        button = button.description(accessible_description);
     }
     crate::ui_controls::listbox::option(button, highlighted)
 }
@@ -2673,6 +2893,7 @@ fn turn_state_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
     tooltip: Option<String>,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
@@ -2702,6 +2923,16 @@ fn turn_state_row<'a>(
         }
         parts.push(failure);
     }
+    if let Some(elapsed) = elapsed {
+        parts.push(
+            widget::tooltip(
+                widget::container(elapsed.view()).padding(iced::Padding::ZERO.left(step::GAP_S)),
+                design::caption("Since the message this work began with"),
+                widget::tooltip::Position::Top,
+            )
+            .into(),
+        );
+    }
     let status = widget::scrollable(widget::row::with_children(parts).align_y(Alignment::Center))
         .width(Length::Fill)
         .direction(iced::widget::scrollable::Direction::Horizontal(
@@ -2727,18 +2958,15 @@ fn turn_state_row<'a>(
 fn activity_row<'a>(
     glyph: TurnStateGlyph,
     label: String,
+    elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    turn_state_row(glyph, label, None, failure)
+    turn_state_row(glyph, label, None, elapsed, failure)
 }
 
-/// What leads a [`menu_row`]: nothing, in a list without icons, or the list
-/// grid's icon column, holding an icon or kept empty so that a row without
-/// one starts its name where the rows with one do.
-enum MenuLead {
-    None,
-    Column(Option<Icon>),
-}
+/// Height of the hairline divider inserted between Actions and Commands/Skills
+/// in the `+` menu (`space::XS` above and below + `1px` line).
+const COMPOSER_DIVIDER_HEIGHT: f32 = 2.0 * space::XS + design::BORDER_WIDTH;
 
 /// How a [`menu_row`] shows that it is the current row.
 #[derive(Clone, Copy)]
@@ -2747,68 +2975,102 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. `enter`
-    /// shows the key on the row Enter in the menu's search takes, as the
-    /// model and account pickers do, so the search's answer is not drawn as
-    /// a second current row.
+    /// where the keyboard or the pointer is, as every menu's row is. While
+    /// the keyboard is in the menu's search instead, `enter` is the row the
+    /// arrows marked for Enter to take: it is filled as the command palette's
+    /// is, and shows the key.
     Menu { enter: bool },
 }
 
-/// A one-line row of a composer list: what leads it, a name, what it does in
-/// muted text cut to the room left, and what kind of thing it is.
+/// A one-line row of a composer list: optional leading icon, a name, what it
+/// does in muted text cut to the room left, and an optional kind tag / Enter
+/// keycap kept uncrushed on the trailing edge.
 fn menu_row<'a>(
-    lead: MenuLead,
+    icon: Option<Icon>,
     label: impl Into<Cow<'a, str>> + 'a,
     description: impl Into<Cow<'a, str>> + 'a,
+    description_edge: crate::ui_controls::FadeEdge,
     kind: Option<&'a str>,
     current: RowCurrent,
 ) -> widget::button::Button<'a, Message> {
-    let mut cells: Vec<Element<'a, Message>> = Vec::new();
-    if let MenuLead::Column(icon) = lead {
-        cells.push(
-            icon.map_or_else(crate::ui_controls::empty_icon_slot, |icon| {
-                crate::ui_controls::icon_slot(
-                    widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE),
-                )
-            }),
+    menu_row_with_edges(
+        icon,
+        label,
+        crate::ui_controls::FadeEdge::End,
+        description,
+        description_edge,
+        kind,
+        current,
+    )
+}
+
+fn menu_row_with_edges<'a>(
+    icon: Option<Icon>,
+    label: impl Into<Cow<'a, str>> + 'a,
+    label_edge: crate::ui_controls::FadeEdge,
+    description: impl Into<Cow<'a, str>> + 'a,
+    description_edge: crate::ui_controls::FadeEdge,
+    kind: Option<&'a str>,
+    current: RowCurrent,
+) -> widget::button::Button<'a, Message> {
+    let description = description.into();
+    let mut lead_cells: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    if let Some(icon) = icon {
+        lead_cells.push(crate::ui_controls::icon_slot(
+            widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE),
+        ));
+    }
+    lead_cells.push(crate::ui_controls::fade_text(label).edge(label_edge).into());
+    if !description.is_empty() {
+        lead_cells.push(
+            crate::ui_controls::FadeText::caption(description)
+                .edge(description_edge)
+                .width(Length::Fill)
+                .into(),
         );
     }
-    cells.push(
-        design::body(label)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-    );
-    cells.push(
-        crate::ui_controls::FadeText::caption(description)
-            .width(Length::Fill)
-            .into(),
-    );
-    cells.extend(kind.map(|kind| {
-        design::caption(kind)
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into()
-    }));
+    let lead = widget::row::with_children(lead_cells)
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    let mut trail_cells: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+    if let Some(kind) = kind {
+        trail_cells.push(
+            design::caption(kind)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+    }
     if let RowCurrent::Menu { enter: true } = current {
-        cells.push(crate::interaction::key_caps(
+        trail_cells.push(crate::interaction::key_caps(
             &crate::interaction::KeyChord::new("Enter"),
         ));
     }
-    widget::button::custom(
-        widget::row::with_children(cells)
+    let content: Element<'a, Message> = if trail_cells.is_empty() {
+        lead.into()
+    } else {
+        // Measure trailing badge / Enter keycap first so long MCP command or
+        // skill names fade cleanly instead of crushing them at narrow widths.
+        let trail = widget::row::with_children(trail_cells)
             .spacing(step::GAP_S)
-            .align_y(Alignment::Center),
-    )
-    .class(match current {
-        // The control surface rings keyboard focus, so a row Tab reached
-        // does not read as the highlighted one.
-        RowCurrent::Highlighted(highlighted) => {
-            crate::ui_controls::control_style(highlighted, None)
-        }
-        RowCurrent::Menu { .. } => crate::sidebar::menu_row_style(),
-    })
-    .padding(iced::Padding::from([0.0, design::list::INSET]))
-    .height(Length::Fixed(COMPLETION_ROW))
-    .width(Length::Fill)
+            .align_y(Alignment::Center);
+        crate::ui_controls::trailing_apart(lead, trail, step::GAP_S, 0.0)
+    };
+    widget::button::custom(content)
+        .class(match current {
+            // The control surface rings keyboard focus, so a row Tab reached
+            // does not read as the highlighted one.
+            RowCurrent::Highlighted(highlighted) => {
+                crate::ui_controls::control_style(highlighted, None)
+            }
+            RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
+            RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
+        })
+        .padding(iced::Padding::from([0.0, design::list::INSET]))
+        .height(Length::Fixed(COMPLETION_ROW))
+        .width(Length::Fill)
 }
 
 /// The height of one completion row and of the list showing `count` of them.
@@ -2833,6 +3095,66 @@ pub(super) fn completion_scroll(target: Target, offset: f32) -> Task<Message> {
         },
     )
 }
+
+/// Scrolls the `+` menu's list so its `row` is in view, accounting for the
+/// hairline divider between Actions and Commands/Skills when `after_divider`
+/// is true.
+pub(super) fn reveal_composer_row(
+    target: Target,
+    row: usize,
+    after_divider: bool,
+) -> Task<Message> {
+    let top = row as f32 * COMPLETION_ROW
+        + if after_divider {
+            COMPOSER_DIVIDER_HEIGHT
+        } else {
+            0.0
+        };
+    struct RevealRow {
+        id: widget::Id,
+        top: f32,
+        height: f32,
+    }
+    impl<T> iced::advanced::widget::Operation<T> for RevealRow {
+        fn traverse(
+            &mut self,
+            visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>),
+        ) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            content: iced::Rectangle,
+            translation: iced::Vector,
+            state: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id != Some(&self.id) {
+                return;
+            }
+            state.scroll_to(
+                iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(crate::interaction::selection_offset(
+                        self.top,
+                        self.height,
+                        bounds.height,
+                        content.height,
+                        translation.y,
+                    )),
+                },
+            );
+        }
+    }
+    iced::advanced::widget::operate(RevealRow {
+        id: card_control_id(target.card, COMPOSER_ROWS),
+        top,
+        height: COMPLETION_ROW,
+    })
+}
+
 /// Which end of the loaded window a history request is extending.
 ///
 /// A conversation is paged in both directions - earlier, and back to the
@@ -3241,32 +3563,53 @@ impl HistoryEstimate {
 /// second half of a sentence in a monospaced block as though it were an
 /// argv. Where the description carries no boundary at all, the whole of it
 /// is prose: a payload set as a paragraph is untidy, where a sentence set as
-/// a command is a lie about what the provider said.
+/// a command is a lie about what the provider said. A description with a
+/// fence that [`fenced`] doesn't split at is all prose too, whatever blank
+/// lines it has, since they may be inside the fence.
+///
+/// The phone splits at a fence by the same rule (`DescriptionParts` in its
+/// `Decision.kt`).
 fn question_and_context(description: &str) -> (&str, &str) {
     let text = description.trim();
-    fenced(text)
-        .or_else(|| paragraphed(text))
-        .unwrap_or((text, ""))
+    match opening_fence(text) {
+        Some(start) => fenced(text, start),
+        None => paragraphed(text),
+    }
+    .unwrap_or((text, ""))
 }
 
-/// The question and material either side of the first fenced block.
+const FENCE: &str = "```";
+
+/// Where the first fence of `text` is, if it opens a line. Three backticks
+/// inside a sentence are being talked about rather than fencing anything.
+fn opening_fence(text: &str) -> Option<usize> {
+    text.find(FENCE)
+        .filter(|&start| start == 0 || text[..start].ends_with('\n'))
+}
+
+/// The question and material either side of the fence at `start`.
 ///
 /// A fence is the provider saying in so many words that what follows is not
 /// prose, so it is the boundary to prefer where there is one.
-fn fenced(text: &str) -> Option<(&str, &str)> {
-    const FENCE: &str = "```";
-    let start = text.find(FENCE)?;
-    // Only a fence that opens a line opens a block. Three backticks inside a
-    // sentence are being talked about rather than fencing anything.
-    if start != 0 && !text[..start].ends_with('\n') {
+fn fenced(text: &str, start: usize) -> Option<(&str, &str)> {
+    /// What cagents writes after a fence. Any other word is part of the
+    /// text, as in "```rm".
+    const LANGUAGES: [&str; 4] = ["", "sh", "text", "diff"];
+    let (language, body) = text[start + FENCE.len()..].split_once('\n')?;
+    let language = language.trim();
+    if !LANGUAGES
+        .iter()
+        .any(|known| language.eq_ignore_ascii_case(known))
+    {
         return None;
     }
-    // The rest of the opening fence names a language, which is markup rather
-    // than material, so the block starts at the line after it.
-    let (_, body) = text[start + FENCE.len()..].split_once('\n')?;
     let body = body.trim_end();
-    let body = body.strip_suffix(FENCE).unwrap_or(body);
-    Some((text[..start].trim_end(), body.trim()))
+    // Only a fence on a line of its own closes the block.
+    let (above, last) = body.rsplit_once('\n').unwrap_or(("", body));
+    let body = if last.trim() == FENCE { above } else { body };
+    // The first line keeps its indentation.
+    let body = body.trim_end().trim_start_matches(['\r', '\n']);
+    (!body.is_empty()).then(|| (text[..start].trim_end(), body))
 }
 
 /// The question and material either side of the first blank line.
@@ -3369,7 +3712,7 @@ fn noted_refusal(request: &chat::Request) -> Option<&chat::Choice> {
 pub(super) fn denial_noted(request: &chat::Request, answers: &Answers) -> bool {
     answers
         .get(&(request.id.clone(), chat::DENIAL_NOTE.to_owned()))
-        .is_some_and(|values| values.iter().any(|value| !value.trim().is_empty()))
+        .is_some_and(|value| !value.typed.trim().is_empty())
 }
 
 /// The box a refusal's note is written in.
@@ -3385,6 +3728,47 @@ fn submit_answer(request: &chat::Request) -> Option<&chat::Choice> {
         return None;
     }
     primary_answer(request)
+}
+
+/// Whether `request` asks questions that its provider rejects with any blank
+/// answer (Claude's `AskUserQuestion` and Codex's `requestUserInput`). Other
+/// question forms, such as ACP elicitations, can have optional fields that are
+/// valid to leave blank.
+fn requires_all_answers(request: &chat::Request) -> bool {
+    request.kind == chat::RequestKind::Question
+        && !request.fields.is_empty()
+        && chat::QUESTION_WAITING.contains(&request.description.as_str())
+}
+
+/// Whether a question's current answers satisfy its provider's required fields
+/// so submitting will not immediately fail with an empty-answer error.
+fn question_submittable(request: &chat::Request, answers: &Answers) -> bool {
+    !requires_all_answers(request)
+        || request.fields.iter().all(|field| {
+            answers
+                .get(&(request.id.clone(), field.id.clone()))
+                .is_some_and(|value| {
+                    let sent = value.sent(field);
+                    !sent.is_empty() && sent.iter().all(|entry| !entry.trim().is_empty())
+                })
+        })
+}
+
+/// Why a question's submit button cannot be pressed before every required
+/// field has an answer.
+fn incomplete_answer_reason(request: &chat::Request) -> &'static str {
+    if request.fields.len() == 1 {
+        let field = &request.fields[0];
+        if field.choices.is_empty() {
+            "Type an answer first"
+        } else if !field_value::takes_typed(field) {
+            "Choose an answer first"
+        } else {
+            "Choose or type an answer first"
+        }
+    } else {
+        "Answer every question first"
+    }
 }
 
 /// The models `query` names, in the order the provider offered them.
@@ -3412,6 +3796,25 @@ impl Cagents {
     /// a conversation is moving to.
     fn chat_view_transition(&self, card: CardId) -> ViewTransition<'_> {
         let phase = self.chat_ui.phases.get(&card);
+        if self.chat_opens_to_page(card)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+        {
+            let sends = runtime.send_waits_for_provider();
+            let attaching = self.holds_start(card).then(|| {
+                if runtime.choosing_attachments() {
+                    Attaching::Choice
+                } else {
+                    Attaching::Loading
+                }
+            });
+            return ViewTransition::ConnectingToPage {
+                provider: runtime.session.launch.provider,
+                sends,
+                attaching,
+                long: runtime.snapshot.has_earlier,
+                quiet: !sends && attaching.is_none() && runtime.page_is_quiet(),
+            };
+        }
         match ViewTransition::from(phase) {
             ViewTransition::FirstStart
                 if self
@@ -3468,14 +3871,29 @@ impl Cagents {
             // begun the first start: its draft is fixed until it goes, and
             // the message says what it waits on.
             ViewTransition::FirstStart
+        } else if self.chat_rejoins_quietly(card) {
+            ViewTransition::Idle
+        } else if self.waits_for_chat_return(card) {
+            // One thing to read, whether or not an attempt is out right now.
+            ViewTransition::Connecting
         } else {
             self.chat_view_transition(card)
         }
     }
 
+    /// What the rows of `card`'s `+` menu can be pressed by, as its pane draws
+    /// them: whether the chat is in the middle of a change, and whether its
+    /// projects are still loading.
+    pub(super) fn composer_menu_waits(&self, card: CardId) -> (bool, bool) {
+        (
+            self.chat_pane_transition(card).holds_pane(),
+            self.workspace_holds_chat_start(card),
+        )
+    }
+
     /// Whether `card`'s composer is drawn read-only now.
     pub(in crate::app) fn chat_composer_read_only(&self, card: CardId) -> bool {
-        let transitioning = !matches!(self.chat_pane_transition(card), ViewTransition::Idle);
+        let transitioning = self.chat_pane_transition(card).holds_pane();
         matches!(
             self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if runtime.composer_read_only(transitioning)
@@ -3496,14 +3914,21 @@ impl Cagents {
         let transition = self.chat_pane_transition(card);
         let reason = match transition {
             ViewTransition::WaitingForWorkspace => SendRefusal::WaitingForWorkspace,
-            ViewTransition::FirstStart | ViewTransition::Resuming | ViewTransition::Connecting => {
-                SendRefusal::Starting
-            }
+            ViewTransition::FirstStart
+            | ViewTransition::Resuming
+            | ViewTransition::Connecting
+            | ViewTransition::ConnectingToPage { .. } => SendRefusal::Starting,
             ViewTransition::Closing => SendRefusal::PaneClosing,
             _ => SendRefusal::ConversationTransition,
         };
         let note = match transition {
-            ViewTransition::Idle => return None,
+            ViewTransition::Idle | ViewTransition::ConnectingToPage { sends: false, .. } => {
+                return None;
+            }
+            // The line above the box says when it goes.
+            ViewTransition::ConnectingToPage { sends: true, .. } => {
+                "Press Cancel to change your message before it's sent.".to_owned()
+            }
             ViewTransition::PreparingAutomaticDraft => {
                 "Preparing to send on another account. You can still cancel.".into()
             }
@@ -3552,7 +3977,7 @@ impl Cagents {
                     .into()
             }
             ViewTransition::Returning => {
-                "This chat is going back to its terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
+                "This chat is opening in a terminal, so it can't take messages here. Your message is kept for when you open it in chat again."
                     .into()
             }
             // Start a new conversation closes this one and takes the draft
@@ -3563,8 +3988,18 @@ impl Cagents {
                 "A new chat is starting with your message. Send it once it is ready."
                     .into()
             }
-            ViewTransition::Closing => {
+            // Closing a chat that couldn't open discards what was written, as
+            // the reader confirmed, and one its provider never named can't be
+            // opened again.
+            ViewTransition::Closing
+                if self.blocked_draft_discard(card).is_some()
+                    || runtime.return_session().launch.session_id.is_none() =>
+            {
                 "This chat is closing, so it can't take messages.".into()
+            }
+            ViewTransition::Closing => {
+                "This chat is closing, so it can't take messages. Your message is kept for when you open it again."
+                    .into()
             }
             ViewTransition::SessionChange => {
                 "This chat is being updated. Try sending in a moment; your message is kept."
@@ -3624,7 +4059,11 @@ impl Cagents {
     /// way while the line above the composer says the account is out.
     pub(super) fn composer_accounts(&self, runtime: &Runtime) -> Option<ChatAccounts<'_>> {
         let launch = &runtime.session.launch;
-        let mut accounts = self.chat_accounts(launch.provider, &launch.recipe)?;
+        let model = runtime
+            .shown_model()
+            .id
+            .or_else(|| crate::chat::fresh::claude_option(&launch.recipe.arguments, "--model"));
+        let mut accounts = self.chat_accounts_for_model(launch.provider, &launch.recipe, model)?;
         if runtime.said_out_of_usage().is_some() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }
@@ -3643,7 +4082,7 @@ impl Cagents {
 
     /// Whether the composer of the chat in `card` is sure to name its
     /// account. A split pane's draws the name only in the room its other
-    /// controls leave (see [`ACCOUNT_NAME_LEAST`]), so it doesn't count.
+    /// controls leave (see [`FOOTER_NAME_LEAST`]), so it doesn't count.
     pub(in crate::app) fn composer_names_account(&self, card: CardId) -> bool {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return false;
@@ -3669,10 +4108,16 @@ impl Cagents {
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let in_box = self.quick_chat.card(card).is_some();
-        let trailing_clearance = if !in_box && self.pane_shows_inspector_toggle(card) {
-            crate::app::pane_inspector::TOGGLE_CLEARANCE
-        } else {
+        // The pane's own inspector toggle and split-view controls stay hidden
+        // at rest and fade in on top-band hover or keyboard focus, so resting
+        // transcripts and messages reserve no trailing gap. Only active
+        // transient top bars (Find bar, Image viewer toolbar) clear the corner
+        // pill so their right-edge buttons remain clickable.
+        let trailing_clearance = 0.0;
+        let transient_bar_clearance = if in_box {
             0.0
+        } else {
+            self.pane_corner_clearance(card)
         };
         if let Some(done) = self.unnamed_agent_view(card) {
             return done;
@@ -3682,6 +4127,11 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
+                let active_clearance = if runtime.find.is_some() || runtime.image_viewer.is_some() {
+                    transient_bar_clearance
+                } else {
+                    0.0
+                };
                 let place = self.chat_place(runtime);
                 let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,
@@ -3713,12 +4163,25 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
+                runtime
+                    .model_catalogs
+                    .replace(self.account_ui.model_catalogs());
                 runtime.limit_ways.replace(self.limit_ways(runtime));
                 runtime
                     .continuing
                     .set(self.chat_ui.continuing_on.contains_key(&card));
-                runtime.has_keyboard.set(self.card_holds_keyboard(card));
-                runtime.left_unfinished(self.left_unfinished(&runtime.session));
+                let in_use = self.card_holds_keyboard(card);
+                runtime.has_keyboard.set(in_use);
+                runtime.called.replace(
+                    self.card_state(card)
+                        .filter(|_| !in_use)
+                        .map(|state| self.card_display_title(state).to_owned()),
+                );
+                runtime.unalerted.set(self.unalerted_ends(card));
+                runtime.left_unfinished(
+                    self.left_unfinished(&runtime.session),
+                    self.waits_after_cut(&runtime.session),
+                );
                 let reset_controls = self.chat_reset_controls(
                     runtime.session.launch.provider,
                     &runtime.session.launch.recipe,
@@ -3743,7 +4206,7 @@ impl Cagents {
                     } else {
                         self.body_height()
                     },
-                    trailing_clearance,
+                    active_clearance,
                     place,
                     !self.composer_covered(card),
                     accounts,
@@ -3752,6 +4215,7 @@ impl Cagents {
                     reset_controls,
                     self.chat_offers_fresh_conversation(card),
                     self.draft_provider_note(card),
+                    self.missing_cli_action(current),
                     self.antigravity_account_recovery_required(card),
                     self.workspace_holds_chat_start(card),
                     self.composer_send_refusal(runtime.target),
@@ -3939,6 +4403,35 @@ fn delivery_has_body(
         || !body.is_empty() || !remainder.is_empty(),
         |notice| !notice.body.full.is_empty(),
     )
+}
+
+/// A delivery's heading as its first line, which its row shows, and the lines
+/// after it, which wait for its detail.
+fn delivery_heading_lines(heading: &str) -> (&str, &str) {
+    heading
+        .split_once(['\r', '\n'])
+        .map_or((heading, ""), |(first, rest)| {
+            (first, rest.trim_start_matches(['\r', '\n']))
+        })
+}
+
+/// How much of a heading's first line its row carries.
+const DELIVERY_TITLE_CHARS: usize = 1024;
+
+/// What an opened delivery draws of its heading above its body, in the order
+/// drawn: the later lines, then a first line longer than its row carries.
+/// Each comes with where in the message a selection finds it.
+fn delivery_heading_detail<'a>(
+    first: &'a str,
+    remainder: &'a str,
+) -> impl Iterator<Item = ([u32; 2], &'a str)> {
+    let overlong = first.chars().nth(DELIVERY_TITLE_CHARS).is_some();
+    [
+        (!remainder.is_empty()).then_some(([3, 0], remainder)),
+        overlong.then_some(([3, 1], first)),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// The agent a report's title names, as `Agent "NAME"` or `Agent NAME`
@@ -4254,6 +4747,8 @@ struct SelectionBuild {
     job: u64,
     key: SelectionKey,
     copy: Option<selection::CopyRequest>,
+    /// What a middle click is to paste, which displaces no copy.
+    primary: Option<selection::CopyRequest>,
 }
 
 impl SelectionDocument {
@@ -4285,23 +4780,28 @@ pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
 
 /// What a subagent's transcript says in place of rows it has none of yet.
 /// Thoughts with nothing to read draw no row, so a subagent with only those
-/// has shown nothing yet and says so as one with no items does. A failure
-/// with its own detail says it instead, and so does the line closing the
-/// transcript, `closing`, which already says a running child is at work:
-/// one fact, said once, rather than a wait above a spinning "Working".
+/// has shown nothing yet and says so as one with no items does. The line
+/// closing the transcript, `closing`, already says a running child is at
+/// work: one fact, said once, rather than a wait above a spinning "Working".
+/// One that ended without its record, such as an older agent of a large
+/// team or one whose file is gone, says so, however it ended: that it failed
+/// tells nothing of what it did.
 fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static str> {
     let shown = agent
         .items
         .iter()
         .any(|item| !reasoning::contentless(&item.content));
-    let failure = agent.status == chat::ToolStatus::Failed && !agent.detail.trim().is_empty();
-    if shown || failure {
+    if shown {
         return None;
     }
     match (agent.is_running(), closing) {
         (true, true) => None,
         (true, false) => Some("Nothing from this subagent yet."),
-        (false, _) => Some("No recent subagent activity is available here."),
+        // Its provider has more of it than was read.
+        (false, _) if agent.unloaded().is_some() => {
+            Some("No recent subagent activity is available here.")
+        }
+        (false, _) => Some("No record of this subagent's work can be read here."),
     }
 }
 
@@ -4383,7 +4883,7 @@ fn earlier_history_view(target: Target, loading: bool, blocked: bool) -> Element
 }
 
 /// What a reader has typed or picked so far, keyed by request and field.
-pub(super) type Answers = HashMap<(String, String), Vec<String>>;
+pub(super) type Answers = HashMap<(String, String), FieldValue>;
 
 /// One thing a question asks for: its own prompt, the answers the
 /// provider offered for it, and a box for an answer of the reader's own
@@ -4407,7 +4907,7 @@ fn field_view<'a>(
     with_keys: bool,
 ) -> Element<'a, Message> {
     let field = &request.fields[index];
-    let values = answers.get(&(request.id.clone(), field.id.clone()));
+    let answer = answers.get(&(request.id.clone(), field.id.clone()));
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if !field.label.is_empty() {
         rows.push(
@@ -4433,8 +4933,9 @@ fn field_view<'a>(
                 .into(),
         );
     }
+    let mut offers: Vec<Element<'a, Message>> = Vec::with_capacity(field.choices.len());
     for (offered, choice) in field.choices.iter().enumerate() {
-        let selected = values.is_some_and(|values| values.contains(&choice.id));
+        let selected = answer.is_some_and(|answer| answer.chosen.contains(&choice.id));
         let mut label: Vec<Element<'a, Message>> = vec![
             design::body(choice.label.as_str())
                 .width(Length::Fill)
@@ -4452,18 +4953,10 @@ fn field_view<'a>(
         }
         let mut control = widget::button::custom(
             widget::row::with_children(vec![
-                // The mark keeps its column whether or not this row
-                // carries it, so a list of answers reads as a list
-                // rather than stepping in and out at its left edge.
-                if selected {
-                    widget::icon(Icon::Check.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into()
-                } else {
-                    iced::widget::Space::new()
-                        .width(f32::from(design::COMPACT_ICON_SIZE))
-                        .into()
-                },
+                // A mark on every answer, chosen or not: it says that the
+                // row is an answer, and by its shape whether one or
+                // several can be chosen.
+                crate::ui_controls::option_mark(selected, field.multiple),
                 widget::column::with_children(label)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)
@@ -4491,29 +4984,44 @@ fn field_view<'a>(
         if with_keys {
             control = control.id(question_choice_id(target, request, index, offered));
         }
-        rows.push(if field.multiple {
+        offers.push(if field.multiple {
             crate::interaction::pressed(control, selected)
         } else {
             crate::interaction::radio(control, selected)
         });
     }
-    // A field that takes one of its answers and nothing else gets no box to
-    // type in: it would only collect an answer the agent refuses.
-    if !field.choices_only || field.choices.is_empty() {
-        let typed = values
-            .and_then(|values| {
-                values
-                    .iter()
-                    .find(|value| !field.choices.iter().any(|choice| &choice.id == *value))
-            })
-            .map(String::as_str)
-            .unwrap_or("");
+    if !offers.is_empty() {
+        // The question isn't a stop for Tab, so its answers say it.
+        let question = if field.description.is_empty() {
+            field.label.as_str()
+        } else {
+            field.description.as_str()
+        };
+        let offers = widget::column::with_children(offers)
+            .spacing(step::GAP_S)
+            .width(Length::Fill);
+        rows.push(if question.is_empty() {
+            offers.into()
+        } else {
+            crate::ui_controls::named_group(
+                offers,
+                question,
+                if field.multiple {
+                    crate::ui_controls::Answers::Several
+                } else {
+                    crate::ui_controls::Answers::One
+                },
+            )
+        });
+    }
+    if field_value::takes_typed(field) {
+        let typed = answer.map_or("", |answer| answer.typed.as_str());
         let request_id = request.id.clone();
         let field_id = field.id.clone();
         // Claude uses the whole question as the field ID and the label as a
         // short heading. Name its answer box after the question.
         let claude_prompt =
-            request.description == chat::CLAUDE_QUESTION_WAITING && field.description == field.id;
+            chat::is_claude_question_waiting(&request.description) && field.description == field.id;
         let name = if field.label.is_empty() || claude_prompt {
             field.description.as_str()
         } else {
@@ -4542,18 +5050,22 @@ fn field_view<'a>(
                     value,
                 ))
             }))
-            // Enter submits an available question form; permissions and
-            // consent require an explicit choice.
-            .on_submit_maybe(submit_answer(request).filter(|_| available).map(|choice| {
-                let answer = action(Action::Answer(Box::new(AnswerSubmission {
-                    target,
-                    host: context.host.clone(),
-                    session: context.session,
-                    request: Arc::new(request.clone()),
-                    action: choice.id.clone(),
-                })));
-                move |_: String| answer.clone()
-            }))
+            // Enter submits an available question form once required answers
+            // are filled; permissions and consent require an explicit choice.
+            .on_submit_maybe(
+                submit_answer(request)
+                    .filter(|_| available && question_submittable(request, answers))
+                    .map(|choice| {
+                        let answer = action(Action::Answer(Box::new(AnswerSubmission {
+                            target,
+                            host: context.host.clone(),
+                            session: context.session,
+                            request: Arc::new(request.clone()),
+                            action: choice.id.clone(),
+                        })));
+                        move |_: String| answer.clone()
+                    }),
+            )
             .into(),
         );
     }
@@ -4568,12 +5080,12 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
         return reason;
     }
     if mode.disabled_reason.is_some() {
-        "Enable faster responses for subsequent turns. This can use more allowance or cost more."
+        "Enable faster responses for subsequent turns. This can use more of your usage limit or cost more."
             .into()
     } else if mode.state == crate::chat::FastModeState::Cooldown {
         "Fast mode is temporarily cooling down. The agent will resume it when available; click to turn it off.".into()
     } else {
-        "Use the agent's faster mode for subsequent turns. It can use more allowance or cost more."
+        "Use the agent's faster mode for subsequent turns. It can use more of your usage limit or cost more."
             .into()
     }
 }
@@ -4690,7 +5202,10 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
         "{amount} est.{}",
         if estimate.partial { " · observed" } else { "" }
     );
-    let mut tooltip = "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked 2026-10-12. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.".to_owned();
+    let mut tooltip = format!(
+        "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked {}. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.",
+        crate::chat::pricing::RATES_CHECKED
+    );
     if estimate.partial {
         tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
     }
@@ -4803,7 +5318,11 @@ fn question_choice_id(
 }
 
 /// The box for an answer of the reader's own to a question's `field`.
-fn question_text_id(target: Target, request: &chat::Request, field: usize) -> widget::Id {
+pub(super) fn question_text_id(
+    target: Target,
+    request: &chat::Request,
+    field: usize,
+) -> widget::Id {
     widget::Id::new(format!("chat.{}.{}.{field}", target.card, request.id))
 }
 
@@ -4819,11 +5338,11 @@ pub(super) fn question_start_id(
         .iter()
         .enumerate()
         .find(|(_, field)| field.id != chat::DENIAL_NOTE)?;
-    let chosen = answers.get(&(request.id.clone(), field.id.clone()));
+    let answer = answers.get(&(request.id.clone(), field.id.clone()));
     let choice = field
         .choices
         .iter()
-        .position(|choice| chosen.is_some_and(|chosen| chosen.contains(&choice.id)))
+        .position(|choice| answer.is_some_and(|answer| answer.chosen.contains(&choice.id)))
         .or_else(|| (!field.choices.is_empty()).then_some(0));
     Some(match choice {
         Some(choice) => question_choice_id(target, request, index, choice),
