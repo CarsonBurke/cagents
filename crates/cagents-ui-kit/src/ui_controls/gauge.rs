@@ -1323,9 +1323,9 @@ mod tests {
 
         let bar_width = 64.0;
         let bar_height = crate::design::BUDGET_BAR_HEIGHT;
-        let bar_extent = Rectangle::with_size(Size::new(bar_width, bar_height));
+        let bar_extent = Rectangle::with_size(Size::new(bar_width, bar_height * 2.0));
         let bar_node = layout::Node::new(Size::new(bar_width, bar_height));
-        let bar_dims = Size::new(bar_width as u32, bar_height as u32);
+        let bar_dims = Size::new(bar_width as u32, (bar_height * 2.0) as u32);
 
         let ring: Element<'_, ()> = budget_radial(0.12);
         let ring_tree = Tree::new(ring.as_widget());
@@ -1393,12 +1393,13 @@ mod tests {
                     &bar_extent,
                 );
                 let bar_pixels = renderer.screenshot(bar_dims, 1.0, ground);
+                let bar_ground = pixel_at(&bar_pixels, bar_dims.width as usize, 48, 6);
                 let bar_track = pixel_at(&bar_pixels, bar_dims.width as usize, 48, 2);
-                let bar_ratio = crate::design::contrast(bar_track, ground);
+                let bar_ratio = crate::design::contrast(bar_track, bar_ground);
                 assert!(
                     bar_ratio >= 1.3,
                     "{theme_name} ({state}): bar empty track vanished into fill \
-                     ({bar_track:?} on {ground:?}, contrast {bar_ratio:.3})"
+                     ({bar_track:?} on {bar_ground:?}, contrast {bar_ratio:.3})"
                 );
             }
         }

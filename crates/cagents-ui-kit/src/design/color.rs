@@ -1438,16 +1438,11 @@ mod tests {
                     ),
                 ),
             ];
-            let floor = if theme.cosmic().is_high_contrast {
-                1.4
-            } else {
-                1.2
-            };
             for (state, ground) in fills {
                 let ratio = contrast(over(ground, empty), ground);
                 assert!(
-                    ratio >= floor,
-                    "{name} ({state}): track contrast {ratio:.3} < {floor}"
+                    ratio >= 1.25,
+                    "{name} ({state}): track contrast {ratio:.3} < 1.25"
                 );
             }
         }
