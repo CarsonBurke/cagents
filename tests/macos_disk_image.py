@@ -66,6 +66,9 @@ static int _NSGetExecutablePath(char *path, uint32_t *size)
         printf '%s\n' 'Load command 0' '      cmd LC_BUILD_VERSION' '    minos 13.0'
         printf '%s\n' 'Load command 1' '      cmd LC_BUILD_VERSION' "    minos $FIXTURE_GHOSTTY_MINIMUM"
         ;;
+    "-arch arm64 -l "*)
+        printf '%s\n' 'Load command 0' '      cmd LC_BUILD_VERSION' "    minos ${FIXTURE_BINARY_MINIMUM:-13.0}"
+        ;;
     "-l "*) echo "sectname __info_plist" ;;
     *) exit 1 ;;
 esac''')
@@ -147,7 +150,7 @@ cp -R "$3" "$FIXTURE_IMAGE"
 esac''')
         cls.package_env = {"PATH": f"{tools}:{os.defpath}", "VERSION": VERSION, "CAGENTS_SKIP_STRIP": "1",
                            "HOME": str(root), "TMPDIR": str(root), "FIXTURE_IMAGE": str(cls.image),
-                           "SHERPA_ONNX_LIB_DIR": str(root)}
+                           "SHERPA_ONNX_LIB_DIR": str(root), "FIXTURE_BINARY_MINIMUM": "13.0"}
         result = cls.package(cls.dist, "--prebuilt", str(root / "bin"), "--dmg")
         if result.returncode:
             raise AssertionError(result.stdout + result.stderr)
@@ -800,6 +803,25 @@ touch "$4/.previous" "$HOME/installed"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Drag Cagents to Applications", result.stderr)
         self.assertFalse(self.launched.exists())
+
+    def test_packaged_binaries_must_not_exceed_macos_deployment_floor(self):
+        with tempfile.TemporaryDirectory(prefix="cagents-floor-", dir="/var/tmp") as tmp:
+            dist = Path(tmp) / "dist"
+            rejected = self.package(
+                dist,
+                "--prebuilt",
+                str(Path(self.package_env["TMPDIR"]) / "bin"),
+                FIXTURE_BINARY_MINIMUM="15.0",
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("requires macOS 15.0, package declares 13.0", rejected.stderr)
+            ok = self.package(
+                dist,
+                "--prebuilt",
+                str(Path(self.package_env["TMPDIR"]) / "bin"),
+                FIXTURE_BINARY_MINIMUM="13.0",
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
 
 if __name__ == "__main__":

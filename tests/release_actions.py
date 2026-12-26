@@ -1831,6 +1831,47 @@ class ReleaseActions(unittest.TestCase):
         self.assertEqual(ambiguous.returncode, 0, ambiguous.stderr)
         self.assertEqual(self.outputs(), {})
 
+    def test_prepared_bundle_and_qualified_commits_handle_racing_macos_twins(self):
+        sha = self.git("rev-parse", "HEAD")
+        uploaded_26 = self.prepared_job(sha, 42, platform="macos") | {
+            "name": "Qualify the Apple Silicon bundle (macos-26)",
+            "steps": [{"name": "Keep the verified Apple Silicon assets", "conclusion": "success"}],
+        }
+        yielded_15 = self.prepared_job(sha, 42, platform="macos") | {
+            "name": "Qualify the Apple Silicon bundle (macos-15)",
+            "steps": [
+                {"name": "Claim Apple Silicon job", "conclusion": "success"},
+                {"name": "Keep the verified Apple Silicon assets", "conclusion": "skipped"},
+            ],
+        }
+        linux_job = self.prepared_job(sha, 42, platform="linux")
+        self.write_prepared_runs(self.prepared_run(sha, 42, conclusion="failure"))
+        self.write_prepared_jobs(42, 1, linux_job, yielded_15, uploaded_26)
+        self.write_prepared_artifacts(
+            42,
+            self.prepared_artifact(sha, 42, 701, platform="linux"),
+            self.prepared_artifact(sha, 42, 702, platform="macos"),
+        )
+        found = self.find_bundle(sha, "macos")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertEqual(self.outputs(), {"run_id": "42", "artifact_id": "702"})
+        listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.splitlines(), [f"{sha}\ttrue"])
+
+        # A lone yielding twin (without uploading) must NOT count as qualified.
+        cancelled_26 = self.prepared_job(sha, 42, platform="macos", conclusion="cancelled") | {
+            "name": "Qualify the Apple Silicon bundle (macos-26)",
+            "steps": [],
+        }
+        self.write_prepared_jobs(42, 1, linux_job, yielded_15, cancelled_26)
+        found = self.find_bundle(sha, "macos")
+        self.assertEqual(found.returncode, 0, found.stderr)
+        self.assertEqual(self.outputs(), {})
+        listed = self.run_actions("qualified-commits", env={"GITHUB_REPOSITORY_ID": "94"})
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(listed.stdout.splitlines(), [f"{sha}\tfalse"])
+
     def write_linux_fixture(self, dist, sha, *, appimage=True, notes=None):
         shutil.copy2(ROOT / "scripts/release-metadata", self.repo / "scripts/release-metadata")
         dist.mkdir()

@@ -120,6 +120,7 @@ esac
 for command in cc codesign gzip install mktemp otool plutil shasum sort strip tar touch; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
+[ -x /usr/bin/python3 ] || fail 'required command not found: /usr/bin/python3'
 if [ "$DMG" -eq 1 ]; then
     command -v hdiutil >/dev/null 2>&1 || fail 'required command not found: hdiutil'
 fi
@@ -230,7 +231,6 @@ if [ -n "$PREBUILT" ]; then
     DICTATE_BINARY=$PREBUILT/cagents-dictate
 else
     command -v cargo >/dev/null 2>&1 || fail 'required command not found: cargo'
-    [ -x /usr/bin/python3 ] || fail 'required command not found: /usr/bin/python3'
     # As in package-linux.sh: build metadata names the archive and what the
     # binaries report, and a bare version takes the checkout's own.
     if [ "${VERSION#*+}" != "$VERSION" ]; then
@@ -459,6 +459,8 @@ if [ "$DMG" -eq 1 ]; then
     cc -O2 -Wall -Wextra -Werror -mmacosx-version-min="$MINIMUM_SYSTEM_VERSION" -DCAGENTS_DISK_IMAGE \
         -o "$DMG_APP/Contents/MacOS/Cagents" "$ROOT_DIR/packaging/macos/launcher.c" \
         || fail 'could not build the disk image launcher'
+    verify_deployment_floor "$DMG_APP/Contents/MacOS/Cagents" \
+        || fail 'disk image launcher exceeds macOS deployment floor'
     install -m 0644 "$ROOT_DIR/packaging/macos/first-launch" "$DMG_RESOURCES/first-launch"
     printf '%s\n' "$VERSION" > "$DMG_RESOURCES/release-version"
     install -m 0644 "$DIST_DIR/$ARCHIVE_NAME" "$DIST_DIR/$INSTALLER_NAME" \
