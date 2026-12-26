@@ -59,7 +59,12 @@ const LOOKING: Duration = Duration::from_secs(30);
 /// (initial press plus up to two automatic retries) before stopping until a
 /// person presses again.
 pub(super) const MAX_SWITCH_TRIES: u32 = 3;
-pub(super) const TOO_MANY_TRIES: &str = "It didn't finish taking over after 3 tries";
+
+pub(super) fn too_many_tries(version: &str) -> String {
+    format!(
+        "It couldn't finish switching. Run `cagents update {version}` to try again, or wait for a newer version."
+    )
+}
 
 const ISNT_STARTED: &str = "This version isn't the one that starts on this computer, so no other \
                             can follow it";
@@ -182,10 +187,10 @@ struct Network {
     seeded_returned: bool,
     /// The wish for which a version was last asked for.
     asked: Option<Wanted>,
-    /// The tree for which this daemon already recorded an automatic switch try,
-    /// so `put_off` retries in the same daemon (e.g. while an installer holds
-    /// the launch fence) do not consume extra tries.
-    counted_try: Option<String>,
+    /// The tree for which this daemon already recorded an automatic switch try.
+    /// Put-offs undo the persisted increment so a blocked update never exhausts
+    /// the cap, retrying the uncount if the install lock is momentarily busy.
+    counted_try: Option<CountedTry>,
     /// The version that is ready here, since when, and whether it is offered.
     ready: Option<(String, Instant, bool)>,
     /// Why this version couldn't be replaced when that was last tried.
@@ -283,6 +288,17 @@ impl Network {
             self.seeded_returned = news.updated.is_some();
         }
         let state = self.install.state();
+        let checked = has_checked_successfully(&state);
+        let skipped = match (
+            news.went_back
+                .as_ref()
+                .filter(|wb| later(&wb.version, self.running.version())),
+            skipped_version(&state, self.running.version()),
+        ) {
+            (Some(wb), Some(existing)) if later(&existing.version, &wb.version) => Some(existing),
+            (Some(wb), _) => Some(wb.clone()),
+            (None, existing) => existing,
+        };
         let mut wanted = state.wanted.map(|wanted| wanted.version);
         if returned {
             wanted = None;
@@ -305,7 +321,9 @@ impl Network {
             on_trial: proving && !returned,
             offer: None,
             preparing: self.handle.preparing(),
+            checked,
             back,
+            skipped,
             trouble: None,
         };
         host.services()
@@ -385,7 +403,14 @@ impl Network {
                 .filter(|before| before != self.running.version());
         }
 
-        let next = self.next();
+        if let Some(program) = line.take_put_off()
+            && let Some(tree) = self.tree(&program)
+        {
+            self.mark_uncount(&tree);
+        }
+        self.flush_uncount();
+
+        let mut next = self.next();
         if ready && !selected && settled && coming.is_none() && on_trial {
             let wants_later = self
                 .install
@@ -399,10 +424,11 @@ impl Network {
         }
         if ready && selected && settled && coming.is_none() {
             self.follow(next.as_deref(), now);
-            if let Some(exhausted) = self.go_on(host)
-                && news.went_back.is_none()
-            {
-                news.went_back = Some(exhausted);
+            if let Some(exhausted) = self.go_on(host) {
+                next = self.next();
+                if news.went_back.is_none() {
+                    news.went_back = Some(exhausted);
+                }
             }
         } else {
             self.refused = None;
@@ -414,7 +440,11 @@ impl Network {
             .map(|tree| tree.version().to_owned());
         let again = match startup {
             StartupState::Restoring { .. } => SHORT_TICK,
-            _ if self.refused.as_ref().is_some_and(|refused| refused.retry) => HELD_UP_TICK,
+            _ if self.refused.as_ref().is_some_and(|refused| refused.retry)
+                || matches!(self.counted_try, Some(CountedTry::Uncount(_))) =>
+            {
+                HELD_UP_TICK
+            }
             StartupState::Ready | StartupState::Retained { .. } => TICK,
         };
         let state = self.install.state();
@@ -435,6 +465,8 @@ impl Network {
         self.trouble_cell().clone_from(&trouble);
         self.tell_others(&state, next.as_deref(), now);
 
+        let checked = has_checked_successfully(&state);
+        let skipped = skipped_version(&state, self.running.version());
         let seen = Seen {
             running: self.running.version().to_owned(),
             wanted: state.wanted.map(|wanted| wanted.version),
@@ -442,12 +474,14 @@ impl Network {
             on_trial: proving && !returned,
             offer: self.offer(next.filter(|_| selected), now),
             preparing: self.handle.preparing(),
+            checked,
             back: self
                 .install
                 .before(&self.running)
                 .ok()
                 .flatten()
                 .map(|before| before.version().to_owned()),
+            skipped,
             trouble,
         };
         let computers = self.links.computers();
@@ -665,16 +699,71 @@ impl Network {
         }
     }
 
+    /// Marks the active counted try for `tree` to be undone (or clears it if it
+    /// did not increment `wanted.tries` on disk).
+    fn mark_uncount(&mut self, tree: &Tree) {
+        let Some(current) = self.counted_try.take() else {
+            return;
+        };
+        match current {
+            CountedTry::Active { name, incremented } if name == tree.name() => {
+                if incremented {
+                    self.counted_try = Some(CountedTry::Uncount(Box::new(tree.clone())));
+                }
+            }
+            other => self.counted_try = Some(other),
+        }
+    }
+
+    /// Completes any pending put-off uncount on disk. Keeps retrying on
+    /// `Error::Busy` so a concurrent installer lock never drops the uncount.
+    fn flush_uncount(&mut self) {
+        let Some(CountedTry::Uncount(tree)) = &self.counted_try else {
+            return;
+        };
+        let tree = tree.as_ref().clone();
+        match self
+            .install
+            .lock()
+            .and_then(|lock| self.install.uncount_try(&lock, &tree))
+        {
+            Ok(()) => self.counted_try = None,
+            Err(crate::install::Error::Busy) => {}
+            Err(error) => {
+                tracing::warn!(%error, version = tree.version(), "can't uncount a put-off switch try");
+                self.counted_try = None;
+            }
+        }
+    }
+
     /// Records one automatic switch attempt for `tree` on disk so that any
     /// unexpected loop across restarts stops after [`MAX_SWITCH_TRIES`].
     fn record_try(&mut self, host: &SharedHost, tree: &Tree) -> TryOutcome {
-        if self.counted_try.as_deref() == Some(tree.name())
-            || host
-                .services()
-                .supervisor()
-                .is_excused(&tree.program("cagentsd"))
+        match &self.counted_try {
+            Some(CountedTry::Active { name, .. }) if name == tree.name() => {
+                return TryOutcome::Allowed;
+            }
+            Some(CountedTry::Uncount(pending)) if pending.name() == tree.name() => {
+                // The prior put-off try is still counted on disk (install lock
+                // was busy when we tried to uncount); reuse it without counting
+                // a second try.
+                self.counted_try = Some(CountedTry::Active {
+                    name: tree.name().to_owned(),
+                    incremented: true,
+                });
+                return TryOutcome::Allowed;
+            }
+            _ => {}
+        }
+        if host
+            .services()
+            .supervisor()
+            .is_excused(&tree.program("cagentsd"))
         {
-            self.counted_try = Some(tree.name().to_owned());
+            self.counted_try = Some(CountedTry::Active {
+                name: tree.name().to_owned(),
+                incremented: false,
+            });
             return TryOutcome::Allowed;
         }
         let seen_tries = self
@@ -687,12 +776,16 @@ impl Network {
         let Some(seen_tries) = seen_tries else {
             return TryOutcome::Allowed;
         };
+        let reason = too_many_tries(tree.version());
         match self.install.lock().and_then(|lock| {
             self.install
-                .count_try(&lock, tree, MAX_SWITCH_TRIES, Some(TOO_MANY_TRIES))
+                .count_try(&lock, tree, MAX_SWITCH_TRIES, Some(&reason))
         }) {
             Ok(true) => {
-                self.counted_try = Some(tree.name().to_owned());
+                self.counted_try = Some(CountedTry::Active {
+                    name: tree.name().to_owned(),
+                    incremented: true,
+                });
                 TryOutcome::Allowed
             }
             Ok(false) => TryOutcome::Exhausted,
@@ -703,7 +796,10 @@ impl Network {
                     TryOutcome::Exhausted
                 } else if seen_tries == 0 {
                     // Nothing on disk stops a healthy first switch on a full disk.
-                    self.counted_try = Some(tree.name().to_owned());
+                    self.counted_try = Some(CountedTry::Active {
+                        name: tree.name().to_owned(),
+                        incremented: false,
+                    });
                     TryOutcome::Allowed
                 } else {
                     TryOutcome::Busy
@@ -729,42 +825,59 @@ impl Network {
                 }
                 None
             }
-            Ok(Own::Update(tree)) => match self.record_try(host, &tree) {
-                TryOutcome::Allowed => match any_version::update(host, Some(tree.root())) {
-                    Ok(()) => {
-                        tracing::info!(version = tree.version(), "another version takes over");
-                        // It may fail for the same reason as the last time.
-                        self.unfit = None;
-                        None
+            Ok(Own::Update(tree)) => {
+                // Check synchronous blockers (installer holding the launch
+                // fence, startup/shutdown, incompatible windows) before
+                // counting a try so a put-off update never spends a try.
+                if let Err(refused) = any_version::can_update(host, Some(tree.root())) {
+                    if self.refused.as_ref() != Some(&refused) {
+                        tracing::info!(why = refused.why, "another version can't take over yet");
                     }
-                    Err(refused) => {
-                        if self.refused.as_ref() != Some(&refused) {
-                            tracing::info!(
-                                why = refused.why,
-                                "another version can't take over yet"
+                    Some(refused)
+                } else {
+                    match self.record_try(host, &tree) {
+                        TryOutcome::Allowed => match any_version::update(host, Some(tree.root())) {
+                            Ok(()) => {
+                                tracing::info!(
+                                    version = tree.version(),
+                                    "another version takes over"
+                                );
+                                // It may fail for the same reason as the last time.
+                                self.unfit = None;
+                                None
+                            }
+                            Err(refused) => {
+                                self.mark_uncount(&tree);
+                                self.flush_uncount();
+                                if self.refused.as_ref() != Some(&refused) {
+                                    tracing::info!(
+                                        why = refused.why,
+                                        "another version can't take over yet"
+                                    );
+                                }
+                                Some(refused)
+                            }
+                        },
+                        TryOutcome::Busy => Some(Refused {
+                            why: "another update operation is busy".into(),
+                            retry: true,
+                            reason: None,
+                        }),
+                        TryOutcome::Exhausted => {
+                            tracing::warn!(
+                                version = tree.version(),
+                                "stopping automatic retries after too many tries"
                             );
+                            self.counted_try = None;
+                            self.refused = None;
+                            return Some(WentBack {
+                                version: tree.version().to_owned(),
+                                reason: too_many_tries(tree.version()),
+                            });
                         }
-                        Some(refused)
                     }
-                },
-                TryOutcome::Busy => Some(Refused {
-                    why: "another update operation is busy".into(),
-                    retry: true,
-                    reason: None,
-                }),
-                TryOutcome::Exhausted => {
-                    tracing::warn!(
-                        version = tree.version(),
-                        "stopping automatic retries after too many tries"
-                    );
-                    self.counted_try = None;
-                    self.refused = None;
-                    return Some(WentBack {
-                        version: tree.version().to_owned(),
-                        reason: TOO_MANY_TRIES.into(),
-                    });
                 }
-            },
+            }
             Err(error) => {
                 tracing::warn!(%error, "can't tell what is wanted here");
                 None
@@ -859,6 +972,41 @@ enum TryOutcome {
     Exhausted,
 }
 
+enum CountedTry {
+    Active { name: String, incremented: bool },
+    Uncount(Box<Tree>),
+}
+
+/// Whether this installation has ever completed an update check without an
+/// error (including a previous successful check preserved across a later
+/// offline attempt).
+fn has_checked_successfully(state: &State) -> bool {
+    state
+        .checked
+        .as_ref()
+        .is_some_and(|checked| checked.error.is_none() || checked.version.is_some())
+}
+
+/// The newest later version refused permanently here, if any.
+fn skipped_version(state: &State, running: &str) -> Option<WentBack> {
+    let mut best: Option<&crate::install::Failed> = None;
+    for failed in &state.failed {
+        if failed.retry.is_some() || !later(&failed.version, running) {
+            continue;
+        }
+        let newer = best.is_none_or(|current| {
+            later(&failed.version, &current.version)
+                || (failed.version == current.version && failed.at >= current.at)
+        });
+        if newer {
+            best = Some(failed);
+        }
+    }
+    best.map(|failed| WentBack {
+        version: failed.version.clone(),
+        reason: sentence(&failed.reason),
+    })
+}
 /// How it is with this computer.
 struct Seen {
     running: String,
@@ -870,7 +1018,11 @@ struct Seen {
     on_trial: bool,
     offer: Option<String>,
     preparing: Option<Preparing>,
+    /// Whether this installation has ever checked for updates successfully.
+    checked: bool,
     back: Option<String>,
+    /// The newest later version skipped permanently here, if any.
+    skipped: Option<WentBack>,
     trouble: Option<String>,
 }
 
@@ -885,6 +1037,14 @@ impl Seen {
         // waits for it needs to know.
         let trouble = why.or(offline.filter(|_| wanted.is_some()));
         here.trouble = self.trouble.or(trouble);
+        here.checking = self
+            .preparing
+            .as_ref()
+            .is_some_and(|it| it.state == Preparing::LOOKING && it.version.is_none() && goes_on);
+        here.offline = self
+            .preparing
+            .as_ref()
+            .is_some_and(|it| it.state == Preparing::OFFLINE && !self.checked && wanted.is_none());
         here.updating = self
             .coming
             .or_else(|| wanted.filter(|_| here.trouble.is_none()))
@@ -913,6 +1073,14 @@ impl Seen {
         if news.went_back.is_some() {
             here.went_back = news.went_back;
         }
+        here.skipped = self.skipped.filter(|it| {
+            later(&it.version, &self.running)
+                && here.updating.is_none()
+                && !status
+                    .offer
+                    .as_ref()
+                    .is_some_and(|other| later(&other.version, &it.version))
+        });
         here.running = self.running;
     }
 }
