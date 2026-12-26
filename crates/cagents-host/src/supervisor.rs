@@ -456,11 +456,31 @@ fn end_with_parent(told: bool) -> io::Result<()> {
 struct Channel(UnixStream);
 
 impl Channel {
+    /// Confirms that an inherited descriptor is a connected Unix stream
+    /// channel, even if the peer already exited after writing its initial
+    /// frame and kept descriptors into the socket buffer.
+    fn verify_connected(channel: &UnixStream) -> io::Result<()> {
+        match channel.peer_addr() {
+            Ok(_) => Ok(()),
+            // Darwin returns EINVAL from getpeername once the peer closes its
+            // end of a socketpair (SS_CANTRCVMORE | SS_CANTSENDMORE), and
+            // ENOTCONN if disconnected before this process starts. LOCAL_PEERCRED
+            // stays readable only on a Unix stream socket that was connected.
+            #[cfg(target_os = "macos")]
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTCONN)) => {
+                channel.local_addr()?;
+                crate::pinned_process::peer_uid(channel)?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Takes the channel this process was started with, and leaves nothing on
     /// standard input.
     fn from_stdin() -> io::Result<Self> {
         let channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-        channel.peer_addr()?;
+        Self::verify_connected(&channel)?;
         let null = File::open("/dev/null")?;
         // SAFETY: standard input is this process's own, and the copy above is
         // the one that is used.
@@ -976,16 +996,22 @@ impl Service {
     }
 
     fn parent(channel: Channel) -> io::Result<Self> {
-        let pid = peer_credentials(&channel.0)?.pid;
-        let process = match PinnedProcess::socket_peer(&channel.0, pid) {
-            Ok(process) => Some(process),
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    // Which one says that it was reaped depends on the kernel.
-                    || matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) =>
-            {
-                None
-            }
+        let process = match peer_credentials(&channel.0) {
+            Ok(peer) => match PinnedProcess::socket_peer(&channel.0, peer.pid) {
+                Ok(process) => Some(process),
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        // Which one says that it was reaped depends on the kernel.
+                        || matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+            // Darwin stops answering LOCAL_PEERPID once the peer has closed its
+            // end of the socketpair, even while its initial frame still waits.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => None,
             Err(error) => return Err(error),
         };
         Ok(Self {
@@ -3509,5 +3535,23 @@ mod tests {
             ended_before_ready(Some(newer)),
             format!("it ended before it was ready: {NEEDS_NEWER}")
         );
+    }
+
+    #[test]
+    fn inherited_channel_accepts_a_peer_that_already_closed() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        Channel::verify_connected(&ours).unwrap();
+        let service = Service::parent(Channel(ours)).unwrap();
+        assert!(service.channel.is_some());
+
+        let directory = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(directory.path().join("unconnected.sock")).unwrap();
+        let as_stream = UnixStream::from(OwnedFd::from(listener));
+        assert!(Channel::verify_connected(&as_stream).is_err());
+
+        let file = File::open("/dev/null").unwrap();
+        let as_stream = UnixStream::from(OwnedFd::from(file));
+        assert!(Channel::verify_connected(&as_stream).is_err());
     }
 }
