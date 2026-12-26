@@ -1141,6 +1141,10 @@ signal.pause()
         cef_dir.mkdir(mode=0o700)
         cef_link = self.directory / "cef-link"
         cef_link.symlink_to(cef_dir)
+        target_dir = self.directory / "warm-target"
+        target_dir.mkdir(mode=0o700)
+        target_link = self.directory / "target-link"
+        target_link.symlink_to(target_dir)
 
         invalid = [
             (["--ref", "HEAD", "--output", str(self.directory / "o1"), "--build-shard", "bogus"], {},
@@ -1183,6 +1187,10 @@ signal.pause()
              {"CAGENTS_RELEASE_CEF_CACHE_DIR": f"{cef_link}/"}, "must not be a symlink"),
             (["--ref", "HEAD", "--output", str(self.directory / "o15"), "--build-shard", "editor"],
              {"CAGENTS_RELEASE_CEF_CACHE_DIR": str(ghostty_open)}, "mode 0700"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o16"), "--build-shard", "core"],
+             {"CAGENTS_RELEASE_TARGET_DIR": f"{target_link}/"}, "must not be a symlink"),
+            (["--ref", "HEAD", "--output", str(self.directory / "o17"), "--build-shard", "core"],
+             {"CAGENTS_RELEASE_TARGET_DIR": str(ghostty_open)}, "mode 0700"),
         ]
         for args, extra, expected in invalid:
             with self.subTest(args=args, extra=extra):
@@ -1236,6 +1244,46 @@ signal.pause()
                           for i, arg in enumerate(assemble_args) if arg in ("--bind", "--ro-bind")]
         self.assertIn(("--ro-bind", str(shards_dir.resolve()), "/shards"), assemble_binds)
         self.assertIn(("--bind", str(cache / "cef"), "/cef"), assemble_binds)
+
+        # CAGENTS_RELEASE_SOURCE_TIMES refuses symlinks and applies dated mtimes to $CACHE/source.
+        times_file = self.directory / "warm.json"
+        target_mtime = 1_700_000_000_123_456_789
+        times_file.write_text(json.dumps({"format": 1, "files": {"Cargo.toml": ["id", target_mtime]}}))
+        times_link = self.directory / "warm-link.json"
+        times_link.symlink_to(times_file)
+        bad_times = self.invoke(
+            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "bad-times-out"),
+                    "--build-shard", "core"],
+            CAGENTS_RELEASE_SOURCE_TIMES=str(times_link),
+        )
+        self.assertNotEqual(bad_times.returncode, 0)
+        self.assertIn("invalid CAGENTS_RELEASE_SOURCE_TIMES", bad_times.stderr)
+        dated = self.invoke(
+            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "dated-out"),
+                    "--build-shard", "core"],
+            CAGENTS_RELEASE_SOURCE_TIMES=str(times_file),
+            CAGENTS_RELEASE_TARGET_DIR=str(target_dir),
+        )
+        self.assertEqual(dated.returncode, 17, dated.stderr)
+        self.assertEqual((cache / "source/Cargo.toml").stat().st_mtime_ns, target_mtime)
+        dated_binds = [(self.recorded()[-1][i], self.recorded()[-1][i + 1], self.recorded()[-1][i + 2])
+                       for i, arg in enumerate(self.recorded()[-1]) if arg in ("--bind", "--ro-bind")]
+        self.assertIn(("--bind", str(target_dir.resolve()), "/target"), dated_binds)
+
+        # Failed dating discards any warm target artifacts so Cargo rebuilds cleanly.
+        (target_dir / "stale-artifact").write_text("old")
+        corrupt_times = self.directory / "corrupt-warm.json"
+        corrupt_times.write_text("{not valid json")
+        discarded = self.invoke(
+            BUILD, ["--ref", "HEAD", "--output", str(self.directory / "discarded-out"),
+                    "--build-shard", "core"],
+            CAGENTS_RELEASE_SOURCE_TIMES=str(corrupt_times),
+            CAGENTS_RELEASE_TARGET_DIR=str(target_dir),
+        )
+        self.assertEqual(discarded.returncode, 17, discarded.stderr)
+        self.assertIn("discarding warm target", discarded.stderr)
+        self.assertFalse((target_dir / "stale-artifact").exists())
+        self.assertEqual(target_dir.stat().st_mode & 0o777, 0o700)
 
     def test_preparation_respects_existing_cache_lock_before_fetching(self):
         cache = self.directory / "locked-cache"
