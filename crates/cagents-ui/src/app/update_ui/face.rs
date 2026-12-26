@@ -43,6 +43,9 @@ pub(super) struct Face {
     /// Last rendered `(news, exceptions)` for the active updated notice, so
     /// identical status updates do not re-record it.
     last_updated_notice: Option<(String, Vec<String>)>,
+    /// Whether a manual "Check again" request to the local background service
+    /// is currently in flight, preventing duplicate concurrent IPC calls.
+    asking_check: bool,
     news: Option<async_channel::Receiver<Status>>,
 }
 
@@ -466,13 +469,91 @@ impl Cagents {
         self.settings.check_for_updates && !self.service_updates()
     }
 
+    /// Whether a background-service check or switch is already in flight, so
+    /// manual check actions should be ignored.
+    pub(super) fn face_check_in_flight(&self) -> bool {
+        self.update_ui.face.asking_check
+            || matches!(
+                self.update_ui.face.button(),
+                Some(Button::Updating { .. } | Button::GoingBack { .. })
+            )
+            || self
+                .update_ui
+                .face
+                .status
+                .as_ref()
+                .is_some_and(|status| status.here.checking)
+    }
+
+    /// Whether About offers "Check again" to wake the local background service.
+    pub(super) fn can_retry_service_check(&self) -> bool {
+        let Some(status) = self.update_ui.face.status.as_ref() else {
+            return false;
+        };
+        self.update_ui.face.button().is_none()
+            && status.here.preparing.is_none()
+            && !status.here.checking
+            && !self.update_ui.face.asking_check
+            && (status.here.trouble.is_some() || status.here.offline)
+    }
+
+    /// Asks the local background service to check for updates now.
+    pub(super) fn ask_service_to_check(&mut self) -> Task<Message> {
+        if self.update_ui.face.asking_check {
+            return Task::none();
+        }
+        self.update_ui.face.asking_check = true;
+        cosmic::task::future(async {
+            let result = tokio::task::spawn_blocking(|| {
+                let socket = crate::terminal_ipc::local_daemon_socket_path()
+                    .map_err(|error| error.to_string())?;
+                let answer = crate::terminal_ipc::any_version::ask(
+                    &socket,
+                    &crate::terminal_ipc::any_version::Ask::new(
+                        crate::terminal_ipc::any_version::PREPARE,
+                    ),
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .map_err(|error| error.to_string())?;
+                match answer {
+                    crate::terminal_ipc::any_version::Answer {
+                        prepare: Some(accepted),
+                        ..
+                    } if accepted.accepted => Ok(()),
+                    crate::terminal_ipc::any_version::Answer {
+                        refused: Some(refused),
+                        ..
+                    } => Err(refused.why),
+                    _ => Err("The background service is an older version.".to_owned()),
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::UpdateUi(Action::ServiceCheckAsked(result))
+        })
+    }
+
+    pub(super) fn service_check_answered(&mut self, result: Result<(), String>) {
+        self.update_ui.face.asking_check = false;
+        if let Err(error) = result {
+            self.status = Some(TransientNotice::failure(
+                Raised::Asked,
+                "Couldn't check for updates. Try again.",
+                error,
+            ));
+        }
+    }
+
     /// Where updates stand, for About, once the service has something to say.
     /// `looked` and `check` are what this window found when it was asked to
     /// look, and the button that asks it.
     pub(super) fn face_summary(
         &self,
         looked: &str,
+        looked_failed: bool,
         check: Option<&'static str>,
+        can_check_by_hand: bool,
     ) -> Option<UpdateFace> {
         let status = self.update_ui.face.status.as_ref()?;
         let button = self.update_ui.face.button();
@@ -480,11 +561,16 @@ impl Cagents {
         if !(serves || status.speaks() || button.is_some()) {
             return None;
         }
+        let asking =
+            self.update_ui.face.asking_check && button.is_none() && status.here.preparing.is_none();
         // The service doesn't look by itself then, so the person does it here.
         let by_hand = serves
             && !self.settings.check_for_updates
             && button.is_none()
             && status.here.preparing.is_none()
+            && !status.here.checking
+            && !status.here.offline
+            && !asking
             && status.here.trouble.is_none();
         let found = match &self.update_ui.result {
             Some(UpdateState::Available { release }) if by_hand => Some(release),
@@ -493,12 +579,36 @@ impl Cagents {
         // A window can stay open while the service goes on to what it found.
         let runs = found.is_some_and(|it| !precedes(&status.here.running, &it.version));
         let found = found.filter(|_| !runs);
+        let manual_result = self.update_ui.checking
+            || self.update_ui.check_error.is_some()
+            || self.update_ui.result.is_some();
+        let use_looked = by_hand
+            && !runs
+            && (manual_result
+                || (status.here.went_back.is_none() && status.here.skipped.is_none()));
+        let stands = match &button {
+            Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
+            None if asking => "Checking for updates…".to_owned(),
+            None if use_looked => looked.to_owned(),
+            Some(Button::Update { .. }) | None => status.stands(),
+        };
+        let trouble = match &button {
+            Some(_) => false,
+            None if asking => false,
+            None if use_looked => looked_failed,
+            None => status.has_trouble(),
+        };
+        let (check, can_check) = if self.can_retry_service_check() {
+            (Some("Check again"), true)
+        } else {
+            (
+                check.filter(|_| by_hand && found.is_none()),
+                can_check_by_hand,
+            )
+        };
         Some(UpdateFace {
-            stands: match &button {
-                Some(going @ (Button::Updating { .. } | Button::GoingBack { .. })) => going.label(),
-                None if by_hand && !runs => looked.to_owned(),
-                Some(Button::Update { .. }) | None => status.stands(),
-            },
+            stands,
+            trouble,
             back: match &button {
                 Some(Button::Updating { .. } | Button::GoingBack { .. }) => None,
                 Some(Button::Update { .. }) | None => status.here.back.clone(),
@@ -507,7 +617,8 @@ impl Cagents {
                 Some(Button::Update { version }) => Some(version),
                 _ => found.map(|release| release.version.clone()),
             },
-            check: check.filter(|_| by_hand && found.is_none()),
+            check,
+            can_check,
             notes: match found {
                 Some(release) => Some(release.url.clone()),
                 None => status.offer.as_ref().and_then(|offer| offer.notes.clone()),

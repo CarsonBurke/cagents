@@ -53,12 +53,23 @@ impl Question {
     }
 }
 
+/// Shown on About when the service has never completed an update check
+/// successfully and cannot reach the release server right now.
+pub const OFFLINE_SINCE_START: &str =
+    "Offline — couldn't check for updates. Checks automatically once you're back online.";
+
 /// This computer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Here {
     /// The version of the service that answers.
     pub running: String,
+    /// Whether this computer is checking for a newer version right now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub checking: bool,
+    /// Whether this computer is offline and has never completed a check yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub offline: bool,
     /// The version being fetched or tried out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preparing: Option<String>,
@@ -75,6 +86,11 @@ pub struct Here {
     /// The version that didn't work here, until there is another one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub went_back: Option<WentBack>,
+    /// The newest later version skipped permanently here, kept for About even
+    /// after `went_back` has been dismissed, until a newer version is offered
+    /// or installed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<WentBack>,
     /// Why this computer can't get a new version, in one sentence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trouble: Option<String>,
@@ -206,15 +222,21 @@ impl Status {
     pub fn speaks(&self) -> bool {
         let Here {
             running: _,
+            checking,
+            offline,
             preparing,
             updating,
             updated,
             back,
             went_back,
+            skipped,
             trouble,
         } = &self.here;
         self.offer.is_some()
+            || *checking
+            || *offline
             || went_back.is_some()
+            || skipped.is_some()
             || [preparing, updating, updated, back, trouble]
                 .iter()
                 .any(|it| it.is_some())
@@ -316,6 +338,15 @@ impl Status {
             .collect()
     }
 
+    /// The skipped newer version to surface on About, if any.
+    fn skipped_version(&self) -> Option<&WentBack> {
+        let here = &self.here;
+        here.skipped.as_ref().or_else(|| {
+            here.went_back
+                .as_ref()
+                .filter(|wb| precedes(&here.running, &wb.version))
+        })
+    }
     /// Where updates stand, for the page about this version.
     pub fn stands(&self) -> String {
         let here = &self.here;
@@ -328,9 +359,34 @@ impl Status {
             trouble.clone()
         } else if let Some(version) = &here.preparing {
             format!("Getting {version} ready")
+        } else if here.checking {
+            "Checking for updates…".to_owned()
+        } else if here.offline {
+            OFFLINE_SINCE_START.to_owned()
+        } else if let Some(skipped) = self.skipped_version() {
+            let reason = skipped.reason.trim().trim_end_matches('.');
+            if reason.is_empty() {
+                format!("Skipped {}. Waiting for a newer version.", skipped.version)
+            } else {
+                format!(
+                    "Skipped {} — {reason}. Waiting for a newer version.",
+                    skipped.version
+                )
+            }
         } else {
             "Up to date".to_owned()
         }
+    }
+
+    /// Whether [`Self::stands`] reports trouble or a skipped version.
+    /// Routine offline-since-start is calm rather than destructive.
+    pub fn has_trouble(&self) -> bool {
+        self.button().is_none()
+            && (self.here.trouble.is_some()
+                || (self.here.preparing.is_none()
+                    && !self.here.checking
+                    && !self.here.offline
+                    && self.skipped_version().is_some()))
     }
 }
 
@@ -550,6 +606,118 @@ mod tests {
         .unwrap();
         assert_eq!(status.here.running, "0.2.21");
         assert_eq!(status.stands(), "Up to date");
+        assert!(!status.has_trouble());
         assert!(status.exceptions().is_empty());
+    }
+
+    #[test]
+    fn stands_reports_skipped_version_instead_of_up_to_date() {
+        let mut status = running("0.2.20");
+        status.here.went_back = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: "It ended while opening a chat.".into(),
+        });
+        status.here.skipped = status.here.went_back.clone();
+        assert_eq!(
+            status.stands(),
+            "Skipped 0.2.21 — It ended while opening a chat. Waiting for a newer version."
+        );
+        assert!(status.has_trouble());
+
+        // Dismissing the one-shot went_back notice leaves About truthful via skipped.
+        assert!(status.seen("0.2.21"));
+        assert_eq!(status.here.went_back, None);
+        assert!(status.speaks());
+        assert_eq!(
+            status.stands(),
+            "Skipped 0.2.21 — It ended while opening a chat. Waiting for a newer version."
+        );
+        assert!(status.has_trouble());
+
+        // Without a reason, the sentence still reads cleanly.
+        status.here.skipped = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: String::new(),
+        });
+        assert_eq!(
+            status.stands(),
+            "Skipped 0.2.21. Waiting for a newer version."
+        );
+
+        // Once a newer version is preparing or offered, it takes precedence.
+        status.here.preparing = Some("0.2.22".into());
+        assert_eq!(status.stands(), "Getting 0.2.22 ready");
+        assert!(!status.has_trouble());
+
+        status.here.preparing = None;
+        status.offer = Some(Offer {
+            version: "0.2.22".into(),
+            notes: None,
+        });
+        assert_eq!(status.stands(), "0.2.22 is ready");
+        assert!(!status.has_trouble());
+    }
+
+    #[test]
+    fn skipped_is_omitted_when_none_and_round_trips_when_present() {
+        let plain = running("0.2.20");
+        let encoded = serde_json::to_string(&plain).unwrap();
+        assert!(!encoded.contains("skipped"), "{encoded}");
+        assert!(!encoded.contains("checking"), "{encoded}");
+        assert!(!encoded.contains("offline"), "{encoded}");
+
+        let mut with_skipped = running("0.2.20");
+        with_skipped.here.skipped = Some(WentBack {
+            version: "0.2.21".into(),
+            reason: "It didn't start".into(),
+        });
+        let encoded = serde_json::to_string(&with_skipped).unwrap();
+        let decoded: Status = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, with_skipped);
+    }
+
+    #[test]
+    fn checking_and_offline_are_truthful_and_non_destructive() {
+        let mut status = running("0.2.20");
+        status.here.checking = true;
+        assert!(status.speaks());
+        assert_eq!(status.stands(), "Checking for updates…");
+        assert!(!status.has_trouble());
+
+        let encoded = serde_json::to_string(&status).unwrap();
+        let decoded: Status = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, status);
+
+        status.here.checking = false;
+        status.here.offline = true;
+        assert!(status.speaks());
+        assert_eq!(status.stands(), OFFLINE_SINCE_START);
+        assert!(!status.has_trouble());
+
+        let encoded = serde_json::to_string(&status).unwrap();
+        let decoded: Status = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, status);
+    }
+
+    #[test]
+    fn went_back_for_older_version_does_not_report_skipped_newer_version() {
+        let mut status = running("0.2.21");
+        status.here.went_back = Some(WentBack {
+            version: "0.2.20".into(),
+            reason: "It didn't start".into(),
+        });
+        assert_eq!(status.stands(), "Up to date");
+        assert!(!status.has_trouble());
+
+        // When both skipped and went_back exist, skipped takes precedence.
+        status.here.skipped = Some(WentBack {
+            version: "0.2.22".into(),
+            reason: "It ended (signal: 11)".into(),
+        });
+        assert_eq!(
+            status.stands(),
+            "Skipped 0.2.22 — It ended (signal: 11). Waiting for a newer version."
+        );
+        assert!(status.has_trouble());
     }
 }
