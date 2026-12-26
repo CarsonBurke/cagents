@@ -3278,7 +3278,12 @@ fn bridge_daemon_socket() -> io::Result<PathBuf> {
     // while a second look is under way, and streams that a daemon's end closed
     // all open again at once.
     static LOOKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = LOOKING.lock().unwrap_or_else(|p| p.into_inner());
+    // Whoever asked for this connection has given up by then. Looking for them
+    // all the same would only make those behind them wait longer.
+    let until = Instant::now() + crate::control::REMOTE_HANDSHAKE_TIMEOUT;
+    let Some(_one) = lock_until(&LOOKING, until) else {
+        return Err(io::Error::other(refused));
+    };
     let owner = crate::install_guard::staged_owner_bin(
         &crate::process::current_executable()?,
         true,
@@ -3289,6 +3294,22 @@ fn bridge_daemon_socket() -> io::Result<PathBuf> {
         return Err(io::Error::other(refused));
     }
     crate::terminal::ipc::daemon_socket_path()
+}
+
+/// Locks `mutex`, unless others hold it until then.
+fn lock_until(
+    mutex: &std::sync::Mutex<()>,
+    until: Instant,
+) -> Option<std::sync::MutexGuard<'_, ()>> {
+    use std::sync::TryLockError;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// Runs on the selected host through SSH. stdout contains only framed protocol
