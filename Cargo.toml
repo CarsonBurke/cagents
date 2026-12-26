@@ -277,6 +277,27 @@ debug = "line-tables-only"
 # ThinLTO optimizes across codegen units and crates, so Cargo's default
 # 16 codegen units parallelize LLVM across every workspace and dependency
 # crate without giving up cross-unit inlining.
+#
+# Measured against `lto = false` (per-crate thin-local LTO) at 554b7211b40d
+# (0.2.21): keep `lto = "thin"`. Because `lto = "thin"` defers full machine
+# codegen on `.rlib` dependencies until the final binary link, switching to
+# `lto = false` makes the large workspace and dependency `.rlib` crates
+# 1.6-2.6x slower to compile and leaves the slowest Apple Silicon shard (`ui`,
+# macos-15) slower rather than under 25 min: cold 33.99m -> 36.78m Cargo
+# (35m49s -> 39m37s job); warm workspace rebuild (est. from cold `lto = false`
+# timings, since changing `lto` invalidates the warm cache) 4488 -> ~4685
+# core-s (24.95m -> ~26.1m Cargo; `bin "cagents-ui"` drops 730s -> 75s, but
+# `cagents` + `cagents-ui-kit` + `cagents-ui` lib grow more). Apple Silicon
+# `core` shard improves (26.7m -> ~22.6m est. warm Cargo), Linux `full-ui`
+# improves warm (16.3m -> ~12.0m est.) while `editor` regresses (cold 12.8m ->
+# 18.6m, warm 8.0m -> ~9.0m est.). Sizes and v0.2.20 -> 0.2.21 update fetches
+# barely move (Linux installed +0.11%, fetch 120.57 -> 120.30 MB / -0.22%;
+# macOS installed +1.12%, fetch 78.16 -> 78.94 MB / +0.99%). In 4 alternating
+# Linux runtime pairs (400-turn chat, 4 streaming chats, 200 lines/s ANSI
+# terminal), startup and `cagentsd`/`cagents` are flat within repeat noise,
+# while `cagents-ui` frame render medians grow +4.9-7.2% (mean 2.09 -> 2.23 ms,
+# p50 2.18 -> 2.33 ms, p95 3.62 -> 3.80 ms, p99 4.28 -> 4.48 ms) and UI CPU
+# grows +5.0% (3.90 -> 4.10 s over 20s; main thread 3.26 -> 3.42 s).
 lto = "thin"
 
 # Production builds for this workstation: release identity and optimization,
