@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""Check, through the fw16 gate, what GitHub's runs on main don't: macOS, CEF,
-dictation, the crates as they ship and the lanes' isolation. Record the release
-verdict of a commit GitHub passed once the other test lanes pass here too.
+"""Check, through the fw16 gate, what GitHub's runs on main don't: macOS, the
+crates as they ship and the lanes' isolation. Record the release verdict of a
+commit GitHub passed (or test every lane here when asked for another).
 Keep native evidence executables and bisect lanes that fail after passing.
 Keep an issue on each GitHub workflow whose newest run on main failed.
 
@@ -36,18 +36,18 @@ TITLE = "Main Rust build sentinel: compilation failure"
 WATCHER_TITLE = "Main Rust build sentinel: watcher error"
 PREBUILD_TITLE = "Main Rust build sentinel: no release bundles"
 # Each lane's selection after `clippy --locked --no-default-features` and its
-# LANE_TARGETS. GitHub's Rust workflow lints and tests the CLI, editor, UI and
-# host lanes with all their targets. Test targets turn on test code's features,
-# such as the shared library's `test-support`, for the whole build, so a warning
-# in code only they use shows nowhere there. These three lint the same code as
-# it ships: `daemon` the shared library with `host`, the daemon's library and
-# cagentsd, `ui` the shared library with that feature, and `transcript` the chat
-# pane's rendering leaves. `dictate` and `cef` need engines only fw16 has.
+# LANE_TARGETS. GitHub's Rust workflow lints and tests the CLI, editor, UI,
+# host, dictation and CEF lanes with all their targets. Test targets turn on
+# test code's features, such as the shared library's `test-support`, for the
+# whole build, so a warning in code only they use shows nowhere there. These
+# three lint the same code as it ships: `daemon` the shared library with `host`,
+# the daemon's library and cagentsd, `ui` the shared library with that feature,
+# and `transcript` the chat pane's rendering leaves.
 LANES = lane_manifest.sentinel_check_lanes(Path(__file__).resolve().parents[1])
 # The targets a lane checks, when not all of them.
 LANE_TARGETS = {"daemon": ["--lib", "--bins"], "ui": ["--lib"], "transcript": ["--lib"]}
 # Checks an earlier sentinel ran, which its saved state and logs may still name.
-MOVED_LANES = ("cli", "host", "app", "editor")
+MOVED_LANES = ("cli", "host", "app", "editor", "dictate", "cef")
 # Use the same cross-compilation tasks as development, each with the targets
 # it checks. On the sentinel's persistent checkout Cargo keeps Darwin
 # artifacts under the target triple.
@@ -91,9 +91,7 @@ ISSUE_BODY_LIMIT = 60_000
 DIAGNOSTICS_TAIL = 5000
 # Lanes whose package an older commit may not have, and the manifest that
 # says it does.
-LANE_MANIFESTS = {"dictate": "crates/cagents-dictate/Cargo.toml",
-                  "cef": "crates/cagents-browser/Cargo.toml",
-                  "daemon": "crates/cagents-host/Cargo.toml",
+LANE_MANIFESTS = {"daemon": "crates/cagents-host/Cargo.toml",
                   "transcript": "crates/cagents-ui-transcript/Cargo.toml"}
 # Each test lane's selection after `test --locked --all-targets --no-fail-fast`,
 # in the ordinary test profile. Together they run every test a release used to
@@ -748,13 +746,11 @@ def report(repository, directory, state):
                              lambda lane: state.get("lane_passed", {}).get(lane, state.get("last_good")))
             + f"Last passing commit: `{state.get('last_good', 'none recorded')}`.\n\n"
             f"Commit, parents and subject:\n```text\n{details}\n```\n\n"
-            "GitHub's Rust workflow lints the CLI, editor, UI and host lanes. Checks here use "
+            "GitHub's Rust workflow lints the CLI, editor, UI, host, dictation and CEF lanes. Checks here use "
             "`scripts/cargo-gate clippy --locked --no-default-features` in separate lanes for the "
             "daemon as it ships (the host lane with `--lib --bins`), the shared library as the "
-            "application links it (`-p cagents --features ui --lib`), the chat pane "
-            "(`-p cagents-ui-transcript --lib`), the dictation helper "
-            "(`-p cagents-dictate --features engine`) and the CEF browser host "
-            "(`-p cagents-browser --features engine`). "
+            "application links it (`-p cagents --features ui --lib`) and the chat pane "
+            "(`-p cagents-ui-transcript --lib`). "
             "The Apple Silicon lanes run `mise run check:macos:{cli,host,ui}`, once with "
             "`--lib --bins` as they ship and once with `--all-targets` (the `-tests` lanes), "
             "which type-checks the macOS-only test code no Linux lane compiles. The "
@@ -1094,6 +1090,20 @@ def stray_git_markers(log, markers, repository):
     return []
 
 
+def github_lanes_at(checkout):
+    """The lanes GitHub's Rust workflow runs at CHECKOUT, intersected with GITHUB_LANES.
+    Commits from before a lane moved to GitHub ran fewer lanes there, so their passing
+    run must not credit lanes added later. Checkouts without a workflow use GITHUB_LANES."""
+    workflow = checkout / ".github/workflows/rust.yml"
+    if not workflow.is_file():
+        return GITHUB_LANES
+    match = re.search(r"^\s*lane:\s*\[([^\]]+)\]", workflow.read_text(encoding="utf-8"), re.MULTILINE)
+    if not match:
+        return ()
+    declared = {item.strip() for item in match.group(1).split(",") if item.strip()}
+    return tuple(lane for lane in GITHUB_LANES if lane in declared)
+
+
 def test_commit(repository, directory, state, sha, background=False):
     """Runs each test lane the commit has, in the sentinel's worktree, and
     returns the verdict: passed only when every lane's tests ran and passed.
@@ -1124,7 +1134,7 @@ def test_commit(repository, directory, state, sha, background=False):
     markers_before = (enclosing_git_markers(os.environ, repository) if saved_markers is None
                       else {marker: tuple(identity) for marker, identity in saved_markers.items()})
     if github_runs.rust(directory).get(sha, {}).get("result") == "success":
-        for lane in GITHUB_LANES:
+        for lane in github_lanes_at(checkout):
             lanes.setdefault(lane, {"status": 0, "seconds": 0, "github": True})
     remaining = [lane for lane in TEST_LANES if lane not in lanes
                  and (lane not in TEST_LANE_MANIFESTS or (checkout / TEST_LANE_MANIFESTS[lane]).exists())]

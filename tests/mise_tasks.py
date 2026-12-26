@@ -37,7 +37,7 @@ PACKAGES = {"cli": {"cagents", "cagents-os", "cagents-ids", "cagents-install", "
 ALL_TARGETS = ('arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" '
                'help="Cargo arguments, after --; they replace the default --all-targets"')
 NO_ARGUMENTS = 'arg "[unexpected]..." var=#true hide=#true'
-SENTINEL_LANES = {"daemon": "host", "ui": "ui", "dictate": "dictate", "transcript": "ui", "cef": "cef"}
+SENTINEL_LANES = {"daemon": "host", "ui": "ui", "transcript": "ui"}
 
 
 # Workspace members no check or test lane need select, each with the reason.

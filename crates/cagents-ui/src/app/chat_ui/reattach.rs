@@ -3483,13 +3483,13 @@ mod tests {
             details.y >= caption.y + caption.height,
             "details stacks beneath guidance: {narrow_children:?}"
         );
-        assert_eq!(reconnect.x, -space::M);
+        assert_eq!(reconnect.x, 0.0);
         assert!(
             reconnect.x + reconnect.width <= 236.0 + 0.5,
             "reconnect stays within pane: {narrow_children:?}"
         );
         assert!(
-            details.x >= -space::M && details.x + details.width <= 236.0 + 0.5,
+            details.x >= 0.0 && details.x + details.width <= 236.0 + 0.5,
             "details stays within pane: {narrow_children:?}"
         );
         assert!(

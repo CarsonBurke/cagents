@@ -2398,6 +2398,7 @@ impl Runtime {
             copy_feedback: None,
             interrupt_armed: None,
             plan_turn: 0,
+            plan_collapsed: false,
             drop_hover: false,
             cache: Revised::default(),
             child_cache: HashMap::new(),
@@ -2575,6 +2576,8 @@ impl Runtime {
         self.last_presented_tail = None;
         self.last_presented_start = None;
         self.turns = Revised::default();
+        self.plan_turn = 0;
+        self.plan_collapsed = false;
         self.settled_folds.clear();
         self.reports.clear();
         self.held_results = Revised::default();

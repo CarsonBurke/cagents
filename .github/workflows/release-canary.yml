@@ -1,0 +1,189 @@
+name: Release canary
+run-name: Canary ${{ inputs.version }}
+
+# Installs the previous offered release directly from GitHub Releases on fresh
+# Linux and Apple Silicon runners, seeds live work and an open window, waits
+# for v<version> to be published if started alongside tagging, updates straight
+# from GitHub by naming <version>, and merges the results into one `canaries`
+# artifact (canaries.json). Holds no secrets and compiles no Rust.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published or prerelease version to update to (X.Y.Z, without leading v)"
+        required: true
+        type: string
+      from_version:
+        description: "Optional starting version (default: newest offered release older than version)"
+        required: false
+        default: ""
+        type: string
+      wait_minutes:
+        description: "Minutes to wait for v<version> to appear on GitHub Releases"
+        required: false
+        default: "20"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  linux:
+    name: Canary on Linux (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Check out the canary scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install headless Wayland compositor and archive tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --yes --no-install-recommends weston dbus-x11 zstd jq
+
+      - name: Run Linux release canary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANARY_VERSION: ${{ inputs.version }}
+          CANARY_FROM_VERSION: ${{ inputs.from_version }}
+          CANARY_WAIT_MINUTES: ${{ inputs.wait_minutes }}
+        run: |
+          python3 scripts/release-canary run \
+            --version "$CANARY_VERSION" \
+            --from-version "$CANARY_FROM_VERSION" \
+            --wait-minutes "${CANARY_WAIT_MINUTES:-20}" \
+            --runner ubuntu-24.04 \
+            --output-dir "$RUNNER_TEMP/canary-logs" \
+            --part-file "$RUNNER_TEMP/part/part.json"
+
+      - name: Upload Linux canary part
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-part-linux
+          path: ${{ runner.temp }}/part/part.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Upload Linux canary logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-logs-linux
+          path: ${{ runner.temp }}/canary-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Ask for both Apple Silicon runner images in parallel: when one image pool
+  # has no runner to give (cancelled after ~15m in queue), the other still
+  # proves Apple Silicon. The merge job treats any failure as blocking and any
+  # pass without a failure as passed.
+  macos:
+    name: Canary on Apple Silicon (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    steps:
+      - name: Check out the canary scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Ensure Homebrew bash, jq, and zstd for rehearsal fixtures
+        run: |
+          missing=()
+          for tool in bash jq zstd; do
+            if [ ! -x "/opt/homebrew/bin/$tool" ]; then
+              missing+=("$tool")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install "${missing[@]}"
+          fi
+          printf '%s\n' '/opt/homebrew/bin' >> "$GITHUB_PATH"
+
+      - name: Run Apple Silicon release canary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANARY_VERSION: ${{ inputs.version }}
+          CANARY_FROM_VERSION: ${{ inputs.from_version }}
+          CANARY_WAIT_MINUTES: ${{ inputs.wait_minutes }}
+          CANARY_RUNNER: ${{ matrix.runner }}
+        run: |
+          python3 scripts/release-canary run \
+            --version "$CANARY_VERSION" \
+            --from-version "$CANARY_FROM_VERSION" \
+            --wait-minutes "${CANARY_WAIT_MINUTES:-20}" \
+            --runner "$CANARY_RUNNER" \
+            --output-dir "$RUNNER_TEMP/canary-logs" \
+            --part-file "$RUNNER_TEMP/part/part.json"
+
+      - name: Upload Apple Silicon canary part
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-part-${{ matrix.runner }}
+          path: ${{ runner.temp }}/part/part.json
+          if-no-files-found: ignore
+          retention-days: 1
+
+      - name: Upload Apple Silicon canary logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-logs-${{ matrix.runner }}
+          path: ${{ runner.temp }}/canary-logs
+          if-no-files-found: ignore
+          retention-days: 7
+
+  merge:
+    name: Merge canary results
+    needs: [linux, macos]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the canary scripts
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Download all platform parts
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: canary-part-*
+          path: ${{ runner.temp }}/parts
+
+      - name: Merge into canaries.json
+        env:
+          CANARY_VERSION: ${{ inputs.version }}
+        run: |
+          parts=()
+          if [ -d "$RUNNER_TEMP/parts" ]; then
+            while IFS= read -r -d '' file; do
+              parts+=(--part "$file")
+            done < <(find "$RUNNER_TEMP/parts" -type f -name '*.json' -print0 | sort -z)
+          fi
+          mkdir -p "$RUNNER_TEMP/canaries"
+          python3 scripts/release-canary merge \
+            --version "$CANARY_VERSION" \
+            --output "$RUNNER_TEMP/canaries/canaries.json" \
+            --summary-output "$GITHUB_STEP_SUMMARY" \
+            "${parts[@]}"
+
+      - name: Upload canaries artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canaries
+          path: ${{ runner.temp }}/canaries/canaries.json
+          if-no-files-found: error
+          retention-days: 7

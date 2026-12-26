@@ -1539,6 +1539,93 @@ fn only_accounts_that_need_attention_are_tabled() {
         (true, false)
     );
     assert_eq!(listed(with(UsageStatus::Ok, true), true), (true, false));
+
+    // Neither a special allowance running out nor a shorter 5-hour limit next
+    // to its end puts an account with a healthy main week in the table; only
+    // the main week running low (or needing sign-in) does.
+    let mut agy_special_only = SessionAccount {
+        id: "agy/system".parse().unwrap(),
+        label: Some("Antigravity".into()),
+        status: Some(UsageStatus::Warning),
+        remaining: vec![
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: "agy:Gemini Models:gemini-weekly".into(),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: "Gemini Models · Weekly".into(),
+                    used: 0.69,
+                    resets_at: Some(6 * 86_400),
+                    span_secs: Some(7 * 86_400),
+                    binding: false,
+                },
+                remaining_fraction: 0.31,
+                reset_elapsed: false,
+            },
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: "agy:Gemini Models:gemini-5h".into(),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: "Gemini Models · 5-hour".into(),
+                    used: 0.25,
+                    resets_at: Some(3 * 3600),
+                    span_secs: Some(5 * 3600),
+                    binding: false,
+                },
+                remaining_fraction: 0.75,
+                reset_elapsed: false,
+            },
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: "agy:Claude and GPT models:3p-weekly".into(),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: "Claude and GPT models · Weekly".into(),
+                    used: 1.0,
+                    resets_at: Some(6 * 86_400),
+                    span_secs: Some(7 * 86_400),
+                    binding: false,
+                },
+                remaining_fraction: 0.0,
+                reset_elapsed: false,
+            },
+        ],
+        stale: false,
+        observed_at: None,
+        ordinary_usage_allowed: None,
+    };
+    assert_eq!(listed(agy_special_only.clone(), false), (false, true));
+
+    // A critical shorter 5-hour limit still does not move a healthy-week
+    // account into the pressing accounts table.
+    agy_special_only.remaining[1].window.used = 0.94;
+    agy_special_only.remaining[1].remaining_fraction = 0.06;
+    assert_eq!(listed(agy_special_only.clone(), false), (false, true));
+
+    // Once the main week itself runs low, the account is tabled.
+    let mut low_week = agy_special_only.clone();
+    low_week.remaining[0].window.used = 0.85;
+    low_week.remaining[0].remaining_fraction = 0.15;
+    assert_eq!(listed(low_week, false), (true, false));
+
+    // Account phrases lead with the Gemini week for Gemini chats and switch
+    // to the third-party pool's week for a chat on a Claude model.
+    assert_eq!(
+        account_phrase_for_model(
+            &agy_special_only,
+            Some(cagents::agent::Provider::Antigravity),
+            Some("gemini-3.8-flash"),
+            0,
+        ),
+        "agy Antigravity: 31% of Weekly left, resets in 6 days; 5-hour: 6% left, resets in 3 hr"
+    );
+    assert_eq!(
+        account_phrase_for_model(
+            &agy_special_only,
+            Some(cagents::agent::Provider::Antigravity),
+            Some("claude-sonnet-4-5"),
+            0,
+        ),
+        "agy Antigravity: 0% of Claude and GPT models · Weekly left, resets in 6 days"
+    );
 }
 
 #[test]

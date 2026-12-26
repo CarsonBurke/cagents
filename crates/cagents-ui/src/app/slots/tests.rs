@@ -1515,13 +1515,17 @@ fn buttons(app: &Cagents) -> Vec<String> {
 }
 
 #[test]
-fn each_slot_offers_swap_and_an_empty_workspace_offers_its_first_pane() {
+fn each_slot_offers_replace_and_an_empty_workspace_offers_its_first_pane() {
     let Fixture {
         mut app, a1, a2, ..
     } = fixture(true);
     drop(app.update(Message::Slots(Action::Toggle)));
     let shown = buttons(&app);
-    for expected in ["Swap slot 1", "Swap slot 2", "Add slot"] {
+    for expected in [
+        "Choose another pane for slot 1",
+        "Choose another pane for slot 2",
+        "Add slot",
+    ] {
         assert!(
             shown.iter().any(|label| label == expected),
             "{expected}: {shown:?}"
@@ -1625,7 +1629,7 @@ fn an_empty_workspace_stays_empty_when_a_channel_with_no_open_pane_opens() {
 }
 
 #[test]
-fn slot_headers_expose_swap_open_in_home_and_remove_controls_and_structured_origin() {
+fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_state() {
     let Fixture {
         mut app,
         a1,
@@ -1643,27 +1647,33 @@ fn slot_headers_expose_swap_open_in_home_and_remove_controls_and_structured_orig
     app.slots_ui.slots.set_active(false);
     drop(app.update(Message::Slots(Action::Toggle)));
 
-    let p1 = app.slot_frame_props(a1);
-    assert_eq!(p1.origin, "First");
-    assert_eq!(p1.project.as_deref(), Some("alpha"));
+    let p1 = app.slot_corner_props(a1);
+    assert_eq!(p1.slot, 0);
     assert_eq!(p1.home_label, Some("Open in its channel"));
-    assert!(p1.has_trailing_rule);
+    assert!(!p1.picker_target);
 
-    let p3 = app.slot_frame_props(elsewhere_id);
-    assert_eq!(p3.origin, "elsewhere");
-    assert_eq!(p3.project, None);
+    let p3 = app.slot_corner_props(elsewhere_id);
+    assert_eq!(p3.slot, 2);
     assert_eq!(p3.home_label, None);
-    assert!(!p3.has_trailing_rule);
+    assert!(!p3.picker_target);
 
-    // Slot 1 and Slot 2 (both in channels) expose Swap, Open in its channel,
-    // and Remove from workspace in the accessibility tree.
+    // Opening the slot picker to replace a1 marks ONLY a1 as the picker target.
+    drop(app.update(Message::Slots(Action::Pick(Pick::Replace(a1)))));
+    assert!(app.slot_corner_props(a1).picker_target);
+    assert!(!app.slot_corner_props(a2).picker_target);
+    drop(app.update(Message::Palette(palette_ui::Action::Close)));
+    assert!(!app.slot_corner_props(a1).picker_target);
+
+    // Slot 1 and Slot 2 (both in channels) expose Choose another pane, Open in
+    // its channel, and Remove from workspace in the accessibility tree, and the
+    // tab menu + command palette expose all three with plain words.
     drop(app.update(Message::Slots(Action::Remove(elsewhere_id))));
     let shown = buttons(&app);
     for expected in [
-        "Swap slot 1",
+        "Choose another pane for slot 1",
         "Open in its channel (slot 1)",
         "Remove slot 1 from workspace",
-        "Swap slot 2",
+        "Choose another pane for slot 2",
         "Open in its channel (slot 2)",
         "Remove slot 2 from workspace",
     ] {
@@ -1672,6 +1682,39 @@ fn slot_headers_expose_swap_open_in_home_and_remove_controls_and_structured_orig
             "missing {expected} in {shown:?}"
         );
     }
+
+    // Command palette offers all three actions for the focused workspace slot.
+    drop(app.update(Message::Palette(palette_ui::Action::Open)));
+    let entries = app.palette_entries();
+    let labels: Vec<&str> = entries.iter().map(|(label, _, _)| label.as_str()).collect();
+    for expected in [
+        "Choose another pane for this slot\u{2026}",
+        "Open in its channel",
+        "Remove from workspace",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing palette command {expected:?} in {labels:?}"
+        );
+    }
+
+    // Executing "Choose another pane for this slot…" from the open command
+    // palette must transition directly into the slot picker rather than being
+    // blocked by the palette's own open state.
+    let pick_entry = entries
+        .into_iter()
+        .find(|(label, _, _)| label == "Choose another pane for this slot\u{2026}")
+        .expect("choose-another-pane palette entry")
+        .2;
+    drop(app.update(Message::Palette(palette_ui::Action::Run(
+        palette_ui::MessageBox(Box::new(pick_entry)),
+    ))));
+    // `fixture(true)` opens with `a2` focused, so the palette's "this slot"
+    // action targets `a2`.
+    assert_eq!(app.slot_picker_target(), Some(a2));
+    assert!(app.palette_surface().is_some());
+    assert!(app.slot_corner_props(a2).picker_target);
+    assert!(!app.slot_corner_props(a1).picker_target);
 }
 
 #[test]

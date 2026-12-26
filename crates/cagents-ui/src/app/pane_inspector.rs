@@ -55,9 +55,9 @@ pub(super) const TOGGLE_INSET: f32 = CARD_GAP + CARD_PADDING;
 /// width, so it takes a deliberate pull.
 const CLOSE_BELOW: f32 = design::INSPECTOR_MIN_WIDTH - 56.0;
 
-/// Content stops a standard gap before the floating toggle's leading edge,
-/// wherever the pane puts it.
-pub(super) const TOGGLE_CLEARANCE: f32 = TOGGLE_INSET + design::PRIMARY_CONTROL_SIZE + space::S;
+/// Height of the top-of-pane hover trigger band that reveals corner actions
+/// (split-view slot actions and the pane's closed inspector toggle).
+pub(super) const CORNER_TRIGGER_BAND: f32 = 56.0;
 
 /// Whether a pane of `kind` can have an inspector.
 ///
@@ -1014,6 +1014,7 @@ pub(super) fn pane_inspector_toggle_view(
     open: bool,
     toggle_shortcut: Option<&str>,
     modal_open: bool,
+    fade: Option<crate::ui_controls::Fade>,
 ) -> Element<'static, Message> {
     let label = crate::interaction::RichTip::new(
         workspace_widget::shortcut_descriptor(workspace_widget::GlobalShortcut::ToggleInspector)
@@ -1023,11 +1024,54 @@ pub(super) fn pane_inspector_toggle_view(
     // A pressed toggle, as the chrome's others are: open, it takes the
     // selected fill with its glyph in the ink, keeps it while a dialog
     // disables it, and is announced as pressed.
-    crate::ui_controls::icon_button(Icon::SplitPanel, label)
+    let mut button = crate::ui_controls::icon_button(Icon::SplitPanel, label)
         .pressed(open)
         .on_press_maybe((!modal_open).then_some(Message::TogglePaneInspector(card)))
-        .id(id)
-        .into()
+        .id(id);
+    if let Some(fade) = fade {
+        button = button.fade(fade);
+    }
+    button.into()
+}
+
+/// Wraps `content` with a unified hover/focus-revealed top-right corner group
+/// holding optional workspace slot actions and/or the closed pane inspector
+/// toggle in a single horizontal row. Keeps the same outer widget shape even
+/// when no actions are mounted so toggling the inspector or workspace never
+/// remounts `content`.
+pub(super) fn pane_corner_actions<'a>(
+    card: CardId,
+    content: Element<'a, Message>,
+    slot: Option<&slots::SlotCornerProps>,
+    toggle: Option<Element<'a, Message>>,
+    fade: crate::ui_controls::Fade,
+    modal_open: bool,
+    inset: Padding,
+    band_height: f32,
+    dense: bool,
+    tip_above: bool,
+) -> Element<'a, Message> {
+    let mut buttons: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    if let Some(slot) = slot {
+        buttons.extend(slots::slot_corner_buttons(
+            card,
+            slot,
+            modal_open,
+            fade.clone(),
+            dense,
+            tip_above,
+        ));
+    }
+    if let Some(toggle) = toggle {
+        buttons.push(toggle);
+    }
+    let actions = (!buttons.is_empty()).then(|| {
+        widget::row::with_children(buttons)
+            .spacing(space::XXS)
+            .align_y(Alignment::Center)
+            .into()
+    });
+    crate::ui_controls::corner_actions(content, actions, fade, band_height, inset)
 }
 
 /// Same tree shape as [`Cagents::with_pane_inspector`] while the inspector is
@@ -1037,14 +1081,37 @@ pub(super) fn with_closed_pane_inspector_view(
     card: CardId,
     content: Element<'static, Message>,
     props: &ClosedInspectorProps,
+    slot: Option<&slots::SlotCornerProps>,
     toggle_shortcut: Option<&str>,
     modal_open: bool,
 ) -> Element<'static, Message> {
-    let toggle =
-        pane_inspector_toggle_view(card, props.id.clone(), false, toggle_shortcut, modal_open);
-    let toggle = floating_toggle(toggle, f32::from_bits(props.trailing_gap_bits));
+    let fade = crate::ui_controls::Fade::new();
+    let trailing_gap = f32::from_bits(props.trailing_gap_bits);
+    let inset = Padding::ZERO
+        .top(TOGGLE_INSET)
+        .right(trailing_gap + CARD_PADDING);
+    let toggle = pane_inspector_toggle_view(
+        card,
+        props.id.clone(),
+        false,
+        toggle_shortcut,
+        modal_open,
+        Some(fade.clone()),
+    );
+    let content = pane_corner_actions(
+        card,
+        content,
+        slot,
+        Some(toggle),
+        fade,
+        modal_open,
+        inset,
+        CORNER_TRIGGER_BAND,
+        false,
+        false,
+    );
     let row = crate::interaction::with_inspector(content, iced::widget::Space::new().into());
-    let front = crate::interaction::layer(spanning_space(), toggle);
+    let front = crate::interaction::layer(spanning_space(), iced::widget::Space::new().into());
     let front = crate::interaction::layer(front, iced::widget::Space::new().into());
     crate::interaction::layer(row, front)
 }
@@ -1056,24 +1123,6 @@ fn spanning_space<'a>() -> Element<'a, Message> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
-}
-
-/// `toggle`, floating over the top-right corner of the pane's content, where
-/// it sits in the open inspector's toolbar.
-fn floating_toggle<'a>(toggle: Element<'a, Message>, trailing_gap: f32) -> Element<'a, Message> {
-    widget::container(
-        widget::container(toggle).class(cosmic::theme::Container::custom(floating_toggle_style)),
-    )
-    .padding(
-        Padding::ZERO
-            .top(TOGGLE_INSET)
-            .right(trailing_gap + CARD_PADDING),
-    )
-    .align_x(Alignment::End)
-    .align_y(Alignment::Start)
-    .width(Length::Fill)
-    .height(Length::Shrink)
-    .into()
 }
 
 impl Cagents {
@@ -1742,6 +1791,15 @@ impl Cagents {
         card: CardId,
         open: bool,
     ) -> Element<'static, Message> {
+        self.pane_inspector_toggle_with_fade(card, open, None)
+    }
+
+    fn pane_inspector_toggle_with_fade(
+        &self,
+        card: CardId,
+        open: bool,
+        fade: Option<crate::ui_controls::Fade>,
+    ) -> Element<'static, Message> {
         let shortcut = workspace_widget::primary_shortcut(
             workspace_widget::GlobalShortcut::ToggleInspector,
             &self.settings.keyboard_shortcuts,
@@ -1752,6 +1810,7 @@ impl Cagents {
             open,
             shortcut.as_deref(),
             self.modal_is_open(),
+            fade,
         )
     }
 
@@ -1764,26 +1823,74 @@ impl Cagents {
         }
     }
 
+    /// Trailing horizontal clearance needed by transient top bars (active Find
+    /// bar, active image viewer toolbar) so their right-edge controls stay
+    /// clickable when the pointer reveals the pane's top-right corner group.
+    /// Resting pane content (chat messages, terminal rows) uses `0.0`.
+    pub(super) fn pane_corner_clearance(&self, card: CardId) -> f32 {
+        let layout = self.pane_inspector_layout(card);
+        let toggle_count = usize::from(self.pane_has_inspector(card) && layout.is_none());
+        let slot_count = if self.is_workspace_slot(card) {
+            2 + usize::from(self.slot_home_label(card).is_some())
+        } else {
+            0
+        };
+        let count = toggle_count + slot_count;
+        if count == 0 {
+            return 0.0;
+        }
+        let right_offset = if layout.is_none() {
+            self.card_trailing_gap(card) + CARD_PADDING
+        } else {
+            space::S
+        };
+        right_offset
+            + count as f32 * design::PRIMARY_CONTROL_SIZE
+            + count.saturating_sub(1) as f32 * space::XXS
+            + space::S
+    }
+
     pub(super) fn with_pane_inspector<'a>(
         &'a self,
         card: CardId,
         content: Element<'a, Message>,
         toolbar_hosts_toggle: bool,
+        slot: Option<&slots::SlotCornerProps>,
     ) -> Element<'a, Message> {
         let layout = self.pane_inspector_layout(card);
         let width = self.pane_inspector_width(card);
         let progress = self.pane_inspector_progress(card);
         let open = self.pane_inspectors.is_open(card);
         let space = || -> Element<'a, Message> { iced::widget::Space::new().into() };
+
+        // Panes with their own top toolbar (Browser, open file in Repository)
+        // mount their inspector toggle in the toolbar and host workspace slot
+        // actions clear of those toolbar buttons, so keep the outer wrapper's
+        // actions empty (preserving constant widget tree shape).
+        let fade = crate::ui_controls::Fade::new();
+        let show_floating_toggle = layout.is_none() && !toolbar_hosts_toggle;
+        let right_offset = if layout.is_none() {
+            self.card_trailing_gap(card) + CARD_PADDING
+        } else {
+            space::S
+        };
+        let toggle = show_floating_toggle
+            .then(|| self.pane_inspector_toggle_with_fade(card, false, Some(fade.clone())));
+        let content = pane_corner_actions(
+            card,
+            content,
+            if toolbar_hosts_toggle { None } else { slot },
+            toggle,
+            fade,
+            self.modal_is_open(),
+            Padding::ZERO.top(TOGGLE_INSET).right(right_offset),
+            CORNER_TRIGGER_BAND,
+            false,
+            false,
+        );
+
         let (docked, front): (Element<'a, Message>, Element<'a, Message>) = match layout {
-            None if toolbar_hosts_toggle => (space(), space()),
-            None => (
-                space(),
-                floating_toggle(
-                    self.pane_inspector_toggle(card, false),
-                    self.card_trailing_gap(card),
-                ),
-            ),
+            None => (space(), space()),
             Some(InspectorLayout::Docked) => {
                 let panel = crate::interaction::reveal_width(
                     self.pane_inspector_panel(card, width, open, InspectorLayout::Docked),
@@ -1994,20 +2101,6 @@ fn pane_width(workspace: &crate::workspace::Workspace, card: CardId) -> Option<f
 /// so dragging one wider never closes another.
 fn pane_too_narrow(workspace: &crate::workspace::Workspace, card: CardId, held: bool) -> bool {
     pane_width(workspace, card).is_some_and(|pane| too_narrow_to_dock(pane, held))
-}
-
-/// The floating toggle's surface: the pane's background, so the content it
-/// covers does not show through, with a quiet edge.
-fn floating_toggle_style(theme: &cosmic::Theme) -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        background: Some(iced::Background::Color(theme.cosmic().bg_color().into())),
-        border: iced::Border {
-            color: design::muted_icon_color(theme).scale_alpha(0.35),
-            width: design::BORDER_WIDTH,
-            radius: design::RADIUS_S.into(),
-        },
-        ..Default::default()
-    }
 }
 
 #[cfg(test)]

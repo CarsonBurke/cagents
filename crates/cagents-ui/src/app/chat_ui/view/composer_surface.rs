@@ -17,14 +17,15 @@ use cosmic::{Element, Renderer, Theme};
 
 use crate::design;
 
-/// Border painted around the composer card: the theme's accent when the inner
-/// editor has focus and the quiet hairline otherwise.
+/// Border painted around the composer card: a slightly stronger neutral edge
+/// when the inner editor has focus (the caret already shows where typing goes)
+/// and the quiet hairline otherwise.
 fn composer_surface_border(theme: &Theme, focused: bool) -> Border {
     Border {
         radius: [design::RADIUS_M; 4].into(),
         width: design::BORDER_WIDTH,
         color: if focused {
-            design::accent_color(theme)
+            design::field_edge_focused(theme)
         } else {
             design::hairline(theme)
         },
@@ -425,7 +426,8 @@ mod tests {
             let focused = composer_surface_border(&theme, true);
 
             assert_eq!(unfocused.color, design::hairline(&theme));
-            assert_eq!(focused.color, design::accent_color(&theme));
+            assert_eq!(focused.color, design::field_edge_focused(&theme));
+            assert_ne!(focused.color, design::accent_color(&theme));
             assert_ne!(focused.color, unfocused.color);
             assert_eq!(unfocused.width, design::BORDER_WIDTH);
             assert_eq!(focused.width, design::BORDER_WIDTH);

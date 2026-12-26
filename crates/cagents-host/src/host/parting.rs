@@ -56,6 +56,9 @@ const POLITE: Duration = Duration::from_secs(1);
 const INSISTING: Duration = Duration::from_millis(1500);
 /// How long input, answers and records on their way may take to arrive.
 const ARRIVING: Duration = Duration::from_millis(300);
+/// How much of that saving a chat's permission mode may still take, so that
+/// what the chat changed to since is saved in the rest.
+const SAVING: Duration = Duration::from_millis(100);
 const LOOK_AGAIN: Duration = Duration::from_millis(2);
 
 /// How often a daemon on trial looks whether everything goes on.
@@ -198,7 +201,8 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             Ok(fence) => break (fence, FenceIsOurs::new()),
             Err(_) if stopping() => return LetGo::Stopping,
             Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
-                return LetGo::Cant(format!("the launch fence can't be held ({error})"));
+                tracing::warn!(%error, "the launch fence can't be held");
+                return LetGo::Cant("couldn't prepare to switch versions".into());
             }
             Err(_) if Instant::now() >= patience => {
                 return LetGo::Cant("an update is running".into());
@@ -352,13 +356,15 @@ fn save_modes(host: &SharedHost, chats: Vec<TerminalId>) -> mpsc::Receiver<()> {
     let host = Arc::clone(host);
     let saving = thread::Builder::new()
         .name("last-modes".into())
-        .spawn(move || match continuation::last_looks(&host, &chats) {
-            // Nobody waits for it any more where it took too long.
-            Ok(()) => drop(done.send(())),
-            Err(error) => {
-                tracing::warn!(%error, "cannot save the permission modes chats had last");
-            }
-        });
+        .spawn(
+            move || match continuation::last_looks(&host, &chats, SAVING) {
+                // Nobody waits for it any more where it took too long.
+                Ok(()) => drop(done.send(())),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot save the permission modes chats had last");
+                }
+            },
+        );
     if let Err(error) = saving {
         tracing::warn!(%error, "the permission modes chats had last aren't saved");
     }
@@ -645,8 +651,8 @@ impl Waiting {
             ("it can't open the saved projects".into(), lacking(PROJECTS))
         } else if elapsed >= TAKING_UP && !self.sessions.is_empty() {
             let why = match self.sessions.len() {
-                1 => "a running session wasn't taken up".into(),
-                count => format!("{count} running sessions weren't taken up"),
+                1 => "a running chat or terminal couldn't carry over".into(),
+                count => format!("{count} running chats or terminals couldn't carry over"),
             };
             let missing = Note {
                 sessions: self.sessions.iter().map(|id| id.as_uuid()).collect(),
@@ -834,9 +840,27 @@ mod tests {
         assert_eq!(
             judge(&waiting, TAKING_UP, &[]),
             Health::Unwell(Unwell {
-                why: "a running session wasn't taken up".into(),
+                why: "a running chat or terminal couldn't carry over".into(),
                 missing: Note {
                     sessions: vec![id.as_uuid()],
+                    ..Note::default()
+                },
+            })
+        );
+        let second = TerminalId::new();
+        let multiple = Waiting::new(
+            Note {
+                sessions: vec![id.as_uuid(), second.as_uuid()],
+                ..Note::default()
+            },
+            false,
+        );
+        assert_eq!(
+            judge(&multiple, TAKING_UP, &[]),
+            Health::Unwell(Unwell {
+                why: "2 running chats or terminals couldn't carry over".into(),
+                missing: Note {
+                    sessions: vec![id.as_uuid(), second.as_uuid()],
                     ..Note::default()
                 },
             })

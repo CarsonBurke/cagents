@@ -293,16 +293,16 @@ pub fn draw(
         },
         look.fill(theme),
     );
-    if focused {
-        // The ring stands off the tile. Against a checked one it would
-        // otherwise pass for a larger tile, being the same accent.
+    if focused && !crate::interaction::pointer_pressed_last() {
+        // The neutral edge stands off the tile so it reads clearly around
+        // both checked and empty tiles without an accent outline.
         let scale = place.scale();
         let reach = (FOCUS_RING_REACH * scale).floor().max(line + 1.0);
         renderer.fill_quad(
             renderer::Quad {
                 bounds: place.square(reach),
                 border: Border {
-                    color: design::accent_color(theme),
+                    color: design::focus_edge(theme),
                     width: whole(line, scale),
                     radius: place.radius(reach).into(),
                 },
