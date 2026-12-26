@@ -478,7 +478,7 @@ impl<Message> Widget<Message, Theme, Renderer> for KeyboardScroll<'_, Message> {
                     renderer::Quad {
                         bounds: layout.bounds(),
                         border: Border {
-                            color: design::accent_color(theme),
+                            color: design::focus_edge(theme),
                             width: design::BORDER_WIDTH,
                             radius: design::RADIUS_XS.into(),
                         },

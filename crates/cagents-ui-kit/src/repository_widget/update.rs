@@ -1986,6 +1986,8 @@ impl RepositoryRuntime {
                 if self.is_saving()
                     || self.selected.is_none()
                     || (surface == SourceSurface::Diff && !self.can_show_diff())
+                    || (surface == SourceSurface::Editor
+                        && matches!(self.document, DocumentState::None))
                 {
                     return Task::none();
                 }

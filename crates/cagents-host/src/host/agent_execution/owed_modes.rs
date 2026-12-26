@@ -392,6 +392,8 @@ struct State {
     confirmed: BTreeMap<String, Confirmed>,
     /// The conversations whose mode someone holds.
     held: BTreeSet<String>,
+    /// How often someone let go of a mode so far.
+    releases: u64,
     /// The process each held one leaves for another, which is to be given the
     /// mode.
     leaves: BTreeMap<String, Uuid>,
@@ -602,6 +604,7 @@ impl Drop for Held {
     fn drop(&mut self) {
         let mut state = self.modes.state();
         state.held.remove(&self.conversation);
+        state.releases += 1;
         state.leaves.remove(&self.conversation);
         drop(state);
         self.modes.released.notify_all();
@@ -680,9 +683,35 @@ impl OwedModes {
         })
     }
 
+    /// Waits until nobody holds the mode of `conversation`, for at most
+    /// `patience`. Not where it [leaves](Held::leaves) its process, as who moves
+    /// it holds that to the end. The caller holds neither the registry nor the
+    /// host.
+    pub(super) fn wait_for(&self, conversation: &str, patience: Duration) {
+        let held = |state: &mut State| {
+            state.held.contains(conversation) && !state.leaves.contains_key(conversation)
+        };
+        drop(
+            self.released
+                .wait_timeout_while(self.state(), patience, held),
+        );
+    }
+
     /// Whether someone holds the mode of `conversation` now.
     pub(super) fn is_held(&self, conversation: &str) -> bool {
         self.state().held.contains(conversation)
+    }
+
+    /// How often someone let go of a mode so far.
+    pub(super) fn releases(&self) -> u64 {
+        self.state().releases
+    }
+
+    /// Whether someone may have held the mode of `conversation` at any time
+    /// since there were that many [`releases`](Self::releases).
+    pub(super) fn may_have_been_held(&self, conversation: &str, releases: u64) -> bool {
+        let state = self.state();
+        state.held.contains(conversation) || state.releases != releases
     }
 
     /// Takes up what an earlier daemon, or an earlier connection, saved in

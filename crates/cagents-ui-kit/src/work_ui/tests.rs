@@ -22,7 +22,9 @@ fn a_focused_card_is_ringed_not_lifted() {
             let hovered_card = hovered(false, &theme);
             assert_eq!(resting.outline_width, 0.0);
             assert!(focused.outline_width > 0.0, "selected: {selected}");
-            assert_eq!(focused.outline_color, design::accent_color(&theme));
+            assert_eq!(focused.outline_color, design::focus_edge(&theme));
+            assert_ne!(focused.outline_color, design::accent_color(&theme));
+            assert_ne!(resting.border_color, design::accent_color(&theme));
             assert_eq!(focused.background, resting.background);
             assert_eq!(hovered_card.outline_width, 0.0);
             if !selected {
@@ -34,7 +36,7 @@ fn a_focused_card_is_ringed_not_lifted() {
             let pressed_focused = pressed(true, &theme);
             assert_eq!(pressed_focused.background, hovered_card.background);
             assert!(pressed_focused.outline_width > 0.0);
-            // An open menu's accent border stays under the ring.
+            // An open menu's neutral border stays under the focus edge.
             assert_eq!(focused.border_color, resting.border_color);
         }
     }

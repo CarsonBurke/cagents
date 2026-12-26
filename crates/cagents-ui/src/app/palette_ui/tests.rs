@@ -144,6 +144,7 @@ fn overlay_card_uses_elevated_floating_surface_across_themes() {
 #[test]
 fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
     let theme = cosmic::Theme::dark();
+    let focus_bg = Some(iced::Background::Color(design::focus_fill(&theme)));
     for selected in [false, true] {
         let cosmic::theme::Button::Custom {
             active, hovered, ..
@@ -154,12 +155,16 @@ fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
         let resting = active(false, &theme);
         let focused = active(true, &theme);
         assert_eq!(resting.outline_width, 0.0, "selected: {selected}");
-        assert!(focused.outline_width > 0.0, "selected: {selected}");
-        assert!(hovered(true, &theme).outline_width > 0.0);
-        assert_eq!(
-            focused.background, resting.background,
-            "focus is a ring, not the selection's fill"
-        );
+        if selected {
+            assert!(focused.outline_width > 0.0, "selected: {selected}");
+            assert_eq!(focused.outline_color, design::focus_edge(&theme));
+            assert!(hovered(true, &theme).outline_width > 0.0);
+            assert_eq!(focused.background, resting.background);
+        } else {
+            assert_eq!(focused.background, focus_bg);
+            assert_eq!(focused.outline_width, 0.0);
+            assert_eq!(hovered(true, &theme).background, focus_bg);
+        }
     }
 }
 
@@ -856,6 +861,40 @@ fn a_label_mutes_its_verb_and_place_around_the_matches() {
         text("Settings: Keyboard", "Settings:Keyboard", false),
         [("Settings: ", false), ("Keyboard", true)]
     );
+    // Multi-segment places mute from the first " · " so channel and project
+    // both recede behind the pane title.
+    let multi = "Focus pane: Save filters · Saved views · web-dashboard";
+    assert_eq!(
+        text(multi, "", true),
+        [
+            ("Focus pane: ", false),
+            (" · Saved views · web-dashboard", false),
+        ]
+    );
+    let (visible, shifted) = display_label_and_marks(multi, "views", false, true);
+    assert_eq!(visible, "Save filters · Saved views · web-dashboard");
+    let shifted_text: Vec<(&str, bool)> = shifted
+        .into_iter()
+        .map(|(range, matched)| (&visible[range], matched))
+        .collect();
+    assert_eq!(
+        shifted_text,
+        [
+            (" · Saved ", false),
+            ("views", true),
+            (" · web-dashboard", false),
+        ]
+    );
+    // "Move pane to channel: " stays visible outside the move picker so moving
+    // a pane is never confused with opening a channel, and strips inside it.
+    let move_label = "Move pane to channel: Saved views · web-dashboard";
+    let (global_move, _) = display_label_and_marks(move_label, "move", false, true);
+    assert_eq!(global_move, move_label);
+    let (picker_move, _) = display_label_and_marks(move_label, "views", true, true);
+    assert_eq!(picker_move, "Saved views · web-dashboard");
+    // "Settings: " stays visible because it names the destination page.
+    let (settings_visible, _) = display_label_and_marks("Settings: Keyboard", "key", false, false);
+    assert_eq!(settings_visible, "Settings: Keyboard");
     // A command has no place to mute, and its matches stand alone.
     assert_eq!(text("New terminal", "term", false), [("term", true)]);
 }
@@ -2290,14 +2329,8 @@ fn palette_pane_labels_preserve_channel_title_precedence_across_live_renames() {
     assert_eq!(
         labels(&app),
         vec![
-            (
-                primary,
-                "Focus pane: Investigation ·  · Held workspace".into()
-            ),
-            (
-                secondary.id,
-                "Focus pane: New chat ·  · Held workspace".into(),
-            ),
+            (primary, "Focus pane: Investigation · Held workspace".into()),
+            (secondary.id, "Focus pane: New chat · Held workspace".into()),
         ]
     );
     Arc::make_mut(&mut app.durable).channels[1].title = "Renamed".into();
@@ -2307,10 +2340,10 @@ fn palette_pane_labels_preserve_channel_title_precedence_across_live_renames() {
     assert_eq!(
         labels(&app),
         vec![
-            (primary, "Focus pane: Renamed ·  · Held workspace".into()),
+            (primary, "Focus pane: Renamed · Held workspace".into()),
             (
                 secondary.id,
-                "Focus pane: Local title ·  · Held workspace".into(),
+                "Focus pane: Local title · Held workspace".into(),
             ),
         ]
     );
