@@ -258,6 +258,21 @@ define_assets() {
     done
     EXPECTED_BUNDLE=$(printf '%s\n' "${BUNDLE_ASSETS[@]}" | sort)
     EXPECTED_ASSETS=$(printf '%s\n' "${ASSETS[@]}" | sort)
+    # Small metadata, checksum, installer, and file-list assets downloaded even
+    # when large payloads are verified through GitHub's stated SHA-256 digests.
+    SMALL_SHIPPED=("$FULL_SIZES" SHA256SUMS SHA256SUMS-ceditor install.sh)
+    if "$MACOS"; then SMALL_SHIPPED+=(install-macos.sh SHA256SUMS-macos); fi
+    if "$ANDROID"; then SMALL_SHIPPED+=(SHA256SUMS-android); fi
+    if "$FILE_LISTS"; then
+        SMALL_SHIPPED+=("${FULL_ARCHIVE%.tar.gz}.files.json")
+        if "$MACOS"; then SMALL_SHIPPED+=("${MACOS_ARCHIVE%.tar.gz}.files.json"); fi
+    fi
+    SMALL_ASSETS=("${SMALL_SHIPPED[@]}")
+    for ((generation = 1; generation <= GENERATION; generation++)); do
+        name=$(metadata_name "$generation")
+        SMALL_ASSETS+=("$name" "$name.sig")
+    done
+    EXPECTED_SMALL_ASSETS=$(printf '%s\n' "${SMALL_ASSETS[@]}" | sort)
 }
 
 # One recognized file requires the whole platform asset set. For promotion,
@@ -440,6 +455,87 @@ check_manifest() {
         || fail "checksum verification failed: $manifest"
 }
 
+# Like check_manifest, comparing each listed SHA-256 against GitHub's stated
+# asset digests (which were already cross-checked for every downloaded small file).
+check_manifest_from_digests() {
+    local directory=$1 digests_file=$2 manifest=$3 line digest name actual expected stated
+    shift 3
+    local -a names=()
+    expected=$(printf '%s\n' "$@" | sort)
+    while IFS= read -r line || [[ -n $line ]]; do
+        [[ $line =~ ^([0-9a-f]{64})\ \ ([-A-Za-z0-9_.]+)$ ]] \
+            || fail "invalid checksum record in $manifest"
+        digest=${BASH_REMATCH[1]}
+        name=${BASH_REMATCH[2]}
+        stated=$(jq -er --arg name "$name" '.[$name].sha256 // empty' "$digests_file" 2>/dev/null) \
+            || fail "missing checksum payload in $manifest: $name"
+        [[ $digest == "$stated" ]] || fail "checksum verification failed: $manifest"
+        names+=("$name")
+    done < "$directory/$manifest"
+    actual=$(printf '%s\n' "${names[@]}" | sort)
+    [[ $actual == "$expected" ]] || fail "$manifest has missing, duplicate, or unexpected payloads"
+}
+
+check_checksums_from_digests() {
+    local directory=$1 digests_file=$2
+    check_manifest_from_digests "$directory" "$digests_file" SHA256SUMS "${LINUX_PAYLOADS[@]}"
+    check_manifest_from_digests "$directory" "$digests_file" SHA256SUMS-ceditor "$EDITOR_ARCHIVE"
+    if "$MACOS_IMAGE"; then
+        check_manifest_from_digests "$directory" "$digests_file" SHA256SUMS-macos \
+            "$MACOS_ARCHIVE" install-macos.sh "${MACOS_IMAGES[@]}"
+        jq -e --arg a "${MACOS_IMAGES[0]}" --arg b "${MACOS_IMAGES[1]}" \
+            '.[$a] != null and .[$a] == .[$b]' "$digests_file" >/dev/null \
+            || fail 'the stable macOS disk image differs from the versioned image'
+    elif "$MACOS"; then
+        check_manifest_from_digests "$directory" "$digests_file" SHA256SUMS-macos "$MACOS_ARCHIVE" install-macos.sh
+    fi
+}
+
+check_file_lists_from_digests() {
+    local directory=$1 digests_file=$2 protocol ipc_source oldest_matches oldest_protocol='' target list_file pieces_name
+    local -a targets=("$TARGET")
+    if "$MACOS"; then targets+=(aarch64-apple-darwin); fi
+    protocol=$(release_protocol_at "$SOURCE_COMMIT" "$TAG")
+    ipc_source=$(checkout_git show "$SOURCE_COMMIT:src/terminal/ipc.rs") \
+        || fail "cannot read src/terminal/ipc.rs at $SOURCE_COMMIT"
+    if grep -qF 'const OLDEST_PROTOCOL:' <<< "$ipc_source"; then
+        oldest_matches=$(sed -n 's/^pub const OLDEST_PROTOCOL: u16 = \([1-9][0-9]*\);$/\1/p' <<< "$ipc_source")
+        [[ -n $oldest_matches && $(wc -l <<< "$oldest_matches") == 1 && $oldest_matches =~ ^[1-9][0-9]*$ ]] \
+            || fail "cannot read the oldest protocol at $SOURCE_COMMIT"
+        ((oldest_matches <= protocol)) || fail "oldest protocol $oldest_matches exceeds protocol $protocol at $SOURCE_COMMIT"
+        oldest_protocol=$oldest_matches
+    fi
+    for target in "${targets[@]}"; do
+        list_file=$directory/cagents-$VERSION-$target.files.json
+        pieces_name=cagents-$VERSION-$target.pieces
+        jq -e --slurpfile digests "$digests_file" \
+            --arg version "$VERSION" --arg target "$target" --arg commit "$SOURCE_COMMIT" \
+            --argjson protocol "$protocol" --arg oldest "$oldest_protocol" --arg pieces "$pieces_name" '
+            type == "object"
+            and (keys == (if $oldest != "" then
+                    ["files", "oldest_protocol", "pieces", "product", "protocol", "schema", "source_commit", "target", "version"]
+                else
+                    ["files", "pieces", "product", "protocol", "schema", "source_commit", "target", "version"]
+                end))
+            and .schema == 1
+            and .product == "cagents"
+            and .version == $version
+            and .target == $target
+            and .source_commit == $commit
+            and .protocol == $protocol
+            and (if $oldest != "" then .oldest_protocol == ($oldest | tonumber) else (has("oldest_protocol") | not) end)
+            and ($digests[0][$pieces] | type == "object")
+            and (.pieces | type == "object"
+                and keys == ["name", "sha256", "size"]
+                and .name == $pieces
+                and .size == $digests[0][$pieces].size
+                and .sha256 == $digests[0][$pieces].sha256)
+            and (.files | type == "array" and length > 0)
+        ' "$list_file" >/dev/null \
+            || fail "the file list for $target does not match $TAG and its pieces digest"
+    done
+}
+
 check_checksums() {
     check_manifest "$1" SHA256SUMS "${LINUX_PAYLOADS[@]}"
     check_manifest "$1" SHA256SUMS-ceditor "$EDITOR_ARCHIVE"
@@ -461,14 +557,16 @@ tagged_signers() {
 }
 
 check_metadata() {
-    local protocol metadata_sha256
+    local directory=$1 digests_file=${2:-} protocol metadata_sha256
+    local -a digest_options=()
+    [[ -z $digests_file ]] || digest_options=(--digests "$digests_file")
     protocol=$(release_protocol_at "$SOURCE_COMMIT" "$TAG")
-    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check --dir "$1" --version "$VERSION" \
-        --source-commit "$SOURCE_COMMIT" "${METADATA_CHECK_OPTIONS[@]}") \
+    metadata_sha256=$("$ROOT_DIR/scripts/release-metadata" check --dir "$directory" --version "$VERSION" \
+        --source-commit "$SOURCE_COMMIT" "${METADATA_CHECK_OPTIONS[@]}" "${digest_options[@]}") \
         || fail 'release metadata does not match the supported schema, version, local tag commit and assets'
     [[ -z $EXPECTED_METADATA || $metadata_sha256 == "$EXPECTED_METADATA" ]] \
         || fail 'release metadata digest differs from the signed Actions bundle'
-    jq -e --argjson protocol "$protocol" '.protocol == $protocol' "$1/release-metadata.json" >/dev/null \
+    jq -e --argjson protocol "$protocol" '.protocol == $protocol' "$directory/release-metadata.json" >/dev/null \
         || fail "release metadata does not name the tagged daemon protocol $protocol"
     # Builds trust the keys their source lists; the tagged list must already
     # hold the signing key, so the release's own build accepts its successor.
@@ -476,7 +574,7 @@ check_metadata() {
         || fail "$TAG has no src/update/release-keys.pub"
     tagged_signers "$SOURCE_COMMIT" "$WORK_DIR/allowed-signers" \
         || fail "$TAG trusts no release signing key; see docs/releasing.md#signing"
-    verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/allowed-signers" \
+    verify_signature "$directory/release-metadata.json" "$directory/release-metadata.json.sig" "$WORK_DIR/allowed-signers" \
         || fail 'release-metadata.json.sig is not a signature by a key the tagged source trusts'
     # Every build of this generation reads this release, and so does every
     # build of an older one that it leads on: each must find a signature by a
@@ -487,13 +585,13 @@ check_metadata() {
     done
     for reader in "${readers[@]}"; do
         tagged_signers "${EARLIER_COMMITS[$reader]}" "$WORK_DIR/reader-signers" || fail "$reader trusts no release signing key"
-        verify_signature "$1/release-metadata.json" "$1/release-metadata.json.sig" "$WORK_DIR/reader-signers" \
+        verify_signature "$directory/release-metadata.json" "$directory/release-metadata.json.sig" "$WORK_DIR/reader-signers" \
             || fail "release-metadata.json.sig is not signed by a key $reader trusts, so its users could not update"
     done
-    [[ $(sed -n '/^DEFAULT_REPOSITORY=/p' "$1/install.sh") == "DEFAULT_REPOSITORY='$REPOSITORY'" ]] \
+    [[ $(sed -n '/^DEFAULT_REPOSITORY=/p' "$directory/install.sh") == "DEFAULT_REPOSITORY='$REPOSITORY'" ]] \
         || fail 'installer is not stamped for the canonical repository'
     if "$MACOS"; then
-        [[ $(sed -n '/^DEFAULT_REPOSITORY=/p' "$1/install-macos.sh") == "DEFAULT_REPOSITORY='$REPOSITORY'" ]] \
+        [[ $(sed -n '/^DEFAULT_REPOSITORY=/p' "$directory/install-macos.sh") == "DEFAULT_REPOSITORY='$REPOSITORY'" ]] \
             || fail 'macOS installer is not stamped for the canonical repository'
     fi
 }
@@ -757,10 +855,52 @@ cleanup() { rm -rf -- "$WORK_DIR"; }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
-# The assets of a release on GitHub, by name, id, size and upload time: nothing
-# is published if any changes after it was downloaded.
+# The assets of a release on GitHub, by name, id, size, digest and upload time:
+# nothing is published if any changes after it was read.
 served_assets() {
-    jq -c '[.assets[] | {name, id, size, updated_at}] | sort_by(.name)' <<< "$1"
+    jq -c '[.assets[] | {name, id, size, digest, updated_at}] | sort_by(.name)' <<< "$1"
+}
+
+# DIRECTORY holds exactly SMALL_ASSETS as nonempty regular files, each matching
+# the size and SHA-256 GitHub stated in GITHUB_ASSETS_FILE.
+check_small_downloads() {
+    local directory=$1 github_assets=$2 path asset actual_names actual_size actual_sha expected_pair
+    local -a names=()
+    [[ -d $directory ]] || fail "missing release directory: $directory"
+    shopt -s nullglob dotglob
+    for path in "$directory"/*; do
+        [[ -f $path && ! -L $path && -s $path ]] || fail "release asset is not a nonempty regular file: ${path##*/}"
+        names+=("${path##*/}")
+    done
+    shopt -u nullglob dotglob
+    actual_names=$(printf '%s\n' "${names[@]}" | sort)
+    [[ $actual_names == "$EXPECTED_SMALL_ASSETS" ]] \
+        || fail "downloaded metadata and checksums do not match the expected small asset set"
+    for asset in "${SMALL_ASSETS[@]}"; do
+        actual_size=$(wc -c < "$directory/$asset" | tr -d '[:space:]')
+        actual_sha=$(sha256sum "$directory/$asset")
+        actual_sha=${actual_sha%% *}
+        expected_pair=$(jq -er --arg name "$asset" '.[$name] | "\(.size) \(.sha256)"' "$github_assets" 2>/dev/null) \
+            || fail "GitHub gave no size and digest for $asset"
+        [[ "$actual_size $actual_sha" == "$expected_pair" ]] \
+            || fail "refusing to publish: downloaded $asset does not match the size and digest GitHub stated"
+    done
+}
+
+# DIRECTORY holds exactly SMALL_ASSETS as nonempty regular files (no symlinks).
+check_small_set() {
+    local directory=$1 path actual_names
+    local -a names=()
+    [[ -d $directory ]] || fail "missing release directory: $directory"
+    shopt -s nullglob dotglob
+    for path in "$directory"/*; do
+        [[ -f $path && ! -L $path && -s $path ]] || fail "release asset is not a nonempty regular file: ${path##*/}"
+        names+=("${path##*/}")
+    done
+    shopt -u nullglob dotglob
+    actual_names=$(printf '%s\n' "${names[@]}" | sort)
+    [[ $actual_names == "$EXPECTED_SMALL_ASSETS" ]] \
+        || fail "release directory does not hold the exact expected small asset set"
 }
 
 # What a release's body says from the moment everybody is offered it.
@@ -772,10 +912,14 @@ else
     EXPECTED_STATE='.draft == true' WORK_NAME=draft
 fi
 
+ON_GITHUB_DIGESTS=false
 if [[ -n $ON_GITHUB ]]; then
     # Promotion publishes the draft the release workflow left, and offering it
-    # to everybody ends the prerelease that made. Either reads the release back
-    # as the bundle it was made from and verifies it again from the start.
+    # to everybody ends the prerelease that made. When GitHub states a SHA-256
+    # digest for every asset, download only the small metadata, signature,
+    # checksum, installer and file-list assets and compare every large asset's
+    # stated size and digest against the signed metadata and checksums; if any
+    # asset lacks a SHA-256 digest, download and verify every asset as before.
     command -v gh >/dev/null 2>&1 || fail 'required command not found: gh'
     export GH_HOST=github.com GH_PROMPT_DISABLED=1
     unset GH_DEBUG
@@ -803,10 +947,45 @@ if [[ -n $ON_GITHUB ]]; then
         done
     fi
     select_platform_assets '' "$served_names"
+    expected_assets_json=$(printf '%s\n' "${ASSETS[@]}" | jq -R . | jq -sc 'sort')
+    jq -e --argjson expected "$expected_assets_json" '
+        ([.assets[].name] | all(type == "string" and length > 0))
+        and (([.assets[].name] | sort) == $expected)
+    ' <<< "$served_release" >/dev/null \
+        || fail "the $WORK_NAME of $TAG must hold exactly the ${#ASSETS[@]} expected assets"
+    if jq -ce '
+        reduce .assets[] as $a ({};
+            if (($a.name | type) != "string" or ($a.name | length) == 0
+                or ($a.size | type) != "number" or (($a.size | tojson | test("\\A[1-9][0-9]*\\z")) | not)
+                or ($a.digest | type) != "string"
+                or (($a.digest | test("\\Asha256:[0-9a-f]{64}\\z")) | not)
+                or has($a.name))
+            then error("missing or invalid digest")
+            else . + {($a.name): {size: $a.size, sha256: ($a.digest | ltrimstr("sha256:"))}}
+            end)
+    ' <<< "$served_release" > "$WORK_DIR/github-assets.json" 2>/dev/null; then
+        ON_GITHUB_DIGESTS=true
+    fi
     mkdir "$WORK_DIR/release"
-    gh release download "$TAG" --repo "$REPOSITORY" --dir "$WORK_DIR/release" \
-        || fail "cannot download the $WORK_NAME of $TAG"
-    check_asset_set "$WORK_DIR/release" --published
+    if "$ON_GITHUB_DIGESTS"; then
+        download_patterns=()
+        for asset in "${SMALL_ASSETS[@]}"; do
+            download_patterns+=(--pattern "$asset")
+        done
+        gh release download "$TAG" --repo "$REPOSITORY" --dir "$WORK_DIR/release" "${download_patterns[@]}" \
+            || fail "cannot download the metadata and checksums of $TAG"
+        check_small_downloads "$WORK_DIR/release" "$WORK_DIR/github-assets.json"
+        shipped_names_json=$(printf '%s\n' "${SHIPPED[@]}" | jq -R . | jq -sc 'sort')
+        jq -ce --argjson names "$shipped_names_json" '
+            with_entries(select(.key as $k | $names | index($k) != null))
+            | if (keys | sort) != $names then error("missing shipped digest") else . end
+        ' "$WORK_DIR/github-assets.json" > "$WORK_DIR/shipped-digests.json" \
+            || fail "cannot build shipped asset digest map for $TAG"
+    else
+        gh release download "$TAG" --repo "$REPOSITORY" --dir "$WORK_DIR/release" \
+            || fail "cannot download the $WORK_NAME of $TAG"
+        check_asset_set "$WORK_DIR/release" --published
+    fi
     served=$(sha256sum "$WORK_DIR/release/$OWN_METADATA")
     served=${served%% *}
     if [[ $served != "$REHEARSED" ]]; then
@@ -815,9 +994,15 @@ if [[ -n $ON_GITHUB ]]; then
         fail "the prerelease of $TAG is not what was rehearsed: its $OWN_METADATA has SHA-256 $served, the rehearsal's $REHEARSED"
     fi
     mkdir "$WORK_DIR/from-release"
-    for asset in "${SHIPPED[@]}"; do
-        cp -- "$WORK_DIR/release/$asset" "$WORK_DIR/from-release/$asset"
-    done
+    if "$ON_GITHUB_DIGESTS"; then
+        for asset in "${SMALL_SHIPPED[@]}"; do
+            cp -- "$WORK_DIR/release/$asset" "$WORK_DIR/from-release/$asset"
+        done
+    else
+        for asset in "${SHIPPED[@]}"; do
+            cp -- "$WORK_DIR/release/$asset" "$WORK_DIR/from-release/$asset"
+        done
+    fi
     cp -- "$WORK_DIR/release/$OWN_METADATA" "$WORK_DIR/from-release/release-metadata.json"
     cp -- "$WORK_DIR/release/$OWN_METADATA.sig" "$WORK_DIR/from-release/release-metadata.json.sig"
     DIST_DIR=$WORK_DIR/from-release
@@ -825,20 +1010,31 @@ fi
 
 # A private snapshot keeps uploads and comparisons bound to the bytes validated here.
 mkdir "$WORK_DIR/bundle"
-for asset in "${BUNDLE_ASSETS[@]}"; do
-    cp --reflink=auto --preserve=mode -- "$DIST_DIR/$asset" "$WORK_DIR/bundle/$asset"
-done
-DIST_DIR=$WORK_DIR/bundle
-check_asset_set "$DIST_DIR"
-check_checksums "$DIST_DIR"
-find_bridges
-check_metadata "$DIST_DIR"
-check_archive "$DIST_DIR" "$FULL_ARCHIVE" cagents dev.cagents.Cagents
-check_archive "$DIST_DIR" "$EDITOR_ARCHIVE" ceditor io.github.cagents.ceditor
-if "$MACOS"; then check_macos_archive "$DIST_DIR"; fi
-if "$FILE_LISTS"; then check_file_lists "$DIST_DIR"; fi
-if "$ANDROID"; then
-    "$ROOT_DIR/scripts/package-android" verify --dir "$DIST_DIR" --version "$VERSION"
+if "$ON_GITHUB_DIGESTS"; then
+    for asset in "${SMALL_SHIPPED[@]}" release-metadata.json release-metadata.json.sig; do
+        cp --reflink=auto --preserve=mode -- "$DIST_DIR/$asset" "$WORK_DIR/bundle/$asset"
+    done
+    DIST_DIR=$WORK_DIR/bundle
+    check_checksums_from_digests "$DIST_DIR" "$WORK_DIR/shipped-digests.json"
+    find_bridges
+    check_metadata "$DIST_DIR" "$WORK_DIR/shipped-digests.json"
+    if "$FILE_LISTS"; then check_file_lists_from_digests "$DIST_DIR" "$WORK_DIR/shipped-digests.json"; fi
+else
+    for asset in "${BUNDLE_ASSETS[@]}"; do
+        cp --reflink=auto --preserve=mode -- "$DIST_DIR/$asset" "$WORK_DIR/bundle/$asset"
+    done
+    DIST_DIR=$WORK_DIR/bundle
+    check_asset_set "$DIST_DIR"
+    check_checksums "$DIST_DIR"
+    find_bridges
+    check_metadata "$DIST_DIR"
+    check_archive "$DIST_DIR" "$FULL_ARCHIVE" cagents dev.cagents.Cagents
+    check_archive "$DIST_DIR" "$EDITOR_ARCHIVE" ceditor io.github.cagents.ceditor
+    if "$MACOS"; then check_macos_archive "$DIST_DIR"; fi
+    if "$FILE_LISTS"; then check_file_lists "$DIST_DIR"; fi
+    if "$ANDROID"; then
+        "$ROOT_DIR/scripts/package-android" verify --dir "$DIST_DIR" --version "$VERSION"
+    fi
 fi
 if [[ -z $ON_GITHUB ]] && ! "$SMOKE_TESTED"; then
     smoke_args=(--dist "$DIST_DIR" --version "$VERSION")
@@ -855,15 +1051,27 @@ fi
 # The release as published: its own metadata under the new names, and what
 # older builds read under the old ones.
 mkdir "$WORK_DIR/upload"
-for asset in "${SHIPPED[@]}"; do
-    cp --reflink=auto --preserve=mode -- "$DIST_DIR/$asset" "$WORK_DIR/upload/$asset"
-done
-cp -- "$WORK_DIR/bridges/"* "$WORK_DIR/upload/" 2>/dev/null || :
-cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/upload/$OWN_METADATA"
-cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/upload/$OWN_METADATA.sig"
-check_asset_set "$WORK_DIR/upload" --published
-printf 'Validated %s: %s assets, the signed metadata, checksums, archive layouts, and source %s\n' \
-    "$TAG" "${#ASSETS[@]}" "$SOURCE_COMMIT"
+if "$ON_GITHUB_DIGESTS"; then
+    for asset in "${SMALL_SHIPPED[@]}"; do
+        cp --reflink=auto --preserve=mode -- "$DIST_DIR/$asset" "$WORK_DIR/upload/$asset"
+    done
+    cp -- "$WORK_DIR/bridges/"* "$WORK_DIR/upload/" 2>/dev/null || :
+    cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/upload/$OWN_METADATA"
+    cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/upload/$OWN_METADATA.sig"
+    check_small_set "$WORK_DIR/upload"
+    printf 'Validated %s: %s assets by GitHub digests, the signed metadata, checksums, and source %s\n' \
+        "$TAG" "${#ASSETS[@]}" "$SOURCE_COMMIT"
+else
+    for asset in "${SHIPPED[@]}"; do
+        cp --reflink=auto --preserve=mode -- "$DIST_DIR/$asset" "$WORK_DIR/upload/$asset"
+    done
+    cp -- "$WORK_DIR/bridges/"* "$WORK_DIR/upload/" 2>/dev/null || :
+    cp -- "$DIST_DIR/release-metadata.json" "$WORK_DIR/upload/$OWN_METADATA"
+    cp -- "$DIST_DIR/release-metadata.json.sig" "$WORK_DIR/upload/$OWN_METADATA.sig"
+    check_asset_set "$WORK_DIR/upload" --published
+    printf 'Validated %s: %s assets, the signed metadata, checksums, archive layouts, and source %s\n' \
+        "$TAG" "${#ASSETS[@]}" "$SOURCE_COMMIT"
+fi
 if "$VERIFY_ONLY"; then
     exit 0
 fi
@@ -1069,15 +1277,16 @@ assert_owned_release "$release"
 RELEASE_ID=$(jq -er '.id | select(type == "number")' <<< "$release")
 
 # A previous interrupted upload may contain only part of this same bundle.
-existing_assets=$(jq -r '.assets[].name' <<< "$release")
-while IFS= read -r asset; do
-    [[ -z $asset ]] && continue
-    found=false
-    for expected in "${ASSETS[@]}"; do
-        [[ $asset != "$expected" ]] || found=true
-    done
-    "$found" || fail "owned $WORK_NAME contains an unexpected asset: $asset"
-done <<< "$existing_assets"
+expected_assets_json=$(printf '%s\n' "${ASSETS[@]}" | jq -R . | jq -sc 'sort')
+unexpected_asset=$(jq -r --argjson expected "$expected_assets_json" '
+    [.assets[].name | select((type != "string") or (($expected | index(.)) == null))]
+    | .[0] // empty
+' <<< "$release")
+if jq -e --argjson expected "$expected_assets_json" '
+    any(.assets[].name; (type != "string") or (($expected | index(.)) == null))
+' <<< "$release" >/dev/null; then
+    fail "owned $WORK_NAME contains an unexpected asset: $unexpected_asset"
+fi
 
 read_owned_release() {
     local current
@@ -1116,20 +1325,36 @@ else
             || fail "$TAG leads builds of trust generation $generation to ${leads_to:-nothing}, not to $must_lead_to as the releases on GitHub now ask; $remedy"
     done
 fi
-check_asset_set "$WORK_DIR/downloaded" --published
-for asset in "${ASSETS[@]}"; do
-    cmp -- "$WORK_DIR/upload/$asset" "$WORK_DIR/downloaded/$asset" \
-        || fail "refusing to publish: GitHub served different bytes for $asset"
-done
-# The served release, read back as the bundle it was published from.
-mkdir "$WORK_DIR/served"
-for asset in "${SHIPPED[@]}"; do
-    cp -- "$WORK_DIR/downloaded/$asset" "$WORK_DIR/served/$asset"
-done
-cp -- "$WORK_DIR/downloaded/$OWN_METADATA" "$WORK_DIR/served/release-metadata.json"
-cp -- "$WORK_DIR/downloaded/$OWN_METADATA.sig" "$WORK_DIR/served/release-metadata.json.sig"
-check_checksums "$WORK_DIR/served"
-check_metadata "$WORK_DIR/served"
+if "$ON_GITHUB_DIGESTS"; then
+    check_small_downloads "$WORK_DIR/downloaded" "$WORK_DIR/github-assets.json"
+    for asset in "${SMALL_ASSETS[@]}"; do
+        cmp -- "$WORK_DIR/upload/$asset" "$WORK_DIR/downloaded/$asset" \
+            || fail "refusing to publish: GitHub served different bytes for $asset"
+    done
+    mkdir "$WORK_DIR/served"
+    for asset in "${SMALL_SHIPPED[@]}"; do
+        cp -- "$WORK_DIR/downloaded/$asset" "$WORK_DIR/served/$asset"
+    done
+    cp -- "$WORK_DIR/downloaded/$OWN_METADATA" "$WORK_DIR/served/release-metadata.json"
+    cp -- "$WORK_DIR/downloaded/$OWN_METADATA.sig" "$WORK_DIR/served/release-metadata.json.sig"
+    check_checksums_from_digests "$WORK_DIR/served" "$WORK_DIR/shipped-digests.json"
+    check_metadata "$WORK_DIR/served" "$WORK_DIR/shipped-digests.json"
+else
+    check_asset_set "$WORK_DIR/downloaded" --published
+    for asset in "${ASSETS[@]}"; do
+        cmp -- "$WORK_DIR/upload/$asset" "$WORK_DIR/downloaded/$asset" \
+            || fail "refusing to publish: GitHub served different bytes for $asset"
+    done
+    # The served release, read back as the bundle it was published from.
+    mkdir "$WORK_DIR/served"
+    for asset in "${SHIPPED[@]}"; do
+        cp -- "$WORK_DIR/downloaded/$asset" "$WORK_DIR/served/$asset"
+    done
+    cp -- "$WORK_DIR/downloaded/$OWN_METADATA" "$WORK_DIR/served/release-metadata.json"
+    cp -- "$WORK_DIR/downloaded/$OWN_METADATA.sig" "$WORK_DIR/served/release-metadata.json.sig"
+    check_checksums "$WORK_DIR/served"
+    check_metadata "$WORK_DIR/served"
+fi
 check_remote_tag
 # Never publish below a newer release, nor a second one of a version. Even a
 # newer prerelease counts: this one's number is used up once it is out.

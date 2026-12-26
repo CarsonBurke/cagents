@@ -14,9 +14,10 @@ the next generation (see docs/releasing.md#trust-generations).
 
   write --dir DIR --version V --source-commit SHA --protocol N [--notes FILE]
         write DIR/release-metadata.json for the files in DIR
-  check --dir DIR [--version V] [--source-commit SHA] [--require-assets {linux,desktop}]
-        check its schema and every listed file's size and digest, then print
-        the metadata's SHA-256. The Actions inventories require all Linux
+  check --dir DIR [--version V] [--source-commit SHA] [--require-assets {linux,desktop}] [--digests FILE]
+        check its schema and every listed file's size and digest (or stated
+        digests in FILE cross-checked against any local files in DIR), then
+        print the metadata's SHA-256. The Actions inventories require all Linux
         assets, including AppImages, and for desktop also all Apple Silicon assets
   assemble --linux LINUX --macos MACOS [--files FILES] --output DIR --version V --source-commit SHA
         verify and combine the unsigned Linux bundle, the macOS assets and, from
@@ -228,8 +229,11 @@ def require_inventory(actual: set[str], expected: set[str], description: str) ->
 
 
 def check_manifest(directory: Path, name: str, members: set[str], assets: dict) -> None:
+    manifest_path = directory / name
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise Refused(f"{directory} has no regular {name}")
     seen = set()
-    for line in (directory / name).read_bytes().splitlines():
+    for line in manifest_path.read_bytes().splitlines():
         match = CHECKSUM_LINE.fullmatch(line)
         if match is None:
             raise Refused(f"invalid checksum record in {name}")
@@ -285,7 +289,10 @@ def check_android(directory: Path, version: str, assets: dict):
         raise Refused(f"{alias} differs from {apk}")
     sha = assets[apk]["sha256"]
     manifest = f"{sha}  {apk}\n{sha}  {alias}\n".encode("ascii")
-    if (directory / checksums).read_bytes() != manifest:
+    checksum_path = directory / checksums
+    if checksum_path.is_symlink() or not checksum_path.is_file():
+        raise Refused(f"{directory} has no regular {checksums}")
+    if checksum_path.read_bytes() != manifest:
         raise Refused(f"{checksums} does not match the two APKs")
 
 
@@ -353,13 +360,19 @@ def read_metadata_bytes(path: Path) -> bytes:
     return raw
 
 
+def _unique_json_object(label: str):
+    def parse(fields: list[tuple[str, object]]) -> dict[str, object]:
+        result = {}
+        for name, value in fields:
+            if name in result:
+                raise Refused(f"{label} contains a duplicate JSON field {name!r}")
+            result[name] = value
+        return result
+    return parse
+
+
 def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
-    result = {}
-    for name, value in fields:
-        if name in result:
-            raise Refused(f"{METADATA} contains a duplicate JSON field {name!r}")
-        result[name] = value
-    return result
+    return _unique_json_object(METADATA)(fields)
 
 
 def read_document(path: Path, version: str | None, source_commit: str | None) -> tuple[dict, bytes]:
@@ -413,11 +426,53 @@ def renote(path: Path, version: str, source_commit: str, text: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def read_digests(path: Path) -> dict[str, dict]:
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"digests file is not a regular file: {path}")
+    try:
+        raw = read_metadata_bytes(path)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object(path.name))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise Refused(f"cannot read digests file {path}: {error}") from None
+    if not isinstance(data, dict) or not data:
+        raise Refused(f"{path} must map asset names to sizes and digests")
+    assets: dict[str, dict] = {}
+    for name, entry in data.items():
+        if (not isinstance(name, str) or name in {".", ".."}
+                or not NAME.fullmatch(name) or PUBLISHED_METADATA.fullmatch(name)
+                or not isinstance(entry, dict) or set(entry) != {"size", "sha256"}
+                or type(entry["size"]) is not int or entry["size"] <= 0
+                or not isinstance(entry["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            raise Refused(f"{path} has an invalid asset entry for {name!r}")
+        assets[name] = {"size": entry["size"], "sha256": entry["sha256"]}
+    return assets
+
+
 def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
-                    required_assets: str | None) -> tuple[dict, str]:
+                    required_assets: str | None, digests_path: Path | None = None) -> tuple[dict, str]:
     metadata, raw = read_document(directory / METADATA, version, source_commit)
     protocol, notes = metadata["protocol"], metadata["notes"]
-    expected = build(directory, metadata.get("version", ""), metadata.get("source_commit", ""), protocol, notes)
+    resolved_version = metadata.get("version", "")
+    resolved_commit = metadata.get("source_commit", "")
+    if digests_path is None:
+        expected = build(directory, resolved_version, resolved_commit, protocol, notes)
+    else:
+        digests = read_digests(digests_path)
+        local_files = describe_files(payloads(directory))
+        for name, local in local_files.items():
+            if name not in digests:
+                raise Refused(f"{directory} holds unexpected file {name} absent from {digests_path}")
+            if digests[name] != local:
+                raise Refused(f"{name} differs from the digest stated in {digests_path}")
+        expected = compose(resolved_version, resolved_commit, protocol, notes, digests)
+        check_android(directory, resolved_version, digests)
+        dmg, dmg_alias = dmg_names(resolved_version)
+        if {dmg, dmg_alias} & set(digests):
+            if not ({dmg, dmg_alias} <= set(digests)):
+                raise Refused(f"a macOS disk image release needs {dmg} and {dmg_alias}")
+            if digests[dmg] != digests[dmg_alias]:
+                raise Refused(f"{dmg_alias} differs from {dmg}")
     # JSON preserves the type distinctions that Python equality collapses.
     if encode(metadata) != encode(expected):
         listed, present = set(metadata.get("assets", {})), set(expected["assets"])
@@ -430,14 +485,23 @@ def verified_bundle(directory: Path, version: str | None, source_commit: str | N
         signature = directory / SIGNATURE
         if required_assets == "desktop" and signature.is_file() and not signature.is_symlink():
             expected_names.add(SIGNATURE)
-        require_inventory({file.name for file in directory.iterdir()}, expected_names,
-                          f"the Actions {required_assets} bundle directory")
+        actual_names = {file.name for file in directory.iterdir()}
+        if digests_path is None:
+            require_inventory(actual_names, expected_names, f"the Actions {required_assets} bundle directory")
+        else:
+            extra = sorted(actual_names - expected_names)
+            if extra:
+                raise Refused(
+                    f"the Actions {required_assets} bundle directory has unexpected assets ({', '.join(extra)})"
+                )
+            if required_assets == "desktop" and signature.is_symlink():
+                raise Refused(f"{directory} has a symlinked {SIGNATURE}")
     return metadata, hashlib.sha256(raw).hexdigest()
 
 
 def check(directory: Path, version: str | None, source_commit: str | None,
-          required_assets: str | None = None) -> tuple[str, str]:
-    metadata, metadata_hash = verified_bundle(directory, version, source_commit, required_assets)
+          required_assets: str | None = None, digests_path: Path | None = None) -> tuple[str, str]:
+    metadata, metadata_hash = verified_bundle(directory, version, source_commit, required_assets, digests_path)
     return metadata["version"], metadata_hash
 
 
@@ -911,6 +975,7 @@ def main() -> int:
     check_parser.add_argument("--version")
     check_parser.add_argument("--source-commit")
     check_parser.add_argument("--require-assets", choices=("linux", "desktop"))
+    check_parser.add_argument("--digests", type=Path)
     for command in ("check-listed", "renote"):
         listed_parser = commands.add_parser(command)
         listed_parser.add_argument("--metadata", type=Path, required=True)
@@ -962,7 +1027,7 @@ def main() -> int:
             print(hashlib.sha256(raw).hexdigest())
         elif arguments.command == "check":
             _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit,
-                                     arguments.require_assets)
+                                     arguments.require_assets, arguments.digests)
             print(metadata_hash)
         elif arguments.command == "check-listed":
             print(listed_bundle(arguments.metadata, arguments.version, arguments.source_commit)[1])
