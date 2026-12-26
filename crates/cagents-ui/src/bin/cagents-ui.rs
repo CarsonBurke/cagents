@@ -1003,19 +1003,20 @@ fn open(
             tracing::debug!(%error, "Could not read the fonts ahead");
         }
     };
-    let facts = match &mut words {
+    let (facts, verified_takeover) = match &mut words {
         Some(words) if takes_over => {
             // The window stands still for whatever is only done once it is
             // this program's.
             prepare_renderer();
             let own = take_over::own_tree().ok_or("this program belongs to no version")?;
-            words.take(&own)?
+            let taken = words.take(&own)?;
+            (taken.facts, taken.daemon_verified)
         }
-        _ => Facts::new(),
+        _ => (Facts::new(), false),
     };
     let startup = (|| -> Result<_, Box<dyn std::error::Error>> {
         let lease = if let (true, Some(slot)) = (follows_another, slot) {
-            take_over::lease(slot, take_over::FAILED)?
+            take_over::lease(slot, take_over::FAILED, verified_takeover)?
         } else {
             let mut notice_shown = false;
             cagents::instance::WindowLease::acquire_waiting(new_window, slot, &mut |waited| {

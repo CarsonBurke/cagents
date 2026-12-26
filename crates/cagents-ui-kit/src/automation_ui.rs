@@ -4820,10 +4820,11 @@ impl State {
         let progress = self.header_progress(busy);
         let Some(trail) = trail else {
             let new = (!busy).then_some(Action::New);
-            // A narrow pane keeps one row by naming the command in its
-            // tooltip instead of its label.
+            // A narrow pane keeps one row by using a compact + icon matching
+            // the compact tabs and trimming outer horizontal padding.
             let button: Element<'_, Action> = if compact {
                 crate::ui_controls::icon_button(crate::ui_controls::Icon::Plus, "New automation")
+                    .compact()
                     .on_press_maybe(new)
                     .into()
             } else {
@@ -4840,11 +4841,15 @@ impl State {
             }
             let toolbar = toolbar
                 .push(button)
-                .spacing(space::S)
+                .spacing(if compact { space::XS } else { space::S })
                 .line_spacing(space::XS)
-                .line_height(crate::design::PRIMARY_CONTROL_SIZE);
+                .line_height(if compact {
+                    crate::design::COMPACT_CONTROL_SIZE
+                } else {
+                    crate::design::PRIMARY_CONTROL_SIZE
+                });
             return widget::container(toolbar)
-                .padding([space::S, space::L])
+                .padding([space::S, if compact { space::M } else { space::L }])
                 .width(Length::Fill)
                 .into();
         };
@@ -5635,6 +5640,11 @@ impl State {
                 Some(Action::Search(String::new())),
             );
             let side_by_side = width >= SIDE_BY_SIDE_WIDTH;
+            let showing_detail = self.selected.is_some()
+                || matches!(
+                    self.pending,
+                    Some((_, Pending::Show { .. } | Pending::Reload))
+                );
             // The field stays put while its rows scroll beneath it.
             let list = widget::column::with_children(vec![
                 widget::container(search)
@@ -5650,11 +5660,8 @@ impl State {
                     )
                     .id(widget::Id::new("automations.list"))
                     .direction(vertical())
-                    .height(if side_by_side {
-                        Length::Fill
-                    } else {
-                        Length::Shrink
-                    }),
+                    .class(cosmic::style::iced::Scrollable::Minimal)
+                    .height(Length::Fill),
                     crate::design::base,
                 ),
             ])
@@ -5670,19 +5677,39 @@ impl State {
                 ])
                 .height(Length::Fill)
                 .into()
+            } else if showing_detail {
+                // On narrow panes, drill into the selected automation instead
+                // of slicing the list at 40% above a cramped detail area.
+                let back = widget::container(
+                    crate::ui_controls::button::quiet("All automations")
+                        .icon(crate::ui_controls::Icon::ChevronLeft)
+                        .on_press_maybe((!busy).then_some(Action::Browse)),
+                )
+                .padding([space::XS, space::M, 0.0, space::M])
+                .width(Length::Fill);
+                widget::column::with_children(vec![back.into(), content])
+                    .height(Length::Fill)
+                    .into()
             } else {
-                // Stacked, the list takes the height of its rows up to a
-                // share of the pane, leaving the rest to the selection.
-                widget::column::with_children(vec![
-                    widget::container(list)
-                        .width(Length::Fill)
-                        .max_height(size.height * STACKED_LIST_SHARE)
-                        .into(),
-                    crate::design::horizontal_rule(),
-                    content,
-                ])
-                .height(Length::Fill)
-                .into()
+                let mut column = widget::column::with_capacity(3).width(Length::Fill);
+                if let Some(error) = &self.error
+                    && self.draft.is_none()
+                    && list_failure != Some(error.as_str())
+                {
+                    column = column.push(
+                        widget::container(crate::design::failure(error))
+                            .padding([space::S, space::M, 0.0, space::M])
+                            .width(Length::Fill),
+                    );
+                }
+                if let Some(notice) = &self.notice {
+                    column = column.push(
+                        widget::container(crate::design::body(notice))
+                            .padding([space::S, space::M, 0.0, space::M])
+                            .width(Length::Fill),
+                    );
+                }
+                column.push(list).height(Length::Fill).into()
             }
         };
         // Its place is kept while there is none: a field typed into beneath it
@@ -5695,14 +5722,16 @@ impl State {
                 .map_or_else(
                     || widget::Space::new().into(),
                     |refusal| {
-                        Element::from(
+                        crate::interaction::overflow_fade_y(
                             widget::scrollable(
                                 widget::container(refusal)
                                     .padding([space::S, space::L])
                                     .width(Length::Fill),
                             )
                             .direction(vertical())
+                            .class(cosmic::style::iced::Scrollable::Minimal)
                             .width(Length::Fill),
+                            crate::design::base,
                         )
                     },
                 ),

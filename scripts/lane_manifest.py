@@ -16,13 +16,20 @@ import tomllib
 
 DAEMON_EXCLUDED_PACKAGES: frozenset[str] = frozenset({"ghostty-vt", "ghostty-vt-sys"})
 # The lanes GitHub's Rust workflow builds, lints and tests on main; see scripts/rust-ci.
-GITHUB_LANES: tuple[str, ...] = ("cli", "editor", "ui", "host")
-# The package and executable each of those lanes ships.
+GITHUB_LANES: tuple[str, ...] = ("cli", "editor", "ui", "host", "dictate", "cef")
+# The package and executable each of those lanes ships, and any extra Cargo
+# features its release build enables.
 PRODUCTS: dict[str, tuple[str, str]] = {
     "cli": ("cagents-cli", "cagents"),
     "editor": ("ceditor", "ceditor"),
     "ui": ("cagents-ui", "cagents-ui"),
     "host": ("cagents-host", "cagentsd"),
+    "dictate": ("cagents-dictate", "cagents-dictate"),
+    "cef": ("cagents-browser", "cagents-browser"),
+}
+PRODUCT_FEATURES: dict[str, tuple[str, ...]] = {
+    "dictate": ("engine",),
+    "cef": ("engine",),
 }
 # The stack of the application's main thread on Linux and macOS, in bytes.
 # `test:ui` in `mise.toml` has the same number.
@@ -136,8 +143,6 @@ def sentinel_check_lanes(root: Path) -> dict[str, list[str]]:
     return {
         "daemon": lanes["host"].cargo_package_args(exclude=DAEMON_EXCLUDED_PACKAGES),
         "ui": ["-p", "cagents", "--features", "ui"],
-        "dictate": lanes["dictate"].cargo_package_args(),
-        "cef": lanes["cef"].cargo_package_args(),
         "transcript": lanes["transcript"].cargo_package_args(),
     }
 

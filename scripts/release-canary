@@ -1,0 +1,1404 @@
+#!/usr/bin/python3
+"""Run and merge published-release upgrade canaries directly against GitHub Releases.
+
+Each platform installs the newest offered release older than VERSION from GitHub
+Releases into an isolated scripts/rehearse-update private root, starts live work
+(terminal, offline fixture chat, queued prompt) and an app window, waits if
+needed for vVERSION to appear on GitHub Releases with signed metadata and
+assets, updates directly from GitHub by naming VERSION (no file feed, no local
+recompilation, real embedded signing keys), and verifies the upgraded daemon,
+work, and window.
+
+Outcome classification (matching docs/releasing.md#canaries):
+  - "passed": installed, upgraded from GitHub, and verified cleanly.
+  - "failed": ONLY when the machine worked and the upgrade itself failed
+              (update command failed, signature/version mismatch, lost/stuck
+              work, or window did not return on VERSION). Blocks offering.
+  - "not run": infrastructure/harness trouble (no runner, GitHub download or
+              wait timeout, network outage, or pre-upgrade setup failure).
+"""
+
+from __future__ import annotations
+
+import sys
+
+sys.dont_write_bytecode = True
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
+sys.path.insert(0, str(SCRIPTS_DIR))
+import prove_update_providers
+import script_loader
+
+torture = script_loader.load_sibling(__file__, "torture_restart", "torture-restart")
+REHEARSE = SCRIPTS_DIR / "rehearse-update"
+PTY_HELPER = SCRIPTS_DIR / "rehearse_update_pty.py"
+
+# Pre-0.2.20 macOS releases lacked the Darwin retained-actor SCM_RIGHTS watch
+# fix (#11296), so Claude chats on v0.2.18/v0.2.19 macOS lose readiness wakeups.
+# Seed with the counting Codex fixture when starting from < 0.2.20 on macOS,
+# and verify a fresh Claude chat on the upgraded >= 0.2.20 daemon instead.
+MACOS_CLAUDE_RETAINED_FIX_VERSION = (0, 2, 20)
+
+VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+REPO_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
+
+PLATFORMS = ("x86_64-unknown-linux-gnu", "aarch64-apple-darwin")
+VALID_STATES = ("passed", "failed", "not run")
+
+# Transient transport/network errors from curl or the updater should be
+# classified as "not run" rather than abandoning a healthy release version.
+NETWORK_ERROR_RE = re.compile(
+    r"Could not resolve host|Connection timed out|Operation timed out|"
+    r"Failed to connect|Network is unreachable|Temporary failure in name resolution|"
+    r"curl: \((?:6|7|28|35|52|56)\)|HTTP/2 stream .* was not closed cleanly|"
+    r"Recv failure: Connection reset|SSL connect error|timed out waiting for release",
+    re.IGNORECASE,
+)
+
+
+class CanaryError(RuntimeError):
+    """Error carrying a canary verdict classification ('not run' or 'failed')."""
+
+    def __init__(self, status: str, message: str):
+        super().__init__(message)
+        if status not in ("not run", "failed"):
+            raise ValueError(f"invalid error status: {status!r}")
+        self.status = status
+
+
+def parse_version(version: str) -> tuple[int, int, int]:
+    match = VERSION_RE.fullmatch(version.strip())
+    if not match:
+        raise ValueError(f"version must be stable semver X.Y.Z without leading v: {version!r}")
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def current_platform() -> str:
+    if sys.platform == "darwin":
+        return "aarch64-apple-darwin"
+    return "x86_64-unknown-linux-gnu"
+
+
+def platform_assets(version: str, target: str) -> tuple[str, str, str]:
+    archive = f"cagents-{version}-{target}.tar.gz"
+    if target == "aarch64-apple-darwin":
+        return archive, "install-macos.sh", "SHA256SUMS-macos"
+    return archive, "install.sh", "SHA256SUMS"
+
+
+def platform_install_prefix(root: Path, target: str) -> Path:
+    if target == "aarch64-apple-darwin":
+        return root / "home/Library/Application Support/cagents-install"
+    return root / "home/.local/share/cagents-install"
+
+
+def github_headers() -> dict[str, str]:
+    headers = {
+        "User-Agent": "cagents-release-canary/1",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def http_get_bytes(url: str, *, timeout: float = 30.0, api: bool = False) -> tuple[int, bytes]:
+    headers = github_headers() if api else {"User-Agent": "cagents-release-canary/1"}
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+def http_head_ok(url: str, *, timeout: float = 20.0) -> bool:
+    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "cagents-release-canary/1"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return 200 <= response.status < 400
+    except urllib.error.HTTPError as error:
+        if error.code == 405:
+            # Fallback to tiny ranged GET if HEAD is disallowed on a redirect target.
+            ranged = urllib.request.Request(
+                url,
+                headers={"User-Agent": "cagents-release-canary/1", "Range": "bytes=0-0"},
+            )
+            try:
+                with urllib.request.urlopen(ranged, timeout=timeout) as response:
+                    return response.status in (200, 206)
+            except (urllib.error.URLError, OSError):
+                return False
+        return False
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def download_file(url: str, dest: Path, *, retries: int = 3, timeout: float = 120.0) -> None:
+    last_error = None
+    for attempt in range(1, retries + 1):
+        try:
+            request = urllib.request.Request(url, headers={"User-Agent": "cagents-release-canary/1"})
+            with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as handle:
+                shutil.copyfileobj(response, handle)
+            return
+        except (urllib.error.URLError, OSError) as error:
+            last_error = error
+            if attempt < retries:
+                time.sleep(min(2.0 * attempt, 6.0))
+    raise CanaryError("not run", f"failed to download {url}: {last_error}")
+
+
+def select_from_version(releases: list[dict], target_version: str, target_platform: str) -> str:
+    """Choose the newest offered (non-draft, non-prerelease) release strictly older than target_version."""
+    wanted = parse_version(target_version)
+    candidates: list[tuple[tuple[int, int, int], str]] = []
+    for release in releases:
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        tag = str(release.get("tag_name") or "")
+        if not tag.startswith("v"):
+            continue
+        version = tag[1:]
+        try:
+            parsed = parse_version(version)
+        except ValueError:
+            continue
+        if parsed >= wanted:
+            continue
+        archive, installer, checksums = platform_assets(version, target_platform)
+        asset_names = {str(asset.get("name") or "") for asset in (release.get("assets") or [])}
+        if {archive, installer, checksums}.issubset(asset_names):
+            candidates.append((parsed, version))
+    if not candidates:
+        raise CanaryError(
+            "not run",
+            f"no offered release older than {target_version} with {target_platform} assets found",
+        )
+    candidates.sort(key=lambda item: item[0])
+    return candidates[-1][1]
+
+
+def fetch_from_version(repository: str, target_version: str, target_platform: str) -> str:
+    url = f"https://api.github.com/repos/{repository}/releases?per_page=50"
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            status, body = http_get_bytes(url, timeout=30.0, api=True)
+            if status == 200:
+                return select_from_version(json.loads(body.decode("utf-8")), target_version, target_platform)
+            last_error = f"HTTP {status}"
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            last_error = str(error)
+        if attempt < 3:
+            time.sleep(2.0 * attempt)
+    raise CanaryError("not run", f"could not query GitHub Releases to resolve from_version: {last_error}")
+
+
+def verify_sha256sums(directory: Path, checksums_name: str, required_files: list[str]) -> None:
+    checksums_path = directory / checksums_name
+    expected: dict[str, str] = {}
+    for line in checksums_path.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([-A-Za-z0-9_.]+)", line.strip())
+        if match:
+            expected[match.group(2)] = match.group(1)
+    for name in required_files:
+        want = expected.get(name)
+        if not want:
+            raise CanaryError("not run", f"{checksums_name} does not list {name}")
+        actual = hashlib.sha256((directory / name).read_bytes()).hexdigest()
+        if actual != want:
+            raise CanaryError("not run", f"checksum mismatch for {name}: expected {want}, got {actual}")
+
+
+def probe_published_metadata(
+    repository: str,
+    version: str,
+    target_platform: str,
+    *,
+    fetch_bytes=http_get_bytes,
+    head_ok=http_head_ok,
+) -> tuple[str, str] | None:
+    """Return (metadata_name, metadata_sha256) once vVERSION's signed metadata and assets are live."""
+    base = f"https://github.com/{repository}/releases/download/v{version}"
+    chosen_name = None
+    chosen_bytes = None
+    for name in ("release-metadata-3.json", "release-metadata-2.json", "release-metadata.json"):
+        try:
+            status, body = fetch_bytes(f"{base}/{name}", timeout=20.0)
+        except (urllib.error.URLError, OSError):
+            return None
+        if status == 200 and body:
+            chosen_name = name
+            chosen_bytes = body
+            break
+        if status not in (404, 410):
+            return None
+    if chosen_name is None or chosen_bytes is None:
+        return None
+    try:
+        sig_status, sig_body = fetch_bytes(f"{base}/{chosen_name}.sig", timeout=20.0)
+    except (urllib.error.URLError, OSError):
+        return None
+    if sig_status != 200 or not sig_body:
+        return None
+    try:
+        metadata = json.loads(chosen_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if metadata.get("version") != version:
+        return None
+    archive, installer, checksums = platform_assets(version, target_platform)
+    required = [archive, installer, checksums]
+    if parse_version(version) >= (0, 2, 20):
+        stem = archive.removesuffix(".tar.gz")
+        required.extend([f"{stem}.files.json", f"{stem}.pieces"])
+    assets = metadata.get("assets") or {}
+    if not all(name in assets for name in required):
+        return None
+    if not all(head_ok(f"{base}/{name}") for name in required):
+        return None
+    return chosen_name, hashlib.sha256(chosen_bytes).hexdigest()
+
+
+def wait_for_release(
+    repository: str,
+    version: str,
+    target_platform: str,
+    wait_minutes: float,
+    log,
+    *,
+    poll_seconds: float = 5.0,
+) -> tuple[str, str]:
+    deadline = time.monotonic() + max(0.0, wait_minutes) * 60.0
+    attempt = 0
+    while True:
+        attempt += 1
+        found = probe_published_metadata(repository, version, target_platform)
+        if found is not None:
+            name, digest = found
+            log(f"v{version} is live on GitHub ({name}, sha256={digest})")
+            return name, digest
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise CanaryError(
+                "not run",
+                f"timed out waiting for release v{version} on {repository} after {wait_minutes:.1f} min",
+            )
+        if attempt == 1 or attempt % 12 == 0:
+            log(f"waiting for v{version} to appear on GitHub ({remaining:.0f}s left)...")
+        time.sleep(min(poll_seconds, remaining))
+
+
+def ask_daemon_hello(socket_path: Path, timeout: float = 3.0) -> dict | None:
+    payload = json.dumps({"ask": "hello"}).encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(timeout)
+            stream.connect(str(socket_path))
+            stream.sendall(struct.pack(">I", len(payload)) + payload)
+            with stream.makefile("rb") as reader:
+                header = reader.read(4)
+                if len(header) < 4:
+                    return None
+                length = struct.unpack(">I", header)[0]
+                return json.loads(reader.read(length)).get("hello")
+    except (OSError, ValueError):
+        return None
+
+
+def version_matches_tree(exe_path: str | None, version: str) -> bool:
+    if not exe_path:
+        return False
+    parts = Path(exe_path).resolve().parts
+    for index, part in enumerate(parts):
+        if part == "versions" and index + 1 < len(parts):
+            tree = parts[index + 1]
+            return tree == version or tree.startswith(f"{version}-")
+    return False
+
+
+def find_ui_processes(root: Path, version: str | None = None) -> list[dict]:
+    found = []
+    for proc in torture.discover_root_processes(root):
+        argv = proc.get("argv") or []
+        exe = proc.get("exe")
+        if not argv or not exe:
+            continue
+        if Path(argv[0]).name != "cagents-ui" and Path(exe).name != "cagents-ui":
+            continue
+        if argv[1:2] == ["--watch-window"]:
+            continue
+        if version is not None and not version_matches_tree(exe, version):
+            continue
+        found.append(proc)
+    return found
+
+
+def linux_window_leases(runtime_dir: Path) -> list[Path]:
+    """Return active per-slot or legacy UI window lease lock files in XDG_RUNTIME_DIR."""
+    if not runtime_dir.is_dir():
+        return []
+    leases = []
+    for path in runtime_dir.glob("cagents-ui.lock*"):
+        name = path.name
+        if name.endswith(".update") or "-startup-notice" in name:
+            continue
+        if name == "cagents-ui.lock" or name.startswith("cagents-ui.lock."):
+            leases.append(path)
+    return sorted(leases)
+
+
+def macos_windows_for_pid(pid: int) -> list[tuple[int, str]]:
+    script = """
+import CoreGraphics
+import Foundation
+let owner = Int(CommandLine.arguments[1])!
+let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+for window in list where window[kCGWindowOwnerPID as String] as? Int == owner {
+    let number = window[kCGWindowNumber as String] as? Int ?? 0
+    let bounds = window[kCGWindowBounds as String] ?? ""
+    if number > 0 {
+        print("\\(number) \\(bounds)")
+    }
+}
+"""
+    result = subprocess.run(
+        ["/usr/bin/swift", "-", str(pid)],
+        input=script,
+        capture_output=True,
+        text=True,
+        timeout=30.0,
+    )
+    if result.returncode != 0:
+        return []
+    windows = []
+    for line in result.stdout.splitlines():
+        head, _, rest = line.partition(" ")
+        if head.isdigit():
+            windows.append((int(head), rest.strip()))
+    return windows
+
+
+def capture_macos_window(window_id: int, output_path: Path) -> bool:
+    result = subprocess.run(
+        ["screencapture", "-x", "-l", str(window_id), str(output_path)],
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    return result.returncode == 0 and output_path.is_file()
+
+
+def classify_update_failure(output: str) -> str:
+    if NETWORK_ERROR_RE.search(output):
+        return "not run"
+    return "failed"
+
+
+def seed_chat_provider(target: str, from_version: str) -> str:
+    """Choose the offline fixture chat provider for the starting release."""
+    if target == "aarch64-apple-darwin" and parse_version(from_version) < MACOS_CLAUDE_RETAINED_FIX_VERSION:
+        return "codex"
+    return "claude"
+
+
+def should_verify_claude_after(target: str, from_version: str, target_version: str) -> bool:
+    """True when pre-upgrade seeded non-Claude on macOS and target_version should support Claude."""
+    return (
+        seed_chat_provider(target, from_version) != "claude"
+        and parse_version(target_version) >= MACOS_CLAUDE_RETAINED_FIX_VERSION
+    )
+
+
+def _is_confined_path(path: Path, root_resolved: Path) -> bool:
+    """Return True when path is not a symlink and resolves beneath root_resolved."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved == root_resolved or resolved.is_relative_to(root_resolved)
+
+
+def _copy_confined_file(src: Path, dest: Path, root_resolved: Path) -> None:
+    """Copy one non-symlink regular file confined inside root_resolved."""
+    try:
+        if not _is_confined_path(src, root_resolved):
+            return
+        st = src.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest, follow_symlinks=False)
+    except OSError:
+        pass
+
+
+def _copy_confined_tree(src_dir: Path, dest_dir: Path, root_resolved: Path) -> None:
+    """Recursively copy non-symlink regular files from src_dir beneath root_resolved."""
+    if not _is_confined_path(src_dir, root_resolved):
+        return
+    try:
+        if not stat.S_ISDIR(src_dir.lstat().st_mode):
+            return
+    except OSError:
+        return
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        current = Path(dirpath)
+        if not _is_confined_path(current, root_resolved):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            name for name in dirnames
+            if _is_confined_path(current / name, root_resolved)
+        ]
+        rel_dir = current.relative_to(src_dir)
+        for name in filenames:
+            _copy_confined_file(current / name, dest_dir / rel_dir / name, root_resolved)
+
+
+def collect_diagnostics(root: Path, output_dir: Path) -> None:
+    """Best-effort copy of confined rehearsal, update, and fixture diagnostics."""
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return
+    _copy_confined_tree(root / "logs", output_dir / "rehearsal-logs", root_resolved)
+    diag = output_dir / "diagnostics"
+    for rel, dest_name in (
+        ("ledger.jsonl", "ledger.jsonl"),
+        ("home/.claude/fixture-launches", "claude-fixture-launches"),
+        ("home/.claude/fixture-turns.jsonl", "claude-fixture-turns.jsonl"),
+    ):
+        _copy_confined_file(root / rel, diag / dest_name, root_resolved)
+    extra_dirs: list[tuple[str, Path]] = [
+        ("update-logs/macos", root / "home/Library/Application Support/cagents-install/.update"),
+        ("update-logs/linux", root / "home/.local/share/cagents-install/.update"),
+        ("daemon-logs/xdg-state", root / "home/.local/state/cagents/logs"),
+        ("daemon-logs/xdg-data", root / "home/.local/share/cagents/logs"),
+    ]
+    app_support = root / "home/Library/Application Support"
+    if _is_confined_path(app_support, root_resolved):
+        try:
+            for entry in sorted(app_support.glob("dev.cagents.*")):
+                if _is_confined_path(entry, root_resolved):
+                    extra_dirs.append((f"daemon-logs/{entry.name}", entry / "logs"))
+        except OSError:
+            pass
+    for label, src_dir in extra_dirs:
+        _copy_confined_tree(src_dir, diag / label, root_resolved)
+
+
+class CanarySession:
+    def __init__(self, args: argparse.Namespace):
+        self.args = args
+        self.target = current_platform()
+        self.version = args.version.strip()
+        parse_version(self.version)
+        if not REPO_RE.fullmatch(args.repository):
+            raise ValueError(f"invalid repository: {args.repository!r}")
+        self.repository = args.repository
+        self.output_dir = Path(args.output_dir).resolve()
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.output_dir / "canary.log"
+        self.root: Path | None = None
+        self.dl_dir: Path | None = None
+        self.weston_proc: subprocess.Popen | None = None
+        self.dbus_proc: subprocess.Popen | None = None
+        self.ui_proc: subprocess.Popen | None = None
+        self.display_env: dict[str, str] = {}
+        self.from_version: str | None = None
+        self.metadata_name: str | None = None
+        self.metadata_sha256: str = ""
+        self.timings_ms: dict[str, float] = {}
+        self.details: dict[str, object] = {}
+
+    def log(self, message: str) -> None:
+        stamp = time.strftime("%H:%M:%S", time.gmtime())
+        line = f"[{stamp}] {message}"
+        print(line, flush=True)
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(line + "\n")
+
+    def user_env(self) -> dict[str, str]:
+        assert self.root is not None
+        home = self.root / "home"
+        runtime = self.root / "rt"
+        sys_path = (
+            "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            if self.target == "aarch64-apple-darwin"
+            else "/usr/local/bin:/usr/bin:/bin"
+        )
+        env = {
+            "HOME": str(home),
+            "USER": os.environ.get("USER") or "canary",
+            "LOGNAME": os.environ.get("LOGNAME") or os.environ.get("USER") or "canary",
+            "SHELL": "/bin/bash",
+            "LANG": os.environ.get("LANG", "C.UTF-8"),
+            "TERM": "xterm-256color",
+            "XDG_RUNTIME_DIR": str(runtime),
+            "XDG_DATA_HOME": str(home / ".local/share"),
+            "XDG_CONFIG_HOME": str(home / ".config"),
+            "XDG_CACHE_HOME": str(home / ".cache"),
+            "XDG_STATE_HOME": str(home / ".local/state"),
+            "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+            "CODEX_HOME": str(home / ".codex"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_ALLOW_PROTOCOL": "file",
+            "CAGENTS_REHEARSAL_ROOT": str(self.root),
+            "PATH": f"{self.root / 'bin'}:{home / '.local/bin'}:{sys_path}",
+            **self.display_env,
+        }
+        return env
+
+    def cli(self, *args: str, json_mode: bool = True, timeout: float = 60.0) -> tuple[int, dict | None, str, str]:
+        assert self.root is not None
+        cmd = [str(self.root / "home/.local/bin/cagents")]
+        if json_mode:
+            cmd.append("--json")
+        cmd.extend(args)
+        result = subprocess.run(
+            cmd,
+            env=self.user_env(),
+            cwd=str(self.root / "home/src/alpha"),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        parsed = None
+        if json_mode and result.stdout.strip():
+            try:
+                parsed = json.loads(result.stdout)
+            except ValueError:
+                parsed = None
+        return result.returncode, parsed, result.stdout, result.stderr
+
+    def rehearse(self, *args: str, timeout: float = 180.0) -> str:
+        assert self.root is not None
+        result = subprocess.run(
+            [str(REHEARSE), "--root", str(self.root), *args],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if result.returncode != 0:
+            raise CanaryError(
+                "not run",
+                f"rehearse-update {args[0]} failed (rc={result.returncode}): "
+                f"{(result.stderr.strip() or result.stdout.strip())[-600:]}",
+            )
+        return result.stdout
+
+    def start_linux_display(self) -> None:
+        assert self.root is not None
+        if not shutil.which("weston"):
+            raise CanaryError("not run", "weston is not installed for Linux canary window")
+        runtime = self.root / "rt"
+        runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+        # Start a private session D-Bus if dbus-daemon is available.
+        if shutil.which("dbus-daemon"):
+            bus_path = runtime / "canary-dbus"
+            self.dbus_proc = subprocess.Popen(
+                ["dbus-daemon", "--session", f"--address=unix:path={bus_path}", "--nofork"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            deadline = time.monotonic() + 5.0
+            while not bus_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if bus_path.exists():
+                self.display_env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
+        wayland_socket = "wayland-canary"
+        weston_log = (self.output_dir / "weston.log").open("wb")
+        env = {
+            **self.user_env(),
+            "XDG_RUNTIME_DIR": str(runtime),
+        }
+        self.weston_proc = subprocess.Popen(
+            [
+                "weston",
+                "-B",
+                "headless",
+                "--renderer=pixman",
+                f"--socket={wayland_socket}",
+                "--width=1280",
+                "--height=800",
+                "--idle-time=0",
+                "--no-config",
+            ],
+            env=env,
+            stdout=weston_log,
+            stderr=subprocess.STDOUT,
+        )
+        weston_log.close()
+        sock_file = runtime / wayland_socket
+        deadline = time.monotonic() + 15.0
+        while not sock_file.exists() and time.monotonic() < deadline:
+            if self.weston_proc.poll() is not None:
+                raise CanaryError("not run", f"weston exited early ({self.weston_proc.returncode})")
+            time.sleep(0.1)
+        if not sock_file.exists():
+            raise CanaryError("not run", "weston headless socket did not appear within 15s")
+        self.display_env["WAYLAND_DISPLAY"] = wayland_socket
+        self.display_env["ICED_BACKEND"] = "tiny-skia"
+        self.log(f"started headless weston ({wayland_socket})")
+
+    def install_fixture_providers(self) -> None:
+        """Install Claude fixture hooks and the counting Codex stand-in so both
+        providers handle [torture-prompt: ...] directives deterministically."""
+        assert self.root is not None
+        claude_cfg = self.root / "home/.claude"
+        claude_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
+        for filename in ("fixture-turns.jsonl", "fixture-launches"):
+            path = claude_cfg / filename
+            path.touch(mode=0o600)
+        (claude_cfg / "fixture-auth-status.json").write_text(
+            json.dumps({"loggedIn": True, "email": "canary@example.invalid", "subscriptionType": "max"}),
+            encoding="utf-8",
+        )
+        interpreter = os.path.realpath(sys.executable)
+        torture_path = str(SCRIPTS_DIR / "torture-restart")
+        for hook_name, subcmd in (("fixture-work", "_work"), ("fixture-steer", "_steer")):
+            hook = claude_cfg / hook_name
+            hook.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(interpreter)} -I -B {shlex.quote(torture_path)} {subcmd} \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(hook, 0o755)
+        (self.root / "ledger.jsonl").touch(mode=0o600)
+        prove_update_providers.install(self.root, REPO_ROOT / "tests", SCRIPTS_DIR, ["codex"])
+
+    def capture_chat_diagnostics(self, agent_id: str, label: str) -> None:
+        """Best-effort snapshot of agent status and transcript when a chat check times out.
+
+        Must never raise so a diagnostic failure cannot mask a real CanaryError.
+        """
+        def safe_cli(*args: str) -> tuple[int, dict | None, str, str]:
+            try:
+                return self.cli(*args, timeout=15.0)
+            except (subprocess.SubprocessError, OSError) as error:
+                return -1, None, "", f"{type(error).__name__}: {error}"
+
+        status_rc, status_out, status_raw, status_err = safe_cli("--no-start", "agent", "status", agent_id)
+        tx_rc, tx_out, tx_raw, tx_err = safe_cli("--no-start", "transcript", agent_id, "--limit", "50")
+        payload = {
+            "agent_id": agent_id,
+            "label": label,
+            "status": {"rc": status_rc, "data": status_out, "stdout": status_raw[-2000:], "stderr": status_err[-1000:]},
+            "transcript": {"rc": tx_rc, "data": tx_out, "stdout": tx_raw[-4000:], "stderr": tx_err[-1000:]},
+        }
+        try:
+            diag = self.output_dir / "diagnostics"
+            diag.mkdir(parents=True, exist_ok=True)
+            (diag / f"chat-{label}.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        status_data = status_out.get("data") if isinstance(status_out, dict) else None
+        agent_data = status_data.get("agent") if isinstance(status_data, dict) else None
+        run_data = status_data.get("run") if isinstance(status_data, dict) else None
+        agent_dict = agent_data if isinstance(agent_data, dict) else {}
+        run_dict = run_data if isinstance(run_data, dict) else {}
+        self.log(
+            f"chat diagnostics ({label}): status_rc={status_rc} state={run_dict.get('state')!r} "
+            f"error={run_dict.get('error')!r} session={agent_dict.get('session')!r}"
+        )
+
+    def open_initial_window(self) -> None:
+        assert self.root is not None and self.from_version is not None
+        if self.args.no_window:
+            self.log("skipping window launch (--no-window)")
+            return
+        prefix = platform_install_prefix(self.root, self.target)
+        ui_bin = prefix / "current/bin/cagents-ui"
+        if not ui_bin.exists():
+            raise CanaryError("not run", f"installed UI executable missing: {ui_bin}")
+        ui_log = (self.output_dir / "ui-before.log").open("wb")
+        self.ui_proc = subprocess.Popen(
+            [str(ui_bin), "--window", "primary"],
+            env=self.user_env(),
+            cwd=str(self.root / "home"),
+            stdin=subprocess.DEVNULL,
+            stdout=ui_log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        ui_log.close()
+        deadline = time.monotonic() + 35.0
+        window_id = None
+        ready = False
+        while time.monotonic() < deadline:
+            if self.ui_proc.poll() is not None:
+                raise CanaryError("not run", f"initial cagents-ui exited early ({self.ui_proc.returncode})")
+            if self.target == "aarch64-apple-darwin":
+                wins = macos_windows_for_pid(self.ui_proc.pid)
+                if wins:
+                    window_id = wins[0][0]
+                    ready = True
+                    break
+            else:
+                if linux_window_leases(self.root / "rt") and find_ui_processes(self.root, self.from_version):
+                    time.sleep(2.0)
+                    if self.ui_proc.poll() is None:
+                        ready = True
+                        break
+            time.sleep(0.5)
+        if self.ui_proc.poll() is not None:
+            raise CanaryError("not run", f"initial cagents-ui exited before ready ({self.ui_proc.returncode})")
+        if not ready:
+            raise CanaryError("not run", f"initial {self.from_version} cagents-ui never became ready within 35s")
+        if self.target == "aarch64-apple-darwin":
+            if window_id is None:
+                raise CanaryError("not run", "initial macOS cagents-ui never showed an on-screen window")
+            if capture_macos_window(window_id, self.output_dir / "before-window.png"):
+                self.log(f"captured before-window.png (window {window_id})")
+        self.log(f"opened initial {self.from_version} UI window (pid={self.ui_proc.pid})")
+
+    def wait_for_transcript_token(self, agent_id: str, token: str, timeout: float = 45.0) -> int:
+        deadline = time.monotonic() + timeout
+        last_count = 0
+        while time.monotonic() < deadline:
+            try:
+                rc, out, _, _ = self.cli("--no-start", "transcript", agent_id, "--limit", "100", timeout=20.0)
+            except (subprocess.SubprocessError, OSError):
+                time.sleep(0.5)
+                continue
+            if rc == 0 and isinstance(out, dict) and out.get("ok"):
+                data = out.get("data")
+                entries = (data.get("entries") if isinstance(data, dict) else None) or []
+                replies = sum(
+                    1
+                    for entry in entries
+                    if isinstance(entry, dict)
+                    and entry.get("kind") == "assistant"
+                    and re.search(rf"\b{re.escape(token)}\b", str(entry.get("text") or ""))
+                )
+                last_count = replies
+                if replies >= 1:
+                    return replies
+            time.sleep(0.5)
+        return last_count
+
+    def run_all(self) -> tuple[str, str]:
+        t0 = time.monotonic()
+        self.from_version = (
+            self.args.from_version.strip()
+            if self.args.from_version
+            else fetch_from_version(self.repository, self.version, self.target)
+        )
+        parse_version(self.from_version)
+        if parse_version(self.from_version) >= parse_version(self.version):
+            raise CanaryError(
+                "not run",
+                f"from_version {self.from_version} is not older than target {self.version}",
+            )
+        self.log(f"canary {self.from_version} -> {self.version} on {self.target} ({self.repository})")
+
+        # 1. Download published from_version archive, installer, and checksums from GitHub.
+        t_dl = time.monotonic()
+        self.dl_dir = Path(tempfile.mkdtemp(prefix="cagents-canary-dl-"))
+        archive, installer, checksums = platform_assets(self.from_version, self.target)
+        base_from = f"https://github.com/{self.repository}/releases/download/v{self.from_version}"
+        for name in (checksums, installer, archive):
+            download_file(f"{base_from}/{name}", self.dl_dir / name)
+        verify_sha256sums(self.dl_dir, checksums, [archive, installer])
+        self.timings_ms["download_from"] = round((time.monotonic() - t_dl) * 1000.0, 1)
+        self.log(f"downloaded and verified v{self.from_version} in {self.timings_ms['download_from']:.0f}ms")
+
+        # 2. Initialize isolated root and install from_version as a person would.
+        t_install = time.monotonic()
+        self.root = Path(torture.make_private_root("c"))
+        self.rehearse("init")
+        self.install_fixture_providers()
+        self.rehearse("feed", "--github", self.repository)
+        self.rehearse("install", str(self.dl_dir), self.from_version, str(self.dl_dir / installer))
+        self.timings_ms["install_from"] = round((time.monotonic() - t_install) * 1000.0, 1)
+
+        rc, _, out_ver, err_ver = self.cli("--version", json_mode=False)
+        if rc != 0 or f"cagents {self.from_version}" not in out_ver:
+            raise CanaryError("not run", f"installed CLI version mismatch: rc={rc} out={out_ver!r} err={err_ver!r}")
+
+        # 3. Start display (Linux), daemon, open window, seed live terminal + offline fixture chat.
+        t_seed = time.monotonic()
+        if not self.args.no_window and self.target == "x86_64-unknown-linux-gnu":
+            self.start_linux_display()
+        rc, out, _, err = self.cli("daemon", "start", timeout=90.0)
+        if rc != 0 or not out or not out.get("ok"):
+            raise CanaryError("not run", f"from_version daemon start failed: rc={rc} {err.strip()[-400:]}")
+        rc, status, _, err = self.cli("--no-start", "daemon", "status")
+        if rc != 0 or not status or not (status.get("data") or {}).get("running"):
+            raise CanaryError("not run", f"from_version daemon not running: rc={rc} {err.strip()[-400:]}")
+
+        self.open_initial_window()
+
+        project = self.root / "home/src/alpha"
+        rc, open_out, _, err = self.cli("project", "open", str(project), timeout=30.0)
+        if rc != 0 or not open_out or not open_out.get("ok"):
+            raise CanaryError("not run", f"project open failed on {self.from_version}: {err.strip()[-400:]}")
+        term_counter = self.root / "term-counter.txt"
+        term_script = (
+            f'i=1; while true; do printf "CANARY_TERM_%d\\n" "$i"; '
+            f'printf "%d\\n" "$i" > "{term_counter}.tmp" && mv "{term_counter}.tmp" "{term_counter}"; '
+            f'i=$((i+1)); sleep 0.25; done'
+        )
+        rc, term_out, _, err = self.cli("terminal", "spawn", "--cwd", str(project), "--", "/bin/sh", "-c", term_script)
+        if rc != 0 or not term_out or not term_out.get("ok"):
+            raise CanaryError("not run", f"terminal spawn failed on {self.from_version}: {err.strip()[-400:]}")
+        term_id = term_out["data"]["terminal"]["session"]["id"]
+
+        deadline = time.monotonic() + 15.0
+        while not term_counter.exists() and time.monotonic() < deadline:
+            time.sleep(0.1)
+        if not term_counter.exists():
+            raise CanaryError("not run", "seeded terminal never produced output before upgrade")
+
+        chat_provider = seed_chat_provider(self.target, self.from_version)
+        self.details["seed_provider"] = chat_provider
+        rc, chat_out, _, err = self.cli(
+            "agent", "spawn",
+            "--provider", chat_provider,
+            "--surface", "chat",
+            "--project", str(project),
+            "--name", "canary-chat",
+            "--idempotency-key", "ik-canary-seed",
+            "Canary initial check [torture-prompt: canary-seed steps=1 sleep=0.2]",
+            timeout=60.0,
+        )
+        if rc != 0 or not chat_out or not chat_out.get("ok"):
+            raise CanaryError(
+                "not run",
+                f"fixture {chat_provider} chat spawn failed on {self.from_version}: {err.strip()[-400:]}",
+            )
+        chat_id = chat_out["data"]["agent"]["id"]
+        if self.wait_for_transcript_token(chat_id, "canary-seed", timeout=35.0) != 1:
+            self.capture_chat_diagnostics(chat_id, "seed")
+            raise CanaryError(
+                "not run",
+                f"fixture {chat_provider} chat did not answer initial prompt on {self.from_version}",
+            )
+        self.timings_ms["seed"] = round((time.monotonic() - t_seed) * 1000.0, 1)
+        self.log(
+            f"seeded terminal ({term_id}), {chat_provider} fixture chat ({chat_id}), "
+            f"and window in {self.timings_ms['seed']:.0f}ms"
+        )
+
+        # 4. Wait for vVERSION to appear on GitHub Releases (0s if already published).
+        t_wait = time.monotonic()
+        self.metadata_name, self.metadata_sha256 = wait_for_release(
+            self.repository,
+            self.version,
+            self.target,
+            self.args.wait_minutes,
+            self.log,
+        )
+        self.timings_ms["wait_release"] = round((time.monotonic() - t_wait) * 1000.0, 1)
+
+        # 5. Queue live work right before triggering the upgrade from GitHub.
+        rc, active_out, _, err = self.cli(
+            "agent", "send", "canary-chat",
+            "--idempotency-key", "ik-canary-active",
+            "Canary active turn [torture-prompt: canary-active steps=2 sleep=2.0]",
+            timeout=30.0,
+        )
+        if rc != 0 or not active_out or not active_out.get("ok"):
+            raise CanaryError("not run", f"failed to enqueue active prompt before upgrade: {err.strip()[-400:]}")
+        rc, queued_out, _, err = self.cli(
+            "agent", "send", "canary-chat",
+            "--idempotency-key", "ik-canary-queued",
+            "Canary queued turn [torture-prompt: canary-queued steps=1 sleep=0.2]",
+            timeout=30.0,
+        )
+        if rc != 0 or not queued_out or not queued_out.get("ok"):
+            raise CanaryError("not run", f"failed to enqueue queued prompt before upgrade: {err.strip()[-400:]}")
+        self.log("enqueued active and queued prompts before upgrade")
+        count_before = int(term_counter.read_text(encoding="utf-8").strip())
+
+        # 6. Trigger the real upgrade straight from GitHub by naming VERSION.
+        t_upgrade = time.monotonic()
+        sock_path = self.root / "rt/cagents/cagentsd.sock"
+        hello = ask_daemon_hello(sock_path)
+        uses_direct_update = bool(hello and "prepare" in (hello.get("asks") or ()))
+        cagents_bin = str(self.root / "home/.local/bin/cagents")
+        if uses_direct_update:
+            upgrade_cmd = [cagents_bin, "update", self.version]
+            self.details["upgrade_way"] = "cagents update"
+        else:
+            upgrade_cmd = [
+                sys.executable,
+                str(PTY_HELPER),
+                "--answer", "y",
+                "--working", "",
+                "--stop", "",
+                "--timeout", "300",
+                "--",
+                cagents_bin,
+                "daemon",
+                "upgrade",
+                "--version",
+                self.version,
+            ]
+            self.details["upgrade_way"] = "cagents daemon upgrade --version"
+        self.log(f"running {self.details['upgrade_way']} {self.version} from GitHub")
+        upgrade_res = subprocess.run(
+            upgrade_cmd,
+            env=self.user_env(),
+            cwd=str(project),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=360.0,
+        )
+        upgrade_combined = (upgrade_res.stdout or "") + "\n" + (upgrade_res.stderr or "")
+        (self.output_dir / "upgrade.log").write_text(upgrade_combined, encoding="utf-8")
+        self.timings_ms["upgrade"] = round((time.monotonic() - t_upgrade) * 1000.0, 1)
+        if upgrade_res.returncode != 0:
+            kind = classify_update_failure(upgrade_combined)
+            raise CanaryError(
+                kind,
+                f"upgrade command exited {upgrade_res.returncode}: {upgrade_combined.strip()[-500:]}",
+            )
+        self.log(f"upgrade command exited 0 in {self.timings_ms['upgrade']:.0f}ms")
+
+        # 7. Verify upgraded daemon, version, terminal, chat, queued prompt, and window.
+        t_verify = time.monotonic()
+        try:
+            rc, _, out_ver_after, err_ver_after = self.cli("--version", json_mode=False)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"CLI --version failed after upgrade: {error}") from error
+        if rc != 0 or f"cagents {self.version}" not in out_ver_after:
+            raise CanaryError(
+                "failed",
+                f"CLI version after upgrade is {out_ver_after.strip()!r}, expected cagents {self.version}",
+            )
+
+        status_data = None
+        deadline = time.monotonic() + 45.0
+        while time.monotonic() < deadline:
+            try:
+                rc, status, _, _ = self.cli("--no-start", "daemon", "status", timeout=15.0)
+            except (subprocess.SubprocessError, OSError):
+                time.sleep(0.5)
+                continue
+            data = (status or {}).get("data") if rc == 0 and isinstance(status, dict) and status.get("ok") else None
+            if isinstance(data, dict) and data.get("running") and data.get("daemon_version") == self.version:
+                status_data = data
+                break
+            time.sleep(0.5)
+        if not status_data:
+            raise CanaryError("failed", f"daemon did not report running version {self.version} within 45s")
+        self.log(f"daemon is serving {self.version}")
+
+        # Verify terminal survived and keeps running.
+        try:
+            rc, term_list, _, err = self.cli("--no-start", "terminal", "list", "--all")
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"terminal list failed after upgrade: {error}") from error
+        terminals = ((term_list or {}).get("data") or {}).get("terminals") or []
+        matching_terms = [t for t in terminals if (t.get("session") or {}).get("id") == term_id or t.get("id") == term_id]
+        if rc != 0 or len(matching_terms) != 1:
+            raise CanaryError("failed", f"terminal {term_id} missing or duplicated after upgrade (found {len(matching_terms)})")
+        deadline = time.monotonic() + 10.0
+        count_after = count_before
+        while time.monotonic() < deadline:
+            try:
+                count_after = int(term_counter.read_text(encoding="utf-8").strip())
+                if count_after > count_before:
+                    break
+            except (OSError, ValueError):
+                pass
+            time.sleep(0.2)
+        if count_after <= count_before:
+            raise CanaryError("failed", f"terminal counter stopped advancing after upgrade ({count_before} -> {count_after})")
+        try:
+            rc, snap, _, err = self.cli("--no-start", "terminal", "snapshot", term_id)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"terminal snapshot failed after upgrade: {error}") from error
+        if rc != 0 or not snap or not snap.get("ok"):
+            raise CanaryError("failed", f"terminal snapshot failed after upgrade: {err.strip()[-300:]}")
+
+        # Verify chat survived (not lost or doubled) and answers prompts cleanly.
+        try:
+            rc, agent_list, _, err = self.cli("--no-start", "agent", "list")
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"agent list failed after upgrade: {error}") from error
+        agents = ((agent_list or {}).get("data") or {}).get("agents") or []
+        matching_chats = [a for a in agents if a.get("id") == chat_id or a.get("name") == "canary-chat"]
+        if rc != 0 or len(matching_chats) != 1:
+            raise CanaryError("failed", f"chat canary-chat missing or doubled after upgrade (found {len(matching_chats)})")
+
+        replies = self.wait_for_transcript_token(chat_id, "canary-active", timeout=45.0)
+        if replies != 1:
+            self.capture_chat_diagnostics(chat_id, "active")
+            raise CanaryError("failed", f"active prompt reply count after upgrade is {replies}, expected 1")
+        replies = self.wait_for_transcript_token(chat_id, "canary-queued", timeout=45.0)
+        if replies != 1:
+            self.capture_chat_diagnostics(chat_id, "queued")
+            raise CanaryError("failed", f"queued prompt reply count after upgrade is {replies}, expected 1")
+
+        try:
+            rc, after_out, _, err = self.cli(
+                "agent", "send", "canary-chat",
+                "--idempotency-key", "ik-canary-after",
+                "Canary post-upgrade check [torture-prompt: canary-after steps=1 sleep=0.2]",
+                timeout=30.0,
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            self.capture_chat_diagnostics(chat_id, "after-send")
+            raise CanaryError("failed", f"post-upgrade prompt send failed: {error}") from error
+        if rc != 0 or not after_out or not after_out.get("ok"):
+            raise CanaryError("failed", f"post-upgrade prompt send failed: {err.strip()[-300:]}")
+        if self.wait_for_transcript_token(chat_id, "canary-after", timeout=40.0) != 1:
+            self.capture_chat_diagnostics(chat_id, "after")
+            raise CanaryError("failed", "post-upgrade prompt did not complete cleanly on new version")
+
+        if should_verify_claude_after(self.target, self.from_version, self.version):
+            try:
+                rc, claude_out, _, err = self.cli(
+                    "agent", "spawn",
+                    "--provider", "claude",
+                    "--surface", "chat",
+                    "--project", str(project),
+                    "--name", "canary-claude-after",
+                    "--idempotency-key", "ik-canary-claude-after",
+                    "Canary upgraded Claude check [torture-prompt: canary-claude-after steps=1 sleep=0.2]",
+                    timeout=60.0,
+                )
+            except (subprocess.SubprocessError, OSError) as error:
+                raise CanaryError(
+                    "failed",
+                    f"post-upgrade claude chat spawn timed out/failed on {self.version}: {error}",
+                ) from error
+            if rc != 0 or not claude_out or not claude_out.get("ok"):
+                raise CanaryError(
+                    "failed",
+                    f"post-upgrade claude chat spawn failed on {self.version}: {err.strip()[-300:]}",
+                )
+            claude_id = claude_out["data"]["agent"]["id"]
+            if self.wait_for_transcript_token(claude_id, "canary-claude-after", timeout=40.0) != 1:
+                self.capture_chat_diagnostics(claude_id, "claude-after")
+                raise CanaryError(
+                    "failed",
+                    f"post-upgrade claude chat did not answer on {self.version}",
+                )
+            self.details["verified_claude_after"] = True
+            self.log(f"verified fresh claude chat ({claude_id}) on upgraded {self.version}")
+
+        # Verify the window came back on the new version.
+        if not self.args.no_window:
+            deadline = time.monotonic() + 45.0
+            new_ui = []
+            macos_win_id = None
+            linux_ready = False
+            while time.monotonic() < deadline:
+                new_ui = find_ui_processes(self.root, self.version)
+                if new_ui:
+                    if self.target == "aarch64-apple-darwin":
+                        for proc in new_ui:
+                            wins = macos_windows_for_pid(proc["pid"])
+                            if wins:
+                                macos_win_id = wins[0][0]
+                                break
+                        if macos_win_id is not None:
+                            break
+                    elif linux_window_leases(self.root / "rt"):
+                        time.sleep(2.0)
+                        new_ui = find_ui_processes(self.root, self.version)
+                        if new_ui and linux_window_leases(self.root / "rt"):
+                            linux_ready = True
+                            break
+                time.sleep(0.5)
+            if not new_ui:
+                raise CanaryError("failed", f"no cagents-ui running version {self.version} returned within 45s")
+            if self.target == "aarch64-apple-darwin":
+                if macos_win_id is None:
+                    raise CanaryError("failed", f"cagents-ui {self.version} is running but showed no macOS window")
+                if capture_macos_window(macos_win_id, self.output_dir / "after-window.png"):
+                    self.log(f"captured after-window.png (window {macos_win_id})")
+            elif not linux_ready:
+                raise CanaryError("failed", f"cagents-ui {self.version} never held its window lease cleanly")
+            # Allow the old window's 10s watcher grace period to finish.
+            deadline = time.monotonic() + 20.0
+            while find_ui_processes(self.root, self.from_version) and time.monotonic() < deadline:
+                time.sleep(0.5)
+            lingering = find_ui_processes(self.root, self.from_version)
+            if lingering:
+                raise CanaryError("failed", f"old {self.from_version} cagents-ui still running after upgrade: {lingering}")
+            self.log(f"window returned on {self.version} (pid={new_ui[0]['pid']})")
+
+        self.timings_ms["verify"] = round((time.monotonic() - t_verify) * 1000.0, 1)
+        self.timings_ms["total"] = round((time.monotonic() - t0) * 1000.0, 1)
+        self.log(f"PASS: {self.from_version} -> {self.version} verified in {self.timings_ms['total']:.0f}ms total")
+        return "passed", f"upgraded {self.from_version} -> {self.version} and verified daemon, terminal, chat, and window"
+
+    def cleanup(self) -> None:
+        for proc in (self.ui_proc, self.weston_proc, self.dbus_proc):
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5.0)
+                except (OSError, subprocess.TimeoutExpired):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+        if self.root is not None:
+            try:
+                subprocess.run(
+                    [str(REHEARSE), "--root", str(self.root), "stop"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=30.0,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                torture.end_root_processes(self.root)
+            except Exception:
+                pass
+            try:
+                collect_diagnostics(self.root, self.output_dir)
+            except Exception:
+                pass
+            if not self.args.keep:
+                shutil.rmtree(self.root, ignore_errors=True)
+        if self.dl_dir is not None and not self.args.keep:
+            shutil.rmtree(self.dl_dir, ignore_errors=True)
+
+
+def write_part(
+    part_path: Path,
+    *,
+    version: str,
+    platform_name: str,
+    runner: str,
+    from_version: str | None,
+    metadata_sha256: str,
+    to_this: str,
+    from_this: str,
+    reason: str,
+    timings_ms: dict[str, float],
+    details: dict[str, object],
+) -> None:
+    part_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": version,
+        "platform": platform_name,
+        "runner": runner,
+        "from_version": from_version,
+        "metadata_sha256": metadata_sha256,
+        "to_this": to_this,
+        "from_this": from_this,
+        "reason": reason,
+        "timings_ms": timings_ms,
+        "details": details,
+    }
+    part_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def combine_states(states: list[str]) -> str:
+    """Combine multiple runners for one platform: failed blocks, passed wins over not run."""
+    for state in states:
+        if state not in VALID_STATES:
+            raise ValueError(f"invalid canary state: {state!r}")
+    if "failed" in states:
+        return "failed"
+    if "passed" in states:
+        return "passed"
+    return "not run"
+
+
+def merge_parts(version: str, parts: list[dict]) -> tuple[dict, list[str]]:
+    """Merge per-runner part dicts into exact docs/releasing.md#canaries JSON + warnings."""
+    parse_version(version)
+    by_platform: dict[str, list[dict]] = {plat: [] for plat in PLATFORMS}
+    warnings: list[str] = []
+    digests: set[str] = set()
+
+    for part in parts:
+        part_version = part.get("version")
+        if part_version != version:
+            warnings.append(f"ignored part with version {part_version!r} (expected {version!r})")
+            continue
+        plat = part.get("platform")
+        if plat not in by_platform:
+            warnings.append(f"ignored part with unknown platform {plat!r}")
+            continue
+        digest = str(part.get("metadata_sha256") or "")
+        if digest:
+            if not SHA256_RE.fullmatch(digest):
+                warnings.append(f"invalid metadata_sha256 {digest!r} from {part.get('runner') or plat}")
+            else:
+                digests.add(digest)
+        by_platform[plat].append(part)
+
+    digest_conflict = len(digests) > 1
+    if digest_conflict:
+        warnings.append(f"metadata_sha256 disagreed across runners: {sorted(digests)}")
+
+    canaries = []
+    for plat in PLATFORMS:
+        plat_parts = by_platform[plat]
+        to_this = combine_states([str(p.get("to_this", "not run")) for p in plat_parts])
+        from_this = combine_states([str(p.get("from_this", "not run")) for p in plat_parts])
+        if digest_conflict and plat_parts:
+            to_this = "failed"
+        canaries.append({
+            "platform": plat,
+            "to_this": to_this,
+            "from_this": from_this,
+        })
+
+    metadata_sha256 = next(iter(digests)) if len(digests) == 1 else ""
+    merged = {
+        "version": version,
+        "metadata_sha256": metadata_sha256,
+        "canaries": canaries,
+    }
+    return merged, warnings
+
+
+def format_summary(merged: dict, parts: list[dict], warnings: list[str]) -> str:
+    lines = [
+        f"### Release canary for `{merged['version']}`",
+        f"- Metadata SHA-256: `{merged['metadata_sha256'] or 'none'}`",
+        "",
+        "| Platform | `to_this` | `from_this` |",
+        "| --- | --- | --- |",
+    ]
+    for entry in merged["canaries"]:
+        lines.append(f"| `{entry['platform']}` | `{entry['to_this']}` | `{entry['from_this']}` |")
+    if parts:
+        lines.extend([
+            "",
+            "| Runner | Platform | Route | `to_this` | Total | Upgrade | Reason |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for part in sorted(parts, key=lambda p: (str(p.get("platform")), str(p.get("runner")))):
+            timings = part.get("timings_ms") or {}
+            total_s = f"{timings['total'] / 1000.0:.1f}s" if "total" in timings else "-"
+            up_s = f"{timings['upgrade'] / 1000.0:.1f}s" if "upgrade" in timings else "-"
+            route = f"{part.get('from_version') or '?'} -> {part.get('version') or '?'}"
+            reason = str(part.get("reason") or "").replace("|", "/").replace("\n", " ")[:160]
+            lines.append(
+                f"| `{part.get('runner') or '-'}` | `{part.get('platform')}` | `{route}` | "
+                f"`{part.get('to_this')}` | {total_s} | {up_s} | {reason} |"
+            )
+    for warning in warnings:
+        lines.append(f"- Warning: {warning}")
+    return "\n".join(lines) + "\n"
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    torture.check_caller_authority()
+    session = CanarySession(args)
+    status = "not run"
+    reason = "interrupted before completion"
+    try:
+        status, reason = session.run_all()
+    except CanaryError as error:
+        status, reason = error.status, str(error)
+        session.log(f"{status.upper()}: {reason}")
+    except Exception as error:
+        status, reason = "not run", f"unexpected harness error: {error!r}"
+        session.log(f"NOT RUN: {reason}")
+    finally:
+        session.cleanup()
+        part_target = Path(args.part_file) if args.part_file else (session.output_dir / "part.json")
+        write_part(
+            part_target,
+            version=session.version,
+            platform_name=session.target,
+            runner=args.runner or platform.platform(),
+            from_version=session.from_version,
+            metadata_sha256=session.metadata_sha256,
+            to_this=status,
+            from_this="not run",
+            reason=reason,
+            timings_ms=session.timings_ms,
+            details=session.details,
+        )
+        (session.output_dir / "report.json").write_text(
+            part_target.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    return 0 if status == "passed" else 1
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    parts = []
+    for path_str in args.part:
+        path = Path(path_str)
+        if not path.is_file():
+            continue
+        parts.append(json.loads(path.read_text(encoding="utf-8")))
+    merged, warnings = merge_parts(args.version.strip(), parts)
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    summary = format_summary(merged, parts, warnings)
+    print(summary, end="")
+    if args.summary_output:
+        with Path(args.summary_output).open("a", encoding="utf-8") as handle:
+            handle.write(summary)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="release-canary", description=__doc__)
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    run_p = sub.add_parser("run", help="run one platform's published-release upgrade canary")
+    run_p.add_argument("--version", required=True, help="target release version (X.Y.Z)")
+    run_p.add_argument("--from-version", default="", help="starting release version (default: newest offered < version)")
+    run_p.add_argument("--wait-minutes", type=float, default=20.0, help="minutes to wait for vVERSION on GitHub")
+    run_p.add_argument("--repository", default="CarsonBurke/cagents", help="GitHub OWNER/REPO")
+    run_p.add_argument("--output-dir", required=True, help="directory for logs, report, and screenshots")
+    run_p.add_argument("--part-file", default="", help="where to write the per-runner part JSON")
+    run_p.add_argument("--runner", default="", help="runner label for reporting (e.g. ubuntu-24.04, macos-15)")
+    run_p.add_argument("--no-window", action="store_true", help="skip opening the UI window")
+    run_p.add_argument("--keep", action="store_true", help="keep the private root and download dir")
+
+    merge_p = sub.add_parser("merge", help="merge per-runner part JSONs into docs/releasing.md#canaries JSON")
+    merge_p.add_argument("--version", required=True, help="target release version (X.Y.Z)")
+    merge_p.add_argument("--output", required=True, help="destination path for canaries.json")
+    merge_p.add_argument("--summary-output", default="", help="optional Markdown summary append path")
+    merge_p.add_argument("--part", action="append", default=[], help="part JSON file (repeatable)")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.subcommand == "run":
+        return cmd_run(args)
+    if args.subcommand == "merge":
+        return cmd_merge(args)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

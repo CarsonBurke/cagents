@@ -58,6 +58,7 @@ impl CopyState {
             Self::Copied => Some(
                 design::caption("Copied")
                     .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
             ),
             // One line, in the control's own row: a refusal that wrapped
