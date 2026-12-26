@@ -76,7 +76,7 @@ jobs:
       github.event_name == 'workflow_dispatch'
       || contains(fromJSON('["success", "failure"]'), github.event.workflow_run.conclusion) && github.event.workflow_run.event == 'push'
       && (github.event.workflow_run.run_attempt == 1 || github.event.workflow_run.head_sha == github.sha)
-    timeout-minutes: 60
+    timeout-minutes: 62
     concurrency:
       # The account's 20 machines go to any job that waits, not to the one that
       # has waited longest, so main would wait among everything branches ask for.
@@ -280,6 +280,60 @@ jobs:
           cef=$PWD/target/cef
           CEF_PATH="$cef" python3 -I -B scripts/cef-dist ensure > /dev/null
           printf 'CEF_PATH=%s\n' "$cef" >> "$GITHUB_ENV"
+
+      # Compiling the UI crate and its test harnesses together can exceed the
+      # runner's RAM; swap on the roomiest local disk stops the host from killing
+      # the runner mid-build without ever failing the lane if setup cannot run.
+      - name: Add swap for the UI build
+        if: steps.plan.outputs.needed == 'true' && matrix.lane == 'ui'
+        timeout-minutes: 2
+        continue-on-error: true
+        run: |
+          df -h
+          sudo swapon --show
+          headroom_mb=4096
+          size_mb=12288
+          avail_mb=""
+          mount=""
+          while IFS=$'\t' read -r cand_mb cand_mount; do
+            if [ -d "$cand_mount" ] && [ "$cand_mb" -gt "$((headroom_mb + 1024))" ]; then
+              avail_mb=$cand_mb
+              mount=$cand_mount
+              break
+            fi
+          done < <(
+            df -B1M --local --output=source,fstype,avail,target \
+              | awk 'NR > 1 && $1 ~ /^\/dev\// && $1 !~ /^\/dev\/loop/ && $2 ~ /^(ext[234]|xfs)$/ {
+                  avail = $3 + 0
+                  sub(/^[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+/, "")
+                  printf "%d\t%s\n", avail, $0
+                }' \
+              | sort -t$'\t' -k1,1nr
+          )
+          if [ -z "$mount" ]; then
+            echo "rust-ci: no local disk with enough free space for swap; continuing without extra swap"
+            exit 0
+          fi
+          if [ $((avail_mb - headroom_mb)) -lt "$size_mb" ]; then
+            size_mb=$((avail_mb - headroom_mb))
+          fi
+          swapfile="${mount%/}/cagents-ci-swapfile"
+          if [ -e "$swapfile" ]; then
+            echo "rust-ci: $swapfile already exists; skipping swap setup"
+            exit 0
+          fi
+          cleanup() { sudo rm -f "$swapfile"; }
+          trap cleanup EXIT
+          if ! sudo fallocate -l "${size_mb}M" "$swapfile"; then
+            sudo rm -f "$swapfile"
+            sudo dd if=/dev/zero of="$swapfile" bs=1M count="$size_mb" status=none
+          fi
+          sudo chmod 0600 "$swapfile"
+          sudo mkswap "$swapfile"
+          sudo swapon "$swapfile"
+          trap - EXIT
+          sudo swapon --show
+          free -h
 
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.

@@ -98,6 +98,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from urllib.parse import quote, urlencode
 import zipfile
@@ -160,6 +161,15 @@ OTHER_PART = "rust-ci: runs in the other part of this lane"
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
 # At most this many failed tests in a lane are tried once more on the same machine.
 RETRY_LIMIT = 5
+# `rust-ci build` samples /proc/meminfo, logging each new low-memory watermark under
+# 1 GiB (stepped so slow pressure does not flood the log) and a summary line at the end.
+MEMINFO = Path("/proc/meminfo")
+MEMORY_POLL_SECONDS = 0.5
+LOW_MEMORY_KIB = 1024 * 1024
+LOW_MEMORY_STEP_KIB = 64 * 1024
+CRITICAL_MEMORY_KIB = 256 * 1024
+CRITICAL_MEMORY_STEP_KIB = 16 * 1024
+_STDOUT_LOCK = threading.Lock()
 
 
 class Refused(Exception):
@@ -447,6 +457,114 @@ def open_files():
     resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
 
 
+def _write_stdout(data):
+    with _STDOUT_LOCK:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+
+
+def read_meminfo(path=None):
+    """Returns (available_kib, swap_used_kib) from Linux /proc/meminfo, or None if unreadable."""
+    try:
+        text = Path(MEMINFO if path is None else path).read_text(errors="replace")
+    except OSError:
+        return None
+    fields = {}
+    for line in text.splitlines():
+        key, sep, rest = line.partition(":")
+        if not sep:
+            continue
+        parts = rest.split()
+        if not parts:
+            continue
+        try:
+            fields[key] = int(parts[0])
+        except ValueError:
+            continue
+    if "MemAvailable" in fields:
+        available = fields["MemAvailable"]
+    elif "MemFree" in fields:
+        available = fields["MemFree"] + fields.get("Buffers", 0) + fields.get("Cached", 0)
+    else:
+        return None
+    swap_used = max(0, fields["SwapTotal"] - fields["SwapFree"]) if "SwapTotal" in fields and "SwapFree" in fields else 0
+    return max(0, available), swap_used
+
+
+class MemoryWatch:
+    """Watches /proc/meminfo during `rust-ci build`, logging low-memory watermarks and a summary."""
+
+    def __init__(self, path=None, *, interval=MEMORY_POLL_SECONDS, low_kib=LOW_MEMORY_KIB,
+                 step_kib=LOW_MEMORY_STEP_KIB, critical_kib=CRITICAL_MEMORY_KIB,
+                 critical_step_kib=CRITICAL_MEMORY_STEP_KIB, write=None):
+        self.path = Path(MEMINFO if path is None else path)
+        self.interval = interval
+        self.low_kib = low_kib
+        self.step_kib = step_kib
+        self.critical_kib = critical_kib
+        self.critical_step_kib = critical_step_kib
+        self._write = write or _write_stdout
+        self.min_available_kib = None
+        self.max_swap_used_kib = 0
+        self._reported_low_kib = None
+        self._summary_printed = False
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread = None
+
+    def sample(self):
+        reading = read_meminfo(self.path)
+        if reading is None:
+            return
+        available, swap_used = reading
+        line = None
+        with self._lock:
+            if self.min_available_kib is None or available < self.min_available_kib:
+                self.min_available_kib = available
+            if swap_used > self.max_swap_used_kib:
+                self.max_swap_used_kib = swap_used
+            if available < self.low_kib:
+                step = self.critical_step_kib if available < self.critical_kib else self.step_kib
+                if self._reported_low_kib is None or available <= self._reported_low_kib - step:
+                    self._reported_low_kib = available
+                    line = f"rust-ci: memory low: {available // 1024} MiB available, {swap_used // 1024} MiB swap used\n"
+        if line is not None:
+            self._write(line.encode())
+
+    def format_summary(self):
+        if self.min_available_kib is None:
+            return None
+        return (f"rust-ci: memory: least available {self.min_available_kib // 1024} MiB, "
+                f"most swap used {self.max_swap_used_kib // 1024} MiB\n")
+
+    def emit_summary(self):
+        with self._lock:
+            if self._summary_printed:
+                return
+            line = self.format_summary()
+            if line is None:
+                return
+            self._summary_printed = True
+        self._write(line.encode())
+
+    def _loop(self):
+        while not self._stop.wait(self.interval):
+            self.sample()
+
+    def __enter__(self):
+        self.sample()
+        self._thread = threading.Thread(target=self._loop, name="rust-ci-meminfo", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+        self.sample()
+        self.emit_summary()
+
+
 def run(command, log, environment, answer=None):
     """Runs COMMAND, copying its output to LOG; returns its exit status, which
     it leaves beside LOG for the verdict. With ANSWER, that file gets what the
@@ -456,8 +574,7 @@ def run(command, log, environment, answer=None):
             stderr=subprocess.PIPE if answer else subprocess.STDOUT, preexec_fn=open_files) as process:
         for line in process.stderr if answer else process.stdout:
             copy.write(line)
-            sys.stdout.buffer.write(line)
-            sys.stdout.buffer.flush()
+            _write_stdout(line)
     log.with_suffix(".exit").write_text(f"{process.returncode}\n")
     return process.returncode
 
@@ -920,11 +1037,32 @@ def main(arguments=None):
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
-            status = run(command, out / "build.log", environment)
-            if status or options.lane != "host":
-                return status
-            helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"), *lane_command(ROOT, "host")[2:]]
-            return run(helper, out / "build.log", environment, answer=out / "host-helper")
+            with MemoryWatch() as watch:
+                previous = signal.getsignal(signal.SIGTERM)
+
+                def on_sigterm(signum, _frame):
+                    # Lock-free fd-1 write so an abrupt runner shutdown still logs peak pressure.
+                    if not watch._summary_printed:
+                        line = watch.format_summary()
+                        if line is not None:
+                            watch._summary_printed = True
+                            try:
+                                os.write(1, line.encode())
+                            except OSError:
+                                pass
+                    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+                signal.signal(signal.SIGTERM, on_sigterm)
+                try:
+                    status = run(command, out / "build.log", environment)
+                    if status or options.lane != "host":
+                        return status
+                    helper = [sys.executable, "-B", str(ROOT / "scripts/cargo-host-test-helper.py"),
+                              *lane_command(ROOT, "host")[2:]]
+                    return run(helper, out / "build.log", environment, answer=out / "host-helper")
+                finally:
+                    signal.signal(signal.SIGTERM, previous)
         if options.command == "check":
             return run(lane_command(ROOT, options.lane, does=("check",)), out / "check.log", lane_environment(options.lane))
         if options.command == "shipped":
