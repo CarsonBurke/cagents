@@ -161,19 +161,17 @@ pub(in crate::host) const SANDBOX_WAIT_PREFIX: &str = "sandbox:";
 /// waits whatever its conversation does meanwhile, until it is decided.
 const SAVED_REQUEST_PREFIX: &str = "saved-request:";
 
+#[cfg(test)]
 fn saved_request_key(id: Uuid) -> String {
-    format!("{SAVED_REQUEST_PREFIX}{id}")
+    crate::notifications::Evidence::saved_request(id).key
 }
 
 fn saved_request_evidence(id: Uuid) -> crate::notifications::Evidence {
-    crate::notifications::Evidence {
-        key: saved_request_key(id),
-        kind: Kind::Waiting,
-    }
+    crate::notifications::Evidence::saved_request(id)
 }
 
 fn is_saved_request(event: &Event) -> bool {
-    event.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+    event.evidence.is_saved_request()
 }
 
 /// The request `event` tells of, where it tells of a saved one.
@@ -190,7 +188,7 @@ fn outlasts(unread: &Event, later: &Event) -> bool {
     matches!(later.target, Target::Session(_))
         && (unread.evidence.kind.outlasts(later.evidence.kind)
             || unread.evidence.kind == Kind::Waiting
-                && unread.evidence.key.starts_with(SAVED_REQUEST_PREFIX)
+                && unread.evidence.is_saved_request()
                 && later.evidence.kind == Kind::Succeeded)
 }
 
@@ -221,7 +219,7 @@ impl WaitingClear {
             && match &self.source_prefix {
                 Some(prefix) => event.evidence.key.starts_with(prefix),
                 // Its agent working on decides no saved request.
-                None => !event.evidence.key.starts_with(SAVED_REQUEST_PREFIX),
+                None => !event.evidence.is_saved_request(),
             }
     }
 }
@@ -768,7 +766,7 @@ impl Handle {
             for session in sessions {
                 pending.clear_waiting(WaitingClear {
                     target: Target::Session(session),
-                    source_prefix: Some(saved_request_key(id)),
+                    source_prefix: Some(crate::notifications::Evidence::saved_request(id).key),
                 });
             }
         });
@@ -1097,6 +1095,7 @@ impl Handle {
 /// decide, and may be waiting for. The notice opens that conversation, which
 /// offers the request.
 pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
+    saved_requests_changed(host, &[session]);
     if let Some(notifications) = host.services().notifications()
         && let Some(asker) = super::agent_execution::live_session(host, session)
         && let Some(provider) = asker.provider
@@ -1118,6 +1117,16 @@ pub(super) fn saved_request_waits(host: &SharedHost, session: TerminalId) {
     }
 }
 
+/// Has everything that says what agents are doing look again at `sessions`,
+/// whose conversation just saved a request or had one decided.
+fn saved_requests_changed(host: &SharedHost, sessions: &[TerminalId]) {
+    host.watchers().mobile_sessions_changed();
+    host.tally_updates().notify_one();
+    if let Some(work) = host.services().work() {
+        work.standings_changed(sessions);
+    }
+}
+
 /// Settles what tells of the saved request `id` of the conversation `asker`,
 /// which was decided.
 pub(super) fn settle_saved_request(
@@ -1125,9 +1134,6 @@ pub(super) fn settle_saved_request(
     asker: crate::agent_execution::Lineage,
     id: Uuid,
 ) {
-    let Some(notifications) = host.services().notifications() else {
-        return;
-    };
     let sessions = super::agent_execution::registry(host).and_then(|registry| {
         registry
             .lock()
@@ -1135,7 +1141,12 @@ pub(super) fn settle_saved_request(
             .lineage_succession(asker)
     });
     match sessions {
-        Ok(sessions) => notifications.settle_saved_request(sessions, id),
+        Ok(sessions) => {
+            saved_requests_changed(host, &sessions);
+            if let Some(notifications) = host.services().notifications() {
+                notifications.settle_saved_request(sessions, id);
+            }
+        }
         Err(error) => tracing::warn!(%error, "cannot settle the notice of a decided request"),
     }
 }
@@ -3371,7 +3382,7 @@ async fn run(
             let (mut event, receipt) = pending.next_event().expect("checked that an event remains");
             // Someone who turned off what waits for them still hears that the
             // agent finished, which an unread request would keep from them.
-            if !policy.waiting && event.evidence.key.starts_with(SAVED_REQUEST_PREFIX) {
+            if !policy.waiting && event.evidence.is_saved_request() {
                 continue;
             }
             name_conversation(&host, &mut event);

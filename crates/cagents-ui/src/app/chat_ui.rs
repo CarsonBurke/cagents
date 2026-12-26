@@ -278,6 +278,7 @@ pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
 mod view;
+pub(in crate::app) use view::{ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod wakes;
 mod warm;
@@ -3566,9 +3567,11 @@ impl ComposerRow {
         match self {
             Self::Attach => "attach files images add upload attachment",
             Self::Plan => "plan mode leave permissions explore",
-            Self::Steering => "steering steer after turn tools interrupt",
-            Self::Fork => "fork conversation branch",
-            Self::Compact => "compact conversation summarize context",
+            Self::Steering => {
+                "steering steer read reads at after when its next step wait waits until the turn ends done now send while it works messages queue tools interrupt"
+            }
+            Self::Fork => "fork chat conversation branch",
+            Self::Compact => "compact chat conversation summarize context",
         }
     }
 }
@@ -4556,6 +4559,8 @@ pub(super) struct Runtime {
     /// `turn_generation` counts turns: only that turn is at work on its step
     /// in hand, and a finished plan is put away once a later turn starts.
     pub(super) plan_turn: u64,
+    /// Whether the reader folded the pinned Plan card to its single-line summary.
+    pub(super) plan_collapsed: bool,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -4579,6 +4584,8 @@ pub(super) struct Runtime {
     /// Where the conversation can go on while its account is out, as it was
     /// when the pane was last drawn.
     limit_ways: std::cell::RefCell<limit_wait::Ways>,
+    /// Cached model catalogs across providers, as last supplied to the pane.
+    pub(in crate::app) model_catalogs: std::cell::RefCell<Arc<view::ModelCatalogs>>,
     /// Whether the person was having the conversation continue on another
     /// account when the pane was last drawn, which sends nothing again.
     continuing: std::cell::Cell<bool>,

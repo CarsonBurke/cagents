@@ -1979,7 +1979,7 @@ pub fn keep_antigravity_pool(model: Option<&str>, windows: &mut Vec<RemainingWin
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AntigravityPool {
     Gemini,
     ClaudeAndGpt,

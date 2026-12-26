@@ -254,6 +254,7 @@ pub fn press(
                 by: None,
                 press: Some(press.to_owned()),
                 named,
+                tries: 0,
             });
         }
         // Only this computer has one that was built here.

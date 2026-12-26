@@ -6034,7 +6034,7 @@ fn matches_in_output_are_reached_in_a_pane_with_no_room_for_the_list() {
         let matches = vec![found(90, Author::Output), found(80, Author::Step)];
         drop(found_by_the_daemon(&mut app, target, matches));
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.find_count(), "No messages");
+        assert_eq!(runtime.find_count(), "0 in messages");
         assert_eq!(runtime.find_list(), None);
         drop(app.handle_chat_ui(press(target)));
         let runtime = chat_runtime(&app, card);
@@ -11618,10 +11618,10 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     let text = visible_text(&app, card);
     assert_eq!(
         text.iter()
-            .map(|text| text.matches("API quota exhausted").count())
+            .map(|text| text.matches("Oh My Pi usage limit reached").count())
             .sum::<usize>(),
         1,
-        "the provider reason must appear once in the chat view: {text:#?}"
+        "the classified usage-limit summary must appear once in the chat view: {text:#?}"
     );
     let runtime = chat_runtime(&app, card);
     assert!(runtime.snapshot.ready);
@@ -11629,6 +11629,25 @@ fn omp_snapshot_error_renders_provider_reason_once_while_idle() {
     assert_eq!(
         runtime.snapshot.activity(),
         crate::agent::ActivityState::Idle
+    );
+
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            ready: true,
+            busy: false,
+            error: Some("Upstream model rejected the request".into()),
+            ..Snapshot::default()
+        },
+    );
+    let text = visible_text(&app, card);
+    assert_eq!(
+        text.iter()
+            .map(|text| text.matches("Upstream model rejected the request").count())
+            .sum::<usize>(),
+        1,
+        "an unclassified provider reason must appear once in the chat view: {text:#?}"
     );
 }
 
@@ -12094,31 +12113,35 @@ fn a_message_refused_between_two_processes_is_reported_as_held() {
 }
 
 /// A conversation whose provider exited during the wait keeps its exit as
-/// the reason, not advice to send again.
+/// the reason, not advice to send again, also where nothing answered.
 #[test]
 fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
-    let handle = chat_runtime(&app, card).handle().unwrap().clone();
-    drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
-    let attempt = chat_runtime_attempt(&app, card);
-    // The provider exits while the switch waits; its wake goes unread
-    // while the switch is pending.
-    republish(&handle, |snapshot| snapshot.exited = true);
-    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
-    assert!(!chat_runtime(&app, card).snapshot.exited);
-    fail_start(
-        &mut app,
-        attempt,
-        crate::terminal_ipc::DAEMON_BUSY,
-        chat::Recovery::Busy,
-    );
-    let runtime = chat_runtime(&app, card);
-    assert!(runtime.snapshot.exited, "the refusal reads the exit");
-    assert_eq!(runtime.composer_note(), None);
-    assert_eq!(runtime.composer.text().trim(), "Keep this message");
-    assert!(!app.chat_ui.removed_accounts.contains(&card));
-    assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    for (message, recovery) in [
+        (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
+        // The switch closed the original, and its answer was lost.
+        (
+            "the daemon did not answer within 70 s",
+            chat::Recovery::Unresponsive,
+        ),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let (card, target) = limited_automatic_chat(&mut app, "Keep this message");
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        drop(app.update(Message::ChatUi(Action::Submit(target, PromptMode::Send))));
+        let attempt = chat_runtime_attempt(&app, card);
+        // The provider exits while the switch waits; its wake goes unread
+        // while the switch is pending.
+        republish(&handle, |snapshot| snapshot.exited = true);
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert!(!chat_runtime(&app, card).snapshot.exited);
+        fail_start(&mut app, attempt, message, recovery);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.snapshot.exited, "the refusal reads the exit");
+        assert_eq!(runtime.composer_note(), None);
+        assert_eq!(runtime.composer.text().trim(), "Keep this message");
+        assert!(!app.chat_ui.removed_accounts.contains(&card));
+        assert!(!app.chat_ui.restorable_accounts.contains_key(&card));
+    }
 }
 
 /// A switch that never reached a daemon able to answer it asked nothing,
@@ -14429,7 +14452,7 @@ fn a_codex_agents_later_report_answers_the_message_before_it() {
     preparation::drain_fixture(app.chat_runtime_mut(target).unwrap());
     let shown = visible_text(&app, card);
     assert!(
-        shown.contains(&"Finished · gpt-5.5 · low effort".to_owned()),
+        shown.contains(&"Finished · gpt-5.5 · Low effort".to_owned()),
         "{shown:?}"
     );
     assert!(
@@ -14917,7 +14940,7 @@ fn a_sole_account_shows_its_usage_and_its_shortcut_shows_it_in_the_bar() {
     assert!(!accounts.choosable);
     assert_eq!(
         accounts.gauge.map(|gauge| gauge.label.as_str()),
-        Some("Session usage: 60% left")
+        Some("5-hour usage: 60% left")
     );
     drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
     assert!(!chat_runtime(&app, card).account_picker);

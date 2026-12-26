@@ -434,7 +434,17 @@ fn tile_style<const SELECTED: bool, const PINS: bool>() -> theme::Button {
     theme::Button::Custom {
         active: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.0, false)),
         disabled: Box::new(|theme| appearance(theme, false, SELECTED, PINS, 0.0, true)),
-        hovered: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.07, false)),
+        hovered: Box::new(|focused, theme| {
+            let keyboard_fill = !SELECTED && focused && !crate::interaction::pointer_pressed_last();
+            appearance(
+                theme,
+                focused,
+                SELECTED,
+                PINS,
+                if keyboard_fill { 0.0 } else { 0.07 },
+                false,
+            )
+        }),
         pressed: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.1, false)),
     }
 }
@@ -454,9 +464,24 @@ mod tests {
 
     #[test]
     fn a_tile_that_pins_is_ringed_inside_itself() {
-        assert_eq!(ring(&tile_style::<false, false>()), (true, false));
-        assert_eq!(ring(&tile_style::<false, true>()), (false, true));
-        assert_eq!(ring(&tile_style::<true, true>()), (false, true));
+        let dark = cosmic::Theme::dark();
+        let hc = cosmic::Theme::dark_hc();
+        let ring_in = |style: &theme::Button, theme: &cosmic::Theme| {
+            let theme::Button::Custom { active, .. } = style else {
+                unreachable!();
+            };
+            let focused = active(true, theme);
+            (focused.outline_width > 0.0, focused.border_width > 0.0)
+        };
+        // Unselected tiles on normal themes use the soft neutral focus fill
+        // with no edge; selected tiles and high contrast use a neutral edge
+        // outside (normal) or inside (pinning).
+        assert_eq!(ring(&tile_style::<false, false>()), (false, false));
+        assert_eq!(ring(&tile_style::<false, true>()), (false, false));
+        assert_eq!(ring_in(&tile_style::<true, false>(), &dark), (true, false));
+        assert_eq!(ring_in(&tile_style::<true, true>(), &dark), (false, true));
+        assert_eq!(ring_in(&tile_style::<false, false>(), &hc), (true, false));
+        assert_eq!(ring_in(&tile_style::<false, true>(), &hc), (false, true));
     }
 
     #[test]

@@ -5650,18 +5650,15 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
     assert!(active(false, &theme).background.is_none());
     assert!(hovered(false, &theme).background.is_none());
     assert!(pressed(false, &theme).background.is_none());
-    // Keyboard focus is an accent ring, never a fill: a fill would read as
-    // hover or as a second selection.
+    // Keyboard focus on an unselected row uses the soft neutral focus fill
+    // with no accent outline.
     let focused = hovered(true, &theme);
-    assert!(
-        focused.background.is_none(),
-        "keyboard focus does not fill the row"
+    assert_eq!(
+        focused.background,
+        Some(cosmic::iced::Background::Color(design::focus_fill(&theme))),
+        "keyboard focus fills an unselected row with the neutral focus fill"
     );
-    assert!(
-        focused.outline_width > 0.0,
-        "keyboard focus remains visible"
-    );
-    assert_eq!(focused.outline_color, design::accent_color(&theme));
+    assert_eq!(focused.outline_width, 0.0);
     assert_eq!(
         focused.border_radius,
         theme.cosmic().corner_radii.radius_s.into()
@@ -5697,10 +5694,14 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
 #[test]
 fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     let theme = cosmic::Theme::dark();
-    for style in [
-        row_button_style::<false, false, PINNING_FILL>(false),
-        pinning_row_style(false),
-        pinning_row_style(true),
+    let hc = cosmic::Theme::dark_hc();
+    // Selected pinning rows draw a neutral focus edge inside themselves;
+    // unselected ones use the neutral focus fill (plus an inner neutral edge
+    // in high contrast). Never an outer outline or accent color.
+    for (style, selected) in [
+        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (pinning_row_style(false), false),
+        (pinning_row_style(true), true),
     ] {
         let theme::Button::Custom {
             active,
@@ -5715,8 +5716,15 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
             assert_eq!(state(false, &theme).border_width, 0.0);
             let focused = state(true, &theme);
             assert_eq!(focused.outline_width, 0.0);
-            assert!(focused.border_width > 0.0);
-            assert_eq!(focused.border_color, design::accent_color(&theme));
+            assert!(focused.background.is_some());
+            if selected {
+                assert!(focused.border_width > 0.0);
+                assert_eq!(focused.border_color, design::focus_edge(&theme));
+            }
+            let hc_focused = state(true, &hc);
+            assert_eq!(hc_focused.outline_width, 0.0);
+            assert!(hc_focused.border_width > 0.0);
+            assert_eq!(hc_focused.border_color, design::focus_edge(&hc));
         }
     }
 }
@@ -13392,6 +13400,115 @@ fn in_progress_rows_say_where_they_are() {
     assert!(
         names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
+    );
+}
+
+#[test]
+fn in_progress_and_pane_rows_carry_provider_marks() {
+    use crate::agent::standing::Standing;
+    use crate::agent::{Activity, ActivityState, Provider};
+    let channel_id = ChannelId::from_uuid(Uuid::from_u128(190));
+    let mut members = ChannelMembers::default();
+    members.add_lead(ChannelMember::Agent(Provider::Claude, Standing::Working));
+    members.add(ChannelMember::Agent(Provider::Codex, Standing::Working));
+    let mut entry = project();
+    entry.channels.push(
+        SidebarChannel::new(
+            channel_id,
+            "Release prep".into(),
+            false,
+            Some(ActivityState::Working),
+            false,
+            2,
+            true,
+            1,
+        )
+        .with_members(members)
+        .with_attention(AttentionSummary::card(
+            Some(ActivityState::Working),
+            false,
+            None,
+        )),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry]);
+    let project = project_id(1);
+    let main = model.projects[0].worktrees[0].clone();
+    let card = CardId::from_uuid(Uuid::from_u128(191));
+    let durable = pane_workspace(&[(card, &main.path)]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.set_agent_activity(
+        card,
+        project,
+        main.id,
+        Activity::new(Provider::Codex, ActivityState::Working),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+
+    // Unchanneled pane row preserves the provider of its live agent.
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Codex)
+    );
+
+    // Working channel row renders its members' counted mark rather than a
+    // generic channel icon.
+    let rows = in_progress_rows(&model, &state, false);
+    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let texts: Vec<String> = drawn_texts(section, 260.0)
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    // Header has count "2" (2 working rows) AND the channel's member mark has
+    // its own count badge "2".
+    assert!(
+        texts.iter().filter(|text| *text == "2").count() >= 2,
+        "{texts:?}"
+    );
+
+    // Changing a plain terminal's live agent provider without changing its
+    // attention summary still invalidates the cached attention projection.
+    state.set_agent_activity(
+        card,
+        project,
+        main.id,
+        Activity::new(Provider::Claude, ActivityState::Working),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Claude)
+    );
+    state.set_card_activity(
+        card,
+        Activity::new(Provider::Antigravity, ActivityState::Idle),
+    );
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        Some(Provider::Antigravity)
+    );
+    state.clear_agent_activity(card);
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(
+        model.projects[0]
+            .panes
+            .iter()
+            .find(|pane| pane.id == card)
+            .and_then(|pane| pane.provider),
+        None
     );
 }
 
