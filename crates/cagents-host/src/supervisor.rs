@@ -1837,6 +1837,14 @@ impl Successor {
         self.go.trial.is_some()
     }
 
+    /// Verify that the supervisor-handed lease descriptor owns the runtime's
+    /// daemon lock and records a prior live daemon session.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn validate_lease(&self, paths: &RuntimePaths) -> io::Result<()> {
+        daemon::lease_handoff::validate_supervised_lease(&self.kept.lock, paths)
+            .map_err(io::Error::other)
+    }
+
     pub(crate) fn expects(&self) -> Option<Expected> {
         if self.go.trial.is_some() {
             return Some(Expected::ByTrial(self.go.replaces.clone()));

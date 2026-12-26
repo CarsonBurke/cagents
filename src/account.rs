@@ -284,12 +284,38 @@ pub fn model_pool(window: &UsageWindow) -> Option<&str> {
 }
 
 /// `window`'s own name within its model pool, such as "5-hour", or its
-/// whole label for a window that belongs to no pool.
+/// whole label for a window that belongs to no pool. Unifies Claude's
+/// "Session" with "5-hour" for display without changing stored labels.
 pub fn window_name(window: &UsageWindow) -> &str {
+    if window.kind == WindowKind::Session {
+        return "5-hour";
+    }
     model_pool(window)
         .and_then(|pool| window.label.strip_prefix(pool))
         .and_then(|rest| rest.strip_prefix(" · "))
         .unwrap_or(&window.label)
+}
+
+/// How `window` is named wherever people read its full label (details,
+/// tooltips, and CLI `account info`): unifying Claude's "Session" with
+/// "5-hour" while leaving stored `UsageWindow::label`, JSON, and phone
+/// payloads untouched.
+pub fn display_window_label(window: &UsageWindow) -> std::borrow::Cow<'_, str> {
+    if window.kind == WindowKind::Session {
+        match model_pool(window) {
+            Some(pool) => std::borrow::Cow::Owned(format!("{pool} · 5-hour")),
+            None => std::borrow::Cow::Borrowed("5-hour"),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&window.label)
+    }
+}
+
+/// Explanatory tooltip note where a Claude 5-hour limit is shown, since
+/// Claude's own UI calls it the session limit.
+pub fn claude_session_note(provider: Provider, window: &UsageWindow) -> Option<&'static str> {
+    (provider == Provider::Claude && window.kind == WindowKind::Session)
+        .then_some("Claude calls this the session limit.")
 }
 
 /// Which Antigravity model pool `window` belongs to, if any.
@@ -2948,6 +2974,20 @@ mod tests {
                 .key,
             "session"
         );
+        // Claude's Session window reads as "5-hour" everywhere people read it,
+        // while keeping its stored label untouched for JSON/cache/phone.
+        let claude_session = claude
+            .shorter_window(claude.lead_window(0).unwrap(), 0)
+            .unwrap();
+        assert_eq!(claude_session.label, "session");
+        assert_eq!(window_name(claude_session), "5-hour");
+        assert_eq!(summary_label(claude_session), "5-hour");
+        assert_eq!(display_window_label(claude_session), "5-hour");
+        assert_eq!(
+            claude_session_note(Provider::Claude, claude_session),
+            Some("Claude calls this the session limit.")
+        );
+        assert_eq!(claude_session_note(Provider::Codex, claude_session), None);
         assert!(!claude.limited_beyond(claude.lead_window(0), 0));
         assert!(!claude.summary(0).needs_attention);
     }

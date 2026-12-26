@@ -32,11 +32,17 @@
 #                 request and reads their tags with one `git ls-remote`, so
 #                 every change can run it (script contracts do).
 #   record-tests COMMIT
-#                 Read the passing fw16 sentinel verdict for COMMIT on
-#                 stdin and publish its commit status on GitHub.
+#                 Verify that COMMIT has a passing GitHub Rust workflow run
+#                 covering all six lanes (cli, editor, ui, host, dictate, cef)
+#                 and record its commit status on GitHub.
 #   require-tests COMMIT
-#                 Require that passing commit status on GitHub. Exits 3
-#                 when GitHub reports no passing status and 1 on errors.
+#                 Require a passing GitHub Rust workflow run on main for COMMIT
+#                 covering all six lanes. A lane skipped because nothing in it
+#                 changed counts as green. Exits 3 when none passed and 1 on
+#                 errors.
+#   test-verdicts COMMIT...
+#                 Print {"verdicts":{COMMIT:true|false|null,...}} for the named
+#                 commits from main's GitHub Rust workflow runs.
 #   require-qualifiable COMMIT
 #                 In a run of the release workflow on main, require that a
 #                 release could use bundles of COMMIT built there: it is on
@@ -95,6 +101,10 @@ REPOSITORY=${CAGENTS_RELEASE_GITHUB_REPOSITORY:-CarsonBurke/cagents}
 source "$ROOT_DIR/scripts/release-github-tags.sh"
 VERSION_PATTERN='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
 FW16_TESTS_CONTEXT=cagents/fw16-tests
+RUST_TEST_LANES=(cli editor ui host dictate cef)
+RUST_RUNS_CHECKED=5
+RUST_RUN_PAGES=10
+RUST_IGNORE_WALK_LIMIT=50
 MANIFESTS=(Cargo.toml crates/cagents-cli/Cargo.toml crates/cagents-host/Cargo.toml crates/cagents-ui/Cargo.toml crates/ceditor/Cargo.toml
     crates/cagents-dictate/Cargo.toml crates/cagents-browser/Cargo.toml)
 # Manifests that carry the product version only from a release on: earlier
@@ -371,29 +381,307 @@ admit() {
     output sign=true
 }
 
+# The commit a Rust workflow run on main tested, for jq: a workflow_run run
+# names it in display_title (rust.yml's run-name), and a push run tests its
+# head_sha. Any other event (such as workflow_dispatch) counts for nothing.
+# Matching ", where it compiles" mirrors scripts/github_runs.py so a commit
+# whose six test lanes all succeeded can recover from a transient compile run.
+RUST_TESTED_COMMIT='def rust_tested_commit:
+    if .event == "workflow_run" then
+        (.display_title // "" | capture("^Rust at (?<sha>[0-9a-f]{40})(, where it compiles)?$").sha) // null
+    elif .event == "push" then
+        .head_sha // null
+    else null end;'
+
+# Paths that do not trigger Rust compile or Rust (mirrors paths-ignore in
+# .github/workflows/rust-compile.yml; tests/release_actions.py holds them equal).
+path_ignored_by_rust_ci() {
+    case $1 in
+        docs/*.md|website/*|mobile/*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Resolves COMMIT across first-parent commits that touch only paths ignored by
+# .github/workflows/rust-compile.yml (such as website/releases.json summaries),
+# so a release-summary commit inherits its tested parent's verdict. Returns
+# COMMIT unchanged when it is absent from the local repository or touches any
+# path Rust CI builds or reads.
+resolve_rust_tested_commit() {
+    local current=$1 steps=0 parent diff_output path saw_path all_ignored
+    repository_git cat-file -e "$current^{commit}" 2>/dev/null || { printf '%s\n' "$current"; return 0; }
+    while ((steps < RUST_IGNORE_WALK_LIMIT)); do
+        parent=$(repository_git rev-parse --verify --quiet "$current^1" 2>/dev/null) || break
+        diff_output=$(repository_git -c core.quotepath=false diff --no-renames --name-only "$parent" "$current") || break
+        saw_path=false
+        all_ignored=true
+        while IFS= read -r path; do
+            [[ -n $path ]] || continue
+            saw_path=true
+            if ! path_ignored_by_rust_ci "$path"; then
+                all_ignored=false
+                break
+            fi
+        done <<< "$diff_output"
+        if [[ $saw_path != true || $all_ignored != true ]]; then
+            break
+        fi
+        current=$parent
+        steps=$((steps + 1))
+    done
+    printf '%s\n' "$current"
+}
+
+github_repository_id() {
+    local repository_id=${GITHUB_REPOSITORY_ID:-}
+    if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
+        repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
+            || fail "cannot read repository metadata for $REPOSITORY"
+    fi
+    [[ $repository_id =~ ^[1-9][0-9]*$ ]] || fail 'cannot determine repository ID'
+    printf '%s\n' "$repository_id"
+}
+
+rust_workflow_runs() {
+    local page=${1:-1}
+    gh api --method GET "repos/$REPOSITORY/actions/workflows/rust.yml/runs" \
+        -f branch=main -F per_page=100 -F "page=$page" \
+        || fail "cannot list main's Rust workflow runs from GitHub"
+}
+
+rust_runs_page_count() {
+    jq -er '
+        if (.workflow_runs | type) == "array" then (.workflow_runs | length)
+        else error("expected workflow_runs array") end
+    ' <<< "$1" || fail "cannot inspect main's Rust workflow runs from GitHub"
+}
+
+# Whether every required Rust lane of RUN_ID completed with success (including
+# a lane whose plan step skipped unchanged work) or skipped, with at least one
+# lane succeeding (rejecting runs where a job-level `if` skipped every lane, as
+# when Rust compile was cancelled). Exits 0 on green, 3 on not green, 1 on API
+# or parse errors.
+rust_run_all_lanes_green() {
+    local run_id=$1 jobs lanes_json status=0
+    jobs=$(gh api --method GET "repos/$REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100) \
+        || fail "cannot list the jobs of Rust workflow run $run_id"
+    lanes_json=$(printf '%s\n' "${RUST_TEST_LANES[@]}" | jq -R . | jq -sc .)
+    jq -e --argjson lanes "$lanes_json" '
+        if (.jobs | type) != "array" then error("expected jobs array")
+        else
+            [$lanes[] as $lane
+                | ([.jobs[] | select(.name == ("Rust " + $lane))]) as $matches
+                | select(($matches | length) == 1 and $matches[0].status == "completed")
+                | $matches[0].conclusion] as $conclusions
+            | ($conclusions | length) == ($lanes | length)
+              and all($conclusions[]; . == "success" or . == "skipped")
+              and any($conclusions[]; . == "success")
+        end
+    ' <<< "$jobs" >/dev/null || status=$?
+    case $status in
+        0) return 0 ;;
+        1) return 3 ;;
+        *) fail "cannot inspect the jobs of Rust workflow run $run_id" ;;
+    esac
+}
+
+# Prints `RUN_ID\tHTML_URL` for the newest passing 6-lane Rust workflow run on
+# main for COMMIT in one runs page, returning 0 on pass, 3 when none passed,
+# and 1 on errors.
+find_passing_rust_run() {
+    local commit=$1 runs=$2 repository_id=$3 candidates run_id run_url status
+    candidates=$(jq -r --arg sha "$commit" --argjson repo "$repository_id" \
+        --argjson limit "$RUST_RUNS_CHECKED" "$RUST_TESTED_COMMIT"'
+        if (.workflow_runs | type) != "array" then error("expected workflow_runs array")
+        else
+            [.workflow_runs[]
+                | select(.path == ".github/workflows/rust.yml"
+                    and .head_branch == "main"
+                    and .status == "completed" and .conclusion == "success"
+                    and .repository.id == $repo and .head_repository.id == $repo
+                    and rust_tested_commit == $sha)]
+            | sort_by(.id) | reverse | .[:$limit][]
+            | [.id, (.html_url // "")] | @tsv
+        end
+    ' <<< "$runs") || fail "cannot inspect Rust workflow runs for $commit"
+    while IFS=$'\t' read -r run_id run_url; do
+        [[ $run_id =~ ^[1-9][0-9]*$ ]] || continue
+        status=0
+        rust_run_all_lanes_green "$run_id" || status=$?
+        if ((status == 0)); then
+            printf '%s\t%s\n' "$run_id" "$run_url"
+            return 0
+        fi
+        ((status == 3)) || exit "$status"
+    done <<< "$candidates"
+    return 3
+}
+
+# Whether RUNS contains a completed failing Rust workflow run on main for COMMIT.
+rust_run_failed_on_page() {
+    local commit=$1 runs=$2 repository_id=$3
+    jq -er --arg sha "$commit" --argjson repo "$repository_id" "$RUST_TESTED_COMMIT"'
+        if (.workflow_runs | type) != "array" then error("expected workflow_runs array")
+        else
+            ([.workflow_runs[]
+                | select(.path == ".github/workflows/rust.yml"
+                    and .head_branch == "main"
+                    and .status == "completed"
+                    and (.conclusion == "failure" or .conclusion == "timed_out" or .conclusion == "startup_failure")
+                    and .repository.id == $repo and .head_repository.id == $repo
+                    and rust_tested_commit == $sha)]
+            | if length > 0 then "true" else "false" end)
+        end
+    ' <<< "$runs" || fail "cannot inspect Rust workflow runs for $commit"
+}
+
+# Lazily paginates main's Rust workflow runs until COMMIT (or its tested
+# ancestor TESTED across paths-ignore commits, when COMMIT has no failing run
+# of its own) passes or the bounded history is exhausted.
+find_passing_rust_run_across_pages() {
+    local commit=$1 tested=$2 repository_id=$3 page runs count found status failed own_failed=false
+    for ((page = 1; page <= RUST_RUN_PAGES; page++)); do
+        runs=$(rust_workflow_runs "$page") || exit 1
+        count=$(rust_runs_page_count "$runs") || exit 1
+        status=0
+        if found=$(find_passing_rust_run "$commit" "$runs" "$repository_id"); then
+            printf '%s\n' "$found"
+            return 0
+        else
+            status=$?
+            ((status == 3)) || exit "$status"
+        fi
+        if [[ $tested != "$commit" ]]; then
+            failed=$(rust_run_failed_on_page "$commit" "$runs" "$repository_id") || exit 1
+            if [[ $failed == true ]]; then
+                own_failed=true
+            fi
+            if [[ $own_failed != true ]]; then
+                status=0
+                if found=$(find_passing_rust_run "$tested" "$runs" "$repository_id"); then
+                    printf '%s\n' "$found"
+                    return 0
+                else
+                    status=$?
+                    ((status == 3)) || exit "$status"
+                fi
+            fi
+        fi
+        ((count == 100)) || break
+    done
+    return 3
+}
+
 record_tests() {
-    local commit=$1
+    local commit=$1 tested repository_id found run_id run_url status=0
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'record-tests needs a full commit SHA'
-    jq -es --arg commit "$commit" '
-      length == 1 and (.[0] | .sha == $commit and .passed == true and (.outside_code | not))
-    ' >/dev/null || fail "$commit has no passing fw16 sentinel verdict"
+    tested=$(resolve_rust_tested_commit "$commit") || exit 1
+    repository_id=$(github_repository_id) || exit 1
+    found=$(find_passing_rust_run_across_pages "$commit" "$tested" "$repository_id") || status=$?
+    if ((status == 3)); then
+        if [[ $tested != "$commit" ]]; then
+            fail "$commit (tested at $tested) has no passing GitHub Rust run covering all six lanes (${RUST_TEST_LANES[*]})"
+        fi
+        fail "$commit has no passing GitHub Rust run covering all six lanes (${RUST_TEST_LANES[*]})"
+    elif ((status != 0)); then
+        exit "$status"
+    fi
+    IFS=$'\t' read -r run_id run_url <<< "$found"
     gh api --silent --method POST "repos/$REPOSITORY/statuses/$commit" \
-        -f "context=$FW16_TESTS_CONTEXT" -f state=success -f 'description=Every sentinel test lane passed on fw16' \
-        || fail "cannot record the fw16 test status for $commit on GitHub"
+        -f "context=$FW16_TESTS_CONTEXT" -f state=success \
+        -f 'description=Every Rust test lane passed on GitHub' \
+        ${run_url:+-f "target_url=$run_url"} \
+        || fail "cannot record the GitHub test status for $commit on GitHub"
 }
 
 require_tests() {
-    local commit=$1 status
+    local commit=$1 tested repository_id status=0
     [[ $commit =~ ^[0-9a-f]{40}$ ]] || fail 'require-tests needs a full commit SHA'
-    status=$(gh api "repos/$REPOSITORY/commits/$commit/status?per_page=100" \
-        | jq -er --arg commit "$commit" --arg context "$FW16_TESTS_CONTEXT" '
-            select(.sha == $commit and (.statuses | type) == "array")
-            | [.statuses[] | select(.context == $context)][0].state // "missing"
-        ') || fail "cannot read the fw16 test status for $commit from GitHub"
-    if [[ $status != success ]]; then
-        printf '%s: %s has no passing fw16 test status (%s)\n' "$PROGRAM" "$commit" "$status" >&2
+    tested=$(resolve_rust_tested_commit "$commit") || exit 1
+    repository_id=$(github_repository_id) || exit 1
+    find_passing_rust_run_across_pages "$commit" "$tested" "$repository_id" >/dev/null || status=$?
+    if ((status == 3)); then
+        if [[ $tested != "$commit" ]]; then
+            printf '%s: %s (tested at %s) has no passing GitHub Rust run covering all six lanes (%s)\n' \
+                "$PROGRAM" "$commit" "$tested" "${RUST_TEST_LANES[*]}" >&2
+        else
+            printf '%s: %s has no passing GitHub Rust run covering all six lanes (%s)\n' \
+                "$PROGRAM" "$commit" "${RUST_TEST_LANES[*]}" >&2
+        fi
         return 3
     fi
+    return "$status"
+}
+
+test_verdicts() {
+    local repository_id runs count sha tested status failed page i j pending entries=''
+    local -a orig_shas=() target_shas=() results=()
+    (($# >= 1)) || fail 'test-verdicts needs one or more full commit SHAs'
+    for sha in "$@"; do
+        [[ $sha =~ ^[0-9a-f]{40}$ ]] || fail "test-verdicts needs full commit SHAs, got $sha"
+        tested=$(resolve_rust_tested_commit "$sha") || exit 1
+        orig_shas+=("$sha")
+        target_shas+=("$tested")
+        results+=(null)
+    done
+    repository_id=$(github_repository_id) || exit 1
+    for ((page = 1; page <= RUST_RUN_PAGES; page++)); do
+        pending=false
+        for ((i = 0; i < ${#orig_shas[@]}; i++)); do
+            if [[ ${results[$i]} == null ]]; then
+                pending=true
+                break
+            fi
+        done
+        [[ $pending == true ]] || break
+        runs=$(rust_workflow_runs "$page") || exit 1
+        count=$(rust_runs_page_count "$runs") || exit 1
+        for ((i = 0; i < ${#orig_shas[@]}; i++)); do
+            [[ ${results[$i]} == null ]] || continue
+            sha=${orig_shas[$i]}
+            tested=${target_shas[$i]}
+            status=0
+            if find_passing_rust_run "$sha" "$runs" "$repository_id" >/dev/null; then
+                results[$i]=true
+                continue
+            else
+                status=$?
+                ((status == 3)) || exit "$status"
+            fi
+            failed=$(rust_run_failed_on_page "$sha" "$runs" "$repository_id") || exit 1
+            if [[ $failed == true ]]; then
+                results[$i]=false
+                continue
+            fi
+            [[ $tested != "$sha" ]] || continue
+            for ((j = 0; j < i; j++)); do
+                if [[ ${orig_shas[$j]} == "$tested" && ${results[$j]} != null ]]; then
+                    results[$i]=${results[$j]}
+                    break
+                fi
+            done
+            [[ ${results[$i]} == null ]] || continue
+            status=0
+            if find_passing_rust_run "$tested" "$runs" "$repository_id" >/dev/null; then
+                results[$i]=true
+            else
+                status=$?
+                ((status == 3)) || exit "$status"
+                failed=$(rust_run_failed_on_page "$tested" "$runs" "$repository_id") || exit 1
+                if [[ $failed == true ]]; then
+                    results[$i]=false
+                fi
+            fi
+        done
+        ((count == 100)) || break
+    done
+    for ((i = 0; i < ${#orig_shas[@]}; i++)); do
+        entries+="${orig_shas[$i]}"$'\t'"${results[$i]}"$'\n'
+    done
+    jq -Rsc '
+        split("\n") | map(select(length > 0) | split("\t") | {key: .[0], value: (.[1] | fromjson)})
+        | {verdicts: from_entries}
+    ' <<< "$entries"
 }
 
 require_qualifiable() {
@@ -558,15 +846,11 @@ prepared_bundle() {
 }
 
 qualified_commits() {
-    local only=${1:-} repository_id=${GITHUB_REPOSITORY_ID:-} runs run newest sha head status conclusion lists=0
+    local only=${1:-} repository_id runs run newest sha head status conclusion lists=0
     local artifacts linux_attempts macos_attempts attempt span both_ready=0 candidate reason
     local -a order=()
     local linux_ready=$'\n' macos_ready=$'\n' seen=$'\n' unchecked=$'\n'
-    if [[ -z $repository_id || ( -n ${GITHUB_REPOSITORY:-} && $GITHUB_REPOSITORY != "$REPOSITORY" ) ]]; then
-        repository_id=$(gh api --method GET "repos/$REPOSITORY" --jq '.id') \
-            || fail "cannot read repository metadata for $REPOSITORY"
-    fi
-    [[ $repository_id =~ ^[1-9][0-9]*$ ]] || fail 'cannot determine repository ID'
+    repository_id=$(github_repository_id) || exit 1
     # Skip queued/waiting/pending runs that cannot have artifacts, and scan
     # enough history to look past bursts of superseded cancelled dispatches.
     runs=$(gh api --method GET "repos/$REPOSITORY/actions/workflows/release.yml/runs" \
@@ -794,6 +1078,7 @@ case ${1:-} in
     require-live-sources) (($# == 2)) || fail 'usage: require-live-sources COMMIT'; require_live_sources "$2" ;;
     record-tests) (($# == 2)) || fail 'usage: record-tests COMMIT'; record_tests "$2" ;;
     require-tests) (($# == 2)) || fail 'usage: require-tests COMMIT'; require_tests "$2" ;;
+    test-verdicts) (($# >= 2)) || fail 'usage: test-verdicts COMMIT...'; shift; test_verdicts "$@" ;;
     require-qualifiable) (($# == 2)) || fail 'usage: require-qualifiable COMMIT'; require_qualifiable "$2" ;;
     prepared-bundle) (($# == 2 || $# == 3)) || fail 'usage: prepared-bundle COMMIT [linux|macos|release]'; prepared_bundle "$2" "${3:-linux}" ;;
     qualified-commits) (($# <= 2)) || fail 'usage: qualified-commits [COMMIT]'; qualified_commits "${2:-}" ;;

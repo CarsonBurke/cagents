@@ -75,6 +75,8 @@ pub struct Script {
     pub unacknowledged_scheduled_runs: Option<String>,
     /// Accepted [`chat::Command::RunScheduled`] inputs as `(names, prompt)`.
     pub scheduled_runs: Vec<(Vec<String>, String)>,
+    /// Accepted `IdlePrompt` inputs as `(names, text)`.
+    pub idle_prompts: Vec<(Vec<String>, String)>,
     /// Names carried by each `"input"` request, in arrival order.
     pub input_names_received: Vec<Vec<String>>,
     /// Number of `"input"` requests accepted (excluding `ALREADY_TAKEN` refusals).
@@ -95,6 +97,7 @@ impl Script {
 
 pub struct ScriptedHelper {
     pub script: Arc<Mutex<Script>>,
+    actor_instance: uuid::Uuid,
     socket: PathBuf,
     stop: Arc<AtomicBool>,
     server: Option<thread::JoinHandle<()>>,
@@ -134,16 +137,35 @@ impl ScriptedHelper {
                 });
             }
         });
+        let actor_instance = actor.identity().instance;
         (
             actor,
             Self {
                 script,
+                actor_instance,
                 socket,
                 stop,
                 server: Some(server),
                 _root: root,
             },
         )
+    }
+
+    /// Creates a fresh proxy attached to this same surviving helper socket and
+    /// `actor_instance`, simulating a restarted daemon adopting the helper.
+    pub(crate) fn reattach(
+        &self,
+        source: &chat::Session,
+        scope: Result<crate::account::scope::LaunchAccountScope, String>,
+    ) -> RemoteActor {
+        let mut actor = RemoteActor::scripted_fixture(
+            self.socket.clone(),
+            source.clone(),
+            scope,
+            Arc::new(|_| {}),
+        );
+        actor.fixture_set_instance(self.actor_instance);
+        actor
     }
 
     /// Hand the test a reply sender once the helper receives the next read.
@@ -396,6 +418,9 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
                     return Ok(serde_json::to_value(receipt).unwrap());
                 }
                 script.scheduled_runs.push((names.clone(), prompt.clone()));
+            }
+            if let InputPayload::IdlePrompt { text, .. } = &inner {
+                script.idle_prompts.push((names.clone(), text.clone()));
             }
             let run = match &inner {
                 InputPayload::Command { run, .. } | InputPayload::Mailbox { run, .. } => *run,

@@ -258,8 +258,15 @@ pub(super) struct ContinueOn {
 
 impl ContinueOn {
     /// The control: the account's name where there is one, or what opens the
-    /// [`Self::list`] of several.
-    pub(super) fn button(&self, target: Target) -> Element<'static, Message> {
+    /// [`Self::list`] of several. Uses primary weight on rate-limit cards where
+    /// continuing on another account is the main recovery action, and respects
+    /// `enabled` while a transition is already under way.
+    pub(super) fn button(
+        &self,
+        target: Target,
+        primary: bool,
+        enabled: bool,
+    ) -> Element<'static, Message> {
         let (label, press) = match (&self.going, self.accounts.as_slice()) {
             (Some(going), _) => (format!("Continuing on {going}…"), None),
             (None, [(account, label, _)]) => (
@@ -276,9 +283,15 @@ impl ContinueOn {
                 Some(Action::ToggleContinueOn(target)),
             ),
         };
-        crate::ui_controls::button::secondary(label)
+        let button = if primary && self.going.is_none() && !(self.open && self.accounts.len() >= 2)
+        {
+            crate::ui_controls::button::primary(label)
+        } else {
+            crate::ui_controls::button::secondary(label)
+        };
+        button
             .compact()
-            .on_press_maybe(press.map(action))
+            .on_press_maybe(enabled.then(|| press.map(action)).flatten())
             .into()
     }
 
@@ -298,7 +311,7 @@ impl ContinueOn {
     }
 
     /// The accounts to choose from, once the person opened them.
-    pub(super) fn list(&self, target: Target) -> Option<Element<'static, Message>> {
+    pub(super) fn list(&self, target: Target, enabled: bool) -> Option<Element<'static, Message>> {
         if !self.open || self.going.is_some() || self.accounts.len() < 2 {
             return None;
         }
@@ -310,7 +323,9 @@ impl ContinueOn {
             };
             crate::ui_controls::button::quiet(words)
                 .compact()
-                .on_press(action(Action::ContinueOn(target, account.clone())))
+                .on_press_maybe(
+                    enabled.then(|| action(Action::ContinueOn(target, account.clone()))),
+                )
                 .into()
         });
         Some(

@@ -599,7 +599,7 @@ fn a_missing_figure_says_why() {
         assert!(labels.iter().any(|label| label == reason), "{labels:?}");
     }
     assert!(
-        !labels.iter().any(|label| label.contains("session limit")),
+        !labels.iter().any(|label| label.contains("5-hour limit")),
         "{labels:?}"
     );
 }
@@ -621,7 +621,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     };
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let figures = texts(&app);
-    assert!(figures.contains(&"Session".to_owned()), "{figures:?}");
+    assert!(figures.contains(&"5-hour".to_owned()), "{figures:?}");
 
     let account = app.account_ui.account_mut(&id).unwrap();
     account.usage_for_test().snapshot = None;
@@ -634,7 +634,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     assert!(
         !failed
             .iter()
-            .any(|text| text == "Session" || text == "Week" || text.contains("could not read")),
+            .any(|text| text == "5-hour" || text == "Week" || text.contains("could not read")),
         "{failed:?}"
     );
 
@@ -1937,7 +1937,7 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
         };
         // The provider warns of this session, which says it is low.
         let session =
-            bounds("Session: 18% left. Running low").expect("session usage remains readable");
+            bounds("5-hour: 18% left. Running low").expect("5-hour usage remains readable");
         // The menu is the row's one control: usage keeps itself current.
         assert!(bounds("Check now").is_none(), "{reported} {width}");
         {
@@ -2771,18 +2771,18 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list tags the account new work starts on, the same as
-    // the pane says it.
+    // The status bar's list puts "Automatic" on the provider heading and uses
+    // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
     assert!(list.contains(&"Automatic".to_owned()), "{list:?}");
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
-    // A managed account is what the list is of, and the CLI's own login is
-    // named for what it is, so neither row says where it lives on a line of
-    // its own.
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
-    let system_name = name(&app, &system);
+    assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
+    let system_short = app
+        .account_ui
+        .short_name(app.account_ui.account(&system).unwrap());
     assert_eq!(
-        list.iter().filter(|text| **text == system_name).count(),
+        list.iter().filter(|text| **text == system_short).count(),
         1,
         "{list:?}"
     );
@@ -2852,7 +2852,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         (false, None)
     );
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Default".to_owned()), "{list:?}");
+    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
     assert!(!list.contains(&"Automatic".to_owned()), "{list:?}");
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
@@ -3016,19 +3016,35 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     };
     let tags = |app: &Cagents| {
         let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "Automatic"]
+        ["Default", "Used for new chats", "New chats", "Automatic"]
             .into_iter()
             .filter(|tag| texts.iter().any(|text| text == tag))
             .collect::<Vec<_>>()
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    assert_eq!(tags(&app), ["Default", "Used for new chats"]);
+    // Only the single account new chats actually start on carries "New chats"
+    // in the list; the out default's explanation lives in its details.
+    assert_eq!(tags(&app), ["New chats"]);
+    let default_details = rendered_texts(
+        widget::column::with_children(
+            app.account_popover_details(app.account_ui.account(&default).unwrap()),
+        )
+        .into(),
+        360.0,
+    );
+    assert!(
+        default_details
+            .iter()
+            .any(|text| text.contains("Default for new Claude Code chats")
+                && text.contains("currently out")),
+        "{default_details:?}"
+    );
     // New chats already start on the other account, so nothing is suggested.
     let mut forecasts = forecast::Forecasts::default();
     forecasts.next_up.insert(
@@ -3063,7 +3079,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 }
 
 /// A new chat's composer says why it starts on another account than the
@@ -3182,7 +3198,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let account_name = |app: &Cagents| {
         let state = &app.account_ui;
-        state.name(state.account(&id).unwrap(), false)
+        state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
     // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);

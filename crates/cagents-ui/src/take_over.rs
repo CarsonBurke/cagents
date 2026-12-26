@@ -67,6 +67,14 @@ pub struct Unreached(pub std::io::Error);
 #[error("{0}")]
 pub struct Told(pub Box<dyn std::error::Error>);
 
+/// What taking over a window yielded, and whether the local daemon confirmed
+/// that this binary's version tree is actively serving.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Taken {
+    pub facts: Facts,
+    pub daemon_verified: bool,
+}
+
 impl Words {
     /// Waits until this computer's service is the one of `own`, says that this
     /// program is ready, and waits for the window.
@@ -74,7 +82,7 @@ impl Words {
     /// Also where the window belongs to another computer: that one's service
     /// goes to another version by itself, and this program speaks with it as
     /// with one that has.
-    pub fn take(&mut self, own: &Path) -> Result<Facts, Box<dyn std::error::Error>> {
+    pub fn take(&mut self, own: &Path) -> Result<Taken, Box<dyn std::error::Error>> {
         let socket = cagents::terminal_ipc::local_daemon_socket_path()?;
         self.take_once(SERVED, || {
             any_version::hello(&socket, Instant::now() + ANSWER)
@@ -86,15 +94,21 @@ impl Words {
         &mut self,
         within: Duration,
         mut served: impl FnMut() -> bool,
-    ) -> Result<Facts, Box<dyn std::error::Error>> {
+    ) -> Result<Taken, Box<dyn std::error::Error>> {
         let until = Instant::now() + within;
         let mut given = None;
         while !served() {
             if Instant::now() >= until {
-                // Nobody else has a window that was given already.
-                return given.ok_or_else(|| {
-                    "the background service of this version doesn't serve yet".into()
-                });
+                // Nobody else has a window that was given already, but the
+                // local daemon never confirmed this binary's version tree.
+                return given
+                    .map(|facts| Taken {
+                        facts,
+                        daemon_verified: false,
+                    })
+                    .ok_or_else(|| {
+                        "the background service of this version doesn't serve yet".into()
+                    });
             }
             if given.is_some() {
                 std::thread::sleep(LOOK);
@@ -103,13 +117,19 @@ impl Words {
             }
         }
         if let Some(facts) = given {
-            return Ok(facts);
+            return Ok(Taken {
+                facts,
+                daemon_verified: true,
+            });
         }
         // A host that is gone is heard of right after.
         let _ = self.speaker.say(Word::Ready);
         loop {
             if let Some(facts) = self.hear(None)? {
-                return Ok(facts);
+                return Ok(Taken {
+                    facts,
+                    daemon_verified: true,
+                });
             }
         }
     }
@@ -134,11 +154,17 @@ fn serves(service: &Hello, own: &Path) -> bool {
 }
 
 /// Takes the lease of `slot`, which another program lets go `within` this
-/// time.
-pub fn lease(slot: &str, within: Duration) -> std::io::Result<WindowLease> {
+/// time. Only `trial_takeover == true` (confirmed by a live serving daemon for
+/// this binary's tree) uses [`WindowLease::acquire_for_takeover`].
+pub fn lease(slot: &str, within: Duration, trial_takeover: bool) -> std::io::Result<WindowLease> {
     let until = Instant::now() + within;
     loop {
-        match WindowLease::acquire(false, Some(slot)) {
+        let attempt = if trial_takeover {
+            WindowLease::acquire_for_takeover(slot)
+        } else {
+            WindowLease::acquire(false, Some(slot))
+        };
+        match attempt {
             Err(_) if Instant::now() < until => std::thread::sleep(LOOK),
             taken => return taken,
         }
@@ -162,13 +188,14 @@ impl Hold {
         listener: UiActivationListener,
         activations: async_channel::Sender<UiActivation>,
     ) -> Self {
+        let trial_takeover = lease.is_trial_takeover();
         // Whoever asks for the window meanwhile waits for the lease, rather
         // than being told that this program raises it.
         let held = |listener, lease| -> Held { Box::new((listener, lease)) };
         Self {
             held: Mutex::new(Some(held(listener, lease))),
             take: Box::new(move || {
-                let lease = self::lease(instance::window_slot(), KILLED)?;
+                let lease = self::lease(instance::window_slot(), KILLED, trial_takeover)?;
                 let listener = UiActivationListener::bind(activations.clone())?;
                 Ok(held(listener, lease))
             }),
@@ -326,7 +353,10 @@ mod tests {
         };
         assert_eq!(
             orphan.take_once(SERVED, served).unwrap(),
-            Facts::new(),
+            Taken {
+                facts: Facts::new(),
+                daemon_verified: true,
+            },
             "it says it is ready to nobody"
         );
         assert_eq!(looks, 3);
@@ -334,7 +364,14 @@ mod tests {
         let (mut orphan, host) = words(false);
         drop(host);
         let within = Duration::from_millis(100);
-        assert!(orphan.take_once(within, || false).is_ok());
+        assert_eq!(
+            orphan.take_once(within, || false).unwrap(),
+            Taken {
+                facts: Facts::new(),
+                daemon_verified: false,
+            },
+            "timeout fallback without a verified daemon must not claim daemon_verified"
+        );
 
         let (mut waiting, _host) = words(false);
         assert!(waiting.take_once(within, || false).is_err());

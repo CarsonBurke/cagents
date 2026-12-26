@@ -6034,7 +6034,7 @@ fn matches_in_output_are_reached_in_a_pane_with_no_room_for_the_list() {
         let matches = vec![found(90, Author::Output), found(80, Author::Step)];
         drop(found_by_the_daemon(&mut app, target, matches));
         let runtime = chat_runtime(&app, card);
-        assert_eq!(runtime.find_count(), "No messages");
+        assert_eq!(runtime.find_count(), "0 in messages");
         assert_eq!(runtime.find_list(), None);
         drop(app.handle_chat_ui(press(target)));
         let runtime = chat_runtime(&app, card);
@@ -14940,7 +14940,7 @@ fn a_sole_account_shows_its_usage_and_its_shortcut_shows_it_in_the_bar() {
     assert!(!accounts.choosable);
     assert_eq!(
         accounts.gauge.map(|gauge| gauge.label.as_str()),
-        Some("Session usage: 60% left")
+        Some("5-hour usage: 60% left")
     );
     drop(app.update(Message::RunCommand(GlobalShortcut::ChatAccount)));
     assert!(!chat_runtime(&app, card).account_picker);
