@@ -2518,6 +2518,9 @@ impl HostState {
             work.chat_added(id, record.session().launch.provider);
         }
         super::unfinished::hosted(self, id, reattached);
+        if reattached {
+            super::chat::transcript_flush::reattached(self, id);
+        }
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }

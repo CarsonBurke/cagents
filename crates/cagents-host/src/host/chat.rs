@@ -115,6 +115,7 @@ pub(super) mod settings_watch;
 mod start_retryability_tests;
 #[cfg(test)]
 mod startup_tests;
+pub(in crate::host) mod transcript_flush;
 #[cfg(test)]
 mod transcript_retention_tests;
 #[cfg(test)]
@@ -956,6 +957,13 @@ fn changed_for_instance(
                 notifications.session_started_turn(id, predecessors);
             }
             return;
+        }
+        if matches!(
+            &update,
+            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
+        ) && let Some(flush) = host.services().transcript_flush()
+        {
+            flush.changed(id, stream.current_session().launch);
         }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {

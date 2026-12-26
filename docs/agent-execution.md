@@ -283,6 +283,13 @@ one you chose since, even if the provider hadn't confirmed it. It tells the
 agent that it was cut off, and asks it to find out what it had already done
 before it does anything again. Prompts queued behind the run still follow it.
 
+Claude Code and Codex leave it to the operating system when the disk gets what
+they write of a conversation, which can take half a minute. cagents has it
+written within a few seconds of each prompt and each message in a chat, so that
+a power cut takes little of what was said. What an agent does between two
+messages can still take longer. If the prompt was lost all the same, the agent
+is given it again.
+
 cagents never prompts an idle or finished agent, or a chat of your own, by
 itself. Only a run that was handed over with `cagents agent` or an automation
 and isn't finished goes on, since whoever handed it over may be waiting for it.

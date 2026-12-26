@@ -23,6 +23,7 @@ use crate::{
         chat::{
             REACHED, Reached,
             background_close::{Journal, WriteRetry},
+            transcript_flush::{self, tests::flushed_lengths},
         },
         client::process_request,
         delivery::DeliveryQueue,
@@ -6434,6 +6435,45 @@ fn begins_anew(to: Goes) {
         "{shown:?}"
     );
     agent.stops(run);
+}
+
+/// Claude Code leaves it to the kernel to write its file out, so the daemon has
+/// the disk keep what a turn added.
+#[test]
+fn what_a_turn_wrote_is_flushed() {
+    if isolated("host::agent_execution::continuation::tests::what_a_turn_wrote_is_flushed")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let history = chat.history(&chat.accounts.default).canonicalize().unwrap();
+    let services = chat.host.services();
+    services.set_transcript_flush(Some(transcript_flush::start().unwrap()));
+    chat.prompt(chat.chat.id, "Hello again");
+    eventually("the second turn", || chat.prompts().len() == 2);
+    let kept = std::fs::read_to_string(&history).unwrap() + TOOL_RAN;
+    std::fs::write(&history, &kept).unwrap();
+    let length = u64::try_from(kept.len()).unwrap();
+    eventually("what the turn added being flushed", || {
+        flushed_lengths(&history).last() == Some(&length)
+    });
+}
+
+/// The daemon that heard of the last answer may have gone before it flushed it.
+#[test]
+fn a_chat_that_outlived_a_daemon_is_flushed_by_the_next() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_outlived_a_daemon_is_flushed_by_the_next").is_some() {
+        return;
+    }
+    let chat = Limited::worked();
+    let history = chat.history(&chat.accounts.default).canonicalize().unwrap();
+    let services = chat.host.services();
+    services.set_transcript_flush(Some(transcript_flush::start().unwrap()));
+    chat.host.lock().unwrap().chat_reattached(chat.chat.id);
+    eventually("the conversation being flushed", || {
+        !flushed_lengths(&history).is_empty()
+    });
 }
 
 #[test]
