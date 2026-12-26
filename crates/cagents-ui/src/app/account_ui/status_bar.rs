@@ -774,7 +774,15 @@ impl Cagents {
     /// One row of the status bar's multi-account tooltip: agent, account,
     /// weekly figure, reset time, and 5-hour figure.
     fn bar_tip_row(&self, account: &AccountState, now: Millis) -> TipRow<'static> {
-        let chip = self.lead_chip(account, now);
+        let lead = self.lead_chip(account, now);
+        let chip = if lead.known {
+            lead
+        } else {
+            self.segment_figures(account, true, now)
+                .into_iter()
+                .next()
+                .unwrap_or(lead)
+        };
         let shorter = shorter_summary(account, now, self.settings.account_usage_display);
         let detail = match (chip.when, shorter) {
             (Some(when), Some(shorter)) => Some(format!("{when} · {}", shorter.text)),

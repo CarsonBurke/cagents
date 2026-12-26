@@ -184,7 +184,11 @@ fn the_bar_names_the_account_of_the_chat_in_front_and_when_it_resets() {
     assert_eq!(segment.figures.len(), 1);
     assert_eq!(segment.figures[0].words(), "15% left · resets in 1h 00m");
     let heard = spoken(&app, 900.0).unwrap();
-    assert_eq!(heard, "Accounts: Claude 15% left · resets in 1h 00m");
+    let claude = Provider::Claude.label();
+    assert_eq!(
+        heard,
+        format!("Accounts: {claude} 15% left · resets in 1h 00m")
+    );
 }
 
 /// By default, an enabled agent with figures always has a quiet preview in the
@@ -197,7 +201,8 @@ fn a_healthy_account_is_shown_by_default_and_hidden_when_only_when_low_is_chosen
     chat_on(&mut app, &id);
     assert_eq!(named(&app), (vec![id.clone()], Vec::new()));
     let heard = spoken(&app, 900.0).unwrap();
-    assert_eq!(heard, "Accounts: Claude 59% left");
+    let claude = Provider::Claude.label();
+    assert_eq!(heard, format!("Accounts: {claude} 59% left"));
     assert!(!heard.contains("resets in"), "{heard}");
 
     let rows = |app: &mut Cagents, rows| {
@@ -450,7 +455,7 @@ fn the_figure_and_the_reset_are_of_the_same_limit() {
     // Healthy preview leaves out the reset time in the bar itself.
     assert_eq!(
         spoken(&app, 900.0).as_deref(),
-        Some("Accounts: Claude 40% left")
+        Some(format!("Accounts: {} 40% left", Provider::Claude.label()).as_str())
     );
     // Both are in what the pointer shows.
     let tip = app.account_tip(account, NOW).plain();
@@ -1172,10 +1177,11 @@ fn three_agents_show_weekly_previews_in_reported_order_with_tooltip_details() {
     );
 
     let (heard, tip) = spoken_with_tip(&app, 1_500.0).unwrap();
+    let claude_label = Provider::Claude.label();
     assert!(
-        heard.starts_with(
-            "Accounts: Claude 54% left, Codex 72% left, Antigravity 12% left · resets in 2d"
-        ),
+        heard.starts_with(&format!(
+            "Accounts: {claude_label} 54% left, Codex 72% left, Antigravity 12% left · resets in 2d"
+        )),
         "{heard}"
     );
     assert!(heard.contains("5-hour: 6% left · 55m"), "{heard}");
@@ -1187,8 +1193,9 @@ fn three_agents_show_weekly_previews_in_reported_order_with_tooltip_details() {
 
     // Single tooltip lists every preview: agent, account, week, reset, and 5-hour.
     let tip = tip.expect("bar tooltip");
+    let claude_tip = format!("{claude_label} · claude-main: 54% left");
     for needle in [
-        "Claude · claude-main: 54% left",
+        claude_tip.as_str(),
         "Codex · codex-main: 72% left",
         "Antigravity · agy-main: 12% left",
         "resets in 5d",
@@ -1207,7 +1214,9 @@ fn three_agents_show_weekly_previews_in_reported_order_with_tooltip_details() {
     app.settings.account_usage_display = AccountUsageDisplay::Used;
     let used_heard = spoken(&app, 1_500.0).unwrap();
     assert!(
-        used_heard.contains("Claude 46% used, Codex 28% used, Antigravity 88% used"),
+        used_heard.contains(&format!(
+            "{claude_label} 46% used, Codex 28% used, Antigravity 88% used"
+        )),
         "{used_heard}"
     );
 }
@@ -1412,6 +1421,7 @@ fn narrow_windows_shed_bar_detail_in_order_without_cutting_words() {
     let codex_used = app.segment(app.account_ui.account(&codex_other).unwrap(), true, NOW);
     assert_eq!(texts(&codex_used, d2), Some(vec![Some("28% used".into())]));
     assert_eq!(texts(&codex_used, d3), Some(vec![Some("28%".into())]));
+    app.settings.account_usage_display = AccountUsageDisplay::Left;
 
     // Across wide and narrow viewports, the bar stays inside its room and
     // keeps the computer's figures and device control intact at the right.
