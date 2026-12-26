@@ -1,5 +1,21 @@
 [
   {
+    "tag": "v0.2.21",
+    "date": "2026-12-26",
+    "headline": "Messages wake idle chats again, and cagents resume opens the one you name.",
+    "new": [
+      "When an idle chat can't open by itself, whoever sends it a message is told that the message is waiting and how to open the chat."
+    ],
+    "fixed": [
+      "A message to an idle chat no longer waits forever because an earlier session of that chat was left behind.",
+      "cagents resume opens the idle chat you name with the settings it last had, instead of saying it's already running.",
+      "A chat you continued after a usage limit is no longer briefly treated as still limited right as an answer starts or finishes."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything from 0.2.20 and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.20",
     "date": "2026-12-26",
     "headline": "After this update, later ones take one press for all your linked computers, while your chats, terminals and agents keep working.",
