@@ -3535,6 +3535,8 @@ fn diff_toolbar_button_style(selected: bool) -> cosmic::theme::Button {
                 ))),
                 on,
             )
+        } else if focused && !crate::interaction::pointer_pressed_last() {
+            (None, on)
         } else if hovered {
             (
                 Some(iced::Background::Color(crate::ui_controls::hover_fill(
@@ -3542,8 +3544,6 @@ fn diff_toolbar_button_style(selected: bool) -> cosmic::theme::Button {
                 ))),
                 on,
             )
-        } else if focused {
-            (None, on)
         } else {
             (None, crate::design::muted_icon_color(theme))
         };
