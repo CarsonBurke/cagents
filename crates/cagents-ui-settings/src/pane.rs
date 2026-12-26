@@ -139,6 +139,8 @@ pub struct UpdateFace {
     pub notes: Option<String>,
     /// The linked computers there is something to say about, a line each.
     pub computers: Vec<String>,
+    /// Every linked computer and where its update stands, for Settings -> About.
+    pub linked_computers: Vec<String>,
 }
 
 const CONTENT_MAX_WIDTH: f32 = 640.0;
@@ -1054,6 +1056,7 @@ fn settings_category_controls<'a>(
             fields.push(setting_field(
                 "Updates",
                 match (&updates.face, &updates.apply_blocker) {
+                    (Some(face), _) if !face.linked_computers.is_empty() => String::new(),
                     (Some(face), _) => face.computers.join("\n"),
                     (None, Some(reason)) => format!("{} {reason}", updates.detail),
                     (None, None) => updates.detail.clone(),
@@ -1063,11 +1066,25 @@ fn settings_category_controls<'a>(
                         .align_y(Alignment::Center)
                         .spacing(space::S)
                         .width(Length::Fill);
+                    let linked = updates
+                        .face
+                        .as_ref()
+                        .filter(|face| !face.linked_computers.is_empty())
+                        .map(|face| {
+                            widget::column::with_children(
+                                face.linked_computers
+                                    .iter()
+                                    .map(|line| design::description(line.clone()).into())
+                                    .collect::<Vec<Element<'a, Action>>>(),
+                            )
+                            .spacing(space::XXS)
+                            .width(Length::Fill)
+                        });
                     // The command is shown, across the whole field,
                     // as well as copied: the person sees what they
                     // will run.
-                    match installer {
-                        Some((_, command)) => widget::column::with_children(vec![
+                    match (installer, linked) {
+                        (Some((_, command)), _) => widget::column::with_children(vec![
                             row.into(),
                             design::body(command.clone())
                                 .font(iced::Font::MONOSPACE)
@@ -1078,7 +1095,14 @@ fn settings_category_controls<'a>(
                         .spacing(space::S)
                         .width(Length::Fill)
                         .into(),
-                        None => row.into(),
+                        (None, Some(linked)) => widget::column::with_children(vec![
+                            row.into(),
+                            linked.into(),
+                        ])
+                        .spacing(space::XS)
+                        .width(Length::Fill)
+                        .into(),
+                        (None, None) => row.into(),
                     }
                 },
             )
@@ -6152,6 +6176,7 @@ mod keyboard_table_tests {
             back: Some("0.2.20".into()),
             notes: Some("https://example.invalid/release/0.2.21".into()),
             computers: Vec::new(),
+            linked_computers: Vec::new(),
         });
 
         let controls = announced_in(settings_layout(
@@ -6197,6 +6222,90 @@ mod keyboard_table_tests {
         assert!(
             !searched.iter().any(|c| c.name.contains(relaunch)),
             "hidden legacy RelaunchAgentsOnUpgrade toggle must not appear in search"
+        );
+    }
+
+    #[test]
+    fn about_renders_linked_computers_under_updates_only_when_present() {
+        use iced::advanced::{Layout, layout, widget::Tree};
+
+        let render_texts = |face: UpdateFace| -> Vec<(String, iced::Rectangle)> {
+            let settings = AppSettings::default();
+            let draft = SettingsDraft::from_settings(&settings);
+            let invalid = HashMap::new();
+            let mut context = test_context(&invalid, DictationSettings::default());
+            context.updates.face = Some(face);
+            let mut element = settings_layout(SettingsCategory::About, &draft, "", &context, 900.0);
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(iced::Size::ZERO, iced::Size::new(900.0, 2000.0)),
+            );
+            let mut found = Focusables::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+            found.1
+        };
+
+        let with_linked = render_texts(UpdateFace {
+            stands: "Up to date".into(),
+            offer: None,
+            check: None,
+            back: Some("0.2.20".into()),
+            notes: None,
+            computers: vec!["laptop updates when it's back".into()],
+            linked_computers: vec![
+                "workstation — updating…".into(),
+                "laptop — updates when it's back".into(),
+            ],
+        });
+        let status_y = with_linked
+            .iter()
+            .find(|(text, _)| text == "Up to date")
+            .expect("Up to date status row")
+            .1
+            .y;
+        let workstation_y = with_linked
+            .iter()
+            .find(|(text, _)| text == "workstation — updating…")
+            .expect("workstation linked computer line")
+            .1
+            .y;
+        let laptop_y = with_linked
+            .iter()
+            .find(|(text, _)| text == "laptop — updates when it's back")
+            .expect("laptop linked computer line")
+            .1
+            .y;
+        assert!(
+            workstation_y > status_y && laptop_y > workstation_y,
+            "linked computers should appear in order beneath the Updates status row"
+        );
+        assert!(
+            !with_linked
+                .iter()
+                .any(|(text, _)| text == "laptop updates when it's back"),
+            "exception line must not be duplicated above the status row when linked computers are shown"
+        );
+
+        let without_linked = render_texts(UpdateFace {
+            stands: "Up to date".into(),
+            offer: None,
+            check: None,
+            back: None,
+            notes: None,
+            computers: Vec::new(),
+            linked_computers: Vec::new(),
+        });
+        assert!(without_linked.iter().any(|(text, _)| text == "Up to date"));
+        assert!(
+            !without_linked
+                .iter()
+                .any(|(text, _)| text.contains("workstation") || text.contains("laptop")),
+            "linked computers must be hidden when empty"
         );
     }
 }
