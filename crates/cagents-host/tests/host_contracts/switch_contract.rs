@@ -187,11 +187,22 @@ impl Service {
     }
 
     fn data(&self) -> PathBuf {
-        self.fixture
-            .root
-            .path()
-            .join("data")
-            .join(cagents::instance::STORAGE_NAME)
+        #[cfg(target_os = "macos")]
+        {
+            self.fixture
+                .root
+                .path()
+                .join("home/Library/Application Support")
+                .join(format!("dev.cagents.{}", cagents::instance::STORAGE_NAME))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.fixture
+                .root
+                .path()
+                .join("data")
+                .join(cagents::instance::STORAGE_NAME)
+        }
     }
 
     /// Where the projects and chats are saved.

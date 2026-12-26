@@ -862,6 +862,10 @@ impl FrozenFamily {
         // Non-child descendants have no waitid stop notifications. This bounded
         // close-time acquisition loop is not a background process/activity poll.
         // Drop releases the stop on timeout, disappearance, or any read error.
+        #[cfg(target_os = "macos")]
+        let mut last_stop = Instant::now();
+        #[cfg(target_os = "macos")]
+        let mut unsuspended_stop_since: Option<Instant> = None;
         loop {
             check_deadline(deadline)?;
             let settled = reread_process(&target.identity)
@@ -870,18 +874,68 @@ impl FrozenFamily {
                     if !same_identity(&current, &target.identity) {
                         return Err("Terminal job identity changed".to_owned());
                     }
-                    Ok(
-                        (quiescent(current.state) && threads_quiescent(&current, deadline)?)
-                            .then_some(current.state),
-                    )
+                    let is_quiescent = quiescent(current.state);
+                    let ready = is_quiescent && threads_quiescent(&current, deadline)?;
+                    Ok((current.state, is_quiescent, ready))
                 });
             match settled {
-                Ok(Some(state)) => {
+                Ok((state, _, true)) => {
                     target.identity.state = state;
                     target.exited_on_stop = !target.is_job();
                     return Ok(Some(target));
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Ok((_, is_quiescent, false)) => {
+                    // On macOS, `execve` replaces the process's Mach task and
+                    // can drop a `SIGSTOP` delivered during the transition.
+                    // Re-signal processes we own (`target.resume`) until the
+                    // new task suspends.
+                    #[cfg(target_os = "macos")]
+                    if target.resume {
+                        if !is_quiescent {
+                            unsuspended_stop_since = None;
+                            if last_stop.elapsed() >= Duration::from_millis(10) {
+                                match signal(&target.pidfd, libc::SIGSTOP) {
+                                    Ok(()) => last_stop = Instant::now(),
+                                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                                    Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                                        target.resume = false;
+                                        target.unstoppable = true;
+                                        return Ok(Some(target));
+                                    }
+                                    Err(error) => return Err(error.to_string()),
+                                }
+                            }
+                        } else if unsuspended_stop_since
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            >= Duration::from_millis(50)
+                        {
+                            // Stale SSTOP on an unsuspended post-exec Mach task:
+                            // kick with CONT then STOP so XNU suspends the new task.
+                            match signal(&target.pidfd, libc::SIGCONT) {
+                                Ok(()) => {}
+                                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                                Err(error) => return Err(error.to_string()),
+                            }
+                            match signal(&target.pidfd, libc::SIGSTOP) {
+                                Ok(()) => {
+                                    last_stop = Instant::now();
+                                    unsuspended_stop_since = None;
+                                }
+                                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+                                Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+                                    target.resume = false;
+                                    target.unstoppable = true;
+                                    return Ok(Some(target));
+                                }
+                                Err(error) => return Err(error.to_string()),
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = is_quiescent;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 // Its pid, and with it every file that read it, went with
                 // the reap, and a later process can take the pid.
                 Err(_) if target.pidfd.reaped().is_ok_and(|reaped| reaped) => return Ok(None),
@@ -3401,6 +3455,19 @@ mod tests {
             FrozenFamily::freeze_root(&root, Instant::now() + Duration::from_secs(2)).unwrap();
         drop(family);
         assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
+    }
+
+    #[test]
+    fn freezing_a_process_across_exec_retries_lost_stop() {
+        for _ in 0..15 {
+            let running = isolated_child("exec sleep 60");
+            let root =
+                RootIdentity::capture(running.0.id() as libc::pid_t, None, None, None).unwrap();
+            let family = freeze_just_started(&root);
+            assert_eq!(read_process(root.process.pid).unwrap().state, b'T');
+            drop(family);
+            wait_child_state(&running, libc::WCONTINUED | libc::WNOHANG);
+        }
     }
 
     #[test]
