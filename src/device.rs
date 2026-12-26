@@ -1647,7 +1647,7 @@ fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
         .filter(|saved| is_apart(saved))
         .filter_map(|saved| saved.device_id)
         .collect();
-    let mut known = BTreeMap::new();
+    let mut known = BTreeMap::<DeviceId, usize>::new();
     let mut linked = Vec::<Linked>::new();
     for saved in saved {
         let id = saved.device_id;

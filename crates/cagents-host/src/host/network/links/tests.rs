@@ -157,6 +157,19 @@ fn linked(name: &str) -> Linked {
     }
 }
 
+/// One computer that is saved twice, and just called for the first time.
+fn with_two_names() -> World {
+    let mut world = World::new();
+    let mac = Linked {
+        also: vec![linked("mac-vpn").device],
+        ..linked("mac")
+    };
+    let aims = vec![target("0.2.21", None)];
+    world.links.aim(vec![(mac, aims)], world.now);
+    world.tick(Duration::ZERO);
+    world
+}
+
 fn target(version: &str, press: Option<&str>) -> Target {
     Target {
         version: version.into(),
@@ -213,14 +226,7 @@ fn the_button_waits_for_those_that_get_ready_and_for_nobody_else() {
 
 #[test]
 fn a_computer_that_is_not_there_under_one_name_is_called_by_the_next() {
-    let mut world = World::new();
-    let mac = Linked {
-        also: vec![linked("mac-vpn").device],
-        ..linked("mac")
-    };
-    let aims = vec![target("0.2.21", None)];
-    world.links.aim(vec![(mac, aims)], world.now);
-    world.tick(Duration::ZERO);
+    let mut world = with_two_names();
     assert_eq!(world.called(), ["mac"]);
     // One that says nothing is given up on, and at once called by the other.
     world.tick(FIRST_WORD + Duration::from_secs(1));
@@ -242,6 +248,32 @@ fn a_computer_that_is_not_there_under_one_name_is_called_by_the_next() {
     world.tick(MINUTE);
     let names = ["mac", "mac-vpn", "mac", "mac-vpn", "mac-vpn"];
     assert_eq!(world.called(), names);
+}
+
+#[test]
+fn a_computer_that_fails_after_it_answered_is_left_alone_for_a_while() {
+    let mut world = with_two_names();
+    world.is(1, runs("0.2.20"));
+    world.hears(1, Heard::Ended(Ended::Failed("It crashed".into())));
+    world.tick(Duration::ZERO);
+    assert_eq!(world.called(), ["mac"], "its other name leads to the same");
+    let (_, state, says) = world.computers().remove(0);
+    assert_eq!((state.as_str(), says.as_deref()), ("cant", Some("It crashed")));
+    world.tick(MINUTE);
+    assert_eq!(world.called(), ["mac", "mac"]);
+}
+
+#[test]
+fn why_one_name_fails_is_said_though_the_other_is_merely_away() {
+    let mut world = with_two_names();
+    world.hears(1, Heard::Ended(Ended::Failed("Permission denied".into())));
+    world.tick(Duration::ZERO);
+    world.hears(2, Heard::Ended(Ended::Away));
+    let (_, state, says) = world.computers().remove(0);
+    assert_eq!(
+        (state.as_str(), says.as_deref()),
+        ("cant", Some("Permission denied"))
+    );
 }
 
 #[test]

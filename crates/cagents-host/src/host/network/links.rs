@@ -57,10 +57,10 @@ struct Link {
     /// What it last said of itself, and when.
     there: Option<(Status, Instant)>,
     standing: Option<Standing>,
-    /// Under which of its names it is called, and how many of them in a row
-    /// didn't reach it.
+    /// Under which of its names it is called.
     way: usize,
-    missed: usize,
+    /// What came of those names that didn't reach it, one after the other.
+    missed: Vec<Standing>,
     /// How many conversations in a row led to nothing.
     tries: usize,
     /// How far the last one got.
@@ -251,7 +251,7 @@ impl Link {
             there: None,
             standing: None,
             way: 0,
-            missed: 0,
+            missed: Vec::new(),
             tries: 0,
             got: (None, None),
             next: None,
@@ -309,7 +309,7 @@ impl Link {
         match heard {
             Heard::Answer(answer) => {
                 talking.heard = Some(now);
-                self.missed = 0;
+                self.missed.clear();
                 if let Some(there) = &answer.status {
                     self.there = Some((there.clone(), now));
                 }
@@ -350,10 +350,11 @@ impl Link {
         let Some(talking) = self.talking.take() else {
             return;
         };
+        let answered = talking.heard.is_some();
         let standing = match ended {
             // It went away in the middle, as when its service is replaced. How
             // far it was is as good as known.
-            Ended::Away if talking.heard.is_some() => return self.again(now),
+            Ended::Away if answered => return self.again(now),
             Ended::Away => Standing::new(computer::ASLEEP, None),
             Ended::Older => {
                 let says = "Its cagents is from before 0.2.20. Update it there once, and from \
@@ -364,15 +365,20 @@ impl Link {
             }
             Ended::Failed(why) => Standing::new(computer::CANT, Some(why)),
         };
-        let names = self.names().count();
-        self.way = (self.way + 1) % names;
-        self.missed += 1;
-        if self.missed < names {
-            self.next = Some(now);
-            return;
+        self.missed.push(standing);
+        // Another name leads to the same computer, so it is only of use where
+        // this one didn't.
+        if !answered {
+            let names = self.names().count();
+            self.way = (self.way + 1) % names;
+            if self.missed.len() < names {
+                self.next = Some(now);
+                return;
+            }
         }
-        self.missed = 0;
-        self.standing = Some(standing);
+        // One that says why tells more than one that is merely away.
+        let missed = std::mem::take(&mut self.missed);
+        self.standing = missed.into_iter().max_by_key(|it| it.says.is_some());
         self.again(now);
     }
 
