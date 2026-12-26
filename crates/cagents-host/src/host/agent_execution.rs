@@ -4476,7 +4476,7 @@ pub(super) fn admit_chat_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    admit_input(host, chat, handle, Gives::Turn)
+    admit_input(host, chat, handle, Gives::Turn, true)
 }
 
 /// As [`admit_chat_input`], for what goes to the turn that runs. That turn may
@@ -4486,7 +4486,7 @@ pub(super) fn admit_turn_input(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    admit_input(host, chat, handle, Gives::ToTurn)
+    admit_input(host, chat, handle, Gives::ToTurn, true)
 }
 
 /// As [`admit_turn_input`], for an answer to what that turn asked. One that
@@ -4496,7 +4496,18 @@ pub(super) fn admit_answer(
     chat: TerminalId,
     handle: &chat::runtime::Handle,
 ) -> Result<WorkAttempt, Rejection> {
-    admit_input(host, chat, handle, Gives::Answer)
+    admit_input(host, chat, handle, Gives::Answer, true)
+}
+
+/// As [`admit_chat_input`], for a command that [only
+/// asks](chat::Command::only_asks): what the conversation does by itself once
+/// it has usage again stays as it was.
+pub(super) fn admit_chat_question(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &chat::runtime::Handle,
+) -> Result<WorkAttempt, Rejection> {
+    admit_input(host, chat, handle, Gives::Answer, false)
 }
 
 /// What an input gives its conversation.
@@ -4507,16 +4518,18 @@ enum Gives {
     Answer,
 }
 
+/// `takes_back` says that a move the daemon began yields to the input.
 fn admit_input(
     host: &SharedHost,
     chat: TerminalId,
     handle: &chat::runtime::Handle,
     gives: Gives,
+    takes_back: bool,
 ) -> Result<WorkAttempt, Rejection> {
     let until = Instant::now() + SETTLING;
     // The person's Stop and approvals wait behind what they send.
     let starts = Instant::now() + continuation::STARTING;
-    let taken_back = continuation::wrote(host, chat);
+    let taken_back = takes_back && continuation::wrote(host, chat);
     loop {
         // Where a conversation goes on, it first gets back the settings it
         // had, such as a narrower permission mode than it was launched with.
