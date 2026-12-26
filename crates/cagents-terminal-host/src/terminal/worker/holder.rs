@@ -1179,9 +1179,10 @@ fn watched(
 }
 
 fn offered_history(descriptors: &mut Vec<OwnedFd>) -> io::Result<Option<Arc<History>>> {
-    // The optional report socket has already been removed. Linux history
-    // follows the PTY master, root pin and launch directory.
-    if cfg!(target_os = "linux") && descriptors.len() == 4 {
+    // The optional report socket has already been removed. Crash history
+    // follows the PTY master, any Linux root pidfd, and the launch directory.
+    let expected = 1 + usize::from(cfg!(target_os = "linux")) + 1 + 1;
+    if cfg!(any(target_os = "linux", target_os = "macos")) && descriptors.len() == expected {
         let fd = descriptors.pop().expect("counted history descriptor");
         return History::open(fd).map(Arc::new).map(Some);
     }

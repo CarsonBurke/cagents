@@ -1367,7 +1367,10 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
         "a reused PID is not the recorded holder"
     );
     let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
-    assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
+    assert_eq!(
+        screen_lost,
+        !cfg!(any(target_os = "linux", target_os = "macos"))
+    );
     assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
     assert_eq!(recovery.launched_ceiling, launched_in("plan"));
     // A daemon of a version without it takes the terminal over.
@@ -1407,7 +1410,10 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let adopted = adopt_recoverable(&socket, exits, Some(recovery.clone())).unwrap();
     assert_eq!(adopted.held.child.pid(), record.root.pid);
     assert!(adopted.held.conversation_reports.is_some());
-    assert_eq!(adopted.replay_history, cfg!(target_os = "linux"));
+    assert_eq!(
+        adopted.replay_history,
+        cfg!(any(target_os = "linux", target_os = "macos"))
+    );
     if let Some(history) = &adopted.held.history {
         // The direct PTY reads below stand in for an unrecorded reader.
         history.invalidate();
@@ -2368,7 +2374,7 @@ fn protective_replay_clears_sticky_flag_keeps_d2_budget_and_clears_on_second_com
     assert!(replay.is_none());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn history_fallback_replay_keeps_pending_until_live_writes_advance_history() {
     let history = History::create(size()).unwrap();

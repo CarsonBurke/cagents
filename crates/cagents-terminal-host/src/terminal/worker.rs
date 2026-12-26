@@ -2835,19 +2835,20 @@ fn terminal_environment(command: &mut CommandBuilder) {
     command.env("TERM_PROGRAM_VERSION", crate::version());
 }
 
-/// Keep a recovery gap visible on a clean screen. When the holder also
-/// retained an older screen, place the marker in scrollback before restoring it.
+/// Keep a recovery gap visible on the active screen. When the holder also
+/// retained earlier output or a screen, close any unfinished sequence and move
+/// to a fresh line before writing the notice so it stays visible instead of
+/// scrolling off-screen or being overwritten.
 fn lost_output_marker(terminal: &mut Terminal<'_>, has_screen: bool) -> Result<(), String> {
-    terminal.vt_write(
-        b"\x1b[2mEarlier terminal output was not kept when cagents restarted.\x1b[0m\r\n",
-    );
     if has_screen {
-        let rows = terminal.rows().map_err(|error| error.to_string())?;
-        for _ in 0..rows {
+        terminal.vt_write(b"\x18\x1b[0m");
+        if terminal.cursor_x().map_err(|error| error.to_string())? > 0 {
             terminal.vt_write(b"\r\n");
         }
-        terminal.vt_write(b"\x1b[H");
     }
+    terminal.vt_write(
+        b"\x1b[2mEarlier terminal output was not kept when cagents restarted.\x1b[0m\x1b[K\r\n",
+    );
     Ok(())
 }
 

@@ -150,17 +150,9 @@ impl History {
             OwnedFd::from_raw_fd(fd)
         };
         let file = File::from(fd);
-        file.set_len(size_of::<Mapping>() as u64)?;
+        file.set_len(expected_file_len()?)?;
         let history = Self::map(file)?;
-        history.reset(
-            TerminalSize {
-                columns: size.cols.max(1),
-                rows: size.rows.max(1),
-                cell_width_px: u32::from((size.pixel_width / size.cols.max(1)).max(1)),
-                cell_height_px: u32::from((size.pixel_height / size.rows.max(1)).max(1)),
-            },
-            &[],
-        );
+        history.reset(initial_terminal_size(size), &[]);
         // SAFETY: the fd is live. Seal the size before lending it to a peer.
         if unsafe { libc::fcntl(history.file.as_raw_fd(), libc::F_ADD_SEALS, size_seals()) } < 0 {
             return Err(io::Error::last_os_error());
@@ -168,7 +160,65 @@ impl History {
         Ok(history)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    pub(super) fn create(size: PtySize) -> io::Result<Self> {
+        use std::{
+            collections::hash_map::RandomState, ffi::CString, hash::BuildHasher, os::fd::FromRawFd,
+            sync::atomic::AtomicU64,
+        };
+
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id() & 0xFFFFF;
+        let mut fd = None;
+        for attempt in 0..64_u64 {
+            let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let nonce = RandomState::new().hash_one((pid, seq, attempt));
+            // macOS PSHMNAMLEN is 31 bytes; "/cgh" + 5 hex + 16 hex is 25 bytes.
+            let name = CString::new(format!("/cgh{pid:05x}{nonce:016x}"))
+                .expect("hex shm name contains no interior NUL");
+            // SAFETY: `name` is a valid NUL-terminated string. `shm_open` is
+            // variadic on macOS and C promotes `mode_t` (u16) to `c_uint`.
+            let raw = unsafe {
+                libc::shm_open(
+                    name.as_ptr(),
+                    libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if raw >= 0 {
+                // SAFETY: `raw` is a newly created file descriptor we own.
+                let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+                // Unlink immediately so the RAM-backed object is reclaimed as
+                // soon as the holder and adopting daemons close their fds.
+                // SAFETY: `name` is the valid NUL-terminated name just created.
+                let _ = unsafe { libc::shm_unlink(name.as_ptr()) };
+                fd = Some(owned);
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EEXIST) {
+                return Err(error);
+            }
+        }
+        let fd = fd.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a unique POSIX shared memory name",
+            )
+        })?;
+        // SAFETY: `fd` is a live descriptor we own; mark it close-on-exec
+        // before it can cross any child spawn.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from(fd);
+        file.set_len(expected_file_len()?)?;
+        let history = Self::map(file)?;
+        history.reset(initial_terminal_size(size), &[]);
+        Ok(history)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub(super) fn create(_size: PtySize) -> io::Result<Self> {
         Err(io::ErrorKind::Unsupported.into())
     }
@@ -183,7 +233,7 @@ impl History {
             }
         }
         let file = File::from(fd);
-        if file.metadata()?.len() != size_of::<Mapping>() as u64 {
+        if file.metadata()?.len() != expected_file_len()? {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Self::map(file)
@@ -522,6 +572,40 @@ impl Drop for History {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn initial_terminal_size(size: PtySize) -> TerminalSize {
+    TerminalSize {
+        columns: size.cols.max(1),
+        rows: size.rows.max(1),
+        cell_width_px: u32::from((size.pixel_width / size.cols.max(1)).max(1)),
+        cell_height_px: u32::from((size.pixel_height / size.rows.max(1)).max(1)),
+    }
+}
+
+fn expected_file_len() -> io::Result<u64> {
+    let size = size_of::<Mapping>();
+    #[cfg(target_os = "macos")]
+    {
+        // XNU rounds POSIX shared memory objects up to the system page size
+        // during ftruncate and fixes their size afterwards.
+        // SAFETY: sysconf(_SC_PAGESIZE) takes no pointers.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page = usize::try_from(page)
+            .ok()
+            .filter(|&page| page > 0)
+            .ok_or_else(|| io::Error::other("invalid system page size"))?;
+        let rounded = size
+            .checked_next_multiple_of(page)
+            .ok_or_else(|| io::Error::other("terminal history mapping size overflow"))?;
+        u64::try_from(rounded)
+            .map_err(|_| io::Error::other("terminal history mapping size overflow"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        u64::try_from(size).map_err(|_| io::Error::other("terminal history mapping size overflow"))
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn size_seals() -> libc::c_int {
     libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL
@@ -680,5 +764,5 @@ impl Recorder {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
