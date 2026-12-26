@@ -352,7 +352,7 @@ try_canary_parts() {
     for file in "${part_files[@]}"; do
         part_args+=(--part "$file")
     done
-    if ! python3 "$ROOT_DIR/scripts/release-canary" merge \
+    if ! /usr/bin/python3 "$ROOT_DIR/scripts/release-canary" merge \
         --version "$VERSION" --output "$merged" "${part_args[@]}" >/dev/null 2>&1; then
         PART_STATUS=error
         return 1
