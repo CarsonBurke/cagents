@@ -9181,10 +9181,18 @@ fn a_persons_own_turn_goes_on_after_a_kill_between_the_two_ends() {
 
     // A fresh daemon settles the held run using `Left.ended_turn` (the run's
     // own turn), never the person's newer turn currently on the handle.
-    let mut held = held_runs(&agent.chat.host).unwrap();
-    Continuations::default().settle_held(&agent.chat.host, &mut held, &[], &BTreeMap::new(), now());
+    let (mut held, unattached) = held_runs(&agent.chat.host).unwrap();
+    Continuations::default().settle_held(
+        &agent.chat.host,
+        &mut held,
+        &unattached,
+        &[],
+        &BTreeMap::new(),
+        now(),
+    );
     assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
-    assert!(held_runs(&agent.chat.host).unwrap().is_empty());
+    let (remaining_held, remaining_unattached) = held_runs(&agent.chat.host).unwrap();
+    assert!(remaining_held.is_empty() && remaining_unattached.is_empty());
     assert!(agent.chat.wait().is_none());
     assert!(agent.registry(|registry| {
         registry

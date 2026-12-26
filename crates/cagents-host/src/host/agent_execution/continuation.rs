@@ -966,7 +966,7 @@ impl Continuations {
                 continue;
             }
             if held.cause == Cause::Start {
-                settle_held_start(host, held, now, &mut due);
+                self.settle_held_start(host, held, now, &mut due);
             }
         }
         held.retain(|chat, held| {
@@ -1013,7 +1013,7 @@ impl Continuations {
                 return true;
             }
             if held.cause == Cause::Start {
-                return settle_held_start(host, held, now, &mut due);
+                return self.settle_held_start(host, held, now, &mut due);
             }
             if held.cause == Cause::SignIn {
                 return self.settle_held_sign_in(host, *chat, held, now, &mut due);
@@ -1070,17 +1070,7 @@ impl Continuations {
                 _ => None,
             };
             let Some(next) = next else {
-                let ended = held
-                    .ended_turn
-                    .map(|ended| Ended::from_ended_turn(host, *chat, ended))
-                    .or_else(|| {
-                        self.last_turn_of_run(host, *chat, held.stopped_ms)
-                            .map(|turn| Ended::of(host, *chat, turn))
-                    });
-                if let Some(ended) = ended {
-                    self.leave_ended(*chat, ended);
-                }
-                if !give_up(host, held.run, None, ended.map(Ended::into_ended_turn)) {
+                if !self.give_up_chat_held(host, *chat, held) {
                     due = sooner(due, after(now, RETRY));
                 }
                 return false;
@@ -1090,6 +1080,65 @@ impl Continuations {
             true
         });
         due
+    }
+
+    fn give_up_chat_held(&self, host: &SharedHost, chat: TerminalId, held: &HeldRun) -> bool {
+        let ended = held
+            .ended_turn
+            .map(|ended| Ended::from_ended_turn(host, chat, ended))
+            .or_else(|| {
+                self.last_turn_of_run(host, chat, held.stopped_ms)
+                    .map(|turn| Ended::of(host, chat, turn))
+            });
+        if let Some(ended) = ended {
+            self.leave_ended(chat, ended);
+        }
+        give_up(host, held.run, None, ended.map(Ended::into_ended_turn))
+    }
+
+    /// Decides a held `Cause::Start` run. Returns `true` while it remains held.
+    fn settle_held_start(
+        &self,
+        host: &SharedHost,
+        held: &HeldRun,
+        now: u64,
+        due: &mut Option<u64>,
+    ) -> bool {
+        if !held.may_go_on {
+            let ended = if let Some(HostedSession::Chat(session)) = &held.agent.session {
+                let ended = held
+                    .ended_turn
+                    .map(|ended| Ended::from_ended_turn(host, session.id, ended));
+                if let Some(ended) = ended {
+                    self.leave_ended(session.id, ended);
+                }
+                ended.map(Ended::into_ended_turn)
+            } else {
+                held.ended_turn
+            };
+            if !give_up(host, held.run, None, ended) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        if !cli_is_ready(&held.agent) {
+            *due = sooner(*due, after(now, RETRY));
+            return true;
+        }
+        // Space out retries whenever the binary already looks executable (e.g.
+        // `Exec format error` or bad interpreter) so an unchanged broken binary
+        // never burns through retry attempts in seconds.
+        let wait = RETRY * (1u32 << held.stops.saturating_sub(1).min(5));
+        let backoff = after(held.stopped_ms, wait.min(LONGEST_RETRY));
+        if now < backoff {
+            *due = sooner(*due, backoff);
+            return true;
+        }
+        if !release_held(host, held.run, "") {
+            *due = sooner(*due, after(now, RETRY));
+            return true;
+        }
+        false
     }
 
     /// Decides a non-automation held `Cause::SignIn` run across all providers.
@@ -1107,10 +1156,7 @@ impl Continuations {
         due: &mut Option<u64>,
     ) -> bool {
         if !held.may_go_on {
-            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
-                self.leave(host, chat, turn);
-            }
-            if !give_up(host, held.run, None) {
+            if !self.give_up_chat_held(host, chat, held) {
                 *due = sooner(*due, after(now, RETRY));
             }
             return false;
@@ -1122,10 +1168,7 @@ impl Continuations {
             .filter(|handle| !handle.is_completed());
         if handle.is_some() && held.session != Some(chat) {
             // Reopened in another process, which may carry different settings.
-            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
-                self.leave(host, chat, turn);
-            }
-            if !give_up(host, held.run, None) {
+            if !self.give_up_chat_held(host, chat, held) {
                 *due = sooner(*due, after(now, RETRY));
             }
             return false;
@@ -1195,10 +1238,7 @@ impl Continuations {
         due: &mut Option<u64>,
     ) -> bool {
         if !held.may_go_on {
-            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
-                self.leave(host, chat, turn);
-            }
-            if !give_up(host, held.run, None) {
+            if !self.give_up_chat_held(host, chat, held) {
                 *due = sooner(*due, after(now, RETRY));
             }
             return false;
@@ -1210,10 +1250,7 @@ impl Continuations {
             .filter(|handle| !handle.is_completed());
         if handle.is_some() && held.session != Some(chat) {
             // Reopened in another process, which may carry different settings.
-            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
-                self.leave(host, chat, turn);
-            }
-            if !give_up(host, held.run, None) {
+            if !self.give_up_chat_held(host, chat, held) {
                 *due = sooner(*due, after(now, RETRY));
             }
             return false;
@@ -4334,34 +4371,6 @@ fn held_runs(host: &SharedHost) -> Result<(BTreeMap<TerminalId, HeldRun>, Vec<He
     Ok((by_chat, unattached))
 }
 
-/// Decides a held `Cause::Start` run. Returns `true` while it remains held.
-fn settle_held_start(host: &SharedHost, held: &HeldRun, now: u64, due: &mut Option<u64>) -> bool {
-    if !held.may_go_on {
-        if !give_up(host, held.run, None) {
-            *due = sooner(*due, after(now, RETRY));
-        }
-        return false;
-    }
-    if !cli_is_ready(&held.agent) {
-        *due = sooner(*due, after(now, RETRY));
-        return true;
-    }
-    // Space out retries whenever the binary already looks executable (e.g.
-    // `Exec format error` or bad interpreter) so an unchanged broken binary
-    // never burns through retry attempts in seconds.
-    let wait = RETRY * (1u32 << held.stops.saturating_sub(1).min(5));
-    let backoff = after(held.stopped_ms, wait.min(LONGEST_RETRY));
-    if now < backoff {
-        *due = sooner(*due, backoff);
-        return true;
-    }
-    if !release_held(host, held.run, "") {
-        *due = sooner(*due, after(now, RETRY));
-        return true;
-    }
-    false
-}
-
 fn is_executable_path(path: &std::path::Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     path.is_file()
@@ -4427,7 +4436,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
             }
             for held in &unattached {
                 if !held.waits_for_newer {
-                    give_up(host, held.run, None);
+                    give_up(host, held.run, None, held.ended_turn);
                 }
             }
         }

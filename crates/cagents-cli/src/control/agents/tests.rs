@@ -5355,7 +5355,7 @@ fn status_shows_wait_reasons_for_held_and_queued_runs_without_duplicating_usage_
             background: None,
             standing: None,
         };
-        let standing_output = with_standing(rendered.clone(), Some(&member), 0);
+        let standing_output = with_standing(rendered.clone(), Some(&member), None, 0);
         assert!(
             standing_output.contains(diagnostic),
             "{label}: {standing_output}"
@@ -5368,7 +5368,7 @@ fn status_shows_wait_reasons_for_held_and_queued_runs_without_duplicating_usage_
         // Without a member limit (e.g., sign-in, no-allowance, or launch
         // failure), the wait diagnostic is still clearly shown.
         member.limit = None;
-        let without_limit = with_standing(rendered, Some(&member), 0);
+        let without_limit = with_standing(rendered, Some(&member), None, 0);
         assert!(
             without_limit.contains(diagnostic),
             "{label}: {without_limit}"
