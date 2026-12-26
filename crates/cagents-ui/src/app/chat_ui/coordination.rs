@@ -2303,12 +2303,6 @@ fn muted_glyph(icon: Icon, size: u16) -> Element<'static, Message> {
     crate::ui_controls::passive_icon(icon.handle(), size)
 }
 
-/// The transcript's own background, which a row's open detail sits on, so
-/// a fold fades into it rather than into a card that is no longer there.
-fn transcript_surface(theme: &cosmic::Theme) -> iced::Color {
-    theme.current_container().base.into()
-}
-
 /// How a row's status reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -3806,7 +3800,7 @@ impl Runtime {
                         brief,
                         "Show shared brief",
                         settings,
-                        transcript_surface,
+                        design::raised,
                     ));
                 }
                 let several = spawn.agents.len() > 1;
@@ -3843,7 +3837,7 @@ impl Runtime {
                         content,
                         "Show full plan",
                         settings,
-                        transcript_surface,
+                        design::raised,
                     )),
                     None => rows.push(
                         design::caption(if item.content.status() == Some(ToolStatus::Running) {
@@ -4095,7 +4089,13 @@ impl Runtime {
             let body = if reported.document.is_none() && !reported.placeholder {
                 design::caption("Loading report…").into()
             } else {
-                prose::view(reported, settings, self.target, self.find.as_deref())
+                prose::view_on(
+                    reported,
+                    settings,
+                    self.target,
+                    self.find.as_deref(),
+                    design::sunken,
+                )
             };
             let report_part = step.part(REPORT_PART);
             return Some(self.captioned_block(
@@ -4127,7 +4127,7 @@ impl Runtime {
                 content,
                 unfold,
                 settings,
-                transcript_surface,
+                design::raised,
             ),
             (Text::File(path), _) => design::caption(format!("The contents of {path}")).into(),
             _ => design::caption("Read from standard input, which the chat doesn't show").into(),
@@ -4146,8 +4146,14 @@ impl Runtime {
         settings: markdown::Settings,
         surface: fn(&cosmic::Theme) -> iced::Color,
     ) -> Element<'static, Message> {
-        let body =
-            prose::content_view(cached, content, settings, self.target, self.find.as_deref());
+        let body = prose::content_view(
+            cached,
+            content,
+            settings,
+            self.target,
+            self.find.as_deref(),
+            surface,
+        );
         self.folded(item, part, body, unfold, surface)
     }
 

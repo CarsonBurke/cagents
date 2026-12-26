@@ -368,6 +368,196 @@ def summarize_timings(samples_ms):
     }
 
 
+SLOW_START_KEEP_MS = 2000.0
+START_STEPS_TIMEOUT = 5.0
+INITIAL_START_STEPS_TIMEOUT = 15.0
+MAX_SLOW_LOG_ENTRY_BYTES = 256 * 1024
+MAX_SLOW_LOG_TOTAL_BYTES = 4 * 1024 * 1024
+_START_STEPS_PARTS_RE = re.compile(r'parts_ms="([^"]+)"')
+_START_STEPS_INT_RE = re.compile(r"\b(answering_ms|ready_ms)=(\d+)\b")
+
+
+def _format_head_tail_bytes(head_buf, tail_buf, total_bytes, max_bytes):
+    """Format head and tail byte buffers into a UTF-8 string bounded by max_bytes."""
+    if max_bytes <= 0:
+        return ""
+    probe_marker = f"\n[... truncated {total_bytes} bytes ...]\n".encode("ascii")
+    if max_bytes <= len(probe_marker):
+        return bytes(head_buf[:max_bytes]).decode("utf-8", errors="ignore")
+    budget = max_bytes - len(probe_marker)
+    head_limit = budget // 2
+    tail_limit = budget - head_limit
+    head_raw = bytes(head_buf[:head_limit])
+    tail_raw = bytes(tail_buf[-tail_limit:]) if tail_limit > 0 else b""
+    last_nl = head_raw.rfind(b"\n")
+    if last_nl >= head_limit // 2:
+        head_raw = head_raw[: last_nl + 1]
+    first_nl = tail_raw.find(b"\n")
+    if first_nl != -1 and (len(tail_raw) - first_nl - 1) >= tail_limit // 2:
+        tail_raw = tail_raw[first_nl + 1 :]
+    head_str = head_raw.decode("utf-8", errors="ignore")
+    tail_str = tail_raw.decode("utf-8", errors="ignore")
+    omitted = total_bytes - len(head_str.encode("utf-8")) - len(tail_str.encode("utf-8"))
+    if omitted <= 0:
+        return f"{head_str}{tail_str}"
+    marker = f"\n[... truncated {omitted} bytes ...]\n"
+    if head_str.endswith("\n"):
+        marker = marker.lstrip("\n")
+    return f"{head_str}{marker}{tail_str}"
+
+
+def truncate_log_text(text, max_bytes=MAX_SLOW_LOG_ENTRY_BYTES):
+    """Bound log text to at most max_bytes UTF-8 bytes, preserving head and tail."""
+    if not text or max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    head_cap = max_bytes // 2
+    tail_cap = max_bytes - head_cap
+    return _format_head_tail_bytes(raw[:head_cap], raw[-tail_cap:] if tail_cap > 0 else b"", len(raw), max_bytes)
+
+
+def current_loadavg():
+    """Return 1/5/15m load averages rounded to 2 decimals, or None if unavailable."""
+    if not hasattr(os, "getloadavg"):
+        return None
+    try:
+        return [round(val, 2) for val in os.getloadavg()]
+    except OSError:
+        return None
+
+
+def parse_start_steps(text):
+    """Parse per-step startup timings from the last complete ready line, or None."""
+    if not isinstance(text, str) or not text:
+        return None
+    ready_line = None
+    for line in reversed(text.splitlines(keepends=True)):
+        if line.endswith("\n") and "cagents daemon is ready" in line:
+            ready_line = line
+            break
+    if ready_line is None:
+        return None
+    match = _START_STEPS_PARTS_RE.search(ready_line)
+    if match is None:
+        return None
+    parts_ms = {}
+    for raw_part in match.group(1).split(", "):
+        segment = raw_part.strip()
+        if not segment:
+            continue
+        try:
+            raw_name, raw_took = segment.rsplit(" ", 1)
+            name = raw_name.strip()
+            took = float(raw_took)
+        except ValueError:
+            return None
+        if not name or not math.isfinite(took):
+            return None
+        parts_ms[name] = took
+    if not parts_ms:
+        return None
+    int_fields = {
+        name: int(val) for name, val in _START_STEPS_INT_RE.findall(ready_line)
+    }
+    return {**int_fields, "parts_ms": parts_ms}
+
+
+def summarize_start_steps(samples):
+    """Aggregate per-step startup timings across captured starts."""
+    valid = [sample for sample in (samples or []) if isinstance(sample, dict)]
+    if not valid:
+        return {
+            "count": 0,
+            "answering": summarize_timings([]),
+            "ready": summarize_timings([]),
+            "parts": {},
+            "slowest_part": None,
+        }
+    answering_vals = []
+    ready_vals = []
+    by_part = {}
+    for sample in valid:
+        ans = sample.get("answering_ms")
+        if isinstance(ans, (int, float)) and not isinstance(ans, bool) and math.isfinite(ans):
+            answering_vals.append(float(ans))
+        rdy = sample.get("ready_ms")
+        if isinstance(rdy, (int, float)) and not isinstance(rdy, bool) and math.isfinite(rdy):
+            ready_vals.append(float(rdy))
+        raw_parts = sample.get("parts_ms")
+        if isinstance(raw_parts, dict):
+            for name, val in raw_parts.items():
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                    by_part.setdefault(str(name), []).append(float(val))
+    summarized = [(name, summarize_timings(vals)) for name, vals in by_part.items()]
+    summarized.sort(
+        key=lambda item: (-(item[1]["median_ms"] or 0.0), -(item[1]["worst_ms"] or 0.0), item[0])
+    )
+    parts = {name: stats for name, stats in summarized}
+    slowest_part = {"name": summarized[0][0], **summarized[0][1]} if summarized else None
+    return {
+        "count": len(valid),
+        "answering": summarize_timings(answering_vals),
+        "ready": summarize_timings(ready_vals),
+        "parts": parts,
+        "slowest_part": slowest_part,
+    }
+
+
+def format_start_steps_summary(report):
+    """Format a concise one-line summary of captured startup steps, or empty string."""
+    if not isinstance(report, dict):
+        return ""
+    steps = report.get("start_steps")
+    if not isinstance(steps, dict) or not steps.get("count"):
+        return ""
+    ans = steps.get("answering") or {}
+    rdy = steps.get("ready") or {}
+    chunks = [
+        f"start_steps(n={steps['count']})",
+        f"answering(med/p95/max)={ans.get('median_ms')}/{ans.get('p95_ms')}/{ans.get('worst_ms')}ms",
+        f"ready(med/p95/max)={rdy.get('median_ms')}/{rdy.get('p95_ms')}/{rdy.get('worst_ms')}ms",
+    ]
+    parts = steps.get("parts") or {}
+    if parts:
+        top = ", ".join(
+            f"{name}={stats.get('median_ms')}/{stats.get('worst_ms')}ms"
+            for name, stats in list(parts.items())[:3]
+        )
+        chunks.append(f"top_parts(med/max)=[{top}]")
+    slow_log = report.get("slow_start_log")
+    if slow_log:
+        chunks.append(f"slow_start_log={slow_log}")
+    return " ".join(chunks)
+
+
+def is_slow_start(
+    *,
+    first_answer_ms=None,
+    usable_ms=None,
+    start_steps=None,
+    ready_wait_timed_out_ms=None,
+    threshold_ms=SLOW_START_KEEP_MS,
+):
+    """Return True if any finite startup latency metric strictly exceeds threshold_ms."""
+    steps = start_steps if isinstance(start_steps, dict) else {}
+    candidates = (
+        first_answer_ms,
+        usable_ms,
+        steps.get("ready_ms"),
+        steps.get("answering_ms"),
+        ready_wait_timed_out_ms,
+    )
+    return any(
+        isinstance(val, (int, float))
+        and not isinstance(val, bool)
+        and math.isfinite(val)
+        and val > threshold_ms
+        for val in candidates
+    )
+
+
 def check_fifo_sequence(session_prompt_starts, expected_tokens):
     """Verify every expected token ran once and in strict FIFO order within a session."""
     issues = []
@@ -2141,6 +2331,15 @@ class TortureRun:
         self.runtime = self.root / "rt"
         self.project = self.home / "proj"
         self.work_dir = self.root / "work"
+        self.daemon_log_path = self.root / "daemon.log"
+        self._last_start_log_offset = 0
+        self.initial_start_steps = None
+        self._slow_start_entries = []
+        self._slow_start_bytes = 0
+        self._slow_start_dropped_count = 0
+        self._persisted_slow_start_count = 0
+        self.slow_start_log_path = None
+        self._slow_start_log_announced = False
         self.socket_path = None
         self.runtime_subdir = None
         self._log_lock = threading.Lock()
@@ -2438,9 +2637,332 @@ class TortureRun:
             check=True,
         )
 
+    def _captures_start_steps(self):
+        return bool(getattr(self.options, "capture_start_steps", False))
+
+    def _daemon_log_env(self, extra_env=None):
+        if not self._captures_start_steps():
+            return extra_env
+        return {
+            "CAGENTS_LOCAL_DEBUG": "1",
+            "CAGENTS_DEVELOPMENT_DAEMON_LOG": str(self.daemon_log_path),
+            **(extra_env or {}),
+        }
+
+    def _daemon_log_size(self):
+        if not self._captures_start_steps():
+            return 0
+        try:
+            return self.daemon_log_path.stat().st_size
+        except OSError:
+            return 0
+
+    def _daemon_log_contains_since(self, offset, needle):
+        """Return True if `needle` bytes appear in daemon_log_path at or after `offset`."""
+        if not self._captures_start_steps() or not self.daemon_log_path.is_file():
+            return False
+        try:
+            if self.daemon_log_path.stat().st_size <= offset:
+                return False
+            overlap = max(0, len(needle) - 1)
+            prev_tail = b""
+            with open(self.daemon_log_path, "rb") as stream:
+                stream.seek(offset)
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        return False
+                    if needle in (prev_tail + chunk):
+                        return True
+                    prev_tail = chunk[-overlap:] if overlap else b""
+        except OSError:
+            return False
+
+    def _read_start_steps_since(self, offset, *, timeout=START_STEPS_TIMEOUT):
+        """Read daemon log output appended after `offset` and parse startup step timings.
+
+        Returns `(steps_or_none, bounded_raw_log, timed_out_ms_or_none)`.
+        """
+        if not self._captures_start_steps() or not self.daemon_log_path.is_file():
+            return None, "", None
+        try:
+            size = self.daemon_log_path.stat().st_size
+        except OSError:
+            return None, "", None
+        if size <= offset:
+            return None, "", None
+        started = time.monotonic()
+        deadline = started + max(0.0, float(timeout))
+        pos = offset
+        max_bytes = MAX_SLOW_LOG_ENTRY_BYTES
+        head_cap = max_bytes // 2
+        tail_cap = max_bytes - head_cap
+        full_buf = bytearray()
+        head_buf = bytearray()
+        tail_buf = bytearray()
+        total_bytes = 0
+        overflowed = False
+        pending_line = bytearray()
+        last_complete_ready_line = None
+
+        def assemble():
+            if not overflowed:
+                return full_buf.decode("utf-8", errors="replace")
+            return _format_head_tail_bytes(head_buf, tail_buf, total_bytes, max_bytes)
+
+        while True:
+            try:
+                cur_size = self.daemon_log_path.stat().st_size
+            except OSError:
+                return None, assemble(), None
+            if cur_size > pos:
+                try:
+                    with open(self.daemon_log_path, "rb") as stream:
+                        stream.seek(pos)
+                        while True:
+                            chunk = stream.read(65536)
+                            if not chunk:
+                                break
+                            pos += len(chunk)
+                            total_bytes += len(chunk)
+                            if not overflowed:
+                                if len(full_buf) + len(chunk) <= max_bytes:
+                                    full_buf.extend(chunk)
+                                else:
+                                    overflowed = True
+                                    take_full = min(len(full_buf), head_cap)
+                                    head_buf.extend(full_buf[:take_full])
+                                    if len(head_buf) < head_cap:
+                                        head_buf.extend(chunk[: head_cap - len(head_buf)])
+                                    if len(chunk) >= tail_cap:
+                                        tail_buf.extend(chunk[-tail_cap:])
+                                    else:
+                                        need_full = tail_cap - len(chunk)
+                                        if need_full > 0:
+                                            tail_buf.extend(full_buf[-need_full:])
+                                        tail_buf.extend(chunk)
+                                    full_buf.clear()
+                            else:
+                                if len(chunk) >= tail_cap:
+                                    tail_buf = bytearray(chunk[-tail_cap:])
+                                else:
+                                    tail_buf.extend(chunk)
+                                    if len(tail_buf) > tail_cap:
+                                        del tail_buf[: len(tail_buf) - tail_cap]
+
+                            data = bytes(pending_line) + chunk
+                            pending_line.clear()
+                            start_idx = 0
+                            while True:
+                                nl = data.find(b"\n", start_idx)
+                                if nl == -1:
+                                    rem = data[start_idx:]
+                                    if rem:
+                                        pending_line.extend(rem[-65536:] if len(rem) > 65536 else rem)
+                                    break
+                                raw_line = data[start_idx : nl + 1]
+                                if b"cagents daemon is ready" in raw_line:
+                                    last_complete_ready_line = raw_line.decode("utf-8", errors="replace")
+                                start_idx = nl + 1
+                except OSError:
+                    return None, assemble(), None
+
+                if last_complete_ready_line is not None:
+                    steps = parse_start_steps(last_complete_ready_line)
+                    return steps, assemble(), None
+
+            now = time.monotonic()
+            if now >= deadline:
+                waited_ms = round(max(0.0, (now - started) * 1000.0), 1)
+                return None, assemble(), waited_ms
+            time.sleep(0.05)
+
+    def _record_slow_start_if_needed(
+        self,
+        label,
+        *,
+        first_answer_ms=None,
+        usable_ms=None,
+        start_steps=None,
+        ready_wait_timed_out_ms=None,
+        loadavg=None,
+        raw_log="",
+    ):
+        if not self._captures_start_steps():
+            return False
+        if not is_slow_start(
+            first_answer_ms=first_answer_ms,
+            usable_ms=usable_ms,
+            start_steps=start_steps,
+            ready_wait_timed_out_ms=ready_wait_timed_out_ms,
+        ):
+            return False
+        steps_text = json.dumps(start_steps, sort_keys=True) if start_steps is not None else "none"
+        load_text = json.dumps(loadavg) if loadavg is not None else "none"
+        timeout_part = (
+            f" ready_wait_timed_out_ms={ready_wait_timed_out_ms}"
+            if ready_wait_timed_out_ms is not None
+            else ""
+        )
+        header = (
+            f"=== slow start: {label} seed={self.seed} binaries={self.binaries} "
+            f"first_answer_ms={first_answer_ms} usable_ms={usable_ms}{timeout_part} "
+            f"loadavg={load_text} start_steps={steps_text} ===\n"
+        )
+        body = truncate_log_text(raw_log or "", MAX_SLOW_LOG_ENTRY_BYTES)
+        if body and not body.endswith("\n"):
+            body += "\n"
+        entry = f"{header}{body}\n"
+        entry_bytes = len(entry.encode("utf-8"))
+        remaining = MAX_SLOW_LOG_TOTAL_BYTES - self._slow_start_bytes
+        if entry_bytes <= remaining:
+            self._slow_start_entries.append(entry)
+            self._slow_start_bytes += entry_bytes
+            return True
+        header_bytes = len(header.encode("utf-8"))
+        if header_bytes + 1 <= remaining:
+            body_budget = remaining - header_bytes - 2
+            if body_budget >= 128 and body:
+                trimmed = truncate_log_text(body, body_budget)
+                if trimmed and not trimmed.endswith("\n"):
+                    trimmed += "\n"
+                compact = f"{header}{trimmed}\n"
+            else:
+                omitted_note = "[... omitted: slow-start total log cap reached ...]\n"
+                if header_bytes + len(omitted_note) + 1 <= remaining:
+                    compact = f"{header}{omitted_note}\n"
+                else:
+                    compact = f"{header}\n"
+            self._slow_start_entries.append(compact)
+            self._slow_start_bytes += len(compact.encode("utf-8"))
+            return True
+        self._slow_start_dropped_count += 1
+        return True
+
+    def _capture_start_steps(
+        self,
+        label,
+        *,
+        first_answer_ms=None,
+        usable_ms=None,
+        timeout=START_STEPS_TIMEOUT,
+    ):
+        if not self._captures_start_steps():
+            return None, None
+        steps, raw_log, timed_out_ms = self._read_start_steps_since(
+            self._last_start_log_offset, timeout=timeout
+        )
+        loadavg = current_loadavg()
+        self._record_slow_start_if_needed(
+            label,
+            first_answer_ms=first_answer_ms,
+            usable_ms=usable_ms,
+            start_steps=steps,
+            ready_wait_timed_out_ms=timed_out_ms,
+            loadavg=loadavg,
+            raw_log=raw_log,
+        )
+        return steps, loadavg
+
+    def _persist_slow_start_logs(self, *, announce_if_outside=False):
+        if not self._captures_start_steps() or not self._slow_start_entries:
+            return None
+        current_count = len(self._slow_start_entries) + self._slow_start_dropped_count
+        if (
+            self.slow_start_log_path is not None
+            and self._persisted_slow_start_count == current_count
+            and self.slow_start_log_path.is_file()
+        ):
+            target_path = self.slow_start_log_path
+            if announce_if_outside and not self._slow_start_log_announced:
+                if not Path(os.path.abspath(target_path)).is_relative_to(self.root):
+                    print(
+                        f"torture-restart: slow_start_log={target_path}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self._slow_start_log_announced = True
+            return target_path
+        slow_log_dir = getattr(self.options, "slow_log_dir", None)
+        try:
+            nofollow = getattr(os, "O_NOFOLLOW", 0)
+            if self.slow_start_log_path is not None:
+                target_path = self.slow_start_log_path
+                fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+            else:
+                if slow_log_dir:
+                    dest_dir = Path(slow_log_dir).expanduser()
+                    dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    outside_root = True
+                elif self.options.keep or not self._created_root:
+                    target_path = self.root / "slow-starts.log"
+                    outside_root = False
+                else:
+                    dest_dir = self.root.parent
+                    outside_root = True
+
+                if outside_root:
+                    fd = None
+                    target_path = None
+                    alloc_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+                    for _ in range(32):
+                        candidate = (
+                            dest_dir
+                            / f"torture-slow-starts-{self.seed}-{os.getpid()}-{secrets.token_hex(4)}.log"
+                        )
+                        try:
+                            fd = os.open(candidate, alloc_flags, 0o600)
+                            target_path = candidate
+                            break
+                        except FileExistsError:
+                            continue
+                    if fd is None or target_path is None:
+                        raise FileExistsError(f"could not allocate unique slow-start log in {dest_dir}")
+                else:
+                    fd = os.open(target_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | nofollow, 0o600)
+            stream = None
+            try:
+                os.fchmod(fd, 0o600)
+                stream = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                if stream is None:
+                    os.close(fd)
+                raise
+            with stream:
+                stream.write("".join(self._slow_start_entries))
+                if self._slow_start_dropped_count:
+                    stream.write(
+                        f"=== slow start log cap reached: {self._slow_start_dropped_count} "
+                        f"additional slow start(s) omitted ===\n"
+                    )
+                stream.flush()
+            self.slow_start_log_path = target_path
+            self._persisted_slow_start_count = current_count
+            if announce_if_outside and not self._slow_start_log_announced:
+                if not Path(os.path.abspath(target_path)).is_relative_to(self.root):
+                    print(
+                        f"torture-restart: slow_start_log={target_path}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    self._slow_start_log_announced = True
+            return target_path
+        except OSError as exc:
+            print(
+                f"torture-restart: warning: could not write slow-start log: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+            return None
+
     def start_daemon(self, *, extra_env=None):
+        self._last_start_log_offset = self._daemon_log_size()
         rc, data, _, err = self.cli(
-            "daemon", "start", check=False, timeout=90.0, extra_env=extra_env
+            "daemon",
+            "start",
+            check=False,
+            timeout=90.0,
+            extra_env=self._daemon_log_env(extra_env),
         )
         if rc != 0 or not data or not data.get("ok"):
             raise RuntimeError(f"daemon start failed: rc={rc} err={err}")
@@ -3771,14 +4293,28 @@ class TortureRun:
         if instant == "startup_after_bind_before_restore":
             # Seed state first on an unarmed daemon, SIGKILL it so live terminal/chat
             # holders survive for startup restore, then arm before starting the victim.
+            t_init = time.monotonic()
             self.start_daemon()
+            init_first_ms = (time.monotonic() - t_init) * 1000.0
+            self.initial_start_steps, _ = self._capture_start_steps(
+                "initial",
+                first_answer_ms=round(init_first_ms, 1),
+                timeout=INITIAL_START_STEPS_TIMEOUT,
+            )
             self.seed_workload()
             seed_pid, seed_fd = verify_owned_daemon(self.root, self.runtime_subdir, self.daemon_bin)
             kill_pidfd(seed_pid, seed_fd)
             with atomic_fixture_write("HOME", arm_path) as stream:
                 stream.write(f"{instant}\n")
             t_start = time.monotonic()
-            self.cli("daemon", "start", check=False, timeout=30.0, extra_env=fault_env)
+            self._last_start_log_offset = self._daemon_log_size()
+            self.cli(
+                "daemon",
+                "start",
+                check=False,
+                timeout=30.0,
+                extra_env=self._daemon_log_env(fault_env),
+            )
             # Wait briefly for the self-killed victim receipt and confirm it died cleanly.
             receipt_data = None
             victim_pid = None
@@ -3813,21 +4349,39 @@ class TortureRun:
             arm_path.unlink(missing_ok=True)
             new_pid = self.start_daemon(extra_env=None)
             t_first = time.monotonic()
-            self.first_answer_ms.append((t_first - t_start) * 1000.0)
+            first_ms = (t_first - t_start) * 1000.0
+            self.first_answer_ms.append(first_ms)
             self.verify_post_restart(1, victim_pid or seed_pid, new_pid)
-            self.usable_ms.append((time.monotonic() - t_start) * 1000.0)
-            self.kill_records.append({
+            usable_ms = (time.monotonic() - t_start) * 1000.0
+            self.usable_ms.append(usable_ms)
+            kill_start_steps, kill_loadavg = self._capture_start_steps(
+                f"kill_at_{instant}",
+                first_answer_ms=round(first_ms, 1),
+                usable_ms=round(usable_ms, 1),
+            )
+            kill_record = {
                 "kill": 1,
                 "instant": instant,
                 "killed_pid": victim_pid,
                 "new_pid": new_pid,
-                "first_answer_ms": round(self.first_answer_ms[-1], 1),
-                "usable_ms": round(self.usable_ms[-1], 1),
-            })
+                "first_answer_ms": round(first_ms, 1),
+                "usable_ms": round(usable_ms, 1),
+            }
+            if self._captures_start_steps():
+                kill_record["start_steps"] = kill_start_steps
+                kill_record["loadavg"] = kill_loadavg
+            self.kill_records.append(kill_record)
             return
 
         # Start victim daemon with fault configuration (unarmed while seeding).
+        t_init = time.monotonic()
         victim_pid = self.start_daemon(extra_env=fault_env)
+        init_first_ms = (time.monotonic() - t_init) * 1000.0
+        self.initial_start_steps, _ = self._capture_start_steps(
+            "initial",
+            first_answer_ms=round(init_first_ms, 1),
+            timeout=INITIAL_START_STEPS_TIMEOUT,
+        )
         self.seed_workload()
 
         # Prepare prerequisites before arming the fault hook.
@@ -4285,9 +4839,16 @@ class TortureRun:
         # Clean restart with extra_env=None so CAGENTS_TORTURE_KILL_AT is unset.
         new_pid = self.start_daemon(extra_env=None)
         t_first = time.monotonic()
-        self.first_answer_ms.append((t_first - t_kill) * 1000.0)
+        first_ms = (t_first - t_kill) * 1000.0
+        self.first_answer_ms.append(first_ms)
         self.verify_post_restart(1, pinned_pid, new_pid)
-        self.usable_ms.append((time.monotonic() - t_kill) * 1000.0)
+        usable_ms = (time.monotonic() - t_kill) * 1000.0
+        self.usable_ms.append(usable_ms)
+        kill_start_steps, kill_loadavg = self._capture_start_steps(
+            f"kill_at_{instant}",
+            first_answer_ms=round(first_ms, 1),
+            usable_ms=round(usable_ms, 1),
+        )
         if trigger_box.get("token") and trigger_box["token"] not in self.accepted_prompts:
             rc_r, out_r, _, err_r = self.cli(
                 "agent",
@@ -4313,15 +4874,19 @@ class TortureRun:
                     f"idempotent retry for {trigger_box['token']} failed: rc={rc_r} err={err_r.strip()}",
                     kill_index=1,
                 )
-        self.kill_records.append({
+        kill_record = {
             "kill": 1,
             "instant": instant,
             "kind": kill_kind,
             "killed_pid": pinned_pid,
             "new_pid": new_pid,
-            "first_answer_ms": round(self.first_answer_ms[-1], 1),
-            "usable_ms": round(self.usable_ms[-1], 1),
-        })
+            "first_answer_ms": round(first_ms, 1),
+            "usable_ms": round(usable_ms, 1),
+        }
+        if self._captures_start_steps():
+            kill_record["start_steps"] = kill_start_steps
+            kill_record["loadavg"] = kill_loadavg
+        self.kill_records.append(kill_record)
 
     def replace_service(self, kill_index, pinned_pid, pinned_fd):
         """Kill the pinned service and start it again. Returns (killed at, first answer at, new pid)."""
@@ -4329,7 +4894,15 @@ class TortureRun:
 
         # Restart as app or CLI would.
         if self.options.restart_via == "cli":
-            rc, st, _, err = self.cli("agent", "list", check=False, timeout=90.0)
+            pre_cli_offset = self._daemon_log_size()
+            self._last_start_log_offset = pre_cli_offset
+            rc, st, _, err = self.cli(
+                "agent",
+                "list",
+                check=False,
+                timeout=90.0,
+                extra_env=self._daemon_log_env(),
+            )
             t_first = time.monotonic()
             if rc != 0 or not st or not st.get("ok"):
                 self.record_failure(
@@ -4339,6 +4912,8 @@ class TortureRun:
                     kill_index=kill_index,
                 )
                 new_pid = self.start_daemon()
+                if not self._daemon_log_contains_since(self._last_start_log_offset, b"starting cagentsd"):
+                    self._last_start_log_offset = pre_cli_offset
             else:
                 new_pid, check_fd = verify_owned_daemon(
                     self.root, self.runtime_subdir, self.daemon_bin
@@ -4358,7 +4933,14 @@ class TortureRun:
         return t_kill, t_first, new_pid
 
     def run_kills(self):
+        t_init = time.monotonic()
         daemon_pid = self.start_daemon()
+        init_first_ms = (time.monotonic() - t_init) * 1000.0
+        self.initial_start_steps, _ = self._capture_start_steps(
+            "initial",
+            first_answer_ms=round(init_first_ms, 1),
+            timeout=INITIAL_START_STEPS_TIMEOUT,
+        )
         self.seed_workload()
 
         for kill_index in range(1, self.options.kills + 1):
@@ -4380,7 +4962,14 @@ class TortureRun:
                     "daemon_lost_before_kill", "startup", str(exc), kill_index=kill_index
                 )
                 # Never fall back to killing an unverified PID; recover cleanly and continue.
+                t_rec = time.monotonic()
                 daemon_pid = self.start_daemon()
+                rec_first_ms = (time.monotonic() - t_rec) * 1000.0
+                self._capture_start_steps(
+                    f"recovery_before_kill_{kill_index}",
+                    first_answer_ms=round(rec_first_ms, 1),
+                    timeout=INITIAL_START_STEPS_TIMEOUT,
+                )
                 if inflight is not None:
                     inflight[0].join(timeout=35.0)
                 continue
@@ -4396,6 +4985,12 @@ class TortureRun:
             usable_ms = (t_usable - t_kill) * 1000.0
             self.usable_ms.append(usable_ms)
             daemon_pid = new_pid
+
+            kill_start_steps, kill_loadavg = self._capture_start_steps(
+                f"kill_{kill_index}",
+                first_answer_ms=round(first_ms, 1),
+                usable_ms=round(usable_ms, 1),
+            )
 
             # Periodically drain user inbox so long runs never hit MAX_PENDING = 64.
             if kill_index % 10 == 0:
@@ -4451,16 +5046,25 @@ class TortureRun:
                             kill_index=kill_index,
                         )
 
-            self.kill_records.append({
+            kill_record = {
                 "kill": kill_index,
                 "killed_pid": pinned_pid,
                 "new_pid": new_pid,
                 "first_answer_ms": round(first_ms, 1),
                 "usable_ms": round(usable_ms, 1),
-            })
+            }
+            if self._captures_start_steps():
+                kill_record["start_steps"] = kill_start_steps
+                kill_record["loadavg"] = kill_loadavg
+            self.kill_records.append(kill_record)
+            ready_suffix = (
+                f" ready={kill_start_steps['ready_ms']}ms"
+                if isinstance(kill_start_steps, dict) and kill_start_steps.get("ready_ms") is not None
+                else ""
+            )
             print(
                 f"torture-restart: kill {kill_index}/{self.options.kills} "
-                f"first={first_ms:.0f}ms usable={usable_ms:.0f}ms failures={len(self.failures)}",
+                f"first={first_ms:.0f}ms usable={usable_ms:.0f}ms{ready_suffix} failures={len(self.failures)}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -5037,11 +5641,13 @@ class TortureRun:
                     f"scopes still populated after teardown: {populated_scopes}",
                 )
 
+        self._persist_slow_start_logs(announce_if_outside=sys.exc_info()[0] is not None)
+
         if not self.options.keep and self._created_root:
             shutil.rmtree(self.root, ignore_errors=True)
 
     def report(self):
-        return {
+        data = {
             "seed": self.seed,
             "profile": self.options.profile,
             "instance": self.instance,
@@ -5074,6 +5680,15 @@ class TortureRun:
             "failures": self.failures,
             "kills": self.kill_records,
         }
+        if self._captures_start_steps():
+            self._persist_slow_start_logs()
+            data["initial_start_steps"] = self.initial_start_steps
+            data["start_steps"] = summarize_start_steps(
+                [record.get("start_steps") for record in self.kill_records]
+            )
+            if self.slow_start_log_path is not None:
+                data["slow_start_log"] = str(self.slow_start_log_path)
+        return data
 
 
 def build_parser():
@@ -5125,8 +5740,13 @@ def build_parser():
         help="Restart daemon via `cagents daemon start` or ordinary CLI auto-start",
     )
     run_p.add_argument("--keep", action="store_true", help="Keep private fixture root after run")
+    run_p.add_argument(
+        "--slow-log-dir",
+        help="Directory for daemon log slices of starts exceeding 2s (default: root parent when cleaning root, or root when --keep)",
+    )
     run_p.add_argument("--json", action="store_true", help="Print full JSON report to stdout")
     run_p.add_argument("--report", help="Write full JSON report to PATH")
+    run_p.set_defaults(capture_start_steps=True)
     return parser
 
 
@@ -5220,6 +5840,11 @@ def main(argv=None):
             f"usable(med/p95/max)={us['median_ms']}/{us['p95_ms']}/{us['worst_ms']}ms"
             + slow_starts(report)
         )
+        steps_line = format_start_steps_summary(report)
+        if steps_line:
+            print(steps_line)
+        elif report.get("slow_start_log"):
+            print(f"slow_start_log={report['slow_start_log']}")
     return 0 if report["failure_count"] == 0 else 1
 
 

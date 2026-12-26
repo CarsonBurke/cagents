@@ -488,6 +488,75 @@ fn usage_preview_toggle_adds_only_that_row_and_rejects_unknown_rows() {
     assert!(!app.settings.usage_preview_rows.contains_key("codex"));
 }
 
+/// With no saved entry for an agent, its status-bar preview defaults to the
+/// main weekly window: ticking 5-hour keeps Weekly instead of dropping it, and
+/// unticking Weekly saves an explicit empty list ("Only when low").
+#[test]
+fn first_preview_row_tick_starts_from_the_week_and_unticking_week_saves_only_when_low() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let seed = |app: &mut Cagents, provider: Provider| -> AccountId {
+        let account = app
+            .account_ui
+            .accounts
+            .iter_mut()
+            .find(|state| state.account.provider == provider)
+            .unwrap();
+        account.usage_for_test().present = true;
+        let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
+        usage.windows = vec![
+            UsageWindow {
+                key: "five_hour".into(),
+                kind: account::WindowKind::Session,
+                label: "5 hour".into(),
+                used: 0.4,
+                resets_at: None,
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+            UsageWindow {
+                key: "weekly".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.2,
+                resets_at: None,
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+        ];
+        account.usage_for_test().snapshot = Some(usage);
+        account.id.clone()
+    };
+    let claude = seed(&mut app, Provider::Claude);
+    let codex = seed(&mut app, Provider::Codex);
+    assert!(!app.settings.usage_preview_rows.contains_key("claude"));
+    assert!(!app.settings.usage_preview_rows.contains_key("codex"));
+
+    // First tick on Claude (ticking 5-hour) starts from Weekly so the week
+    // does not vanish.
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id: claude,
+        key: "window:five_hour".into(),
+        included: true,
+    });
+    assert_eq!(
+        app.settings.usage_preview_rows["claude"],
+        ["window:weekly", "window:five_hour"]
+    );
+
+    // Unticking Weekly on Codex with no entry yet saves an empty list
+    // ("Only when low").
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id: codex,
+        key: "window:weekly".into(),
+        included: false,
+    });
+    assert_eq!(
+        app.settings.usage_preview_rows.get("codex"),
+        Some(&Vec::new())
+    );
+}
+
 fn signed_out(app: &mut Cagents) -> AccountId {
     let state = &mut app.account_ui.accounts[0];
     state.usage_for_test().present = true;
@@ -1910,15 +1979,17 @@ fn account_conflict_presentation_distinguishes_origin_and_expected_login() {
     let reply = signed_in_as(&mut app, &id, "actual@example.com");
     let _ = app.update(reply);
     let state = app.account_ui.account(&id).unwrap();
-    assert_eq!(
-        app.account_ui.account_origin(state).as_deref(),
-        Some("Linked account")
+    assert!(
+        app.account_details_origin(state)
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("Linked folder: ")),
+        "{:?}",
+        app.account_details_origin(state)
     );
     assert!(app.account_ui.shown_in_switcher(state));
     let system = AccountState::new(Account::system(Provider::Codex));
-    // The CLI's own login is named by its address, so no line beneath
-    // it says where it lives.
-    assert_eq!(app.account_ui.account_origin(&system), None);
+    // An unnamed system login needs no separate origin line in details.
+    assert_eq!(app.account_details_origin(&system), None);
     // The address alone names a linked login the provider has only
     // once.
     assert_eq!(app.account_ui.display_name(state), "expected@example.com");
@@ -4310,7 +4381,6 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         assert!(previous.plan.is_some() && previous.credits.is_some());
                         assert!(state.usage().identity.is_some() && state.usage().present);
                         assert!(app.account_ui.shown_in_switcher(state));
-                        assert_eq!(app.account_ui.account_origin(state), None);
                         assert!(app.popup_accounts().any(|account| account.id == id));
                         assert!(
                             chip(state, "Fixture system", finished, AccountUsageDisplay::Left)
@@ -5154,7 +5224,7 @@ fn the_default_account_is_chosen_renamed_and_offered_to_new_conversations() {
         )
         .expect("a sole account with usage shows it");
     assert!(!accounts.choosable);
-    assert_eq!(accounts.gauge.unwrap().label, "Session usage: 60% left");
+    assert_eq!(accounts.gauge.unwrap().label, "5-hour usage: 60% left");
 }
 
 #[test]

@@ -134,7 +134,7 @@ fn a_waiting_conversation_says_when_it_continues_and_what_can_change_that() {
             with(LimitWaitState::Ended),
             NOW,
             "Usage resets today at 15:30. This chat won’t continue by itself, but a message from another agent can start it.",
-            &["Continue by itself again"],
+            &["Resume when back"],
         ),
         (
             with(LimitWaitState::Ended),
@@ -227,7 +227,7 @@ fn a_press_the_chat_reconnected_during_does_not_hold_up_the_line() {
     answer(&mut app, moved, Ok(vec![ended]));
     let (words, buttons) = notice(&app, moved, NOW, 700.0).unwrap();
     assert!(words.contains("won’t continue by itself"), "{words}");
-    assert_eq!(buttons, ["Continue by itself again"]);
+    assert_eq!(buttons, ["Resume when back"]);
 }
 
 /// Why a press was refused goes with the wait it was about.

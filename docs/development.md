@@ -1102,17 +1102,16 @@ the single `cagents` crate is most of each.
 
 No CI runs on pull requests: `main` is built and tested after changes land, by
 [GitHub](#rust-lanes-in-ci) and by fw16, each doing what the other doesn't.
-GitHub lints and tests the `cli`, `editor`, `ui` and `host` lanes, and says
-sooner whether they compile. fw16 checks
-the lanes GitHub has no equal of, tests the engines, and builds the release
+GitHub lints and tests the `cli`, `editor`, `ui`, `host`, `dictate` and `cef`
+lanes, and says sooner whether they compile. fw16 checks
+the lanes GitHub has no equal of, and builds the release
 bundles and the executables native evidence uses.
 
 | Checked on `main` | Where |
 | --- | --- |
-| `cli`, `editor`, `ui` and `host`: all targets with the opt-in test code, linted without warnings, and tested | GitHub |
-| `cagents`, `ceditor`, `cagents-ui` and `cagentsd`: each as a release builds it, without test code's features | GitHub |
+| `cli`, `editor`, `ui`, `host`, `dictate` and `cef`: all targets with the opt-in test code and engines, linted without warnings, and tested | GitHub |
+| `cagents`, `ceditor`, `cagents-ui`, `cagentsd`, `cagents-dictate` and `cagents-browser`: each as a release builds it, without test code's features | GitHub |
 | `daemon`, `ui` and `transcript`: libraries, and `cagentsd`, as they ship | fw16 |
-| `dictate` and `cef`: linted, and tested with their engines | fw16 |
 | Apple Silicon, as it ships and its test code | fw16 |
 | No lane resolves another's dependency graph | fw16 |
 
@@ -1131,13 +1130,12 @@ the earliest commit at which each fails. It does not fetch again until it has
 finished the bisection and posted its report. Each tip it checks
 gets separate `scripts/cargo-gate clippy --locked --no-default-features`
 commands. See `LANES` in `scripts/main-build-sentinel` for the package selections.
-The dictation and CEF lanes select their engines.
 
 GitHub's lanes check all targets at once, and test targets turn on features
 such as the shared library's `test-support` for the whole build. Code that only
 those features have, or a warning in it, shows only in a build without them. So
 GitHub's `Rust compile` also checks each lane's executable with `cargo check --package
-PACKAGE --bin EXECUTABLE`, as a release selects it. It compiles the workspace's
+PACKAGE --bin EXECUTABLE` (adding `--features engine` for `dictate` and `cef`), as a release selects it. It compiles the workspace's
 code without debug assertions, as a release does, so code that needs an item
 under `cfg(debug_assertions)` fails there. fw16 checks the libraries without test
 targets too, but with debug assertions. The `daemon` lane therefore checks `--lib --bins` for the host packages, and
@@ -1216,8 +1214,7 @@ exact commit's tests without waiting for the window and reuse its saved code
 results. It retries lanes with infrastructure or fixture-marker refusals.
 
 A commit's verdict covers every lane. Where GitHub's Rust run passed at exactly
-that commit, its four lanes count as passed, marked `github` in the verdict, and
-the pass runs the others. A release that asks for a commit GitHub hasn't passed
+that commit, its six lanes count as passed, marked `github` in the verdict. A release that asks for a commit GitHub hasn't passed
 gets every lane here. Each lane runs its tests in the ordinary test profile on the
 sentinel's warm build directory:
 `scripts/cargo-gate test --locked --all-targets --no-fail-fast` for the CLI,
@@ -2799,10 +2796,10 @@ for integration targets, broader suites and explicit ignored-test workflows.
 
 #### Rust lanes in CI
 
-`.github/workflows/rust.yml` builds, lints and tests the `cli`, `editor`, `ui`
-and `host` lanes on GitHub's hosted runners, taking no build slot on fw16. The
-`dictate` and `cef` lanes, native evidence and every measurement still need
-fw16. Each lane is one job, `Rust LANE`, that runs what `mise run test:LANE`
+`.github/workflows/rust.yml` builds, lints and tests the `cli`, `editor`, `ui`,
+`host`, `dictate` and `cef` lanes on GitHub's hosted runners, taking no build
+slot on fw16. Native evidence and every measurement still need fw16. Each lane
+is one job, `Rust LANE`, that runs what `mise run test:LANE`
 runs, so it also fails on a warning from the workspace's crates. The `host` lane
 runs the daemon's own unit tests beside its other test programs, which take about
 as long together. Those tests must not share a port, a fixed path or other machine
@@ -2817,7 +2814,7 @@ Nothing runs on a pull request. `main` is checked first and then tested:
 `.github/workflows/rust-compile.yml`, `Rust compile`, runs for every push to it,
 unless the push changes only guides, the website or the mobile clients, which no
 lane builds or reads; `tests/lane_reads.py` holds the workflow to that. When it
-passes, `Rust` runs all four lanes at the commit it checked. GitHub lists that run
+passes, `Rust` runs all six lanes at the commit it checked. GitHub lists that run
 at `main`'s newest commit, so its title, `Rust at COMMIT`, names the one tested. Two
 runs go at a time, even and odd by number, so one compiles what landed while the
 other tests, and each always finishes. Commits that compile meanwhile wait: GitHub

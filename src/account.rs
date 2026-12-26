@@ -284,12 +284,38 @@ pub fn model_pool(window: &UsageWindow) -> Option<&str> {
 }
 
 /// `window`'s own name within its model pool, such as "5-hour", or its
-/// whole label for a window that belongs to no pool.
+/// whole label for a window that belongs to no pool. Unifies Claude's
+/// "Session" with "5-hour" for display without changing stored labels.
 pub fn window_name(window: &UsageWindow) -> &str {
+    if window.kind == WindowKind::Session {
+        return "5-hour";
+    }
     model_pool(window)
         .and_then(|pool| window.label.strip_prefix(pool))
         .and_then(|rest| rest.strip_prefix(" · "))
         .unwrap_or(&window.label)
+}
+
+/// How `window` is named wherever people read its full label (details,
+/// tooltips, and CLI `account info`): unifying Claude's "Session" with
+/// "5-hour" while leaving stored `UsageWindow::label`, JSON, and phone
+/// payloads untouched.
+pub fn display_window_label(window: &UsageWindow) -> std::borrow::Cow<'_, str> {
+    if window.kind == WindowKind::Session {
+        match model_pool(window) {
+            Some(pool) => std::borrow::Cow::Owned(format!("{pool} · 5-hour")),
+            None => std::borrow::Cow::Borrowed("5-hour"),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(&window.label)
+    }
+}
+
+/// Explanatory tooltip note where a Claude 5-hour limit is shown, since
+/// Claude's own UI calls it the session limit.
+pub fn claude_session_note(provider: Provider, window: &UsageWindow) -> Option<&'static str> {
+    (provider == Provider::Claude && window.kind == WindowKind::Session)
+        .then_some("Claude calls this the session limit.")
 }
 
 /// Which Antigravity model pool `window` belongs to, if any.
@@ -386,6 +412,11 @@ pub struct UsageSummary<'a> {
     pub waiting: Option<&'a UsageWindow>,
     pub refilled: bool,
     pub limited_beyond: bool,
+    /// Whether the account belongs in "Running low" / needs attention: its
+    /// main leading window is past [`WARNING_FRACTION`], the provider refuses
+    /// work beyond what the meters explain, the provider warns without any
+    /// window explaining it, or it needs signing in. Never because a shorter
+    /// limit or special allowance ran out.
     pub needs_attention: bool,
 }
 
@@ -2163,16 +2194,22 @@ fn summarize<'a>(
             (window, state)
         })
     };
-    let any_window_warns = windows
-        .clone()
-        .any(|(w, reset)| !reset && w.used > WARNING_FRACTION);
-    let needs_attention = current_standing == UsageStatus::Limited
-        || lead.is_some_and(|w| w.used > WARNING_FRACTION)
-        || matches!(
-            shorter,
-            Some((_, ShorterState::Critical | ShorterState::Out))
-        )
-        || (current_standing == UsageStatus::Warning && !any_window_warns);
+    let longer_refilled = lead.is_some_and(|lead| {
+        windows.clone().any(|(w, reset)| {
+            reset
+                && in_target(w)
+                && (effective_span(w), window_kind_length_rank(w.kind))
+                    > (effective_span(lead), window_kind_length_rank(lead.kind))
+        })
+    });
+    let warned_elsewhere = windows.clone().any(|(w, reset)| {
+        !reset
+            && lead.is_none_or(|lead| !std::ptr::eq(lead, w))
+            && (w.used > WARNING_FRACTION || w.binding)
+    });
+    let needs_attention = limited_beyond
+        || (!longer_refilled && lead.is_some_and(|w| w.used > WARNING_FRACTION))
+        || (current_standing == UsageStatus::Warning && !warned_elsewhere && !longer_refilled);
     UsageSummary {
         standing: current_standing,
         lead,
@@ -2825,14 +2862,22 @@ mod tests {
                 600_000,
             ),
         ]);
-        // Main week leads even when 3p is 0% left and Gemini 5-hour is 6% left.
-        let lead = usage.lead_window(0).unwrap();
+        // Main week leads even when 3p is 0% left and Gemini 5-hour is 6% left,
+        // and neither a spent special pool nor a critical shorter limit puts
+        // an account with a healthy week in "Running low" / needs_attention.
+        let summary = usage.summary(0);
+        let lead = summary.lead.unwrap();
         assert_eq!(lead.key, "agy:Gemini Models:gemini-weekly");
         assert_eq!(summary_label(lead), "Weekly");
         assert!(!is_special_allowance(lead));
+        assert!(!summary.needs_attention);
         let shorter = usage.shorter_window(lead, 0).unwrap();
         assert_eq!(shorter.key, "agy:Gemini Models:gemini-5h");
         assert_eq!(summary_label(shorter), "5-hour");
+        // Once the main week itself runs low, needs_attention turns on.
+        let mut low_week = usage.clone();
+        low_week.windows[1].used = 0.85;
+        assert!(low_week.summary(0).needs_attention);
 
         // A chat on a Claude/GPT model through Antigravity leads with 3p's week.
         let special = usage
@@ -2878,18 +2923,34 @@ mod tests {
             ]
         );
 
-        // A refilled weekly window falls back to the main shorter window, never
-        // to a special pool.
+        // A refilled weekly window falls back to the main shorter window for
+        // display, never to a special pool, and does not put the freshly
+        // refilled account in needs_attention just because 5-hour is critical.
         let mut refilled = usage.clone();
         refilled.windows[1].resets_at = Some(10);
+        let refilled_summary = refilled.summary(20_000);
         assert_eq!(
-            refilled.lead_window(20_000).unwrap().key,
+            refilled_summary.lead.unwrap().key,
             "agy:Gemini Models:gemini-5h"
         );
+        assert!(!refilled_summary.needs_attention);
         // Once every main window has refilled, the special pool still never leads.
         refilled.windows[0].resets_at = Some(10);
         assert_eq!(refilled.lead_window(20_000), None);
         assert!(refilled.refilled(20_000));
+
+        // A provider warning marked as binding on a shorter window below the
+        // warning fraction still does not put a healthy-week account in
+        // needs_attention.
+        let mut binding_shorter = snapshot(vec![
+            UsageWindow {
+                binding: true,
+                ..window("session", WindowKind::Session, 0.70, Some(3_300))
+            },
+            window("weekly", WindowKind::Weekly, 0.30, Some(500_000)),
+        ]);
+        binding_shorter.status = UsageStatus::Warning;
+        assert!(!binding_shorter.summary(0).needs_attention);
 
         // Session exhausted with plenty of week left: lead stays Weekly, while
         // waiting_window names the session that holds the account.
@@ -2913,7 +2974,22 @@ mod tests {
                 .key,
             "session"
         );
+        // Claude's Session window reads as "5-hour" everywhere people read it,
+        // while keeping its stored label untouched for JSON/cache/phone.
+        let claude_session = claude
+            .shorter_window(claude.lead_window(0).unwrap(), 0)
+            .unwrap();
+        assert_eq!(claude_session.label, "session");
+        assert_eq!(window_name(claude_session), "5-hour");
+        assert_eq!(summary_label(claude_session), "5-hour");
+        assert_eq!(display_window_label(claude_session), "5-hour");
+        assert_eq!(
+            claude_session_note(Provider::Claude, claude_session),
+            Some("Claude calls this the session limit.")
+        );
+        assert_eq!(claude_session_note(Provider::Codex, claude_session), None);
         assert!(!claude.limited_beyond(claude.lead_window(0), 0));
+        assert!(!claude.summary(0).needs_attention);
     }
 
     #[test]

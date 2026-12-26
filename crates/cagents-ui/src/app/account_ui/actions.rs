@@ -751,6 +751,7 @@ impl Cagents {
             self.chrome_ui.close_popup(chrome_ui::Popup::Accounts);
         }
         self.account_ui.popover = None;
+        self.account_ui.popover_bar_choices = false;
         open
     }
 
@@ -769,9 +770,11 @@ impl Cagents {
                 .is_some_and(|id| !self.popup_accounts().any(|account| &account.id == id))
             {
                 self.account_ui.popover = None;
+                self.account_ui.popover_bar_choices = false;
             }
         } else if self.account_ui.popover.is_some() {
             self.account_ui.popover = None;
+            self.account_ui.popover_bar_choices = false;
         }
     }
 
@@ -2015,6 +2018,7 @@ impl Cagents {
                     return Task::none();
                 };
                 self.account_ui.popover = Some(id.clone());
+                self.account_ui.popover_bar_choices = false;
                 // Already open on the list, it moves the keyboard to the
                 // details that took the list's place.
                 let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
@@ -2031,6 +2035,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.account_ui.popover = None;
+                self.account_ui.popover_bar_choices = false;
                 let open = self.open_chrome_popup(chrome_ui::Popup::Accounts);
                 let probe = self.probe_accounts(Trigger::Focus);
                 Task::batch([open, probe, self.refresh_forecasts()])
@@ -2051,16 +2056,21 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
+                let default_row = default_preview_row(provider, snapshot, self.account_ui.now_ms);
                 let rows = self
                     .settings
                     .usage_preview_rows
                     .entry(provider.executable().to_owned())
-                    .or_default();
+                    .or_insert_with(|| default_row.into_iter().collect());
                 rows.retain(|row| row != &key);
                 if included {
                     rows.push(key);
                 }
                 self.save_settings_task(false)
+            }
+            Action::ToggleBarChoices => {
+                self.account_ui.popover_bar_choices = !self.account_ui.popover_bar_choices;
+                Task::none()
             }
             Action::OpenPane => {
                 self.close_account_popover();
@@ -2955,6 +2965,7 @@ impl Cagents {
         if !present && self.account_ui.popover.as_ref() == Some(&id) {
             // Back to the list, which closes once it has nothing left.
             self.account_ui.popover = None;
+            self.account_ui.popover_bar_choices = false;
         }
         let remember = registry_key
             .zip(effects.learned_identity)
