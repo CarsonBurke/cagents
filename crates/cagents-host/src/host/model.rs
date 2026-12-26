@@ -550,6 +550,11 @@ fn unless_withdrawn(
     }
 }
 
+pub(in crate::host) struct OpenAccountPane {
+    pub(in crate::host) kind: crate::model::CardKind,
+    pub(in crate::host) label: String,
+}
+
 impl Registry {
     #[cfg(test)]
     pub(super) fn fixture_connection(&self) -> &Connection {
@@ -561,18 +566,51 @@ impl Registry {
     pub(crate) const PROJECT_CHANNELS_CONFLICT: &'static str =
         "The project's channels changed since they were confirmed; nothing was closed";
 
-    pub(super) fn open_account_panes(&self) -> Result<Vec<crate::model::CardKind>, String> {
-        Ok(views::occupied(&self.db)?
-            .into_iter()
-            .flat_map(|view| view.panes)
-            .map(|pane| pane.kind)
-            .filter(|kind| {
-                matches!(
-                    kind,
+    pub(in crate::host) fn open_account_panes(&self) -> Result<Vec<OpenAccountPane>, String> {
+        let mut panes = Vec::new();
+        for view in views::occupied(&self.db)? {
+            let scope_label = match &view.scope {
+                crate::workspace_model::views::Scope::Channel(channel_id) => {
+                    let title = self.channel(*channel_id)?.map(|channel| channel.title);
+                    let title = match title.as_deref() {
+                        Some("") | None => "New channel",
+                        Some(title) => title,
+                    };
+                    format!("in the channel “{title}”")
+                }
+                crate::workspace_model::views::Scope::Worktree { path, .. } => {
+                    let place = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                    format!("in {place}")
+                }
+            };
+            for pane in view.panes {
+                if !matches!(
+                    pane.kind,
                     crate::model::CardKind::Chat(_) | crate::model::CardKind::Terminal(_)
-                )
-            })
-            .collect())
+                ) {
+                    continue;
+                }
+                let shown = pane.shown_title().trim();
+                let title = if shown.is_empty() {
+                    match &pane.kind {
+                        crate::model::CardKind::Chat(_) => "Chat",
+                        crate::model::CardKind::Terminal(_) => "Terminal",
+                        _ => "Pane",
+                    }
+                } else {
+                    shown
+                };
+                let label = format!("“{title}” {scope_label}");
+                panes.push(OpenAccountPane {
+                    kind: pane.kind,
+                    label,
+                });
+            }
+        }
+        Ok(panes)
     }
 
     /// Commits a WAL write whose effects need to survive only on this boot.

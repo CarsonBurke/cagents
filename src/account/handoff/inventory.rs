@@ -385,12 +385,16 @@ mod tests {
     }
 
     /// Copies every chat of one Claude home to another, as an archive does.
-    fn copy(source: &Path, target: &Path) -> Result<(), String> {
+    fn copy(
+        source: &Path,
+        target: &Path,
+    ) -> Result<Vec<crate::account::remote::LeftOutFile>, String> {
         let destination = Inventory::read(Provider::Claude, target)?;
-        Inventory::read(Provider::Claude, source)?
-            .stage_to(&destination)?
-            .into_iter()
-            .try_for_each(|transcript| transcript.commit(destination.home()))
+        let mut left_out = Vec::new();
+        for transcript in Inventory::read(Provider::Claude, source)?.stage_to(&destination)? {
+            left_out.extend(transcript.commit(destination.home())?);
+        }
+        Ok(left_out)
     }
 
     #[test]
@@ -438,6 +442,21 @@ mod tests {
         copy(&source, &target).unwrap();
         assert_eq!(fs::read(target.join(&subagent)).unwrap(), b"help\nmore\n");
         assert_eq!(fs::read(source.join(&subagent)).unwrap(), b"help\n");
+
+        // A symbolic link beside the transcript is left out and reported.
+        std::os::unix::fs::symlink(
+            source.join(&subagent),
+            source.join(&chat).join("subagents/agent-link.jsonl"),
+        )
+        .unwrap();
+        let left_out = copy(&source, &target).unwrap();
+        assert_eq!(
+            left_out,
+            vec![crate::account::remote::LeftOutFile {
+                name: "subagents/agent-link.jsonl".into(),
+                reason: crate::account::remote::LeftOutReason::Link,
+            }]
+        );
     }
 
     fn rollout(id: Uuid, message: &str) -> Vec<u8> {
@@ -585,7 +604,7 @@ mod tests {
             assert!(matches!(
                 staged
                     .into_iter()
-                    .try_for_each(|transcript| transcript.commit(destination.home())),
+                    .try_for_each(|transcript| transcript.commit(destination.home()).map(|_| ())),
                 Err(error) if error.contains("changed before it could be verified")
             ));
             assert!(!target.join(&active_plain).exists());
