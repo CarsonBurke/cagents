@@ -1156,21 +1156,6 @@ impl<'a> View<'a> {
         }
     }
 
-    /// Whether the list has a row for the folder `project` is known by.
-    fn lists_folder(&self, project: &SidebarProject) -> bool {
-        let folder = project.folder();
-        project
-            .worktrees
-            .iter()
-            .find(|worktree| worktree.path == folder)
-            .is_some_and(|row| {
-                self.state.entries.iter().any(|entry| {
-                    matches!(entry, Entry::Worktree { id, worktree_id, .. }
-                        if *id == project.id && *worktree_id == row.id)
-                })
-            })
-    }
-
     /// The project's name and path, how many worktrees it has and how many
     /// agents work in its checkouts, and its own actions.
     fn project_heading(&self, project: &'a SidebarProject, first: bool) -> Element<'a, Action> {
@@ -1204,17 +1189,11 @@ impl<'a> View<'a> {
             design::heading(project.name.as_str())
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
-            // The folder's own row, nearly always the first below, says it,
-            // unless a search or filter leaves it out.
-            if self.lists_folder(project) {
-                widget::Space::new().width(Length::Fill).into()
-            } else {
-                crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
-                    .edge(crate::ui_controls::FadeEdge::Start)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .width(Length::Fill)
-                    .into()
-            },
+            crate::ui_controls::fade_text(crate::ui_controls::display_path(project.folder()))
+                .edge(crate::ui_controls::FadeEdge::Start)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .width(Length::Fill)
+                .into(),
         ];
         if project.kind == ProjectKind::Git {
             identity.push(
@@ -1654,45 +1633,68 @@ impl<'a> View<'a> {
             .size(design::ROW_ICON_SIZE)
             .into()
         };
-        let mut title = vec![
-            glyph,
-            design::heading(worktree.label())
-                .wrapping(iced::widget::text::Wrapping::None)
-                .into(),
-        ];
+        let mut marks: Vec<Element<'a, Action>> = Vec::new();
         let current = self.current == Some((project.id, worktree.id));
         if primary {
-            title.push(mark(Icon::Home, "Main checkout"));
+            marks.push(mark(Icon::Home, "Main checkout"));
         }
         if current {
-            title.push(crate::interaction::tooltip(
+            marks.push(crate::interaction::tooltip(
                 badge("Current", Tone::Themed(design::accent_color)),
                 "The worktree of the pane you were last in",
             ));
         }
         if worktree.detached {
-            title.push(mark(Icon::Info, "Detached HEAD"));
+            marks.push(mark(Icon::Info, "Detached HEAD"));
         }
         if worktree.locked {
-            title.push(mark(Icon::Lock, "Locked worktree"));
+            marks.push(mark(Icon::Lock, "Locked worktree"));
         }
-        title.push(match indicators.pull_request {
-            Some(pr) => crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-            None => widget::Space::new().width(Length::Fill).into(),
-        });
+        let branch: Element<'a, Action> = if marks.is_empty() {
+            crate::ui_controls::FadeText::heading(worktree.label()).into()
+        } else {
+            crate::ui_controls::trailing(
+                crate::ui_controls::FadeText::heading(worktree.label()),
+                widget::row::with_children(marks)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+                space::S,
+            )
+        };
+        let mut identity = vec![glyph, branch];
+        if let Some(pr) = indicators.pull_request {
+            identity.push(
+                crate::ui_controls::fade_text(format!("#{} {}", pr.number, pr.title))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        // Keep the worktree's facts and actions pinned at the trailing edge
+        // even when a long branch name fills a narrow pane.
+        let mut title = vec![
+            widget::container(
+                widget::row::with_children(identity)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .clip(true)
+            .into(),
+        ];
         title.extend(self.facts(worktree, &indicators));
         title.push(self.worktree_menu(project, worktree, primary));
 
-        let mut second = vec![
-            crate::ui_controls::fade_text(crate::ui_controls::display_path(&worktree.path))
-                .edge(crate::ui_controls::FadeEdge::Start)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .width(Length::Fill)
-                .into(),
-        ];
+        let mut second: Vec<Element<'a, Action>> = Vec::new();
+        if let Some(path) = worktree_path_label(project, worktree) {
+            second.push(
+                crate::ui_controls::fade_text(path)
+                    .edge(crate::ui_controls::FadeEdge::Start)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
         if let Some(candidate) = self.state.candidates.get(&worktree.path) {
             second.push(self.candidate(candidate));
         }
@@ -1742,12 +1744,15 @@ impl<'a> View<'a> {
             }
             None => {}
         }
-        let mut details = vec![
-            widget::row::with_children(second)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-        ];
+        let mut details: Vec<Element<'a, Action>> = Vec::new();
+        if !second.is_empty() {
+            details.push(
+                widget::row::with_children(second)
+                    .spacing(space::S)
+                    .align_y(Alignment::Center)
+                    .into(),
+            );
+        }
         if let Some(RowDeletion::Failed { reason, review, .. }) = deletion {
             let said = design::caption(reason.to_string())
                 .class(cosmic::theme::Text::Custom(if *review {
@@ -1769,16 +1774,20 @@ impl<'a> View<'a> {
         if let Some(sessions) = self.sessions((project.id, worktree.id), worktree.label()) {
             details.push(sessions);
         }
-        let lines = widget::column::with_children(vec![
+        let mut rows = vec![
             widget::row::with_children(title)
                 .spacing(space::S)
                 .align_y(Alignment::Center)
                 .into(),
-            widget::container(widget::column::with_children(details).spacing(space::XXS))
-                .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
-                .into(),
-        ])
-        .spacing(space::XS);
+        ];
+        if !details.is_empty() {
+            rows.push(
+                widget::container(widget::column::with_children(details).spacing(space::XXS))
+                    .padding(Padding::ZERO.left(design::list::TEXT_INDENT))
+                    .into(),
+            );
+        }
+        let lines = widget::column::with_children(rows).spacing(space::XS);
         let menu = Menu::Worktree(project.id, worktree.id);
         let selected = current || self.state.menu == Some(menu);
         // A worktree on its way out is not somewhere to go: opening it would
@@ -2125,17 +2134,21 @@ impl<'a> View<'a> {
         }
         let known = worktree.pull_request();
         let refusal = offer.refusal(self.device).filter(|_| known.is_none());
+        let detached = known.is_none() && (worktree.detached || worktree.branch.is_none());
         let title = if known.is_some() {
             "Open pull request"
         } else {
             "Create pull request…"
         };
-        let name = match &refusal {
-            Some(refusal) => format!("{title}. {refusal}"),
+        let blocked = refusal
+            .as_deref()
+            .or_else(|| detached.then_some("Detached HEAD has no branch"));
+        let name = match blocked {
+            Some(reason) => format!("{title}. {reason}"),
             None => title.to_owned(),
         };
-        let pressable = refusal.is_none() && worktree.branch.is_some() && !worktree.detached;
-        let detail = refusal.unwrap_or_else(|| {
+        let pressable = blocked.is_none();
+        let detail = blocked.map(str::to_owned).unwrap_or_else(|| {
             known.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number))
         });
         let press = Action::Sidebar(SidebarAction::ProjectCommand {
@@ -2300,6 +2313,27 @@ fn worktree_count(project: &SidebarProject) -> String {
         1 => "1 worktree".to_owned(),
         count => format!("{count} worktrees"),
     }
+}
+
+/// The path caption shown on a worktree row, or `None` when the project
+/// heading's path and the worktree's own branch already tell the reader where
+/// it lives.
+fn worktree_path_label(project: &SidebarProject, worktree: &SidebarWorktree) -> Option<String> {
+    let folder = project.folder();
+    if worktree.path == folder {
+        return None;
+    }
+    if let Ok(relative) = worktree.path.strip_prefix(folder) {
+        if let Ok(rest) = relative.strip_prefix(".worktrees") {
+            let label = worktree.label();
+            let slug = label.replace('/', "-");
+            if rest == std::path::Path::new(label) || rest == std::path::Path::new(&slug) {
+                return None;
+            }
+        }
+        return Some(relative.display().to_string());
+    }
+    Some(crate::ui_controls::display_path(&worktree.path).into_owned())
 }
 
 #[cfg(test)]
