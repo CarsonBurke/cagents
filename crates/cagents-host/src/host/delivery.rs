@@ -584,6 +584,15 @@ impl Pending {
 #[derive(Debug, Default)]
 struct HeldBroadcasts {
     terminals: BTreeSet<TerminalId>,
+    /// Chat-attaching requests hold `ServerMessage::ChatSideAnswer` broadcasts
+    /// until `ServerResponse::ChatAttached` and its extras are queued so
+    /// attaching clients (including older UIs across upgrade) never see a side
+    /// answer ahead of their attach reply.
+    hold_side_answers: bool,
+    /// `(chat_id, answer_id)` pairs already queued through `ReplayHold::push`
+    /// (such as attach extras), skipped when releasing held live broadcasts so
+    /// the same side answer is not delivered twice.
+    sent_side_answers: Vec<(TerminalId, String)>,
     pending: Pending,
 }
 
@@ -598,9 +607,12 @@ impl HeldBroadcasts {
             | ServerMessage::Snapshot { terminal_id, .. }
             | ServerMessage::TerminalObserved { terminal_id, .. }
             | ServerMessage::TerminalWorker { terminal_id, .. } => terminal_id,
+            ServerMessage::ChatSideAnswer { .. } => return self.hold_side_answers,
             // The peer stops reading here. Keep the notice behind any
-            // terminal frames already held for delivery.
-            ServerMessage::HostShuttingDown => return !self.terminals.is_empty(),
+            // frames already held for delivery.
+            ServerMessage::HostShuttingDown => {
+                return !self.terminals.is_empty() || !self.pending.messages.is_empty();
+            }
             _ => return false,
         };
         self.terminals.contains(terminal)
@@ -658,20 +670,26 @@ impl QueueState {
     }
 }
 
-/// Keeps an attaching terminal's live broadcasts behind its reply and replay.
-#[must_use = "terminal broadcasts are held only while this lives"]
+/// Keeps live broadcasts behind an attach reply and its replay/extras.
+#[must_use = "live broadcasts are held only while this lives"]
 pub(crate) struct ReplayHold<'a> {
     queue: &'a DeliveryQueue,
 }
 
 impl ReplayHold<'_> {
-    /// Queues a replay frame ahead of the held live messages.
+    /// Queues a replay or post-attach frame ahead of the held live messages.
     pub(crate) fn push(&self, message: impl Into<Outbound>) -> Result<(), DeliveryError> {
+        let message = message.into();
         let mut state = self.queue.lock();
         if state.aborted || state.close_after_drain {
             return Err(DeliveryError::Closed);
         }
-        self.queue.admit(&mut state, message.into())
+        if let Some(held) = state.held.as_mut()
+            && let ServerMessage::ChatSideAnswer { chat_id, answer } = message.message()
+        {
+            held.sent_side_answers.push((*chat_id, answer.id.clone()));
+        }
+        self.queue.admit(&mut state, message)
     }
 }
 
@@ -781,6 +799,21 @@ impl DeliveryQueue {
         ReplayHold { queue: self }
     }
 
+    /// Opens a hold scope for a chat-attaching request, keeping unsolicited
+    /// `ServerMessage::ChatSideAnswer` broadcasts behind `ChatAttached` and
+    /// its post-attach extras.
+    pub(crate) fn chat_attach_hold(&self) -> ReplayHold<'_> {
+        let mut state = self.lock();
+        debug_assert!(state.held.is_none(), "one replay per connection");
+        if !state.aborted && !state.close_after_drain {
+            state.held = Some(HeldBroadcasts {
+                hold_side_answers: true,
+                ..HeldBroadcasts::default()
+            });
+        }
+        ReplayHold { queue: self }
+    }
+
     /// Called under the host lock with attachment, before its replay cut
     /// becomes visible to publishers. Multiple terminals may share a reply.
     pub(crate) fn hold_terminal(&self, terminal: TerminalId) {
@@ -792,8 +825,17 @@ impl DeliveryQueue {
     fn release_hold(&self, state: &mut QueueState) {
         if let Some(held) = state.held.take() {
             // These messages already consumed their queue capacity. Append
-            // them without merging into slots ahead of the replay.
+            // them without merging into slots ahead of the replay, skipping
+            // any side answer already sent in the attach extras.
             for message in held.pending.messages {
+                if let ServerMessage::ChatSideAnswer { chat_id, answer } = message.message()
+                    && held
+                        .sent_side_answers
+                        .iter()
+                        .any(|(sent_chat, sent_id)| sent_chat == chat_id && sent_id == &answer.id)
+                {
+                    continue;
+                }
                 state.ready.enqueue(message);
             }
             self.available.notify_one();
@@ -1923,6 +1965,59 @@ mod tests {
         assert_eq!(next(), redraw(id, 3).message);
         assert_eq!(next(), event(2, WireTerminalEvent::Bell).message);
         assert!(matches!(next(), ServerMessage::Event { sequence: 3, .. }));
+        assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn chat_attach_hold_defers_side_answers_behind_reply_and_deduplicates_extras() {
+        let chat_id = TerminalId::new();
+        let queue = DeliveryQueue::new(7, 8);
+        let hold = queue.chat_attach_hold();
+
+        let pre = crate::chat::SideAnswer::answered("pre-attach", "from before attach");
+        let live = crate::chat::SideAnswer::answered("live-race", "arrived during attach");
+        let side_envelope = |answer: &crate::chat::SideAnswer| {
+            let mut envelope = redraw(chat_id, 0);
+            envelope.message = ServerMessage::ChatSideAnswer {
+                chat_id,
+                answer: answer.clone(),
+            };
+            envelope
+        };
+
+        // Live side answers broadcast before ChatAttached must be held.
+        queue.push(side_envelope(&pre)).unwrap();
+        queue.push(side_envelope(&live)).unwrap();
+
+        // The correlated attach reply goes ahead of the held side answers.
+        let mut reply = redraw(chat_id, 0);
+        reply.request_id = Some(42);
+        reply.message = ServerMessage::Response {
+            response: ServerResponse::Accepted,
+        };
+        queue.push(reply).unwrap();
+
+        // Post-attach extras carry `pre` through `hold.push(...)`.
+        hold.push(side_envelope(&pre)).unwrap();
+        drop(hold);
+        queue.close_after_drain();
+
+        let first = queue.pop().unwrap();
+        assert_eq!(first.request_id, Some(42));
+        assert_eq!(
+            queue.pop().unwrap().into_message(),
+            ServerMessage::ChatSideAnswer {
+                chat_id,
+                answer: pre,
+            }
+        );
+        assert_eq!(
+            queue.pop().unwrap().into_message(),
+            ServerMessage::ChatSideAnswer {
+                chat_id,
+                answer: live,
+            }
+        );
         assert!(queue.pop().is_none());
     }
 

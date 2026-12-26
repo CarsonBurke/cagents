@@ -58,7 +58,8 @@ impl VerifiedRetirement {
     }
 
     /// The immutable final queue is replayable only by an exact issued
-    /// descriptor of this actor. It is never input to the successor.
+    /// descriptor of this actor when its exit queue was actually attested.
+    /// It is never input to the successor.
     pub fn queue_for(&self, source: &chat::Session) -> Option<chat::ExitedQueue> {
         if source != &self.receipt.source && !self.receipt.previous_sources.contains(source) {
             return None;
@@ -67,6 +68,7 @@ impl VerifiedRetirement {
             messages: recovery_queue(
                 &self.receipt.identity.record,
                 self.queue_digest,
+                self.queue_confirmed,
                 self.queued_messages.as_deref(),
             )?,
             confirmed_session: self.receipt.confirmed_session.clone(),
@@ -82,10 +84,7 @@ impl VerifiedRetirement {
     /// An update must distinguish exact held input from an optimistic
     /// display queue from a helper that could not attest delivery.
     pub fn confirmed_queue_for(&self, source: &chat::Session) -> Option<chat::ExitedQueue> {
-        if self.queue_confirmed || self.queue_digest.is_some() {
-            return self.queue_for(source);
-        }
-        None
+        self.queue_for(source)
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -394,6 +393,7 @@ pub(super) fn read_recovery_queue(
 fn recovery_queue(
     record: &Record,
     digest: Option<[u8; 32]>,
+    confirmed: bool,
     previews: Option<&[chat::QueuedMessage]>,
 ) -> Option<Vec<chat::QueuedMessage>> {
     if let Some(digest) = digest {
@@ -407,6 +407,9 @@ fn recovery_queue(
             }
         }
     }
+    if !confirmed {
+        return None;
+    }
     previews.map(<[chat::QueuedMessage]>::to_vec)
 }
 
@@ -417,9 +420,12 @@ pub(super) fn read_exited_recovery_queue(
 ) -> Result<Option<Vec<chat::QueuedMessage>>, String> {
     let receipt = read_receipt(&identity.record)?;
     validate_publication(&receipt, identity, proof, source)?;
+    let digest = receipt.queue_digest;
+    let confirmed = receipt.queue_confirmed;
     Ok(recovery_queue(
         &identity.record,
-        receipt.queue_digest,
+        digest,
+        confirmed,
         receipt.final_queue().as_deref(),
     ))
 }
@@ -727,6 +733,154 @@ fn inspect_retirement_with_proof(
         queue_confirmed: final_receipt.queue_confirmed,
         queued_messages: final_receipt.final_queue(),
     }))
+}
+
+/// Retires a stale discovery record and non-listening socket left behind when
+/// a helper died after publishing valid, cross-checked `.retired` and `.final`
+/// receipts and before removing `{terminal}.json`.
+///
+/// Read-only inspection (`inspect_retirement`) never mutates disk and still
+/// reports `ExitedUnproved` while discovery is pending. Active retirement,
+/// reconciliation, and resume callers use this to clear a provably dead
+/// helper's stale discovery record.
+pub(super) fn retire_dead_discovery(
+    record: &Record,
+    current: &HostSessionProof,
+    expected_identity: Option<&ActorIdentity>,
+    exact_current: bool,
+) -> Result<bool, String> {
+    if !current.is_complete() || record.boot != current.boot_id {
+        return Err(
+            "Retained retirement inspection names another boot or incomplete current lease".into(),
+        );
+    }
+    if record.application != crate::instance::APPLICATION_ID {
+        return Ok(false);
+    }
+    let _exit = match execution_exit::observe(&record.holder)? {
+        execution_exit::Observation::Running { .. } => return Ok(false),
+        execution_exit::Observation::Exited(exit) => exit,
+    };
+    if record.holder.is_current() || !execution_exit::identity_absent(&record.root)? {
+        return Ok(false);
+    }
+    if !registry::retirement_pending(record).map_err(|error| error.to_string())? {
+        return Ok(false);
+    }
+    let Some((file, _)) = open_publication(&retirement_path(record)?, "retired-spared")? else {
+        return Ok(false);
+    };
+    let mut bytes = Vec::new();
+    file.take((MAX_RETIREMENT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_RETIREMENT {
+        return Err("Retained semantic retirement proof is oversized".into());
+    }
+    let saved: Retirement = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+    if saved.receipt.proof.boot_id != current.boot_id || !saved.receipt.proof.is_complete() {
+        return Err(
+            "Retained semantic retirement belongs to another boot or incomplete attachment".into(),
+        );
+    }
+    let proof = if exact_current {
+        current
+    } else {
+        &saved.receipt.proof
+    };
+    validate_retirement(&saved, record, proof, expected_identity)?;
+    let final_receipt = read_receipt(&saved.receipt.identity.record)?;
+    validate_retired_publication(&final_receipt, &saved.receipt)?;
+    retire_stopped_discovery(record)?;
+    Ok(true)
+}
+
+fn retire_stopped_discovery(record: &Record) -> Result<(), String> {
+    retire_stopped_discovery_with_hook(record, || {})
+}
+
+fn retire_stopped_discovery_with_hook(
+    record: &Record,
+    before_probe: impl FnOnce(),
+) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+
+    enum SocketProbe {
+        Live,
+        Stopped,
+        Failed(String),
+    }
+
+    let directory = registry::directory(Kind::Native)?;
+    let socket = registry::socket(&directory, record.terminal);
+    let owns_record =
+        || registry::execution_record(&socket).map(|current| current.as_ref() == Some(record));
+    if !owns_record().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
+    // A successor binds before publishing its record. Verify the endpoint is
+    // not listening before unlinking it, and remove the record only afterward.
+    match std::fs::symlink_metadata(&socket) {
+        Ok(entry) => {
+            before_probe();
+            let (socket_device, socket_inode) = (entry.dev(), entry.ino());
+            let probe = registry::with_socket_address(&socket, move |address| {
+                match crate::agent::observe::socket::connect(address, socket_device, socket_inode) {
+                    Ok(_) => Ok(SocketProbe::Live),
+                    Err(error) if error.not_listening => Ok(SocketProbe::Stopped),
+                    Err(error) => Ok(SocketProbe::Failed(String::from(error))),
+                }
+            })
+            .map_err(|error| error.to_string())?;
+            let unlink_socket = match probe {
+                SocketProbe::Live => {
+                    return Err(
+                        "A native holder still serves this endpoint; discovery was retained".into(),
+                    );
+                }
+                SocketProbe::Stopped => true,
+                SocketProbe::Failed(message) => {
+                    if !owns_record().map_err(|error| error.to_string())? {
+                        return Ok(());
+                    }
+                    match std::fs::symlink_metadata(&socket) {
+                        Ok(current)
+                            if current.dev() == socket_device && current.ino() == socket_inode =>
+                        {
+                            return Err(message);
+                        }
+                        Ok(_) => return Ok(()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(error) => return Err(error.to_string()),
+                    }
+                }
+            };
+            if unlink_socket {
+                if !owns_record().map_err(|error| error.to_string())? {
+                    return Ok(());
+                }
+                match std::fs::symlink_metadata(&socket) {
+                    Ok(current)
+                        if current.dev() == socket_device && current.ino() == socket_inode =>
+                    {
+                        match std::fs::remove_file(&socket) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.to_string()),
+                        }
+                    }
+                    Ok(_) => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    record
+        .remove_record(&directory)
+        .map_err(|error| error.to_string())
 }
 
 fn validate_retirement(
@@ -2057,5 +2211,304 @@ os.waitpid(pid,0)
             1,
             "atomic publication leaves no startup temporary file"
         );
+    }
+
+    #[test]
+    fn unconfirmed_final_queue_is_not_recovered_from_snapshot_or_retirement() {
+        const EXACT: &str = "chat::runtime::retained_actor::final_snapshot::tests::unconfirmed_final_queue_is_not_recovered_from_snapshot_or_retirement";
+        const ROOT: &str = "CAGENTS_UNCONFIRMED_QUEUE_FIXTURE";
+        if std::env::var_os(ROOT).is_none() {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", EXACT, "--nocapture"])
+                .env_clear()
+                .env(ROOT, directory.path())
+                .env("HOME", directory.path())
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated unconfirmed-queue test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let actor = RemoteActor::fixture();
+        let mut identity = actor.identity();
+        identity.record.holder = reaped_process();
+        identity.record.root = reaped_process();
+        let proof = actor.proof();
+        let mut source = super::super::transport::fixture_source();
+        source.id = identity.record.terminal;
+        source.proof = Some(proof.clone());
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        std::fs::create_dir_all(registry::directory(Kind::Native).unwrap()).unwrap();
+        let optimistic = chat::QueuedMessage {
+            editable: true,
+            ..chat::QueuedMessage::new("optimistic".into(), "unconfirmed prompt".into())
+        };
+        let snapshot = Snapshot {
+            exited: true,
+            queued_messages: vec![optimistic.clone()],
+            session_id: source.launch.session_id.clone(),
+            ..Default::default()
+        };
+        let receipt = RetirementReceipt {
+            #[cfg(target_os = "macos")]
+            detached_cleanup_proved: true,
+            installed: true,
+            identity: identity.clone(),
+            proof: proof.clone(),
+            source: source.clone(),
+            previous_sources: Vec::new(),
+            launch_account_scope: Err("fixture".into()),
+            confirmed_session: source.launch.session_id.clone(),
+            paired_holder: None,
+        };
+        save(
+            true,
+            &identity,
+            &proof,
+            &source,
+            &[],
+            None,
+            Err("fixture"),
+            source.launch.session_id.as_deref(),
+            &snapshot,
+            None,
+            None,
+            false,
+            None,
+            None,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+        .unwrap();
+        publish_retirement(receipt, &source).unwrap();
+
+        assert_eq!(
+            read_exited_recovery_queue(&identity, &proof, &source).unwrap(),
+            None,
+            "unconfirmed snapshot queue must not leak through read_exited_recovery_queue"
+        );
+        let RetirementInspection::Verified(retired) =
+            inspect_retirement(&identity.record, &proof).unwrap()
+        else {
+            panic!("retirement must be verified");
+        };
+        assert_eq!(
+            retired.queue_for(&source),
+            None,
+            "unconfirmed snapshot queue must not leak through VerifiedRetirement::queue_for"
+        );
+        assert_eq!(retired.confirmed_queue_for(&source), None);
+
+        // Once the helper attests that the snapshot queue is exact, both readers recover it.
+        save(
+            true,
+            &identity,
+            &proof,
+            &source,
+            &[],
+            None,
+            Err("fixture"),
+            source.launch.session_id.as_deref(),
+            &snapshot,
+            None,
+            None,
+            true,
+            None,
+            None,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            read_exited_recovery_queue(&identity, &proof, &source).unwrap(),
+            Some(vec![optimistic.clone()])
+        );
+        let RetirementInspection::Verified(retired) =
+            inspect_retirement(&identity.record, &proof).unwrap()
+        else {
+            panic!("retirement must remain verified");
+        };
+        assert_eq!(
+            retired.queue_for(&source),
+            Some(chat::ExitedQueue {
+                messages: vec![optimistic],
+                confirmed_session: source.launch.session_id.clone(),
+                account_scope: None,
+            })
+        );
+    }
+
+    #[test]
+    fn dead_helper_discovery_beside_verified_retirement_is_retired_without_mutating_read_only_inspection()
+     {
+        const EXACT: &str = "chat::runtime::retained_actor::final_snapshot::tests::dead_helper_discovery_beside_verified_retirement_is_retired_without_mutating_read_only_inspection";
+        const ROOT: &str = "CAGENTS_DEAD_RETIREMENT_DISCOVERY_FIXTURE";
+        if std::env::var_os(ROOT).is_none() {
+            let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", EXACT, "--nocapture"])
+                .env_clear()
+                .env(ROOT, directory.path())
+                .env("HOME", directory.path())
+                .env("XDG_RUNTIME_DIR", directory.path())
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated dead-discovery retirement test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let actor = RemoteActor::fixture();
+        let mut identity = actor.identity();
+        identity.record.holder = reaped_process();
+        identity.record.root = reaped_process();
+        let proof = actor.proof();
+        let mut source = super::super::transport::fixture_source();
+        source.id = identity.record.terminal;
+        source.proof = Some(proof.clone());
+        source.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+        source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        let directory = registry::directory(Kind::Native).unwrap();
+        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        let snapshot = Snapshot {
+            exited: true,
+            session_id: source.launch.session_id.clone(),
+            ..Default::default()
+        };
+        save(
+            true,
+            &identity,
+            &proof,
+            &source,
+            &[],
+            None,
+            Err("fixture"),
+            source.launch.session_id.as_deref(),
+            &snapshot,
+            None,
+            None,
+            true,
+            None,
+            None,
+            #[cfg(target_os = "macos")]
+            true,
+        )
+        .unwrap();
+        publish_retirement(
+            RetirementReceipt {
+                #[cfg(target_os = "macos")]
+                detached_cleanup_proved: true,
+                installed: true,
+                identity: identity.clone(),
+                proof: proof.clone(),
+                source: source.clone(),
+                previous_sources: Vec::new(),
+                launch_account_scope: Err("fixture".into()),
+                confirmed_session: source.launch.session_id.clone(),
+                paired_holder: None,
+            },
+            &source,
+        )
+        .unwrap();
+
+        let socket = registry::socket(&directory, identity.record.terminal);
+        let record_path = directory.join(format!("{}.json", identity.record.terminal));
+        identity.record.create(&directory).unwrap();
+
+        // A still-listening socket must refuse discovery retirement even when
+        // the recorded holder PID is dead.
+        let listener = registry::bind(&socket).unwrap();
+        assert!(matches!(
+            inspect_retirement(&identity.record, &proof).unwrap(),
+            RetirementInspection::ExitedUnproved
+        ));
+        assert!(
+            retire_dead_discovery(&identity.record, &proof, Some(&identity), true).is_err(),
+            "a listening socket must prevent stale discovery removal"
+        );
+        assert!(record_path.exists() && socket.exists());
+
+        // Dropping the listener leaves a dead socket file beside `{terminal}.json`.
+        drop(listener);
+        assert!(socket.exists());
+        // Read-only inspection stays non-mutating and reports ExitedUnproved.
+        assert!(matches!(
+            inspect_retirement(&identity.record, &proof).unwrap(),
+            RetirementInspection::ExitedUnproved
+        ));
+        assert!(record_path.exists());
+
+        // Active recovery retires the stale socket and discovery record,
+        // unblocking verified retirement inspection.
+        assert!(retire_dead_discovery(&identity.record, &proof, Some(&identity), true).unwrap());
+        assert!(!socket.exists());
+        assert!(!record_path.exists());
+        assert!(matches!(
+            inspect_retirement(&identity.record, &proof).unwrap(),
+            RetirementInspection::Verified(_)
+        ));
+
+        // Concurrent unlink of a dead socket between `symlink_metadata` and
+        // `connect` must not abort discovery retirement.
+        identity.record.create(&directory).unwrap();
+        let dead = registry::bind(&socket).unwrap();
+        drop(dead);
+        assert!(socket.exists() && record_path.exists());
+        retire_stopped_discovery_with_hook(&identity.record, || {
+            std::fs::remove_file(&socket).unwrap();
+        })
+        .unwrap();
+        assert!(!socket.exists());
+        assert!(!record_path.exists());
+
+        // Concurrent socket replacement by a successor between
+        // `symlink_metadata` and `connect` must leave the successor untouched.
+        {
+            use std::os::unix::fs::MetadataExt;
+            identity.record.create(&directory).unwrap();
+            let dead = registry::bind(&socket).unwrap();
+            drop(dead);
+            let dead_meta = std::fs::symlink_metadata(&socket).unwrap();
+            let dead_identity = (dead_meta.dev(), dead_meta.ino());
+            let mut successor_listener = None;
+            let mut successor_identity = None;
+            retire_stopped_discovery_with_hook(&identity.record, || {
+                let replacement = directory.join("replacement.sock");
+                let listener = registry::bind(&replacement).unwrap();
+                std::fs::rename(&replacement, &socket).unwrap();
+                let meta = std::fs::symlink_metadata(&socket).unwrap();
+                successor_identity = Some((meta.dev(), meta.ino()));
+                successor_listener = Some(listener);
+            })
+            .unwrap();
+            let meta = std::fs::symlink_metadata(&socket).unwrap();
+            assert_ne!(Some(dead_identity), successor_identity);
+            assert_eq!(Some((meta.dev(), meta.ino())), successor_identity);
+            assert!(record_path.exists());
+            drop(successor_listener);
+            std::fs::remove_file(&socket).unwrap();
+            identity.record.remove_record(&directory).unwrap();
+        }
+
+        // Without `.retired`, dead discovery must never be retired as verified.
+        identity.record.create(&directory).unwrap();
+        std::fs::remove_file(retirement_path(&identity.record).unwrap()).unwrap();
+        assert!(!retire_dead_discovery(&identity.record, &proof, Some(&identity), true).unwrap());
+        assert!(record_path.exists());
+        identity.record.remove_record(&directory).unwrap();
     }
 }

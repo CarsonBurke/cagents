@@ -400,6 +400,12 @@ impl Handle {
     ) -> Result<super::RetirementInspection, String> {
         RemoteActor::inspect_retained_retirement(record, proof)
     }
+    pub fn retire_dead_retained_discovery(
+        record: &crate::daemon::holder_registry::Record,
+        proof: &crate::model::HostSessionProof,
+    ) -> Result<bool, String> {
+        RemoteActor::retire_dead_discovery(record, proof)
+    }
     pub fn inspect_abandoned_actor(
         record: &crate::daemon::holder_registry::Record,
         proof: &crate::model::HostSessionProof,
@@ -2167,6 +2173,20 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.agent_addresses(),
             Owner::Remote(remote) => remote.state().agent_addresses.clone(),
+        }
+    }
+    /// Latest account usage reports published by a retained helper.
+    pub fn retained_account_reports(&self) -> Vec<Update> {
+        match &self.0 {
+            Owner::Local(_) => Vec::new(),
+            Owner::Remote(remote) => remote.account_reports(),
+        }
+    }
+    /// Pending side answers published by a retained helper.
+    pub fn retained_side_answers(&self) -> Vec<chat::SideAnswer> {
+        match &self.0 {
+            Owner::Local(_) => Vec::new(),
+            Owner::Remote(remote) => remote.side_answers(),
         }
     }
     /// What the conversation is called: the title its provider wrote, else

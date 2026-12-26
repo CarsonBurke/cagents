@@ -1827,15 +1827,29 @@ impl RemoteActor {
         Ok(())
     }
     pub fn finish_close(&self) -> Result<(), String> {
+        let proved = || -> Result<bool, String> {
+            if final_snapshot::retirement_proved(&self.0.identity, &self.0.proof)? {
+                return Ok(true);
+            }
+            if final_snapshot::retire_dead_discovery(
+                &self.0.identity.record,
+                &self.0.proof,
+                Some(&self.0.identity),
+                true,
+            )? {
+                return final_snapshot::retirement_proved(&self.0.identity, &self.0.proof);
+            }
+            Ok(false)
+        };
         if let Err(error) = self.call::<()>("retire", Value::Null) {
-            if !final_snapshot::retirement_proved(&self.0.identity, &self.0.proof)? {
+            if !proved()? {
                 return Err(error);
             }
             return Ok(());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            if final_snapshot::retirement_proved(&self.0.identity, &self.0.proof)? {
+            if proved()? {
                 return Ok(());
             }
             if Instant::now() >= deadline {

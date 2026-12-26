@@ -835,6 +835,9 @@ struct Remote {
     /// After a lost retirement reply, cached idle metadata cannot authorize
     /// more input until the helper answers a state read past the deadline.
     retirement_unconfirmed: AtomicBool,
+    /// Pre-attach account reports or side answers were present on the
+    /// handshake snapshot and have not yet been delivered via `"state"`.
+    pending_initial_reports: AtomicBool,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
     stop: AtomicBool,
     /// Set when this daemon is handing over to a successor, so callers
@@ -1255,6 +1258,7 @@ impl RemoteActor {
             retiring_inputs: Mutex::new(Vec::new()),
             recovering_inputs: AtomicBool::new(false),
             retirement_unconfirmed: AtomicBool::new(false),
+            pending_initial_reports: AtomicBool::new(false),
             notify: Arc::new(|_| {}),
             stop: AtomicBool::new(false),
             parting: AtomicBool::new(false),
@@ -1477,6 +1481,17 @@ impl RemoteActor {
         validate_evidence_record(record, proof)?;
         final_snapshot::inspect_retirement(record, proof)
     }
+    /// Retire a stale discovery record left beside a valid, cross-checked
+    /// `.retired` and `.final` receipt when its exact helper and provider
+    /// are provably dead and its socket is no longer listening.
+    pub fn retire_dead_discovery(
+        record: &Record,
+        proof: &HostSessionProof,
+    ) -> Result<bool, String> {
+        authorize_reader(proof)?;
+        validate_evidence_record(record, proof)?;
+        final_snapshot::retire_dead_discovery(record, proof, None, false)
+    }
     /// The exact helper and provider in this record ended without retirement
     /// and left no process in the provider's group or the helper's session.
     /// This proves no writer survives; it is never retirement evidence.
@@ -1647,7 +1662,8 @@ impl RemoteActor {
             Ok(Some(digest)) => {
                 final_snapshot::read_recovery_queue(&self.0.identity.record, digest).ok()
             }
-            Ok(None) | Err(_) => final_snapshot::read_exited_recovery_queue(
+            Ok(None) => None,
+            Err(_) => final_snapshot::read_exited_recovery_queue(
                 &self.0.identity,
                 &self.0.proof,
                 &self.0.source,
@@ -1664,6 +1680,14 @@ impl RemoteActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn account_reports(&self) -> Vec<Update> {
+        self.state().account_reports.clone()
+    }
+
+    pub fn side_answers(&self) -> Vec<chat::SideAnswer> {
+        self.state().side_answers.clone()
     }
 
     /// Whether this retained helper remembers inputs by name and deduplicates
@@ -1710,7 +1734,8 @@ impl RemoteActor {
         let before = self.state();
         // An unchanged revision alone does not take the actor's snapshot
         // lock, which serializes the close decision with this observation.
-        let after = if resolves_retirement {
+        let after = if resolves_retirement || self.0.pending_initial_reports.load(Ordering::Acquire)
+        {
             0
         } else {
             before.waiting_state_cursor()
@@ -2236,6 +2261,15 @@ impl RemoteActor {
     ) -> Result<Self, String> {
         attached.resident.bind_requests(attached.identity.instance);
         let recovering_inputs = attached.resident.has_retirable_inputs();
+        // Handshake snapshots never emit callbacks. Keep pre-attach account
+        // usage reports and side answers out of the initial diff baseline so
+        // the first `"state"` poll notifies them once instead of suppressing
+        // them, and force that poll even when `changed` has not advanced.
+        let pending_initial_reports = !attached.close_only
+            && (!attached.resident.account_reports.is_empty()
+                || !attached.resident.side_answers.is_empty());
+        attached.resident.account_reports.clear();
+        attached.resident.side_answers.clear();
         let remote = Self(Arc::new(Remote {
             untold_restrictions: untold_restrictions(&attached.source, &attached.resident),
             close_only: attached.close_only,
@@ -2266,6 +2300,7 @@ impl RemoteActor {
             retiring_inputs: Mutex::new(Vec::new()),
             recovering_inputs: AtomicBool::new(recovering_inputs),
             retirement_unconfirmed: AtomicBool::new(false),
+            pending_initial_reports: AtomicBool::new(pending_initial_reports),
             notify: Arc::new(notify),
             stop: AtomicBool::new(false),
             parting: AtomicBool::new(false),
@@ -2332,7 +2367,9 @@ impl RemoteActor {
                     }
                     let resolves_retirement = actor.retirement_unconfirmed();
                     let old = actor.state();
-                    let after = if resolves_retirement {
+                    let after = if resolves_retirement
+                        || actor.0.pending_initial_reports.load(Ordering::Acquire)
+                    {
                         0
                     } else {
                         old.waiting_state_cursor()
@@ -2694,6 +2731,9 @@ impl RemoteActor {
                 });
             }
             *state = Arc::new(resident);
+            self.0
+                .pending_initial_reports
+                .store(false, Ordering::Release);
             updates
         };
         for update in updates {
@@ -2738,6 +2778,7 @@ impl RemoteActor {
         self.0.wake.notify();
         self.notify_input_settled();
         self.abandon_replies();
+        let mut updates = Vec::new();
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let settled = state.completed_without_work();
         if let Some(mut resident) = resident {
@@ -2754,6 +2795,34 @@ impl RemoteActor {
                 resident.active_model = state.active_model.clone();
                 resident.active_model_revision = state.active_model_revision;
             }
+            updates.extend(
+                resident
+                    .account_reports
+                    .iter()
+                    .filter(|report| !state.account_reports.contains(report))
+                    .cloned(),
+            );
+            resident.side_answers = resident
+                .side_answers
+                .into_iter()
+                .map(chat::SideAnswer::bounded)
+                .collect();
+            updates.extend(
+                resident
+                    .side_answers
+                    .iter()
+                    .filter(|answer| {
+                        !state
+                            .side_answers
+                            .iter()
+                            .any(|previous| previous.id == answer.id)
+                    })
+                    .cloned()
+                    .map(Update::SideAnswer),
+            );
+            self.0
+                .pending_initial_reports
+                .store(false, Ordering::Release);
             *state = Arc::new(resident);
         }
         let closed = Arc::make_mut(&mut state);
@@ -2768,6 +2837,9 @@ impl RemoteActor {
         closed.provider_parked |= snapshot_parked;
         let parked = closed.provider_parked;
         drop(state);
+        for update in updates {
+            (self.0.notify)(update);
+        }
         if !settled {
             (self.0.notify)(Update::RetainedOutcomes);
         }

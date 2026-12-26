@@ -852,7 +852,16 @@ fn serve_connection_inner<R: Into<Answer>>(
                 ..
             }
         );
-        let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
+        let hold = match &request {
+            ClientRequest::Attach { .. } => Some(delivery.replay_hold()),
+            ClientRequest::ChatAttach { .. }
+            | ClientRequest::ChatStart { .. }
+            | ClientRequest::ChatStartInPane { .. }
+            | ClientRequest::ChatStartSelected { .. }
+            | ClientRequest::ChatResumeDirect { .. }
+            | ClientRequest::ChatRecoverAccount { .. } => Some(delivery.chat_attach_hold()),
+            _ => None,
+        };
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // Retrying shutdown can also let the worker finish before the stop reply.

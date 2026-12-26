@@ -1424,6 +1424,37 @@ pub(super) fn active_model(host: &SharedHost, chat_id: TerminalId) -> Option<Ser
     })
 }
 
+/// Account usage reports and pending side answers a retained helper already
+/// published, replayed after `ChatAttached` so pre-attach adoption cannot lose
+/// them before a subscriber connects.
+pub(super) fn retained_attachment_reports(
+    host: &SharedHost,
+    chat_id: TerminalId,
+) -> Vec<ServerMessage> {
+    let Some(stream) = host.chat_presentation().stream(chat_id) else {
+        return Vec::new();
+    };
+    let handle = stream.lock().handle.clone();
+    let mut messages = Vec::new();
+    for report in handle.retained_account_reports() {
+        if let Update::AccountUsage {
+            report,
+            observed_at,
+        } = report
+        {
+            messages.push(ServerMessage::ChatAccountUsage {
+                chat_id,
+                report,
+                observed_at,
+            });
+        }
+    }
+    for answer in handle.retained_side_answers() {
+        messages.push(ServerMessage::ChatSideAnswer { chat_id, answer });
+    }
+    messages
+}
+
 fn current_session_snapshot(
     host: &SharedHost,
     session: Session,

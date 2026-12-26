@@ -179,8 +179,8 @@ impl Server {
                 connected: Box::new(move || context_watcher.connected()),
             },
         )?;
-        #[cfg(target_os = "macos")]
         let cleanup = actor.clone();
+        let mut created_socket = None;
         let registered: Result<Self, String> = (|| {
             let provider = actor
                 .provider_process()
@@ -190,8 +190,10 @@ impl Server {
                 .map_err(|error| error.to_string())?;
             let socket = registry::socket(&directory_path, startup.source.id);
             let listener = registry::bind(&socket).map_err(|error| error.to_string())?;
+            created_socket = Some((socket.clone(), None));
             let metadata = std::fs::symlink_metadata(&socket).map_err(|error| error.to_string())?;
             let socket_identity = (metadata.dev(), metadata.ino());
+            created_socket = Some((socket.clone(), Some(socket_identity)));
             listener
                 .set_nonblocking(true)
                 .map_err(|error| error.to_string())?;
@@ -274,13 +276,24 @@ impl Server {
                 detached: DetachedWork::Stop,
             })
         })();
-        #[cfg(target_os = "macos")]
         if registered.is_err() {
-            // The actor's execution context can keep it alive after this
-            // handle drops. Join its owning worker before any helper sweep.
+            // The actor's worker and ChildGuard can keep running after this
+            // handle drops. Join its owning worker before any helper orphan
+            // sweep on both Linux and macOS, and unlink any bound socket.
             cleanup.decide_detached_work(DetachedWork::Stop);
             let _ = cleanup.close();
+            #[cfg(target_os = "macos")]
             let _ = cleanup.stop_observed_detached();
+            if let Some((socket, socket_identity)) = created_socket {
+                let matches = match socket_identity {
+                    Some(expected) => std::fs::symlink_metadata(&socket)
+                        .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == expected),
+                    None => true,
+                };
+                if matches {
+                    let _ = std::fs::remove_file(&socket);
+                }
+            }
         }
         registered
     }
@@ -375,8 +388,18 @@ impl Server {
     pub(super) fn resident(&self) -> Result<Resident, String> {
         self.resident_after_copy(|| {})
     }
+    pub(super) fn resident_for_state(&self) -> Result<Resident, String> {
+        self.resident_inner(true, || {})
+    }
     pub(super) fn resident_after_copy(
         &self,
+        after_copy: impl FnOnce(),
+    ) -> Result<Resident, String> {
+        self.resident_inner(false, after_copy)
+    }
+    fn resident_inner(
+        &self,
+        mark_reported: bool,
         after_copy: impl FnOnce(),
     ) -> Result<Resident, String> {
         // Sample before copying any metadata. A concurrent actor publication
@@ -462,7 +485,7 @@ impl Server {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let side_answers = pending_side_answers(&self.side_answers);
+        let side_answers = pending_side_answers(&self.side_answers, mark_reported);
         // Metadata can become a public descriptor through ChatList without
         // hydrating a snapshot. Retain the exact sampled IDs before sending
         // them, even if the reducer concurrently advances to another thread.
@@ -912,7 +935,7 @@ impl Server {
                 if after == self.revision() {
                     Ok(Value::Null)
                 } else {
-                    value!(Some(self.resident()?))
+                    value!(Some(self.resident_for_state()?))
                 }
             }
             "outbox_unacked" => {
@@ -1764,150 +1787,181 @@ impl Server {
         }
     }
 
+    pub(super) fn remove_discovery(&self) -> Result<(), String> {
+        if std::fs::symlink_metadata(&self.socket)
+            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.socket_identity)
+        {
+            match std::fs::remove_file(&self.socket) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        self.identity
+            .record
+            .remove_record(&registry::directory(Kind::Native)?)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn cleanup_after_failure(&mut self) {
+        self.reads = None;
+        if self.detached == DetachedWork::Stop {
+            self.actor.decide_detached_work(DetachedWork::Stop);
+            let _ = self.actor.close();
+            #[cfg(target_os = "macos")]
+            let _ = self.actor.stop_observed_detached();
+        }
+        if !self.installed || self.retirement_published {
+            let _ = self.remove_discovery();
+        }
+    }
+
     /// `children` wakes the loop to reap exited orphans; see [`OrphanSweep`].
     pub(super) fn serve(
         &mut self,
         startup: UnixStream,
         children: Option<ChildEvents>,
     ) -> Result<(), String> {
-        let reads = Arc::new(reads::Reads::new(self, &startup)?);
-        send(
-            &startup,
-            &Ok::<_, String>(self.attached()?),
-            Duration::from_secs(30),
-        )?;
-        self.listener
-            .set_nonblocking(true)
-            .map_err(|error| error.to_string())?;
-        let connections = connections::Connections::new()?;
-        let listening = connections.listen(&self.listener, reads.clone())?;
-        self.reads = Some(reads.clone());
-        let mut orphans = OrphanSweep::new(children);
-        let mut child_exited = false;
-        'serve: loop {
-            orphans.run_if_due(std::mem::take(&mut child_exited));
-            self.finish_inputs();
-            reads.announce_when_readable(&self.actor);
-            if !self.installed && disconnected(&startup)? {
-                self.actor.close()?;
-                self.reap_provider_orphans()?;
-                break;
-            }
-            let mut events = vec![libc::pollfd {
-                fd: connections.wakeup(),
-                events: libc::POLLIN,
-                revents: 0,
-            }];
-            if !self.installed {
-                // XNU only registers the read filter when a read or hangup
-                // event is requested; Linux ignores POLLHUP in `events` and
-                // always reports hangup in `revents`.
-                events.push(libc::pollfd {
-                    fd: startup.as_raw_fd(),
-                    events: libc::POLLHUP,
-                    revents: 0,
-                });
-            }
-            let exits = orphans.wakeup().map(|fd| {
-                events.push(libc::pollfd {
-                    fd,
+        let served = (|| -> Result<(), String> {
+            let reads = Arc::new(reads::Reads::new(self, &startup)?);
+            send(
+                &startup,
+                &Ok::<_, String>(self.attached()?),
+                Duration::from_secs(30),
+            )?;
+            self.listener
+                .set_nonblocking(true)
+                .map_err(|error| error.to_string())?;
+            let connections = connections::Connections::new()?;
+            let listening = connections.listen(&self.listener, reads.clone())?;
+            self.reads = Some(reads.clone());
+            let mut orphans = OrphanSweep::new(children);
+            let mut child_exited = false;
+            'serve: loop {
+                orphans.run_if_due(std::mem::take(&mut child_exited));
+                self.finish_inputs();
+                reads.announce_when_readable(&self.actor);
+                if !self.installed && disconnected(&startup)? {
+                    self.actor.close()?;
+                    self.reap_provider_orphans()?;
+                    break;
+                }
+                let mut events = vec![libc::pollfd {
+                    fd: connections.wakeup(),
                     events: libc::POLLIN,
                     revents: 0,
+                }];
+                if !self.installed {
+                    // XNU only registers the read filter when a read or hangup
+                    // event is requested; Linux ignores POLLHUP in `events` and
+                    // always reports hangup in `revents`.
+                    events.push(libc::pollfd {
+                        fd: startup.as_raw_fd(),
+                        events: libc::POLLHUP,
+                        revents: 0,
+                    });
+                }
+                let exits = orphans.wakeup().map(|fd| {
+                    events.push(libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                    events.len() - 1
                 });
-                events.len() - 1
-            });
-            // Input completion and the Store becoming available have no
-            // wakeup of their own. Poll only when a caller needs either.
-            let mut wait = orphans.until_due();
-            if !self.pending.is_empty() || reads.needs_refresh() {
-                wait = Some(wait.map_or(INPUT_COMPLETION_POLL, |wait| {
-                    wait.min(INPUT_COMPLETION_POLL)
-                }));
-            }
-            let millis = wait.map_or(-1, |wait| {
-                wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32
-            });
-            // SAFETY: `events` stays live and initialized for this finite poll.
-            if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, millis) } < 0
-            {
-                let error = std::io::Error::last_os_error();
-                if error.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+                // Input completion and the Store becoming available have no
+                // wakeup of their own. Poll only when a caller needs either.
+                let mut wait = orphans.until_due();
+                if !self.pending.is_empty() || reads.needs_refresh() {
+                    wait = Some(wait.map_or(INPUT_COMPLETION_POLL, |wait| {
+                        wait.min(INPUT_COMPLETION_POLL)
+                    }));
                 }
-                return Err(error.to_string());
-            }
-            child_exited = exits.is_some_and(|index| events[index].revents != 0);
-            listening.check()?;
-            while let Some(call) = connections.next() {
-                let _timing = call.timing();
-                // As before each accept: a hung-up uninstalled helper serves
-                // nothing more, so a queued `install` cannot outlive it.
-                if !self.installed && disconnected(&startup)? {
-                    continue 'serve;
+                let millis = wait.map_or(-1, |wait| {
+                    wait.as_millis().saturating_add(1).min(i32::MAX as u128) as i32
+                });
+                // SAFETY: `events` stays live and initialized for this finite poll.
+                if unsafe { libc::poll(events.as_mut_ptr(), events.len() as libc::nfds_t, millis) }
+                    < 0
+                {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.to_string());
                 }
-                self.finish_inputs();
-                if call.method() == "pinned_directory" {
+                child_exited = exits.is_some_and(|index| events[index].revents != 0);
+                listening.check()?;
+                while let Some(call) = connections.next() {
+                    let _timing = call.timing();
+                    // As before each accept: a hung-up uninstalled helper serves
+                    // nothing more, so a queued `install` cannot outlive it.
+                    if !self.installed && disconnected(&startup)? {
+                        continue 'serve;
+                    }
+                    self.finish_inputs();
+                    if call.method() == "pinned_directory" {
+                        let (request, reply) = call.into_parts();
+                        reply.send(connections::Answer::Directory(
+                            self.pinned_launch_directory(&request),
+                        ));
+                        orphans.run();
+                        continue;
+                    }
                     let (request, reply) = call.into_parts();
-                    reply.send(connections::Answer::Directory(
-                        self.pinned_launch_directory(&request),
-                    ));
+                    let close = request.method == "retire";
+                    if request.method == "presentation_binary" {
+                        let response = self.binary_presentation(request).map(Box::new);
+                        reply.send(connections::Answer::Binary(response));
+                        orphans.run();
+                        continue;
+                    }
+                    if request.method == "own_window_binary" {
+                        let response = self.binary_own_window(request).map(Box::new);
+                        reply.send(connections::Answer::OwnWindow(response));
+                        orphans.run();
+                        continue;
+                    }
+                    if request.method == "watch" {
+                        let watch = self.invoke(request).and_then(|_| self.watcher.subscribe());
+                        reply.send(connections::Answer::Watch(watch));
+                        orphans.run();
+                        continue;
+                    }
+                    let revision = self.revision();
+                    let response = self.invoke(request);
+                    if self.revision() != revision {
+                        self.watcher.notify();
+                    }
+                    // Only an explicit retirement after durable semantic ACK exits
+                    // the helper; a lost provider-close reply retains its journal.
+                    let finished = close && response.is_ok();
+                    if finished {
+                        reads.stop();
+                        // Remove the socket and discovery record immediately
+                        // after publishing `.retired` and before waiting on
+                        // reply delivery so a helper killed during teardown
+                        // cannot leave stale discovery behind.
+                        let _ = self.remove_discovery();
+                    }
+                    let delivery = reply.send(connections::Answer::Value(response));
+                    if finished {
+                        delivery.wait();
+                        break 'serve;
+                    }
                     orphans.run();
-                    continue;
                 }
-                let (request, reply) = call.into_parts();
-                let close = request.method == "retire";
-                if request.method == "presentation_binary" {
-                    let response = self.binary_presentation(request).map(Box::new);
-                    reply.send(connections::Answer::Binary(response));
-                    orphans.run();
-                    continue;
-                }
-                if request.method == "own_window_binary" {
-                    let response = self.binary_own_window(request).map(Box::new);
-                    reply.send(connections::Answer::OwnWindow(response));
-                    orphans.run();
-                    continue;
-                }
-                if request.method == "watch" {
-                    let watch = self.invoke(request).and_then(|_| self.watcher.subscribe());
-                    reply.send(connections::Answer::Watch(watch));
-                    orphans.run();
-                    continue;
-                }
-                let revision = self.revision();
-                let response = self.invoke(request);
-                if self.revision() != revision {
-                    self.watcher.notify();
-                }
-                // Only an explicit retirement after durable semantic ACK exits
-                // the helper; a lost provider-close reply retains its journal.
-                let finished = close && response.is_ok();
-                if finished {
-                    reads.stop();
-                }
-                let delivery = reply.send(connections::Answer::Value(response));
-                if finished {
-                    // The client hears that retirement succeeded before the
-                    // helper removes its socket and record.
-                    delivery.wait();
-                    break 'serve;
-                }
-                orphans.run();
+                // A queued call can share the wake for an acceptor failure.
+                listening.check()?;
             }
-            // A queued call can share the wake for an acceptor failure.
-            listening.check()?;
+            drop(listening);
+            self.reads = None;
+            Ok(())
+        })();
+        if let Err(error) = served {
+            self.cleanup_after_failure();
+            return Err(error);
         }
-        drop(listening);
-        self.reads = None;
-        if std::fs::symlink_metadata(&self.socket)
-            .is_ok_and(|metadata| (metadata.dev(), metadata.ino()) == self.socket_identity)
-        {
-            std::fs::remove_file(&self.socket).map_err(|error| error.to_string())?;
-        }
-        self.identity
-            .record
-            .remove_record(&registry::directory(Kind::Native)?)
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        self.remove_discovery()
     }
 }

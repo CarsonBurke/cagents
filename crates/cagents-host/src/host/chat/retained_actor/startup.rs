@@ -813,7 +813,7 @@ pub(super) fn installed_source_for_exit(
             // A still-private helper can leave on EOF while we inspect it.
             return Ok(None);
         }
-        Err(error) => match Handle::inspect_retained_retirement(&identity.record, proof)? {
+        Err(error) => match inspect_or_retire_dead_discovery(&identity.record, proof)? {
             RetirementInspection::Verified(retired) if &retired.receipt().identity == identity => (
                 retired.receipt().source.clone(),
                 retired.receipt().previous_sources.clone(),

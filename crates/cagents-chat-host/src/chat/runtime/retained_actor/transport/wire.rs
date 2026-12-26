@@ -585,16 +585,13 @@ pub(crate) fn run_helper_if_requested() -> Option<Result<std::process::ExitCode,
                 crate::daemon::process_scope::enroll_hosted_holder,
                 || launch_attempted = true,
             )?;
-            let served = control
-                .try_clone()
-                .map_err(|error| error.to_string())
-                .and_then(|startup| server.serve(startup, children));
-            #[cfg(target_os = "macos")]
-            if served.is_err() && server.detached == DetachedWork::Stop {
-                server.actor.decide_detached_work(DetachedWork::Stop);
-                let _ = server.actor.close();
-                let _ = server.actor.stop_observed_detached();
-            }
+            let served = match control.try_clone() {
+                Ok(startup) => server.serve(startup, children),
+                Err(error) => {
+                    server.cleanup_after_failure();
+                    Err(error.to_string())
+                }
+            };
             detached = server.detached;
             cleanup_proved = server.actor.detached_cleanup_proved();
             if server.installed || server.retirement_published {
@@ -654,14 +651,31 @@ pub(super) fn remember_side_answer(answers: &Mutex<SideAnswers>, answer: chat::S
 }
 
 /// The answers a poll reports, after forgetting those it has had long enough.
-pub(super) fn pending_side_answers(answers: &Mutex<SideAnswers>) -> Vec<chat::SideAnswer> {
+/// Only a `"state"` delivery passes `mark_reported = true`, so read-only
+/// inspection, attachment handshakes, and close publications never start the
+/// eviction clock before a state poll consumes them.
+pub(super) fn pending_side_answers(
+    answers: &Mutex<SideAnswers>,
+    mark_reported: bool,
+) -> Vec<chat::SideAnswer> {
+    pending_side_answers_at(answers, mark_reported, Instant::now())
+}
+
+pub(super) fn pending_side_answers_at(
+    answers: &Mutex<SideAnswers>,
+    mark_reported: bool,
+    now: Instant,
+) -> Vec<chat::SideAnswer> {
     let mut answers = answers.lock().unwrap_or_else(|p| p.into_inner());
-    answers.retain(|(reported, _)| reported.is_none_or(|at| at.elapsed() < SIDE_ANSWER_KEPT_FOR));
-    let now = Instant::now();
+    answers.retain(|(reported, _)| {
+        reported.is_none_or(|at| now.saturating_duration_since(at) < SIDE_ANSWER_KEPT_FOR)
+    });
     answers
         .iter_mut()
         .map(|(reported, answer)| {
-            reported.get_or_insert(now);
+            if mark_reported {
+                reported.get_or_insert(now);
+            }
             answer.clone()
         })
         .collect()

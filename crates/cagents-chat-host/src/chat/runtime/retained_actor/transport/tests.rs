@@ -6329,3 +6329,656 @@ fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() 
         Some(crate::notifications::Kind::Failed)
     );
 }
+
+#[test]
+fn exited_recovery_queue_respects_explicit_none_and_unconfirmed_receipt() {
+    const CHILD: &str = "CAGENTS_EXITED_QUEUE_NONE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("HOME", root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut child = ChildCommand::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_root = Process::read(child.id() as i32).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket = root.path().join("queue.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let mut actor = RemoteActor::fixture_at(socket);
+    let (identity, proof, source) = {
+        let remote = Arc::get_mut(&mut actor.0).unwrap();
+        remote.identity.record.root = dead_root;
+        remote.source.id = remote.identity.record.terminal;
+        remote.source.proof = Some(remote.proof.clone());
+        remote.source.native_continuity =
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+        Arc::make_mut(remote.state.get_mut().unwrap()).completed = true;
+        (
+            remote.identity.clone(),
+            remote.proof.clone(),
+            remote.source.clone(),
+        )
+    };
+    crate::secure_file::prepare_private_directory(&registry::directory(Kind::Native).unwrap())
+        .unwrap();
+    let queued = chat::QueuedMessage {
+        editable: true,
+        ..chat::QueuedMessage::new("held".into(), "queued follow-up".into())
+    };
+    let snapshot = Snapshot {
+        exited: true,
+        queued_messages: vec![queued.clone()],
+        ..Default::default()
+    };
+    final_snapshot::save(
+        true,
+        &identity,
+        &proof,
+        &source,
+        &[],
+        None,
+        Err("fixture"),
+        None,
+        &snapshot,
+        None,
+        None,
+        true,
+        None,
+        None,
+        #[cfg(target_os = "macos")]
+        true,
+    )
+    .unwrap();
+
+    // Explicit `Ok(None)` from a live helper must return `None` without
+    // falling back to the on-disk final receipt.
+    let peer = thread::spawn(move || {
+        let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+        let request: Invocation = receive(&stream, TIMEOUT).unwrap();
+        assert_eq!(request.method, "exit_recovery_queue");
+        send(&stream, &Ok::<Option<[u8; 32]>, String>(None), TIMEOUT).unwrap();
+    });
+    assert_eq!(
+        actor.exited_recovery_queue(),
+        None,
+        "explicit Ok(None) must not fall back to final_snapshot"
+    );
+    peer.join().unwrap();
+
+    // Once the helper is unreachable (RPC Err), fallback must still refuse an
+    // unconfirmed optimistic queue in `.final`.
+    final_snapshot::save(
+        true,
+        &identity,
+        &proof,
+        &source,
+        &[],
+        None,
+        Err("fixture"),
+        None,
+        &snapshot,
+        None,
+        None,
+        false,
+        None,
+        None,
+        #[cfg(target_os = "macos")]
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        actor.exited_recovery_queue(),
+        None,
+        "RPC error fallback must not recover an unconfirmed snapshot queue"
+    );
+
+    // When the helper did attest `queue_confirmed = true`, RPC error fallback
+    // recovers the exact queued messages.
+    final_snapshot::save(
+        true,
+        &identity,
+        &proof,
+        &source,
+        &[],
+        None,
+        Err("fixture"),
+        None,
+        &snapshot,
+        None,
+        None,
+        true,
+        None,
+        None,
+        #[cfg(target_os = "macos")]
+        true,
+    )
+    .unwrap();
+    assert_eq!(actor.exited_recovery_queue(), Some(vec![queued]));
+}
+
+#[test]
+fn side_answer_eviction_starts_only_on_state_delivery_not_inspect_attach_or_close() {
+    const CHILD: &str = "CAGENTS_SIDE_ANSWER_CLOCK_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("HOME", root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut fixture = resident_fixture();
+    crate::secure_file::prepare_private_directory(&registry::directory(Kind::Native).unwrap())
+        .unwrap();
+    let answer = chat::SideAnswer::answered("side-1", "concise answer");
+    remember_side_answer(&fixture.server.side_answers, answer.clone());
+
+    let inspected: ActorInspection = serde_json::from_value(
+        fixture
+            .server
+            .invoke(Invocation {
+                proof: fixture.server.proof.clone(),
+                epoch: None,
+                method: "inspect".into(),
+                args: Value::Null,
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inspected.state.side_answers, vec![answer.clone()]);
+    assert!(
+        fixture.server.side_answers.lock().unwrap()[0].0.is_none(),
+        "inspect must not start the side-answer eviction clock"
+    );
+
+    let attached = fixture.server.attached().unwrap();
+    assert_eq!(attached.resident.side_answers, vec![answer.clone()]);
+    assert!(
+        fixture.server.side_answers.lock().unwrap()[0].0.is_none(),
+        "attach must not start the side-answer eviction clock"
+    );
+
+    assert_eq!(
+        fixture.server.resident().unwrap().side_answers,
+        vec![answer.clone()]
+    );
+    assert!(
+        fixture.server.side_answers.lock().unwrap()[0].0.is_none(),
+        "read-only resident snapshot must not start the side-answer eviction clock"
+    );
+
+    fixture.server.actor.close().unwrap();
+    let closed = fixture.server.publish_close().unwrap();
+    assert_eq!(closed.resident.side_answers, vec![answer.clone()]);
+    assert!(
+        fixture.server.side_answers.lock().unwrap()[0].0.is_none(),
+        "publish_close must not start the side-answer eviction clock"
+    );
+
+    let delivered: Option<Resident> = serde_json::from_value(
+        fixture
+            .server
+            .invoke(Invocation {
+                proof: fixture.server.proof.clone(),
+                epoch: Some(fixture.server.epoch),
+                method: "state".into(),
+                args: json!([0]),
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(delivered.unwrap().side_answers, vec![answer.clone()]);
+    let first_reported = fixture.server.side_answers.lock().unwrap()[0]
+        .0
+        .expect("state delivery must start the side-answer eviction clock");
+
+    assert_eq!(
+        pending_side_answers_at(
+            &fixture.server.side_answers,
+            true,
+            first_reported + (SIDE_ANSWER_KEPT_FOR - Duration::from_secs(1)),
+        ),
+        vec![answer]
+    );
+    assert_eq!(
+        fixture.server.side_answers.lock().unwrap()[0].0,
+        Some(first_reported),
+        "subsequent state polls must not extend the side-answer eviction clock"
+    );
+
+    assert!(
+        pending_side_answers_at(
+            &fixture.server.side_answers,
+            true,
+            first_reported + SIDE_ANSWER_KEPT_FOR + Duration::from_secs(1),
+        )
+        .is_empty()
+    );
+    assert!(fixture.server.side_answers.lock().unwrap().is_empty());
+
+    let after_expiry: Option<Resident> = serde_json::from_value(
+        fixture
+            .server
+            .invoke(Invocation {
+                proof: fixture.server.proof.clone(),
+                epoch: Some(fixture.server.epoch),
+                method: "state".into(),
+                args: json!([0]),
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(after_expiry.unwrap().side_answers.is_empty());
+}
+
+#[test]
+fn adopted_actor_delivers_pre_attach_account_usage_and_side_answers_once() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let socket = root.path().join("pre-attach-reports.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let fixture = RemoteActor::fixture();
+    let usage = Update::AccountUsage {
+        report: crate::account::LiveReport::Claude(crate::account::claude::LiveUpdate {
+            windows: Vec::new(),
+            status: None,
+        }),
+        observed_at: 456,
+    };
+    let first_answer = chat::SideAnswer::answered("side-pre", "before attach");
+    let second_answer = chat::SideAnswer::answered("side-post", "after attach");
+
+    let mut initial = fixture.state().as_ref().clone();
+    initial.changed = 5;
+    initial.account_reports = vec![usage.clone()];
+    initial.side_answers = vec![first_answer.clone()];
+
+    let first_state = initial.clone();
+    let mut second_state = initial.clone();
+    second_state.changed = 6;
+    second_state.side_answers.push(second_answer.clone());
+
+    let (settled, wait_settled) = crossbeam_channel::bounded(1);
+    let (stop, stopped) = crossbeam_channel::bounded(1);
+    let peer = thread::spawn(move || {
+        let (watch, _) = crate::descriptor::accept(&listener).unwrap();
+        let request: Invocation = receive(&watch, TIMEOUT).unwrap();
+        assert_eq!(request.method, "watch");
+        send(&watch, &Err::<Value, _>(UNKNOWN_METHOD.to_owned()), TIMEOUT).unwrap();
+
+        // First poll must pass `after = 0` to deliver pre-attach reports even
+        // when `changed` has not advanced since `Attached`.
+        let (poll, _) = crate::descriptor::accept(&listener).unwrap();
+        let request: Invocation = receive(&poll, TIMEOUT).unwrap();
+        assert_eq!(request.method, "state");
+        assert_eq!(request.args, json!([0]));
+        send(
+            &poll,
+            &Ok::<Value, String>(serde_json::to_value(Some(first_state)).unwrap()),
+            TIMEOUT,
+        )
+        .unwrap();
+
+        // Second poll resumes the normal `changed` cursor (`5`) and carries
+        // the already-delivered reports plus one new side answer.
+        let (poll, _) = crate::descriptor::accept(&listener).unwrap();
+        let request: Invocation = receive(&poll, TIMEOUT).unwrap();
+        assert_eq!(request.method, "state");
+        assert_eq!(request.args, json!([5]));
+        send(
+            &poll,
+            &Ok::<Value, String>(serde_json::to_value(Some(second_state)).unwrap()),
+            TIMEOUT,
+        )
+        .unwrap();
+
+        let (poll, _) = crate::descriptor::accept(&listener).unwrap();
+        let request: Invocation = receive(&poll, TIMEOUT).unwrap();
+        assert_eq!(request.method, "state");
+        assert_eq!(request.args, json!([6]));
+        send(&poll, &Ok::<Value, String>(Value::Null), TIMEOUT).unwrap();
+        settled.send(()).unwrap();
+        let _ = stopped.recv_timeout(TIMEOUT);
+    });
+
+    let (published, publications) = crossbeam_channel::unbounded();
+    let actor = RemoteActor::from_attached_at(
+        Attached {
+            protocol: PROTOCOL,
+            close_only: false,
+            identity: fixture.identity(),
+            epoch: uuid::Uuid::new_v4(),
+            resident: initial,
+            source: fixture.0.source.clone(),
+            launch_account_scope: Err("fixture".into()),
+            execution_environment: Default::default(),
+            recovery_environment: BTreeMap::new(),
+        },
+        fixture.0.proof.clone(),
+        None,
+        socket,
+        move |update| {
+            let _ = published.send(update);
+        },
+    )
+    .unwrap();
+
+    wait_settled.recv_timeout(TIMEOUT).unwrap();
+    actor.0.stop.store(true, Ordering::Release);
+    let _ = stop.send(());
+    peer.join().unwrap();
+
+    let updates: Vec<_> = publications.try_iter().collect();
+    assert_eq!(
+        updates.iter().filter(|update| **update == usage).count(),
+        1,
+        "pre-attach AccountUsage must be delivered exactly once: {updates:?}"
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| **update == Update::SideAnswer(first_answer.clone()))
+            .count(),
+        1,
+        "pre-attach SideAnswer must be delivered exactly once: {updates:?}"
+    );
+    assert_eq!(
+        updates
+            .iter()
+            .filter(|update| **update == Update::SideAnswer(second_answer.clone()))
+            .count(),
+        1,
+        "post-attach SideAnswer must be delivered exactly once: {updates:?}"
+    );
+    assert_eq!(actor.account_reports(), vec![usage]);
+    assert_eq!(actor.side_answers(), vec![first_answer, second_answer]);
+}
+
+#[test]
+fn early_serve_and_start_failures_close_actor_and_remove_discovery() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    const CHILD: &str = "CAGENTS_EARLY_SERVE_FAILURE_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("HOME", root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    crate::daemon::adopted_orphans::become_sweeper();
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let cwd = root.path().join("cwd");
+    let home = root.path().join("claude");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let mut proof = fixture_source().proof.unwrap();
+    proof.boot_id = crate::daemon::read_boot_id().unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+
+    let make_startup = |terminal: crate::model::TerminalId| {
+        let mut source = fixture_source();
+        source.id = terminal;
+        source.proof = Some(proof.clone());
+        source.launch.recipe.working_directory = cwd.clone();
+        source.launch.recipe.environment = BTreeMap::from([
+            ("HOME".into(), root.path().to_string_lossy().into_owned()),
+            (
+                "CLAUDE_CONFIG_DIR".into(),
+                home.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let (_, adapter) = chat::protocol::create(&source.launch).unwrap();
+        let prepared = adapter
+            .provider_metadata()
+            .prepared_claude_identity()
+            .unwrap();
+        Startup {
+            protocol: PROTOCOL,
+            source: source.clone(),
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "while IFS= read -r _; do :; done".into()],
+            prepared_identity: Some(prepared),
+            launch: None,
+            acp: None,
+            environment: source.launch.recipe.environment.clone(),
+            working_directory: cwd.clone(),
+            directory_fd: None,
+            directory_identity: None,
+            mailbox_recognition: None,
+            mailbox_batches: 0,
+            provider_directory_observed: false,
+            recovery_environment: BTreeMap::new(),
+            opening: Vec::new(),
+        }
+    };
+
+    // 1. Failing in `serve()` before/at sending `Attached` must close the
+    //    provider, unlink the socket, and remove `{terminal}.json`.
+    let (control, parent) = UnixStream::pair().unwrap();
+    let mut server = Server::start(
+        make_startup(crate::model::TerminalId::new()),
+        &control,
+        || Ok(()),
+        || {},
+    )
+    .unwrap();
+    let directory = registry::directory(Kind::Native).unwrap();
+    let socket = server.socket.clone();
+    let record = server.identity.record.clone();
+    let record_path = directory.join(format!("{}.json", record.terminal));
+    assert!(record.root.is_current());
+    assert!(socket.exists() && record_path.exists());
+
+    drop(parent);
+    let _error = server
+        .serve(control, None)
+        .expect_err("closing the startup peer must fail serve before Attached");
+    assert!(server.actor.is_completed());
+    assert!(
+        !record.root.is_current(),
+        "early serve failure must close and reap the provider"
+    );
+    assert!(
+        !socket.exists() && !record_path.exists(),
+        "early serve failure must unlink the socket and remove discovery"
+    );
+
+    // 2. Failing in `Server::start()` after binding the socket (collision on
+    //    `{terminal}.json`) must close the provider and unlink the bound socket.
+    let colliding = crate::model::TerminalId::new();
+    let existing_record = directory.join(format!("{colliding}.json"));
+    std::fs::write(&existing_record, b"{}").unwrap();
+    let (control, _parent) = UnixStream::pair().unwrap();
+    assert!(
+        Server::start(make_startup(colliding), &control, || Ok(()), || {}).is_err(),
+        "existing discovery record must fail Server::start"
+    );
+    assert!(
+        !registry::socket(&directory, colliding).exists(),
+        "Server::start failure must unlink any socket it bound"
+    );
+    let _ = std::fs::remove_file(&existing_record);
+}
+
+#[test]
+fn retire_removes_socket_and_record_before_reply_delivery_finishes() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    const CHILD: &str = "CAGENTS_RETIRE_DISCOVERY_ORDER_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("HOME", root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    crate::daemon::adopted_orphans::become_sweeper();
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let cwd = root.path().join("cwd");
+    let home = root.path().join("claude");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&home).unwrap();
+    let mut source = fixture_source();
+    source.launch.recipe.working_directory = cwd.clone();
+    source.launch.recipe.environment = BTreeMap::from([
+        ("HOME".into(), root.path().to_string_lossy().into_owned()),
+        (
+            "CLAUDE_CONFIG_DIR".into(),
+            home.to_string_lossy().into_owned(),
+        ),
+    ]);
+    source.proof.as_mut().unwrap().boot_id = crate::daemon::read_boot_id().unwrap();
+    let proof = source.proof.clone().unwrap();
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+    let (_, adapter) = chat::protocol::create(&source.launch).unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
+    let startup = Startup {
+        protocol: PROTOCOL,
+        source: source.clone(),
+        program: "/bin/sh".into(),
+        arguments: vec![
+            "-c".into(),
+            r#"IFS= read -r frame || exit 0
+id=${frame#*\"request_id\":\"}
+id=${id%%\"*}
+printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"current_permission_mode":"default"}}}\n' "$id"
+while IFS= read -r _; do :; done
+"#
+            .into(),
+        ],
+        prepared_identity: Some(prepared),
+        launch: None,
+        acp: None,
+        environment: source.launch.recipe.environment.clone(),
+        working_directory: cwd,
+        directory_fd: None,
+        directory_identity: None,
+        mailbox_recognition: None,
+        mailbox_batches: 0,
+        provider_directory_observed: false,
+        recovery_environment: BTreeMap::new(),
+        opening: Vec::new(),
+    };
+
+    let (control, parent) = UnixStream::pair().unwrap();
+    let mut server = Server::start(startup, &control, || Ok(()), || {}).unwrap();
+    let directory = registry::directory(Kind::Native).unwrap();
+    let socket = server.socket.clone();
+    let record = server.identity.record.clone();
+    let record_path = directory.join(format!("{}.json", record.terminal));
+    let worker = thread::spawn(move || server.serve(control, None));
+
+    let attached: Attached = receive::<Result<Attached, String>>(&parent, TIMEOUT)
+        .unwrap()
+        .unwrap();
+    let call = |method: &str, args: Value| -> Result<Value, String> {
+        let stream = UnixStream::connect(&socket).unwrap();
+        send(
+            &stream,
+            &Invocation {
+                proof: proof.clone(),
+                epoch: Some(attached.epoch),
+                method: method.into(),
+                args,
+            },
+            TIMEOUT,
+        )
+        .unwrap();
+        receive(&stream, TIMEOUT).unwrap()
+    };
+
+    call("commit", Value::Null).unwrap();
+    call("close", Value::Null).unwrap();
+    let state: Option<Resident> =
+        serde_json::from_value(call("state", json!([0])).unwrap()).unwrap();
+    let state = state.unwrap();
+    if state.outbox_latest > state.outbox_ack {
+        call("ack_outbox", json!([state.outbox_latest])).unwrap();
+    }
+    assert!(socket.exists() && record_path.exists());
+
+    call("retire", Value::Null).unwrap();
+    // Discovery must already be removed by the time the client receives the
+    // `retire` reply, before `serve()` finishes teardown.
+    assert!(
+        !socket.exists() && !record_path.exists(),
+        "socket and discovery record must be removed before the retire reply arrives"
+    );
+    worker.join().unwrap().unwrap();
+}
