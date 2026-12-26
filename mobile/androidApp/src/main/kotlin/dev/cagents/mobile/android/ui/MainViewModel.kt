@@ -522,10 +522,16 @@ class MainViewModel(app: Application, private val on: ComputerLink) : AndroidVie
     suspend fun workFile(request: Call.ReadWorkFile) = controller.workFile(request)
     suspend fun workNext(item: String) = controller.workNext(item)
     suspend fun takeStep(step: Call) = controller.takeStep(step)
-    suspend fun stewarding(request: Call) = controller.stewarding(request)
+
+    private val stewards = mutableMapOf<String, WorkStewarding>()
+
+    /** How [item] stands in the steward queue, the same for every page that shows it: a change to that outlives the page it was asked on. */
+    internal fun steward(item: String) = stewards.getOrPut(item) {
+        WorkStewarding(item, viewModelScope, controller::stewarding, ::stewardFailure, ::tell)
+    }
 
     /** Why the steward queue wasn't changed, or may not have been. */
-    internal fun stewardFailure(e: Exception): String =
+    private fun stewardFailure(e: Exception): String =
         if (mayHaveBeenDone(e) && e is ConnectionLost) "The answer was lost, so the steward queue may have changed." else explain(e)
 
     /** Why a step with a branch wasn't taken, or may not have been, for the person. */

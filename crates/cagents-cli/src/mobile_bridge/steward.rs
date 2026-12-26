@@ -100,6 +100,11 @@ fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewardi
         };
     };
     let landing = steward::landing(entry, item, projects);
+    let mut notes = steward::notes(entry, landing);
+    if entry.state == State::Queued && entry.automation.is_none() {
+        // The phone has no automations to turn on.
+        notes.push(NOTHING_STARTS.into());
+    }
     api::Stewarding {
         state: Some(match entry.state {
             State::Queued => api::StewardState::Queued,
@@ -109,11 +114,16 @@ fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewardi
             State::Failed => api::StewardState::Failed,
         }),
         text: steward::line(queue, entry, landing),
-        notes: steward::notes(entry, landing),
+        notes,
         can_mark: ended(entry),
         can_remove: !entry.is_held(),
     }
 }
+
+/// What to do about work that no automation takes, for a person who sees only
+/// the phone.
+const NOTHING_STARTS: &str = "Nothing works on it until you turn on an automation on the \
+     computer that starts when the steward queue has items";
 
 /// Nothing works on `entry` or will, so that marking its item queues it again.
 fn ended(entry: &Entry) -> bool {
@@ -121,10 +131,9 @@ fn ended(entry: &Entry) -> bool {
 }
 
 fn too_old() -> api::Error {
-    unavailable(
-        "The cagents running in the background on the computer is too old to keep a steward \
-         queue. Restart it, then try again.",
-    )
+    unavailable(&cagents::device_service::older_service_on_phone(
+        "The cagents running in the background on the computer is too old to keep a steward queue.",
+    ))
 }
 
 #[cfg(test)]

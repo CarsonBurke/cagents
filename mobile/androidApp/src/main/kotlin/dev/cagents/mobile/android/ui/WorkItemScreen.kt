@@ -2,7 +2,6 @@ package dev.cagents.mobile.android.ui
 
 import androidx.compose.animation.animateContentSize
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -174,8 +173,8 @@ internal class WorkItemModel(private val vm: MainViewModel, id: String) : ViewMo
     /** Merging its pull request, which outlives this page. */
     val merge: PullRequestMerge = vm.merge(id)
 
-    /** How it stands in the computer's steward queue. */
-    internal val steward = WorkStewarding(id, viewModelScope, vm::stewarding, vm::stewardFailure, vm::tell)
+    /** How it stands in the computer's steward queue; a change to that outlives this page. */
+    val steward: WorkStewarding = vm.steward(id)
 
     /** Whether the person went elsewhere since the page last showed, which an ended app forgets. */
     var left = false
@@ -397,14 +396,11 @@ fun WorkItemScreen(
                     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
                         Column(if (takesStep) Modifier else Modifier.windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom)).padding(bottom = 8.dp)) {
                             if (messages || stewards) {
-                                Row(
-                                    Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp).padding(top = 8.dp),
-                                    Arrangement.spacedBy(8.dp),
-                                    Alignment.CenterVertically,
-                                ) {
-                                    MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start, Modifier.weight(1f)) { writingTo = it.id }
-                                    if (stewards) StewardButton(model.steward, enabled = link.live, if (messages) Modifier else Modifier.weight(1f))
-                                }
+                                MessageAndSteward(
+                                    message = if (!messages) null else ({ MessageBar(agentsOn, enabled = link.live, onAnswer = { onOpenSession(it.id) }, onStart = start, it) { writingTo = it.id } }),
+                                    steward = if (!stewards) null else ({ StewardButton(model.steward, enabled = link.live, it) }),
+                                    Modifier.clearOfSides().padding(horizontal = 16.dp).padding(top = 8.dp),
+                                )
                             }
                             if (takesStep) {
                                 StepBar(next, merges, mergeUnderWay = question?.doing == MergeQuestion.Doing.Merging, enabled = link.live && steps.taking == null, onMerge = model::openMerge) { model.open = it }

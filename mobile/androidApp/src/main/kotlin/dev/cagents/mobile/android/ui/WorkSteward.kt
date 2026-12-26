@@ -1,5 +1,7 @@
 package dev.cagents.mobile.android.ui
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.StewardState
@@ -100,6 +103,27 @@ internal class WorkStewarding(
 internal fun StewardButton(steward: WorkStewarding, enabled: Boolean, modifier: Modifier = Modifier) {
     FilledTonalButton(onClick = steward::mark, enabled = enabled && !steward.changing, modifier = modifier.heightIn(min = 48.dp)) {
         Text("Steward", maxLines = 1)
+    }
+}
+
+/** The width, at the usual text size, that the longest words of the message bar need beside the button. */
+private val BESIDE = 312.dp
+
+/** The [message] bar with the [steward] button beside it, or beneath it where the bar's words would be cut off. */
+@Composable
+internal fun MessageAndSteward(message: (@Composable (Modifier) -> Unit)?, steward: (@Composable (Modifier) -> Unit)?, modifier: Modifier = Modifier) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        if (message != null && steward != null && maxWidth >= BESIDE * LocalDensity.current.fontScale) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                message(Modifier.weight(1f))
+                steward(Modifier)
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                message?.invoke(Modifier.fillMaxWidth())
+                steward?.invoke(Modifier.fillMaxWidth())
+            }
+        }
     }
 }
 
