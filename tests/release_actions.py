@@ -284,6 +284,7 @@ class ReleaseWorkflow(unittest.TestCase):
         jq_match = re.search(r"decision=\$\(jq -r --arg self \"\$SELF_JOB\" --arg peer \"\$PEER_JOB\" --arg next \"\$NEXT_STEP\" '\n(.*?)\n            ' <<<", claim_step, re.S)
         self.assertIsNotNone(jq_match)
         jq_filter = jq_match.group(1)
+        self.assertEqual(workflow().count(jq_filter), workflow().count("- name: Claim Apple Silicon job\n"))
 
         def run_claim(jobs_payload, self_name="A", peer_name="B"):
             out = subprocess.check_output(
@@ -299,28 +300,41 @@ class ReleaseWorkflow(unittest.TestCase):
             {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": []},
             {"id": 101, "name": "B", "status": "queued", "started_at": None, "steps": []},
         ]).startswith("claim:"))
-        # 2. Simultaneous start in same second, future checkout step is queued -> lower id wins, higher yields.
-        simul = [
-            {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z",
-             "steps": [{"name": "Check out the release source", "status": "queued", "conclusion": None}]},
-            {"id": 101, "name": "B", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z",
-             "steps": [{"name": "Check out the release source", "status": "queued", "conclusion": None}]},
-        ]
-        self.assertTrue(run_claim(simul, "A", "B").startswith("claim:"))
-        self.assertTrue(run_claim(simul, "B", "A").startswith("yield:"))
+        # 2. Both got their machine in the same second and nobody has begun -> lower id wins, higher yields.
+        # GitHub lists the steps a job has yet to begin as pending; queued and none at all mean the same.
+        for ahead in ([{"name": "Check out the release source", "status": "pending", "conclusion": None}],
+                      [{"name": "Check out the release source", "status": "queued", "conclusion": None}], []):
+            simul = [
+                {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": ahead},
+                {"id": 101, "name": "B", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": ahead},
+            ]
+            with self.subTest(ahead=ahead):
+                self.assertTrue(run_claim(simul, "A", "B").startswith("claim:"))
+                self.assertTrue(run_claim(simul, "B", "A").startswith("yield:"))
+                # A second apart, the earlier one wins whatever the ids are.
+                simul[0]["started_at"] = "2026-12-26T00:00:02Z"
+                self.assertTrue(run_claim(simul, "A", "B").startswith("yield:"))
+                self.assertTrue(run_claim(simul, "B", "A").startswith("claim:"))
         # 3. Peer already yielded (completed/success, checkout skipped) -> self MUST still claim.
         self.assertTrue(run_claim([
             {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:01Z", "steps": []},
             {"id": 101, "name": "B", "status": "completed", "conclusion": "success", "started_at": "2026-12-26T00:00:02Z",
              "steps": [{"name": "Check out the release source", "status": "completed", "conclusion": "skipped"}]},
         ]).startswith("claim:"))
-        # 4. Peer already ran checkout and succeeded or failed -> self yields.
-        for conclusion in ("success", "failure"):
-            self.assertTrue(run_claim([
-                {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:05Z", "steps": []},
-                {"id": 101, "name": "B", "status": "completed", "conclusion": conclusion, "started_at": "2026-12-26T00:00:01Z",
-                 "steps": [{"name": "Check out the release source", "status": "completed", "conclusion": "success"}]},
-            ]).startswith("yield:"))
+        # 4. Peer is at work or done -> self yields, however late the peer started.
+        for state in ({"status": "in_progress", "conclusion": None}, {"status": "completed", "conclusion": "success"}):
+            for checkout in ({"status": "in_progress", "conclusion": None}, {"status": "completed", "conclusion": "success"}):
+                self.assertTrue(run_claim([
+                    {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:05Z", "steps": []},
+                    {"id": 101, "name": "B", **state, "started_at": "2026-12-26T00:00:09Z",
+                     "steps": [{"name": "Check out the release source", **checkout}]},
+                ]).startswith("yield:"))
+        # Peer failed at the work -> self, whose machine came later, tries it on its own.
+        self.assertTrue(run_claim([
+            {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:00:05Z", "steps": []},
+            {"id": 101, "name": "B", "status": "completed", "conclusion": "failure", "started_at": "2026-12-26T00:00:01Z",
+             "steps": [{"name": "Check out the release source", "status": "completed", "conclusion": "success"}]},
+        ]).startswith("claim:"))
         # 5. Peer cancelled for want of a runner (0 steps) -> self claims.
         self.assertTrue(run_claim([
             {"id": 100, "name": "A", "status": "in_progress", "started_at": "2026-12-26T00:15:05Z", "steps": []},

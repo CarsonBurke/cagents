@@ -760,8 +760,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -949,8 +949,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -1140,8 +1140,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -1331,8 +1331,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -1520,8 +1520,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -1739,8 +1739,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -1960,8 +1960,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -2181,8 +2181,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -2400,8 +2400,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -2542,8 +2542,8 @@ jobs:
               | ([$jobs[] | select(.name == $peer)][0]) as $p
               | if $p == null then
                   "claim:no-peer"
-                elif ($p.conclusion != "cancelled"
-                      and any(($p.steps // [])[]; .name == $next and .status != "queued" and .conclusion != "skipped")) then
+                elif (($p.conclusion == null or $p.conclusion == "success")
+                      and any(($p.steps // [])[]; .name == $next and (.status == "in_progress" or .conclusion == "success"))) then
                   "yield:peer-started-work"
                 elif ($p.status == "in_progress" and $s != null
                       and ($p.started_at // "") != "" and ($s.started_at // "") != ""
@@ -2650,7 +2650,7 @@ jobs:
               | if $m == null then "proceed"
                 elif any(($m.steps // [])[]; .name == "Keep the verified Apple Silicon assets" and .conclusion == "success") then "skip"
                 elif ($m.status == "in_progress"
-                      and any(($m.steps // [])[]; .name == "Check out the release source" and .status != "queued" and .conclusion != "skipped")) then "wait"
+                      and any(($m.steps // [])[]; .name == "Check out the release source" and (.status == "in_progress" or .conclusion == "success"))) then "wait"
                 else "proceed"
                 end
             ' <<< "$jobs_json") || state="proceed"
