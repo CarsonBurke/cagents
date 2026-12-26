@@ -321,12 +321,20 @@ impl Cagents {
         }
         let provider = account.account.provider;
         let selected = self.settings.usage_preview_rows.get(provider.executable());
+        let default_key = selected
+            .is_none()
+            .then(|| default_preview_row(provider, snapshot, self.account_ui.now_ms))
+            .flatten();
+        let is_included = |key: &str| match selected {
+            Some(_) => preview_row_included(selected, key),
+            None => default_key.as_deref() == Some(key),
+        };
         let mut chosen_labels: Vec<String> = windows
             .iter()
-            .filter(|window| preview_row_included(selected, &preview_window_key(provider, window)))
+            .filter(|window| is_included(&preview_window_key(provider, window)))
             .map(|window| account::summary_label(window).to_owned())
             .collect();
-        if snapshot.credits.is_some() && preview_row_included(selected, "credits") {
+        if snapshot.credits.is_some() && is_included("credits") {
             chosen_labels.push("Extra usage".to_owned());
         }
         let summary = match chosen_labels.as_slice() {
@@ -383,7 +391,7 @@ impl Cagents {
         ];
         for window in windows {
             let key = preview_window_key(provider, window);
-            let included = preview_row_included(selected, &key);
+            let included = is_included(&key);
             let label = account::display_window_label(window);
             items.push(self.preview_row_toggle(account, key, included, &label));
         }
@@ -391,7 +399,7 @@ impl Cagents {
             items.push(self.preview_row_toggle(
                 account,
                 "credits".into(),
-                preview_row_included(selected, "credits"),
+                is_included("credits"),
                 "Extra usage",
             ));
         }

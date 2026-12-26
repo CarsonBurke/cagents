@@ -2056,11 +2056,12 @@ impl Cagents {
                 if !known {
                     return Task::none();
                 }
+                let default_row = default_preview_row(provider, snapshot, self.account_ui.now_ms);
                 let rows = self
                     .settings
                     .usage_preview_rows
                     .entry(provider.executable().to_owned())
-                    .or_default();
+                    .or_insert_with(|| default_row.into_iter().collect());
                 rows.retain(|row| row != &key);
                 if included {
                     rows.push(key);
