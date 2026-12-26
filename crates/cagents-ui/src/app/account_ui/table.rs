@@ -201,7 +201,7 @@ impl Column {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Session => "Session",
+            Self::Session => "5-hour",
             Self::Weekly => "Week",
             Self::Model => "Model week",
             Self::Credits => "Extra usage",

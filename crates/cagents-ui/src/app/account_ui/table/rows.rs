@@ -695,12 +695,15 @@ pub(super) fn meter<'a>(
     .width(Length::Fill)
     .into();
     // What the pointer reads in the tooltip, a screen reader hears at once.
+    let display_label = account::display_window_label(window);
+    let claude_note =
+        account.and_then(|account| account::claude_session_note(account.account.provider, window));
     let reset = reset_line(window, now);
     let verdict = forecast.and_then(|forecast| forecast::verdict_words(forecast, now_seconds));
     let label = [
         Some(format!(
             "{}: {}",
-            title.unwrap_or(&window.label),
+            title.unwrap_or(display_label.as_ref()),
             figure.text
         )),
         running_low.then(|| "Running low".to_owned()),
@@ -720,12 +723,16 @@ pub(super) fn meter<'a>(
     .flatten()
     .collect::<Vec<_>>()
     .join(". ");
-    let tip = match (verdict, reset) {
+    let mut tip = match (verdict, reset) {
         (Some(verdict), Some(reset)) => format!("{reset}\n{}", verdict.detail),
         (Some(verdict), None) => verdict.detail,
         (None, Some(reset)) => reset,
-        (None, None) => window.label.clone(),
+        (None, None) => display_label.into_owned(),
     };
+    if let Some(note) = claude_note {
+        tip.push('\n');
+        tip.push_str(note);
+    }
     crate::interaction::tooltip(crate::ui_controls::labelled(shown, label), tip)
 }
 
@@ -816,7 +823,7 @@ pub(super) fn row<'a>(
                                 not_reported(
                                     account,
                                     match column {
-                                        Column::Session => "session limit",
+                                        Column::Session => "5-hour limit",
                                         Column::Weekly => "weekly limit",
                                         Column::Model => "limit for one model",
                                         Column::Credits => "extra usage",
@@ -888,9 +895,9 @@ pub(super) fn row<'a>(
         for pool in &pools {
             let session = meter(
                 pool_window(snapshot, pool, true)
-                    .ok_or_else(|| not_reported(account, &format!("session limit on {pool}"))),
+                    .ok_or_else(|| not_reported(account, &format!("5-hour limit on {pool}"))),
                 None,
-                layout.stacked.then_some("Session"),
+                layout.stacked.then_some("5-hour"),
                 now,
                 mode,
                 Some(account),
@@ -953,7 +960,7 @@ pub(super) fn row<'a>(
         let words = crate::interaction::tooltip(
             design::caption(format!(
                 "{} has more to spare",
-                state.display_name(alternative)
+                state.short_name(alternative)
             ))
             .wrapping(cosmic::iced::widget::text::Wrapping::None),
             next.caption(state.forecasts.accounts.get(&next.account)),
@@ -1180,8 +1187,9 @@ pub(super) fn account_cell<'a>(
     let state = &app.account_ui;
     let now = state.now_ms;
     // A login whose records disagree is listed by the address it reports,
-    // and the other one beneath it.
-    let row_name = state.name(account, false);
+    // and the other one beneath it. Under its provider's heading, drop the
+    // repeated provider prefix.
+    let row_name = state.short_name_with_dispute(account, false);
     let renaming = state
         .table
         .rename
@@ -1270,10 +1278,8 @@ pub(super) fn account_cell<'a>(
             .then(|| account.account.resolved_home())
             .flatten()
             .map(|home| {
-                format!(
-                    "Linked home: {}",
-                    state.address_display.path(&home.to_string_lossy())
-                )
+                let abbreviated = crate::ui_controls::display_path(&home);
+                format!("Linked home: {}", state.address_display.path(&abbreviated))
             })
     };
     if let Some((id, draft)) = renaming {
@@ -1378,7 +1384,7 @@ fn unreported_words<'a>(
 ) -> (Element<'a, Message>, Option<Element<'a, Message>>) {
     let provider = account.account.provider;
     let name = if several || state.registry.label(&account.account).is_some() {
-        format!("{} · {}", provider.label(), state.display_name(account))
+        format!("{} · {}", provider.label(), state.short_name(account))
     } else {
         provider.label().to_owned()
     };

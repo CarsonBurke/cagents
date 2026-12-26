@@ -118,20 +118,11 @@ impl Cagents {
                 }
                 UsageStatus::Ok | UsageStatus::Warning | UsageStatus::Limited => {
                     rows.extend(snapshot.ordered_windows().into_iter().map(|window| {
-                        let provider = account.account.provider;
-                        let key = preview_window_key(provider, window);
-                        let included = preview_row_included(
-                            self.settings
-                                .usage_preview_rows
-                                .get(account.account.provider.executable()),
-                            &key,
-                        );
-                        let toggle = self.preview_row_toggle(account, key, included, &window.label);
                         usage_window_row(
+                            account.account.provider,
                             window,
                             now,
                             account.usage_tone(window, now),
-                            toggle,
                             self.settings.account_usage_display,
                         )
                     }));
@@ -205,23 +196,19 @@ impl Cagents {
                     if let Some(credits) = &snapshot.credits {
                         rows.push(
                             widget::row::with_children(vec![
-                                self.preview_row_toggle(
-                                    account,
-                                    "credits".into(),
-                                    preview_row_included(
-                                        self.settings
-                                            .usage_preview_rows
-                                            .get(account.account.provider.executable()),
-                                        "credits",
-                                    ),
-                                    "Extra usage",
-                                ),
+                                design::body("Extra usage").width(Length::Fill).into(),
                                 design::caption(credits.summary())
                                     .class(cosmic::theme::Text::Default)
                                     .into(),
                             ])
+                            .spacing(space::S)
+                            .align_y(Alignment::Center)
                             .into(),
                         );
+                    }
+                    if let Some(bar_choices) = self.bar_choices_section(account, snapshot) {
+                        rows.push(design::horizontal_rule());
+                        rows.push(bar_choices);
                     }
                 }
             },
@@ -234,6 +221,13 @@ impl Cagents {
         // offers the one way to ask again.
         let checking = account.schedule().in_flight(now) || account.queued.is_some();
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(origin) = self.account_details_origin(account) {
+            footer.push(
+                design::caption(origin)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    .into(),
+            );
+        }
         if let Some(snapshot) = &account.usage().snapshot {
             let ago = crate::ui_controls::recorded_ms(snapshot.observed_at).map_or_else(
                 || "at an unknown time".to_owned(),
@@ -285,6 +279,130 @@ impl Cagents {
             .into()
     }
 
+    pub(super) fn account_details_origin(&self, account: &AccountState) -> Option<String> {
+        if account.account.is_linked() {
+            return Some(match account.account.resolved_home() {
+                Some(home) => {
+                    let abbreviated = crate::ui_controls::display_path(&home);
+                    format!(
+                        "Linked folder: {}",
+                        self.account_ui.display_home_path(&abbreviated)
+                    )
+                }
+                None => "Linked folder".to_owned(),
+            });
+        }
+        if account.account.is_brokered() {
+            return Some(format!(
+                "Kept by {}",
+                probe::cli_name(account.account.provider)
+            ));
+        }
+        if account.account.is_system()
+            && (account.email(&self.account_ui.registry).is_some()
+                || self.account_ui.registry.label(&account.account).is_some())
+        {
+            return Some(format!(
+                "{}'s own login",
+                probe::cli_name(account.account.provider)
+            ));
+        }
+        None
+    }
+
+    fn bar_choices_section<'a>(
+        &'a self,
+        account: &'a AccountState,
+        snapshot: &'a UsageSnapshot,
+    ) -> Option<Element<'a, Message>> {
+        let windows = snapshot.ordered_windows();
+        if windows.is_empty() && snapshot.credits.is_none() {
+            return None;
+        }
+        let provider = account.account.provider;
+        let selected = self.settings.usage_preview_rows.get(provider.executable());
+        let mut chosen_labels: Vec<String> = windows
+            .iter()
+            .filter(|window| preview_row_included(selected, &preview_window_key(provider, window)))
+            .map(|window| account::summary_label(window).to_owned())
+            .collect();
+        if snapshot.credits.is_some() && preview_row_included(selected, "credits") {
+            chosen_labels.push("Extra usage".to_owned());
+        }
+        let summary = match chosen_labels.as_slice() {
+            [] if selected.is_some_and(|rows| !rows.is_empty()) => {
+                format!("{} shown", selected.map_or(0, Vec::len))
+            }
+            [] => "Only when low".to_owned(),
+            [only] => only.clone(),
+            many => format!("{} shown", many.len()),
+        };
+        let open = self.account_ui.popover_bar_choices;
+        let toggle = widget::button::custom(
+            widget::row::with_children(vec![
+                widget::icon(
+                    if open {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    }
+                    .handle(),
+                )
+                .size(design::COMPACT_ICON_SIZE)
+                .into(),
+                design::caption("Status bar")
+                    .class(cosmic::theme::Text::Default)
+                    .width(Length::Fill)
+                    .into(),
+                design::caption(summary.clone()).into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+        )
+        .name(if open {
+            "Hide status bar limit choices"
+        } else {
+            "Choose which limits show in the status bar"
+        })
+        .description(summary)
+        .class(crate::ui_controls::control_style(false, None))
+        .padding([space::XXS, 0.0])
+        .width(Length::Fill)
+        .on_press(Message::AccountUi(Action::ToggleBarChoices));
+        if !open {
+            return Some(toggle.into());
+        }
+        let mut items: Vec<Element<'a, Message>> = vec![
+            toggle.into(),
+            design::caption(format!(
+                "Pin {} limits to the status bar. With none checked, the bar shows the week only when it runs low.",
+                account.name()
+            ))
+            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+            .into(),
+        ];
+        for window in windows {
+            let key = preview_window_key(provider, window);
+            let included = preview_row_included(selected, &key);
+            let label = account::display_window_label(window);
+            items.push(self.preview_row_toggle(account, key, included, &label));
+        }
+        if snapshot.credits.is_some() {
+            items.push(self.preview_row_toggle(
+                account,
+                "credits".into(),
+                preview_row_included(selected, "credits"),
+                "Extra usage",
+            ));
+        }
+        Some(
+            widget::column::with_children(items)
+                .spacing(space::XS)
+                .width(Length::Fill)
+                .into(),
+        )
+    }
+
     pub(super) fn preview_row_toggle<'a>(
         &self,
         account: &AccountState,
@@ -319,14 +437,15 @@ impl Cagents {
             .count()
             > 1;
         // The header is where the card names its login: by the name the
-        // reader gave it, else its address. A lone system account with
-        // neither is just the provider.
+        // reader gave it, else its address or short name without repeating the
+        // provider heading above it. A lone system account with neither is
+        // just the provider.
         if several
             || !account.account.is_system()
             || account.email(&state.registry).is_some()
             || state.registry.label(&account.account).is_some()
         {
-            title.push(crate::ui_controls::FadeText::caption(state.display_name(account)).into());
+            title.push(crate::ui_controls::FadeText::caption(state.short_name(account)).into());
         }
         let mut identity: Vec<Element<'a, Message>> = vec![
             widget::icon(crate::ui_controls::provider_icon(account.account.provider))

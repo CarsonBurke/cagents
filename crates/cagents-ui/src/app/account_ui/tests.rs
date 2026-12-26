@@ -767,7 +767,7 @@ fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
     );
     assert_eq!(chips.len(), 3);
     assert!(chips[0].text.starts_with("Weekly:"));
-    assert!(chips[1].text.starts_with("Session:"));
+    assert!(chips[1].text.starts_with("5-hour:"));
     assert!(chips[2].text.starts_with("Fable:"));
     let empty = Vec::new();
     assert!(
@@ -829,7 +829,7 @@ fn an_unreported_selection_falls_back_to_the_headline() {
         AccountUsageDisplay::Left,
     );
     assert_eq!(chips.len(), 1);
-    assert!(chips[0].text.starts_with("Session:"), "{}", chips[0].text);
+    assert!(chips[0].text.starts_with("5-hour:"), "{}", chips[0].text);
     assert!(
         chips[0]
             .tooltip
@@ -975,7 +975,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 summary
                     .tooltip
                     .plain()
-                    .contains(&format!("Session: {percent}% {suffix}"))
+                    .contains(&format!("5-hour: {percent}% {suffix}"))
             );
             let previews = preview_chips(
                 &state,
@@ -988,7 +988,7 @@ fn account_rings_match_both_usage_modes_without_changing_tones() {
                 mode,
             );
             assert_eq!(previews[0].usage_fraction, summary.usage_fraction);
-            assert_eq!(previews[0].text, format!("Session: {}", summary.text));
+            assert_eq!(previews[0].text, format!("5-hour: {}", summary.text));
         }
     }
 }
@@ -1183,9 +1183,9 @@ fn an_account_to_choose_says_how_old_its_figure_is_once_it_is_old() {
             .clone()
     };
     let fresh = detail(&mut app, NOW);
-    assert!(fresh.ends_with("Session: 57% left"), "{fresh}");
+    assert!(fresh.ends_with("5-hour: 57% left"), "{fresh}");
     let old = detail(&mut app, NOW - schedule::DISPLAY_STALE_AFTER - 1);
-    assert!(old.contains("Session: 57% left · updated "), "{old}");
+    assert!(old.contains("5-hour: 57% left · updated "), "{old}");
 }
 
 #[test]
@@ -1275,7 +1275,7 @@ fn a_current_chip_states_what_is_left_and_when_it_resets() {
     assert_eq!(chip.words(), "62% left · resets in 2h 14m");
     assert_eq!(chip.usage_fraction, Some(0.62));
     assert_eq!(chip.tone, ChipTone::Current);
-    assert!(chip.tooltip.plain().contains("Session: 62% left"));
+    assert!(chip.tooltip.plain().contains("5-hour: 62% left"));
     assert_eq!(
         reset_countdown(&window(0.38, Some(reset)), NOW).as_deref(),
         Some("2h 14m")
@@ -1309,13 +1309,13 @@ fn the_account_gauge_leads_with_the_main_week_whatever_is_marked_binding() {
         // The week leads even while session is at 5% left and Fable is 0%.
         assert_eq!(
             gauge.label,
-            format!("Weekly usage: {figure}, Session: {shorter_figure} · 1h 00m")
+            format!("Weekly usage: {figure}, 5-hour: {shorter_figure} · 1h 00m")
         );
         assert_eq!(gauge.fraction, fraction);
         assert_eq!(gauge.tone, ChipTone::Current);
         assert_eq!(
             gauge.shorter_warning,
-            Some((format!("Session: {shorter_figure} · 1h 00m"), ChipTone::Low))
+            Some((format!("5-hour: {shorter_figure} · 1h 00m"), ChipTone::Low))
         );
         let text = gauge.text();
         let lines: Vec<&str> = text.lines().collect();
@@ -1323,7 +1323,7 @@ fn the_account_gauge_leads_with_the_main_week_whatever_is_marked_binding() {
             lines[0].starts_with(&format!("Weekly: {figure}, resets ")),
             "{lines:?}"
         );
-        assert!(lines[1].starts_with("Session: "), "{lines:?}");
+        assert!(lines[1].starts_with("5-hour: "), "{lines:?}");
         assert!(lines[2].starts_with("Fable: "), "{lines:?}");
     }
 }
@@ -1343,7 +1343,7 @@ fn the_account_gauge_does_not_present_a_refilled_window_as_current() {
         observed,
     )));
     let gauge = account_gauge(&state, NOW, AccountUsageDisplay::Left).unwrap();
-    assert_eq!(gauge.label, "Session usage: 70% left");
+    assert_eq!(gauge.label, "5-hour usage: 70% left");
     // The limit was the refilled week's, so it no longer colours the ring.
     assert_eq!(gauge.tone, ChipTone::Current);
     assert!(
@@ -1381,7 +1381,7 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     assert_eq!(gauge.tone, ChipTone::Exhausted);
     assert!(gauge.label.starts_with("Out of usage"), "{}", gauge.label);
     assert!(
-        gauge.label.ends_with(", Session usage: 70% left"),
+        gauge.label.ends_with(", 5-hour usage: 70% left"),
         "{}",
         gauge.label
     );
@@ -1417,7 +1417,7 @@ fn the_account_gauge_says_when_it_is_limited_or_out_of_date() {
     let usage = snapshot(vec![window(0.3, Some(now + 3_600))], observed);
     let gauge = account_gauge(&state_with(Some(usage)), NOW, AccountUsageDisplay::Left).unwrap();
     assert_eq!(gauge.tone, ChipTone::Stale);
-    assert_eq!(gauge.label, "Session usage: 70% left, not current");
+    assert_eq!(gauge.label, "5-hour usage: 70% left, not current");
     assert!(gauge.text().contains("\nUpdated "), "{}", gauge.text());
 }
 
@@ -1874,7 +1874,7 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     assert_eq!(
         before_shorter.text,
         format!(
-            "Session: out until {}",
+            "5-hour: out until {}",
             account::format_local_moment(now, unix_seconds(before))
         )
     );
@@ -1897,12 +1897,12 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
         assert_eq!(summary.usage_fraction, Some(0.8));
         assert_eq!(summary.tone, ChipTone::Current);
         let tooltip = summary.tooltip.plain();
-        assert!(tooltip.contains("Session: Refilled"), "{tooltip}");
+        assert!(tooltip.contains("5-hour: Refilled"), "{tooltip}");
         assert!(!tooltip.contains("Limited until it resets"), "{tooltip}");
     }
     let selected = vec!["window:session".to_owned()];
     let preview = preview_chips(account, "Codex", NOW, Some(&selected), mode);
-    assert_eq!(preview[0].text, "Session: Refilled");
+    assert_eq!(preview[0].text, "5-hour: Refilled");
     assert_eq!(preview[0].tone, ChipTone::Stale);
     let choices = app
         .account_ui
