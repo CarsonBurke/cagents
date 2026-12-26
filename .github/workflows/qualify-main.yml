@@ -47,16 +47,71 @@ jobs:
             exit 0
           fi
 
-          existing=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30" \
-            | jq -r --arg title "Qualify $commit" '
-                [.workflow_runs[]
-                  | select(.display_title == $title and (.status != "completed" or .conclusion == "success"))]
-                | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
-              ')
+          runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
+
+          # Mirror scripts/release-actions: a manual workflow_dispatch without commit
+          # gets display_title "Release" and qualifies its own head_sha on main.
+          # Never read the trigger's github.event.workflow_run.head_sha.
+          existing=$(jq -r --arg commit "$commit" '
+              def sha_of:
+                if .display_title == "Release" then
+                  (.head_sha // "" | select(type == "string" and test("^[0-9a-f]{40}$")))
+                else
+                  ((.display_title // "") | select(type == "string") | capture("^Qualify (?<sha>[0-9a-f]{40})$")? | .sha)
+                end;
+              [.workflow_runs[]
+                | select((.status != "completed" or .conclusion == "success") and ((sha_of // "") == $commit))]
+              | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
+            ' <<< "$runs_json")
           if [[ -n $existing ]]; then
             echo "Qualification for $commit already exists ($existing); skipping dispatch."
             exit 0
           fi
+
+          # Leave alone any waiting, running, or recently succeeded qualification of a
+          # newer commit so an older Rust run never replaces a waiting newer one.
+          candidates=$(jq -r --arg commit "$commit" '
+              def sha_of:
+                if .display_title == "Release" then
+                  (.head_sha // "" | select(type == "string" and test("^[0-9a-f]{40}$")))
+                else
+                  ((.display_title // "") | select(type == "string") | capture("^Qualify (?<sha>[0-9a-f]{40})$")? | .sha)
+                end;
+              def dedup_sha:
+                reduce .[] as $item ([]; if any(.[]; .[0] == $item[0]) then . else . + [$item] end);
+              (
+                [.workflow_runs[]
+                  | select(.status != "completed")
+                  | . as $r | ($r | sha_of) as $s | select($s != $commit)
+                  | [$s, ($r.id | tostring), $r.status, ($r.conclusion // "-")]]
+                + (
+                  [.workflow_runs[]
+                    | select(.status == "completed" and .conclusion == "success")
+                    | . as $r | ($r | sha_of) as $s | select($s != $commit)
+                    | [$s, ($r.id | tostring), $r.status, ($r.conclusion // "-")]]
+                  | dedup_sha | .[:3]
+                )
+              )
+              | dedup_sha
+              | .[] | @tsv
+            ' <<< "$runs_json")
+
+          compare_err=$(mktemp)
+          trap 'rm -f "$compare_err"' EXIT
+          while IFS=$'\t' read -r other_commit run_id run_status run_conclusion; do
+            [[ -n $other_commit ]] || continue
+            if ! rel=$(gh api "repos/$REPOSITORY/compare/$commit...$other_commit" --jq '.status' 2>"$compare_err"); then
+              if grep -q 'HTTP 404' "$compare_err"; then
+                continue
+              fi
+              cat "$compare_err" >&2
+              exit 1
+            fi
+            if [[ $rel == ahead ]]; then
+              echo "Newer commit $other_commit already has qualification run $run_id ($run_status/$run_conclusion); skipping dispatch."
+              exit 0
+            fi
+          done <<< "$candidates"
 
           echo "Dispatching release.yml for tested main commit $commit (verify_macos=true)."
           gh workflow run release.yml -R "$REPOSITORY" --ref main -f "commit=$commit" -f verify_macos=true
