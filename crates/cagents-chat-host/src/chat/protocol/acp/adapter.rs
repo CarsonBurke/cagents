@@ -520,10 +520,17 @@ impl Acp {
 }
 
 impl Adapter for Acp {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(if self.profile.label == muse::PROFILE.label {
+            crate::agent::Provider::Muse
+        } else {
+            crate::agent::Provider::Antigravity
+        })
+    }
+
     fn project_is_on(&mut self) {
         self.subagents_may_edit = true;
     }
-
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["method"] == "session/list"
             && frame["id"]
