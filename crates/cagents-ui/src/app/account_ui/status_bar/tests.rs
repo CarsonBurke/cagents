@@ -1477,3 +1477,115 @@ fn narrow_windows_shed_bar_detail_in_order_without_cutting_words() {
         "bar should shrink across narrow steps: {widths:?}"
     );
 }
+
+/// When the reader chose rows for an agent and the account currently in the
+/// bar reports none of them (another plan or another login), the bar falls
+/// back to that account's main week as if there were no saved entry, while
+/// keeping the saved choice untouched.
+#[test]
+fn chosen_rows_unreported_by_previewed_account_fall_back_to_week_and_keep_choice() {
+    let mut app = app();
+    let with_fable = weekly_account(&mut app, Provider::Claude, 61, 0.40, 0.20);
+    let without_fable = weekly_account(&mut app, Provider::Claude, 62, 0.46, 0.95);
+    app.account_ui
+        .account_mut(&with_fable)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows
+        .push(UsageWindow {
+            key: "weekly_scoped:Fable".into(),
+            kind: account::WindowKind::Scoped,
+            label: "Fable".into(),
+            used: 0.30,
+            resets_at: Some(unix_seconds(NOW) + 5 * 86_400),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    let saved = vec!["window:weekly_scoped:Fable".to_owned()];
+    app.settings
+        .usage_preview_rows
+        .insert(Provider::Claude.executable().to_owned(), saved.clone());
+
+    let fable_card = chat_on(&mut app, &with_fable);
+    assert_eq!(named(&app), (vec![with_fable.clone()], Vec::new()));
+    let fable_seg = app.segment(app.account_ui.account(&with_fable).unwrap(), true, NOW);
+    assert_eq!(fable_seg.figures.len(), 1);
+    assert_eq!(fable_seg.figures[0].text, "Fable: 70% left");
+
+    // Switching to an account that does not report Fable keeps the agent in
+    // the bar showing its main week (plus warning 5-hour), without altering
+    // the saved choice.
+    chat_on(&mut app, &without_fable);
+    assert_eq!(named(&app), (vec![without_fable.clone()], Vec::new()));
+    let fallback = app.segment(app.account_ui.account(&without_fable).unwrap(), true, NOW);
+    assert_eq!(fallback.figures.len(), 2);
+    assert_eq!(fallback.figures[0].text, "54% left");
+    assert_eq!(fallback.figures[0].tone, ChipTone::Current);
+    assert_eq!(fallback.figures[0].usage_fraction, Some(0.54));
+    assert!(
+        fallback.figures[1].text.starts_with("5-hour: 5% left"),
+        "{}",
+        fallback.figures[1].text
+    );
+    let heard = spoken(&app, 1_500.0).unwrap();
+    assert!(heard.contains("54% left"), "{heard}");
+    assert!(!heard.contains("Weekly:"), "{heard}");
+    assert_eq!(
+        app.settings.usage_preview_rows.get("claude"),
+        Some(&saved),
+        "saved row choice stays untouched"
+    );
+
+    // When that account's main week is also low, it shows the low week once
+    // (no duplicate Weekly figure) with its reset time.
+    let snapshot = app
+        .account_ui
+        .account_mut(&without_fable)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap();
+    snapshot.windows[1].used = 0.88;
+    snapshot.refresh_status(false, false);
+    let low_fallback = app.segment(app.account_ui.account(&without_fable).unwrap(), true, NOW);
+    assert_eq!(low_fallback.figures.len(), 2);
+    assert_eq!(low_fallback.figures[0].text, "12% left");
+    assert_eq!(low_fallback.figures[0].tone, ChipTone::Low);
+    assert!(
+        low_fallback.figures[0]
+            .when
+            .as_deref()
+            .is_some_and(|when| when.starts_with("resets in 5d")),
+        "{:?}",
+        low_fallback.figures[0].when
+    );
+
+    // Unreported Extra usage ("credits") falls back the same way and keeps the
+    // saved selection.
+    let credits_only = vec!["credits".to_owned()];
+    app.settings.usage_preview_rows.insert(
+        Provider::Claude.executable().to_owned(),
+        credits_only.clone(),
+    );
+    assert_eq!(named(&app), (vec![without_fable.clone()], Vec::new()));
+    let credits_fallback = app.segment(app.account_ui.account(&without_fable).unwrap(), true, NOW);
+    assert_eq!(credits_fallback.figures[0].text, "12% left");
+    assert_eq!(
+        app.settings.usage_preview_rows.get("claude"),
+        Some(&credits_only)
+    );
+
+    // Returning to the account that reports the chosen row uses it again.
+    app.settings
+        .usage_preview_rows
+        .insert(Provider::Claude.executable().to_owned(), saved);
+    let _ = app.workspace.focus(fable_card);
+    app.note_agent_in_front();
+    let restored = app.segment(app.account_ui.account(&with_fable).unwrap(), true, NOW);
+    assert_eq!(restored.figures.len(), 1);
+    assert_eq!(restored.figures[0].text, "Fable: 70% left");
+}
