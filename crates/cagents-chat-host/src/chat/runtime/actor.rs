@@ -2808,7 +2808,12 @@ impl Actor {
             }
         }
         let follow_ups = step.follow_ups;
-        for mut event in step.events {
+        let mut step_events = step.events.into_iter();
+        let mut deferred_idle: Option<String> = None;
+        while let Some(mut event) = step_events.next() {
+            let starting_busy = !suppress_current_notification
+                && matches!(event, Event::TurnStarted | Event::TurnAdopted)
+                && step_becomes_busy_after(step_events.as_slice());
             if suppress_current_notification
                 && let Event::TurnFinished {
                     key: Some(key),
@@ -2986,19 +2991,56 @@ impl Actor {
                     {
                         continue;
                     }
+                    if let Event::Status {
+                        busy: false,
+                        detail,
+                    } = event
+                    {
+                        self.pending_scheduled_turn = false;
+                        self.resident_dirty |= self.retained_observer.is_some();
+                        deferred_idle = Some(detail);
+                        continue;
+                    }
+                    let mut flushed_idle = None;
+                    match &event {
+                        Event::Status { busy: true, .. } | Event::Reset { .. } => {
+                            deferred_idle = None;
+                        }
+                        Event::Exited { .. }
+                        | Event::Error { fatal: true, .. }
+                        | Event::PromptSuggestion { .. } => {
+                            flushed_idle = deferred_idle.take();
+                        }
+                        Event::TurnStarted | Event::TurnAdopted => {
+                            if starting_busy {
+                                deferred_idle = None;
+                            } else {
+                                flushed_idle = deferred_idle.take();
+                            }
+                        }
+                        _ => {}
+                    }
                     let content = matches!(&event, Event::TurnFinished { .. })
                         .then(|| frame_contents.pop_front())
                         .flatten();
-                    self.apply_with_attention(event, content, true);
+                    self.apply_with_attention(event, content, true, starting_busy, flushed_idle);
                 }
             } else if let Some(event) = authority {
                 if suppress_current_notification {
                     continue;
                 }
+                let mut flushed_idle = None;
+                if matches!(event, Event::TurnStarted | Event::TurnAdopted) {
+                    if starting_busy {
+                        deferred_idle = None;
+                    } else {
+                        flushed_idle = deferred_idle.take();
+                    }
+                }
                 let content = matches!(&event, Event::TurnFinished { .. })
                     .then(|| frame_contents.pop_front())
                     .flatten();
-                self.apply_with_attention(event, content, true);
+                self.apply_with_attention(event, content, true, starting_busy, flushed_idle);
             }
             if self.retained > STATE_LIMIT {
                 frame_error.get_or_insert_with(|| {
@@ -3012,10 +3054,14 @@ impl Actor {
         }
         if let Some(detail) = step.released_reservation {
             self.apply(Event::Waiting(false));
-            self.apply(Event::Status {
+            let mut idle = Event::Status {
                 busy: false,
                 detail,
-            });
+            };
+            self.place_in_turn(&mut idle, &[]);
+            if let Event::Status { detail, .. } = idle {
+                deferred_idle = Some(detail);
+            }
         }
         if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
             (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
@@ -3028,6 +3074,11 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = confirmed;
         }
+        // Commit any deferred idle transition together with `finished_at` once
+        // every event in this step (including trailing Error, TurnFinished,
+        // Subagent, or Exited) has projected, so no concurrent reader observes
+        // `busy == false` before failure/outcome/finished_at are on record.
+        self.finish_step_idle(deferred_idle);
         // The provider's final usage/items may follow its settlement in this
         // same frame. Freeze only after applying the whole frame, then publish
         // its final outcome (which may arrive in a much later frame).
@@ -3111,7 +3162,7 @@ impl Actor {
     }
     pub(super) fn apply(&mut self, mut event: Event) {
         self.place_in_turn(&mut event, &[]);
-        self.apply_with_attention(event, None, false);
+        self.apply_with_attention(event, None, false, false, None);
     }
     /// Follows `event` into the parent turn, ahead of the store keeping it,
     /// placing a reader's message in it; `follow_ups` names the messages the
@@ -3135,7 +3186,7 @@ impl Actor {
     /// it outlives the resident window.
     pub(super) fn record_note(&mut self, item: super::super::Item) -> Result<(), String> {
         for event in self.store_event(Event::Item(item), false)? {
-            self.apply_with_attention(event, None, true);
+            self.apply_with_attention(event, None, true, false, None);
         }
         // The provider may say nothing for a while that would publish it.
         self.publish_activity();
@@ -3155,11 +3206,40 @@ impl Actor {
         }
         Ok(events)
     }
+    fn finish_step_idle(&mut self, deferred_idle: Option<String>) {
+        let shared_state = self.state.clone();
+        let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed = false;
+        if let Some(detail) = deferred_idle {
+            self.project_resident_event(
+                &mut state,
+                Event::Status {
+                    busy: false,
+                    detail,
+                },
+                true,
+            );
+            self.resident_dirty |= self.retained_observer.is_some();
+            changed = true;
+        }
+        if self.attention.finish(&mut state, observed_at()) {
+            self.resident_dirty = true;
+            changed = true;
+        }
+        if changed {
+            let error_changed = self.account_projection(&mut state);
+            drop(state);
+            self.notify_projection(false, error_changed);
+        }
+    }
+
     pub(super) fn apply_with_attention(
         &mut self,
         event: Event,
         content: Option<crate::notifications::Content>,
         preview_observed: bool,
+        starting_busy: bool,
+        flushed_idle: Option<String>,
     ) {
         if matches!(&event, Event::Session { .. })
             && let Some(policy) = self.adapter.provider_metadata().codex_idle_policy()
@@ -3225,28 +3305,32 @@ impl Actor {
             let starting = matches!(event, Event::TurnStarted | Event::TurnAdopted);
             if !starting {
                 self.pending_scheduled_turn = false;
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.parent_turn_active = false;
-                // An outcome can come late, for a turn before this one, so
-                // only the turn settling says that it ended.
-                if matches!(event, Event::TurnSettled) {
-                    end_confirmed_turn(&mut state);
-                }
-                if let Event::TurnFinished { outcome, .. } = &event
-                    && record_turn_outcome(&mut state, *outcome)
+                let evidence = self.attention.apply(&event);
                 {
-                    // An outcome after the conversation came to rest changes
-                    // what it says without any other event to publish it.
-                    state.generation = state.generation.saturating_add(1);
-                    self.resident_dirty = true;
-                    self.dirty = true;
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.parent_turn_active = false;
+                    // An outcome can come late, for a turn before this one, so
+                    // only the turn settling says that it ended.
+                    if matches!(event, Event::TurnSettled) {
+                        end_confirmed_turn(&mut state);
+                    }
+                    if let Event::TurnFinished { outcome, .. } = &event
+                        && record_turn_outcome(&mut state, *outcome)
+                    {
+                        // An outcome after the conversation came to rest changes
+                        // what it says without any other event to publish it.
+                        state.generation = state.generation.saturating_add(1);
+                        self.resident_dirty = true;
+                        self.dirty = true;
+                    }
                 }
+                if let Some(evidence) = evidence {
+                    (self.notify)(Update::AttentionContext { evidence, content });
+                }
+                return;
             }
             if let Some(evidence) = self.attention.apply(&event) {
                 (self.notify)(Update::AttentionContext { evidence, content });
-            }
-            if !starting {
-                return;
             }
         }
         if reset {
@@ -3256,6 +3340,13 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
         }
+        let mark_busy = starting_busy && matches!(event, Event::TurnStarted | Event::TurnAdopted);
+        let settle_attention = matches!(
+            event,
+            Event::Exited { .. }
+                | Event::Error { fatal: true, .. }
+                | Event::PromptSuggestion { .. }
+        );
         let diagnostic_store = child_changed.then(|| self.store.clone());
         let mut diagnostic_store = diagnostic_store
             .as_ref()
@@ -3263,7 +3354,23 @@ impl Actor {
         let shared_state = self.state.clone();
         let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
         let count_stands = self.retained <= STATE_LIMIT && lengthens_child_item(&state, &event);
+        if let Some(detail) = flushed_idle {
+            self.project_resident_event(
+                &mut state,
+                Event::Status {
+                    busy: false,
+                    detail,
+                },
+                true,
+            );
+        }
         let name_changed = self.project_resident_event(&mut state, event, preview_observed);
+        if mark_busy {
+            state.busy = true;
+        }
+        if settle_attention && self.attention.finish(&mut state, observed_at()) {
+            self.resident_dirty = true;
+        }
         if let Some(store) = &mut diagnostic_store {
             if reset {
                 // The Store resets before resident state. Invalidate again
@@ -3663,6 +3770,24 @@ impl Actor {
     }
 }
 
+/// Whether the remaining events in the current `Step` mark the conversation
+/// busy before going idle, resetting, or exiting. Keeping `state.busy = true`
+/// inside the same lock acquisition as `Event::TurnStarted` / `TurnAdopted`
+/// prevents concurrent readers from seeing an incremented `turn_generation` or
+/// cleared `finished_at` while the conversation still reports idle.
+fn step_becomes_busy_after(events: &[Event]) -> bool {
+    for event in events {
+        match event {
+            Event::Status { busy: true, .. } => return true,
+            Event::Status { busy: false, .. } | Event::Reset { .. } | Event::Exited { .. } => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// What trimming aims for. It counts text before encoding, which can come to a
 /// little more, and leaves room for what follows.
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
@@ -3841,5 +3966,43 @@ mod trim_tests {
         assert!(!state.queued_messages.last().unwrap().editable);
 
         assert!(!trim_presentation(&mut Snapshot::default(), 1));
+    }
+
+    #[test]
+    fn step_becomes_busy_after_is_positional_and_stops_at_idle_reset_or_exit() {
+        assert!(step_becomes_busy_after(&[
+            Event::TurnStartConfirmed,
+            Event::Status {
+                busy: true,
+                detail: "Working".into(),
+            },
+        ]));
+        assert!(!step_becomes_busy_after(&[]));
+        assert!(!step_becomes_busy_after(&[
+            Event::Status {
+                busy: false,
+                detail: "Done".into(),
+            },
+            Event::Status {
+                busy: true,
+                detail: "Later".into(),
+            },
+        ]));
+        assert!(!step_becomes_busy_after(&[
+            Event::Reset {
+                reason: "reset".into(),
+            },
+            Event::Status {
+                busy: true,
+                detail: "Later".into(),
+            },
+        ]));
+        assert!(!step_becomes_busy_after(&[
+            Event::Exited { code: Some(0) },
+            Event::Status {
+                busy: true,
+                detail: "Later".into(),
+            },
+        ]));
     }
 }
