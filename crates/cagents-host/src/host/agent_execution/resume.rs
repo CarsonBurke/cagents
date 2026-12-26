@@ -1325,6 +1325,9 @@ fn reopen_at(
     pane_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<Reopened, String> {
     let registry = registry(host)?;
+    // Record any settings chosen on the hosted chat before preparing a new
+    // allocation so the reopened process carries them forward.
+    super::continuation::last_look(host, source.id);
     // An agent's record keeps the descriptor it launched; the window showing
     // it saves the conversation its provider confirmed into the pane.
     let read_pane = || {

@@ -792,7 +792,7 @@ fn tell_cannot_reopen(
         },
         reply_to: None,
         body: format!(
-            "Your message {} for session {target} could not be delivered: {why}. Reopen it in the app or with `cagents resume {resume_id}`, or message another session.",
+            "Your message {} for session {target} is waiting: {why}. It arrives once you open that conversation in the app or with `cagents resume {resume_id}`.",
             crate::agent_execution::mailbox::short(message.id),
         ),
         wait_until_ms: None,
@@ -1543,11 +1543,44 @@ fn leave_as(
                     .iter()
                     .filter(|entry| lineage_of(entry.id) == to)
                     .collect();
-                if members
+                let chats: Vec<_> = members
                     .iter()
-                    .any(|entry| entry.surface == crate::agent_execution::directory::Surface::Chat)
-                {
+                    .copied()
+                    .filter(|entry| {
+                        entry.surface == crate::agent_execution::directory::Surface::Chat
+                    })
+                    .collect();
+                let chat_reachable = if chats.is_empty() {
+                    false
+                } else if chats.iter().any(|entry| {
+                    host.chat_presentation().availability(entry.id) != Availability::Parked
+                }) {
+                    true
+                } else {
+                    registry.lineage_agent(to)?.is_some()
+                        || chats.iter().any(|entry| {
+                            registry
+                                .chat_pane_descriptor(entry.id)
+                                .ok()
+                                .flatten()
+                                .is_some()
+                        })
+                };
+                let terminals: Vec<_> = members
+                    .iter()
+                    .copied()
+                    .filter(|entry| {
+                        entry.surface != crate::agent_execution::directory::Surface::Chat
+                    })
+                    .collect();
+                if chat_reachable {
                     Reach::Conversation
+                } else if !terminals.is_empty() {
+                    if terminals.iter().any(|entry| hooked.contains(&entry.id)) {
+                        Reach::Hooked
+                    } else {
+                        Reach::Inbox
+                    }
                 } else if members.is_empty() {
                     // A session of a linked computer that takes its mail now
                     // gets it there as soon as it is left, and can answer.
@@ -1555,10 +1588,10 @@ fn leave_as(
                         Some(peer) if relayed_peers.contains(&peer) => Reach::Inbox,
                         _ => Reach::Offline,
                     }
-                } else if members.iter().any(|entry| hooked.contains(&entry.id)) {
-                    Reach::Hooked
                 } else {
-                    Reach::Inbox
+                    // Only unreopenable resting chat halves remain, so no
+                    // conversation can take it until one is opened.
+                    Reach::Offline
                 }
             }
         };
@@ -3763,7 +3796,11 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .unreopenable
             .retain(|key, _| pending_keys.contains(key));
-        let (chats, lineages) = self.conversations(host)?;
+        let waiting_lineages: BTreeSet<Lineage> = pending
+            .iter()
+            .filter_map(|head| head.message.to.lineage)
+            .collect();
+        let (chats, lineages) = self.conversations(host, Some(&waiting_lineages))?;
         let mut failed = false;
         let mut prompted = BTreeSet::new();
         for head in pending {
@@ -3825,10 +3862,13 @@ impl Handle {
     }
 
     /// The conversations that can take work, including those that can reopen
-    /// a parked provider, and the lineage of each.
+    /// a parked provider, and the lineage of each. When `needed` is given,
+    /// pane and succession records are read only for lineages with waiting
+    /// mail so idle resting chats cost no extra lookups.
     fn conversations(
         &self,
         host: &SharedHost,
+        needed: Option<&BTreeSet<Lineage>>,
     ) -> Result<
         (
             Vec<Conversation>,
@@ -3855,11 +3895,16 @@ impl Handle {
         let mut counts: BTreeMap<Lineage, usize> = BTreeMap::new();
         for chat in &chats {
             let lineage = lineages.get(&chat.id).copied().unwrap_or(Lineage(chat.id));
-            *counts.entry(lineage).or_default() += 1;
+            if needed.is_none_or(|needed| needed.contains(&lineage)) {
+                *counts.entry(lineage).or_default() += 1;
+            }
         }
         let mut successions: BTreeMap<Lineage, Vec<TerminalId>> = BTreeMap::new();
         for chat in &mut chats {
             let lineage = lineages.get(&chat.id).copied().unwrap_or(Lineage(chat.id));
+            if needed.is_some_and(|needed| !needed.contains(&lineage)) {
+                continue;
+            }
             let multiple = counts.get(&lineage).copied().unwrap_or(0) > 1;
             if multiple || chat.availability != Availability::Running {
                 chat.has_pane = registry
@@ -3899,7 +3944,8 @@ impl Handle {
         let Some(recipient) = message.to.lineage else {
             return Ok(None);
         };
-        let (chats, lineages) = self.conversations(host)?;
+        let waiting = BTreeSet::from([recipient]);
+        let (chats, lineages) = self.conversations(host, Some(&waiting))?;
         // Another conversation of the lineage than the one the sender was
         // shown can be stopped by a limit; the courier's last judgement of
         // them stands until its next pass.

@@ -976,6 +976,29 @@ mod tests {
             },
             "the persisted ordinary pane's provider did not park",
         );
+        // Linked devices watching the parked chat or session list must be
+        // notified when reopening retires the old half, and the saved pane
+        // must move to the successor so other windows follow it.
+        let conversation_watcher = host.lock().unwrap().register_client(19);
+        let sessions_watcher = host.lock().unwrap().register_client(20);
+        let conversation_topic = crate::terminal_ipc::MobileWatch::Conversation(source.id);
+        let sessions_topic = crate::terminal_ipc::MobileWatch::Sessions;
+        crate::host::chat::process(
+            &host,
+            19,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(19, conversation_topic)
+            .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(20, sessions_topic)
+            .unwrap();
         let (successor, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
             .unwrap()
             .expect("queued work must be able to reopen the ordinary pane");
@@ -983,14 +1006,40 @@ mod tests {
             !host.lock().unwrap().chats.contains_key(&source.id),
             "reopening an ordinary parked pane must retire its superseded parked predecessor"
         );
+        conversation_watcher.close_after_drain();
+        sessions_watcher.close_after_drain();
+        assert!(
+            std::iter::from_fn(|| conversation_watcher.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic } if topic == conversation_topic
+            )),
+            "retiring the superseded parked half must wake linked devices watching it"
+        );
+        assert!(
+            std::iter::from_fn(|| sessions_watcher.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic } if topic == sessions_topic
+            )),
+            "retiring the superseded parked half must refresh linked-device session lists"
+        );
         assert_eq!(replacement.confirmed_session_id(), source.launch.session_id);
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(source.id)
+                .unwrap()
+                .is_none(),
+            "the saved pane must no longer point at the retired half"
+        );
         assert!(
             registry
                 .lock()
                 .unwrap()
                 .chat_pane_descriptor(successor)
                 .unwrap()
-                .is_some()
+                .is_some(),
+            "the saved pane must point at the live successor so other windows follow it"
         );
         let reopened = host.lock().unwrap().chats[&successor].current_session();
         call(ClientRequest::ChatAttach { session: reopened }).unwrap();
@@ -3424,6 +3473,187 @@ mod tests {
             assert!(before_prompt.contains(setting), "{received}");
         }
         crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_parked_claude_chat_resumed_by_id_keeps_changed_settings() {
+        use crate::agent_execution::{Operation, Reply};
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let root = path.parent().unwrap();
+        std::fs::write(root.join("runtime-settings"), "").unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some("acceptEdits".into());
+        let authority = Authority::default();
+        let accepted = agent_execution::submit(&host, &authority, request).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let settings_applied = |snapshot: &chat::Snapshot| {
+            snapshot.permission_mode.as_deref() == Some("plan")
+                && snapshot
+                    .fast_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.enabled())
+                && snapshot.selected_model.as_deref() == Some("updated-model")
+                && snapshot.reasoning.as_deref() == Some("high")
+        };
+        for command in [
+            chat::Command::SetPermissionMode {
+                mode: "plan".into(),
+            },
+            chat::Command::SetModel {
+                model: "updated-model".into(),
+                reasoning: Some("high".into()),
+            },
+            chat::Command::SetFastMode { enabled: true },
+        ] {
+            handle.command(command).unwrap();
+        }
+        let confirm_by = Instant::now() + Duration::from_secs(5);
+        loop {
+            let snapshot = handle.snapshot(None).unwrap();
+            if snapshot.ready && !snapshot.busy && settings_applied(&snapshot) {
+                break;
+            }
+            assert!(
+                Instant::now() < confirm_by,
+                "fixture did not confirm updated settings: mode={:?}, fast={:?}, model={:?}, effort={:?}",
+                snapshot.permission_mode,
+                snapshot.fast_mode,
+                snapshot.selected_model,
+                snapshot.reasoning,
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        park_after_settings(&host, &handle);
+
+        let Reply::Resumed(resumed) =
+            agent_execution::process(&host, authority, Operation::Resume(source.id.to_string()))
+                .unwrap()
+        else {
+            panic!("expected resume reply for resting Claude chat");
+        };
+        assert!(!resumed.already_running);
+        let reopened_handle = host.lock().unwrap().chats[&resumed.session].handle();
+        agent_execution::tests::eventually(
+            || {
+                reopened_handle
+                    .snapshot(None)
+                    .is_some_and(|snapshot| snapshot.ready && settings_applied(&snapshot))
+            },
+            "resumed resting Claude chat did not keep settings changed after launch",
+        );
+        assert_eq!(
+            reopened_handle.confirmed_session_id().as_deref(),
+            Some(conversation.as_str())
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_parked_codex_chat_resumed_by_id_keeps_changed_settings() {
+        use crate::agent_execution::{Operation, Reply};
+
+        if agent_execution::tests::isolated(
+            "host::chat::capacity::provider_retirement::tests::a_parked_codex_chat_resumed_by_id_keeps_changed_settings",
+        )
+        .is_some()
+        {
+            return;
+        }
+        let (host, mut request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join("fixture-permissions.json"),
+            r#"{"approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},"forgetsPermissions":true}"#,
+        )
+        .unwrap();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!();
+        };
+        spec.permission_mode = Some("never/danger-full-access".into());
+        let (_, source, handle) = codex_agent(&host, request, root);
+        at_rest(&host, source.id);
+        assert_eq!(handle.permission_mode().as_deref(), Some("yolo"));
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "Codex chat did not park",
+        );
+        // Change the setting while parked, then resume by exact ID.
+        let choosing =
+            agent_execution::continuation::choosing_mode(&host, source.id, "readOnly").unwrap();
+        drop(choosing);
+
+        let Reply::Resumed(resumed) = agent_execution::process(
+            &host,
+            Authority::default(),
+            Operation::Resume(source.id.to_string()),
+        )
+        .unwrap() else {
+            panic!("expected resume reply for resting Codex chat");
+        };
+        assert!(!resumed.already_running);
+        let reopened = host.lock().unwrap().chats[&resumed.session].handle();
+        agent_execution::tests::eventually(
+            || reopened.permission_mode().as_deref() == Some("readOnly"),
+            "resumed resting Codex chat did not keep settings changed after launch",
+        );
+        // Also verify a stopped Codex chat whose setting changed while running
+        // keeps that setting when resumed by exact ID.
+        choose_mode(&host, resumed.session, &reopened, "workspaceWrite");
+        agent_execution::tests::eventually(
+            || reopened.permission_mode().as_deref() == Some("workspaceWrite"),
+            "Codex did not confirm updated setting before stopping",
+        );
+        choose_mode(&host, resumed.session, &reopened, "readOnly");
+        agent_execution::tests::eventually(
+            || reopened.permission_mode().as_deref() == Some("readOnly"),
+            "Codex did not confirm narrower setting before stopping",
+        );
+        let current = host.lock().unwrap().chats[&resumed.session].current_session();
+        crash_codex(
+            &host,
+            &current,
+            &reopened,
+            &crate::host::chat::CrashResume::Ready,
+        );
+        let Reply::Resumed(after_stop) = agent_execution::process(
+            &host,
+            Authority::default(),
+            Operation::Resume(resumed.session.to_string()),
+        )
+        .unwrap() else {
+            panic!("expected resume reply for stopped Codex chat");
+        };
+        assert!(!after_stop.already_running);
+        let reopened_after_stop = host.lock().unwrap().chats[&after_stop.session].handle();
+        agent_execution::tests::eventually(
+            || reopened_after_stop.permission_mode().as_deref() == Some("readOnly"),
+            "resumed stopped Codex chat did not keep settings changed while running",
+        );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop(broker);
+        drop(host_lease);
     }
 
     /// An Antigravity chat runs under its own copy of the account's tool

@@ -4670,11 +4670,28 @@ fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
         .unwrap();
     assert_eq!(notices.len(), 1, "sender must hear it once");
     assert!(
-        notices[0].body.contains("could not be delivered")
-            && notices[0].body.contains("no open pane"),
+        notices[0].body.contains("is waiting:")
+            && notices[0].body.contains("no open pane")
+            && notices[0].body.contains("It arrives once you open"),
         "{}",
         notices[0].body
     );
+
+    // `cagents send` to an unreopenable resting lineage must report
+    // `Reach::Offline`, not promise arrival "as soon as that conversation is idle".
+    host.services()
+        .set_mailbox_seal(Some(fixture.courier.0.seal.clone()));
+    let sent = hand(
+        host,
+        &Authority::default(),
+        Outgoing {
+            to: To::Session(newer.to_string()),
+            body: "Direct send while resting without pane".into(),
+            wait_ms: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(sent.delivery.sent.reach, Reach::Offline);
 
     // Subsequent passes do not spin and do not duplicate the notice.
     for _ in 0..2 {
@@ -4872,7 +4889,7 @@ fn exact_session_id_in_send_targets_that_half() {
 #[test]
 fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
     use crate::{
-        model::{CardId, CardKind},
+        model::{CardId, CardKind, ProjectKind},
         workspace_model::{
             ModelEdit,
             views::{Pane, Scope as ViewScope},
@@ -4882,6 +4899,13 @@ fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
     let directory = tempfile::tempdir().unwrap();
     let mut store =
         crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    store
+        .apply(&ModelEdit::OpenProject {
+            repository: directory.path().to_path_buf(),
+            name: "test".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
     let dead: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
     let older: TerminalId = "00000002-0000-4000-8000-000000000002".parse().unwrap();
     let paned: TerminalId = "ffffffff-0000-4000-8000-000000000003".parse().unwrap();
@@ -4921,6 +4945,7 @@ fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
             closed: vec![],
         })
         .unwrap();
+    assert!(store.chat_pane_descriptor(paned).unwrap().is_some());
 
     let feedback = Message {
         id: MessageId::new(),
@@ -4943,4 +4968,114 @@ fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
     let heads = store.delivery_heads(10).unwrap().0;
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].exact, Some(paned));
+}
+
+#[test]
+fn conversations_only_reads_pane_state_for_lineages_with_waiting_mail() {
+    use crate::{
+        model::{CardId, CardKind, ProjectKind},
+        workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope as ViewScope},
+        },
+    };
+
+    let fixture = Delivering::new(&[]);
+    let host = &fixture.host;
+    let registry = &fixture.registry;
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
+    host.lock().unwrap().chats.clear();
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::OpenProject {
+            repository: fixture._directory.path().to_path_buf(),
+            name: "test".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+
+    let waiting_chat = TerminalId::new();
+    let idle_chat = TerminalId::new();
+    let mut panes = Vec::new();
+    for id in [waiting_chat, idle_chat] {
+        let snapshot = chat::Snapshot {
+            exited: true,
+            provider_parked: true,
+            session_id: Some(format!("thread-{id}")),
+            ..chat::Snapshot::default()
+        };
+        let handle = chat::runtime::Handle::fixture_ended_showing(snapshot, None);
+        let recipe = crate::model::LaunchRecipe::shell(fixture._directory.path().into()).unwrap();
+        let session = chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: Some(format!("thread-{id}")),
+                draft_model: None,
+            },
+        };
+        panes.push(Pane {
+            id: CardId::new(),
+            title: "Chat".into(),
+            user_title: None,
+            agent_title: None,
+            pending_terminal_start: false,
+            width_fraction: 0.5,
+            kind: CardKind::Chat(session.clone()),
+            scope: None,
+        });
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            uuid::Uuid::new_v4(),
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream,
+            },
+        );
+    }
+    registry
+        .lock()
+        .unwrap()
+        .apply(&ModelEdit::SeedView {
+            scope: ViewScope::Worktree {
+                repository: fixture._directory.path().to_path_buf(),
+                path: fixture._directory.path().to_path_buf(),
+            },
+            panes,
+            closed: vec![],
+        })
+        .unwrap();
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .chat_pane_descriptor(idle_chat)
+            .unwrap()
+            .is_some()
+    );
+
+    // Only `waiting_chat`'s lineage has waiting mail; `idle_chat` must not have
+    // its pane record loaded on this pass.
+    let needed = BTreeSet::from([Lineage(waiting_chat)]);
+    let (chats, _) = fixture.courier.conversations(host, Some(&needed)).unwrap();
+    let waiting = chats.iter().find(|chat| chat.id == waiting_chat).unwrap();
+    let idle = chats.iter().find(|chat| chat.id == idle_chat).unwrap();
+    assert!(waiting.has_pane);
+    assert!(!idle.has_pane);
 }
