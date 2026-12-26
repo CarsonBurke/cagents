@@ -1202,8 +1202,9 @@ mod tests {
         .width(Length::Fill)
         .height(Length::Fill)
         .on_press(Msg::Select);
-        let close =
-            widget::button::custom(widget::Space::new().width(24).height(24)).on_press(Msg::Close);
+        let close = widget::button::custom(widget::Space::new().width(24).height(24))
+            .padding(0)
+            .on_press(Msg::Close);
         let mut element: Element<'_, Msg> = super::super::hover_reveal::region(
             row_end(title, None)
                 .end_inset(6.0)

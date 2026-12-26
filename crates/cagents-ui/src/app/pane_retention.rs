@@ -962,7 +962,8 @@ mod tests {
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 0);
 
-        // Its failure frames it, which invalidates ONLY `first`.
+        // Failure marks the sidebar and tab without framing the pane itself,
+        // so it rebuilds no retained terminal subtree.
         let before = terminal_pane_builds();
         app.sidebar_state
             .set_failures(std::collections::BTreeMap::from([(
@@ -970,7 +971,7 @@ mod tests {
                 crate::agent::standing::Failure::Failed,
             )]));
         step(&app, &mut tree);
-        assert_eq!(terminal_pane_builds() - before, 1);
+        assert_eq!(terminal_pane_builds() - before, 0);
 
         // Blurring the window invalidates ONLY the focused pane (`second`),
         // not the unfocused pane (`first`).
