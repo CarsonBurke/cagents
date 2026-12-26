@@ -1958,10 +1958,20 @@ impl Runtime {
                 }
                 (_, Some(status)) => queue_sentence(&status).into(),
             };
+            let slot_reason = (own == 0)
+                .then(|| {
+                    self.waiting_work
+                        .rows()
+                        .first()
+                        .and_then(|waiting| waiting.slots)
+                        .and_then(|slots| slots.interrupted_note())
+                        .map(Cow::Owned)
+                })
+                .flatten();
             let ends = QueueRowEnds {
                 place: None,
                 status: Some(status),
-                reason: self.send_now_waits(),
+                reason: self.send_now_waits().or(slot_reason),
                 action: send_now,
                 width,
             };
@@ -2100,10 +2110,20 @@ impl Runtime {
                     QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
+                let slot_reason = theirs
+                    .then(|| {
+                        self.waiting_work
+                            .rows()
+                            .get(index - own)
+                            .and_then(|waiting| waiting.slots)
+                            .and_then(|slots| slots.interrupted_note())
+                            .map(Cow::Owned)
+                    })
+                    .flatten();
                 let ends = QueueRowEnds {
                     place: (waits && !mixed && !theirs && own > 1).then_some(place),
                     status: says.then(|| row.timing.words().into()),
-                    reason: None,
+                    reason: slot_reason,
                     action: None,
                     width,
                 };

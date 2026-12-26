@@ -114,6 +114,8 @@ fn accepted(id: Uuid, state: State) -> Run {
             routing: None,
             accepted_ms: 123,
             state,
+            waits: None,
+            slots: None,
         },
         execution: agent_execution::Run {
             id: run,
@@ -1382,4 +1384,51 @@ fn wait_for_run_surfaces_connection_loss_from_mail_poll_at_deadline() {
         .expect("connection loss through deadline must not become a timeout");
     assert_eq!(error.kind, "connection");
     assert_eq!(error_exit_code(&error), ExitCode::FAILURE);
+}
+
+#[test]
+fn command_history_and_run_report_slot_and_agent_waits() {
+    use cagents::{agent_execution::concurrency::SlotOccupancy, commands::RunWait};
+
+    let id = Uuid::from_u128(11);
+    let mut waiting_slot = accepted(id, State::Accepted).summary;
+    waiting_slot.waits = Some(RunWait::Slot);
+    waiting_slot.slots = Some(SlotOccupancy {
+        running: 4,
+        limit: 4,
+        interrupted: 3,
+        your_interrupted: 0,
+    });
+    let mut waiting_agent = accepted(id, State::Accepted).summary;
+    waiting_agent.waits = Some(RunWait::Agent);
+    let starting = accepted(id, State::Accepted).summary;
+
+    assert_eq!(
+        command_run_state_label(&waiting_slot),
+        "Waiting for an agent slot"
+    );
+    assert_eq!(command_run_state_label(&waiting_agent), "Waiting for agent");
+    assert_eq!(command_run_state_label(&starting), "Queued");
+
+    let output = execute_with(
+        arguments(&["history", &id.to_string()]),
+        |_| unreachable!(),
+        |_, _| {
+            Ok(Response::History(vec![
+                waiting_slot.clone(),
+                waiting_agent.clone(),
+            ]))
+        },
+    )
+    .unwrap();
+    assert!(
+        output.human.contains("Waiting for an agent slot"),
+        "{}",
+        output.human
+    );
+    assert!(
+        output.human.contains("Waiting for agent"),
+        "{}",
+        output.human
+    );
 }

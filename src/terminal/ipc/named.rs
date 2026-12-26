@@ -1129,6 +1129,50 @@ impl Operation for AgentStandings {
     }
 }
 
+/// Asks how many agent slots are currently held across the daemon, and how
+/// many of those are unacknowledged interrupted runs. As JSON, so occupancy
+/// details can grow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSlots {
+    pub authority: crate::agent_execution::Authority,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSlotsReply(
+    #[serde(with = "automation_reply_json")] pub crate::agent_execution::concurrency::SlotOccupancy,
+);
+
+impl Operation for AgentSlots {
+    const CAPABILITY: Capability = Capability::AgentSlots;
+    type Reply = AgentSlotsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Any saved command request and its reply, whole, in JSON, so run summaries
+/// can carry optional fields (such as what an accepted run waits for and what
+/// holds agent slots) without changing the positional baseline layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandJson {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub operation: crate::commands::Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandJsonReply(#[serde(with = "automation_reply_json")] pub crate::commands::Response);
+
+impl Operation for CommandJson {
+    const CAPABILITY: Capability = Capability::CommandJson;
+    type Reply = CommandJsonReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.operation.only_reads())
+    }
+}
+
 /// Starts a new agent as `Submit` does, on the defaults the person set for
 /// new chats ([`crate::new_agents::Defaults::are_set`]) wherever `request`
 /// names no model, reasoning effort or permission mode, and says what stood
@@ -5164,6 +5208,7 @@ mod tests {
             text: text.into(),
             files,
             waits,
+            slots: None,
         };
         let reply = ChatWaitingWorkReply(vec![
             entry(2, Some(Sender::Person), "Go on", 0, For::Turn),
@@ -7144,6 +7189,61 @@ mod tests {
             item: "/project/.worktrees/feature".into(),
         };
         let reply = Some(String::from("blocked"));
+        exchange_matches_its_recording(332, &request, &reply);
+    }
+
+    #[test]
+    fn agent_slots_frames_match_the_recording() {
+        let request = AgentSlots {
+            authority: crate::agent_execution::Authority::default(),
+        };
+        let reply = AgentSlotsReply(crate::agent_execution::concurrency::SlotOccupancy {
+            running: 4,
+            limit: 4,
+            interrupted: 3,
+            your_interrupted: 1,
+        });
+        exchange_matches_its_recording(332, &request, &reply);
+    }
+
+    #[test]
+    fn command_json_frames_match_the_recording() {
+        let command = uuid::Uuid::from_u128(1);
+        let request = CommandJson {
+            authority: crate::agent_execution::Authority::default(),
+            operation: crate::commands::Request::History {
+                command,
+                before: None,
+                limit: 25,
+            },
+        };
+        let reply = CommandJsonReply(crate::commands::Response::History(vec![
+            crate::commands::RunSummary {
+                id: crate::model::RunId::from_uuid(uuid::Uuid::from_u128(2)),
+                agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
+                provenance: crate::commands::CommandRun {
+                    command,
+                    revision: 1,
+                    hook: None,
+                    cause_chain: Default::default(),
+                },
+                origin: crate::agent_execution::Origin::User,
+                subject: None,
+                input: None,
+                project: std::path::PathBuf::from("/work/app"),
+                session: crate::commands::Session::Foreground,
+                routing: None,
+                accepted_ms: 1000,
+                state: crate::agent_execution::State::Accepted,
+                waits: Some(crate::commands::RunWait::Slot),
+                slots: Some(crate::agent_execution::concurrency::SlotOccupancy {
+                    running: 4,
+                    limit: 4,
+                    interrupted: 3,
+                    your_interrupted: 1,
+                }),
+            },
+        ]));
         exchange_matches_its_recording(332, &request, &reply);
     }
 

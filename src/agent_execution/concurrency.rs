@@ -80,6 +80,51 @@ mod state_key {
     }
 }
 
+/// How many agent slots are held across the daemon, and how many of those are
+/// unacknowledged interrupted runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotOccupancy {
+    /// Runs holding an agent slot across all callers (active or unconfirmed).
+    pub running: usize,
+    /// Maximum agent runs allowed at once.
+    pub limit: usize,
+    /// How many of `running` are unacknowledged interrupted runs across all
+    /// callers.
+    pub interrupted: usize,
+    /// How many of `interrupted` belong to the requesting caller.
+    #[serde(default)]
+    pub your_interrupted: usize,
+}
+
+impl SlotOccupancy {
+    /// Interrupted runs holding slots that belong to other callers or sessions.
+    pub fn other_interrupted(&self) -> usize {
+        self.interrupted.saturating_sub(self.your_interrupted)
+    }
+
+    /// Plain-language note when interrupted runs hold slots, or `None` when
+    /// none do.
+    pub fn interrupted_note(&self) -> Option<String> {
+        if self.interrupted == 0 {
+            return None;
+        }
+        let held = if self.interrupted == 1 {
+            format!(
+                "1 of {} agent slots is held by an interrupted run",
+                self.limit
+            )
+        } else {
+            format!(
+                "{} of {} agent slots are held by interrupted runs",
+                self.interrupted, self.limit
+            )
+        };
+        Some(format!(
+            "{held}. Interrupted runs keep their slots until acknowledged or their agents are closed."
+        ))
+    }
+}
+
 /// A submission refused because the runs already active or unconfirmed reach
 /// the limit. Nothing was accepted, so the same request succeeds once a slot
 /// frees.
@@ -93,6 +138,10 @@ pub struct LimitReached {
     /// Up to [`MAX_NAMED_HOLDERS`] of the caller's, oldest first. Other
     /// callers' runs are only counted.
     pub holders: Vec<Holder>,
+    /// How many of `running` are unacknowledged interrupted runs across all
+    /// callers.
+    #[serde(default)]
+    pub interrupted: usize,
 }
 
 /// How the refusal's sentence begins.
@@ -108,6 +157,8 @@ const MORE: &str = " and ";
 /// other callers' runs, which it never names.
 const MORE_YOURS: &str = " more";
 const MORE_OTHERS: &str = " held by other callers";
+const INTERRUPTED_ONE: &str = "1 slot is held by an interrupted run";
+const INTERRUPTED_MANY: &str = " slots are held by interrupted runs";
 const ADVICE: &str = ". Nothing was started; retry once a run finishes or an agent is closed. An interrupted run whose process may still be running keeps its slot until its agent is closed.";
 
 impl fmt::Display for LimitReached {
@@ -141,6 +192,11 @@ impl fmt::Display for LimitReached {
                 write!(formatter, "{MORE}{others}{MORE_OTHERS}")?;
             }
         }
+        if self.interrupted == 1 {
+            write!(formatter, ". {INTERRUPTED_ONE}")?;
+        } else if self.interrupted > 1 {
+            write!(formatter, ". {}{INTERRUPTED_MANY}", self.interrupted)?;
+        }
         formatter.write_str(ADVICE)
     }
 }
@@ -155,9 +211,13 @@ impl LimitReached {
         // The counts and holders contain no full stop, so the sentence ends
         // at the first; what follows is advice that may be reworded.
         let (counts, rest) = message.strip_prefix(REFUSAL)?.split_once('.')?;
-        let held = rest
-            .strip_prefix(&HELD_BY[1..])
-            .map(|held| held.split_once('.').map_or(held, |(held, _)| held));
+        let (held, after_held) = match rest.strip_prefix(&HELD_BY[1..]) {
+            Some(held) => match held.split_once('.') {
+                Some((held, after)) => (Some(held), after),
+                None => (Some(held), ""),
+            },
+            None => (None, rest),
+        };
         let (running, rest) = counts.split_once(" of ")?;
         let (limit, phrase) = rest.split_once(' ')?;
         let counted = phrase.strip_suffix(" are active or unconfirmed")?;
@@ -200,11 +260,29 @@ impl LimitReached {
                 });
             }
         }
+        let after_held = after_held.trim_start();
+        let clause = after_held
+            .split_once('.')
+            .map_or(after_held, |(clause, _)| clause);
+        let parsed_interrupted = if clause == INTERRUPTED_ONE {
+            Some(1)
+        } else {
+            clause
+                .strip_suffix(INTERRUPTED_MANY)
+                .and_then(|count| count.parse::<usize>().ok())
+        };
+        let interrupted = parsed_interrupted.unwrap_or_else(|| {
+            holders
+                .iter()
+                .filter(|holder| holder.state == State::Interrupted)
+                .count()
+        });
         Some(Self {
             running,
             limit: limit.parse().ok()?,
             yours: holders.len() + unnamed,
             holders,
+            interrupted,
         })
     }
 }
@@ -440,18 +518,77 @@ mod tests {
             State::Waiting,
             State::Interrupted,
         ];
+        let holders: Vec<_> = (0..yours)
+            .map(|index| Holder {
+                agent: AgentId::new(),
+                run: RunId::new(),
+                state: states[index % states.len()],
+            })
+            .collect();
+        let interrupted = holders
+            .iter()
+            .filter(|holder| holder.state == State::Interrupted)
+            .count();
         LimitReached {
             running,
             limit,
             yours,
-            holders: (0..yours)
-                .map(|index| Holder {
-                    agent: AgentId::new(),
-                    run: RunId::new(),
-                    state: states[index % states.len()],
-                })
-                .collect(),
+            holders,
+            interrupted,
         }
+    }
+
+    #[test]
+    fn a_refusal_reports_other_callers_interrupted_slots_and_reads_older_daemons() {
+        let other_many = LimitReached {
+            running: 32,
+            limit: 32,
+            yours: 0,
+            holders: Vec::new(),
+            interrupted: 28,
+        };
+        let message = other_many.to_string();
+        assert!(
+            message.contains(". 28 slots are held by interrupted runs."),
+            "{message}"
+        );
+        assert_eq!(LimitReached::recognize(&message, true), Some(other_many));
+
+        let other_one = LimitReached {
+            running: 4,
+            limit: 4,
+            yours: 0,
+            holders: Vec::new(),
+            interrupted: 1,
+        };
+        let message = other_one.to_string();
+        assert!(
+            message.contains(". 1 slot is held by an interrupted run."),
+            "{message}"
+        );
+        assert_eq!(LimitReached::recognize(&message, true), Some(other_one));
+
+        // Older daemons omit the interrupted-slot count sentence; recognize
+        // still recovers the caller's own interrupted holders.
+        let holder = Holder {
+            agent: AgentId::new(),
+            run: RunId::new(),
+            state: State::Interrupted,
+        };
+        let older = format!(
+            "{REFUSAL}2 of 2 {COUNTED} are active or unconfirmed. Yours: agent {} run {} interrupted and 1 held by other callers{ADVICE}",
+            holder.agent, holder.run
+        );
+        assert_eq!(
+            LimitReached::recognize(&older, true),
+            Some(LimitReached {
+                running: 2,
+                limit: 2,
+                yours: 1,
+                holders: vec![holder],
+                interrupted: 1,
+            })
+        );
     }
 
     #[test]

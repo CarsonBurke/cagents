@@ -9,7 +9,7 @@ use crate::{
     command_ui::{account_label, routing_line},
     commands::{
         Accepts, Command, MAX_INPUT_BYTES, Request, Response, RunError, RunOutcome, RunRequest,
-        Session, Subject, SubjectKind, Summary, UnsentRun,
+        RunWait, Session, Subject, SubjectKind, Summary, UnsentRun,
     },
     model::AgentId,
 };
@@ -460,6 +460,96 @@ fn run_of(outcome: &RunOutcome) -> &crate::commands::RunSummary {
         | RunOutcome::Replayed(run)
         | RunOutcome::ContinuedInBackground(run)
         | RunOutcome::AwaitingConfirmation(run) => run,
+    }
+}
+
+fn done_headline(outcome: &RunOutcome, subject: Option<&str>) -> String {
+    match outcome {
+        RunOutcome::AwaitingConfirmation(_) => "Waiting for your confirmation.".to_owned(),
+        RunOutcome::AlreadyRunning(run) => match (run.waits, subject) {
+            (Some(RunWait::Slot), Some(subject)) => {
+                format!("Already queued on {subject}, waiting for an agent slot.")
+            }
+            (Some(RunWait::Slot), None) => "Already queued, waiting for an agent slot.".to_owned(),
+            (Some(RunWait::Agent), Some(subject)) => {
+                format!("Already queued on {subject}, waiting for its agent to finish.")
+            }
+            (Some(RunWait::Agent), None) => {
+                "Already queued, waiting for its agent to finish.".to_owned()
+            }
+            (Some(RunWait::Other), Some(subject)) => format!("Already waiting on {subject}."),
+            (Some(RunWait::Other), None) => "Already waiting.".to_owned(),
+            (None, Some(subject)) => format!("Already running on {subject}."),
+            (None, None) => "Already running.".to_owned(),
+        },
+        RunOutcome::Started(run)
+        | RunOutcome::Replayed(run)
+        | RunOutcome::ContinuedInBackground(run) => {
+            let background = matches!(outcome, RunOutcome::ContinuedInBackground(_))
+                || run.session == Session::Background;
+            match (run.waits, background, subject) {
+                (Some(RunWait::Slot), true, _) => {
+                    "Waiting for an agent slot. It will run in the background and notify you when it finishes."
+                        .to_owned()
+                }
+                (Some(RunWait::Slot), false, Some(subject)) => {
+                    format!("Waiting for an agent slot on {subject}.")
+                }
+                (Some(RunWait::Slot), false, None) => "Waiting for an agent slot.".to_owned(),
+                (Some(RunWait::Agent), true, _) => {
+                    "Waiting for the agent to finish its current turn. It will run in the background and notify you when it finishes."
+                        .to_owned()
+                }
+                (Some(RunWait::Agent), false, Some(subject)) => {
+                    format!("Waiting for the agent to finish its current turn on {subject}.")
+                }
+                (Some(RunWait::Agent), false, None) => {
+                    "Waiting for the agent to finish its current turn.".to_owned()
+                }
+                (Some(RunWait::Other), true, _) => {
+                    "Waiting to start in the background. You'll be notified when it finishes."
+                        .to_owned()
+                }
+                (Some(RunWait::Other), false, Some(subject)) => {
+                    format!("Waiting to start on {subject}.")
+                }
+                (Some(RunWait::Other), false, None) => "Waiting to start.".to_owned(),
+                (None, true, _) => {
+                    "Started in the background. You'll be notified when it finishes.".to_owned()
+                }
+                (None, false, Some(subject)) => format!("Started on {subject}."),
+                (None, false, None) => "Started.".to_owned(),
+            }
+        }
+    }
+}
+
+fn slot_caption(outcome: &RunOutcome) -> Option<String> {
+    let run = run_of(outcome);
+    if run.waits != Some(RunWait::Slot) {
+        return None;
+    }
+    run.slots.and_then(|slots| slots.interrupted_note())
+}
+
+fn closed_palette_notice(outcome: &RunOutcome) -> TransientNotice {
+    let run = run_of(outcome);
+    match run.waits {
+        Some(RunWait::Slot) => match run.slots.and_then(|slots| slots.interrupted_note()) {
+            Some(detail) => {
+                TransientNotice::warning(Raised::Asked, "Command waiting for an agent slot.")
+                    .with_details(detail)
+            }
+            None => TransientNotice::success(Raised::Asked, "Command waiting for an agent slot."),
+        },
+        Some(RunWait::Agent) => TransientNotice::success(
+            Raised::Asked,
+            "Command waiting for the agent to finish its current turn.",
+        ),
+        Some(RunWait::Other) => {
+            TransientNotice::success(Raised::Asked, "Command waiting to start.")
+        }
+        None => TransientNotice::success(Raised::Asked, "Command started."),
     }
 }
 
@@ -1358,7 +1448,7 @@ impl Cagents {
                 }
             }
             self.status = Some(match result {
-                Ok(Response::Run(_)) => TransientNotice::success(Raised::Asked, "Command started."),
+                Ok(Response::Run(outcome)) => closed_palette_notice(outcome),
                 Ok(Response::Refused(error)) => TransientNotice::warning(
                     Raised::Asked,
                     format!("The command didn't start. {error}"),
@@ -1586,42 +1676,18 @@ impl Cagents {
                 crate::interaction::key_hints([(&["Escape"][..], "close")])
             }
             Stage::Done(outcome, routing) => {
-                let (headline, run) = match &**outcome {
-                    RunOutcome::Started(run) | RunOutcome::Replayed(run) => (
-                        match flow.subject_phrase() {
-                            Some(subject) => format!("Started on {subject}."),
-                            None => "Started.".to_owned(),
-                        },
-                        run,
-                    ),
-                    RunOutcome::AlreadyRunning(run) => (
-                        match flow.subject_phrase() {
-                            Some(subject) => format!("Already running on {subject}."),
-                            None => "Already running.".to_owned(),
-                        },
-                        run,
-                    ),
-                    RunOutcome::ContinuedInBackground(run) => (
-                        "Started in the background. You'll be notified when it finishes."
-                            .to_owned(),
-                        run,
-                    ),
-                    RunOutcome::AwaitingConfirmation(run) => {
-                        ("Waiting for your confirmation.".to_owned(), run)
-                    }
-                };
-                let headline = if run.session == Session::Background
-                    && matches!(&**outcome, RunOutcome::Started(_) | RunOutcome::Replayed(_))
-                {
-                    "Started in the background. You'll be notified when it finishes.".to_owned()
-                } else {
-                    headline
-                };
-                column.push(
+                let subject = flow.subject_phrase();
+                let headline = done_headline(outcome, subject.as_deref());
+                let waiting = run_of(outcome).waits.is_some();
+                let headline_widget = if waiting {
                     design::body(headline)
-                        .class(cosmic::theme::Text::Custom(design::success_text))
-                        .into(),
-                );
+                } else {
+                    design::body(headline).class(cosmic::theme::Text::Custom(design::success_text))
+                };
+                column.push(headline_widget.into());
+                if let Some(note) = slot_caption(outcome) {
+                    column.push(design::caption(note).into());
+                }
                 if let Some(routing) = routing {
                     column.push(design::caption(routing.as_str()).into());
                 }

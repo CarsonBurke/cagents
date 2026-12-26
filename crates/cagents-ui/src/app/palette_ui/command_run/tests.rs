@@ -1404,6 +1404,8 @@ fn an_argument_is_kept_until_its_run_starts() {
             routing: None,
             accepted_ms: 1,
             state: crate::agent_execution::State::Accepted,
+            waits: None,
+            slots: None,
         })))
     };
     let mut app = app_with(vec![ask.clone()]);
@@ -1603,5 +1605,110 @@ fn empty_loaded_command_catalog_says_so_above_new_command() {
             .iter()
             .any(|text| text == "No saved commands yet."),
         "{loading_texts:?}"
+    );
+}
+
+#[test]
+fn palette_run_reports_waiting_for_slot_busy_agent_or_immediate_start() {
+    use crate::agent_execution::concurrency::SlotOccupancy;
+    let command = Uuid::new_v4();
+    let base = |session, waits, slots| crate::commands::RunSummary {
+        id: crate::model::RunId::new(),
+        agent: AgentId::new(),
+        provenance: crate::commands::CommandRun {
+            command,
+            revision: 1,
+            hook: None,
+            cause_chain: Default::default(),
+        },
+        origin: crate::agent_execution::Origin::User,
+        subject: None,
+        input: None,
+        project: "/work/app".into(),
+        session,
+        routing: None,
+        accepted_ms: 1,
+        state: crate::agent_execution::State::Accepted,
+        waits,
+        slots,
+    };
+
+    // Immediate start when a slot is free keeps the existing copy.
+    let immediate = RunOutcome::Started(base(Session::Foreground, None, None));
+    assert_eq!(done_headline(&immediate, None), "Started.");
+    assert_eq!(
+        done_headline(&immediate, Some("pull request #42")),
+        "Started on pull request #42."
+    );
+    assert_eq!(slot_caption(&immediate), None);
+    assert_eq!(
+        closed_palette_notice(&immediate).message,
+        "Command started."
+    );
+
+    let bg_immediate = RunOutcome::Started(base(Session::Background, None, None));
+    assert_eq!(
+        done_headline(&bg_immediate, None),
+        "Started in the background. You'll be notified when it finishes."
+    );
+
+    // Waiting for an agent slot with interrupted runs holding slots.
+    let occupancy = SlotOccupancy {
+        running: 4,
+        limit: 4,
+        interrupted: 3,
+        your_interrupted: 0,
+    };
+    let slot_wait = RunOutcome::Started(base(
+        Session::Foreground,
+        Some(RunWait::Slot),
+        Some(occupancy),
+    ));
+    assert_eq!(
+        done_headline(&slot_wait, None),
+        "Waiting for an agent slot."
+    );
+    assert_eq!(
+        done_headline(&slot_wait, Some("pull request #42")),
+        "Waiting for an agent slot on pull request #42."
+    );
+    let caption = slot_caption(&slot_wait).expect("names interrupted slot holders");
+    assert!(
+        caption.contains("3 of 4 agent slots are held by interrupted runs"),
+        "{caption}"
+    );
+    let closed_notice = closed_palette_notice(&slot_wait);
+    assert_eq!(closed_notice.message, "Command waiting for an agent slot.");
+    assert!(
+        closed_notice.details.as_deref().is_some_and(
+            |detail| detail.contains("3 of 4 agent slots are held by interrupted runs")
+        )
+    );
+
+    let bg_slot_wait =
+        RunOutcome::ContinuedInBackground(base(Session::Background, Some(RunWait::Slot), None));
+    assert_eq!(
+        done_headline(&bg_slot_wait, None),
+        "Waiting for an agent slot. It will run in the background and notify you when it finishes."
+    );
+
+    // Waiting for a busy agent's current turn.
+    let agent_wait = RunOutcome::Started(base(Session::Foreground, Some(RunWait::Agent), None));
+    assert_eq!(
+        done_headline(&agent_wait, None),
+        "Waiting for the agent to finish its current turn."
+    );
+    assert_eq!(slot_caption(&agent_wait), None);
+    assert_eq!(
+        closed_palette_notice(&agent_wait).message,
+        "Command waiting for the agent to finish its current turn."
+    );
+
+    // Already running / queued reports when it is still waiting for a slot.
+    let already_waiting =
+        RunOutcome::AlreadyRunning(base(Session::Foreground, Some(RunWait::Slot), None));
+    assert_eq!(
+        done_headline(&already_waiting, None),
+        "Already queued, waiting for an agent slot."
     );
 }

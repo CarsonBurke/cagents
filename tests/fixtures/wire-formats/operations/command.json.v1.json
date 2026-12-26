@@ -1,0 +1,27 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::CommandJson"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::CommandJsonReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::CommandJson": {
+      "Struct": [
+        [
+          "authority",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "operation",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::CommandJsonReply": {
+      "Newtype": "Str"
+    }
+  }
+}

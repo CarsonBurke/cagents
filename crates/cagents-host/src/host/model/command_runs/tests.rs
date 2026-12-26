@@ -935,3 +935,197 @@ fn a_command_given_to_an_agent_does_not_rename_it() {
         [(agent.id, "Read a fixture".into())]
     );
 }
+
+#[test]
+fn command_run_reports_waiting_for_slot_and_interrupted_holders() {
+    let mut fixture = Fixture::new();
+    fixture
+        .registry
+        .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(1));
+    let other = child();
+    let holder = fixture
+        .registry
+        .submit_agent(
+            &other,
+            &execution(&fixture.project, None, Uuid::new_v4()),
+            5,
+        )
+        .unwrap();
+    let session = HostedSession::Chat(crate::chat::Session {
+        native_continuity: Default::default(),
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: Provider::Claude,
+            recipe: crate::model::LaunchRecipe {
+                program: "claude".into(),
+                arguments: Vec::new(),
+                working_directory: fixture.project.clone(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: Some(Uuid::new_v4().to_string()),
+            draft_model: None,
+        },
+        proof: Some(crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::current_boot_id().unwrap(),
+            host_incarnation: crate::model::HostIncarnation::new("current"),
+        }),
+        terminal: None,
+        owned_codex_listener: None,
+    });
+    fixture
+        .registry
+        .reserve_agent_launch(holder.agent.id, &session)
+        .unwrap();
+    fixture
+        .registry
+        .bind_agent(holder.agent.id, None, session)
+        .unwrap();
+    let holder_started = fixture
+        .registry
+        .update_agent_run(
+            holder.run.id,
+            holder.run.revision,
+            Update::Started {
+                provider_key: "turn-holder".into(),
+            },
+            6,
+        )
+        .unwrap();
+    fixture
+        .registry
+        .update_agent_run(
+            holder.run.id,
+            holder_started.revision,
+            Update::Finished {
+                state: State::Interrupted,
+                result: Default::default(),
+            },
+            7,
+        )
+        .unwrap();
+
+    let request = fixture.request();
+    let accepted = fixture.submit(&Origin::User, &request, 10).unwrap();
+    let (RunOutcome::Started(summary) | RunOutcome::ContinuedInBackground(summary)) =
+        accepted.outcome
+    else {
+        panic!("expected started outcome");
+    };
+    let expected_slots = SlotOccupancy {
+        running: 1,
+        limit: 1,
+        interrupted: 1,
+        your_interrupted: 0,
+    };
+    assert_eq!(summary.waits, Some(RunWait::Slot));
+    assert_eq!(summary.slots, Some(expected_slots));
+
+    let history = fixture
+        .registry
+        .command_run_history(&Origin::User, fixture.command, None, 10)
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].waits, Some(RunWait::Slot));
+    assert_eq!(history[0].slots, Some(expected_slots));
+
+    assert_eq!(
+        fixture.registry.slot_occupancy(&Origin::User).unwrap(),
+        expected_slots
+    );
+    assert_eq!(
+        fixture.registry.slot_occupancy(&other).unwrap(),
+        SlotOccupancy {
+            running: 1,
+            limit: 1,
+            interrupted: 1,
+            your_interrupted: 1,
+        }
+    );
+}
+
+#[test]
+fn command_run_reports_waiting_for_busy_agent_and_clears_when_running() {
+    let mut fixture = Fixture::new();
+    let fresh_request = fixture.request();
+    let fresh = fixture.submit(&Origin::User, &fresh_request, 5).unwrap();
+    let (RunOutcome::Started(fresh_summary) | RunOutcome::ContinuedInBackground(fresh_summary)) =
+        fresh.outcome
+    else {
+        panic!("expected started outcome");
+    };
+    assert_eq!(fresh_summary.waits, None);
+    assert_eq!(fresh_summary.slots, None);
+
+    let first = fixture
+        .registry
+        .submit_agent(
+            &Origin::User,
+            &execution(&fixture.project, None, Uuid::new_v4()),
+            6,
+        )
+        .unwrap();
+    let first_started = fixture
+        .registry
+        .update_agent_run(
+            first.run.id,
+            first.run.revision,
+            Update::Started {
+                provider_key: "turn-1".into(),
+            },
+            7,
+        )
+        .unwrap();
+    let mut queued_request = fixture.request();
+    queued_request.agent = Some(first.agent.id);
+    queued_request.input = Some("follow up".into());
+    let queued = fixture.submit(&Origin::User, &queued_request, 10).unwrap();
+    let (RunOutcome::Started(queued_summary) | RunOutcome::ContinuedInBackground(queued_summary)) =
+        queued.outcome
+    else {
+        panic!("expected started outcome");
+    };
+    assert_eq!(queued_summary.waits, Some(RunWait::Agent));
+    assert_eq!(queued_summary.slots, None);
+
+    let history = fixture
+        .registry
+        .command_run_history(&Origin::User, fixture.command, None, 10)
+        .unwrap();
+    assert_eq!(history[0].id, queued_summary.id);
+    assert_eq!(history[0].waits, Some(RunWait::Agent));
+
+    // Once the earlier run finishes and the queued command run starts running,
+    // history no longer marks it as waiting.
+    fixture
+        .registry
+        .update_agent_run(
+            first.run.id,
+            first_started.revision,
+            Update::Finished {
+                state: State::Succeeded,
+                result: Default::default(),
+            },
+            11,
+        )
+        .unwrap();
+    let queued_run = fixture.registry.agent_run(queued_summary.id).unwrap();
+    fixture
+        .registry
+        .update_agent_run(
+            queued_run.id,
+            queued_run.revision,
+            Update::Started {
+                provider_key: "turn-2".into(),
+            },
+            12,
+        )
+        .unwrap();
+    let history = fixture
+        .registry
+        .command_run_history(&Origin::User, fixture.command, None, 10)
+        .unwrap();
+    assert_eq!(history[0].state, State::Running);
+    assert_eq!(history[0].waits, None);
+}

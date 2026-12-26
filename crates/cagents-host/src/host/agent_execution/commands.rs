@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    commands::{AccountReset, RunError, RunOutcome},
+    commands::{AccountReset, RunError, RunOutcome, RunSummary, RunWait},
     host::model::{
         EARLIER_MESSAGES,
         command_runs::{Prepared, SubmissionError},
@@ -76,7 +76,7 @@ pub(in crate::host) fn submit_command(
 
     let (selected, reservation) = launch.unzip();
     let mut attempts = 0;
-    let accepted = loop {
+    let mut accepted = loop {
         if let Some(agent) = agent {
             mailbox::hand_earlier(host, &registry, origin, agent)
                 .map_err(|error| RunError::Unavailable(error.to_string()))?;
@@ -115,6 +115,20 @@ pub(in crate::host) fn submit_command(
         reservation.bind(run.id);
     }
     if let Some(receipt) = accepted.accepted {
+        // An existing agent may be running a turn that no agent_run started
+        // (such as one the person typed directly in chat). Check before waking
+        // the courier so this run's own dispatch cannot be mistaken for one.
+        if agent.is_some()
+            && let Some(summary) = outcome_summary_mut(&mut accepted.outcome)
+            && summary.state == State::Accepted
+            && summary.waits.is_none()
+            && matches!(
+                provider(host, &registry, &receipt.agent, false),
+                Ok(Some(Provider::Busy(_)))
+            )
+        {
+            summary.waits = Some(RunWait::Agent);
+        }
         // Existing prompts keep their place in the courier queue. A new agent
         // retains the exact directory from admission through its first start.
         announce(host, &registry);
@@ -125,6 +139,16 @@ pub(in crate::host) fn submit_command(
         }
     }
     Ok(accepted.outcome)
+}
+
+fn outcome_summary_mut(outcome: &mut RunOutcome) -> Option<&mut RunSummary> {
+    match outcome {
+        RunOutcome::Started(run)
+        | RunOutcome::AlreadyRunning(run)
+        | RunOutcome::Replayed(run)
+        | RunOutcome::ContinuedInBackground(run) => Some(run),
+        RunOutcome::AwaitingConfirmation(_) => None,
+    }
 }
 
 pub(in crate::host) fn command_recipient_mode(host: &SharedHost, agent: &Agent) -> Option<String> {

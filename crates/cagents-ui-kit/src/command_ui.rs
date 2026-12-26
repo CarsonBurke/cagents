@@ -1154,17 +1154,20 @@ pub fn account_label<'a>(
     }
 }
 
-fn run_state(state: crate::agent_execution::State) -> &'static str {
-    use crate::agent_execution::State;
-    match state {
-        State::Accepted => "Starting",
-        State::Running => "Running",
-        State::Waiting => "Waiting for input",
-        State::Succeeded => "Finished",
-        State::Failed => "Failed",
-        State::Cancelled => "Cancelled",
+fn run_state(run: &RunSummary) -> &'static str {
+    use crate::{agent_execution::State, commands::RunWait};
+    match (run.state, run.waits) {
+        (State::Accepted, Some(RunWait::Slot)) => "Waiting for an agent slot",
+        (State::Accepted, Some(RunWait::Agent)) => "Waiting for agent",
+        (State::Accepted, Some(RunWait::Other)) => "Waiting",
+        (State::Accepted, None) => "Starting",
+        (State::Running, _) => "Running",
+        (State::Waiting, _) => "Waiting for input",
+        (State::Succeeded, _) => "Finished",
+        (State::Failed, _) => "Failed",
+        (State::Cancelled, _) => "Cancelled",
         // Its effects may have happened: it was not simply cut short.
-        State::Interrupted => "Outcome unknown",
+        (State::Interrupted, _) => "Outcome unknown",
     }
 }
 
@@ -1704,7 +1707,7 @@ impl State {
                         let when =
                             at.map_or_else(|| "Unknown time".into(), |at| calendar.recent(at).text);
                         let ran_on = run_label(run);
-                        let mut facts = run_state(run.state).to_owned();
+                        let mut facts = run_state(run).to_owned();
                         if let Some(routing) = &run.routing {
                             facts = format!(
                                 "{facts} · {} · {}",
@@ -1712,15 +1715,33 @@ impl State {
                                 account_label(&self.accounts, &routing.account)
                             );
                         }
+                        let slot_note = if run.state == crate::agent_execution::State::Accepted
+                            && run.waits == Some(crate::commands::RunWait::Slot)
+                        {
+                            run.slots.and_then(|slots| slots.interrupted_note())
+                        } else {
+                            None
+                        };
+                        let description = match &slot_note {
+                            Some(note) => format!("{facts} · {when} · {note}"),
+                            None => format!("{facts} · {when}"),
+                        };
                         let entry = crate::ui_controls::list_row(None, ran_on.clone())
                             .caption(facts.clone())
                             .trailing(crate::design::caption(when.clone()))
                             .name(format!("Open agent, {ran_on}"))
-                            .description(format!("{facts} · {when}"))
+                            .description(description)
                             .on_press(Action::OpenRun(run.agent));
-                        // The exact time of a run is a hover away.
-                        match at {
-                            Some(at) => crate::interaction::tooltip(entry, calendar.full(at)),
+                        // The exact time of a run (and why slots are full, if
+                        // interrupted runs hold them) is a hover away.
+                        let tip = match (at.map(|at| calendar.full(at)), slot_note) {
+                            (Some(full), Some(note)) => Some(format!("{full}\n{note}")),
+                            (Some(full), None) => Some(full),
+                            (None, Some(note)) => Some(note),
+                            (None, None) => None,
+                        };
+                        match tip {
+                            Some(tip) => crate::interaction::tooltip(entry, tip),
                             None => entry.into(),
                         }
                     })
