@@ -212,8 +212,17 @@ def scenario_class(peer, storage, listener):
                 try:
                     with os.fdopen(descriptor, "w") as stream:
                         stream.write(state)
+                        stream.flush()
+                        # Codex goes on from a rollout alone, which the daemon
+                        # flushes. This stands in for what is read from that.
+                        os.fsync(stream.fileno())
                     temporary.replace(path)
                     self.saved[path] = state
+                    folder = os.open(storage, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(folder)
+                    finally:
+                        os.close(folder)
                 finally:
                     temporary.unlink(missing_ok=True)
 

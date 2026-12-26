@@ -138,6 +138,24 @@ pub(crate) fn explicit_session_directory(launch: &LaunchRecipe) -> Option<PathBu
         .map(|directory| launch.working_directory.join(directory))
 }
 
+/// The file Omp appends conversation `id` to. Its folder is named after the
+/// directory the conversation works in, by rules that changed between releases,
+/// so every folder is looked through. `/move` takes one out of a folder that the
+/// launch names.
+#[cfg(feature = "host")]
+pub(super) fn session_file(launch: &LaunchRecipe, id: &str) -> Option<PathBuf> {
+    let paths = |directory: &Path| {
+        let entries = std::fs::read_dir(directory).into_iter().flatten();
+        entries.flatten().map(|entry| entry.path())
+    };
+    let sessions = Provider::Omp.session_root(launch)?.join("sessions");
+    let named = explicit_session_directory(launch);
+    let mut folders = named.into_iter().chain(paths(&sessions));
+    folders.find_map(|folder| {
+        paths(&folder).find(|file| Provider::Omp.session_file_id(file).as_deref() == Some(id))
+    })
+}
+
 fn storage_profile(launch: &LaunchRecipe) -> Option<&str> {
     launch
         .arguments
