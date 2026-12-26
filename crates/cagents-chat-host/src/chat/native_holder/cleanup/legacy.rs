@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -18,13 +19,52 @@ pub(super) struct Legacy {
 
 type Candidate = (TerminalId, Process, ReceiptKind);
 
-static INDEX: Mutex<Option<(PathBuf, Arc<Legacy>)>> = Mutex::new(None);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DirectoryStamp {
+    device: u64,
+    inode: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl DirectoryStamp {
+    fn read(directory: &Path) -> Result<Option<Self>, String> {
+        crate::secure_file::reject_symlink_components(directory).map_err(message)?;
+        match fs::symlink_metadata(directory) {
+            Ok(metadata) => Ok(Some(Self {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            })),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(message(error)),
+        }
+    }
+}
+
+type CachedIndex = (PathBuf, Option<DirectoryStamp>, Arc<Legacy>);
+
+static INDEX: Mutex<Option<CachedIndex>> = Mutex::new(None);
 
 impl Legacy {
-    pub(super) fn for_directory(directory: &Path) -> Result<(Arc<Self>, bool), String> {
+    pub(super) fn invalidate(directory: &Path) {
         let mut index = INDEX.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some((path, legacy)) = &*index
+        if index.as_ref().is_some_and(|(path, _, _)| path == directory) {
+            *index = None;
+        }
+    }
+
+    pub(super) fn for_directory(directory: &Path) -> Result<(Arc<Self>, bool), String> {
+        let stamp = DirectoryStamp::read(directory)?;
+        let mut index = INDEX.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((path, cached_stamp, legacy)) = &*index
             && path == directory
+            && *cached_stamp == stamp
         {
             return Ok((Arc::clone(legacy), false));
         }
@@ -33,8 +73,37 @@ impl Legacy {
             legacy.add(terminal, &holder);
         }
         let legacy = Arc::new(legacy);
-        *index = Some((directory.to_path_buf(), Arc::clone(&legacy)));
+        *index = Some((directory.to_path_buf(), stamp, Arc::clone(&legacy)));
         Ok((legacy, true))
+    }
+
+    /// Scan `directory` for flat receipt filenames belonging to `terminal`,
+    /// catching files published or exported after a cached index scan (even
+    /// within the same filesystem timestamp tick).
+    pub(super) fn scan_terminal_files(
+        directory: &Path,
+        terminal: TerminalId,
+    ) -> Result<Vec<Process>, String> {
+        crate::secure_file::reject_symlink_components(directory).map_err(message)?;
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(message(error)),
+        };
+        let mut owners = BTreeSet::new();
+        for entry in entries {
+            let entry = entry.map_err(message)?;
+            let filename = entry.file_name();
+            if let Some((candidate, holder, _)) = filename.to_str().and_then(parse_name)
+                && candidate == terminal
+            {
+                owners.insert((holder.pid, holder.start));
+            }
+        }
+        Ok(owners
+            .into_iter()
+            .map(|(pid, start)| Process { pid, start })
+            .collect())
     }
 
     fn add(&mut self, terminal: TerminalId, holder: &Process) {
@@ -145,8 +214,9 @@ impl Legacy {
                 }
             }
         }
+        let stamp = DirectoryStamp::read(directory)?;
         *INDEX.lock().unwrap_or_else(|error| error.into_inner()) =
-            Some((directory.to_path_buf(), Arc::new(legacy)));
+            Some((directory.to_path_buf(), stamp, Arc::new(legacy)));
         Ok(())
     }
 }

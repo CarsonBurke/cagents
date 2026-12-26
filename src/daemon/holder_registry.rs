@@ -627,6 +627,21 @@ impl Record {
         let _ = self.remove_checked(directory, None, || {}, || {});
     }
 
+    /// Retire a stopped socket and discovery record for this exact dead holder.
+    /// Callers must hold the daemon lease and authenticate authority over `self`
+    /// (including [`OriginalRole`] for a cross-role record) before calling.
+    /// Returns `Ok(true)` once `<id>.json` no longer names `*self`, `Ok(false)`
+    /// if the holder, root, or socket is still live (or was replaced mid-check),
+    /// and `Err` on unsafe discovery or I/O errors.
+    #[cfg(feature = "host")]
+    pub fn retire_dead_discovery(&self, directory: &Path) -> io::Result<bool> {
+        if !process_exited_strict(&self.holder)? || !self.root.is_gone() {
+            return Ok(false);
+        }
+        Ok(self.remove_checked(directory, None, || {}, || {})?
+            || !retirement_pending_in(directory, self)?)
+    }
+
     #[cfg(feature = "host")]
     fn remove_checked(
         &self,
@@ -770,6 +785,48 @@ impl Record {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Whether `process` has exited (reaped, replaced by another process, or an
+/// unreaped zombie), propagating inspection errors instead of treating them as
+/// absence.
+#[cfg(all(feature = "host", target_os = "linux"))]
+fn process_exited_strict(process: &Process) -> io::Result<bool> {
+    let stat = match fs::read(format!("/proc/{}/stat", process.pid)).map_err(exited_as_absent) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            // SAFETY: signal 0 delivers nothing and only checks permission.
+            if process.pid > 0
+                && unsafe { libc::kill(process.pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            {
+                return Ok(true);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let (_, start) = crate::model::agent_recovery::process_identity(&stat)
+        .ok_or_else(|| io::Error::other("invalid holder process identity"))?;
+    let state = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|end| {
+            stat[end + 1..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+        })
+        .copied()
+        .ok_or_else(|| io::Error::other("invalid holder process state"))?;
+    Ok(start != process.start || matches!(state, b'Z' | b'X'))
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn process_exited_strict(process: &Process) -> io::Result<bool> {
+    let pid = u32::try_from(process.pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid holder pid"))?;
+    crate::pinned_process::exited_since(pid, process.start)
 }
 
 #[cfg(feature = "host")]

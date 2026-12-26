@@ -41,6 +41,12 @@ const ARGUMENT: &str = "--cagents-native-holder";
 /// earlier version takes no holder with a later number.
 const PROTOCOL: u32 = 3;
 const TIMEOUT: Duration = Duration::from_secs(5);
+// Final teardown during Drop bounds each SQLite busy wait to a slice of this
+// window so a single busy lock or transient discovery-removal error still
+// gets multiple retries without hanging unboundedly when runtime storage is
+// unavailable.
+const FINAL_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+const FINAL_RELEASE_BUSY_SLICE: Duration = Duration::from_secs(2);
 // RPCs that fsync durable lineage records to XDG_DATA_HOME need headroom beyond
 // the 5s memory-only control budget when the host disk is busy (#8650).
 const PERSIST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -648,6 +654,10 @@ impl Holder {
 
     pub fn close(&mut self) -> Result<(), String> {
         self.close_inner(false, DetachedWork::Stop)
+    }
+
+    pub fn close_retaining_receipt_with(&mut self, detached: DetachedWork) -> Result<(), String> {
+        self.close_inner(true, detached)
     }
 
     /// A holder too old to spare detached work stops it, as it always did.
@@ -1383,8 +1393,15 @@ struct Residence {
     child_events: ChildEvents,
     exit: super::exit::Watch,
     released: Option<super::cleanup::ReceiptKind>,
+    /// Whether teardown has begun signalling the provider, so control loss
+    /// must drop `Residence` to finish reaping and publish any accepted
+    /// receipt (including a timed Codex park) instead of returning to `orphan`.
+    release_started: bool,
     /// Whether a release has stopped the provider, recorded or not.
     provider_stopped: bool,
+    /// Whether `finish_release` has already run its bounded final retry loop,
+    /// so `Drop` does not repeat a failed final release after `serve_if_requested`.
+    final_release_attempted: bool,
     _working_directory: Option<std::fs::File>,
     provider_pidfd: crate::pinned_process::PinnedProcess,
     owner_application: String,
@@ -1510,7 +1527,9 @@ impl Residence {
             child_events,
             exit,
             released: None,
+            release_started: false,
             provider_stopped: false,
+            final_release_attempted: false,
             #[cfg(target_os = "macos")]
             update_server: None,
             #[cfg(target_os = "macos")]
@@ -1525,24 +1544,23 @@ impl Residence {
         Ok(residence)
     }
 
-    #[cfg(target_os = "linux")]
     fn exited(&self) -> bool {
-        self.recovery
-            .server_process
-            .as_ref()
-            .map_or_else(|| self.child.exited(), |server| !server.is_current())
-    }
-
-    #[cfg(target_os = "macos")]
-    fn exited(&self) -> bool {
-        self.provider_pidfd.exited().unwrap_or(false)
+        self.provider_stopped || self.provider_pidfd.exited().unwrap_or(false)
     }
 
     fn release(&mut self) -> Result<super::cleanup::ReceiptKind, String> {
+        self.release_with_busy_timeout(None)
+    }
+
+    fn release_with_busy_timeout(
+        &mut self,
+        busy_timeout: Option<Duration>,
+    ) -> Result<super::cleanup::ReceiptKind, String> {
         use super::cleanup::ReceiptKind;
         if let Some(kind) = self.released {
             return Ok(kind);
         }
+        self.release_started = true;
         if !self
             .child
             .terminate(Duration::from_secs(2))
@@ -1598,6 +1616,7 @@ impl Residence {
             kind,
             self.indexed_receipts,
             self.codex_parked.as_ref(),
+            busy_timeout,
         )?;
         #[cfg(target_os = "linux")]
         if self.codex_parked.is_some() {
@@ -1612,10 +1631,61 @@ impl Residence {
         Ok(kind)
     }
 
+    fn finish_release(&mut self) -> bool {
+        if self.released.is_some() || self.final_release_attempted {
+            return self.released.is_some();
+        }
+        self.final_release_attempted = true;
+        // No completion receipt or discovery retirement until every owned
+        // descendant is reaped. A stuck child leaves this small owner alive.
+        #[cfg(target_os = "linux")]
+        while !self
+            .child
+            .terminate(Duration::from_secs(2))
+            .unwrap_or(false)
+        {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        #[cfg(target_os = "macos")]
+        self.recover_committed_release();
+        // This helper can lose sight of detached work. Bound its final
+        // attempt and preserve the discovery record when proof is unavailable.
+        #[cfg(target_os = "macos")]
+        if !self
+            .child
+            .terminate(Duration::from_secs(2))
+            .unwrap_or(false)
+            || !self.child.release_complete()
+        {
+            return false;
+        }
+        // Only that wait is unbounded. Once the provider is gone, a release
+        // that cannot be recorded (its runtime directory removed, say) would
+        // otherwise retry forever. Without the receipt, a daemon still
+        // settles the close from the ended holder and provider, as for a
+        // holder that was killed.
+        let deadline = Instant::now() + FINAL_RELEASE_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let busy_timeout = remaining.clamp(Duration::from_millis(1), FINAL_RELEASE_BUSY_SLICE);
+            match self.release_with_busy_timeout(Some(busy_timeout)) {
+                Ok(_) => return true,
+                Err(error) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        eprintln!("Native holder could not record its release: {error}");
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(100).min(remaining));
+                }
+            }
+        }
+    }
+
     fn pinned_launch_directory(
         &self,
     ) -> Result<(crate::agent_execution::DirectoryIdentity, &std::fs::File), String> {
-        if self.released.is_some() {
+        if self.released.is_some() || self.release_started {
             return Err("Original native provider was released".into());
         }
         ensure_provider_live(&self.provider_pidfd)?;
@@ -1738,11 +1808,11 @@ impl Residence {
     }
 
     /// Whether to wait for another daemon once this one's connection is gone.
-    /// With its provider stopped there is nothing to keep for one, and its
-    /// socket may be gone too. Ending lets [`Drop`] try the release again and
-    /// a daemon settle the close if that fails.
+    /// Once teardown has started or the provider is stopped there is nothing to
+    /// keep for another daemon, and its socket may be gone too. Ending lets
+    /// `finish_release` / [`Drop`] complete reaping and receipt publication.
     fn outlives_control(&self) -> bool {
-        self.recovery.is_durable() && !self.provider_stopped
+        self.recovery.is_durable() && !self.provider_stopped && !self.release_started
     }
 
     fn attend(&mut self, control: UnixStream) -> bool {
@@ -2284,45 +2354,7 @@ impl Drop for Listener {
 
 impl Drop for Residence {
     fn drop(&mut self) {
-        if self.released.is_some() {
-            return;
-        }
-        // No completion receipt or discovery retirement until every owned
-        // descendant is reaped. A stuck child leaves this small owner alive.
-        #[cfg(target_os = "linux")]
-        while !self
-            .child
-            .terminate(Duration::from_secs(2))
-            .unwrap_or(false)
-        {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        #[cfg(target_os = "macos")]
-        self.recover_committed_release();
-        // This helper can lose sight of detached work. Bound its final
-        // attempt and preserve the discovery record when proof is unavailable.
-        #[cfg(target_os = "macos")]
-        if !self
-            .child
-            .terminate(Duration::from_secs(2))
-            .unwrap_or(false)
-            || !self.child.release_complete()
-        {
-            return;
-        }
-        // Only that wait is unbounded. Once the provider is gone, a release
-        // that cannot be recorded (its runtime directory removed, say) would
-        // otherwise retry forever. Without the receipt, a daemon still
-        // settles the close from the ended holder and provider, as for a
-        // holder that was killed.
-        let deadline = Instant::now() + TIMEOUT;
-        while let Err(error) = self.release() {
-            if Instant::now() >= deadline {
-                eprintln!("Native holder could not record its release: {error}");
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let _ = self.finish_release();
     }
 }
 
@@ -2541,7 +2573,13 @@ extern "C" fn serve_if_requested() {
     }
     let control = unsafe { UnixStream::from_raw_fd(fd) };
     let mut provider_started = false;
-    let result = (|| {
+    enum ExitProof {
+        Proved,
+        #[cfg(target_os = "macos")]
+        ReleasedUnproved,
+        Failed,
+    }
+    let result: Result<ExitProof, String> = (|| {
         let Some(Request::Spawn {
             protocol: PROTOCOL,
             spawn,
@@ -2571,40 +2609,51 @@ extern "C" fn serve_if_requested() {
                 return Err(error);
             }
         };
-        residence.send_with_memory(
-            &control,
-            &Report::Started {
-                protocol: PROTOCOL,
-                record: residence.record.clone(),
-                directory_pin: true,
-                sparing_release: true,
-            },
-            memory_observation,
-            START_TIMEOUT,
-        )?;
-        if residence.attend(control.try_clone().map_err(|error| error.to_string())?) {
+        if residence
+            .send_with_memory(
+                &control,
+                &Report::Started {
+                    protocol: PROTOCOL,
+                    record: residence.record.clone(),
+                    directory_pin: true,
+                    sparing_release: true,
+                },
+                memory_observation,
+                START_TIMEOUT,
+            )
+            .is_ok()
+            && residence.attend(control.try_clone().map_err(|error| error.to_string())?)
+        {
             drop(control);
             while residence.orphan() {}
         }
+        let released = residence.finish_release();
         #[cfg(target_os = "linux")]
-        return Ok(());
-        #[cfg(target_os = "macos")]
-        return Ok(residence.child.cleanup_proved());
-    })();
-    #[cfg(target_os = "macos")]
-    if provider_started {
-        // The watch must cover the whole executed lifetime with no unknown
-        // fork. Regular teardown cannot infer that from an empty wait set.
-        std::process::exit(if result == Ok(true) {
-            CLEANUP_PROVED
+        let proof = if released {
+            ExitProof::Proved
         } else {
-            i32::from(result.is_err())
-        });
+            ExitProof::Failed
+        };
+        #[cfg(target_os = "macos")]
+        let proof = if !released {
+            ExitProof::Failed
+        } else if residence.child.cleanup_proved() {
+            ExitProof::Proved
+        } else {
+            ExitProof::ReleasedUnproved
+        };
+        Ok(proof)
+    })();
+    if provider_started {
+        let code = match result {
+            Ok(ExitProof::Proved) => CLEANUP_PROVED,
+            #[cfg(target_os = "macos")]
+            Ok(ExitProof::ReleasedUnproved) => 0,
+            Ok(ExitProof::Failed) | Err(_) => 1,
+        };
+        std::process::exit(code);
     }
-    #[cfg(target_os = "linux")]
-    let _ = (provider_started, result);
-    // Returning from the closure drops Residence/Server, whose teardown waits
-    // for ECHILD. This is an explicit receipt, not an inference from PID death.
+    // No provider process was spawned; cleanup is vacuously proved.
     std::process::exit(CLEANUP_PROVED);
 }
 
