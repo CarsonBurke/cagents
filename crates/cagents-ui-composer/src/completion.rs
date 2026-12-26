@@ -225,7 +225,7 @@ pub fn file_candidates<'a>(paths: &'a [String], indices: &[usize]) -> Vec<Candid
             name: &paths[index],
             also: &[],
             insertion: Cow::Borrowed(&paths[index]),
-            description: "Worktree file",
+            description: "",
         })
         .collect()
 }
@@ -615,7 +615,7 @@ mod tests {
                 name: path,
                 also: &[],
                 insertion: Cow::Borrowed(path),
-                description: "Worktree file",
+                description: "",
             })
             .collect()
     }

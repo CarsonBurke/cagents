@@ -2741,8 +2741,8 @@ hidden characters, and any draft that OMP suggests by itself aren't put in the
 message box: choose **Append provider's suggested draft** to add them. Hidden
 characters are then written out.
 
-For OMP the same menu also says when it reads messages you send while it works:
-**Reads messages at its next step** or **Reads messages when it's done**. Press
+For OMP the same menu also changes when it reads messages you send while it works:
+**Read at next step** or **Wait until turn ends**. Press
 it to change that.
 
 Subagents have tabs with their own transcript and status. When a Codex subagent

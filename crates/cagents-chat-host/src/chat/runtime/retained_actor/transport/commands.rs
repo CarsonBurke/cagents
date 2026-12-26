@@ -314,6 +314,39 @@ impl RemoteActor {
             Duration::ZERO,
         )
     }
+    /// Status of inputs submitted by this daemon's local proxy.
+    pub(in crate::chat::runtime) fn local_input_status(
+        &self,
+    ) -> crate::chat::runtime::LocalInputStatus {
+        let pending = self.0.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let uncertain = self
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(uncertain) = uncertain.as_ref() {
+            if uncertain.unsettleable && uncertain.retransmit.is_none() {
+                return crate::chat::runtime::LocalInputStatus::Unsettleable;
+            }
+            return crate::chat::runtime::LocalInputStatus::InFlight;
+        }
+        if !pending.is_empty() || self.0.recovering_inputs.load(Ordering::Acquire) {
+            return crate::chat::runtime::LocalInputStatus::InFlight;
+        }
+        crate::chat::runtime::LocalInputStatus::Clear
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    pub(in crate::chat::runtime) fn fixture_stop_settling_uncertain_input(&self) {
+        let identity = self
+            .0
+            .uncertain_input
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|uncertain| uncertain.identity.clone())
+            .expect("expected an uncertain input to mark unsettleable");
+        self.stop_settling(&identity, "fixture: uncertain input cannot be settled");
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn pending_inputs(&self) -> Vec<InputIdentity> {
         self.0

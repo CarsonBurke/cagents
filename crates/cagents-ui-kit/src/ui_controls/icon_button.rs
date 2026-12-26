@@ -72,6 +72,9 @@ pub struct IconButton<'a, Message> {
     soft: bool,
     /// Whether the tooltip opens above the control rather than below it.
     tip_above: bool,
+    /// Shared opacity handle for hover-revealed corner controls so their
+    /// symbolic SVG glyphs fade smoothly on the GPU.
+    fade: Option<super::Fade>,
     on_press: Option<Message>,
     id: Option<widget::Id>,
 }
@@ -116,6 +119,7 @@ fn control<'a, Message>(glyph: Glyph, label: TipBody<'a>) -> IconButton<'a, Mess
         tone: None,
         soft: false,
         tip_above: false,
+        fade: None,
         on_press: None,
         id: None,
     }
@@ -231,6 +235,13 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
+    /// Drives the glyph's GPU opacity from `fade`, for controls hosted inside
+    /// [`super::corner_actions`].
+    pub fn fade(mut self, fade: super::Fade) -> Self {
+        self.fade = Some(fade);
+        self
+    }
+
     /// Shows the chord bound to `action` beside the tooltip's title, read
     /// from the user's bindings, so the tooltip follows a rebind and says
     /// nothing for an action left unbound.
@@ -266,6 +277,7 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
             tone,
             soft,
             tip_above,
+            fade,
             on_press,
             id,
         } = control;
@@ -275,7 +287,10 @@ impl<'a, Message: Clone + 'a> From<IconButton<'a, Message>> for Element<'a, Mess
         let on = pressed == Some(true);
         let selected = (selected && enabled) || on;
         let glyph: Element<'a, Message> = match glyph {
-            Glyph::Icon(icon) => widget::icon(icon).size(scale.glyph()).into(),
+            Glyph::Icon(icon) => match fade {
+                Some(fade) => super::corner_actions::faded_icon(icon, scale.glyph(), fade),
+                None => widget::icon(icon).size(scale.glyph()).into(),
+            },
             // The spinner draws its own colour, so it takes the disabled
             // glyph's dimming here rather than from the button's style.
             Glyph::Activity(tone) => super::activity_spinner(

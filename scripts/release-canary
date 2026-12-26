@@ -35,6 +35,7 @@ import shlex
 import shutil
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -43,12 +44,20 @@ import urllib.error
 import urllib.request
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPTS_DIR.parent
 sys.path.insert(0, str(SCRIPTS_DIR))
+import prove_update_providers
 import script_loader
 
 torture = script_loader.load_sibling(__file__, "torture_restart", "torture-restart")
 REHEARSE = SCRIPTS_DIR / "rehearse-update"
 PTY_HELPER = SCRIPTS_DIR / "rehearse_update_pty.py"
+
+# Pre-0.2.20 macOS releases lacked the Darwin retained-actor SCM_RIGHTS watch
+# fix (#11296), so Claude chats on v0.2.18/v0.2.19 macOS lose readiness wakeups.
+# Seed with the counting Codex fixture when starting from < 0.2.20 on macOS,
+# and verify a fresh Claude chat on the upgraded >= 0.2.20 daemon instead.
+MACOS_CLAUDE_RETAINED_FIX_VERSION = (0, 2, 20)
 
 VERSION_RE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -409,6 +418,101 @@ def classify_update_failure(output: str) -> str:
     return "failed"
 
 
+def seed_chat_provider(target: str, from_version: str) -> str:
+    """Choose the offline fixture chat provider for the starting release."""
+    if target == "aarch64-apple-darwin" and parse_version(from_version) < MACOS_CLAUDE_RETAINED_FIX_VERSION:
+        return "codex"
+    return "claude"
+
+
+def should_verify_claude_after(target: str, from_version: str, target_version: str) -> bool:
+    """True when pre-upgrade seeded non-Claude on macOS and target_version should support Claude."""
+    return (
+        seed_chat_provider(target, from_version) != "claude"
+        and parse_version(target_version) >= MACOS_CLAUDE_RETAINED_FIX_VERSION
+    )
+
+
+def _is_confined_path(path: Path, root_resolved: Path) -> bool:
+    """Return True when path is not a symlink and resolves beneath root_resolved."""
+    try:
+        if path.is_symlink():
+            return False
+        resolved = path.resolve(strict=True)
+    except OSError:
+        return False
+    return resolved == root_resolved or resolved.is_relative_to(root_resolved)
+
+
+def _copy_confined_file(src: Path, dest: Path, root_resolved: Path) -> None:
+    """Copy one non-symlink regular file confined inside root_resolved."""
+    try:
+        if not _is_confined_path(src, root_resolved):
+            return
+        st = src.lstat()
+        if not stat.S_ISREG(st.st_mode):
+            return
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dest, follow_symlinks=False)
+    except OSError:
+        pass
+
+
+def _copy_confined_tree(src_dir: Path, dest_dir: Path, root_resolved: Path) -> None:
+    """Recursively copy non-symlink regular files from src_dir beneath root_resolved."""
+    if not _is_confined_path(src_dir, root_resolved):
+        return
+    try:
+        if not stat.S_ISDIR(src_dir.lstat().st_mode):
+            return
+    except OSError:
+        return
+    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+        current = Path(dirpath)
+        if not _is_confined_path(current, root_resolved):
+            dirnames[:] = []
+            continue
+        dirnames[:] = [
+            name for name in dirnames
+            if _is_confined_path(current / name, root_resolved)
+        ]
+        rel_dir = current.relative_to(src_dir)
+        for name in filenames:
+            _copy_confined_file(current / name, dest_dir / rel_dir / name, root_resolved)
+
+
+def collect_diagnostics(root: Path, output_dir: Path) -> None:
+    """Best-effort copy of confined rehearsal, update, and fixture diagnostics."""
+    try:
+        root_resolved = root.resolve(strict=True)
+    except OSError:
+        return
+    _copy_confined_tree(root / "logs", output_dir / "rehearsal-logs", root_resolved)
+    diag = output_dir / "diagnostics"
+    for rel, dest_name in (
+        ("ledger.jsonl", "ledger.jsonl"),
+        ("home/.claude/fixture-launches", "claude-fixture-launches"),
+        ("home/.claude/fixture-turns.jsonl", "claude-fixture-turns.jsonl"),
+    ):
+        _copy_confined_file(root / rel, diag / dest_name, root_resolved)
+    extra_dirs: list[tuple[str, Path]] = [
+        ("update-logs/macos", root / "home/Library/Application Support/cagents-install/.update"),
+        ("update-logs/linux", root / "home/.local/share/cagents-install/.update"),
+        ("daemon-logs/xdg-state", root / "home/.local/state/cagents/logs"),
+        ("daemon-logs/xdg-data", root / "home/.local/share/cagents/logs"),
+    ]
+    app_support = root / "home/Library/Application Support"
+    if _is_confined_path(app_support, root_resolved):
+        try:
+            for entry in sorted(app_support.glob("dev.cagents.*")):
+                if _is_confined_path(entry, root_resolved):
+                    extra_dirs.append((f"daemon-logs/{entry.name}", entry / "logs"))
+        except OSError:
+            pass
+    for label, src_dir in extra_dirs:
+        _copy_confined_tree(src_dir, diag / label, root_resolved)
+
+
 class CanarySession:
     def __init__(self, args: argparse.Namespace):
         self.args = args
@@ -565,9 +669,9 @@ class CanarySession:
         self.display_env["ICED_BACKEND"] = "tiny-skia"
         self.log(f"started headless weston ({wayland_socket})")
 
-    def install_claude_fixture_hooks(self) -> None:
-        """Install torture-restart's fixture-work/fixture-steer hooks so chat-composer-claude.sh
-        handles [torture-prompt: ...] directives deterministically."""
+    def install_fixture_providers(self) -> None:
+        """Install Claude fixture hooks and the counting Codex stand-in so both
+        providers handle [torture-prompt: ...] directives deterministically."""
         assert self.root is not None
         claude_cfg = self.root / "home/.claude"
         claude_cfg.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -588,6 +692,42 @@ class CanarySession:
             )
             os.chmod(hook, 0o755)
         (self.root / "ledger.jsonl").touch(mode=0o600)
+        prove_update_providers.install(self.root, REPO_ROOT / "tests", SCRIPTS_DIR, ["codex"])
+
+    def capture_chat_diagnostics(self, agent_id: str, label: str) -> None:
+        """Best-effort snapshot of agent status and transcript when a chat check times out.
+
+        Must never raise so a diagnostic failure cannot mask a real CanaryError.
+        """
+        def safe_cli(*args: str) -> tuple[int, dict | None, str, str]:
+            try:
+                return self.cli(*args, timeout=15.0)
+            except (subprocess.SubprocessError, OSError) as error:
+                return -1, None, "", f"{type(error).__name__}: {error}"
+
+        status_rc, status_out, status_raw, status_err = safe_cli("--no-start", "agent", "status", agent_id)
+        tx_rc, tx_out, tx_raw, tx_err = safe_cli("--no-start", "transcript", agent_id, "--limit", "50")
+        payload = {
+            "agent_id": agent_id,
+            "label": label,
+            "status": {"rc": status_rc, "data": status_out, "stdout": status_raw[-2000:], "stderr": status_err[-1000:]},
+            "transcript": {"rc": tx_rc, "data": tx_out, "stdout": tx_raw[-4000:], "stderr": tx_err[-1000:]},
+        }
+        try:
+            diag = self.output_dir / "diagnostics"
+            diag.mkdir(parents=True, exist_ok=True)
+            (diag / f"chat-{label}.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+        status_data = status_out.get("data") if isinstance(status_out, dict) else None
+        agent_data = status_data.get("agent") if isinstance(status_data, dict) else None
+        run_data = status_data.get("run") if isinstance(status_data, dict) else None
+        agent_dict = agent_data if isinstance(agent_data, dict) else {}
+        run_dict = run_data if isinstance(run_data, dict) else {}
+        self.log(
+            f"chat diagnostics ({label}): status_rc={status_rc} state={run_dict.get('state')!r} "
+            f"error={run_dict.get('error')!r} session={agent_dict.get('session')!r}"
+        )
 
     def open_initial_window(self) -> None:
         assert self.root is not None and self.from_version is not None
@@ -643,13 +783,19 @@ class CanarySession:
         deadline = time.monotonic() + timeout
         last_count = 0
         while time.monotonic() < deadline:
-            rc, out, _, _ = self.cli("--no-start", "transcript", agent_id, "--limit", "100", timeout=20.0)
-            if rc == 0 and out and out.get("ok"):
-                entries = (out.get("data") or {}).get("entries") or []
+            try:
+                rc, out, _, _ = self.cli("--no-start", "transcript", agent_id, "--limit", "100", timeout=20.0)
+            except (subprocess.SubprocessError, OSError):
+                time.sleep(0.5)
+                continue
+            if rc == 0 and isinstance(out, dict) and out.get("ok"):
+                data = out.get("data")
+                entries = (data.get("entries") if isinstance(data, dict) else None) or []
                 replies = sum(
                     1
                     for entry in entries
-                    if entry.get("kind") == "assistant"
+                    if isinstance(entry, dict)
+                    and entry.get("kind") == "assistant"
                     and re.search(rf"\b{re.escape(token)}\b", str(entry.get("text") or ""))
                 )
                 last_count = replies
@@ -688,7 +834,7 @@ class CanarySession:
         t_install = time.monotonic()
         self.root = Path(torture.make_private_root("c"))
         self.rehearse("init")
-        self.install_claude_fixture_hooks()
+        self.install_fixture_providers()
         self.rehearse("feed", "--github", self.repository)
         self.rehearse("install", str(self.dl_dir), self.from_version, str(self.dl_dir / installer))
         self.timings_ms["install_from"] = round((time.monotonic() - t_install) * 1000.0, 1)
@@ -731,9 +877,11 @@ class CanarySession:
         if not term_counter.exists():
             raise CanaryError("not run", "seeded terminal never produced output before upgrade")
 
+        chat_provider = seed_chat_provider(self.target, self.from_version)
+        self.details["seed_provider"] = chat_provider
         rc, chat_out, _, err = self.cli(
             "agent", "spawn",
-            "--provider", "claude",
+            "--provider", chat_provider,
             "--surface", "chat",
             "--project", str(project),
             "--name", "canary-chat",
@@ -742,12 +890,22 @@ class CanarySession:
             timeout=60.0,
         )
         if rc != 0 or not chat_out or not chat_out.get("ok"):
-            raise CanaryError("not run", f"fixture chat spawn failed on {self.from_version}: {err.strip()[-400:]}")
+            raise CanaryError(
+                "not run",
+                f"fixture {chat_provider} chat spawn failed on {self.from_version}: {err.strip()[-400:]}",
+            )
         chat_id = chat_out["data"]["agent"]["id"]
         if self.wait_for_transcript_token(chat_id, "canary-seed", timeout=35.0) != 1:
-            raise CanaryError("not run", f"fixture chat did not answer initial prompt on {self.from_version}")
+            self.capture_chat_diagnostics(chat_id, "seed")
+            raise CanaryError(
+                "not run",
+                f"fixture {chat_provider} chat did not answer initial prompt on {self.from_version}",
+            )
         self.timings_ms["seed"] = round((time.monotonic() - t_seed) * 1000.0, 1)
-        self.log(f"seeded terminal ({term_id}), fixture chat ({chat_id}), and window in {self.timings_ms['seed']:.0f}ms")
+        self.log(
+            f"seeded terminal ({term_id}), {chat_provider} fixture chat ({chat_id}), "
+            f"and window in {self.timings_ms['seed']:.0f}ms"
+        )
 
         # 4. Wait for vVERSION to appear on GitHub Releases (0s if already published).
         t_wait = time.monotonic()
@@ -828,7 +986,10 @@ class CanarySession:
 
         # 7. Verify upgraded daemon, version, terminal, chat, queued prompt, and window.
         t_verify = time.monotonic()
-        rc, _, out_ver_after, err_ver_after = self.cli("--version", json_mode=False)
+        try:
+            rc, _, out_ver_after, err_ver_after = self.cli("--version", json_mode=False)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"CLI --version failed after upgrade: {error}") from error
         if rc != 0 or f"cagents {self.version}" not in out_ver_after:
             raise CanaryError(
                 "failed",
@@ -838,9 +999,13 @@ class CanarySession:
         status_data = None
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
-            rc, status, _, _ = self.cli("--no-start", "daemon", "status", timeout=15.0)
-            data = (status or {}).get("data") if rc == 0 and status and status.get("ok") else None
-            if data and data.get("running") and data.get("daemon_version") == self.version:
+            try:
+                rc, status, _, _ = self.cli("--no-start", "daemon", "status", timeout=15.0)
+            except (subprocess.SubprocessError, OSError):
+                time.sleep(0.5)
+                continue
+            data = (status or {}).get("data") if rc == 0 and isinstance(status, dict) and status.get("ok") else None
+            if isinstance(data, dict) and data.get("running") and data.get("daemon_version") == self.version:
                 status_data = data
                 break
             time.sleep(0.5)
@@ -849,7 +1014,10 @@ class CanarySession:
         self.log(f"daemon is serving {self.version}")
 
         # Verify terminal survived and keeps running.
-        rc, term_list, _, err = self.cli("--no-start", "terminal", "list", "--all")
+        try:
+            rc, term_list, _, err = self.cli("--no-start", "terminal", "list", "--all")
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"terminal list failed after upgrade: {error}") from error
         terminals = ((term_list or {}).get("data") or {}).get("terminals") or []
         matching_terms = [t for t in terminals if (t.get("session") or {}).get("id") == term_id or t.get("id") == term_id]
         if rc != 0 or len(matching_terms) != 1:
@@ -866,12 +1034,18 @@ class CanarySession:
             time.sleep(0.2)
         if count_after <= count_before:
             raise CanaryError("failed", f"terminal counter stopped advancing after upgrade ({count_before} -> {count_after})")
-        rc, snap, _, err = self.cli("--no-start", "terminal", "snapshot", term_id)
+        try:
+            rc, snap, _, err = self.cli("--no-start", "terminal", "snapshot", term_id)
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"terminal snapshot failed after upgrade: {error}") from error
         if rc != 0 or not snap or not snap.get("ok"):
             raise CanaryError("failed", f"terminal snapshot failed after upgrade: {err.strip()[-300:]}")
 
         # Verify chat survived (not lost or doubled) and answers prompts cleanly.
-        rc, agent_list, _, err = self.cli("--no-start", "agent", "list")
+        try:
+            rc, agent_list, _, err = self.cli("--no-start", "agent", "list")
+        except (subprocess.SubprocessError, OSError) as error:
+            raise CanaryError("failed", f"agent list failed after upgrade: {error}") from error
         agents = ((agent_list or {}).get("data") or {}).get("agents") or []
         matching_chats = [a for a in agents if a.get("id") == chat_id or a.get("name") == "canary-chat"]
         if rc != 0 or len(matching_chats) != 1:
@@ -879,21 +1053,60 @@ class CanarySession:
 
         replies = self.wait_for_transcript_token(chat_id, "canary-active", timeout=45.0)
         if replies != 1:
+            self.capture_chat_diagnostics(chat_id, "active")
             raise CanaryError("failed", f"active prompt reply count after upgrade is {replies}, expected 1")
         replies = self.wait_for_transcript_token(chat_id, "canary-queued", timeout=45.0)
         if replies != 1:
+            self.capture_chat_diagnostics(chat_id, "queued")
             raise CanaryError("failed", f"queued prompt reply count after upgrade is {replies}, expected 1")
 
-        rc, after_out, _, err = self.cli(
-            "agent", "send", "canary-chat",
-            "--idempotency-key", "ik-canary-after",
-            "Canary post-upgrade check [torture-prompt: canary-after steps=1 sleep=0.2]",
-            timeout=30.0,
-        )
+        try:
+            rc, after_out, _, err = self.cli(
+                "agent", "send", "canary-chat",
+                "--idempotency-key", "ik-canary-after",
+                "Canary post-upgrade check [torture-prompt: canary-after steps=1 sleep=0.2]",
+                timeout=30.0,
+            )
+        except (subprocess.SubprocessError, OSError) as error:
+            self.capture_chat_diagnostics(chat_id, "after-send")
+            raise CanaryError("failed", f"post-upgrade prompt send failed: {error}") from error
         if rc != 0 or not after_out or not after_out.get("ok"):
             raise CanaryError("failed", f"post-upgrade prompt send failed: {err.strip()[-300:]}")
         if self.wait_for_transcript_token(chat_id, "canary-after", timeout=40.0) != 1:
+            self.capture_chat_diagnostics(chat_id, "after")
             raise CanaryError("failed", "post-upgrade prompt did not complete cleanly on new version")
+
+        if should_verify_claude_after(self.target, self.from_version, self.version):
+            try:
+                rc, claude_out, _, err = self.cli(
+                    "agent", "spawn",
+                    "--provider", "claude",
+                    "--surface", "chat",
+                    "--project", str(project),
+                    "--name", "canary-claude-after",
+                    "--idempotency-key", "ik-canary-claude-after",
+                    "Canary upgraded Claude check [torture-prompt: canary-claude-after steps=1 sleep=0.2]",
+                    timeout=60.0,
+                )
+            except (subprocess.SubprocessError, OSError) as error:
+                raise CanaryError(
+                    "failed",
+                    f"post-upgrade claude chat spawn timed out/failed on {self.version}: {error}",
+                ) from error
+            if rc != 0 or not claude_out or not claude_out.get("ok"):
+                raise CanaryError(
+                    "failed",
+                    f"post-upgrade claude chat spawn failed on {self.version}: {err.strip()[-300:]}",
+                )
+            claude_id = claude_out["data"]["agent"]["id"]
+            if self.wait_for_transcript_token(claude_id, "canary-claude-after", timeout=40.0) != 1:
+                self.capture_chat_diagnostics(claude_id, "claude-after")
+                raise CanaryError(
+                    "failed",
+                    f"post-upgrade claude chat did not answer on {self.version}",
+                )
+            self.details["verified_claude_after"] = True
+            self.log(f"verified fresh claude chat ({claude_id}) on upgraded {self.version}")
 
         # Verify the window came back on the new version.
         if not self.args.no_window:
@@ -954,9 +1167,6 @@ class CanarySession:
                     except OSError:
                         pass
         if self.root is not None:
-            logs_src = self.root / "logs"
-            if logs_src.is_dir():
-                shutil.copytree(logs_src, self.output_dir / "rehearsal-logs", dirs_exist_ok=True)
             try:
                 subprocess.run(
                     [str(REHEARSE), "--root", str(self.root), "stop"],
@@ -968,6 +1178,10 @@ class CanarySession:
                 pass
             try:
                 torture.end_root_processes(self.root)
+            except Exception:
+                pass
+            try:
+                collect_diagnostics(self.root, self.output_dir)
             except Exception:
                 pass
             if not self.args.keep:

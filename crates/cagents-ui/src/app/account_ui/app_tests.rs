@@ -1910,15 +1910,17 @@ fn account_conflict_presentation_distinguishes_origin_and_expected_login() {
     let reply = signed_in_as(&mut app, &id, "actual@example.com");
     let _ = app.update(reply);
     let state = app.account_ui.account(&id).unwrap();
-    assert_eq!(
-        app.account_ui.account_origin(state).as_deref(),
-        Some("Linked account")
+    assert!(
+        app.account_details_origin(state)
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("Linked folder: ")),
+        "{:?}",
+        app.account_details_origin(state)
     );
     assert!(app.account_ui.shown_in_switcher(state));
     let system = AccountState::new(Account::system(Provider::Codex));
-    // The CLI's own login is named by its address, so no line beneath
-    // it says where it lives.
-    assert_eq!(app.account_ui.account_origin(&system), None);
+    // An unnamed system login needs no separate origin line in details.
+    assert_eq!(app.account_details_origin(&system), None);
     // The address alone names a linked login the provider has only
     // once.
     assert_eq!(app.account_ui.display_name(state), "expected@example.com");
@@ -4310,7 +4312,6 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         assert!(previous.plan.is_some() && previous.credits.is_some());
                         assert!(state.usage().identity.is_some() && state.usage().present);
                         assert!(app.account_ui.shown_in_switcher(state));
-                        assert_eq!(app.account_ui.account_origin(state), None);
                         assert!(app.popup_accounts().any(|account| account.id == id));
                         assert!(
                             chip(state, "Fixture system", finished, AccountUsageDisplay::Left)
@@ -5154,7 +5155,7 @@ fn the_default_account_is_chosen_renamed_and_offered_to_new_conversations() {
         )
         .expect("a sole account with usage shows it");
     assert!(!accounts.choosable);
-    assert_eq!(accounts.gauge.unwrap().label, "Session usage: 60% left");
+    assert_eq!(accounts.gauge.unwrap().label, "5-hour usage: 60% left");
 }
 
 #[test]

@@ -572,11 +572,23 @@ fn by_name(socket: &Path) -> Option<Here> {
 
 fn arrival(status: &Status, back: bool) -> String {
     let version = &status.here.running;
-    let mut lines = vec![if back {
+    let headline = if back {
         format!("cagents {version} is back")
     } else {
-        format!("Updated to cagents {version}")
-    }];
+        match status.computer_counts() {
+            Some((done, total)) if done == total && total == 2 => {
+                format!("Both computers run cagents {version}")
+            }
+            Some((done, total)) if done == total => {
+                format!("All {total} computers run cagents {version}")
+            }
+            Some((done, total)) => {
+                format!("Updated to cagents {version} ({done} of {total} computers)")
+            }
+            None => format!("Updated to cagents {version}"),
+        }
+    };
+    let mut lines = vec![headline];
     lines.extend(status.exceptions());
     lines.join("\n")
 }
@@ -1336,5 +1348,98 @@ mod tests {
         assert_eq!(silent.data["version"], NEXT);
         assert_eq!(silent.data["updated"], true);
         assert!(json_notices.is_empty());
+    }
+
+    #[test]
+    fn arrival_reports_linked_computer_counts_and_keeps_single_and_rollback_unchanged() {
+        use cagents::update::face::Computer;
+
+        let computer = |name: &str, state: &str| Computer {
+            name: name.into(),
+            state: state.into(),
+            says: None,
+        };
+        let status_with = |computers: Vec<Computer>| Status {
+            here: Here {
+                running: "0.2.21".into(),
+                ..Here::default()
+            },
+            computers,
+            ..Status::default()
+        };
+
+        // Single computer (and apart-only): unchanged.
+        assert_eq!(
+            arrival(&status_with(vec![]), false),
+            "Updated to cagents 0.2.21"
+        );
+        assert_eq!(
+            arrival(
+                &status_with(vec![computer("server", Computer::APART)]),
+                false
+            ),
+            "Updated to cagents 0.2.21"
+        );
+
+        // Two computers: partial and complete.
+        assert_eq!(
+            arrival(
+                &status_with(vec![computer("laptop", Computer::ASLEEP)]),
+                false
+            ),
+            "Updated to cagents 0.2.21 (1 of 2 computers)\nlaptop updates when it's back"
+        );
+        assert_eq!(
+            arrival(
+                &status_with(vec![computer("laptop", Computer::UPDATED)]),
+                false
+            ),
+            "Both computers run cagents 0.2.21"
+        );
+
+        // Three computers: partial (1 of 3, 2 of 3) and complete.
+        assert_eq!(
+            arrival(
+                &status_with(vec![
+                    computer("workstation", "updating"),
+                    computer("laptop", Computer::ASLEEP),
+                ]),
+                false
+            ),
+            "Updated to cagents 0.2.21 (1 of 3 computers)\nlaptop updates when it's back"
+        );
+        assert_eq!(
+            arrival(
+                &status_with(vec![
+                    computer("workstation", Computer::UPDATED),
+                    computer("laptop", Computer::ASLEEP),
+                    computer("server", Computer::APART),
+                ]),
+                false
+            ),
+            "Updated to cagents 0.2.21 (2 of 3 computers)\nlaptop updates when it's back"
+        );
+        assert_eq!(
+            arrival(
+                &status_with(vec![
+                    computer("workstation", Computer::UPDATED),
+                    computer("laptop", Computer::UPDATED),
+                ]),
+                false
+            ),
+            "All 3 computers run cagents 0.2.21"
+        );
+
+        // Going back keeps its own line.
+        assert_eq!(
+            arrival(
+                &status_with(vec![
+                    computer("workstation", Computer::UPDATED),
+                    computer("laptop", Computer::ASLEEP),
+                ]),
+                true
+            ),
+            "cagents 0.2.21 is back\nlaptop updates when it's back"
+        );
     }
 }

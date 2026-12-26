@@ -210,12 +210,17 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
     let send = match transition {
         ViewTransition::CheckingAccountUsage
         | ViewTransition::ChoosingAccount
-        | ViewTransition::PreparingAutomaticDraft => PendingSend::Waiting,
+        | ViewTransition::PreparingAutomaticDraft => Some(PendingSend::Waiting),
         ViewTransition::MovingAccount {
             send: Some(send), ..
-        } => send,
-        ViewTransition::ConnectingToPage { sends: true, .. } => PendingSend::Waiting,
-        _ => return body(text),
+        } => Some(send),
+        ViewTransition::ConnectingToPage { sends: true, .. } => Some(PendingSend::Waiting),
+        ViewTransition::WaitingForWorkspace
+        | ViewTransition::ConnectingToPage {
+            attaching: Some(Attaching::Choice),
+            ..
+        } => return body(text),
+        _ => None,
     };
     let mut row = widget::row::with_capacity(3)
         .push(crate::ui_controls::activity_spinner(
@@ -228,7 +233,7 @@ fn transition_status(transition: ViewTransition<'_>, card: CardId) -> Element<'s
                 .width(Length::Fill),
         );
     // Once cancelled, the move's answer is all that is left to wait for.
-    if send == PendingSend::Waiting {
+    if send == Some(PendingSend::Waiting) {
         row = row.push(
             crate::ui_controls::button::secondary("Cancel")
                 .on_press(action(Action::CancelAutomaticSend(card))),
@@ -1496,7 +1501,7 @@ const COMPLETION_CEILING: f32 = 7.0 * COMPLETION_ROW;
 const COMPLETION_INSET: f32 = space::XS;
 /// The `+` menu's width, which fits a row's name beside a few words of what
 /// it does.
-const COMPOSER_MENU_WIDTH: f32 = 340.0;
+const COMPOSER_MENU_WIDTH: f32 = 360.0;
 /// The `+` menu's list scrolls past ten rows, where a provider's commands
 /// and skills would otherwise cover the conversation.
 const COMPOSER_MENU_CEILING: f32 = 10.0 * COMPLETION_ROW;
@@ -2705,36 +2710,70 @@ fn noting_copy(
 
 /// One row of the composer's completion list.
 ///
-/// A row shows a short skill name, says what it does, and says whether it is a
-/// command or a skill: a command is the whole
-/// message and a skill is part of one, and a reader deciding where to type
-/// next needs to know which they just added.
+/// Commands already start with `/`, and `@` lists only files, so neither
+/// repeats its own kind word on every row. When commands and skills share one
+/// list, skills carry a quiet `"Skill"` tag so a reader knows which entries
+/// become part of a message rather than the whole message.
 ///
 /// It is an option of the list's list box, the selected one when it is
-/// highlighted; `id` is its button's, from [`completion_row_id`].
+/// highlighted; `id` is its button's, from [`completion_row_ids`].
 fn completion_row<'a>(
     row: completion::Candidate<'a>,
     id: widget::Id,
     highlighted: bool,
+    show_skill_badge: bool,
     message: Option<Message>,
 ) -> Element<'a, Message> {
     let kind = completion_kind(row.kind);
+    let full_label = row.label();
     // Named as the composer's other lists name a row: a reader moving
     // through the suggestions hears each one's kind and name, then what it
     // does.
-    let name = format!("{kind}: {}", row.label());
-    let mut button = menu_row(
-        MenuLead::None,
-        row.label(),
-        row.description,
-        Some(kind),
+    let name = format!("{kind}: {full_label}");
+    let (label, label_edge, description, description_edge): (
+        Cow<'a, str>,
+        crate::ui_controls::FadeEdge,
+        Cow<'a, str>,
+        crate::ui_controls::FadeEdge,
+    ) = if row.kind == completion::Kind::File {
+        match full_label.rsplit_once('/') {
+            Some((dir, file)) if !dir.is_empty() && !file.is_empty() => (
+                Cow::Owned(file.to_owned()),
+                crate::ui_controls::FadeEdge::Middle,
+                Cow::Owned(dir.to_owned()),
+                crate::ui_controls::FadeEdge::Start,
+            ),
+            _ => (
+                full_label,
+                crate::ui_controls::FadeEdge::Middle,
+                Cow::Borrowed(row.description),
+                crate::ui_controls::FadeEdge::End,
+            ),
+        }
+    } else {
+        (
+            full_label,
+            crate::ui_controls::FadeEdge::End,
+            Cow::Borrowed(row.description),
+            crate::ui_controls::FadeEdge::End,
+        )
+    };
+    let badge = (row.kind == completion::Kind::Skill && show_skill_badge).then_some(kind);
+    let accessible_description = row.description;
+    let mut button = menu_row_with_edges(
+        None,
+        label,
+        label_edge,
+        description,
+        description_edge,
+        badge,
         RowCurrent::Highlighted(highlighted),
     )
     .id(id)
     .name(name)
     .on_press_maybe(message);
-    if !row.description.is_empty() {
-        button = button.description(row.description);
+    if !accessible_description.is_empty() {
+        button = button.description(accessible_description);
     }
     crate::ui_controls::listbox::option(button, highlighted)
 }
@@ -2925,13 +2964,9 @@ fn activity_row<'a>(
     turn_state_row(glyph, label, None, elapsed, failure)
 }
 
-/// What leads a [`menu_row`]: nothing, in a list without icons, or the list
-/// grid's icon column, holding an icon or kept empty so that a row without
-/// one starts its name where the rows with one do.
-enum MenuLead {
-    None,
-    Column(Option<Icon>),
-}
+/// Height of the hairline divider inserted between Actions and Commands/Skills
+/// in the `+` menu (`space::XS` above and below + `1px` line).
+const COMPOSER_DIVIDER_HEIGHT: f32 = 2.0 * space::XS + design::BORDER_WIDTH;
 
 /// How a [`menu_row`] shows that it is the current row.
 #[derive(Clone, Copy)]
@@ -2947,62 +2982,95 @@ enum RowCurrent {
     Menu { enter: bool },
 }
 
-/// A one-line row of a composer list: what leads it, a name, what it does in
-/// muted text cut to the room left, and what kind of thing it is.
+/// A one-line row of a composer list: optional leading icon, a name, what it
+/// does in muted text cut to the room left, and an optional kind tag / Enter
+/// keycap kept uncrushed on the trailing edge.
 fn menu_row<'a>(
-    lead: MenuLead,
+    icon: Option<Icon>,
     label: impl Into<Cow<'a, str>> + 'a,
     description: impl Into<Cow<'a, str>> + 'a,
+    description_edge: crate::ui_controls::FadeEdge,
     kind: Option<&'a str>,
     current: RowCurrent,
 ) -> widget::button::Button<'a, Message> {
-    let mut cells: Vec<Element<'a, Message>> = Vec::new();
-    if let MenuLead::Column(icon) = lead {
-        cells.push(
-            icon.map_or_else(crate::ui_controls::empty_icon_slot, |icon| {
-                crate::ui_controls::icon_slot(
-                    widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE),
-                )
-            }),
+    menu_row_with_edges(
+        icon,
+        label,
+        crate::ui_controls::FadeEdge::End,
+        description,
+        description_edge,
+        kind,
+        current,
+    )
+}
+
+fn menu_row_with_edges<'a>(
+    icon: Option<Icon>,
+    label: impl Into<Cow<'a, str>> + 'a,
+    label_edge: crate::ui_controls::FadeEdge,
+    description: impl Into<Cow<'a, str>> + 'a,
+    description_edge: crate::ui_controls::FadeEdge,
+    kind: Option<&'a str>,
+    current: RowCurrent,
+) -> widget::button::Button<'a, Message> {
+    let description = description.into();
+    let mut lead_cells: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    if let Some(icon) = icon {
+        lead_cells.push(crate::ui_controls::icon_slot(
+            widget::icon(icon.handle()).size(design::COMPACT_ICON_SIZE),
+        ));
+    }
+    lead_cells.push(crate::ui_controls::fade_text(label).edge(label_edge).into());
+    if !description.is_empty() {
+        lead_cells.push(
+            crate::ui_controls::FadeText::caption(description)
+                .edge(description_edge)
+                .width(Length::Fill)
+                .into(),
         );
     }
-    cells.push(
-        design::body(label)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .into(),
-    );
-    cells.push(
-        crate::ui_controls::FadeText::caption(description)
-            .width(Length::Fill)
-            .into(),
-    );
-    cells.extend(kind.map(|kind| {
-        design::caption(kind)
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into()
-    }));
+    let lead = widget::row::with_children(lead_cells)
+        .spacing(step::GAP_S)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+
+    let mut trail_cells: Vec<Element<'a, Message>> = Vec::with_capacity(2);
+    if let Some(kind) = kind {
+        trail_cells.push(
+            design::caption(kind)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .wrapping(iced::widget::text::Wrapping::None)
+                .into(),
+        );
+    }
     if let RowCurrent::Menu { enter: true } = current {
-        cells.push(crate::interaction::key_caps(
+        trail_cells.push(crate::interaction::key_caps(
             &crate::interaction::KeyChord::new("Enter"),
         ));
     }
-    widget::button::custom(
-        widget::row::with_children(cells)
+    let content: Element<'a, Message> = if trail_cells.is_empty() {
+        lead.into()
+    } else {
+        // Measure trailing badge / Enter keycap first so long MCP command or
+        // skill names fade cleanly instead of crushing them at narrow widths.
+        let trail = widget::row::with_children(trail_cells)
             .spacing(step::GAP_S)
-            .align_y(Alignment::Center),
-    )
-    .class(match current {
-        // The control surface rings keyboard focus, so a row Tab reached
-        // does not read as the highlighted one.
-        RowCurrent::Highlighted(highlighted) => {
-            crate::ui_controls::control_style(highlighted, None)
-        }
-        RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
-        RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
-    })
-    .padding(iced::Padding::from([0.0, design::list::INSET]))
-    .height(Length::Fixed(COMPLETION_ROW))
-    .width(Length::Fill)
+            .align_y(Alignment::Center);
+        crate::ui_controls::trailing_apart(lead, trail, step::GAP_S, 0.0)
+    };
+    widget::button::custom(content)
+        .class(match current {
+            // The control surface rings keyboard focus, so a row Tab reached
+            // does not read as the highlighted one.
+            RowCurrent::Highlighted(highlighted) => {
+                crate::ui_controls::control_style(highlighted, None)
+            }
+            RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
+            RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
+        })
+        .padding(iced::Padding::from([0.0, design::list::INSET]))
+        .height(Length::Fixed(COMPLETION_ROW))
+        .width(Length::Fill)
 }
 
 /// The height of one completion row and of the list showing `count` of them.
@@ -3028,14 +3096,63 @@ pub(super) fn completion_scroll(target: Target, offset: f32) -> Task<Message> {
     )
 }
 
-/// Scrolls the `+` menu's list so its `row` is in view.
-pub(super) fn reveal_composer_row(target: Target, row: usize) -> Task<Message> {
-    crate::interaction::reveal_list_selection(
-        card_control_id(target.card, COMPOSER_ROWS),
-        row,
-        COMPLETION_ROW,
-        0.0,
-    )
+/// Scrolls the `+` menu's list so its `row` is in view, accounting for the
+/// hairline divider between Actions and Commands/Skills when `after_divider`
+/// is true.
+pub(super) fn reveal_composer_row(
+    target: Target,
+    row: usize,
+    after_divider: bool,
+) -> Task<Message> {
+    let top = row as f32 * COMPLETION_ROW
+        + if after_divider {
+            COMPOSER_DIVIDER_HEIGHT
+        } else {
+            0.0
+        };
+    struct RevealRow {
+        id: widget::Id,
+        top: f32,
+        height: f32,
+    }
+    impl<T> iced::advanced::widget::Operation<T> for RevealRow {
+        fn traverse(
+            &mut self,
+            visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>),
+        ) {
+            visit(self);
+        }
+
+        fn scrollable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            content: iced::Rectangle,
+            translation: iced::Vector,
+            state: &mut dyn iced::advanced::widget::operation::Scrollable,
+        ) {
+            if id != Some(&self.id) {
+                return;
+            }
+            state.scroll_to(
+                iced::advanced::widget::operation::scrollable::AbsoluteOffset {
+                    x: None,
+                    y: Some(crate::interaction::selection_offset(
+                        self.top,
+                        self.height,
+                        bounds.height,
+                        content.height,
+                        translation.y,
+                    )),
+                },
+            );
+        }
+    }
+    iced::advanced::widget::operate(RevealRow {
+        id: card_control_id(target.card, COMPOSER_ROWS),
+        top,
+        height: COMPLETION_ROW,
+    })
 }
 
 /// Which end of the loaded window a history request is extending.
@@ -3991,10 +4108,16 @@ impl Cagents {
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let in_box = self.quick_chat.card(card).is_some();
-        let trailing_clearance = if !in_box && self.pane_shows_inspector_toggle(card) {
-            crate::app::pane_inspector::TOGGLE_CLEARANCE
-        } else {
+        // The pane's own inspector toggle and split-view controls stay hidden
+        // at rest and fade in on top-band hover or keyboard focus, so resting
+        // transcripts and messages reserve no trailing gap. Only active
+        // transient top bars (Find bar, Image viewer toolbar) clear the corner
+        // pill so their right-edge buttons remain clickable.
+        let trailing_clearance = 0.0;
+        let transient_bar_clearance = if in_box {
             0.0
+        } else {
+            self.pane_corner_clearance(card)
         };
         if let Some(done) = self.unnamed_agent_view(card) {
             return done;
@@ -4004,6 +4127,11 @@ impl Cagents {
                 runtime.pending_admission_view(trailing_clearance, self.pending_pane(card))
             }
             Some(CardRuntime::Chat(runtime)) => {
+                let active_clearance = if runtime.find.is_some() || runtime.image_viewer.is_some() {
+                    transient_bar_clearance
+                } else {
+                    0.0
+                };
                 let place = self.chat_place(runtime);
                 let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,
@@ -4078,7 +4206,7 @@ impl Cagents {
                     } else {
                         self.body_height()
                     },
-                    trailing_clearance,
+                    active_clearance,
                     place,
                     !self.composer_covered(card),
                     accounts,

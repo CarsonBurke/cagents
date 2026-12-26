@@ -892,6 +892,8 @@ pub fn overflow_fade_x<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(crate::design::base),
         headers: false,
+        rail: 0.0,
+        radius: cosmic::iced::border::Radius::from(0.0),
     })
 }
 
@@ -906,6 +908,37 @@ pub fn overflow_fade_x_over<'a, Message: 'a>(
         axis: Axis::Horizontal,
         fill: Box::new(fill),
         headers: false,
+        rail: 0.0,
+        radius: cosmic::iced::border::Radius::from(0.0),
+    })
+}
+
+/// As [`overflow_fade_x_over`], leaving `rail` pixels at the bottom unfaded so
+/// a visible horizontal scrollbar rail and thumb keep full strength.
+pub fn overflow_fade_x_with_rail<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
+    rail: f32,
+) -> Element<'a, Message> {
+    overflow_fade_x_with_rail_rounded(content, fill, rail, cosmic::iced::border::Radius::from(0.0))
+}
+
+/// As [`overflow_fade_x_with_rail`], shaping the fade's outer corners to
+/// `radius` so horizontal fades inside a vertically clipped rounded frame stay
+/// inside its inner corner arcs.
+pub fn overflow_fade_x_with_rail_rounded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
+    rail: f32,
+    radius: cosmic::iced::border::Radius,
+) -> Element<'a, Message> {
+    Element::new(OverflowFade {
+        content: content.into(),
+        axis: Axis::Horizontal,
+        fill: Box::new(fill),
+        headers: false,
+        rail,
+        radius,
     })
 }
 
@@ -928,11 +961,23 @@ pub fn overflow_fade_y<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
 ) -> Element<'a, Message> {
+    overflow_fade_y_rounded(content, fill, cosmic::iced::border::Radius::from(0.0))
+}
+
+/// As [`overflow_fade_y`], shaping the fade's outer corners to `radius` so
+/// fades inside a rounded bordered frame stay inside its inner corner arc.
+pub fn overflow_fade_y_rounded<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    fill: impl Fn(&Theme) -> cosmic::iced::Color + 'a,
+    radius: cosmic::iced::border::Radius,
+) -> Element<'a, Message> {
     Element::new(OverflowFade {
         content: content.into(),
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: false,
+        rail: crate::design::SCROLLBAR_GUTTER,
+        radius,
     })
 }
 
@@ -954,6 +999,8 @@ pub fn overflow_fade_y_under_headers<'a, Message: 'a>(
         axis: Axis::Vertical,
         fill: Box::new(fill),
         headers: true,
+        rail: crate::design::SCROLLBAR_GUTTER,
+        radius: cosmic::iced::border::Radius::from(0.0),
     })
 }
 
