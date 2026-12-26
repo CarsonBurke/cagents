@@ -1733,8 +1733,8 @@ fn hosted(
         (
             availability_rank(*availability),
             !has_pane.contains(chat),
-            std::cmp::Reverse(super::super::chat_activity_at(handle)),
             *rank,
+            std::cmp::Reverse(super::super::chat_activity_at(handle)),
             *chat,
         )
     });

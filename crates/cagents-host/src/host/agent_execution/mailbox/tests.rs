@@ -4647,9 +4647,13 @@ fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
 
     // First pass: neither resting half has a pane, so the sender is told once
     // in plain words and the courier schedules no retry spin.
-    let due = fixture.courier.deliver(host, true).unwrap();
+    let (due, failed) = fixture
+        .courier
+        .deliver_messages(host, &BTreeMap::new())
+        .unwrap();
     assert_eq!(
-        due, None,
+        (due, failed),
+        (None, false),
         "unreopenable resting halves must not schedule a retry spin"
     );
     let notices = registry
@@ -4674,7 +4678,13 @@ fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
 
     // Subsequent passes do not spin and do not duplicate the notice.
     for _ in 0..2 {
-        assert_eq!(fixture.courier.deliver(host, true).unwrap(), None);
+        assert_eq!(
+            fixture
+                .courier
+                .deliver_messages(host, &BTreeMap::new())
+                .unwrap(),
+            (None, false)
+        );
     }
     let notices = registry
         .lock()
@@ -4713,7 +4723,13 @@ fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
             created_ms: super::super::now() + 1,
         })
         .unwrap();
-    assert_eq!(fixture.courier.deliver(host, true).unwrap(), None);
+    assert_eq!(
+        fixture
+            .courier
+            .deliver_messages(host, &BTreeMap::new())
+            .unwrap(),
+        (None, false)
+    );
     let notices_b = registry
         .lock()
         .unwrap()

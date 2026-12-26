@@ -1060,6 +1060,11 @@ mod tests {
             path: spec.target.directory,
         };
         let mut store = registry.lock().unwrap();
+        let lineage = store
+            .succeed(paned_id, older_id, None, |_| false)
+            .unwrap()
+            .lineage;
+        assert_eq!(lineage, crate::agent_execution::Lineage(older_id));
         store
             .apply(&ModelEdit::SeedView {
                 scope: scope.clone(),
@@ -1149,13 +1154,6 @@ mod tests {
 
         // Place an older pane-less parked half in the same lineage with a
         // smaller UUID so it comes first in `live_availabilities()`.
-        let lineage = registry
-            .lock()
-            .unwrap()
-            .succeed(paned_id, older_id, None, |_| false)
-            .unwrap()
-            .lineage;
-        assert_eq!(lineage, crate::agent_execution::Lineage(older_id));
         let older_snapshot = chat::Snapshot {
             exited: true,
             provider_parked: true,

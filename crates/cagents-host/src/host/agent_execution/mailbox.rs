@@ -1762,8 +1762,8 @@ fn live_member_order(
     bool,
     bool,
     bool,
-    std::cmp::Reverse<Option<u64>>,
     usize,
+    std::cmp::Reverse<Option<u64>>,
     TerminalId,
 ) {
     let running = match entry.surface {
@@ -1793,8 +1793,8 @@ fn live_member_order(
         !running,
         entry.surface != crate::agent_execution::directory::Surface::Chat,
         !has_pane,
-        std::cmp::Reverse(active_at),
         rank,
+        std::cmp::Reverse(active_at),
         entry.id,
     )
 }
@@ -1846,8 +1846,8 @@ fn recipient(
                 !running,
                 member.session.surface != crate::agent_execution::directory::Surface::Chat,
                 !has_pane,
-                std::cmp::Reverse(member.active_at),
                 rank,
+                std::cmp::Reverse(member.active_at),
                 member.session.id,
             )
         })
@@ -5052,15 +5052,15 @@ impl Conversation {
     ) -> (
         bool,
         bool,
-        std::cmp::Reverse<Option<u64>>,
         usize,
+        std::cmp::Reverse<Option<u64>>,
         TerminalId,
     ) {
         (
             preferred != Some(self.id),
             !self.has_pane,
-            std::cmp::Reverse(self.active_at),
             self.succession_rank,
+            std::cmp::Reverse(self.active_at),
             self.id,
         )
     }
