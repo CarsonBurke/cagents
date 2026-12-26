@@ -60,7 +60,8 @@ pub(crate) fn decode_owner(bytes: &[u8]) -> io::Result<(HostSessionProof, u32)> 
         proof: HostSessionProof,
         pid: u32,
     }
-    let owner: Owner = serde_json::from_slice(bytes)?;
+    let owner: Owner = parse_lock_metadata(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok((owner.proof, owner.pid))
 }
 
