@@ -3139,6 +3139,7 @@ impl Cagents {
             self.run_once_started(target, IdleResumeAction::Submit { revision, mode }, true);
             return connecting;
         }
+        runtime.clear_stop_on_return();
         runtime.connect.ask();
         runtime.queue_written(true);
         self.persist();
@@ -3163,6 +3164,9 @@ impl Cagents {
         {
             let attempted = attempt.target;
             if let Some(runtime) = self.chat_runtime_mut(target) {
+                if matches!(pending, IdleResumeAction::Submit { .. }) {
+                    runtime.clear_stop_on_return();
+                }
                 runtime.idle_resume = Some((Some(attempted), pending));
                 let _ = runtime.present();
             }

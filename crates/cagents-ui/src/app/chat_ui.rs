@@ -4485,6 +4485,87 @@ impl RestoredWaiting {
 const CAPACITY_GUIDANCE: &str =
     "Close a chat you have finished with, then retry. Your message and chat are kept.";
 
+/// A Stop pressed while a busy chat was disconnected, kept for the exact turn
+/// the person saw until it reaches that turn, that turn ends, a newer turn
+/// begins, or the person sends something new.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::app::chat_ui) struct StopOnReturn {
+    /// The chat pane's daemon-side `TerminalId` when Stop was pressed.
+    chat_id: TerminalId,
+    /// The conversation session ID when Stop was pressed (if known).
+    session_id: Option<String>,
+    /// The `Snapshot::turn_generation` seen when Stop was pressed.
+    turn_generation: u64,
+    /// Whether the session ran in a retained-actor helper whose `Actor` (and
+    /// therefore `turn_generation`) survives daemon restarts.
+    retained_actor: bool,
+    /// The daemon proof before disconnect, to distinguish same-daemon
+    /// reconnects from daemon restarts where a non-retained actor starts its
+    /// `turn_generation` anew.
+    proof: Option<HostSessionProof>,
+    /// Latest non-steered user prompt item ID visible when Stop was pressed
+    /// (captured when `!snapshot.has_later`). Used to confirm turn identity
+    /// across a recreated non-retained actor whose `turn_generation` restarted.
+    last_user_item: Option<String>,
+}
+
+impl StopOnReturn {
+    pub(in crate::app::chat_ui) fn capture(runtime: &Runtime) -> Self {
+        Self {
+            chat_id: runtime.session.id,
+            session_id: runtime.session.launch.session_id.clone(),
+            turn_generation: runtime.snapshot.turn_generation,
+            retained_actor: runtime.session.native_continuity.is_retained_actor(),
+            proof: runtime.session.proof.clone(),
+            last_user_item: last_turn_user_item(&runtime.snapshot),
+        }
+    }
+
+    pub(in crate::app::chat_ui) fn matches(
+        &self,
+        session: &chat::Session,
+        snapshot: &chat::Snapshot,
+    ) -> bool {
+        if !snapshot.busy || snapshot.exited || snapshot.read_only_reason.is_some() {
+            return false;
+        }
+        if session.id != self.chat_id {
+            return false;
+        }
+        if self.session_id.is_some() && session.launch.session_id != self.session_id {
+            return false;
+        }
+        let same_boot = self
+            .proof
+            .as_ref()
+            .zip(session.proof.as_ref())
+            .is_none_or(|(old, new)| old.boot_id == new.boot_id);
+        let same_actor = (self.proof.is_some() && session.proof == self.proof)
+            || (same_boot && self.retained_actor && session.native_continuity.is_retained_actor());
+        if same_actor {
+            snapshot.turn_generation == self.turn_generation
+        } else {
+            snapshot.turn_generation <= 1
+                && self.last_user_item.is_some()
+                && !snapshot.has_later
+                && last_turn_user_item(snapshot) == self.last_user_item
+        }
+    }
+}
+
+/// The latest non-steered user prompt item ID at the live end of `snapshot`.
+fn last_turn_user_item(snapshot: &chat::Snapshot) -> Option<String> {
+    if snapshot.has_later {
+        return None;
+    }
+    snapshot
+        .items
+        .iter()
+        .rev()
+        .find(|item| item.role == chat::Role::User && !item.steered())
+        .map(|item| item.id.clone())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
@@ -4627,11 +4708,11 @@ pub(super) struct Runtime {
     /// or this chat's next connection, with the start it waits for. `None` is
     /// whichever start brings back a chat that reconnects quietly.
     idle_resume: Option<(Option<Target>, IdleResumeAction)>,
-    /// Whether Stop was pressed while this chat reconnects quietly and waits
-    /// for its connection to come back. Kept apart from `idle_resume` so the
-    /// composer stays editable, a draft submitted meanwhile does not collide
-    /// with it, and ending the quiet window clears it without a refusal note.
-    stop_on_return: bool,
+    /// A Stop pressed while this chat was disconnected, bound to the turn the
+    /// person saw. Survives `Rejoin::Quiet` turning visible or away until the
+    /// chat returns to that exact turn, that turn ends, a newer turn begins,
+    /// the person sends something new, or reconnect cannot reach a live turn.
+    stop_on_return: Option<StopOnReturn>,
     /// The first message of a draft, while its conversation starts.
     queued: Option<Queued>,
     /// Messages held here for the next turn, oldest first.
