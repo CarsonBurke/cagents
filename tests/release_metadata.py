@@ -876,6 +876,130 @@ class ReleaseMetadata(unittest.TestCase):
         self.assertEqual((latest / "download" / metadata.METADATA).read_bytes(),
                          (self.release / metadata.METADATA).read_bytes())
 
+    def test_check_with_digests_verifies_stated_assets_and_local_small_files(self):
+        expected = self.write().stdout.strip()
+        document = json.loads((self.release / metadata.METADATA).read_text())
+        digests_file = self.root / "digests.json"
+        digests_file.write_text(json.dumps(document["assets"]))
+
+        # Remove the large archive locally and verify via --digests.
+        (self.release / ARCHIVE).unlink()
+        checked = run("check", "--dir", str(self.release), "--digests", str(digests_file),
+                      "--version", VERSION, "--source-commit", COMMIT)
+        self.assertEqual(checked.stdout.strip(), expected)
+
+        # A local small file disagreeing with --digests is refused.
+        original_installer = (self.release / "install.sh").read_bytes()
+        (self.release / "install.sh").write_bytes(b"tampered installer")
+        refused = run("check", "--dir", str(self.release), "--digests", str(digests_file),
+                      "--version", VERSION, "--source-commit", COMMIT, check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("differs from the digest stated", refused.stderr)
+        (self.release / "install.sh").write_bytes(original_installer)
+
+        # A changed stated digest (same size) is refused.
+        bad_assets = json.loads(digests_file.read_text())
+        bad_assets[ARCHIVE] = {"size": bad_assets[ARCHIVE]["size"], "sha256": "0" * 64}
+        digests_file.write_text(json.dumps(bad_assets))
+        refused = run("check", "--dir", str(self.release), "--digests", str(digests_file),
+                      "--version", VERSION, "--source-commit", COMMIT, check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("does not match the release files it lists", refused.stderr)
+
+        # Symlinked digests file, duplicate JSON keys, bad sizes/digests, and invalid asset names are refused.
+        link_digests = self.root / "digests-link.json"
+        link_digests.symlink_to(digests_file)
+        self.assertEqual(run("check", "--dir", str(self.release), "--digests", str(link_digests), check=False).returncode, 1)
+        dup_digests = self.root / "dup.json"
+        dup_digests.write_text('{"a": {"size": 1, "sha256": "' + "0" * 64 + '"}, "a": {"size": 1, "sha256": "' + "0" * 64 + '"}}')
+        dup_res = run("check", "--dir", str(self.release), "--digests", str(dup_digests), check=False)
+        self.assertEqual(dup_res.returncode, 1)
+        self.assertIn("dup.json contains a duplicate JSON field", dup_res.stderr)
+        for bad_entry in (
+            {ARCHIVE: {"size": True, "sha256": "0" * 64}},
+            {ARCHIVE: {"size": 0, "sha256": "0" * 64}},
+            {ARCHIVE: {"size": 1.5, "sha256": "0" * 64}},
+            {ARCHIVE: {"size": 10, "sha256": "A" * 64}},
+            {"..": {"size": 10, "sha256": "0" * 64}},
+            {"release-metadata-2.json": {"size": 10, "sha256": "0" * 64}},
+        ):
+            with self.subTest(bad_entry=bad_entry):
+                digests_file.write_text(json.dumps(bad_entry))
+                res = run("check", "--dir", str(self.release), "--digests", str(digests_file), check=False)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("invalid asset entry", res.stderr)
+
+        # Missing SHA256SUMS-android raises Refused cleanly instead of FileNotFoundError.
+        apk = f"cagents-android-{VERSION}.apk"
+        android_assets = dict(document["assets"])
+        android_assets[apk] = {"size": 10, "sha256": "a" * 64}
+        android_assets["cagents-android.apk"] = {"size": 10, "sha256": "a" * 64}
+        android_assets["SHA256SUMS-android"] = {"size": 10, "sha256": "b" * 64}
+        digests_file.write_text(json.dumps(android_assets))
+        missing_android = run("check", "--dir", str(self.release), "--digests", str(digests_file), check=False)
+        self.assertEqual(missing_android.returncode, 1)
+        self.assertIn("has no regular SHA256SUMS-android", missing_android.stderr)
+
+        # DMG alias mismatch in --digests is refused.
+        dmg_assets = dict(document["assets"])
+        dmg_assets[f"Cagents-{VERSION}-arm64.dmg"] = {"size": 10, "sha256": "a" * 64}
+        dmg_assets["Cagents-arm64.dmg"] = {"size": 10, "sha256": "b" * 64}
+        digests_file.write_text(json.dumps(dmg_assets))
+        bad_dmg = run("check", "--dir", str(self.release), "--digests", str(digests_file), check=False)
+        self.assertEqual(bad_dmg.returncode, 1)
+        self.assertIn("differs from", bad_dmg.stderr)
+
+        # Under --require-assets linux with --digests: missing SHA256SUMS raises Refused (no traceback),
+        # and unexpected release-metadata-2.json or release-metadata.json.sig is refused.
+        linux_dir = self.root / "linux-require"
+        linux_dir.mkdir()
+        appimage_name, appimage_alias = metadata.appimage_names(VERSION)
+        editor_name = f"ceditor-{VERSION}-{metadata.TARGET}.tar.gz"
+        deb_name = f"cagents_{VERSION}_amd64.deb"
+        sizes_name = f"cagents-{VERSION}-sizes.txt"
+        for fname, content in (
+            (ARCHIVE, b"archive"),
+            (deb_name, b"deb"),
+            (sizes_name, b"sizes"),
+            ("install.sh", b"installer"),
+            (editor_name, b"editor"),
+            (appimage_name, b"appimage"),
+            (appimage_alias, b"appimage"),
+        ):
+            (linux_dir / fname).write_bytes(content)
+        sha_of = lambda name: hashlib.sha256((linux_dir / name).read_bytes()).hexdigest()
+        (linux_dir / "SHA256SUMS-ceditor").write_text(f"{sha_of(editor_name)}  {editor_name}\n")
+        linux_members = [ARCHIVE, deb_name, sizes_name, "install.sh", editor_name, "SHA256SUMS-ceditor", appimage_name, appimage_alias]
+        (linux_dir / "SHA256SUMS").write_text("".join(f"{sha_of(m)}  {m}\n" for m in sorted(linux_members)))
+        run("write", "--dir", str(linux_dir), "--version", VERSION, "--source-commit", COMMIT,
+            "--protocol", str(document["protocol"]))
+        linux_doc = json.loads((linux_dir / metadata.METADATA).read_text())
+        linux_digests = self.root / "linux-digests.json"
+        linux_digests.write_text(json.dumps(linux_doc["assets"]))
+        for large in (ARCHIVE, deb_name, editor_name, appimage_name, appimage_alias):
+            (linux_dir / large).unlink()
+        # Clean --require-assets linux with --digests passes.
+        ok = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux")
+        self.assertEqual(len(ok.stdout.strip()), 64)
+        # Unexpected release-metadata-2.json is refused.
+        (linux_dir / "release-metadata-2.json").write_text("{}\n")
+        extra = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux", check=False)
+        self.assertEqual(extra.returncode, 1)
+        self.assertIn("unexpected assets (release-metadata-2.json)", extra.stderr)
+        (linux_dir / "release-metadata-2.json").unlink()
+        # release-metadata.json.sig under --require-assets linux is refused.
+        (linux_dir / metadata.SIGNATURE).write_text("sig\n")
+        sig_linux = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux", check=False)
+        self.assertEqual(sig_linux.returncode, 1)
+        self.assertIn(metadata.SIGNATURE, sig_linux.stderr)
+        (linux_dir / metadata.SIGNATURE).unlink()
+        # Missing SHA256SUMS raises Refused cleanly (no uncaught FileNotFoundError).
+        (linux_dir / "SHA256SUMS").unlink()
+        missing_sums = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux", check=False)
+        self.assertEqual(missing_sums.returncode, 1)
+        self.assertIn("has no regular SHA256SUMS", missing_sums.stderr)
+        self.assertNotIn("Traceback", missing_sums.stderr)
+
     def test_feed_refuses_unsigned_metadata(self):
         self.write()
         result = run("feed", "--dir", str(self.release), "--feed", str(self.root / "feed"), check=False)
