@@ -117,12 +117,15 @@ case "$1 $2" in
             jq -r "${@: -1}" <<< "$(jq --argjson assets "${assets:-[]}" '.assets = $assets' <<< "$json")"
         fi ;;
     "run list")
-        # The canaries' runs, each of which ends after one look at it.
+        # The canaries' runs, each of which ends after one look at it unless
+        # canary-stay-running keeps it in progress to test part-artifact polling.
         if [[ " $* " == *" release-canary.yml "* ]]; then
             runs=$FIXTURE/canary-runs
             [[ -e $runs ]] || { echo '[]'; exit 0; }
             cat "$runs"
-            jq '.[0].status = "completed"' "$runs" > "$runs.next" && mv "$runs.next" "$runs"
+            if [[ ! -e $FIXTURE/canary-stay-running ]]; then
+                jq '.[0].status = "completed"' "$runs" > "$runs.next" && mv "$runs.next" "$runs"
+            fi
             exit 0
         fi
         # The tag's run, which leaves the draft its files were prepared for.
@@ -132,6 +135,11 @@ case "$1 $2" in
     "run rerun")
         [[ -e $FIXTURE/rerun-runs ]] || exit 1
         mv "$FIXTURE/rerun-runs" "$FIXTURE/runs" ;;
+    "run cancel")
+        if [[ -e $FIXTURE/canary-runs ]]; then
+            jq --argjson id "$3" 'map(if .databaseId == $id then .status = "completed" else . end)' \
+                "$FIXTURE/canary-runs" > "$FIXTURE/canary-runs.next" && mv "$FIXTURE/canary-runs.next" "$FIXTURE/canary-runs"
+        fi ;;
     "workflow run")
         # Starts the next run of the canaries, whose result is canaries-ID.json.
         id=$(($(jq '.[0].databaseId' "$FIXTURE/canary-runs" 2>/dev/null || echo 500) + 1))
@@ -139,6 +147,20 @@ case "$1 $2" in
         jq -n --argjson id "$id" --arg title "Canary ${input#version=}" '[{databaseId: $id, attempt: 1, status: "in_progress",
             displayTitle: $title, url: "https://github.com/CarsonBurke/cagents/actions/runs/\($id)"}]' > "$FIXTURE/canary-runs" ;;
     "run download")
+        if [[ " $* " == *" -p canary-part-* "* ]]; then
+            src=$FIXTURE/canary-parts-$3
+            if [[ -e $FIXTURE/canary-part-shortfall-$3 ]]; then
+                rm -f "$FIXTURE/canary-part-shortfall-$3"
+                mkdir -p "${@: -1}"
+                first=$(ls -A "$src" 2>/dev/null | head -n1)
+                [[ -n $first ]] || { echo "no artifact matches any of the names or patterns provided" >&2; exit 1; }
+                cp -r "$src/$first" "${@: -1}/"
+                exit 0
+            fi
+            [[ -d $src && -n $(ls -A "$src" 2>/dev/null) ]] || { echo "no artifact matches any of the names or patterns provided" >&2; exit 1; }
+            mkdir -p "${@: -1}" && cp -r "$src/." "${@: -1}/"
+            exit 0
+        fi
         [[ -e $FIXTURE/canaries-$3.json ]] || { echo "no artifact matches any of the names or patterns provided" >&2; exit 1; }
         mkdir -p "${@: -1}" && cp "$FIXTURE/canaries-$3.json" "${@: -1}/canaries.json" ;;
     "release download")
@@ -195,7 +217,24 @@ case "$1 $2" in
                 fi ;;
             repos/*/actions/runs/*/artifacts)
                 run=${4%/artifacts}
-                cat "$FIXTURE/qualified-artifacts-${run##*/}" ;;
+                run=${run##*/}
+                seq=$FIXTURE/canary-artifacts-seq-$run
+                if [[ -s $seq ]]; then
+                    IFS= read -r line < "$seq"
+                    if (($(wc -l < "$seq") > 1)); then
+                        sed -i 1d "$seq"
+                    fi
+                    if [[ -d $FIXTURE/canary-parts-stage-$run ]]; then
+                        rm -rf -- "$FIXTURE/canary-parts-$run"
+                        mkdir -p "$FIXTURE/canary-parts-$run"
+                        while IFS= read -r name; do
+                            [[ -e $FIXTURE/canary-parts-stage-$run/$name ]] && cp -r "$FIXTURE/canary-parts-stage-$run/$name" "$FIXTURE/canary-parts-$run/$name"
+                        done < <(jq -r '.artifacts[]?.name // empty' <<< "$line")
+                    fi
+                    printf '%s\n' "$line"
+                else
+                    cat "$FIXTURE/qualified-artifacts-$run"
+                fi ;;
             repos/*/actions/runs/*/jobs)
                 run=${4%/jobs}
                 run=${run%/attempts/1}
@@ -381,8 +420,8 @@ class ReleaseCut(unittest.TestCase):
         self.tool(self.host / "repo/scripts/main-build-sentinel", SENTINEL)
         # The repository: the release scripts under test, and stand-ins for
         # what they hand on to.
-        for name in ("release", "release-ship.sh", "release-github-tags.sh", "release-metadata", "check-update-sources",
-                     "protocol_contract_source.py"):
+        for name in ("release", "release-ship.sh", "release-github-tags.sh", "release-metadata", "release-canary",
+                     "check-update-sources", "protocol_contract_source.py"):
             shutil.copy2(ROOT / "scripts" / name, self.repo / "scripts" / name)
         shutil.copy2(ROOT / "scripts/release-actions", self.repo / "scripts/real-release-actions")
         self.tool(self.repo / "scripts/publish-release", PUBLISH)
@@ -2791,6 +2830,169 @@ exec /usr/bin/git "$@"
         with (self.root / "bundles/.ship.lock").open("w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertIn("another release ship is running", self.release("ship", "--dry-run").stderr)
+
+    def write_canary_part(self, run_id, name, *, platform, digest, to_this="passed", from_this="not run", runner=None):
+        dest = self.root / f"canary-parts-stage-{run_id}" / name / "part.json"
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps({
+            "version": "0.2.4",
+            "platform": platform,
+            "runner": runner or name,
+            "from_version": "0.2.3",
+            "metadata_sha256": digest,
+            "to_this": to_this,
+            "from_this": from_this,
+            "reason": "ok" if to_this == "passed" else "boom",
+            "timings_ms": {},
+            "details": {},
+        }))
+
+    def test_ship_takes_early_canary_pass_from_parts_and_cancels_spare_twin(self):
+        _, digest = self.shippable()
+        (self.root / "canary-stay-running").touch()
+        self.write_canary_part(501, "canary-part-linux", platform=TARGET, digest=digest, to_this="passed")
+        self.write_canary_part(501, "canary-part-macos-26", platform="aarch64-apple-darwin", digest=digest, to_this="passed")
+        # Poll 1: nothing yet; Poll 2: linux only; Poll 3: linux unchanged (must not re-download);
+        # Poll 4: linux + macos-26 -> verdict immediately while run is still in_progress.
+        (self.root / "canary-artifacts-seq-501").write_text("\n".join([
+            json.dumps({"artifacts": []}),
+            json.dumps({"artifacts": [{"id": 10, "name": "canary-part-linux", "expired": False}]}),
+            json.dumps({"artifacts": [{"id": 10, "name": "canary-part-linux", "expired": False}]}),
+            json.dumps({"artifacts": [
+                {"id": 10, "name": "canary-part-linux", "expired": False},
+                {"id": 11, "name": "canary-part-macos-26", "expired": False},
+            ]}),
+        ]) + "\n")
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        gh_calls = self.log("gh.log")
+        part_downloads = [line for line in gh_calls if "run download 501" in line and "-p canary-part-*" in line]
+        self.assertEqual(len(part_downloads), 2)
+        self.assertFalse(any("run download 501" in line and "-n canaries" in line for line in gh_calls))
+        self.assertIn("run cancel 501 -R CarsonBurke/cagents", gh_calls)
+        promoted, offered = self.publications()
+        self.assertEqual(promoted, f"publish-release --version 0.2.4 --promote {digest}")
+        self.assertRegex(offered, f"publish-release --version 0.2.4 --offer {digest} --canaries /.*/501-1/canaries.json")
+
+    def test_ship_takes_early_canary_failure_from_parts_and_cancels_run(self):
+        _, digest = self.shippable()
+        (self.root / "canary-stay-running").touch()
+        self.write_canary_part(501, "canary-part-linux", platform=TARGET, digest=digest, to_this="failed")
+        (self.root / "canary-artifacts-seq-501").write_text(
+            json.dumps({"artifacts": [{"id": 20, "name": "canary-part-linux", "expired": False}]}) + "\n"
+        )
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a canary could not update to it", result.stderr)
+        self.assertIn("run cancel 501 -R CarsonBurke/cagents", self.log("gh.log"))
+        self.assertEqual([line.split()[3] for line in self.publications()], ["--promote"])
+
+    def test_ship_resume_reuses_parts_when_cancelled_canary_run_lacks_merged_artifact(self):
+        sha, digest = self.shippable()
+        self.git("tag", "-a", "v0.2.4", "-m", "v0.2.4", sha)
+        self.git("push", "-q", "origin", "v0.2.4")
+        self.state("prerelease")
+        # Previous ship got an early pass and cancelled run 501 before merge ran.
+        (self.root / "canary-runs").write_text(json.dumps([{
+            "databaseId": 501, "attempt": 1, "status": "completed",
+            "displayTitle": "Canary 0.2.4", "url": "https://github.com/CarsonBurke/cagents/actions/runs/501",
+        }]))
+        self.write_canary_part(501, "canary-part-linux", platform=TARGET, digest=digest, to_this="passed")
+        self.write_canary_part(501, "canary-part-macos-26", platform="aarch64-apple-darwin", digest=digest, to_this="passed")
+        (self.root / "canary-artifacts-seq-501").write_text(
+            json.dumps({"artifacts": [
+                {"id": 30, "name": "canary-part-linux", "expired": False},
+                {"id": 31, "name": "canary-part-macos-26", "expired": False},
+            ]}) + "\n"
+        )
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 0)
+        self.assertRegex(self.publications()[0], f"publish-release --version 0.2.4 --offer {digest} --canaries /.*/501-1/canaries.json")
+
+    def test_ship_cancels_active_same_version_qualifications_but_leaves_next_version_alone(self):
+        sha, digest = self.shippable()
+        self.canaries(digest, 501)
+        # Create a commit on a separate ref declaring 0.2.5 (next version) so version_at resolves it.
+        manifest = self.repo / "Cargo.toml"
+        original_manifest = manifest.read_text()
+        self.git("checkout", "-q", "-b", "next-version-ref")
+        manifest.write_text(original_manifest.replace('version = "0.2.4"', 'version = "0.2.5"'))
+        next_sha = self.commit("chore(release): start 0.2.5")
+        self.git("checkout", "-q", "main")
+        existing = json.loads((self.root / "qualified-runs").read_text())["workflow_runs"]
+        existing.extend([
+            {"id": 901, "status": "in_progress", "conclusion": None, "display_title": f"Qualify {self.fix}", "head_sha": self.fix},
+            {"id": 902, "status": "queued", "conclusion": None, "display_title": "Release", "head_sha": sha},
+            {"id": 903, "status": "queued", "conclusion": None, "display_title": f"Qualify {next_sha}", "head_sha": next_sha},
+            {"id": 904, "status": "queued", "conclusion": None, "display_title": f"Qualify {'f' * 40}", "head_sha": "f" * 40},
+        ])
+        (self.root / "qualified-runs").write_text(json.dumps({"workflow_runs": existing}))
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cancels = [line for line in self.log("gh.log") if line.startswith("run cancel ")]
+        self.assertIn("run cancel 901 -R CarsonBurke/cagents", cancels)
+        self.assertIn("run cancel 902 -R CarsonBurke/cagents", cancels)
+        self.assertFalse(any("run cancel 903 " in line for line in cancels))
+        self.assertFalse(any("run cancel 904 " in line for line in cancels))
+
+    def test_ship_does_not_poison_cache_on_shortfall_and_falls_back_on_reruns_or_corrupt_parts(self):
+        # 1. Download shortfall: API lists 2 parts, first download returns only 1.
+        #    LAST_PART_KEY must not be poisoned, so the next poll retries and passes.
+        _, digest = self.shippable()
+        (self.root / "canary-stay-running").touch()
+        self.write_canary_part(501, "canary-part-linux", platform=TARGET, digest=digest, to_this="passed")
+        self.write_canary_part(501, "canary-part-macos-26", platform="aarch64-apple-darwin", digest=digest, to_this="passed")
+        (self.root / "canary-part-shortfall-501").touch()
+        (self.root / "canary-artifacts-seq-501").write_text(
+            json.dumps({"artifacts": [
+                {"id": 10, "name": "canary-part-linux", "expired": False},
+                {"id": 11, "name": "canary-part-macos-26", "expired": False},
+            ]}) + "\n"
+        )
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        part_downloads = [line for line in self.log("gh.log") if "run download 501" in line and "-p canary-part-*" in line]
+        self.assertEqual(len(part_downloads), 2)
+        self.assertIn("run cancel 501 -R CarsonBurke/cagents", self.log("gh.log"))
+
+        # 2. Attempt > 1 ignores canary-part-* (which may hold stale attempt-1 failures)
+        #    and waits for the merge job's canaries artifact.
+        self.state("prerelease")
+        (self.root / "canary-stay-running").unlink()
+        (self.root / "gh.log").write_text("")
+        (self.root / "canary-runs").write_text(json.dumps([{
+            "databaseId": 505, "attempt": 2, "status": "in_progress",
+            "displayTitle": "Canary 0.2.4", "url": "https://github.com/CarsonBurke/cagents/actions/runs/505",
+        }]))
+        self.write_canary_part(505, "canary-part-linux", platform=TARGET, digest=digest, to_this="failed")
+        (self.root / "canary-artifacts-seq-505").write_text(
+            json.dumps({"artifacts": [{"id": 50, "name": "canary-part-linux", "expired": False}]}) + "\n"
+        )
+        self.canaries(digest, 505, linux="passed", mac="passed")
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        gh_calls = self.log("gh.log")
+        self.assertFalse(any("run download 505" in line and "-p canary-part-*" in line for line in gh_calls))
+        self.assertTrue(any("run download 505" in line and "-n canaries" in line for line in gh_calls))
+
+        # 3. Corrupt part JSON falls back cleanly to merge's canaries artifact.
+        self.state("prerelease")
+        (self.root / "gh.log").write_text("")
+        (self.root / "canary-runs").write_text(json.dumps([{
+            "databaseId": 506, "attempt": 1, "status": "in_progress",
+            "displayTitle": "Canary 0.2.4", "url": "https://github.com/CarsonBurke/cagents/actions/runs/506",
+        }]))
+        corrupt = self.root / "canary-parts-stage-506/canary-part-linux/part.json"
+        corrupt.parent.mkdir(parents=True, exist_ok=True)
+        corrupt.write_text("{not valid json")
+        (self.root / "canary-artifacts-seq-506").write_text(
+            json.dumps({"artifacts": [{"id": 60, "name": "canary-part-linux", "expired": False}]}) + "\n"
+        )
+        self.canaries(digest, 506, linux="passed", mac="passed")
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(any("run download 506" in line and "-n canaries" in line for line in self.log("gh.log")))
 
     def test_abandon_gives_up_only_a_tag_that_was_never_offered(self):
         self.shippable()
