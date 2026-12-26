@@ -120,8 +120,10 @@ RUST_STEPS = {"Build and lint", "Test"}
 # What a lane's mise task adds to its selection when it tests every target.
 FEATURES = {"ui": "cagents-ui/measurements,cagents-ui/browser-protocol-fixture", "host": "cagents-host/qualification"}
 # Compilers at once, for a lane whose largest crates would not fit in the
-# machine's memory together, one to a core.
-JOBS = {"ui": 3, "host": 3}
+# machine's memory together, one to a core. Three compilers in `ui` spill
+# >6 GiB into swap when root `cagents` and `cagents-ui` build together; two
+# cut swap by >60% and finish ~3.5 min faster on 16 GiB GitHub runners.
+JOBS = {"ui": 2, "host": 3}
 # What the build gate compiles through: the frontend of the workspace's crates on
 # several threads, and on one again after a crash.
 COMPILER = "scripts/cargo-incremental-retry.py"
