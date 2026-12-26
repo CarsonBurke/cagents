@@ -26,6 +26,29 @@ fn canonicalize_watched_file(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+}
+
+#[cfg(target_os = "macos")]
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        len: metadata.len(),
+        mtime_sec: metadata.mtime(),
+        mtime_nsec: metadata.mtime_nsec(),
+    })
+}
+
 pub(super) struct AccountWatch {
     files: Arc<[PathBuf]>,
     changed: Arc<AtomicBool>,
@@ -78,6 +101,24 @@ impl AccountWatch {
         let changed = Arc::clone(&self.changed);
         let notify_courier = courier.clone();
         let roots = self.roots();
+        let watched_roots: BTreeSet<PathBuf> = roots
+            .iter()
+            .map(|root| {
+                root.canonicalize()
+                    .unwrap_or_else(|_| (*root).to_path_buf())
+            })
+            .collect();
+        // macOS FSEvents bitwise-ORs earlier `ITEM_CREATED`/`ITEM_MODIFIED`
+        // flags onto a subsequent `chmod` (`INODE_META_MOD`) of the same path.
+        // Compare `(dev, ino, len, mtime)` so `ctime`-only metadata changes
+        // cannot wake the courier while atomic renames, writes, and removals do.
+        #[cfg(target_os = "macos")]
+        let stamps = std::sync::Mutex::new(
+            files
+                .iter()
+                .map(|file| file_stamp(file))
+                .collect::<Vec<_>>(),
+        );
         let mut watcher = PathWatcher::new(
             move |event: notify::Result<Event>| {
                 let mut rebuild = event.is_err();
@@ -88,14 +129,46 @@ impl AccountWatch {
                         event.kind,
                         EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
                     );
+                    let directory_removed_or_renamed = matches!(
+                        event.kind,
+                        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+                    );
+                    let directory_created = matches!(event.kind, EventKind::Create(_));
                     if !metadata_or_access || rebuild {
                         for path in &event.paths {
                             let canonical = canonicalize_watched_file(path);
-                            relevant |= files.iter().any(|file| file == path || file == &canonical);
-                            rebuild |= files.iter().any(|file| {
-                                (file != path && file.starts_with(path))
-                                    || (file != &canonical && file.starts_with(&canonical))
-                            });
+                            #[cfg(target_os = "macos")]
+                            {
+                                let mut guard = stamps.lock().unwrap_or_else(|p| p.into_inner());
+                                for (index, file) in files.iter().enumerate() {
+                                    if file == path || file == &canonical {
+                                        let current = file_stamp(file);
+                                        if guard[index] != current {
+                                            guard[index] = current;
+                                            relevant = true;
+                                        }
+                                    }
+                                }
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                relevant |=
+                                    files.iter().any(|file| file == path || file == &canonical);
+                            }
+                            // Creating a sibling file inside an already-watched
+                            // root can emit a parent-directory event on macOS
+                            // FSEvents; only rebuild when a missing ancestor is
+                            // created or a watched ancestor is removed/renamed.
+                            let already_watched =
+                                watched_roots.contains(path) || watched_roots.contains(&canonical);
+                            let structural_change = directory_removed_or_renamed
+                                || (directory_created && !already_watched);
+                            if structural_change {
+                                rebuild |= files.iter().any(|file| {
+                                    (file != path && file.starts_with(path))
+                                        || (file != &canonical && file.starts_with(&canonical))
+                                });
+                            }
                         }
                     }
                 }

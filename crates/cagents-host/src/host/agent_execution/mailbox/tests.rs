@@ -995,14 +995,6 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
     std::fs::write(&account, "initial fixture").unwrap();
     let mut watched = account_watch::AccountWatch::for_files(vec![account.clone()].into());
     assert!(watched.refresh(&handle));
-    #[cfg(target_os = "macos")]
-    {
-        // FSEvents' SinceNow journal cursor can still deliver the initial write
-        // that immediately preceded stream start; let that settle before testing
-        // metadata-only changes.
-        std::thread::sleep(Duration::from_millis(250));
-        handle.0.wait.begin_pass();
-    }
     let sibling = root.join("replacement.json");
     std::fs::write(&sibling, "fixture replacement").unwrap();
     // Private reads of the account registry repeat its chmod.
