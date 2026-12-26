@@ -26,7 +26,7 @@ def extract_run_block(workflow_path: Path) -> str:
 
 
 FAKE_GH = r"""#!/usr/bin/python3
-import json, os, sys
+import base64, json, os, sys
 from pathlib import Path
 state = Path(os.environ["FAKE_GH_DIR"])
 args = sys.argv[1:]
@@ -34,7 +34,15 @@ with (state / "calls.jsonl").open("a", encoding="utf-8") as fh:
     fh.write(json.dumps(args) + "\n")
 cfg = json.loads((state / "config.json").read_text(encoding="utf-8"))
 if args[0] == "api":
-    endpoint = args[1]
+    headers = []
+    i = 1
+    while i < len(args):
+        if args[i] in ("-H", "--header") and i + 1 < len(args):
+            headers.append(args[i + 1].lower())
+            i += 2
+            continue
+        i += 1
+    endpoint = next(a for a in args[1:] if a.startswith("repos/"))
     if "/compare/" in endpoint:
         pair = endpoint.split("/compare/", 1)[1]
         compares = cfg.get("compares", {})
@@ -47,6 +55,36 @@ if args[0] == "api":
         else:
             print(json.dumps({"status": entry}))
         sys.exit(0)
+    if "/contents/Cargo.toml?ref=" in endpoint:
+        entry = cfg.get("cargo_toml", '[package]\nname = "cagents"\nversion = "0.2.21"\n')
+        if isinstance(entry, dict) and entry.get("error"):
+            print(entry["error"], file=sys.stderr)
+            sys.exit(1)
+        wants_raw = any(
+            h.replace(" ", "") in ("accept:application/vnd.github.raw", "accept:application/vnd.github.raw+json")
+            for h in headers
+        )
+        if wants_raw:
+            print(entry, end="")
+        else:
+            encoded = base64.b64encode(entry.encode("utf-8")).decode("ascii")
+            print(json.dumps({"encoding": "base64", "content": encoded}))
+        sys.exit(0)
+    if "/git/ref/tags/" in endpoint:
+        tag = endpoint.split("/git/ref/tags/", 1)[1]
+        tags = cfg.get("tags", {})
+        if tag in tags:
+            entry = tags[tag]
+            if isinstance(entry, dict) and entry.get("error"):
+                print(entry["error"], file=sys.stderr)
+                sys.exit(1)
+            if isinstance(entry, dict) and "raw" in entry:
+                print(entry["raw"], end="")
+                sys.exit(0)
+            print(json.dumps(entry))
+            sys.exit(0)
+        print("gh: Not Found (HTTP 404)", file=sys.stderr)
+        sys.exit(1)
     if "/actions/workflows/release.yml/runs" in endpoint:
         print(json.dumps({"workflow_runs": cfg.get("runs", [])}))
         sys.exit(0)
@@ -58,15 +96,32 @@ sys.exit(1)
 
 
 class QualifyMainWorkflowTests(unittest.TestCase):
-    def _run_step(self, display_title: str, *, compare_status="ahead", compares=None, runs=None):
+    def _run_step(
+        self,
+        display_title: str,
+        *,
+        compare_status="ahead",
+        compares=None,
+        runs=None,
+        cargo_toml=None,
+        tags=None,
+    ):
         script = extract_run_block(WORKFLOW)
         with tempfile.TemporaryDirectory(prefix="qualify-main-") as tmp:
             tmp_path = Path(tmp)
             gh = tmp_path / "gh"
             gh.write_text(FAKE_GH, encoding="utf-8")
             gh.chmod(0o755)
+            config = {
+                "compare_status": compare_status,
+                "compares": compares or {},
+                "runs": runs or [],
+                "tags": tags or {},
+            }
+            if cargo_toml is not None:
+                config["cargo_toml"] = cargo_toml
             (tmp_path / "config.json").write_text(
-                json.dumps({"compare_status": compare_status, "compares": compares or {}, "runs": runs or []}),
+                json.dumps(config),
                 encoding="utf-8",
             )
             env = {
@@ -276,6 +331,64 @@ class QualifyMainWorkflowTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+    def test_skips_when_commit_version_is_already_tagged(self):
+        cargo_toml = '[workspace]\nmembers = ["crates/a"]\n\n[package]\nname = "cagents"\nversion = "0.2.20"\n\n[dependencies]\nfoo = { version = "1.0.0" }\n'
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            cargo_toml=cargo_toml,
+            tags={"v0.2.20": {"ref": "refs/tags/v0.2.20"}},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("already tagged (v0.2.20)", res.stdout)
+        self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+        self.assertFalse(any("/actions/workflows/release.yml/runs" in " ".join(c) for c in calls))
+
+    def test_dispatches_on_prefix_only_tag_match_and_fails_closed_on_tag_or_manifest_error(self):
+        # GitHub's /git/ref endpoint can return a JSON array of prefix matches;
+        # only an exact refs/tags/v<version> match means that version is tagged.
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            cargo_toml='[package]\nname = "cagents"\nversion = "0.2.2"\n',
+            tags={"v0.2.2": [{"ref": "refs/tags/v0.2.20"}]},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(any(c[:2] == ["workflow", "run"] for c in calls))
+
+        # An array response that includes the exact ref skips dispatch.
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            cargo_toml='[package]\nname = "cagents"\nversion = "0.2.2"\n',
+            tags={"v0.2.2": [{"ref": "refs/tags/v0.2.2"}, {"ref": "refs/tags/v0.2.20"}]},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+        # Transient API error checking tag existence fails closed.
+        res, calls = self._run_step(
+            f"Rust at {COMMIT}",
+            tags={"v0.2.21": {"error": "gh: Bad Gateway (HTTP 502)"}},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+        # Empty, truncated, or unexpected HTTP 200 tag responses fail closed.
+        for bad_tag in ({"raw": ""}, {"raw": "<html>502</html>"}, {}, None):
+            with self.subTest(bad_tag=bad_tag):
+                res, calls = self._run_step(f"Rust at {COMMIT}", tags={"v0.2.21": bad_tag})
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
+
+        # Cargo.toml fetch failure or invalid/duplicate version fails closed.
+        for bad_manifest in (
+            {"error": "gh: Bad Gateway (HTTP 502)"},
+            '[package]\nname = "cagents"\nversion = "0.2.21-rc.1"\n',
+            '[package]\nname = "cagents"\nversion = "0.2.21"\nversion = "0.2.22"\n',
+        ):
+            with self.subTest(bad_manifest=bad_manifest):
+                res, calls = self._run_step(f"Rust at {COMMIT}", cargo_toml=bad_manifest)
+                self.assertNotEqual(res.returncode, 0)
+                self.assertFalse(any(c[:2] == ["workflow", "run"] for c in calls))
 
 
 if __name__ == "__main__":

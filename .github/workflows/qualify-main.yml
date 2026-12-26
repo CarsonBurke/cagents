@@ -47,6 +47,37 @@ jobs:
             exit 0
           fi
 
+          api_err=$(mktemp)
+          trap 'rm -f "$api_err"' EXIT
+
+          # Skip commits whose Cargo.toml version is already tagged as a release:
+          # nothing can be released from them, and qualifying them blocks the next
+          # version behind them in release.yml's concurrency group.
+          cargo_toml=$(gh api -H "Accept: application/vnd.github.raw" "repos/$REPOSITORY/contents/Cargo.toml?ref=$commit")
+          version=$(sed -n '/^\[package\]/,/^\[/{s/^version = "\([^"]*\)"$/\1/p;}' <<< "$cargo_toml")
+          if [[ ! $version =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Could not read a stable [package] version from Cargo.toml at $commit (got: $version)" >&2
+            exit 1
+          fi
+          if tag_json=$(gh api "repos/$REPOSITORY/git/ref/tags/v$version" 2>"$api_err"); then
+            tag_state=$(jq -er --arg ref "refs/tags/v$version" '
+              if type == "object" and (.ref | type) == "string" then
+                if .ref == $ref then "tagged" else "other" end
+              elif type == "array" and all(.[]; type == "object" and (.ref | type) == "string") then
+                if any(.[]; .ref == $ref) then "tagged" else "other" end
+              else
+                error("unexpected git/ref response")
+              end
+            ' <<< "$tag_json")
+            if [[ $tag_state == tagged ]]; then
+              echo "Version $version at $commit is already tagged (v$version); skipping dispatch."
+              exit 0
+            fi
+          elif ! grep -q 'HTTP 404' "$api_err"; then
+            cat "$api_err" >&2
+            exit 1
+          fi
+
           runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
 
           # Mirror scripts/release-actions: a manual workflow_dispatch without commit
@@ -96,15 +127,13 @@ jobs:
               | .[] | @tsv
             ' <<< "$runs_json")
 
-          compare_err=$(mktemp)
-          trap 'rm -f "$compare_err"' EXIT
           while IFS=$'\t' read -r other_commit run_id run_status run_conclusion; do
             [[ -n $other_commit ]] || continue
-            if ! rel=$(gh api "repos/$REPOSITORY/compare/$commit...$other_commit" --jq '.status' 2>"$compare_err"); then
-              if grep -q 'HTTP 404' "$compare_err"; then
+            if ! rel=$(gh api "repos/$REPOSITORY/compare/$commit...$other_commit" --jq '.status' 2>"$api_err"); then
+              if grep -q 'HTTP 404' "$api_err"; then
                 continue
               fi
-              cat "$compare_err" >&2
+              cat "$api_err" >&2
               exit 1
             fi
             if [[ $rel == ahead ]]; then
