@@ -139,7 +139,12 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
     );
     // A plain hand-over can have picked a conversation before the
     // interruption was recorded. The claim checks custody again.
-    assert!(courier.hand_now(&host, &message, None).unwrap().is_none());
+    assert!(
+        courier
+            .hand_now(&host, &message, None, None)
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(stored().state, State::Pending);
     let order = || std::fs::read_to_string(path.with_file_name("order")).unwrap();
     assert_eq!(order(), "1\n");

@@ -979,6 +979,10 @@ mod tests {
         let (successor, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
             .unwrap()
             .expect("queued work must be able to reopen the ordinary pane");
+        assert!(
+            !host.lock().unwrap().chats.contains_key(&source.id),
+            "reopening an ordinary parked pane must retire its superseded parked predecessor"
+        );
         assert_eq!(replacement.confirmed_session_id(), source.launch.session_id);
         assert!(
             registry
@@ -999,6 +1003,243 @@ mod tests {
             std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
             "prompt\nprompt\n",
         );
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn mailbox_reopens_paned_half_when_older_paneless_parked_half_comes_first() {
+        use crate::{
+            agent_execution::mailbox::{Message, Party, Seal, State as MailState},
+            model::{CardId, CardKind, MessageId},
+            terminal_ipc::PaneChatStart,
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane, Scope},
+            },
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let client = 19;
+        let registry = agent_execution::registry(&host).unwrap();
+        {
+            let frames = Arc::new(registry.lock().unwrap().open_delivered_frames().unwrap());
+            let mut state = host.lock().unwrap();
+            state.register_client(client);
+            state.services.set_chat_deliveries(Some(Arc::new(
+                chat::runtime::Deliveries::in_memory().unwrap(),
+            )));
+            state
+                .services
+                .set_mailbox_seal(Some(Arc::new(Seal::new([9; 32]))));
+            state.services.set_delivered_frames(Some(frames));
+        }
+        let Destination::New(spec) = request.destination else {
+            unreachable!();
+        };
+        let older_id: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
+        let paned_id: TerminalId = "ffffffff-0000-4000-8000-000000000002".parse().unwrap();
+        let draft = chat::fresh_session(
+            Provider::Claude,
+            paned_id,
+            spec.target.directory.clone(),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap();
+        let card = CardId::new();
+        let scope = Scope::Worktree {
+            repository: spec.target.repository,
+            path: spec.target.directory,
+        };
+        let mut store = registry.lock().unwrap();
+        let lineage = store
+            .succeed(paned_id, older_id, None, |_| false)
+            .unwrap()
+            .lineage;
+        assert_eq!(lineage, crate::agent_execution::Lineage(older_id));
+        store
+            .apply(&ModelEdit::SeedView {
+                scope: scope.clone(),
+                panes: vec![Pane {
+                    id: card,
+                    title: "Ordinary pane".into(),
+                    user_title: None,
+                    agent_title: None,
+                    pending_terminal_start: false,
+                    width_fraction: 0.5,
+                    kind: CardKind::Chat(draft.clone()),
+                    scope: None,
+                }],
+                closed: vec![],
+            })
+            .unwrap();
+        let identity = store.model().unwrap().identity;
+        drop(store);
+        let call = |request| crate::host::chat::process(&host, client, request);
+        let ServerResponse::ChatAttached { session, .. } = call(ClientRequest::ChatStartInPane {
+            pane: PaneChatStart {
+                registry: identity,
+                card,
+                source: draft.clone(),
+                allow_local: false,
+            },
+            session: draft,
+            execution_environment: Default::default(),
+        })
+        .unwrap() else {
+            panic!("first Send did not start its pane");
+        };
+        assert_eq!(session.id, paned_id);
+        let handle = host.lock().unwrap().chats[&paned_id].handle();
+        agent_execution::tests::eventually(
+            || handle.is_ready(),
+            "first provider did not become ready",
+        );
+        call(ClientRequest::ChatDeliver {
+            chat_id: paned_id,
+            command: chat::Command::Prompt {
+                text: "Start ordinary pane".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            },
+            delivery: chat::DeliveryKey::new_v4(),
+        })
+        .unwrap();
+        agent_execution::tests::eventually(
+            || handle.finished_at().is_some() && handle.confirmed_session_id().is_some(),
+            "first turn did not finish",
+        );
+        let source = host.lock().unwrap().chats[&paned_id].current_session();
+        agent_execution::tests::save_confirmed_claude_history(
+            &path,
+            source.launch.session_id.as_deref().unwrap(),
+            "Start ordinary pane",
+        );
+        let view = registry
+            .lock()
+            .unwrap()
+            .view_snapshot(&scope)
+            .unwrap()
+            .0
+            .unwrap();
+        let before = view.panes[0].clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Chat(source.clone());
+        crate::host::workspace::edit(
+            &host,
+            client,
+            ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update { before, pane },
+            },
+        )
+        .unwrap();
+        agent_execution::tests::eventually(
+            || {
+                Sweep::default().collect(&host, u64::MAX);
+                handle.provider_parked()
+            },
+            "the persisted ordinary pane's provider did not park",
+        );
+
+        // Place an older pane-less parked half in the same lineage with a
+        // smaller UUID so it comes first in `live_availabilities()`.
+        let older_snapshot = chat::Snapshot {
+            exited: true,
+            provider_parked: true,
+            session_id: source.launch.session_id.clone(),
+            ..chat::Snapshot::default()
+        };
+        let older_handle = chat::runtime::Handle::fixture_ended_showing(older_snapshot, None);
+        let older_session = Session {
+            id: older_id,
+            ..source.clone()
+        };
+        let older_stream = crate::host::chat::presentation::ChatStream::shared(
+            older_handle,
+            uuid::Uuid::new_v4(),
+            &older_session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            older_id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream: older_stream,
+            },
+        );
+        let live_order: Vec<TerminalId> = host
+            .chat_presentation()
+            .live_availabilities()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        assert_eq!(live_order, vec![older_id, paned_id]);
+
+        let courier = agent_execution::mailbox::Courier::start(&host).unwrap();
+        let message_id = MessageId::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        registry
+            .lock()
+            .unwrap()
+            .post_message(&Message {
+                id: message_id,
+                from: Party {
+                    lineage: Some(crate::agent_execution::Lineage(TerminalId::new())),
+                    ..Party::user()
+                },
+                to: Party {
+                    lineage: Some(lineage),
+                    ..Party::user()
+                },
+                reply_to: None,
+                body: "Reach the open half".into(),
+                wait_until_ms: None,
+                state: MailState::Pending,
+                created_ms: now_ms,
+            })
+            .unwrap();
+        agent_execution::mailbox::wake(&host);
+        agent_execution::tests::eventually(
+            || {
+                registry
+                    .lock()
+                    .unwrap()
+                    .message(message_id)
+                    .unwrap()
+                    .is_some_and(|message| message.state == MailState::Delivered)
+            },
+            "message did not reopen the paned half and arrive",
+        );
+        {
+            let state = host.lock().unwrap();
+            assert!(
+                !state.chats.contains_key(&older_id),
+                "older pane-less parked half must be retired once the successor runs"
+            );
+            assert!(
+                !state.chats.contains_key(&paned_id),
+                "superseded parked half must be retired once the successor runs"
+            );
+        }
+        drop(courier);
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 

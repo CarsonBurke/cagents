@@ -308,7 +308,12 @@ pub(in crate::host) fn post(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Delivery, AcceptanceError> {
-    let (delivery, _) = leave(host, authority, outgoing, None)?;
+    let (delivery, _, exact_target) = leave(host, authority, outgoing, None)?;
+    if let (Some(target), Some(courier)) = (exact_target, courier_handle(host))
+        && delivery.sent.message.state == State::Pending
+    {
+        courier.prefer_target(delivery.sent.message.id, target);
+    }
     wake(host);
     Ok(delivery)
 }
@@ -406,7 +411,7 @@ pub(in crate::host) fn hand_once(
 
 fn hand_left(
     host: &SharedHost,
-    (mut delivery, members): (Delivery, Option<Vec<Member>>),
+    (mut delivery, members, exact_target): (Delivery, Option<Vec<Member>>, Option<TerminalId>),
 ) -> Result<Handed, AcceptanceError> {
     // A reply carried back to the linked device its original came from is
     // that device's to hand over.
@@ -496,13 +501,18 @@ fn hand_left(
         && plain
         && let Some(courier) = courier_handle(host)
     {
-        match courier.hand_now(host, &delivery.sent.message, only) {
+        match courier.hand_now(host, &delivery.sent.message, exact_target, only) {
             Ok(Some((session, taken))) => handed_now(&mut delivery, &members, session, taken),
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, message = %delivery.sent.message.id, "cannot hand a message to its conversation");
             }
         }
+    }
+    if let (Some(target), Some(courier)) = (exact_target, courier_handle(host))
+        && delivery.sent.message.state == State::Pending
+    {
+        courier.prefer_target(delivery.sent.message.id, target);
     }
     wake(host);
     // The message is left either way; a failure to start its run is how the
@@ -720,6 +730,70 @@ fn tell_it_stays_shut(
         body: format!(
             "A message for session {} waits: Codex would open its chat with other settings than it had. {next}",
             message.to.short().unwrap_or_else(|| recipient.to_string()),
+        ),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: super::now(),
+    })
+}
+
+/// Tells the sender (or the agent's owner / person when sent from a linked
+/// device) once in plain words when no resting half of `recipient` can be
+/// reopened for `message`. Returns whether the notice was newly recorded.
+fn tell_cannot_reopen(
+    registry: &SharedRegistry,
+    message: &Message,
+    recipient: Lineage,
+    exact: Option<TerminalId>,
+    any_has_pane: bool,
+) -> Result<bool, AcceptanceError> {
+    use sha2::{Digest as _, Sha256};
+    if message.from.is_cagents() {
+        return Ok(false);
+    }
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let sender = message
+        .from
+        .lineage
+        .filter(|sender| *sender != recipient && message.from.device.is_none());
+    let notify_lineage = if message.from.device.is_some() {
+        registry
+            .lineage_agent(recipient)?
+            .and_then(|agent| match agent.origin {
+                Origin::Child { parent } => Some(parent),
+                _ => None,
+            })
+    } else {
+        sender
+    };
+    let target = exact
+        .map(crate::agent_execution::mailbox::short)
+        .or_else(|| message.to.short())
+        .unwrap_or_else(|| recipient.to_string());
+    let resume_id = exact
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| recipient.to_string());
+    let why = if any_has_pane {
+        "its paused conversation cannot be reopened automatically"
+    } else {
+        "its paused conversation has no open pane to reopen it from"
+    };
+    let mut hash = Sha256::new();
+    hash.update(b"cagents.message-cannot-reopen.v1\0");
+    hash.update(message.id.to_string());
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash.finalize()[..16]);
+    registry.keep_message_once_if_new(&Message {
+        id: MessageId::from_uuid(uuid::Builder::from_custom_bytes(id).into_uuid()),
+        from: Party::cagents(),
+        to: Party {
+            lineage: notify_lineage,
+            ..Party::user()
+        },
+        reply_to: None,
+        body: format!(
+            "Your message {} for session {target} could not be delivered: {why}. Reopen it in the app or with `cagents resume {resume_id}`, or message another session.",
+            crate::agent_execution::mailbox::short(message.id),
         ),
         wait_until_ms: None,
         state: State::Pending,
@@ -1202,12 +1276,12 @@ fn leave(
     authority: &Authority,
     outgoing: Outgoing,
     id: Option<MessageId>,
-) -> Result<(Delivery, Option<Vec<Member>>), AcceptanceError> {
+) -> Result<(Delivery, Option<Vec<Member>>, Option<TerminalId>), AcceptanceError> {
     if let Some(reply) = device_reply(host, authority, &outgoing, id)? {
-        return Ok((reply.send()?.record()?, None));
+        return Ok((reply.send()?.record()?, None, None));
     }
     let (origin, session) = mailbox_caller(host, authority)?;
-    let (delivery, members) = leave_as(
+    let (delivery, members, exact_target) = leave_as(
         host,
         authority,
         Sender {
@@ -1219,7 +1293,7 @@ fn leave(
         },
         outgoing,
     )?;
-    Ok((delivery, Some(members)))
+    Ok((delivery, Some(members), exact_target))
 }
 
 /// A reply to mail a linked device relayed here, which goes back to that
@@ -1399,7 +1473,7 @@ fn leave_as(
         id,
     }: Sender,
     outgoing: Outgoing,
-) -> Result<(Delivery, Vec<Member>), AcceptanceError> {
+) -> Result<(Delivery, Vec<Member>, Option<TerminalId>), AcceptanceError> {
     let stops = crate::host::unfinished::stops(host);
     // Read first, as the listing takes the registry lock itself.
     let listing = directory::list(
@@ -1415,7 +1489,7 @@ fn leave_as(
     let now = super::now();
     // The linked computers that take their sessions' mail now.
     let relayed_peers = host.peers().relayed_peers();
-    let (kept, from, to, to_title, reply_to, reach, recipient) = {
+    let (kept, from, to, to_title, reply_to, reach, recipient, exact_target) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;
         let lineages = routing_lineages(&registry, &live, session)?;
@@ -1428,9 +1502,9 @@ fn leave_as(
             device,
         };
         let kept = kept_message(&registry, id, &from, &outgoing.body)?;
-        let (to, reply_to) = match (&kept, &outgoing.to) {
+        let (to, preferred_session, reply_to) = match (&kept, &outgoing.to) {
             // Its recipient may have closed or been renamed since.
-            (Some(kept), _) => (kept.to.lineage, kept.reply_to),
+            (Some(kept), _) => (kept.to.lineage, kept.to.session, kept.reply_to),
             (None, To::Session(handle)) => {
                 let find = |handle: &str| resolve(&registry, &live, &lineage_of, &origin, handle);
                 let stopped =
@@ -1450,12 +1524,13 @@ fn leave_as(
                         })
                     })?
                 };
-                (Some(lineage), None)
+                let exact_session = exact_live_session(&live, &lineage_of, lineage, handle);
+                (Some(lineage), exact_session, None)
             }
-            (None, To::Parent) => (parent(&registry, session, from.lineage)?, None),
+            (None, To::Parent) => (parent(&registry, session, from.lineage)?, None, None),
             (None, To::Sender(handle)) => {
                 let original = registry.received_session_message(from.lineage, session, handle)?;
-                (original.from.lineage, Some(original.id))
+                (original.from.lineage, None, Some(original.id))
             }
         };
         if to == from.lineage {
@@ -1487,13 +1562,41 @@ fn leave_as(
                 }
             }
         };
-        let recipient = to.and_then(|to| recipient(&listing, to));
-        let to_title = to.and_then(|to| {
-            live.iter()
-                .find(|entry| lineage_of(entry.id) == to)
-                .and_then(|entry| title_of(entry.id))
+        let succession = to
+            .map(|to| registry.lineage_succession(to).unwrap_or_default())
+            .unwrap_or_default();
+        let recipient = to.and_then(|to| {
+            recipient(
+                host,
+                &registry,
+                &listing,
+                to,
+                preferred_session,
+                &succession,
+            )
         });
-        (kept, from, to, to_title, reply_to, reach, recipient)
+        let to_title = to.and_then(|to| {
+            let mut entries: Vec<&directory::Live> = live
+                .iter()
+                .filter(|entry| lineage_of(entry.id) == to)
+                .collect();
+            if entries.len() > 1 {
+                entries.sort_by_key(|entry| {
+                    live_member_order(host, &registry, entry, preferred_session, &succession)
+                });
+            }
+            entries.into_iter().find_map(|entry| title_of(entry.id))
+        });
+        (
+            kept,
+            from,
+            to,
+            to_title,
+            reply_to,
+            reach,
+            recipient,
+            preferred_session,
+        )
     };
     // No one can answer before a session of it starts, or before its usage
     // limit resets, so the asker does not wait and a later reply is not held
@@ -1563,6 +1666,7 @@ fn leave_as(
             taken: None,
         },
         members,
+        exact_target,
     ))
 }
 
@@ -1626,17 +1730,125 @@ pub(super) fn writes(
     Ok(Some((bound.or(newest).unwrap_or(to.0), who)))
 }
 
-/// The session of `lineage` a message reaches, as the listing reports it: a
-/// live conversation before a terminal, and either before one whose provider
-/// exited.
-fn recipient(listing: &directory::Listing, lineage: Lineage) -> Option<Member> {
-    listing
+/// When `handle` names a specific live session of `lineage` (a full session ID,
+/// or a unique prefix of a non-root session ID), return that exact half.
+fn exact_live_session(
+    live: &[directory::Live],
+    lineage_of: &impl Fn(TerminalId) -> Lineage,
+    lineage: Lineage,
+    handle: &str,
+) -> Option<TerminalId> {
+    let handle = id_prefix(handle.trim())?;
+    let mut matching = live
+        .iter()
+        .filter(|entry| entry.provider.is_some() && lineage_of(entry.id) == lineage)
+        .filter(|entry| {
+            entry.id.to_string() == handle
+                || (entry.id != lineage.0 && entry.id.to_string().starts_with(&handle))
+        });
+    let first = matching.next()?.id;
+    matching.next().is_none().then_some(first)
+}
+
+fn live_member_order(
+    host: &SharedHost,
+    registry: &crate::host::model::Registry,
+    entry: &directory::Live,
+    preferred: Option<TerminalId>,
+    succession: &[TerminalId],
+) -> (
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    usize,
+    std::cmp::Reverse<Option<u64>>,
+    TerminalId,
+) {
+    let running = match entry.surface {
+        crate::agent_execution::directory::Surface::Chat => {
+            host.chat_presentation().availability(entry.id) == Availability::Running
+        }
+        crate::agent_execution::directory::Surface::Terminal => !entry.exited,
+    };
+    let has_pane = entry.surface == crate::agent_execution::directory::Surface::Chat
+        && registry
+            .chat_pane_descriptor(entry.id)
+            .ok()
+            .flatten()
+            .is_some();
+    let active_at = entry
+        .chat
+        .as_ref()
+        .and_then(super::chat_activity_at)
+        .or(entry.active_at);
+    let rank = succession
+        .iter()
+        .position(|id| *id == entry.id)
+        .unwrap_or(usize::MAX);
+    (
+        entry.exited,
+        preferred != Some(entry.id),
+        !running,
+        entry.surface != crate::agent_execution::directory::Surface::Chat,
+        !has_pane,
+        rank,
+        std::cmp::Reverse(active_at),
+        entry.id,
+    )
+}
+
+/// The session of `lineage` a message reaches, as the listing reports it: an
+/// exact named half first, then a running chat before a parked one, a chat
+/// with an open pane before one without, the one used last, and any live
+/// session before one whose provider exited.
+fn recipient(
+    host: &SharedHost,
+    registry: &crate::host::model::Registry,
+    listing: &directory::Listing,
+    lineage: Lineage,
+    preferred: Option<TerminalId>,
+    succession: &[TerminalId],
+) -> Option<Member> {
+    let members: Vec<&Member> = listing
         .members()
         .filter(|member| member.session.lineage == lineage)
+        .collect();
+    if members.len() <= 1 {
+        return members.into_iter().next().cloned();
+    }
+    members
+        .into_iter()
         .min_by_key(|member| {
+            let running = !member.exited
+                && match member.session.surface {
+                    crate::agent_execution::directory::Surface::Chat => {
+                        host.chat_presentation().availability(member.session.id)
+                            == Availability::Running
+                    }
+                    crate::agent_execution::directory::Surface::Terminal => true,
+                };
+            let has_pane = member.session.surface
+                == crate::agent_execution::directory::Surface::Chat
+                && registry
+                    .chat_pane_descriptor(member.session.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            let rank = succession
+                .iter()
+                .position(|id| *id == member.session.id)
+                .unwrap_or(usize::MAX);
             (
                 member.exited,
+                preferred != Some(member.session.id),
+                !running,
                 member.session.surface != crate::agent_execution::directory::Surface::Chat,
+                !has_pane,
+                rank,
+                std::cmp::Reverse(member.active_at),
+                member.session.id,
             )
         })
         .cloned()
@@ -1661,6 +1873,8 @@ fn stopped(
         handle,
         |lineage| registry.lineage_succession(lineage),
         mine,
+        |member| !member.exited,
+        |id| registry.chat_pane_descriptor(id).ok().flatten().is_some(),
     )
     .ok()?
     else {
@@ -1997,6 +2211,17 @@ struct WakeState {
     fail_answer_spawn: bool,
     compactions: BTreeMap<TerminalId, compact::Pending>,
     compaction_receipts: BTreeMap<uuid::Uuid, compact::Receipt>,
+    /// Resting conversation lineages whose halves could not be reopened, keyed
+    /// by `(recipient, exact)` to the exact resting halves observed and the
+    /// pending message IDs whose senders have already been notified. Skipped
+    /// without re-attempting reopen until the lineage's hosted halves change.
+    unreopenable: BTreeMap<
+        (Lineage, Option<TerminalId>),
+        (Vec<(TerminalId, Availability, bool)>, BTreeSet<MessageId>),
+    >,
+    /// Exact half requested by `cagents send <SESSION_ID>` for a pending
+    /// message, preserved across deferred courier passes until settled.
+    preferred_targets: BTreeMap<MessageId, TerminalId>,
 }
 
 struct ClaimRetries {
@@ -3483,9 +3708,12 @@ impl Handle {
         let (pending, released, heads, pending_lineages, lineages) = {
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
+            let preferred_live = preferred_live_by_lineage(host, &registry, &live, &lineages);
+            let retarget_live =
+                retarget_live_sessions(host, &registry, &live, &lineages, &preferred_live);
             // Feedback for an author whose conversation was reopened, as a
             // daemon restart does, follows it to its new session.
-            registry.retarget_exact_messages(&lineages)?;
+            registry.retarget_exact_messages_preferring(&retarget_live, &preferred_live)?;
             let (pending, released) = registry.delivery_heads(super::now())?;
             let heads = registry.reconcile_message_attention(super::now())?;
             let pending_lineages = registry.pending_message_lineages()?;
@@ -3520,8 +3748,21 @@ impl Handle {
             due = [due, expiry].into_iter().flatten().min();
         }
         if pending.is_empty() {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.unreopenable.clear();
+            state.preferred_targets.clear();
             return Ok((due, false));
         }
+        let pending_keys: BTreeSet<(Lineage, Option<TerminalId>)> = pending
+            .iter()
+            .filter_map(|head| Some((head.message.to.lineage?, head.exact)))
+            .collect();
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .unreopenable
+            .retain(|key, _| pending_keys.contains(key));
         let (chats, lineages) = self.conversations(host)?;
         let mut failed = false;
         let mut prompted = BTreeSet::new();
@@ -3567,6 +3808,12 @@ impl Handle {
                 | Delivered::Answering { .. }
                 | Delivered::Unconfirmed { .. }
                 | Delivered::Taken => {
+                    self.0
+                        .state
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .preferred_targets
+                        .remove(&message.id);
                     prompted.insert(recipient);
                 }
                 Delivered::Yields(until) => due = Some(due.map_or(until, |due| due.min(until))),
@@ -3589,23 +3836,48 @@ impl Handle {
         ),
         String,
     > {
-        let chats: Vec<Conversation> = host
+        let mut chats: Vec<Conversation> = host
             .chat_presentation()
             .live_availabilities()
             .into_iter()
             .map(|(id, handle, availability)| Conversation {
                 id,
+                active_at: super::chat_activity_at(&handle),
                 handle,
                 held: host.held_followups().is_held(id),
                 availability,
+                has_pane: false,
+                succession_rank: usize::MAX,
             })
             .collect();
-        let lineages = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session_lineages(chats.iter().map(|chat| chat.id))?;
+        let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let lineages = registry.session_lineages(chats.iter().map(|chat| chat.id))?;
+        let mut counts: BTreeMap<Lineage, usize> = BTreeMap::new();
+        for chat in &chats {
+            let lineage = lineages.get(&chat.id).copied().unwrap_or(Lineage(chat.id));
+            *counts.entry(lineage).or_default() += 1;
+        }
+        let mut successions: BTreeMap<Lineage, Vec<TerminalId>> = BTreeMap::new();
+        for chat in &mut chats {
+            let lineage = lineages.get(&chat.id).copied().unwrap_or(Lineage(chat.id));
+            let multiple = counts.get(&lineage).copied().unwrap_or(0) > 1;
+            if multiple || chat.availability != Availability::Running {
+                chat.has_pane = registry
+                    .chat_pane_descriptor(chat.id)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            }
+            if multiple {
+                let order = successions
+                    .entry(lineage)
+                    .or_insert_with(|| registry.lineage_succession(lineage).unwrap_or_default());
+                chat.succession_rank = order
+                    .iter()
+                    .position(|id| *id == chat.id)
+                    .unwrap_or(usize::MAX);
+            }
+        }
         Ok((chats, lineages))
     }
 
@@ -3621,6 +3893,7 @@ impl Handle {
         &self,
         host: &SharedHost,
         message: &Message,
+        preferred: Option<TerminalId>,
         only: Option<chat::runtime::CourierEntry>,
     ) -> Result<Option<(TerminalId, Taken)>, String> {
         let Some(recipient) = message.to.lineage else {
@@ -3643,6 +3916,7 @@ impl Handle {
                 message,
                 recipient,
                 None,
+                preferred,
                 only,
                 &chats,
                 &lineages,
@@ -3742,48 +4016,233 @@ impl Handle {
         } else {
             false
         };
+        let preferred = self.preferred_target(message.id);
         let delivered = self.to_conversation(
-            message, recipient, exact, None, chats, lineages, limits, waits,
+            message, recipient, exact, preferred, None, chats, lineages, limits, waits,
         )?;
         if !matches!(delivered, Delivered::Elsewhere) {
             return Ok(delivered);
         }
-        if let Some(chat) = chats.iter().find(|chat| {
-            matches!(
-                chat.availability,
-                Availability::Retiring | Availability::Parked
-            ) && exact.is_none_or(|id| chat.id == id)
+        // If any matching half is already running (e.g. currently busy or
+        // waiting on a turn), do not reopen another resting half or report
+        // that the conversation cannot be reopened.
+        if chats.iter().any(|chat| {
+            chat.availability == Availability::Running
+                && exact.is_none_or(|id| chat.id == id)
                 && lineages.get(&chat.id) == Some(&recipient)
-                && !limits.contains_key(&chat.id)
         }) {
-            let now = super::now();
-            let yields = chat
-                .held
-                .then(|| self.yields(chat.id, now))
-                .flatten()
-                .or_else(|| self.waits_for_usage(recipient, now));
-            if let Some(until) = yields {
-                return Ok(Delivered::Yields(until));
+            return Ok(if returned {
+                Delivered::Failed
+            } else {
+                delivered
+            });
+        }
+        let mut resting: Vec<&Conversation> = chats
+            .iter()
+            .filter(|chat| {
+                matches!(
+                    chat.availability,
+                    Availability::Retiring | Availability::Parked
+                ) && exact.is_none_or(|id| chat.id == id)
+                    && lineages.get(&chat.id) == Some(&recipient)
+                    && !limits.contains_key(&chat.id)
+            })
+            .collect();
+        if !resting.is_empty() {
+            resting.sort_by_key(|chat| chat.preference_key(preferred));
+            let snapshot: Vec<(TerminalId, Availability, bool)> = resting
+                .iter()
+                .map(|chat| (chat.id, chat.availability, chat.has_pane))
+                .collect();
+            let any_has_pane = resting.iter().any(|chat| chat.has_pane);
+            let unreopenable_key = (recipient, exact);
+            let already_unreopenable = self
+                .0
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unreopenable
+                .get(&unreopenable_key)
+                .is_some_and(|(seen, _)| *seen == snapshot);
+            if already_unreopenable {
+                self.notify_unreopenable_senders(
+                    unreopenable_key,
+                    &snapshot,
+                    message,
+                    any_has_pane,
+                );
+                return Ok(Delivered::Elsewhere);
             }
-            // Keep exact feedback pending, so the next pass retargets it
-            // through the reopened conversation's lineage.
-            if chat.availability == Availability::Parked
-                && let Err(error) = super::reopen_parked(host, chat.id, &chat.handle)
-            {
-                tracing::warn!(%error, message = %message.id, "cannot reopen a parked conversation for its message");
-                if error.contains(chat::protocol::codex::OPENS_DIFFERENTLY)
-                    && let Err(error) = tell_it_stays_shut(&self.0.registry, message, recipient)
-                {
-                    tracing::warn!(%error, message = %message.id, "nobody was told that a parked conversation stays shut");
+            let mut saw_retiring = false;
+            let mut saw_busy = false;
+            let mut saw_error = false;
+            let mut saw_opens_differently = false;
+            for chat in &resting {
+                let now = super::now();
+                let yields = chat
+                    .held
+                    .then(|| self.yields(chat.id, now))
+                    .flatten()
+                    .or_else(|| self.waits_for_usage(recipient, now));
+                if let Some(until) = yields {
+                    return Ok(Delivered::Yields(until));
+                }
+                if chat.availability == Availability::Retiring {
+                    saw_retiring = true;
+                    continue;
+                }
+                // Keep exact feedback pending, so the next pass retargets it
+                // through the reopened conversation's lineage.
+                match super::reopen_parked_status(host, chat.id, &chat.handle) {
+                    Ok(super::ReopenParked::Reopened(..)) => {
+                        self.0
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .unreopenable
+                            .remove(&unreopenable_key);
+                        self.wake();
+                        return Ok(Delivered::Failed);
+                    }
+                    Ok(super::ReopenParked::Busy) => {
+                        saw_busy = true;
+                    }
+                    Ok(super::ReopenParked::Unavailable) => {
+                        tracing::debug!(
+                            message = %message.id,
+                            session = %chat.id,
+                            has_pane = chat.has_pane,
+                            "resting conversation half cannot be reopened; trying next"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, message = %message.id, session = %chat.id, "cannot reopen a parked conversation for its message");
+                        if error.contains(chat::protocol::codex::OPENS_DIFFERENTLY) {
+                            saw_opens_differently = true;
+                        }
+                        saw_error = true;
+                    }
                 }
             }
-            return Ok(Delivered::Failed);
+            if saw_opens_differently
+                && let Err(error) = tell_it_stays_shut(&self.0.registry, message, recipient)
+            {
+                tracing::warn!(%error, message = %message.id, "nobody was told that a parked conversation stays shut");
+            }
+            if saw_retiring || saw_busy || saw_error {
+                return Ok(Delivered::Failed);
+            }
+            // Another resting half may simply be waiting on a usage limit; do
+            // not tell the sender the conversation cannot reopen while one is.
+            let any_limited = chats.iter().any(|chat| {
+                matches!(
+                    chat.availability,
+                    Availability::Retiring | Availability::Parked
+                ) && exact.is_none_or(|id| chat.id == id)
+                    && lineages.get(&chat.id) == Some(&recipient)
+                    && limits.contains_key(&chat.id)
+            });
+            if any_limited {
+                return Ok(Delivered::Elsewhere);
+            }
+            tracing::info!(
+                message = %message.id,
+                recipient = %recipient,
+                halves = resting.len(),
+                "no resting conversation half can be reopened for message"
+            );
+            self.notify_unreopenable_senders(unreopenable_key, &snapshot, message, any_has_pane);
+            return Ok(Delivered::Elsewhere);
         }
         Ok(if returned {
             Delivered::Failed
         } else {
             delivered
         })
+    }
+
+    fn prefer_target(&self, message: MessageId, session: TerminalId) {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .preferred_targets
+            .insert(message, session);
+    }
+
+    fn preferred_target(&self, message: MessageId) -> Option<TerminalId> {
+        self.0
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .preferred_targets
+            .get(&message)
+            .copied()
+    }
+
+    /// Records `(recipient, exact)` as unreopenable for `snapshot` and notifies
+    /// every pending deliverable sender for it once without spinning.
+    fn notify_unreopenable_senders(
+        &self,
+        key: (Lineage, Option<TerminalId>),
+        snapshot: &[(TerminalId, Availability, bool)],
+        head: &Message,
+        any_has_pane: bool,
+    ) {
+        let (recipient, exact) = key;
+        let waiting: Vec<Message> = if exact.is_some() {
+            vec![head.clone()]
+        } else {
+            let mut list = self
+                .0
+                .registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .deliverable_to(recipient, super::now())
+                .unwrap_or_default();
+            if !list.iter().any(|item| item.id == head.id) {
+                list.insert(0, head.clone());
+            }
+            list
+        };
+        let to_notify: Vec<Message> = {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = state
+                .unreopenable
+                .entry(key)
+                .or_insert_with(|| (snapshot.to_vec(), BTreeSet::new()));
+            if entry.0 != snapshot {
+                entry.0 = snapshot.to_vec();
+            }
+            waiting
+                .into_iter()
+                .filter(|item| !entry.1.contains(&item.id))
+                .collect()
+        };
+        let mut notified_any = false;
+        let mut newly_recorded = Vec::new();
+        for item in &to_notify {
+            match tell_cannot_reopen(&self.0.registry, item, recipient, exact, any_has_pane) {
+                Ok(inserted) => {
+                    notified_any |= inserted;
+                    newly_recorded.push(item.id);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, message = %item.id, "nobody was told that no resting conversation half can be reopened");
+                }
+            }
+        }
+        if !newly_recorded.is_empty() {
+            let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = state
+                .unreopenable
+                .entry(key)
+                .or_insert_with(|| (snapshot.to_vec(), BTreeSet::new()));
+            entry.1.extend(newly_recorded);
+        }
+        if notified_any {
+            self.wake();
+        }
     }
 
     /// Gives `message` to the turn its agent is at work on, if that takes it
@@ -3801,6 +4260,7 @@ impl Handle {
         self.to_conversation(
             message,
             recipient,
+            None,
             None,
             Some(chat::runtime::CourierEntry::Steer),
             chats,
@@ -3853,6 +4313,7 @@ impl Handle {
         message: &Message,
         recipient: crate::agent_execution::Lineage,
         exact: Option<TerminalId>,
+        preferred: Option<TerminalId>,
         only: Option<chat::runtime::CourierEntry>,
         chats: &[Conversation],
         lineages: &BTreeMap<TerminalId, crate::agent_execution::Lineage>,
@@ -3884,7 +4345,13 @@ impl Handle {
                     || (*entry != chat::runtime::CourierEntry::Steer
                         && chat.handle.accepts_cagents_frames())
             })
-            .min_by_key(|(_, entry)| *entry == chat::runtime::CourierEntry::Steer)
+            .min_by_key(|(chat, entry)| {
+                (
+                    preferred.is_some_and(|target| chat.id != target),
+                    *entry == chat::runtime::CourierEntry::Steer,
+                    chat.preference_key(preferred),
+                )
+            })
         else {
             return Ok(Delivered::Elsewhere);
         };
@@ -4573,6 +5040,97 @@ struct Conversation {
     availability: Availability,
     /// Whether a window holds follow-ups the person wrote for its next turn.
     held: bool,
+    has_pane: bool,
+    active_at: Option<u64>,
+    succession_rank: usize,
+}
+
+impl Conversation {
+    fn preference_key(
+        &self,
+        preferred: Option<TerminalId>,
+    ) -> (
+        bool,
+        bool,
+        usize,
+        std::cmp::Reverse<Option<u64>>,
+        TerminalId,
+    ) {
+        (
+            preferred != Some(self.id),
+            !self.has_pane,
+            self.succession_rank,
+            std::cmp::Reverse(self.active_at),
+            self.id,
+        )
+    }
+}
+
+fn preferred_live_by_lineage(
+    host: &SharedHost,
+    registry: &crate::host::model::Registry,
+    live: &[directory::Live],
+    lineages: &BTreeMap<TerminalId, Lineage>,
+) -> BTreeMap<Lineage, TerminalId> {
+    let mut by_lineage: BTreeMap<Lineage, Vec<&directory::Live>> = BTreeMap::new();
+    for entry in live {
+        let lineage = lineages
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(Lineage(entry.id));
+        by_lineage.entry(lineage).or_default().push(entry);
+    }
+    let mut preferred = BTreeMap::new();
+    for (lineage, entries) in by_lineage {
+        if entries.len() <= 1 {
+            if let Some(only) = entries.first() {
+                preferred.insert(lineage, only.id);
+            }
+            continue;
+        }
+        let succession = registry.lineage_succession(lineage).unwrap_or_default();
+        if let Some(best) = entries
+            .into_iter()
+            .min_by_key(|entry| live_member_order(host, registry, entry, None, &succession))
+        {
+            preferred.insert(lineage, best.id);
+        }
+    }
+    preferred
+}
+
+/// Live sessions eligible to keep or receive retargeted exact feedback.
+/// Excludes stale pane-less parked chats when the same lineage already has a
+/// preferred active or paned half, so stranded feedback moves to the open half.
+fn retarget_live_sessions(
+    host: &SharedHost,
+    registry: &crate::host::model::Registry,
+    live: &[directory::Live],
+    lineages: &BTreeMap<TerminalId, Lineage>,
+    preferred: &BTreeMap<Lineage, TerminalId>,
+) -> BTreeMap<TerminalId, Lineage> {
+    let mut kept = BTreeMap::new();
+    for entry in live {
+        let lineage = lineages
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(Lineage(entry.id));
+        let stale_paneless_parked = entry.surface
+            == crate::agent_execution::directory::Surface::Chat
+            && host.chat_presentation().availability(entry.id) == Availability::Parked
+            && preferred
+                .get(&lineage)
+                .is_some_and(|best| *best != entry.id)
+            && registry
+                .chat_pane_descriptor(entry.id)
+                .ok()
+                .flatten()
+                .is_none();
+        if !stale_paneless_parked {
+            kept.insert(entry.id, lineage);
+        }
+    }
+    kept
 }
 
 /// What became of the messages [`Handle::hand_over`] tried to give.

@@ -989,8 +989,14 @@ impl Registry {
     /// Records a message whose ID its sender chose, unless it was kept already:
     /// a sender that did not hear it was leaves it again.
     pub(crate) fn keep_message_once(&mut self, message: &Message) -> Result<(), AcceptanceError> {
+        self.keep_message_once_if_new(message).map(drop)
+    }
+
+    pub(crate) fn keep_message_once_if_new(
+        &mut self,
+        message: &Message,
+    ) -> Result<bool, AcceptanceError> {
         self.post_routed_message(message, None, Posting::Once)
-            .map(drop)
     }
 
     /// Records mail `device` carried here for a session of this computer,
@@ -1166,11 +1172,22 @@ impl Registry {
 
     /// Moves pending exact-session messages whose session no longer runs to
     /// the live session of the same lineage, which resumed that conversation
-    /// after a restart or reopen. A lineage has one live member at a time.
-    /// Messages with no live successor keep waiting for their session.
+    /// after a restart or reopen. When more than one session of the lineage
+    /// is hosted, prefers `preferred`, then a session with an open pane, then
+    /// the newest in lineage succession. Messages with no live successor keep
+    /// waiting for their session.
+    #[cfg(test)]
     pub(crate) fn retarget_exact_messages(
         &mut self,
         live: &BTreeMap<TerminalId, Lineage>,
+    ) -> Result<(), String> {
+        self.retarget_exact_messages_preferring(live, &BTreeMap::new())
+    }
+
+    pub(crate) fn retarget_exact_messages_preferring(
+        &mut self,
+        live: &BTreeMap<TerminalId, Lineage>,
+        preferred: &BTreeMap<Lineage, TerminalId>,
     ) -> Result<(), String> {
         let stranded = {
             let mut query = self
@@ -1195,11 +1212,34 @@ impl Registry {
             {
                 continue;
             }
-            let Some(successor) = live
+            let Ok(lineage_id) = lineage.parse::<TerminalId>().map(Lineage) else {
+                continue;
+            };
+            let candidates: Vec<TerminalId> = live
                 .iter()
-                .find(|(_, member)| member.to_string() == lineage)
+                .filter(|(_, member)| **member == lineage_id)
                 .map(|(session, _)| *session)
-            else {
+                .collect();
+            let Some(successor) = (match candidates.as_slice() {
+                [] => None,
+                [only] => Some(*only),
+                many => preferred
+                    .get(&lineage_id)
+                    .copied()
+                    .filter(|id| many.contains(id))
+                    .or_else(|| {
+                        let succession = self.lineage_succession(lineage_id).unwrap_or_default();
+                        many.iter().copied().min_by_key(|session| {
+                            let has_pane =
+                                self.chat_pane_descriptor(*session).ok().flatten().is_some();
+                            let rank = succession
+                                .iter()
+                                .position(|id| id == session)
+                                .unwrap_or(usize::MAX);
+                            (!has_pane, rank, *session)
+                        })
+                    }),
+            }) else {
                 continue;
             };
             self.db

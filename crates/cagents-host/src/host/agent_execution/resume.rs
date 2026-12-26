@@ -584,6 +584,16 @@ pub(super) fn resume(
                     .lineage_succession(lineage)
             },
             |id| may_resume(&origin, open_agent(&agents, id)),
+            |member| member_runs(host, member),
+            |id| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .chat_pane_descriptor(id)
+                    .ok()
+                    .flatten()
+                    .is_some()
+            },
         )
     };
     let found = match find(handle) {
@@ -664,12 +674,17 @@ pub(super) fn resume(
         .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
     let source = descriptor(host, &registry, id, agent.as_ref())?;
     let Some(source) = source else {
-        let session = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .get(&id)
-            .map(|record| record.session().launch.provider);
+        let session = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            (state.chat_availability(id) == crate::host::chat::Availability::Running)
+                .then(|| {
+                    state
+                        .chats
+                        .get(&id)
+                        .map(|record| record.session().launch.provider)
+                })
+                .flatten()
+        };
         return match session {
             Some(provider) => {
                 drop(starting_gate);
@@ -2049,7 +2064,9 @@ fn descriptor_in(
     let reader = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         match state.chats.get(&id) {
-            Some(record) if record.provider_running() => return Ok(None),
+            Some(_) if state.chat_availability(id) == crate::host::chat::Availability::Running => {
+                return Ok(None);
+            }
             Some(record) if record.handle().is_read_only_history() => {
                 Some(record.current_session())
             }
@@ -2104,12 +2121,31 @@ pub(super) enum Resolved<'a> {
     Stopped(TerminalId, Option<String>),
 }
 
+/// Whether `member` truly has a provider process running (or starting) now.
+/// A parked or retiring chat has no running provider and must not be reported
+/// as already running by `cagents resume`.
+fn member_runs(host: &SharedHost, member: &Member) -> bool {
+    if member.exited {
+        return false;
+    }
+    match member.session.surface {
+        Surface::Chat => {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state.chat_availability(member.session.id) == crate::host::chat::Availability::Running
+                || state.chat_spawning.contains_key(&member.session.id)
+        }
+        Surface::Terminal => true,
+    }
+}
+
 /// The one conversation `handle` names among the listed provider sessions
 /// and open agents, by an open agent's `--name` handle or by session, lineage
 /// or agent ID (whole or a prefix), as `cagents send` names its recipient. A
 /// lineage with a running session resolves to that session; `latest_first`
-/// reads a lineage's sessions, latest first, and `mine` says whether the
-/// caller may resume a session.
+/// reads a lineage's sessions, latest first, `mine` says whether the caller
+/// may resume a session, `runs` says whether a member actually has a running
+/// provider, and `has_pane` says whether a chat has an open pane.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve<'a>(
     members: impl Iterator<Item = &'a Member>,
     agents: &[Agent],
@@ -2117,6 +2153,8 @@ pub(super) fn resolve<'a>(
     handle: &str,
     latest_first: impl FnOnce(Lineage) -> Result<Vec<TerminalId>, String>,
     mine: impl Fn(TerminalId) -> bool,
+    runs: impl Fn(&Member) -> bool,
+    has_pane: impl Fn(TerminalId) -> bool,
 ) -> Result<Resolved<'a>, String> {
     let handle = handle.trim().to_ascii_lowercase();
     let named_agent = super::named_agent::resolve(agents, Some(origin), &handle)?;
@@ -2234,8 +2272,17 @@ pub(super) fn resolve<'a>(
     if let Some(running) = lineage
         .iter()
         .copied()
-        .filter(|member| !member.exited)
-        .min_by_key(|member| member.session.surface != Surface::Chat)
+        .filter(|member| runs(member))
+        .min_by_key(|member| {
+            let exact_match = member.session.id != lineage_id.0 && matches(&member.session.id);
+            (
+                !exact_match,
+                member.session.surface != Surface::Chat,
+                !has_pane(member.session.id),
+                std::cmp::Reverse(member.active_at),
+                member.session.id,
+            )
+        })
     {
         return Ok(Resolved::Running(running));
     }
@@ -2249,7 +2296,14 @@ pub(super) fn resolve<'a>(
         .enumerate()
         .map(|(position, id)| (id, position))
         .collect();
-    stopped.sort_by_key(|member| rank.get(&member.session.id).copied().unwrap_or(usize::MAX));
+    stopped.sort_by_key(|member| {
+        (
+            !has_pane(member.session.id),
+            rank.get(&member.session.id).copied().unwrap_or(usize::MAX),
+            std::cmp::Reverse(member.active_at),
+            member.session.id,
+        )
+    });
     // A session named by its own ID is that one, and an agent named by its
     // name or ID is its own session. Otherwise the handle names the lineage,
     // which reopens the conversation a listing offers for it: the latest one
@@ -3523,6 +3577,8 @@ mod tests {
             " Reviewer2 ",
             |lineage| Ok(vec![lineage.0]),
             |_| true,
+            |member| !member.exited,
+            |_| false,
         )
         .unwrap();
         assert!(
@@ -3537,6 +3593,8 @@ mod tests {
             "qa",
             |lineage| Ok(vec![lineage.0]),
             |_| true,
+            |member| !member.exited,
+            |_| false,
         )
         .unwrap();
         assert!(
@@ -3551,6 +3609,8 @@ mod tests {
             "just-a-title",
             |lineage| Ok(vec![lineage.0]),
             |_| true,
+            |member| !member.exited,
+            |_| false,
         );
         let Err(refused) = refused else {
             panic!("pane title alone must not match");
@@ -3576,6 +3636,8 @@ mod tests {
                 "reviewer2",
                 |lineage| Ok(vec![lineage.0]),
                 |_| true,
+                |member| !member.exited,
+                |_| false,
             )
             .unwrap(),
             Resolved::Stopped(id, _) if id == first_session
@@ -3605,6 +3667,8 @@ mod tests {
             "reviewer2",
             |lineage| Ok(vec![lineage.0]),
             |_| true,
+            |member| !member.exited,
+            |_| false,
         ) else {
             panic!("duplicate agent name must be ambiguous");
         };
@@ -3619,6 +3683,8 @@ mod tests {
                 "reviewer2",
                 |lineage| Ok(vec![lineage.0]),
                 |id| id == first_session,
+                |member| !member.exited,
+                |_| false,
             )
             .unwrap(),
             Resolved::Stopped(id, _) if id == first_session
@@ -3647,6 +3713,8 @@ mod tests {
             "reviewer2",
             |lineage| Ok(vec![lineage.0]),
             |_| true,
+            |member| !member.exited,
+            |_| false,
         ) else {
             panic!("duplicate owned agent name must be ambiguous");
         };
@@ -3676,6 +3744,8 @@ mod tests {
                 "reviewer2",
                 |lineage| Ok(vec![lineage.0]),
                 |_| true,
+                |member| !member.exited,
+                |_| false,
             )
             .unwrap(),
             Resolved::Running(member) if member.session.id == first_session
@@ -3695,6 +3765,8 @@ mod tests {
             "33333333",
             |lineage| Ok(vec![lineage.0]),
             |_| true,
+            |member| !member.exited,
+            |_| false,
         ) else {
             panic!("name colliding with another session's ID prefix must fail");
         };
@@ -3739,9 +3811,149 @@ mod tests {
                 "cafe",
                 |_| Ok(vec![sibling_session, first_session]),
                 |_| true,
+                |member| !member.exited,
+                |_| false,
             )
             .unwrap(),
             Resolved::Stopped(id, _) if id == first_session
         ));
+    }
+
+    #[test]
+    fn exact_id_resume_reopens_parked_half_and_only_reports_already_running_when_provider_runs() {
+        use crate::{
+            agent::{ActivityState, Provider},
+            agent_execution::directory::{Entry, Relation},
+        };
+
+        let host = crate::host::service::test_host();
+        let older: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
+        let paned: TerminalId = "ffffffff-0000-4000-8000-000000000002".parse().unwrap();
+        let lineage = Lineage(older);
+
+        let insert_chat = |id: TerminalId, handle: chat::runtime::Handle| {
+            let mut session = conversation(Some("thread-1"));
+            session.id = id;
+            let stream = crate::host::chat::presentation::ChatStream::shared(
+                handle,
+                uuid::Uuid::new_v4(),
+                &session,
+                Default::default(),
+                Default::default(),
+            );
+            host.lock().unwrap().chats.insert(
+                id,
+                crate::host::chat::Record {
+                    console_recipe: None,
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: true,
+                    stream,
+                },
+            );
+        };
+        let parked_handle = || {
+            let snapshot = chat::Snapshot {
+                exited: true,
+                provider_parked: true,
+                session_id: Some("thread-1".into()),
+                ..chat::Snapshot::default()
+            };
+            chat::runtime::Handle::fixture_ended_showing(snapshot, None)
+        };
+        insert_chat(older, parked_handle());
+        insert_chat(paned, parked_handle());
+
+        let make_member = |id: TerminalId, title: &str| Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: Some(title.into()),
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: ActivityState::Idle,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: None,
+                relation: Relation::Peer,
+                lineage,
+            },
+            // Directory marks parked chats `exited = false`, just like live
+            // sessions, so they stay visible and messageable.
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: None,
+            account: None,
+            cache: None,
+            context: None,
+            request: None,
+            background: None,
+            standing: None,
+        };
+        // Older pane-less half comes first in the listing.
+        let members = [
+            make_member(older, "Older half"),
+            make_member(paned, "Open half"),
+        ];
+
+        assert!(!member_runs(&host, &members[0]));
+        assert!(!member_runs(&host, &members[1]));
+
+        // Exact ID of the paned half must resolve to that stopped/parked half,
+        // NOT "Already running: <older>".
+        let resolved_exact = resolve(
+            members.iter(),
+            &[],
+            &Origin::User,
+            &paned.to_string(),
+            |_| Ok(vec![paned, older]),
+            |_| true,
+            |member| member_runs(&host, member),
+            |id| id == paned,
+        )
+        .unwrap();
+        assert!(
+            matches!(resolved_exact, Resolved::Stopped(id, Some(title)) if id == paned && title == "Open half")
+        );
+
+        // Resolving by the lineage ID also prefers the half with a pane, even
+        // if succession order did not put it first.
+        let resolved_lineage = resolve(
+            members.iter(),
+            &[],
+            &Origin::User,
+            &older.to_string(),
+            |_| Ok(vec![older, paned]),
+            |_| true,
+            |member| member_runs(&host, member),
+            |id| id == paned,
+        )
+        .unwrap();
+        assert!(matches!(resolved_lineage, Resolved::Stopped(id, _) if id == paned));
+
+        // Once a provider actually runs on one half, `resolve` reports
+        // `Resolved::Running` for that running half.
+        insert_chat(paned, chat::runtime::Handle::fixture_waiting_remote());
+        assert!(member_runs(&host, &members[1]));
+        let resolved_running = resolve(
+            members.iter(),
+            &[],
+            &Origin::User,
+            &paned.to_string(),
+            |_| Ok(vec![paned, older]),
+            |_| true,
+            |member| member_runs(&host, member),
+            |id| id == paned,
+        )
+        .unwrap();
+        assert!(
+            matches!(resolved_running, Resolved::Running(member) if member.session.id == paned)
+        );
     }
 }

@@ -1830,6 +1830,23 @@ pub(in crate::host) fn reopen_for_prompt(
     resume::reopen(host, source, resume::Basis::Prompt).map(|reopened| reopened.session)
 }
 
+pub(super) enum ReopenParked {
+    Reopened(TerminalId, chat::runtime::Handle),
+    /// Another start or availability transition is in progress; retry later.
+    Busy,
+    /// This resting half cannot be reopened (for example, it has no open pane
+    /// or no confirmed provider conversation).
+    Unavailable,
+}
+
+pub(super) fn chat_activity_at(handle: &chat::runtime::Handle) -> Option<u64> {
+    let latest = handle.latest();
+    [handle.finished_at(), latest.finished_at, latest.started_at]
+        .into_iter()
+        .flatten()
+        .max()
+}
+
 /// Restarts a parked provider for work addressed to its conversation, without
 /// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
@@ -1838,6 +1855,17 @@ pub(super) fn reopen_parked(
     id: TerminalId,
     expected: &chat::runtime::Handle,
 ) -> Result<Option<(TerminalId, chat::runtime::Handle)>, String> {
+    match reopen_parked_status(host, id, expected)? {
+        ReopenParked::Reopened(session, handle) => Ok(Some((session, handle))),
+        ReopenParked::Busy | ReopenParked::Unavailable => Ok(None),
+    }
+}
+
+pub(super) fn reopen_parked_status(
+    host: &SharedHost,
+    id: TerminalId,
+    expected: &chat::runtime::Handle,
+) -> Result<ReopenParked, String> {
     use super::chat::Availability;
 
     let registry = registry(host)?;
@@ -1853,7 +1881,7 @@ pub(super) fn reopen_parked(
     };
     let gate = start_gate(host, agent.id);
     let Some(_start) = begin_start(&gate) else {
-        return Ok(None);
+        return Ok(ReopenParked::Busy);
     };
     let store = registry.lock().unwrap_or_else(|p| p.into_inner());
     let agent = store.agent(agent.id)?;
@@ -1861,7 +1889,7 @@ pub(super) fn reopen_parked(
         return Err("The parked conversation no longer has a native agent".into());
     };
     if agent.closed {
-        return Err("The parked conversation's agent has closed".into());
+        return Ok(ReopenParked::Unavailable);
     }
     if source.id != id {
         // A prompt may have reopened the exact conversation first. Queued
@@ -1872,21 +1900,54 @@ pub(super) fn reopen_parked(
             return Err("The parked conversation's agent now runs a different conversation".into());
         }
         drop(store);
-        return Ok(live_chat(host, source).map(|handle| (source.id, handle)));
+        return Ok(match live_chat(host, source) {
+            Some(handle) => ReopenParked::Reopened(source.id, handle),
+            None => {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if state.chat_spawning.contains_key(&source.id)
+                    || state.chat_availability(source.id) == Availability::Retiring
+                {
+                    ReopenParked::Busy
+                } else {
+                    // The agent has already moved to `source.id`; this older
+                    // half is stale and should not block trying `source.id`.
+                    ReopenParked::Unavailable
+                }
+            }
+        });
     }
     drop(store);
-    let parked = {
+    enum ParkedCheck {
+        Parked,
+        Running(chat::runtime::Handle),
+        Busy,
+        Unavailable,
+    }
+    let check = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.chats.get(&id).map_or_else(
-            || expected.provider_parked(),
-            |record| {
-                state.chat_availability(id) == Availability::Parked
-                    && record.handle().same_attachment(expected)
+        match state.chats.get(&id) {
+            None => {
+                if expected.provider_parked() {
+                    ParkedCheck::Parked
+                } else {
+                    ParkedCheck::Unavailable
+                }
+            }
+            Some(record) => match state.chat_availability(id) {
+                Availability::Parked if record.handle().same_attachment(expected) => {
+                    ParkedCheck::Parked
+                }
+                Availability::Parked | Availability::Retiring => ParkedCheck::Busy,
+                Availability::Running => ParkedCheck::Running(record.handle()),
+                Availability::Exited => ParkedCheck::Unavailable,
             },
-        )
+        }
     };
-    if !parked {
-        return Ok(None);
+    match check {
+        ParkedCheck::Parked => {}
+        ParkedCheck::Running(handle) => return Ok(ReopenParked::Reopened(id, handle)),
+        ParkedCheck::Busy => return Ok(ReopenParked::Busy),
+        ParkedCheck::Unavailable => return Ok(ReopenParked::Unavailable),
     }
     let successor = resume(host, &registry, &agent, source)?;
     if successor.id != id {
@@ -1894,7 +1955,7 @@ pub(super) fn reopen_parked(
     }
     let handle = live_chat(host, &successor)
         .ok_or("The reopened conversation's provider is no longer running")?;
-    Ok(Some((successor.id, handle)))
+    Ok(ReopenParked::Reopened(successor.id, handle))
 }
 
 /// Courier work can address an ordinary pane by lineage after its provider
@@ -1904,15 +1965,15 @@ fn reopen_parked_pane(
     registry: &SharedRegistry,
     id: TerminalId,
     expected: &chat::runtime::Handle,
-) -> Result<Option<(TerminalId, chat::runtime::Handle)>, String> {
+) -> Result<ReopenParked, String> {
     let Some(thread) = expected.confirmed_session_id() else {
-        return Ok(None);
+        return Ok(ReopenParked::Unavailable);
     };
     let (source, origin) = {
         let store = registry.lock().unwrap_or_else(|p| p.into_inner());
         let lineage = store.session_lineage(id)?.unwrap_or(Lineage(id));
         if store.lineage_agent(lineage)?.is_some() {
-            return Ok(None);
+            return Ok(ReopenParked::Busy);
         }
         // A window can complete the resume while the courier was holding a
         // snapshot of the parked actor. Follow only an exact saved successor.
@@ -1923,30 +1984,33 @@ fn reopen_parked_pane(
                 && pane.launch.session_id.as_ref() == Some(&thread)
                 && let Some(handle) = live_chat(host, &pane)
             {
-                return Ok(Some((pane.id, handle)));
+                return Ok(ReopenParked::Reopened(pane.id, handle));
             }
         }
         let Some(pane) = store.chat_pane_descriptor(id)? else {
-            return Ok(None);
+            return Ok(ReopenParked::Unavailable);
         };
         let placement = store.chat_placement(id)?;
         let Some(&card) = placement.panes.iter().next() else {
-            return Ok(None);
+            return Ok(ReopenParked::Unavailable);
         };
         let identity = store.pane_chat_start_view(card)?.identity;
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = state.chats.get(&id) else {
-            return Ok(None);
+            return Ok(ReopenParked::Unavailable);
         };
         let source = record.current_session();
         if source.launch.session_id.as_ref() != Some(&thread)
             || pane.launch.session_id.as_ref() != Some(&thread)
             || !crate::agent_execution::same_chat_process(&source, &pane)
         {
-            return Ok(None);
+            return Ok(ReopenParked::Unavailable);
         }
         match state.chat_availability(id) {
-            super::chat::Availability::Running => return Ok(Some((id, record.handle()))),
+            super::chat::Availability::Running => {
+                return Ok(ReopenParked::Reopened(id, record.handle()));
+            }
+            super::chat::Availability::Retiring => return Ok(ReopenParked::Busy),
             super::chat::Availability::Parked if record.handle().same_attachment(expected) => (
                 source,
                 crate::terminal_ipc::PaneResumeOrigin {
@@ -1955,13 +2019,14 @@ fn reopen_parked_pane(
                     source: pane,
                 },
             ),
-            _ => return Ok(None),
+            super::chat::Availability::Parked => return Ok(ReopenParked::Busy),
+            super::chat::Availability::Exited => return Ok(ReopenParked::Unavailable),
         }
     };
     let successor = resume::reopen_ordinary_pane(host, &source, origin)?.session;
     let handle = live_chat(host, &successor)
         .ok_or("The reopened conversation's provider is no longer running")?;
-    Ok(Some((successor.id, handle)))
+    Ok(ReopenParked::Reopened(successor.id, handle))
 }
 
 /// Stops what the agent is doing so the prompt queued behind it goes next:
@@ -4754,7 +4819,16 @@ impl<'a> RestartAttachment<'a> {
 
     pub(super) fn follow(self, host: &SharedHost) -> bool {
         match adopt_resumed(host, &self) {
-            Ok(changed) => changed,
+            Ok(changed) => {
+                if let Err(error) = retire_superseded_parked_predecessors(host, &self) {
+                    tracing::warn!(
+                        chat = %self.session.id,
+                        %error,
+                        "could not retire superseded parked predecessor chat"
+                    );
+                }
+                changed
+            }
             Err(error) => {
                 const ATTACH_FAILED: &str =
                     "The restarted conversation did not take over its agent";
@@ -4765,6 +4839,75 @@ impl<'a> RestartAttachment<'a> {
             }
         }
     }
+}
+
+/// Remove parked predecessor records of `restart` that no open agent still
+/// owns. `Ending::ReopeningParked` keeps a parked retained actor in
+/// `HostState::chats` until its prepared successor starts; managed agents
+/// remove it in [`adopt_successor`], while ordinary panes follow through here
+/// once the successor is live so no older pane-less half stays behind.
+fn retire_superseded_parked_predecessors(
+    host: &SharedHost,
+    restart: &RestartAttachment<'_>,
+) -> Result<(), String> {
+    let successor = &restart.session;
+    let Ok(registry) = registry(host) else {
+        return Ok(());
+    };
+    let candidates: Vec<TerminalId> = {
+        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+        let mut eligible = Vec::new();
+        for predecessor in store.session_predecessors(successor.id)? {
+            if predecessor == successor.id {
+                continue;
+            }
+            if store
+                .agent_for_session(predecessor)?
+                .is_some_and(|agent| !agent.closed)
+            {
+                continue;
+            }
+            eligible.push(predecessor);
+        }
+        eligible
+    };
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let removed: Vec<(TerminalId, super::chat::Record)> =
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if !restart.is_current(&state) {
+                return Ok(());
+            }
+            let mut removed = Vec::new();
+            for predecessor in candidates {
+                if state.chat_spawning.contains_key(&predecessor) {
+                    continue;
+                }
+                let superseded =
+                    state.chat_availability(predecessor) == super::chat::Availability::Parked
+                        && state.chats.get(&predecessor).is_some_and(|record| {
+                            let previous = record.current_session();
+                            previous.launch.provider == successor.launch.provider
+                                && previous.launch.session_id.as_ref().is_none_or(|id| {
+                                    Some(id) == successor.launch.session_id.as_ref()
+                                })
+                        });
+                if superseded && let Some(record) = state.remove_chat(predecessor) {
+                    removed.push((predecessor, record));
+                }
+            }
+            if !removed.is_empty() {
+                state.inventory_changed();
+            }
+            removed
+        };
+    for (predecessor, record) in removed {
+        drop(record);
+        super::state::retire_unattached_upgrade_chat(host, predecessor);
+    }
+    Ok(())
 }
 
 /// Let a running restart take over its agent. A refusal leaves the agent
