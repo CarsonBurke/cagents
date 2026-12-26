@@ -116,6 +116,11 @@ impl World {
         );
     }
 
+    fn called(&self) -> Vec<String> {
+        let calls = lock(&self.calls);
+        calls.0.iter().map(|call| call.0.clone()).collect()
+    }
+
     fn calls(&self) -> usize {
         lock(&self.calls).0.len()
     }
@@ -147,6 +152,7 @@ fn linked(name: &str) -> Linked {
             host: name.into(),
             executable: "cagents".into(),
         },
+        also: Vec::new(),
         together: name != "server",
     }
 }
@@ -203,6 +209,39 @@ fn the_button_waits_for_those_that_get_ready_and_for_nobody_else() {
     assert!(!world.links.waits());
     assert!(!world.goes_on(1), "nothing is left to say");
     assert!(!world.links.finished(), "one has yet to answer");
+}
+
+#[test]
+fn a_computer_that_is_not_there_under_one_name_is_called_by_the_next() {
+    let mut world = World::new();
+    let mac = Linked {
+        also: vec![linked("mac-vpn").device],
+        ..linked("mac")
+    };
+    let aims = vec![target("0.2.21", None)];
+    world.links.aim(vec![(mac, aims)], world.now);
+    world.tick(Duration::ZERO);
+    assert_eq!(world.called(), ["mac"]);
+    // One that says nothing is given up on, and at once called by the other.
+    world.tick(FIRST_WORD + Duration::from_secs(1));
+    assert_eq!(world.called(), ["mac", "mac-vpn"]);
+    assert_eq!(world.states(), ["unknown"], "it may still answer");
+    world.hears(2, Heard::Ended(Ended::Away));
+    assert_eq!(world.computers()[0].0, "mac");
+    assert_eq!(world.states(), ["asleep"]);
+    world.tick(Duration::ZERO);
+    assert_eq!(world.calls(), 2, "after all of them there is a pause");
+
+    world.tick(MINUTE);
+    world.hears(3, Heard::Ended(Ended::Failed("No route".into())));
+    world.tick(Duration::ZERO);
+    world.is(4, runs("0.2.20"));
+    assert_eq!(world.states(), ["preparing"]);
+    // It went away in the middle, and is where it was before.
+    world.hears(4, Heard::Ended(Ended::Away));
+    world.tick(MINUTE);
+    let names = ["mac", "mac-vpn", "mac", "mac-vpn", "mac-vpn"];
+    assert_eq!(world.called(), names);
 }
 
 #[test]

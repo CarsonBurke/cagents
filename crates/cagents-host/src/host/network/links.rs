@@ -57,6 +57,10 @@ struct Link {
     /// What it last said of itself, and when.
     there: Option<(Status, Instant)>,
     standing: Option<Standing>,
+    /// Under which of its names it is called, and how many of them in a row
+    /// didn't reach it.
+    way: usize,
+    missed: usize,
     /// How many conversations in a row led to nothing.
     tries: usize,
     /// How far the last one got.
@@ -131,15 +135,15 @@ impl Links {
                     None => now.duration_since(talking.begun) > FIRST_WORD,
                     Some(heard) => now.duration_since(heard) > SILENCE,
                 };
-                if late {
-                    link.ended(Ended::Away, now);
+                if !late {
+                    continue;
                 }
-                continue;
+                link.ended(Ended::Away, now);
             }
             let Some(next) = link.next else {
                 continue;
             };
-            let reached = reached(&link.linked.device);
+            let reached = link.names().filter_map(&reached).max();
             let is_back = reached > link.reached && link.is_away();
             link.reached = reached.max(link.reached);
             if next > now && !is_back {
@@ -147,7 +151,7 @@ impl Links {
             }
             self.last += 1;
             let talk = Talk::new(&self.by, link.aims.clone());
-            match (self.dial)(self.last, &link.linked.device) {
+            match (self.dial)(self.last, link.called()) {
                 Ok(mut line) => {
                     // One that can't be asked any more says so itself.
                     let _ = line.ask(&talk.begin());
@@ -246,12 +250,25 @@ impl Link {
             talking: None,
             there: None,
             standing: None,
+            way: 0,
+            missed: 0,
             tries: 0,
             got: (None, None),
             next: None,
             finished: false,
             reached: None,
         }
+    }
+
+    /// The device under each name it is saved under.
+    fn names(&self) -> impl Iterator<Item = &Device> {
+        std::iter::once(&self.linked.device).chain(&self.linked.also)
+    }
+
+    /// The device under the name it is called by. That stays the one it last
+    /// answered to.
+    fn called(&self) -> &Device {
+        self.names().nth(self.way).unwrap_or(&self.linked.device)
     }
 
     fn aim(&mut self, aims: Vec<Target>, now: Instant) {
@@ -292,6 +309,7 @@ impl Link {
         match heard {
             Heard::Answer(answer) => {
                 talking.heard = Some(now);
+                self.missed = 0;
                 if let Some(there) = &answer.status {
                     self.there = Some((there.clone(), now));
                 }
@@ -332,11 +350,11 @@ impl Link {
         let Some(talking) = self.talking.take() else {
             return;
         };
-        match ended {
+        let standing = match ended {
             // It went away in the middle, as when its service is replaced. How
             // far it was is as good as known.
-            Ended::Away if talking.heard.is_some() => {}
-            Ended::Away => self.standing = Some(Standing::new(computer::ASLEEP, None)),
+            Ended::Away if talking.heard.is_some() => return self.again(now),
+            Ended::Away => Standing::new(computer::ASLEEP, None),
             Ended::Older => {
                 let says = "Its cagents is from before 0.2.20. Update it there once, and from \
                             then on it is updated together with this computer";
@@ -344,10 +362,17 @@ impl Link {
                 self.finish(false, now);
                 return;
             }
-            Ended::Failed(why) => {
-                self.standing = Some(Standing::new(computer::CANT, Some(why)));
-            }
+            Ended::Failed(why) => Standing::new(computer::CANT, Some(why)),
+        };
+        let names = self.names().count();
+        self.way = (self.way + 1) % names;
+        self.missed += 1;
+        if self.missed < names {
+            self.next = Some(now);
+            return;
         }
+        self.missed = 0;
+        self.standing = Some(standing);
         self.again(now);
     }
 
