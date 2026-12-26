@@ -123,7 +123,7 @@ class Planning(unittest.TestCase):
         self.assertEqual(self.dispatch("editor, cli"), ["cli", "editor"])
         self.assertEqual(self.dispatch("cli"), ["cli"])
         self.assertEqual(self.dispatch("ui", ref="refs/heads/fix/a-pull-request"), ["ui"])
-        for refused in ({"lanes": "dictate"}, {"lanes": "cli,cef"}, {"lanes": ""}, {"sha": "b" * 40}, {"sha": ""},
+        for refused in ({"lanes": "unknown"}, {"lanes": "cli,unknown"}, {"lanes": ""}, {"sha": "b" * 40}, {"sha": ""},
                         {"sha": SHA[:12]}, {"ref": "refs/tags/merge-train/1"}):
             with self.subTest(**refused), self.assertRaises(ci.Refused):
                 self.dispatch(**refused)
@@ -242,7 +242,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(asked, ["repos/CarsonBurke/cagents/git/ref/heads/fix/it%237%3F"])
 
     def test_a_request_that_cannot_run_dispatches_nothing(self):
-        for repository, arguments in (("someone/cagents", ["7"]), (self.repository, ["7", "--lanes", "cef"]),
+        for repository, arguments in (("someone/cagents", ["7"]), (self.repository, ["7", "--lanes", "unknown"]),
                                       (self.repository, ["7", "--lanes", ""])):
             with self.subTest(repository=repository, arguments=arguments):
                 self.repository = repository
@@ -388,10 +388,20 @@ class Running(unittest.TestCase):
                 # This workspace's code without what only debug assertions keep, and other packages' as the tests built it.
                 self.assertEqual(command[5:9], ["--config", "profile.dev.debug-assertions=false",
                                                 "--config", 'profile.dev.package."*".debug-assertions=true'])
-                _, package, _, executable = command[9:]
-                # With the features a release gives it, the defaults, and no test target, which would add others.
-                self.assertRegex(release, rf"\$\(build_target {executable} (-p|--package) {package} --bin {executable}\)")
-                self.assertEqual(command[9::2], ["--package", "--bin"])
+                tail = command[9:]
+                features = ci.lane_manifest.PRODUCT_FEATURES.get(lane, ())
+                if features:
+                    _, package, _, selected, _, executable = tail
+                    self.assertEqual(tail[::2], ["--package", "--features", "--bin"])
+                    self.assertEqual(selected, ",".join(features))
+                    pattern = (rf"\$\(build_target {executable} (?:--no-default-features )?(-p|--package) {package}"
+                               rf"(?:\s|\\\n\s)+--features {re.escape(selected)} --bin {executable}\)")
+                else:
+                    _, package, _, executable = tail
+                    self.assertEqual(tail[::2], ["--package", "--bin"])
+                    pattern = rf"\$\(build_target {executable} (-p|--package) {package} --bin {executable}\)"
+                # With the features a release gives it, and no test target, which would add others.
+                self.assertRegex(release, pattern)
                 self.assertIn(package, ci.lane_manifest.load_lanes(ROOT)[lane].packages)
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), \
                 mock.patch.object(ci, "lane_environment", lambda lane: {"LANE": lane}), \
@@ -571,9 +581,9 @@ print("said by", os.path.basename(sys.argv[0]))
         names = list(steps())
         self.assertLess(names.index("Keep the tests' files in memory"), names.index("Build and lint"))
 
-    def test_a_lane_only_the_build_host_runs_is_refused(self):
+    def test_an_unknown_lane_is_refused(self):
         with self.assertRaises(ci.Refused):
-            ci.lane_command(ROOT, "cef")
+            ci.lane_command(ROOT, "unknown")
 
 
 # What Cargo and its harnesses print where two of them fail, as the log keeps it. One of the
@@ -1034,6 +1044,10 @@ class Workflow(unittest.TestCase):
             self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
         self.assertEqual(conditions.pop("Install the fonts the UI's tests lay text out in"),
                          [f"{needed} && matrix.lane == 'ui'"])
+        for name in ("Install the CEF runtime libraries and headless compositor", "Prepare the pinned CEF distribution"):
+            self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'cef'"])
+        self.assertEqual(conditions.pop("Prepare the pinned sherpa-onnx libraries"),
+                         [f"{needed} && matrix.lane == 'dictate'"])
         for name in ("Install the pinned Zig", "Download Ghostty's release"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'host'"])
         self.assertEqual(conditions.pop("Verify the source remains unchanged"), [f"{needed} && !cancelled()"])
@@ -1119,6 +1133,7 @@ class CompileWorkflow(unittest.TestCase):
             return steps(workflow)[name].split("        run: ")[1].split("\n      #")[0].strip()
 
         for name in ("Install the pinned toolchain", "Download crates", "Download Ghostty's release", "Install the pinned Zig",
+                     "Prepare the pinned sherpa-onnx libraries", "Prepare the pinned CEF distribution",
                      "Pack the build output for later runs"):
             self.assertEqual(script(COMPILE_WORKFLOW, name), script(WORKFLOW, name))
         self.assertEqual(script(COMPILE_WORKFLOW, "Verify the source remains unchanged"),
@@ -1145,6 +1160,8 @@ class CompileWorkflow(unittest.TestCase):
         conditions = {name: re.findall(r"^        if: (.+)$", text, re.MULTILINE) for name, text in found.items()}
         self.assertEqual({name: condition for name, condition in conditions.items() if condition}, {
             "Download Ghostty's release": ["matrix.lane == 'host'"], "Install the pinned Zig": ["matrix.lane == 'host'"],
+            "Prepare the pinned sherpa-onnx libraries": ["matrix.lane == 'dictate'"],
+            "Prepare the pinned CEF distribution": ["matrix.lane == 'cef'"],
             "Check the executable as it ships": ["steps.check.outcome != 'skipped' && !cancelled()"],
             "Record the verdict": ["always()"], "Keep the verdict and logs": ["always()"],
             # Unquoted, a leading ! would be YAML's.

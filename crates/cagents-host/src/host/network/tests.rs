@@ -398,7 +398,9 @@ fn seen() -> Seen {
         on_trial: false,
         offer: None,
         preparing: None,
+        checked: true,
         back: None,
+        skipped: None,
         trouble: None,
     }
 }
@@ -485,13 +487,13 @@ fn a_version_that_did_not_work_is_told_until_there_is_another() {
         updated: None,
         went_back: Some(WentBack {
             version: "0.2.21".into(),
-            reason: sentence("it ended (signal: 11)"),
+            reason: sentence("it ended unexpectedly"),
         }),
     };
     seen().show(news, &mut status);
     seen().show(News::default(), &mut status);
     let told = status.went_back().unwrap();
-    assert!(told.ends_with("It ended (signal: 11)"), "{told}");
+    assert!(told.ends_with("It ended unexpectedly."), "{told}");
     let offers = |offer| Seen {
         offer: some(offer),
         ..seen()
@@ -603,7 +605,7 @@ fn board_seed_publishes_rollback_read_only_and_step_persists_without_duplicate()
     world.network.press("0.2.21", false, false).unwrap();
     let bad = world.trees[1].program("cagentsd");
     world.supervisor().replace(bad).unwrap();
-    world.supervisor().fails("it ended (signal: 11)");
+    world.supervisor().fails("it ended unexpectedly");
     // Hold the install lock to prove seed_board neither locks nor writes disk.
     let held = world.network.install.lock().unwrap();
     world.network.seed_board(&world.host);
@@ -637,6 +639,18 @@ fn board_seed_publishes_rollback_read_only_and_step_persists_without_duplicate()
         after.here.went_back, None,
         "step must persist rollback without re-emitting a dismissed notice"
     );
+    assert_eq!(
+        after.here.skipped,
+        Some(WentBack {
+            version: "0.2.21".into(),
+            reason: "It ended unexpectedly".into(),
+        }),
+        "About must keep reporting the skipped version after went_back is dismissed"
+    );
+    assert_eq!(
+        after.stands(),
+        "Skipped 0.2.21 — It ended unexpectedly. Waiting for a newer version."
+    );
 }
 
 #[test]
@@ -649,4 +663,273 @@ fn newest_keeps_an_ongoing_try_out_instead_of_resetting_it() {
     let handle = Handle::preparing_for_test(trying.clone());
     assert_eq!(newest(&handle, None), Ok(some("0.2.21")));
     assert_eq!(handle.preparing(), Some(trying));
+}
+
+#[test]
+fn repeated_automatic_switch_attempts_across_restarts_stop_and_report_went_back() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+
+    // Simulate three separate daemon runs each trying to switch and losing the
+    // supervisor/process before `unfit` is ever recorded.
+    for attempt in 1..=MAX_SWITCH_TRIES {
+        world.network.counted_try = None;
+        let status = world.step();
+        assert_eq!(status.here.updating, some("0.2.21"), "attempt {attempt}");
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, attempt);
+        assert!(world.supervisor().wanted().is_some());
+        world.supervisor().clear_wanted_for_test();
+    }
+
+    // Fourth restart sees the persisted cap, stops retrying, refuses permanently,
+    // clears wanted and offer immediately, and tells the person how to retry.
+    world.network.counted_try = None;
+    let status = world.step();
+    assert_eq!(world.supervisor().wanted(), None);
+    assert_eq!(world.state().wanted, None);
+    assert_eq!(status.offer, None);
+    assert_eq!(world.state().failed.len(), 1);
+    assert_eq!(world.state().failed[0].version, "0.2.21");
+    assert_eq!(world.state().failed[0].retry, None);
+    assert_eq!(
+        status.here.went_back,
+        Some(WentBack {
+            version: "0.2.21".into(),
+            reason: too_many_tries("0.2.21"),
+        })
+    );
+    let reason = &status.here.went_back.as_ref().unwrap().reason;
+    assert!(reason.contains("cagents update 0.2.21"));
+    assert!(!reason.contains("taking over") && !reason.contains("tries"));
+
+    // Pressing again resets tries so a person can explicitly retry.
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+    let status = world.step();
+    assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
+}
+
+#[test]
+fn put_offs_and_blocked_preflight_never_count_against_the_try_cap() {
+    let mut world = World::new();
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .set_next(&lock, Some(&world.trees[1]))
+        .unwrap();
+    drop(lock);
+    world.network.press("0.2.21", false, false).unwrap();
+
+    // 1. Mid-warmup put-offs (e.g. an installer grabbed the launch fence while
+    //    the replacement warmed up) uncount the try on the next step — even if
+    //    intervening step() wakeups ran while `coming.is_some()` and across
+    //    simulated daemon restarts.
+    for round in 0..6 {
+        let status = world.step();
+        assert_eq!(status.here.updating, some("0.2.21"), "round {round}");
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, 1);
+        assert!(world.supervisor().wanted().is_some());
+        // Simulate the wakeup `Line::replace` sends while the replacement is
+        // still warming up (`coming.is_some()`).
+        let mid = world.step();
+        assert_eq!(mid.here.updating, some("0.2.21"), "mid round {round}");
+        world.supervisor().is_put_off();
+    }
+    // Uncount the final put-off without starting another switch (unsupervised
+    // preflight blocks before counting).
+    world.supervisor().has_no_supervisor();
+    world.step();
+    assert_eq!(world.state().wanted.as_ref().unwrap().tries, 0);
+    assert!(world.state().failed.is_empty());
+
+    // 2. Repeated blocked preflight checks across restarts leave tries at 0.
+    for _ in 0..5 {
+        world.network.counted_try = None;
+        world.step();
+        assert_eq!(world.state().wanted.as_ref().unwrap().tries, 0);
+    }
+    assert!(world.state().failed.is_empty());
+
+    // 3. An excused replacement put off in the same daemon never alters the
+    //    persisted try count.
+    world.supervisor().is_after(None);
+    world.network.counted_try = None;
+    let lock = world.network.install.lock().unwrap();
+    world
+        .network
+        .install
+        .update_state(&lock, |state| {
+            state.wanted.as_mut().unwrap().tries = MAX_SWITCH_TRIES;
+        })
+        .unwrap();
+    drop(lock);
+    world
+        .supervisor()
+        .is_excused_for_test(world.trees[1].program("cagentsd"));
+    let status = world.step();
+    assert_eq!(status.here.updating, some("0.2.21"));
+    assert_eq!(
+        world.state().wanted.as_ref().unwrap().tries,
+        MAX_SWITCH_TRIES
+    );
+    world.supervisor().is_put_off();
+    world.supervisor().has_no_supervisor();
+    world.step();
+    assert_eq!(
+        world.state().wanted.as_ref().unwrap().tries,
+        MAX_SWITCH_TRIES
+    );
+    assert!(world.state().failed.is_empty());
+}
+
+#[test]
+fn skipped_tracks_newest_permanent_failure_until_newer_offer_or_install() {
+    let mut world = World::new();
+    world.network.ask_of = nobody;
+    {
+        let install = &world.network.install;
+        let lock = install.lock().unwrap();
+        install.set_next(&lock, None).unwrap();
+        // A temporary pause (retry.is_some()) is not permanently skipped.
+        install
+            .refuse(
+                &lock,
+                &world.trees[2],
+                "it needs more space",
+                Some(Duration::from_secs(600)),
+            )
+            .unwrap();
+        // A permanent failure for a newer version populates skipped.
+        install
+            .refuse(&lock, &world.trees[1], "it ended (signal: 11)", None)
+            .unwrap();
+        // An equal/older version failure is ignored.
+        install
+            .refuse(&lock, &world.trees[0], "old failure", None)
+            .unwrap();
+    }
+    let shown = world.step();
+    assert_eq!(
+        shown.here.skipped,
+        Some(WentBack {
+            version: "0.2.21".into(),
+            reason: "It ended (signal: 11)".into(),
+        })
+    );
+    assert_eq!(
+        shown.stands(),
+        "Skipped 0.2.21 — It ended (signal: 11). Waiting for a newer version."
+    );
+
+    // Offering a newer version clears skipped automatically.
+    {
+        let install = &world.network.install;
+        let lock = install.lock().unwrap();
+        install.set_next(&lock, Some(&world.trees[2])).unwrap();
+    }
+    let shown = world.step();
+    assert_eq!(
+        shown.offer.as_ref().map(|o| o.version.as_str()),
+        Some("0.2.22")
+    );
+    assert_eq!(shown.here.skipped, None);
+    assert_eq!(shown.stands(), "0.2.22 is ready");
+
+    // Installing/running a newer version also clears skipped.
+    let mut world = world.goes_on_as(2);
+    world.supervisor().healthy();
+    let shown = world.step();
+    assert_eq!(shown.here.skipped, None);
+    assert_eq!(shown.stands(), "Up to date");
+}
+
+#[test]
+fn offline_before_any_successful_check_reports_offline_instead_of_up_to_date() {
+    use crate::update::face::OFFLINE_SINCE_START;
+
+    // Never checked yet: OFFLINE with no wanted version sets here.offline (calm, non-destructive).
+    let mut status = Status::default();
+    Seen {
+        preparing: preparing(Preparing::OFFLINE, None, None),
+        checked: false,
+        ..seen()
+    }
+    .show(News::default(), &mut status);
+    assert!(status.here.offline);
+    assert_eq!(status.here.trouble, None);
+    assert_eq!(status.stands(), OFFLINE_SINCE_START);
+    assert!(!status.has_trouble());
+
+    // While looking for a newer version without a known version yet, report checking.
+    Seen {
+        preparing: preparing(Preparing::LOOKING, None, None),
+        checked: false,
+        ..seen()
+    }
+    .show(News::default(), &mut status);
+    assert!(status.here.checking);
+    assert!(!status.here.offline);
+    assert_eq!(status.here.trouble, None);
+    assert_eq!(status.stands(), "Checking for updates…");
+    assert!(!status.has_trouble());
+
+    // End-to-end through Network::step with checked = None and with a failed-only Checked.
+    let mut world = World::new();
+    {
+        let install = &world.network.install;
+        let lock = install.lock().unwrap();
+        install.set_next(&lock, None).unwrap();
+        install
+            .update_state(&lock, |state| state.checked = None)
+            .unwrap();
+    }
+    world.network.handle = Handle::preparing_for_test(Preparing {
+        state: Preparing::OFFLINE.into(),
+        ..Preparing::default()
+    });
+    let shown = world.step();
+    assert!(shown.here.offline);
+    assert_eq!(shown.here.trouble, None);
+    assert_eq!(shown.stands(), OFFLINE_SINCE_START);
+
+    // After a first failed check persisted error-only Checked (no prior version).
+    {
+        let install = &world.network.install;
+        let lock = install.lock().unwrap();
+        install
+            .update_state(&lock, |state| {
+                state.checked = Some(Checked {
+                    at: 1,
+                    version: None,
+                    error: Some("offline".into()),
+                });
+            })
+            .unwrap();
+    }
+    let shown = world.step();
+    assert!(shown.here.offline);
+    assert_eq!(shown.here.trouble, None);
+    assert_eq!(shown.stands(), OFFLINE_SINCE_START);
+
+    // Once a check has succeeded previously, transient offline stays quiet when nothing is wanted.
+    world.offers(Some("0.2.20"));
+    let shown = world.step();
+    assert!(!shown.here.offline);
+    assert_eq!(shown.here.trouble, None);
+    assert_eq!(shown.stands(), "Up to date");
 }

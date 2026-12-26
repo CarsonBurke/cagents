@@ -225,59 +225,107 @@ pub struct Registry {
     /// leaves them alone even when they hold a working login.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     released: Vec<Uuid>,
-    /// What a later version saved beside these, kept for when it is back. What
-    /// it adds to an account isn't.
+    /// What a later version saved beside these, kept for when it is back.
     #[serde(flatten)]
-    others: BTreeMap<String, serde_json::Value>,
+    others: ExtraFields,
 }
+
+type ExtraFields = BTreeMap<String, serde_json::Value>;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "RegistryRecordsDocument", into = "RegistryRecordsDocument")]
 struct RegistryRecords {
     accounts: Vec<Registered>,
     pending: Vec<Pending>,
+    /// What a later version saved on each registered account, kept for when it
+    /// is back.
+    account_others: BTreeMap<Uuid, ExtraFields>,
+    /// What a later version saved on each pending sign-in, kept for when it is
+    /// back.
+    pending_others: BTreeMap<Uuid, ExtraFields>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct RegistryRecordsDocument {
     #[serde(rename = "account", skip_serializing_if = "Vec::is_empty")]
-    accounts: Vec<Registered>,
+    accounts: Vec<SavedRecord<Registered>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pending: Vec<Pending>,
+    pending: Vec<SavedRecord<Pending>>,
     #[serde(rename = "antigravity_account", skip_serializing_if = "Vec::is_empty")]
     antigravity_accounts: Vec<IndexedRecord<Registered>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     antigravity_pending: Vec<IndexedRecord<Pending>>,
 }
 
+/// One record as the file stores it, keeping fields a later version added.
+#[derive(Serialize, Deserialize)]
+struct SavedRecord<T> {
+    #[serde(flatten)]
+    record: T,
+    #[serde(flatten)]
+    others: ExtraFields,
+}
+
 /// Keep Antigravity rows out of the tables consumed by older readers, while
-/// retaining their original position when a current reader joins the tables.
+/// retaining their original position and any fields a later version added when
+/// a current reader joins the tables.
 #[derive(Serialize, Deserialize)]
 struct IndexedRecord<T> {
     position: usize,
     #[serde(flatten)]
     record: T,
+    #[serde(flatten)]
+    others: ExtraFields,
 }
 
-fn restore_order<T>(mut records: Vec<T>, separate: Vec<IndexedRecord<T>>) -> Vec<T> {
-    for IndexedRecord { position, record } in separate {
-        records.insert(position.min(records.len()), record);
+fn restore_order<T>(
+    records: Vec<SavedRecord<T>>,
+    separate: Vec<IndexedRecord<T>>,
+    key: impl Fn(&T) -> Uuid,
+) -> (Vec<T>, BTreeMap<Uuid, ExtraFields>) {
+    let mut extra = BTreeMap::new();
+    let mut restored: Vec<T> = records
+        .into_iter()
+        .map(|SavedRecord { record, others }| {
+            if !others.is_empty() {
+                extra.insert(key(&record), others);
+            }
+            record
+        })
+        .collect();
+    for IndexedRecord {
+        position,
+        record,
+        others,
+    } in separate
+    {
+        if !others.is_empty() {
+            extra.insert(key(&record), others);
+        }
+        restored.insert(position.min(restored.len()), record);
     }
-    records
+    (restored, extra)
 }
 
 fn separate_antigravity<T>(
     records: Vec<T>,
+    mut extra: BTreeMap<Uuid, ExtraFields>,
+    key: impl Fn(&T) -> Uuid,
     provider: impl Fn(&T) -> Provider,
-) -> (Vec<T>, Vec<IndexedRecord<T>>) {
+) -> (Vec<SavedRecord<T>>, Vec<IndexedRecord<T>>) {
     let mut legacy = Vec::new();
     let mut antigravity = Vec::new();
     for (position, record) in records.into_iter().enumerate() {
+        let others = extra.remove(&key(&record)).unwrap_or_default();
         if provider(&record) == Provider::Antigravity {
-            antigravity.push(IndexedRecord { position, record });
+            antigravity.push(IndexedRecord {
+                position,
+                record,
+                others,
+            });
         } else {
-            legacy.push(record);
+            legacy.push(SavedRecord { record, others });
         }
     }
     (legacy, antigravity)
@@ -285,19 +333,38 @@ fn separate_antigravity<T>(
 
 impl From<RegistryRecordsDocument> for RegistryRecords {
     fn from(document: RegistryRecordsDocument) -> Self {
+        let (accounts, account_others) = restore_order(
+            document.accounts,
+            document.antigravity_accounts,
+            |account| account.key,
+        );
+        let (pending, pending_others) =
+            restore_order(document.pending, document.antigravity_pending, |pending| {
+                pending.key
+            });
         Self {
-            accounts: restore_order(document.accounts, document.antigravity_accounts),
-            pending: restore_order(document.pending, document.antigravity_pending),
+            accounts,
+            pending,
+            account_others,
+            pending_others,
         }
     }
 }
 
 impl From<RegistryRecords> for RegistryRecordsDocument {
     fn from(records: RegistryRecords) -> Self {
-        let (accounts, antigravity_accounts) =
-            separate_antigravity(records.accounts, |account| account.provider);
-        let (pending, antigravity_pending) =
-            separate_antigravity(records.pending, |pending| pending.provider);
+        let (accounts, antigravity_accounts) = separate_antigravity(
+            records.accounts,
+            records.account_others,
+            |account| account.key,
+            |account| account.provider,
+        );
+        let (pending, antigravity_pending) = separate_antigravity(
+            records.pending,
+            records.pending_others,
+            |pending| pending.key,
+            |pending| pending.provider,
+        );
         Self {
             accounts,
             pending,
@@ -1045,6 +1112,7 @@ impl Registry {
     /// Forgets a sign-in whose home is gone.
     pub fn abandon(&mut self, key: Uuid) {
         self.records.pending.retain(|pending| pending.key != key);
+        self.records.pending_others.remove(&key);
     }
 
     /// Forgets a sign-in that was given up while its home is kept, and
@@ -1127,6 +1195,7 @@ impl Registry {
             .iter()
             .position(|managed| managed.key == key)?;
         let removed = self.records.accounts.remove(index);
+        self.records.account_others.remove(&key);
         self.clear_archive(key);
         self.clear_routing_choices(key);
         Some(removed)

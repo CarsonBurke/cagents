@@ -154,16 +154,16 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
         }
     }
     assert_eq!(dropped, Column::DROP_ORDER.to_vec());
-    // The session and week stay, on narrower meters, before they stack.
+    // The week and session stay, on narrower meters, before they stack.
     let narrow = layout(640.0);
-    assert_eq!(narrow.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(narrow.columns, [Column::Weekly, Column::Session]);
     assert_eq!(narrow.meter, NARROW_METER_WIDTH);
     assert!(!narrow.stacked);
     // A narrower meter has no room for when its window resets beside when
     // it runs out.
     assert!(narrow.tight_meters());
     let stacked = layout(520.0);
-    assert_eq!(stacked.columns, [Column::Session, Column::Weekly]);
+    assert_eq!(stacked.columns, [Column::Weekly, Column::Session]);
     assert!(stacked.stacked && !stacked.compact_toolbar);
     assert!(layout(400.0).compact_toolbar);
 }
@@ -380,10 +380,10 @@ fn model_pools_are_lines_of_their_own_in_the_session_and_week_columns() {
     assert_eq!(used("Claude and GPT models", true), Some(0.86));
     assert_eq!(used("Claude and GPT models", false), None);
     // No "Model week" column of a pool's figures: they are the pools'
-    // own, under their names.
+    // own, under their names, with Week first.
     assert_eq!(
         shown_columns(&state, &[Provider::Antigravity]),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // A warning from the other pool is not Gemini's.
     let gemini = &snapshot.windows[0];
@@ -415,41 +415,83 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     // 80% of the week left is not running low because the session is.
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
-    // Without a forecast, the session warns with its reset beside a glyph,
-    // which a screen reader hears in words; the week does nothing of the
-    // kind.
-    let session_meter = |window: &UsageWindow, narrow: bool| {
+    // Without a forecast, a non-lead shorter limit does not get a "Running
+    // low" badge or accessible label even at 5% left; it only colours its own
+    // countdown words. A leading window (such as the week when low, or a
+    // session-only account) carries "Running low" and its reset beside a glyph.
+    let window_meter = |acc: &AccountState, window: &UsageWindow, narrow: bool| {
         meter(
             Ok(window),
             None,
             None,
             1_000,
             AccountUsageDisplay::Left,
-            Some(&account),
+            Some(acc),
             false,
             narrow,
         )
     };
-    let label = |window| {
-        accessible(session_meter(window, false), iced::Size::new(240.0, 60.0))
-            .into_iter()
-            .map(|(label, _, _)| label)
-            .collect::<Vec<_>>()
-            .join("\n")
+    let label = |acc: &AccountState, window| {
+        accessible(
+            window_meter(acc, window, false),
+            iced::Size::new(240.0, 60.0),
+        )
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n")
     };
-    assert!(label(session).contains("Running low"), "{}", label(session));
-    assert!(!label(week).contains("Running low"), "{}", label(week));
-    let countdown = reset_countdown(session, 1_000).unwrap();
+    assert!(
+        !label(&account, session).contains("Running low"),
+        "{}",
+        label(&account, session)
+    );
+    assert!(
+        !label(&account, week).contains("Running low"),
+        "{}",
+        label(&account, week)
+    );
+    let session_countdown = reset_countdown(session, 1_000).unwrap();
+    let texts = rendered_texts(window_meter(&account, session, false), METER_WIDTH);
+    assert!(texts.contains(&session_countdown), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.starts_with("resets ")),
+        "shorter limit does not show a Running low warning badge: {texts:?}"
+    );
+
+    // When the leading window itself (here, the week) is low, it warns with
+    // its reset beside a glyph, which a screen reader hears as "Running low".
+    let mut low_week = account_with(Provider::Codex, 11, Some((0.2, resets_at)));
+    {
+        let snapshot = low_week.usage_for_test().snapshot.as_mut().unwrap();
+        snapshot.status = UsageStatus::Warning;
+        snapshot.windows.push(UsageWindow {
+            key: "week".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Week".into(),
+            used: 0.95,
+            resets_at: Some(resets_at + 86_400),
+            span_secs: None,
+            binding: false,
+        });
+    }
+    let lead_week = &figures(&low_week).unwrap().windows[1];
+    assert!(
+        label(&low_week, lead_week).contains("Running low"),
+        "{}",
+        label(&low_week, lead_week)
+    );
+    let countdown = reset_countdown(lead_week, 1_000).unwrap();
     let unscheduled = UsageWindow {
         resets_at: None,
-        ..session.clone()
+        ..lead_week.clone()
     };
     let passed = UsageWindow {
         resets_at: Some(0),
-        ..session.clone()
+        ..lead_week.clone()
     };
     for narrow in [false, true] {
-        let texts = rendered_texts(session_meter(session, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, lead_week, narrow), METER_WIDTH);
         let warns = if narrow {
             countdown.clone()
         } else {
@@ -461,10 +503,10 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
             "{narrow}: {texts:?}"
         );
         // A reading may still carry a reset that has passed.
-        let texts = rendered_texts(session_meter(&passed, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &passed, narrow), METER_WIDTH);
         assert!(texts.contains(&"reset".to_owned()), "{narrow}: {texts:?}");
         // With no reset to give, the word stands in for it.
-        let texts = rendered_texts(session_meter(&unscheduled, narrow), METER_WIDTH);
+        let texts = rendered_texts(window_meter(&low_week, &unscheduled, narrow), METER_WIDTH);
         assert!(texts.contains(&"low".to_owned()), "{narrow}: {texts:?}");
     }
 
@@ -504,11 +546,11 @@ fn columns_no_listed_account_reports_are_left_out() {
         ..State::default()
     };
     let providers = [Provider::Claude, Provider::Codex];
-    // With no figures anywhere, the session and week keep their room
+    // With no figures anywhere, the week and session keep their room
     // for what each row says in their place.
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     state.accounts.insert(0, weekly);
     // No session, model window or extra usage anywhere.
@@ -520,7 +562,7 @@ fn columns_no_listed_account_reports_are_left_out() {
         .push(account_with(Provider::Codex, 3, Some((0.1, 900))));
     assert_eq!(
         shown_columns(&state, &providers),
-        [Column::Session, Column::Weekly]
+        [Column::Weekly, Column::Session]
     );
     // An account the pane does not list does not keep a column.
     state.accounts[2] = AccountState::new(Account::system(Provider::Codex));
@@ -535,7 +577,7 @@ fn a_missing_figure_says_why() {
     let id = Account::system(Provider::Claude).id();
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let account = app.account_ui.account(&id).unwrap();
-    let columns = [Column::Session, Column::Weekly, Column::Credits];
+    let columns = [Column::Weekly, Column::Session, Column::Credits];
     let labels: Vec<String> = accessible(
         row(
             &app,
@@ -557,7 +599,7 @@ fn a_missing_figure_says_why() {
         assert!(labels.iter().any(|label| label == reason), "{labels:?}");
     }
     assert!(
-        !labels.iter().any(|label| label.contains("session limit")),
+        !labels.iter().any(|label| label.contains("5-hour limit")),
         "{labels:?}"
     );
 }
@@ -579,7 +621,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     };
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let figures = texts(&app);
-    assert!(figures.contains(&"Session".to_owned()), "{figures:?}");
+    assert!(figures.contains(&"5-hour".to_owned()), "{figures:?}");
 
     let account = app.account_ui.account_mut(&id).unwrap();
     account.usage_for_test().snapshot = None;
@@ -592,7 +634,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     assert!(
         !failed
             .iter()
-            .any(|text| text == "Session" || text == "Week" || text.contains("could not read")),
+            .any(|text| text == "5-hour" || text == "Week" || text.contains("could not read")),
         "{failed:?}"
     );
 
@@ -715,6 +757,98 @@ fn rows_sort_by_headroom_reset_or_name_with_unknowns_last() {
     // its address is known; the system account is named for its CLI.
     assert_eq!(keys(Sort::Name)[0], 1);
     assert_eq!(*keys(Sort::Name).last().unwrap(), 0);
+}
+
+#[test]
+fn session_out_account_keeps_its_week_bar_and_stays_in_week_order() {
+    let mut usable = account_with(Provider::Claude, 1, Some((0.2, 500)));
+    usable
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .windows
+        .push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: 0.52,
+            resets_at: Some(500_000),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    let mut session_out = account_with(Provider::Claude, 2, Some((1.0, 500)));
+    let snapshot = session_out.usage_for_test().snapshot.as_mut().unwrap();
+    snapshot.windows.push(UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 0.38,
+        resets_at: Some(500_000),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    });
+    snapshot.status = UsageStatus::Limited;
+
+    let mut state = State {
+        accounts: vec![session_out, usable],
+        now_ms: 1_000,
+        ..State::default()
+    };
+    // The shorter limit never moves an account: 62% week stays ahead of 48%
+    // week even while its session is out.
+    let sorted: Vec<u128> = rows(&state, Provider::Claude, Sort::Headroom)
+        .iter()
+        .map(|row| row.account.registry_key().unwrap().as_u128())
+        .collect();
+    assert_eq!(sorted, [2, 1]);
+    // Session-out account with 62% week left keeps its meter bars rather than
+    // collapsing into a single "Out of usage" problem banner.
+    assert!(problem(&state, &state.accounts[0], state.now_ms).is_none());
+    // Its session meter says "out · …" without a "Running low" badge or label.
+    let session_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let session_el = meter(
+        Ok(session_win),
+        None,
+        None,
+        state.now_ms,
+        AccountUsageDisplay::Left,
+        Some(&state.accounts[0]),
+        false,
+        false,
+    );
+    let labels = accessible(session_el, iced::Size::new(240.0, 60.0))
+        .into_iter()
+        .map(|(label, _, _)| label)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!labels.contains("Running low"), "{labels}");
+
+    // When ordinary usage is still allowed, a 100% shorter limit does not say "out".
+    state.accounts[0]
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .ordinary_usage_allowed = Some(true);
+    let allowed_win = &figures(&state.accounts[0]).unwrap().windows[0];
+    let allowed_texts = rendered_texts(
+        meter(
+            Ok(allowed_win),
+            None,
+            None,
+            state.now_ms,
+            AccountUsageDisplay::Left,
+            Some(&state.accounts[0]),
+            false,
+            false,
+        ),
+        METER_WIDTH,
+    );
+    assert!(
+        !allowed_texts.iter().any(|text| text.starts_with("out")),
+        "{allowed_texts:?}"
+    );
 }
 
 #[test]
@@ -1881,7 +2015,7 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
         };
         // The provider warns of this session, which says it is low.
         let session =
-            bounds("Session: 18% left. Running low").expect("session usage remains readable");
+            bounds("5-hour: 18% left. Running low").expect("5-hour usage remains readable");
         // The menu is the row's one control: usage keeps itself current.
         assert!(bounds("Check now").is_none(), "{reported} {width}");
         {
@@ -2715,18 +2849,18 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list tags the account new work starts on, the same as
-    // the pane says it.
+    // The status bar's list puts "Automatic" on the provider heading and uses
+    // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
     assert!(list.contains(&"Automatic".to_owned()), "{list:?}");
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
-    // A managed account is what the list is of, and the CLI's own login is
-    // named for what it is, so neither row says where it lives on a line of
-    // its own.
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
-    let system_name = name(&app, &system);
+    assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
+    let system_short = app
+        .account_ui
+        .short_name(app.account_ui.account(&system).unwrap());
     assert_eq!(
-        list.iter().filter(|text| **text == system_name).count(),
+        list.iter().filter(|text| **text == system_short).count(),
         1,
         "{list:?}"
     );
@@ -2796,7 +2930,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         (false, None)
     );
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Default".to_owned()), "{list:?}");
+    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
     assert!(!list.contains(&"Automatic".to_owned()), "{list:?}");
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
@@ -2960,19 +3094,35 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     };
     let tags = |app: &Cagents| {
         let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "Automatic"]
+        ["Default", "Used for new chats", "New chats", "Automatic"]
             .into_iter()
             .filter(|tag| texts.iter().any(|text| text == tag))
             .collect::<Vec<_>>()
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    assert_eq!(tags(&app), ["Default", "Used for new chats"]);
+    // Only the single account new chats actually start on carries "New chats"
+    // in the list; the out default's explanation lives in its details.
+    assert_eq!(tags(&app), ["New chats"]);
+    let default_details = rendered_texts(
+        widget::column::with_children(
+            app.account_popover_details(app.account_ui.account(&default).unwrap()),
+        )
+        .into(),
+        360.0,
+    );
+    assert!(
+        default_details
+            .iter()
+            .any(|text| text.contains("Default for new Claude Code chats")
+                && text.contains("currently out")),
+        "{default_details:?}"
+    );
     // New chats already start on the other account, so nothing is suggested.
     let mut forecasts = forecast::Forecasts::default();
     forecasts.next_up.insert(
@@ -3007,7 +3157,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["Default"]);
+    assert_eq!(tags(&app), ["New chats"]);
 }
 
 /// A new chat's composer says why it starts on another account than the
@@ -3126,7 +3276,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
     };
     let account_name = |app: &Cagents| {
         let state = &app.account_ui;
-        state.name(state.account(&id).unwrap(), false)
+        state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
     // With no history to show, it takes no room until asked for.
     let shown = texts(&app, 1_400.0);

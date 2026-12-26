@@ -10735,7 +10735,7 @@ fn workspace_switcher_names_the_selected_workspace_to_assistive_technologies() {
         assert_eq!(lists.len(), 1);
         let list = lists[0].node();
         assert!(list.is_modal());
-        assert_eq!(list.label(), Some("Workspaces"));
+        assert_eq!(list.label(), Some("Channels and worktrees"));
         let options = accessible
             .iter()
             .filter(|node| node.node().role() == Role::ListBoxOption)
@@ -22283,6 +22283,8 @@ fn settle_repository_read(
 
 /// The first message `task` gives the application. The start page follows
 /// every update with messages of its own, which are not the answer to one.
+/// Nor is what an update asks of the window, or the message with which the
+/// focus leaves a notice that goes.
 pub(super) fn task_app_message(task: Task<Message>) -> Message {
     let mut stream = iced::runtime::task::into_stream(task).expect("task has an output");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -22290,10 +22292,12 @@ pub(super) fn task_app_message(task: Task<Message>) -> Message {
         .unwrap();
     loop {
         match runtime.block_on(stream.next()) {
-            Some(iced::runtime::Action::Output(cosmic::Action::App(Message::Start(_)))) => {}
+            Some(iced::runtime::Action::Output(cosmic::Action::App(
+                Message::Start(_) | Message::NoticeControlRetired,
+            ))) => {}
             Some(iced::runtime::Action::Output(cosmic::Action::App(message))) => return message,
-            Some(_) => panic!("task did not produce an application message"),
-            None => panic!("task produced no message but the start page's"),
+            Some(_) => {}
+            None => panic!("task produced no message of its own"),
         }
     }
 }

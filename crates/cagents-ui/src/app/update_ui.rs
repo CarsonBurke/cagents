@@ -64,6 +64,9 @@ pub(super) struct State {
     last_checked: Option<std::time::SystemTime>,
     /// When the last check started, whether or not it reached the server.
     last_attempt: Option<std::time::Instant>,
+    /// When the last check started on the boot clock, which keeps counting
+    /// while the computer sleeps.
+    last_attempt_boot: Option<Duration>,
     /// Background checks that failed in a row, which spaces out the next.
     check_failures: u32,
     /// Why the last check the user asked for, or About ran, failed. A
@@ -317,6 +320,8 @@ pub enum Action {
         pressed: Button,
         answer: Result<Option<crate::update::direct::Answer>, String>,
     },
+    /// The background service answered a manual request to check again.
+    ServiceCheckAsked(Result<(), String>),
 }
 
 #[derive(Clone, Hash)]
@@ -1512,14 +1517,54 @@ impl Cagents {
         Subscription::batch([progress, installation, self.update_news()])
     }
 
+    /// Whether this window schedules its own periodic background release
+    /// checks on a timer that pauses while the computer sleeps.
+    pub(super) fn watches_release_checks(&self, installed: bool) -> bool {
+        installed && self.checks_by_itself() && !self.update_ui.updating()
+    }
+
+    /// Whether a self-managed background release check is due at `now_boot`
+    /// after waking from a sleep of `slept`.
+    fn update_check_due_at(&self, now_boot: Option<Duration>, slept: Duration) -> bool {
+        if !self.checks_by_itself() || self.update_ui.checking || self.update_ui.updating() {
+            return false;
+        }
+        let interval = background_check_interval(self.update_ui.check_failures);
+        match (self.update_ui.last_attempt_boot, now_boot) {
+            (Some(attempt), Some(now)) => now.saturating_sub(attempt) >= interval,
+            _ => self
+                .update_ui
+                .last_attempt
+                .is_none_or(|attempt| attempt.elapsed().saturating_add(slept) >= interval),
+        }
+    }
+
+    /// Catches up a self-managed release check when the computer slept past
+    /// its next scheduled check or retry interval.
+    pub(super) fn update_check_computer_woke(&mut self, slept: Duration) -> Task<Message> {
+        if !self.update_check_due_at(crate::process::clock::since_boot().ok(), slept) {
+            return Task::none();
+        }
+        self.start_update_check(CheckOrigin::Background)
+    }
+
     /// Whether About coming into view should look for a release: automatic
     /// checks are on and the last attempt is over [`ABOUT_STALE`] old.
     fn about_check_due(&self) -> bool {
+        self.about_check_due_at(crate::process::clock::since_boot().ok())
+    }
+
+    fn about_check_due_at(&self, now_boot: Option<Duration>) -> bool {
         self.checks_by_itself()
-            && self
+            && (self
                 .update_ui
                 .last_attempt
                 .is_none_or(|attempt| attempt.elapsed() >= ABOUT_STALE)
+                || self
+                    .update_ui
+                    .last_attempt_boot
+                    .zip(now_boot)
+                    .is_some_and(|(attempt, now)| now.saturating_sub(attempt) >= ABOUT_STALE))
     }
 
     /// Whether a Settings pane the user can see shows the About page.
@@ -1927,6 +1972,7 @@ impl Cagents {
         }
         self.update_ui.check_origin = origin;
         self.update_ui.last_attempt = Some(std::time::Instant::now());
+        self.update_ui.last_attempt_boot = crate::process::clock::since_boot().ok();
         cosmic::task::future(async {
             let result = tokio::task::spawn_blocking(|| {
                 crate::update::check(&crate::update::CancellationToken::default())
@@ -2050,14 +2096,15 @@ impl Cagents {
             // Still retrying quietly, but the person may ask now.
             Some("Try again")
         };
+        let can_check = !development && !state.checking && !state.updating();
         UpdateSummary {
-            face: self.face_summary(&status, check_label),
+            face: self.face_summary(&status, failed, check_label, can_check),
             status,
             failed,
             noticed,
             check_label,
             open_log,
-            can_check: !development && !state.checking && !state.updating(),
+            can_check,
             apply_blocker: available
                 .as_ref()
                 .and_then(|_| self.window_update_blocker()),
@@ -2183,7 +2230,15 @@ impl Cagents {
                 }
                 self.start_update_check(CheckOrigin::Background)
             }
-            Action::CheckNow => self.start_update_check(CheckOrigin::Person),
+            Action::CheckNow => {
+                if self.face_check_in_flight() {
+                    Task::none()
+                } else if self.can_retry_service_check() {
+                    self.ask_service_to_check()
+                } else {
+                    self.start_update_check(CheckOrigin::Person)
+                }
+            }
             Action::AboutShown => {
                 if !self.about_check_due() {
                     return Task::none();
@@ -2207,6 +2262,10 @@ impl Cagents {
             Action::GoBack(version) => self.press_update(Button::GoingBack { version }),
             Action::Answered { pressed, answer } => {
                 self.update_answered(&pressed, answer);
+                Task::none()
+            }
+            Action::ServiceCheckAsked(result) => {
+                self.service_check_answered(result);
                 Task::none()
             }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {

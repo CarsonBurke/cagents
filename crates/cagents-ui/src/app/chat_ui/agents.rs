@@ -961,9 +961,21 @@ impl Runtime {
         memo.count.clone()
     }
 
+    /// What people call `model` on `provider`, from this conversation's own
+    /// model list (for its provider) and the cached provider catalogs.
+    pub(super) fn model_display_name(&self, provider: Provider, model: &str) -> String {
+        let catalogs = self.model_catalogs.borrow();
+        let own = if provider == self.session.launch.provider {
+            self.snapshot.models.as_slice()
+        } else {
+            &[]
+        };
+        catalogs.label_with(provider, model, own).into_owned()
+    }
+
     /// The `model` an agent runs on, when it is reported and is not the
     /// conversation's own, by the name the model picker gives it.
-    fn other_model<'a>(&'a self, model: Option<&'a str>) -> Option<&'a str> {
+    fn other_model(&self, model: Option<&str>) -> Option<String> {
         let model = model.map(str::trim)?;
         if model.is_empty() {
             return None;
@@ -985,13 +997,7 @@ impl Runtime {
         if own {
             return None;
         }
-        Some(
-            snapshot
-                .models
-                .iter()
-                .find(|known| names(&known.id))
-                .map_or(model, |known| known.label.as_str()),
-        )
+        Some(self.model_display_name(self.session.launch.provider, model))
     }
 
     /// Whether the Agents section's rows show their providers' marks: while
@@ -1037,7 +1043,8 @@ impl Runtime {
         let label = self.child_label(child, CHILD_LABEL_CHARS);
         let description = self.child_description(child, &label);
         let name = self.agent_name(self.session.launch.provider, label, description.clone());
-        let label = with_model(name, self.other_model(child.model.as_deref()));
+        let model = self.other_model(child.model.as_deref());
+        let label = with_model(name, model.as_deref());
         let mut row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(
@@ -1139,6 +1146,7 @@ impl Runtime {
                 .as_deref()
                 .map(str::trim)
                 .filter(|model| !model.is_empty())
+                .map(|model| self.model_display_name(child.provider, model))
         } else {
             self.other_model(child.model.as_deref())
         };
@@ -1149,7 +1157,7 @@ impl Runtime {
         if child.closed {
             description.push_str(" · closed");
         }
-        for other in provider.into_iter().chain(model) {
+        for other in provider.into_iter().chain(model.as_deref()) {
             description.push_str(" · ");
             description.push_str(other);
         }
@@ -1172,7 +1180,7 @@ impl Runtime {
             tip.push_str("\nOpens its pane");
         }
         let name = self.agent_name(child.provider, label, tip);
-        let label = with_model(name, model);
+        let label = with_model(name, model.as_deref());
         let row = crate::ui_controls::list_row(None, "")
             .label(label)
             .icon_element(crate::sidebar::status_glyph(

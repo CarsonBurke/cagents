@@ -13,6 +13,7 @@
 
 use super::{
     agent_execution::continuation,
+    client::any_version,
     delivery::{InHand, Outbound},
     state::{HostState, SharedHost},
     taking_up::is_here,
@@ -23,6 +24,7 @@ use crate::{
         holder_registry::{self, Kind, holding_process},
         supervision::SERVICE,
     },
+    install::Install,
     instance::AdmissionFence,
     model::{HostSessionProof, TerminalId},
     supervisor::{Expected, LetGo, Line, Note, Unwell},
@@ -54,6 +56,9 @@ const POLITE: Duration = Duration::from_secs(1);
 const INSISTING: Duration = Duration::from_millis(1500);
 /// How long input, answers and records on their way may take to arrive.
 const ARRIVING: Duration = Duration::from_millis(300);
+/// How much of that saving a chat's permission mode may still take, so that
+/// what the chat changed to since is saved in the rest.
+const SAVING: Duration = Duration::from_millis(100);
 const LOOK_AGAIN: Duration = Duration::from_millis(2);
 
 /// How often a daemon on trial looks whether everything goes on.
@@ -196,7 +201,8 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             Ok(fence) => break (fence, FenceIsOurs::new()),
             Err(_) if stopping() => return LetGo::Stopping,
             Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
-                return LetGo::Cant(format!("the launch fence can't be held ({error})"));
+                tracing::warn!(%error, "the launch fence can't be held");
+                return LetGo::Cant("couldn't prepare to switch versions".into());
             }
             Err(_) if Instant::now() >= patience => {
                 return LetGo::Cant("an update is running".into());
@@ -350,13 +356,15 @@ fn save_modes(host: &SharedHost, chats: Vec<TerminalId>) -> mpsc::Receiver<()> {
     let host = Arc::clone(host);
     let saving = thread::Builder::new()
         .name("last-modes".into())
-        .spawn(move || match continuation::last_looks(&host, &chats) {
-            // Nobody waits for it any more where it took too long.
-            Ok(()) => drop(done.send(())),
-            Err(error) => {
-                tracing::warn!(%error, "cannot save the permission modes chats had last");
-            }
-        });
+        .spawn(
+            move || match continuation::last_looks(&host, &chats, SAVING) {
+                // Nobody waits for it any more where it took too long.
+                Ok(()) => drop(done.send(())),
+                Err(error) => {
+                    tracing::warn!(%error, "cannot save the permission modes chats had last");
+                }
+            },
+        );
     if let Err(error) = saving {
         tracing::warn!(%error, "the permission modes chats had last aren't saved");
     }
@@ -431,7 +439,14 @@ pub(super) fn watch_health(
             };
             let took_ms = waiting.started.elapsed().as_millis() as u64;
             match health {
-                Health::Unwell(_) if in_doubt => line.excuse(),
+                Health::Unwell(_) if in_doubt => {
+                    if allow_excuse(&line) {
+                        line.excuse();
+                    } else {
+                        tracing::warn!("doubted version reached the automatic retry limit");
+                        line.blame();
+                    }
+                }
                 _ if in_doubt => line.blame(),
                 Health::Unwell(unwell) => {
                     tracing::error!(why = %unwell.why, took_ms, "this version doesn't do");
@@ -444,6 +459,45 @@ pub(super) fn watch_health(
             }
         })
         .map(drop)
+}
+
+/// Records an automatic retry from `in_doubt` against the persisted try budget,
+/// returning `false` when the doubted version has already exhausted its tries.
+fn allow_excuse(line: &Line) -> bool {
+    let Some(program) = line.doubted_program() else {
+        return true;
+    };
+    let Ok((install, _)) = Install::of_running() else {
+        return true;
+    };
+    let Some(root) = any_version::tree_of(program) else {
+        return true;
+    };
+    let Some(name) = root.file_name().and_then(|name| name.to_str()) else {
+        return true;
+    };
+    let Ok(tree) = install.tree(name) else {
+        return true;
+    };
+    if tree.root() != root {
+        return true;
+    }
+    let seen_tries = install
+        .state()
+        .wanted
+        .as_ref()
+        .filter(|wanted| !crate::install::network::later(&wanted.version, tree.version()))
+        .map(|wanted| wanted.tries);
+    if seen_tries.is_some_and(|tries| tries >= super::network::MAX_SWITCH_TRIES) {
+        return false;
+    }
+    if seen_tries.is_some()
+        && let Ok(lock) = install.lock()
+        && let Ok(false) = install.count_try(&lock, &tree, super::network::MAX_SWITCH_TRIES, None)
+    {
+        return false;
+    }
+    true
 }
 
 /// The sessions that go on in processes of their own, whoever had them.
@@ -597,8 +651,8 @@ impl Waiting {
             ("it can't open the saved projects".into(), lacking(PROJECTS))
         } else if elapsed >= TAKING_UP && !self.sessions.is_empty() {
             let why = match self.sessions.len() {
-                1 => "a running session wasn't taken up".into(),
-                count => format!("{count} running sessions weren't taken up"),
+                1 => "a running chat or terminal couldn't carry over".into(),
+                count => format!("{count} running chats or terminals couldn't carry over"),
             };
             let missing = Note {
                 sessions: self.sessions.iter().map(|id| id.as_uuid()).collect(),
@@ -786,9 +840,27 @@ mod tests {
         assert_eq!(
             judge(&waiting, TAKING_UP, &[]),
             Health::Unwell(Unwell {
-                why: "a running session wasn't taken up".into(),
+                why: "a running chat or terminal couldn't carry over".into(),
                 missing: Note {
                     sessions: vec![id.as_uuid()],
+                    ..Note::default()
+                },
+            })
+        );
+        let second = TerminalId::new();
+        let multiple = Waiting::new(
+            Note {
+                sessions: vec![id.as_uuid(), second.as_uuid()],
+                ..Note::default()
+            },
+            false,
+        );
+        assert_eq!(
+            judge(&multiple, TAKING_UP, &[]),
+            Health::Unwell(Unwell {
+                why: "2 running chats or terminals couldn't carry over".into(),
+                missing: Note {
+                    sessions: vec![id.as_uuid(), second.as_uuid()],
                     ..Note::default()
                 },
             })

@@ -198,13 +198,13 @@ impl FontPicker {
         if options.is_empty() {
             return None;
         }
-        let highlighted = selected_index(&options, current_value).or(Some(0));
+        let highlighted = selected_index(&options, current_value);
         self.open = Some(OpenFontPicker {
             field,
             filtering: false,
             highlighted,
         });
-        highlighted
+        Some(highlighted.unwrap_or(0))
     }
 
     pub(super) fn update_with_families(
@@ -219,13 +219,13 @@ impl FontPicker {
                     self.open = None;
                     return FontPickerEffect::default();
                 }
-                let Some(highlighted) = self.open_all(field, current_value, installed) else {
+                let Some(reveal) = self.open_all(field, current_value, installed) else {
                     return FontPickerEffect::default();
                 };
                 FontPickerEffect {
                     commit: None,
                     focus: Some(FontFocus::Input(input_id(field))),
-                    reveal: Some((field, highlighted)),
+                    reveal: Some((field, reveal)),
                 }
             }
             FontPickerAction::Focused(field) => {
@@ -1115,6 +1115,74 @@ mod tests {
             focused.0,
             vec![after],
             "Tab moves directly past the toggle and dropdown options to the next control"
+        );
+    }
+
+    #[test]
+    fn toggle_on_custom_font_preserves_typed_value_on_enter() {
+        let families = installed();
+        let field = SettingsField::TerminalFontFamily;
+        let mut picker = FontPicker::default();
+
+        // Opening the dropdown on a custom (non-installed) font scrolls to the
+        // top without falsely highlighting "System monospace".
+        let effect = picker.update_with_families(
+            FontPickerAction::Toggle(field),
+            "Operator Mono",
+            &families,
+        );
+        assert!(picker.is_open());
+        assert_eq!(effect.focus, Some(FontFocus::Input(input_id(field))));
+        assert_eq!(effect.reveal, Some((field, 0)));
+        assert_eq!(picker.open.as_ref().and_then(|open| open.highlighted), None);
+
+        // Pressing Enter commits the typed custom font instead of clearing it.
+        let submit = picker.update_with_families(
+            FontPickerAction::Submit {
+                field,
+                value: "Operator Mono".to_owned(),
+            },
+            "Operator Mono",
+            &families,
+        );
+        assert!(!picker.is_open());
+        assert_eq!(submit.commit, Some((field, "Operator Mono".to_owned())));
+
+        // Stepping into the list with ArrowDown highlights row 0, and Enter
+        // then commits that explicit choice.
+        let _ =
+            picker.update_with_families(FontPickerAction::Open(field), "Operator Mono", &families);
+        assert_eq!(picker.open.as_ref().and_then(|open| open.highlighted), None);
+        let stepped = picker.update_with_families(
+            FontPickerAction::Step {
+                field,
+                step: interaction::ListStep::Next,
+            },
+            "Operator Mono",
+            &families,
+        );
+        assert_eq!(stepped.reveal, Some((field, 0)));
+        assert_eq!(
+            picker.open.as_ref().and_then(|open| open.highlighted),
+            Some(0)
+        );
+        let picked = picker.update_with_families(
+            FontPickerAction::Submit {
+                field,
+                value: "Operator Mono".to_owned(),
+            },
+            "Operator Mono",
+            &families,
+        );
+        assert_eq!(picked.commit, Some((field, String::new())));
+
+        // An installed font still highlights and reveals its matching row.
+        let matched =
+            picker.update_with_families(FontPickerAction::Toggle(field), "Fira Code", &families);
+        assert_eq!(matched.reveal, Some((field, 2)));
+        assert_eq!(
+            picker.open.as_ref().and_then(|open| open.highlighted),
+            Some(2)
         );
     }
 }

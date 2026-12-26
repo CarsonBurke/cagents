@@ -631,3 +631,37 @@ fn everything_that_stops_it_before_github_is_said() {
         assert!(open(&app).held(), "the branch is read again first");
     }
 }
+
+#[test]
+fn editing_base_on_an_unborn_branch_keeps_create_blocked() {
+    let (mut app, _) = opened();
+    let unborn = PullRequestBranch {
+        head: "topic".into(),
+        base: String::new(),
+        title: String::new(),
+        body: String::new(),
+        sends: Sends::Blocked,
+        line: Some("topic has no commits yet. Commit your changes first.".into()),
+        uncounted: None,
+        unanswered: false,
+    };
+    answer(&mut app, Ok(unborn));
+    title(&mut app, "First");
+    assert!(open(&app).held());
+    assert_eq!(
+        open(&app).branch_line().as_deref(),
+        Some("topic has no commits yet. Commit your changes first.")
+    );
+    assert_eq!(entered(&app), 0);
+
+    drop(app.update(Message::PullRequestBaseChanged("release".into())));
+    assert!(
+        open(&app).held(),
+        "an unborn branch has no commits regardless of the chosen base"
+    );
+    assert_eq!(
+        open(&app).branch_line().as_deref(),
+        Some("topic has no commits yet. Commit your changes first.")
+    );
+    assert_eq!(entered(&app), 0);
+}
