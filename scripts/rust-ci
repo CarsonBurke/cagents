@@ -48,6 +48,9 @@
   scripts/rust-ci program longest|others NAME PROGRAM...
         what Cargo runs in place of each test program, for `test`: PROGRAM, if it
         belongs to that part
+  scripts/rust-ci retry-program PLAN PROGRAM...
+        what Cargo runs in place of each test program on a single retry: only
+        the failed tests in the harnesses PLAN names
   scripts/rust-ci verdict [--compile] LANE
         write verdict.json from what these steps left, and the same as the
         job's summary. Exits 0 whatever the verdict. With --compile, the steps
@@ -71,6 +74,8 @@ Logs and the verdict go to the directory RUST_CI_OUT names. verdict.json has:
                  harness, or null when that was stopped before its end
   failed_targets Cargo's selection of each harness that failed, including one
                  that crashed without naming a test
+  retried_tests  [{target, test}]: each test that failed on the first pass and
+                 passed when run once more on the same machine
   skipped_tests  [{test, says}]: each test that passed without checking what it is
                  for, by what it printed, as when a tool it needs is missing.
                  The lane still passes, but a run of main fails on one
@@ -88,6 +93,7 @@ from pathlib import Path
 import random
 import re
 import resource
+import shlex
 import signal
 import subprocess
 import sys
@@ -152,6 +158,8 @@ OTHER_PART = "rust-ci: runs in the other part of this lane"
 # runs them. One moves a process between cgroups, which its user may do only
 # below a cgroup it holds.
 USER_SCOPE = ("systemd-run", "--user", "--scope", "--quiet", "--collect", "--expand-environment=no")
+# At most this many failed tests in a lane are tried once more on the same machine.
+RETRY_LIMIT = 5
 
 
 class Refused(Exception):
@@ -466,6 +474,22 @@ def program(part, longest, command):
     os.execve(command[0], command, {name: value for name, value in os.environ.items() if name != RUNNER})
 
 
+def retry_program(plan_path, command):
+    """Becomes COMMAND for the single retry of failed tests, running only the
+    harnesses and exact test names listed in PLAN_PATH."""
+    plan = json.loads(Path(plan_path).read_text())
+    binary = Path(command[0]).name
+    tests = plan.get("binaries", {}).get(binary)
+    if not tests:
+        print(OTHER_PART, flush=True)
+        return 0
+    for ignored in (signal.SIGPIPE, signal.SIGXFSZ):
+        signal.signal(ignored, signal.SIG_DFL)
+    environment = {name: value for name, value in os.environ.items() if name != RUNNER}
+    environment.update(LONGEST_SETTINGS.get(binary.rpartition("-")[0], {}))
+    os.execve(command[0], [command[0], "--exact", "--show-output", *tests], environment)
+
+
 def run_in_two(command, out, environment, longest):
     """Runs COMMAND, a `cargo test`, twice at once: for the test program LONGEST,
     and for the others. Each has its own log and exit status, and the job's
@@ -499,6 +523,15 @@ FAILURES = re.compile(r"^failures:\n((?:    \S.*\n)+)\ntest result: FAILED.*\n(?
                       r"error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
 # Cargo ends with every harness that failed, also one that crashed.
 TARGETS = re.compile(r"^error: \d+ targets? failed:\n((?:    `.+`\n?)+)", re.MULTILINE)
+# Every failed target Cargo reports, including single-target failures and crashes.
+ALL_FAILED_TARGETS = re.compile(r"^error: test failed, to rerun pass `(.+)`$", re.MULTILINE)
+# Cargo prints this when a test harness terminated by signal rather than exiting normally.
+HARNESS_SIGNAL = re.compile(r"^  process didn't exit successfully: .* \(signal:", re.MULTILINE)
+# Unspanned compile or link errors that carry no `--> path:line` diagnostic.
+UNSPANNED_ERROR = re.compile(r"^error: (?:could not compile|linking with|aborting due to|failed to )", re.MULTILINE)
+# Cargo prints the exact compiled binary under target/debug/deps/ before running each harness.
+STARTED_BINARY = re.compile(r"^ {5}Running .*\((?:[^()\n]*/)?target/debug/deps/([^\s()]+)\)$", re.MULTILINE)
+RESULT_OK = re.compile(r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; (\d+) measured;", re.MULTILINE)
 # How Cargo ends when a compile or a test failed.
 CARGO_FAILED = 101
 # How cargo-lane ends when only the workspace's own warnings failed the lane.
@@ -544,6 +577,118 @@ def failures(log):
     listed = TARGETS.findall(log)
     targets = [line.strip().strip("`") for line in listed[-1].splitlines()] if listed else []
     return [{"target": target, "test": name.strip()} for names, target in FAILURES.findall(log) for name in names.splitlines()], targets
+
+
+def failed_by_binary(log):
+    """Failed tests paired with the exact compiled harness binary Cargo started for them."""
+    found = []
+    parts = STARTED_BINARY.split(log)
+    for binary, chunk in zip(parts[1::2], parts[2::2]):
+        for names, target in FAILURES.findall(chunk):
+            for raw in names.splitlines():
+                raw_name = raw.strip()
+                clean = raw_name.removesuffix(" - should panic").strip()
+                found.append({"binary": binary, "target": target, "test": clean, "raw_test": raw_name})
+    return found
+
+
+def retryable_failures(lane, out, status):
+    """The failed tests to retry once on the same machine, or [] when the lane must not be retried.
+    Refuses compile/link errors, workspace warnings, harness crashes, interrupted runs, or >RETRY_LIMIT failures."""
+    if status != CARGO_FAILED:
+        return []
+    parts = ["test", "test-others"] if lane in LONGEST else ["test"]
+    statuses = [ended(out, part) for part in parts]
+    if any(part_status not in (0, CARGO_FAILED) for part_status in statuses):
+        return []
+    entries = []
+    for part, part_status in zip(parts, statuses):
+        log = read(out / f"{part}.log")
+        if WARNED.search(log) or HARNESS_SIGNAL.search(log) or UNSPANNED_ERROR.search(log) or interrupted(log)[0]:
+            return []
+        if any(entry["level"] == "error" for entry in diagnostics(log)):
+            return []
+        part_tests, part_targets = failures(log)
+        part_entries = failed_by_binary(log)
+        if len(part_entries) != len(part_tests):
+            return []
+        named_targets = {entry["target"] for entry in part_entries}
+        reported_targets = set(part_targets) | set(ALL_FAILED_TARGETS.findall(log))
+        if reported_targets - named_targets:
+            return []
+        if part_status == CARGO_FAILED and not part_entries:
+            return []
+        if part_status == 0 and (part_entries or reported_targets):
+            return []
+        entries.extend(part_entries)
+    if not (1 <= len(entries) <= RETRY_LIMIT):
+        return []
+    for entry in entries:
+        name = entry["test"]
+        if not name or name.startswith("-") or any(ch.isspace() for ch in name):
+            return []
+    return entries
+
+
+def all_retried_passed(log, binaries):
+    """Whether every planned (binary, test) in BINARIES actually ran cleanly once and passed in LOG,
+    ignoring `--show-output` test stdout and verifying the closing `test result: ok.` summary."""
+    parts = STARTED_BINARY.split(log)
+    seen = {}
+    for binary, chunk in zip(parts[1::2], parts[2::2]):
+        if binary not in binaries:
+            continue
+        header = chunk.split("\nsuccesses:\n", 1)[0]
+        if header.strip() == OTHER_PART:
+            continue
+        expected = set(binaries[binary])
+        running = re.search(r"^running (\d+) tests?$", header, re.MULTILINE)
+        ended_rows = ENDED.findall(header)
+        results = RESULT_OK.findall(chunk)
+        if (not running or int(running[1]) != len(expected)
+                or any(result != "ok" for _, result in ended_rows)
+                or {test for test, _ in ended_rows} != expected
+                or not results):
+            return False
+        passed_count, failed_count, ignored_count, _ = map(int, results[-1])
+        if passed_count != len(expected) or failed_count != 0 or ignored_count != 0:
+            return False
+        seen[binary] = seen.get(binary, 0) + 1
+    return seen == {binary: 1 for binary in binaries}
+
+
+def run_retry(lane, command, out, environment, entries):
+    """Runs only the failed tests in ENTRIES once more under Cargo's exact feature graph."""
+    binaries = {}
+    for entry in entries:
+        bucket = binaries.setdefault(entry["binary"], [])
+        if entry["test"] not in bucket:
+            bucket.append(entry["test"])
+    plan_path = out / "retry-plan.json"
+    plan_path.write_text(json.dumps({"lane": lane, "binaries": binaries}, indent=2) + "\n")
+    names = ", ".join(entry["test"] for entry in entries)
+    print(f"rust-ci: retrying {len(entries)} failed test{'s' * (len(entries) != 1)} once: {names}", flush=True)
+    runner = shlex.join([sys.executable, "-I", "-B", str(ROOT / "scripts/rust-ci"), "retry-program", str(plan_path)])
+    retry_env = {**environment, RUNNER: runner}
+    status = run(command, out / "retry.log", retry_env)
+    retry_log = read(out / "retry.log")
+    passed = status == 0 and not WARNED.search(retry_log) and all_retried_passed(retry_log, binaries)
+    if not passed and status == 0:
+        status = CARGO_FAILED
+        (out / "retry.exit").write_text(f"{status}\n")
+    (out / "retried.json").write_text(json.dumps({
+        "passed": passed,
+        "tests": [{"target": entry["target"], "test": entry["raw_test"]} for entry in entries],
+    }, indent=2) + "\n")
+    return 0 if passed else status
+
+
+def merge_skips(*groups):
+    found = {}
+    for group in groups:
+        for entry in group:
+            found.setdefault(entry["test"], entry["says"])
+    return [{"test": test, "says": says} for test, says in found.items()]
 
 
 def skips(log):
@@ -630,10 +775,50 @@ def verdict(sha, lane, out):
             result = "failed"
         elif ("failed", "lint") in judged:
             result, step = "failed", "lint"
+    retried_tests = []
+    skipped_tests = skips(test_log)
+    stopped_entries = [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]}
+                       for part, status, log in unanswered]
+    retry_log = read(out / "retry.log")
+    retry_status = ended(out, "retry")
+    retried_path = out / "retried.json"
+    if retried_path.is_file():
+        try:
+            retried = json.loads(retried_path.read_text())
+        except ValueError:
+            retried = None
+        if isinstance(retried, dict):
+            if retried.get("passed") is True and retry_status == 0 and not WARNED.search(retry_log):
+                result, step = "passed", None
+                tests, targets, stopped_entries = [], [], []
+                retried_tests = retried.get("tests") or []
+                # Judge retried tests for skipping by their passing second run, not failed pass-1 stdout.
+                retried_names = {entry["test"].removesuffix(" - should panic").strip()
+                                 for entry in retried_tests if isinstance(entry, dict) and entry.get("test")}
+                base_skips = [entry for entry in skipped_tests if entry["test"] not in retried_names]
+                skipped_tests = merge_skips(base_skips, skips(retry_log))
+            else:
+                skipped_tests = merge_skips(skipped_tests, skips(retry_log))
+                if retry_status == 1 and WARNED.search(retry_log):
+                    result, step = "failed", "lint"
+                else:
+                    result, step = "failed", "tests"
+                    retry_tests, retry_targets = failures(retry_log)
+                    retry_targets = list(dict.fromkeys([*retry_targets, *ALL_FAILED_TARGETS.findall(retry_log)]))
+                    if retry_tests or retry_targets:
+                        tests, targets = retry_tests, retry_targets
+                    elif retry_status != CARGO_FAILED:
+                        stopped_entries.append({"part": "retry", "says": stopped(retry_status, retry_log),
+                                                "running": interrupted(retry_log)[2]})
+    elif (out / "retry-plan.json").is_file():
+        # Retry started and was interrupted/timed out before writing retried.json.
+        result, step = "failed", "tests"
+        stopped_entries.append({"part": "retry", "says": stopped(retry_status, retry_log),
+                                "running": interrupted(retry_log)[2]})
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics(build_log),
-            "failed_tests": tests, "failed_targets": targets, "skipped_tests": skips(test_log),
-            "stopped": [{"part": part, "says": stopped(status, log), "running": interrupted(log)[2]} for part, status, log in unanswered],
-            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log)
+            "failed_tests": tests, "failed_targets": targets, "retried_tests": retried_tests,
+            "skipped_tests": skipped_tests, "stopped": stopped_entries,
+            "hidden_scripts": missed_scripts(read(out / "hidden-scripts").splitlines(), build_log + test_log + retry_log)
             if result == "failed" else []}
 
 
@@ -655,7 +840,8 @@ def compile_verdict(sha, lane, out):
     else:
         result = "passed"
     return {"sha": sha, "lane": lane, "result": result, "step": step, "diagnostics": diagnostics("".join(logs.values())),
-            "failed_tests": [], "failed_targets": [], "skipped_tests": [], "stopped": [], "hidden_scripts": []}
+            "failed_tests": [], "failed_targets": [], "retried_tests": [], "skipped_tests": [], "stopped": [],
+            "hidden_scripts": []}
 
 
 def summary(found):
@@ -666,6 +852,8 @@ def summary(found):
               for entry in found["failed_tests"]]
     named = {entry["target"] for entry in found["failed_tests"]}
     lines += [f"- harness `{target}`" for target in found["failed_targets"] if target not in named]
+    lines += [f"- passed only on the second try: `{entry['test']}`" + (f" in `{entry['target']}`" if entry["target"] else "")
+              for entry in found.get("retried_tests", [])]
     for entry in found["stopped"]:
         lines += [f"- `{entry['part']}` {entry['says']}",
                   *(f"  - `{test}` had been running for over a minute" for test in entry["running"])]
@@ -697,9 +885,14 @@ def main(arguments=None):
     command.add_argument("part", choices=("longest", "others"))
     command.add_argument("longest")
     command.add_argument("words", nargs=argparse.REMAINDER)
+    command = commands.add_parser("retry-program")
+    command.add_argument("plan")
+    command.add_argument("words", nargs=argparse.REMAINDER)
     options = parser.parse_args(arguments)
     if options.command == "program":
         return program(options.part, options.longest, options.words)
+    if options.command == "retry-program":
+        return retry_program(options.plan, options.words)
     try:
         if options.command == "request":
             request(ROOT, options.target, options.lanes)
@@ -745,10 +938,24 @@ def main(arguments=None):
             # A passing test that skipped what it is for says so only in its own output.
             command = [*USER_SCOPE, *lane_command(ROOT, options.lane, "--in-order"), "--", "--show-output"]
             if options.lane in LONGEST:
-                return run_in_two(command, out, environment, LONGEST[options.lane])
-            return run(command, out / "test.log", environment)
+                status = run_in_two(command, out, environment, LONGEST[options.lane])
+            else:
+                status = run(command, out / "test.log", environment)
+            if entries := retryable_failures(options.lane, out, status):
+                return run_retry(options.lane, command, out, environment, entries)
+            return status
         found = (compile_verdict if options.compile else verdict)(git(ROOT, "rev-parse", "HEAD").strip(), options.lane, out)
         (out / "verdict.json").write_text(json.dumps(found, indent=2) + "\n")
+        if (not options.compile and found.get("result") == "passed"
+                and found.get("retried_tests") and not found.get("skipped_tests")):
+            (out / "retried-report.json").write_text(json.dumps({
+                "sha": found["sha"],
+                "lane": found["lane"],
+                "retried_tests": found["retried_tests"],
+            }, indent=2) + "\n")
+            if os.environ.get("GITHUB_OUTPUT"):
+                with open(os.environ["GITHUB_OUTPUT"], "a") as output_file:
+                    output_file.write("retried=true\n")
         # Only its artifact may have these: the job's log gets a part's output once it ends.
         for entry in found["stopped"]:
             print(f"The end of {entry['part']}.log:")

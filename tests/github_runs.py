@@ -785,6 +785,30 @@ Post job cleanup."""))
         self.job(1, log=stamped("##[group]Run python3 -I -B scripts/rust-ci test cli\nNo space left on device\n##[error]failed"))
         self.assertEqual(self.read()[0][RUST]["lanes"], [])
 
+    def test_a_runner_shutdown_log_is_reported_as_unjudged_and_blames_no_lane(self):
+        self.run_at(1, "failure")
+        self.job(1, name="Rust ui", log=stamped(
+            "##[group]Run python3 -I -B scripts/rust-ci build ui\n"
+            "   Compiling cagents-ui v0.2.20\n"
+            "##[error]Process completed with exit code 143.\n"
+            "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped.\n"))
+        entry = self.read()[0][RUST]
+        self.assertEqual(entry["lanes"], [])
+        self.assertIn("not judged: the runner received a shutdown signal", entry["detail"])
+        self.assertNotIn("Compiling cagents-ui", entry["detail"])
+
+        # A real test failure quoting the shutdown string in a traceback must NOT be hijacked.
+        self.run_at(2, "failure", path=SCRIPTS)
+        self.job(2, name="Script contracts 1", log=stamped(
+            "##[group]Run scripts/script-contracts\n"
+            "FAIL: test_shutdown (__main__.Tests.test_shutdown)\n"
+            "AssertionError: 'The runner has received a shutdown signal.' not found\n"
+            "suite 1/1: FAIL (exit 1)\n"
+            "##[error]Process completed with exit code 1.\n"))
+        script_entry = self.read()[0][SCRIPTS]
+        self.assertNotIn("not judged: the runner received a shutdown signal", script_entry["detail"])
+        self.assertIn("FAIL: test_shutdown", script_entry["detail"])
+
     def test_no_answer_keeps_what_is_known(self):
         self.run_at(1, "success")
         known, _ = self.read()
