@@ -2206,6 +2206,24 @@ The Accounts pane also explains which settings new account homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP
 copies, Codex's independent configuration option, and keyring isolation.
 
+### After you give a project another account
+
+An agent that is still waiting for a free slot follows the project: it starts on the
+account the project has when its turn comes. It starts on the account it was accepted
+with if the new one is signed out, at its limit or being removed, if it doesn't list
+its model, or if cagents can't confirm that it keeps its permissions there. cagents
+usually can't confirm that for an agent you started by typing in a cagents shell,
+or for one whose starter has ended.
+
+An agent of your own that you started outside cagents without naming a permission
+mode, and with no default mode set, takes the mode that the new account's own
+settings choose. That can allow more or less than the old account's did. Name a mode
+with `--permission-mode` to keep it the same.
+
+In the chat that started the agent, point at its row under **Agents** while it works
+to read which account it was. Afterwards, `cagents agent status` says it. An agent
+that you named an account for, or that has started, stays where it is.
+
 ### After you remove an account
 
 Close the chats and terminals that use an account before you remove it. An agent
