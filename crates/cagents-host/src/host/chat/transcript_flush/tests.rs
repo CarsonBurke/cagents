@@ -95,6 +95,14 @@ fn a_file_is_flushed_when_it_is_there_and_again_when_it_grew() {
             Provider::Codex,
             format!(".codex/{day}/rollout-2026-11-06T10-00-00-{THREAD}.jsonl"),
         ),
+        (
+            Provider::Omp,
+            format!(".omp/agent/sessions/--work--/2026-11-06T10-00-00-000Z_{THREAD}.jsonl"),
+        ),
+        (
+            Provider::Antigravity,
+            format!(".gemini/antigravity-cli/conversations/{THREAD}.db-wal"),
+        ),
     ] {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path().canonicalize().unwrap();
@@ -122,6 +130,47 @@ fn a_file_is_flushed_when_it_is_there_and_again_when_it_grew() {
         assert_eq!(grown.length, 6);
         assert_eq!(flushed_lengths(&path), [3, 6]);
     }
+    let muse = launch(Provider::Muse, Path::new("/project"));
+    assert_eq!(crate::agent::unflushed_history_path(&muse), None);
+}
+
+#[test]
+fn an_oh_my_pi_conversation_is_found_in_any_folder() {
+    const OTHER: &str = "019a0000-0000-7000-8000-000000000002";
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let named = |folder: &str, id: &str| {
+        let folder = home.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder.join(format!("2026-11-06T10-00-00-000Z_{id}.jsonl"))
+    };
+    let sessions = ".omp/agent/sessions";
+    std::fs::write(named(&format!("{sessions}/--a--"), OTHER), "other\n").unwrap();
+    let path = named(&format!("{sessions}/--b--"), THREAD);
+    // What it keeps beside a conversation has its name, and isn't it.
+    std::fs::create_dir(path.with_extension("")).unwrap();
+    std::fs::write(&path, "{}\n").unwrap();
+    let mut launch = launch(Provider::Omp, &home);
+    let found = flush(&launch, None).unwrap().unwrap();
+    assert_eq!(found.path, path);
+
+    // `/move` takes it to another folder.
+    let moved = named(&format!("{sessions}/--c--"), THREAD);
+    std::fs::rename(&path, &moved).unwrap();
+    let found = flush(&launch, Some(&found)).unwrap().unwrap();
+    assert_eq!(found.path, moved);
+
+    // The chat goes on with another conversation, whose file isn't known yet.
+    launch.session_id = Some(OTHER.into());
+    let other = flush(&launch, Some(&found)).unwrap().unwrap();
+    assert_eq!(other.length, 6);
+
+    let own = named("own", OTHER);
+    std::fs::write(&own, "{}\n").unwrap();
+    launch.recipe.arguments = vec!["--session-dir=own".into()];
+    assert_eq!(flush(&launch, None).unwrap().unwrap().path, own);
+    launch.session_id = Some(THREAD.into());
+    assert_eq!(flush(&launch, None).unwrap().unwrap().path, moved);
 }
 
 #[test]

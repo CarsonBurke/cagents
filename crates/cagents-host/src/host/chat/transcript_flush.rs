@@ -1,21 +1,19 @@
 //! Has the disk keep what providers write of their conversations.
 //!
-//! Claude Code and Codex append to one file per conversation and never flush
-//! it, so the kernel writes it out when it gets to it, up to half a minute
-//! later. If the power goes before that, the prompt a person just sent is
-//! gone, and a young conversation altogether, while cagents' own records,
-//! which are flushed, still name both. The daemon therefore flushes that file
-//! itself, a moment after a chat was asked something, said something, or began
-//! or ended a turn. What an agent does between two messages waits for the next
-//! one or for the kernel. Its subagents' own files are left to the kernel.
+//! Claude Code, Codex and Oh My Pi append to one file per conversation and
+//! never flush it, and Antigravity commits to one database per conversation
+//! without flushing that. So the kernel writes it out when it gets to it, up
+//! to half a minute later. If the power goes before that, the prompt a person
+//! just sent is gone, and a young conversation altogether, while cagents' own
+//! records, which are flushed, still name both. The daemon therefore flushes
+//! that file itself, a moment after a chat was asked something, said something,
+//! or began or ended a turn. What an agent does between two messages waits for
+//! the next one or for the kernel. Its subagents' own files are left to the
+//! kernel. Muse flushes its own after every record.
 //!
 //! Nothing waits for it: a change is handed to one thread, which alone looks
 //! for files and touches the disk. A disk that hangs holds up that thread and
 //! no chat.
-//!
-//! Oh My Pi, Antigravity and Muse are left to the kernel, as
-//! [`native_history_path`](crate::agent::native_history_path) names no file of
-//! theirs.
 
 use std::{
     collections::BTreeMap,
@@ -206,17 +204,33 @@ struct Flushed {
     modified: SystemTime,
 }
 
+impl Flushed {
+    /// Whether it is still there, and by its name the one of `launch`.
+    fn is_of(&self, launch: &Launch) -> bool {
+        launch.provider.session_file_id(&self.path) == launch.session_id && self.path.is_file()
+    }
+}
+
 /// Flushes the file of the conversation `launch` names, unless it is still as
 /// it was `last`. `None` where there is no such file yet.
 fn flush(launch: &Launch, last: Option<&Flushed>) -> io::Result<Option<Flushed>> {
     // Looked up each time, as Codex can go on with a thread in another file.
-    let Some(path) = crate::agent::native_history_path(launch) else {
+    // Oh My Pi's takes a look through every folder, so only once it is gone.
+    let known = last
+        .filter(|last| launch.provider == Provider::Omp && last.is_of(launch))
+        .map(|last| last.path.clone());
+    let Some(path) = known.or_else(|| crate::agent::unflushed_history_path(launch)) else {
         return Ok(None);
     };
-    let file = OpenOptions::new()
+    let opened = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(&path)?;
+        .open(&path);
+    let file = match opened {
+        // SQLite takes it away once all of it is in the database, flushed.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        opened => opened?,
+    };
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Ok(None);
@@ -247,11 +261,14 @@ fn flush(launch: &Launch, last: Option<&Flushed>) -> io::Result<Option<Flushed>>
 /// its name. Not every one can flush a directory.
 fn flush_directories(provider: Provider, file: &Path) {
     let made = match provider {
-        // `projects/PROJECT`
-        Provider::Claude => 2,
+        // `projects/PROJECT` and `sessions/PROJECT`
+        Provider::Claude | Provider::Omp => 2,
         // `sessions/YEAR/MONTH/DAY`
         Provider::Codex => 4,
-        _ => 0,
+        // `conversations`
+        Provider::Antigravity => 1,
+        // It flushes its own.
+        Provider::Muse => 0,
     };
     for directory in file.ancestors().skip(1).take(made + 1) {
         if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {

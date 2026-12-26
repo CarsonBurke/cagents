@@ -321,6 +321,13 @@ def send(value):
         sys.stdout.flush()
 
 
+def keep(stream):
+    """Has the disk keep a record as Muse does. The daemon does so for the database
+    that Antigravity writes, which these files stand in for."""
+    stream.flush()
+    os.fsync(stream.fileno())
+
+
 def noise(text):
     with out_lock:
         sys.stdout.write(text + "\n")
@@ -508,6 +515,7 @@ class Session:
                   "payload": payload}
         with open_fixture_write("session log", self.muse_folder() / "session.jsonl", "a") as log:
             log.write(json.dumps(record) + "\n")
+            keep(log)
 
     def hold_presence(self):
         """Locks the conversation as the agent does while it has it open."""
@@ -545,6 +553,7 @@ class Session:
         if path is not None:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
+                keep(saved)
 
     def modes(self):
         modes = AGY_MODES if SHAPE == "agy" else MUSE_MODES
@@ -1758,6 +1767,7 @@ class Agent:
                              "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         with atomic_fixture_write("FAKE_ACP_STATE", Path(STATE) / "index.json") as saved:
             json.dump(index, saved)
+            keep(saved)
 
 
 def work_diffs(name, arguments):

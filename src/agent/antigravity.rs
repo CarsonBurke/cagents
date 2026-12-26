@@ -8,6 +8,14 @@ pub const HOME_OPTION: &str = "--gemini_dir";
 pub const ACP_HOME_ALIAS: &str = "--gemini-dir";
 const HOME_PATH_ERROR: &str = "Antigravity needs an absolute account home";
 
+/// What SQLite has yet to move into the database of conversation `id`, its
+/// latest steps. Antigravity has it flush only as it does (`synchronous=NORMAL`).
+#[cfg(feature = "host")]
+pub(super) fn write_ahead_log(root: &Path, id: &str) -> Option<std::path::PathBuf> {
+    let id = uuid::Uuid::try_parse(id).ok()?;
+    Some(root.join("conversations").join(format!("{id}.db-wal")))
+}
+
 /// Whether `name` takes the argument after it as its value.
 pub(crate) fn takes_value(name: &str) -> bool {
     Provider::Antigravity.is_value_option(name)

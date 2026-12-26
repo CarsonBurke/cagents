@@ -971,7 +971,9 @@ def omp_peer(module, desk):
             # The running turn's messages, and the command it is waiting on.
             self.turn = self.running = None
             self.steering, self.follow_ups = [], []
-            self.session_file = self.home / ".omp/agent/sessions/fixture" / f"{session}.jsonl"
+            # The daemon finds it by the ID after the time it began.
+            self.session_file = (self.home / ".omp/agent/sessions/fixture"
+                                 / f"2026-01-01T00-00-00-000Z_{session}.jsonl")
             self.entry = None
             self.reopen()
 
