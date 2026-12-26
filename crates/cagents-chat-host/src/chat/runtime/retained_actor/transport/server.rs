@@ -205,7 +205,12 @@ impl Server {
                 .capabilities
                 .push(crate::agent_execution::mailbox::INTERNAL_PROMPTS_CAPABILITY.into());
             #[cfg(target_os = "macos")]
-            build.capabilities.push(SCOPED_CLOSE.into());
+            {
+                build.capabilities.push(SCOPED_CLOSE.into());
+                build
+                    .capabilities
+                    .push(registry::RETAINED_WATCH_HANDSHAKE_CAPABILITY.into());
+            }
             if recognizes_recorded_mail {
                 build
                     .capabilities

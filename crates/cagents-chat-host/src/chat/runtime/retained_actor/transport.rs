@@ -2513,6 +2513,20 @@ impl RemoteActor {
             .map(|retry| retry.next.saturating_duration_since(Instant::now()))
     }
     fn watch(&self) -> Result<Option<UnixStream>, String> {
+        if self.0.identity.record.predates_macos_watch_fix() {
+            tracing::info!(
+                terminal = %self.0.identity.record.terminal,
+                helper_version = ?self
+                    .0
+                    .identity
+                    .record
+                    .build
+                    .as_ref()
+                    .map(|build| &build.version),
+                "polling pre-0.2.20 macOS chat helper instead of using its readiness watch socket"
+            );
+            return Ok(None);
+        }
         let deadline = Instant::now() + TIMEOUT;
         let control =
             registry::connect_until(&self.0.socket, deadline).map_err(|e| e.to_string())?;

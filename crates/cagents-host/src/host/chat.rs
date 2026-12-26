@@ -984,6 +984,15 @@ fn changed_for_instance(
         {
             work.activity_changed(id);
         }
+        #[cfg(target_os = "macos")]
+        if matches!(&update, Update::Activity { state, .. } if state.at_rest())
+            && stream
+                .handle
+                .actor_identity()
+                .is_some_and(|identity| identity.record.predates_macos_watch_fix())
+        {
+            capacity::provider_retirement::wake();
+        }
         if matches!(
             &update,
             Update::PromptAvailable | Update::Activity { .. } | Update::FailureChanged

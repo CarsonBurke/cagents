@@ -6330,6 +6330,25 @@ fn resident_scheduled_turn_defaults_to_none_for_older_helpers_and_round_trips() 
     );
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn pre_11296_macos_helper_skips_watch_socket_and_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut actor = RemoteActor::fixture_at(dir.path().join("never-connected.sock"));
+    Arc::get_mut(&mut actor.0)
+        .expect("fresh fixture")
+        .identity
+        .record
+        .build
+        .as_mut()
+        .unwrap()
+        .version = "0.2.19".into();
+    assert!(
+        actor.watch().unwrap().is_none(),
+        "pre-#11296 macOS helper must fall back to polling without calling watch"
+    );
+}
+
 #[test]
 fn exited_recovery_queue_respects_explicit_none_and_unconfirmed_receipt() {
     const CHILD: &str = "CAGENTS_EXITED_QUEUE_NONE_TEST";
