@@ -1830,9 +1830,10 @@ release_state() {
 
 # Why TAG's draft is not ready yet, if it is not: the release workflow run of
 # the tag must have finished and succeeded. A run in which GitHub had no runner
-# for a Mac job never succeeds, even once the fallback finished the release; the
-# job itself is cancelled, not failed, so such a run counts when its publish job
-# succeeded and none failed.
+# for a Mac job, or in which one racing Mac twin failed while its sibling
+# produced the shard or bundle, never concludes `success` even once the publish
+# job left the signed draft; such a run counts when its publish job succeeded
+# and every failed job is a Mac shard/bundle twin covered by a successful one.
 draft_not_ready() {
     local runs run_id status conclusion url jobs ended
     runs=$(gh run list -R "$GITHUB_REPOSITORY" --workflow release.yml --branch "$TAG" --event push --limit 1 \
@@ -1849,8 +1850,25 @@ draft_not_ready() {
         jobs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/jobs" -F per_page=100 2>/dev/null) \
             || { printf 'cannot read the jobs of the release workflow run of %s (%s)' "$TAG" "$url"; return; }
         if jq -e '
-                ([.jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success")] | length == 1)
-                and ([.jobs[] | select(.conclusion == "failure")] | length == 0)
+                (.jobs // []) as $jobs
+                | def succeeded_work:
+                    .status == "completed" and .conclusion == "success"
+                    and (any((.steps // [])[]; .name == "Check out the release source" and .conclusion == "skipped") | not)
+                    and (any((.steps // [])[]; .name == "Keep the verified Apple Silicon assets" and .conclusion == "skipped") | not);
+                def has_bundle:
+                    any($jobs[]; (.name | startswith("Qualify the Apple Silicon bundle")) and succeeded_work);
+                def covered_mac_failure:
+                    if (.name | startswith("Qualify the Apple Silicon bundle")) then
+                        has_bundle
+                    elif (.name | startswith("Build Apple Silicon shard (ui")) then
+                        has_bundle or any($jobs[]; (.name | startswith("Build Apple Silicon shard (ui")) and succeeded_work)
+                    elif (.name | startswith("Build Apple Silicon shard (core")) then
+                        has_bundle or any($jobs[]; (.name | startswith("Build Apple Silicon shard (core")) and succeeded_work)
+                    else
+                        false
+                    end;
+                ([ $jobs[] | select(.name == "Leave the release as a draft" and .status == "completed" and .conclusion == "success") ] | length == 1)
+                and all($jobs[] | select(.conclusion == "failure"); covered_mac_failure)
             ' <<< "$jobs" >/dev/null 2>&1; then
             return 0
         fi

@@ -1,0 +1,191 @@
+#!/usr/bin/python3
+"""Coordinate racing Apple Silicon twin jobs in .github/workflows/release.yml.
+
+Each Apple Silicon shard and packaging step races a macos-15 and macos-26 twin.
+The first twin to acquire a runner claims the work and the other yields cleanly
+before checking out the full repository or uploading a duplicate bundle.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+
+DEFAULT_NEXT_STEP = "Check out the release source"
+DEFAULT_PRIMARY_JOB = "Qualify the Apple Silicon bundle (macos-15)"
+DEFAULT_UPLOAD_STEP = "Keep the verified Apple Silicon assets"
+
+
+def _step_started_or_succeeded(job: dict, step_name: str) -> bool:
+    for step in job.get("steps") or ():
+        if step.get("name") == step_name and (
+            step.get("status") == "in_progress" or step.get("conclusion") == "success"
+        ):
+            return True
+    return False
+
+
+def _step_succeeded(job: dict, step_name: str) -> bool:
+    for step in job.get("steps") or ():
+        if step.get("name") == step_name and step.get("conclusion") == "success":
+            return True
+    return False
+
+
+def decide_claim(
+    jobs: list[dict],
+    self_job: str,
+    peer_job: str,
+    next_step: str = DEFAULT_NEXT_STEP,
+) -> str:
+    """Return `claim:<reason>` or `yield:<reason>` for two racing twin jobs."""
+    self_entry = next((job for job in jobs if job.get("name") == self_job), None)
+    peer_entry = next((job for job in jobs if job.get("name") == peer_job), None)
+    if peer_entry is None:
+        return "claim:no-peer"
+    if peer_entry.get("conclusion") in (None, "success") and _step_started_or_succeeded(
+        peer_entry, next_step
+    ):
+        return "yield:peer-started-work"
+    peer_started = peer_entry.get("started_at") or ""
+    self_started = (self_entry or {}).get("started_at") or ""
+    if (
+        peer_entry.get("status") == "in_progress"
+        and self_entry is not None
+        and peer_started
+        and self_started
+        and (
+            peer_started < self_started
+            or (
+                peer_started == self_started
+                and (peer_entry.get("id") or 0) < (self_entry.get("id") or 0)
+            )
+        )
+    ):
+        return "yield:peer-earlier"
+    return "claim:won"
+
+
+def decide_pre_upload(
+    jobs: list[dict],
+    primary_job: str = DEFAULT_PRIMARY_JOB,
+    next_step: str = DEFAULT_NEXT_STEP,
+    upload_step: str = DEFAULT_UPLOAD_STEP,
+) -> str:
+    """Return `skip`, `wait`, or `proceed` for the fallback bundle upload guard."""
+    primary = next((job for job in jobs if job.get("name") == primary_job), None)
+    if primary is None:
+        return "proceed"
+    if _step_succeeded(primary, upload_step):
+        return "skip"
+    if primary.get("status") == "in_progress" and _step_started_or_succeeded(primary, next_step):
+        return "wait"
+    return "proceed"
+
+
+def _fetch_jobs(jobs_file: str | None) -> list[dict] | None:
+    if jobs_file:
+        try:
+            payload = json.loads(Path(jobs_file).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return payload.get("jobs") or []
+    repo = os.environ.get("GITHUB_REPOSITORY", "")
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    if not (repo and run_id and attempt):
+        return None
+    result = subprocess.run(
+        [
+            "gh",
+            "api",
+            f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return None
+    jobs = payload.get("jobs")
+    return jobs if isinstance(jobs, list) else None
+
+
+def _write_output(key: str, value: str) -> None:
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with Path(output_path).open("a", encoding="utf-8") as handle:
+            handle.write(f"{key}={value}\n")
+
+
+def cmd_claim(args: argparse.Namespace) -> int:
+    if args.delay > 0:
+        time.sleep(args.delay)
+    jobs = _fetch_jobs(args.jobs_file)
+    if jobs is None:
+        decision = "claim:api-error"
+    else:
+        decision = decide_claim(jobs, args.self_job, args.peer_job, args.next_step)
+    print(f"Race decision for {args.self_job} vs {args.peer_job}: {decision}")
+    _write_output("claimed", "false" if decision.startswith("yield:") else "true")
+    return 0
+
+
+def cmd_pre_upload(args: argparse.Namespace) -> int:
+    for _ in range(args.attempts):
+        jobs = _fetch_jobs(args.jobs_file)
+        if jobs is None:
+            break
+        state = decide_pre_upload(jobs, args.primary_job, args.next_step, args.upload_step)
+        if state == "skip":
+            print("macos-15 already uploaded the Apple Silicon bundle; skipping duplicate upload.")
+            _write_output("skip", "true")
+            return 0
+        if state == "wait":
+            if args.interval > 0:
+                time.sleep(args.interval)
+            continue
+        break
+    _write_output("skip", "false")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    claim = subparsers.add_parser("claim", help="Decide whether this twin claims or yields the job")
+    claim.add_argument("--self-job", required=True)
+    claim.add_argument("--peer-job", required=True)
+    claim.add_argument("--next-step", default=DEFAULT_NEXT_STEP)
+    claim.add_argument("--delay", type=float, default=2.0)
+    claim.add_argument("--jobs-file")
+    claim.set_defaults(func=cmd_claim)
+
+    pre_upload = subparsers.add_parser(
+        "pre-upload",
+        help="Avoid overwriting the macos-15 bundle if both packaging twins raced",
+    )
+    pre_upload.add_argument("--primary-job", default=DEFAULT_PRIMARY_JOB)
+    pre_upload.add_argument("--next-step", default=DEFAULT_NEXT_STEP)
+    pre_upload.add_argument("--upload-step", default=DEFAULT_UPLOAD_STEP)
+    pre_upload.add_argument("--attempts", type=int, default=30)
+    pre_upload.add_argument("--interval", type=float, default=3.0)
+    pre_upload.add_argument("--jobs-file")
+    pre_upload.set_defaults(func=cmd_pre_upload)
+
+    args = parser.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

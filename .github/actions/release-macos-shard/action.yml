@@ -1,0 +1,197 @@
+name: Build Apple Silicon release shard
+description: Restore caches, build one Apple Silicon release shard (ui or core), and upload its artifact, warm target, and timings.
+
+inputs:
+  shard:
+    description: Shard subset to build (ui or core)
+    required: true
+  runner:
+    description: macOS runner image (macos-15 or macos-26)
+    required: true
+  retry:
+    description: Whether this is a wave-2 retry shard ('true' or 'false')
+    required: false
+    default: 'false'
+  commit:
+    description: Exact commit SHA being built
+    required: true
+  admitted_version:
+    description: Admitted tag version (empty on workflow_dispatch)
+    required: false
+    default: ''
+  qualify_commit:
+    description: Qualified commit output (non-empty on workflow_dispatch)
+    required: false
+    default: ''
+  github_token:
+    description: GitHub token for reading warm artifacts
+    required: true
+
+outputs:
+  artifact_id:
+    description: Uploaded shard artifact ID
+    value: ${{ steps.upload.outputs.artifact-id }}
+
+runs:
+  using: composite
+  steps:
+    - name: Restore the Apple Silicon Cargo registry cache
+      id: macos-cargo
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/registry/src
+          ~/.cargo/git/db
+          ~/.cargo/git/checkouts
+        key: release-macos-cargo-v1-${{ inputs.shard }}-${{ inputs.runner }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: |
+          release-macos-cargo-v1-${{ inputs.shard }}-${{ inputs.runner }}-
+          release-macos-cargo-v1-${{ inputs.shard }}-
+          release-macos-cargo-v1-
+
+    - name: Restore the Apple Silicon Ghostty VT cache
+      id: macos-ghostty-cache
+      if: inputs.shard == 'core'
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ghostty-vt-cache
+        key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+
+    - name: Restore the Apple Silicon sherpa-onnx cache
+      id: macos-sherpa-cache
+      if: inputs.shard == 'core'
+      continue-on-error: true
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/sherpa-onnx-cache
+        key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+
+    - name: Install the release build toolchains
+      shell: bash
+      env:
+        INSTALL_ZIG: ${{ inputs.shard == 'core' && 'true' || 'false' }}
+        USE_SCCACHE: 'false'
+        MACOS_CARGO_OUTCOME: ${{ steps.macos-cargo.outcome }}
+        MACOS_GHOSTTY_OUTCOME: ${{ inputs.shard == 'core' && steps.macos-ghostty-cache.outcome || '' }}
+        MACOS_SHERPA_OUTCOME: ${{ inputs.shard == 'core' && steps.macos-sherpa-cache.outcome || '' }}
+      run: .github/release-macos-steps install-toolchains
+
+    - name: Start from main's build output
+      shell: bash
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        COMMIT: ${{ inputs.commit }}
+        WARM_KEY: ${{ inputs.runner }}-${{ inputs.shard }}
+        RENEWS: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && '1' || '' }}
+      run: |
+        builder=$(.github/release-macos-steps warm-builder)
+        python3 -I -B -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)' 420 \
+          python3 -I -B scripts/release-warm start "$WARM_KEY" \
+            --target "$RUNNER_TEMP/macos-target" \
+            --state "$RUNNER_TEMP/warm/warm.json" \
+            --commit "$COMMIT" \
+            --builder "$builder" \
+            ${RENEWS:+--renews}
+
+    - name: Build Apple Silicon release shard
+      id: build
+      shell: bash
+      env:
+        ADMITTED_VERSION: ${{ inputs.admitted_version }}
+        COMMIT: ${{ inputs.commit }}
+        SHARD: ${{ inputs.shard }}
+        CARGO_TARGET_DIR: ${{ runner.temp }}/macos-target
+        CAGENTS_RELEASE_WARM_STATE: ${{ runner.temp }}/warm/warm.json
+        GHOSTTY_VT_CACHE_DIR: ${{ inputs.shard == 'core' && format('{0}/ghostty-vt-cache', runner.temp) || '' }}
+        CAGENTS_SHERPA_ONNX_CACHE_DIR: ${{ inputs.shard == 'core' && format('{0}/sherpa-onnx-cache', runner.temp) || '' }}
+        CAGENTS_RELEASE_CARGO_TIMINGS_DIR: ${{ runner.temp }}/cargo-timings
+      run: .github/release-macos-steps build-shard
+
+    - name: Save the Apple Silicon Cargo registry cache
+      if: steps.macos-cargo.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/cache
+          ~/.cargo/registry/index
+          ~/.cargo/registry/src
+          ~/.cargo/git/db
+          ~/.cargo/git/checkouts
+        key: release-macos-cargo-v1-${{ inputs.shard }}-${{ inputs.runner }}-${{ hashFiles('Cargo.lock') }}
+
+    - name: Save the Apple Silicon Ghostty VT cache
+      if: inputs.shard == 'core' && steps.macos-ghostty-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/ghostty-vt-cache
+        key: release-macos-ghostty-vt-v1-zig0.17.1-${{ hashFiles('crates/ghostty-vt-sys/upstream/SHA256SUMS', 'crates/ghostty-vt-sys/build.rs', 'scripts/package-macos', 'install-macos.sh') }}
+
+    - name: Save the Apple Silicon sherpa-onnx cache
+      if: inputs.shard == 'core' && steps.macos-sherpa-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+      continue-on-error: true
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ runner.temp }}/sherpa-onnx-cache
+        key: release-macos-sherpa-onnx-v1-${{ hashFiles('scripts/sherpa-onnx-libs') }}
+
+    - name: Keep the Apple Silicon build shard
+      id: upload
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: macos-shard-${{ inputs.shard }}${{ inputs.retry == 'true' && '-retry' || '' }}-${{ inputs.runner }}-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/macos-shard
+        if-no-files-found: error
+        compression-level: 0
+        overwrite: true
+        retention-days: 1
+
+    - name: Pack the build output for later runs
+      id: warm-keep
+      if: always() && steps.build.outcome != 'skipped' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && !cancelled()
+      shell: bash
+      continue-on-error: true
+      env:
+        COMMIT: ${{ inputs.qualify_commit }}
+        WARM_KEY: ${{ inputs.runner }}-${{ inputs.shard }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$COMMIT"
+        git diff --exit-code
+        git diff --cached --exit-code
+        test -f "$RUNNER_TEMP/warm/warm.json"
+        test -d "$RUNNER_TEMP/macos-target"
+        test -n "$(ls -A "$RUNNER_TEMP/macos-target")"
+        python3 -I -B -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=int(sys.argv[1])).returncode)' 300 \
+          python3 -I -B scripts/release-warm keep "$WARM_KEY" \
+            --target "$RUNNER_TEMP/macos-target" \
+            --state "$RUNNER_TEMP/warm/warm.json" \
+            --out "$RUNNER_TEMP/warm-out" \
+            --commit "$COMMIT"
+
+    - name: Keep the build output
+      if: always() && steps.warm-keep.outcome == 'success' && !cancelled()
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: release-warm-${{ inputs.runner }}-${{ inputs.shard }}
+        path: ${{ runner.temp }}/warm-out/
+        compression-level: 0
+        overwrite: true
+        retention-days: 1
+
+    - name: Keep Apple Silicon Cargo build timings
+      if: always() && !cancelled()
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: macos-cargo-timings-${{ inputs.shard }}${{ inputs.retry == 'true' && '-retry' || '' }}-${{ inputs.runner }}
+        path: ${{ runner.temp }}/cargo-timings
+        if-no-files-found: ignore
+        overwrite: true
+        retention-days: 7
