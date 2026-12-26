@@ -1,6 +1,6 @@
 # `release ship`, sourced by scripts/release and made of the steps of its other
-# commands: from a commit main has built and tested to a release everybody is
-# offered. Where a release stands is read from GitHub each time, so a ship that
+# commands: from a commit main has built and tested to a nightly. Offering that to
+# everybody is left to a person who has used it. Where a release stands is read from GitHub each time, so a ship that
 # was interrupted goes on from there, on any computer.
 
 CANARY_WORKFLOW=release-canary.yml
@@ -168,7 +168,7 @@ cancel_tagged_qualifications() {
 start_shipped() {
     local answer sha=$1
     if [[ $YES == false ]]; then
-        printf 'Its tag cannot be moved. Two fresh machines then update to it, and if that works everybody is offered it.\n'
+        printf 'Its tag cannot be moved. It becomes a nightly, which only those who name it get, and two fresh machines update to it.\n'
         read -r -p "Type $VERSION to release it: " answer || :
         [[ $answer == "$VERSION" ]] || fail 'nothing released'
     fi
@@ -223,7 +223,7 @@ read_draft() {
 }
 
 # Waits for the workflow's signed draft, whose failed jobs it runs again once,
-# and publishes it as a prerelease, which nobody is offered.
+# and publishes it as a nightly, which nobody is offered.
 ship_draft() {
     local digest
     local -a run=(release.yml "$TAG" push '')
@@ -242,7 +242,7 @@ ship_draft() {
     summaries_arguments
     "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --promote "$digest" --summaries "$SUMMARIES_FILE" >/dev/null \
         || fail "$TAG is not published; once the cause is fixed, run ship again"
-    step "Published $TAG as a prerelease, which nobody is offered"
+    step "Published $TAG as a nightly, which nobody is offered"
 }
 
 # What FILE says the canaries of the metadata DIGEST showed: passed, failed, or
@@ -270,7 +270,7 @@ fetch_canaries() {
         error=$(gh run download "$RUN_ID" -R "$GITHUB_REPOSITORY" -n canaries -D "${CANARIES%/*}" 2>&1 >/dev/null) && return 0
         case $error in *'no valid artifacts found'*|*'no artifact matches'*) return 0 ;; esac
         (((failures += 1) < SHIP_POLL_LIMIT)) \
-            || fail "cannot read what the canaries of $TAG showed (${error##*$'\n'}): $RUN_URL. Run ship again to go on"
+            || fail "cannot read what the canaries of $TAG showed (${error##*$'\n'}): $RUN_URL. Run $AGAIN again to go on"
         sleep "$SHIP_POLL_SECONDS"
     done
 }
@@ -419,14 +419,15 @@ await_canaries() {
                 return 1
             fi
         elif (((failures += 1) >= SHIP_POLL_LIMIT)); then
-            fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run ship again to go on"
+            fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run $AGAIN again to go on"
         fi
         sleep "$SHIP_POLL_SECONDS"
     done
 }
 
 # Sets CANARIES to a file which says that a Linux computer and a Mac updated to
-# the prerelease. Gives the release up if one of them could not.
+# the nightly. If one of them could not, ship gives the release up; one that was
+# to be offered stays a nightly, as main may have gone on from it.
 ship_canaries() {
     local digest outcome row after='' started=false
     local -a run=("$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION")
@@ -434,7 +435,7 @@ ship_canaries() {
     if [[ -n $CANARIES ]]; then
         [[ -f $CANARIES ]] || fail "there is no $CANARIES"
         outcome=$(canary_outcome "$CANARIES" "$digest")
-        [[ $outcome != failed ]] || give_up_shipped "a canary could not update to it"
+        [[ $outcome != failed ]] || canaries_failed "a canary could not update to it"
         [[ $outcome == passed ]] || fail "$CANARIES does not say that both canaries updated to $TAG with metadata $digest; see docs/releasing.md#canaries"
         return
     fi
@@ -443,21 +444,26 @@ ship_canaries() {
         exit 1
     fi
     SHIP_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-ship.XXXXXX")
-    row=$(newest_run "${run[@]}") || fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run ship again to go on"
+    row=$(newest_run "${run[@]}") || fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run $AGAIN again to go on"
     while :; do
         if [[ -z $row ]]; then
-            start_canaries || fail "cannot start the canaries of $TAG; run ship again to go on"
+            start_canaries || fail "cannot start the canaries of $TAG; run $AGAIN again to go on"
             started=true
         fi
-        await_canaries "$digest" "$after" || fail "GitHub has not started the canaries of $TAG; run ship again to go on"
+        await_canaries "$digest" "$after" || fail "GitHub has not started the canaries of $TAG; run $AGAIN again to go on"
         case $CANARY_OUTCOME in
             passed) step "A fresh Linux and a fresh Mac machine updated to $TAG"; return ;;
-            failed) give_up_shipped "a canary could not update to it ($RUN_URL)" ;;
+            failed) canaries_failed "a canary could not update to it ($RUN_URL)" ;;
         esac
         # Machines that never ran or broke off say nothing about the release.
-        [[ $started == false ]] || fail "the canaries of $TAG did not finish, so it stays a prerelease: $RUN_URL. Run ship again to start them anew"
+        [[ $started == false ]] || fail "the canaries of $TAG did not finish, so it stays a prerelease: $RUN_URL. Run $AGAIN again to start them anew"
         after="$RUN_ID $RUN_ATTEMPT" row=
     done
+}
+
+canaries_failed() {
+    [[ $COMMAND == ship ]] || fail "$TAG is not offered to everybody: $1"
+    give_up_shipped "$1"
 }
 
 # Gives up the shipped version for REASON: main starts the next one.
@@ -508,8 +514,9 @@ ship() {
         state=prerelease
     fi
     [[ $state != prerelease ]] || ship_canaries
-    YES=true
-    offer_release
-    step "Offered $TAG to everybody"
-    printf '%s is out, %s after ship began.\n' "$TAG" "$(duration "$SECONDS")"
+    start_next_version
+    step 'Started the next version on main'
+    [[ $state == prerelease ]] || return 0
+    printf '%s is out as a nightly, %s after ship began.\n' "$TAG" "$(duration "$SECONDS")"
+    print_offer_steps
 }

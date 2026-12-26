@@ -1,3 +1,13 @@
+# What the description of a release says from the moment everybody is offered it.
+# A nightly is a prerelease without it; a prerelease with it was taken back.
+# shellcheck disable=SC2034  # Read by the scripts that source this.
+OFFERED_MARKER='<!-- offered to everybody -->'
+
+# What GitHub's page calls the release TAG, with the KIND it is, if any.
+release_title() {
+    printf 'cagents and ceditor %s%s\n' "$1" "${2:+ ($2)}"
+}
+
 # Read a tag from GitHub as TAG_OBJECT COMMIT, peeling annotated tags.
 github_release_tag() {
     local tag=$1 endpoint object fields sha kind tag_object= depth=0

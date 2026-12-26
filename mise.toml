@@ -375,7 +375,7 @@ description = "Install, upgrade and remove fixture packages in a networkless roo
 run = "scripts/smoke-package-upgrades"
 
 [tasks.release]
-description = "Release main to everybody with ship, or step by step (scripts/release --help)"
+description = "Release main as a nightly with ship, and offer one to everybody with offer (scripts/release --help)"
 raw = true
 run = "scripts/release"
 

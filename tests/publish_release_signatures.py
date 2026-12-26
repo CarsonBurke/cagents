@@ -162,6 +162,7 @@ def patch(item, fields):
             raise SystemExit("HTTP 422: drafts and prereleases cannot be set as latest")
     elif latest == "true":
         (state / "latest").write_text(item["tag_name"])
+    item["name"] = fields.get("name", item.get("name"))
     if "body" in fields:
         item["body"] = Path(fields["body"].removeprefix("@")).read_text()
 
@@ -222,7 +223,7 @@ elif arguments[0] == "api":
         reply(releases())
     elif tail == "releases" and method == "POST":
         fields = dict(value.split("=", 1) for value in arguments if "=" in value and not value.startswith("repos/"))
-        item = {"id": 100 + len(releases()), "tag_name": fields["tag_name"], "draft": True,
+        item = {"id": 100 + len(releases()), "tag_name": fields["tag_name"], "name": fields["name"], "draft": True,
                 "body": Path(fields["body"].removeprefix("@")).read_text()}
         save(item)
         reply(release(item["tag_name"]))
@@ -841,7 +842,8 @@ class PublisherSignatures(unittest.TestCase):
         self.assertFalse(any(line.startswith("release upload") for line in log))
         self.assertEqual(sum("--method" in line for line in log), 1)
         after = json.loads((self.directory / "github/releases/v0.2.20/release.json").read_text())
-        self.assertEqual(after, before | {"prerelease": False,
+        self.assertEqual(before["name"], "cagents and ceditor v0.2.20 (nightly)")
+        self.assertEqual(after, before | {"prerelease": False, "name": "cagents and ceditor v0.2.20",
                                           "body": before["body"] + "\n<!-- offered to everybody -->\n"})
         # A withdrawn release is a full one that isn't the latest, and isn't made it again.
         (self.directory / "github/latest").write_text("v0.2.4")
@@ -968,7 +970,7 @@ class PublisherSignatures(unittest.TestCase):
         # From there on the new key is enough, and the failed one is nobody's way.
         self.assertOffered("0.2.22", self.trial("0.2.22", 3, "next"))
         self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.21", 3: "0.2.22"})
-        self.assertRefused(self.offer("0.2.20", failed), "refusing to publish v0.2.20: ")
+        self.assertRefused(self.offer("0.2.20", failed), "refusing to offer v0.2.20: everybody was offered 0.2.2")
 
     def test_a_release_may_begin_several_generations_that_nobody_was_offered(self):
         self.publish_draft_predecessors()
@@ -1007,6 +1009,13 @@ class PublisherSignatures(unittest.TestCase):
         self.assertEqual(self.leads_to("0.2.23"), {1: "0.2.4", 2: "0.2.23", 3: "0.2.23"})
         self.assertOffered("0.2.24", self.trial("0.2.24", 3, "next"))
         self.assertEqual(self.leads_to("0.2.24"), {1: "0.2.4", 2: "0.2.23", 3: "0.2.24"})
+
+    def test_a_nightly_is_offered_while_newer_nightlies_are_out(self):
+        _, digest = self.in_trial()
+        newer = self.trial("0.2.21", 2, "old")
+        self.assertOffered("0.2.20", digest)
+        self.assertEqual((self.state("0.2.21"), self.latest()), ("prerelease", "v0.2.20"))
+        self.assertOffered("0.2.21", newer)
 
     def test_a_release_that_was_taken_back_is_not_offered_again(self):
         _, digest = self.in_trial()

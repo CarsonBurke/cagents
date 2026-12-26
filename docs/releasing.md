@@ -9,11 +9,10 @@
 - [Signing](#signing)
 - [Local package builds](#local-package-builds)
 
-GitHub Actions builds and signs eligible releases. The release operator
-publishes the draft as a prerelease after rehearsing the update on fw16, and
-offers it to everybody once a Linux computer and a Mac have updated to it and on
-from it ([Canaries](#canaries)). Releases that need
-the recovery key are built and signed on the local release path.
+GitHub Actions builds and signs eligible releases. Each one comes out as a
+[nightly](#nightlies), and everybody is offered it only when a person who has
+used it decides so. Releases that need the recovery key are built and signed on
+the local release path.
 
 ## Building a release
 
@@ -497,11 +496,11 @@ Apple Silicon and updates GitHub Actions has built and checked. It says how many
 commits that is behind main and which it leaves out, shows what people will
 read, and asks for the version once. Then it tags the commit, waits while the
 [Release workflow](#signing-in-github-actions) signs those files and leaves a
-draft, and publishes the draft as a prerelease, which nobody is offered. The
-[canaries](#canaries), a fresh Linux and a fresh Mac machine, start with the tag:
-they set the release before to work meanwhile, and update to this one from
-GitHub once it is published. When both did, it offers the release to everybody
-and starts the next version on main. Each step says how long it took.
+draft, and publishes the draft as a [nightly](#nightlies), which nobody is
+offered. The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
+with the tag: they set the release before to work meanwhile, and update to this
+one from GitHub once it is published. When both did, it starts the next version
+on main. Each step says how long it took.
 
 - `--dry-run` shows what it would release and changes nothing. `--commit SHA`
   names the commit, and `--yes` asks nothing.
@@ -540,15 +539,15 @@ since the last release.
 Before tagging, land the release's summary for the website's
 [release notes](https://cagents.carsonburke.com/releases/) by adding it to
 `website/releases.json` on main: the tag, the expected date, a one-sentence
-headline, up to five New and up to four Fixed items, and any Install notes
-(new packages or platforms). Write each item as one short sentence about what
-a person can now do or what no longer goes wrong; leave out internal, test and
+headline, up to five New and up to four Fixed items, and any Install notes (new
+packages or platforms). Write each item as one short sentence about what a
+person can now do or what no longer goes wrong; leave out internal, test and
 release-tooling changes. The tagged commit's summary also leads the notes
 installed apps show (see [Release notes](#release-notes)). The site shows a
-summary only once its release is offered to everybody, dated as GitHub published
-the prerelease, and offering it rebuilds the site from main, so the summary
-appears with the release. A release without one is
-listed with its date and a link to its GitHub notes.
+summary only once its release, or a newer one, is offered to everybody, dated as
+GitHub published the nightly, and offering it rebuilds the site from main, so
+the summary appears with the release. A release without one is listed with its
+date and a link to its GitHub notes.
 
 The GitHub release body leads with the same summary, so the release page and
 the site say the same thing. `scripts/release-metadata summary` renders it in
@@ -592,8 +591,8 @@ left out and links to the commits on GitHub.
 Run every release command from an up-to-date checkout of main, such as a
 worktree made with
 `git fetch origin main && git worktree add --detach .worktrees/release origin/main`.
-Before `cut`, `build`, `prepare-macos`, `rehearse`, `publish`, `offer` or `abandon` does
-anything, it compares this checkout's `scripts/` and
+Before `cut`, `build`, `prepare-macos`, `rehearse`, `publish`, `offer`, `nightly` or
+`abandon` does anything, it compares this checkout's `scripts/` and
 `packaging/smoke-release-artifact`, uncommitted and untracked files included,
 with main on origin, and refuses if they differ: older tooling lacks main's
 later refusals, and a tag it pushes cannot be moved or reused. Main moves
@@ -707,30 +706,37 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    refuses a bundle without the Apple Silicon build, which could never be
    offered to everybody; `cut --macos-host MAC` adds it.
 
-   The release is a prerelease then, and `latest` stays where it was: only
-   those who name its version get it. Its number is used up. The command prints
-   what the canaries have to do and the file to fill in. If it fails, fix the
-   cause and run it again: it skips a release already published.
-4. `mise run release -- offer VERSION --canaries FILE` offers it to everybody,
-   once FILE says that the [canaries](#canaries) passed. It asks you to type the
-   version (`--yes` skips that), then runs `scripts/publish-release --offer`,
-   which downloads every asset again and repeats the checks of publication on
-   them, except the smoke install. It refuses if FILE is not about this version
-   and the digest GitHub gives for its metadata; if a file list or pieces are
-   missing for either platform; if any asset changes while it reads them; or if the
-   release was offered before and [taken back](#taking-a-release-back). It then
-   ends the prerelease, makes the release GitHub's latest and notes in its
-   description that it was offered, in one request, and every installed cagents
-   offers it within six hours.
+   The release is a [nightly](#nightlies) then, and `latest` stays where it was:
+   only those who name its version get it. Its number is used up. If it fails, fix
+   the cause and run it again: it skips a release already published. Then
+   `mise run release -- ship` has the [canaries](#canaries) update to it and
+   starts the next version on main. To run them by hand instead, follow what
+   `publish` printed and give `ship` the file with `--canaries FILE`.
+4. `mise run release -- offer VERSION` offers it to everybody, whenever you
+   decide that. It asks you to type the version (`--yes` skips that) and reads
+   what the canaries showed from their workflow on GitHub, which keeps it for a
+   few days; after that they run again. `--canaries FILE` takes it from a file.
+   Then it runs `scripts/publish-release --offer`, which downloads every asset
+   again and repeats the checks of publication on them, except the smoke
+   install. It refuses if the canaries' result is not about this version and the
+   digest GitHub gives for its metadata; if a file list or pieces are missing
+   for either platform; if any asset changes while it reads them; if everybody
+   was offered something newer; if main gave the version up; or if the release
+   was offered before and [taken back](#taking-a-release-back). It then ends the
+   prerelease, makes the release GitHub's latest and notes in its description
+   that it was offered, in one request, and every installed cagents offers it
+   within six hours.
 
-   The digest is the one GitHub gives for the metadata it serves, and FILE must
-   name the same one: the canaries ran exactly what is offered.
+   The digest is the one GitHub gives for the metadata it serves, and the
+   canaries must have named the same one: they ran exactly what is offered.
 
-   Finally, once GitHub names it the latest, it opens the pull request that sets
-   main to the next patch version (`scripts/release bump`) and lands it with
-   `scripts/land-pr`. If any step fails, fix the cause and run the same command
-   again: it skips an offer already made, for which it needs no FILE, and lands
-   a bump pull request already open.
+   If main still declares VERSION, because `ship` did not get that far, it
+   finally starts the next version. If any step fails, fix the cause and run the
+   same command again: it skips an offer already made.
+
+`ship`, or `offer` after it, starts the next version by opening the pull request
+that sets main to the next patch version (`scripts/release bump`) and landing it
+with `scripts/land-pr`. Run again, it lands one already open.
 
 A cut that is never published can be replaced: `cut` again replaces the local
 bundle and tag of an unpublished version once the new copy checks out, and
@@ -752,6 +758,41 @@ with `--smoke-rootfs DIR`. Missing dependencies, failed install/remove scripts,
 hanging commands, or a failed daemon handshake stop verification. No package is
 installed on the host.
 
+### Nightlies
+
+A nightly is a release that nobody is offered: a GitHub prerelease, titled
+"(nightly)". GitHub's `latest`, the installers, the website and every installed
+cagents stay with the last stable release. That the canaries updated to a nightly
+says that its update works, not that its changes are any good, so use it first on
+a computer of your own:
+
+```bash
+cagents daemon upgrade --version VERSION
+```
+
+Each nightly has its own version number, and need not ever be offered to anybody.
+When one has proved itself, offer it to everybody:
+
+```bash
+mise run release -- offer VERSION
+```
+
+It becomes the stable release, with the same files under the same number. Newer
+nightlies can be out by then and stay nightlies. It has to be newer than the
+stable release before it.
+
+If a stable release turns out to need more time, make it a nightly again:
+
+```bash
+mise run release -- nightly VERSION
+```
+
+Everybody is offered the stable release before it instead. Computers that have
+VERSION keep it and are offered the next stable release that is newer. This works
+for the newest stable release only, so for two, do the newer one first. You can
+offer it again later. A release that does harm is [taken
+back](#taking-a-release-back) instead, for good.
+
 ### Canaries
 
 The canaries, a Linux computer and a Mac, are the first to take a release from
@@ -761,7 +802,7 @@ release instead of it for them, and reads their result, the artifact `canaries`
 with `canaries.json`. By hand, after `publish`, on each of the two:
 
 1. Update an installed copy of an earlier release to it by naming it:
-   `cagents daemon upgrade --version VERSION`. Nothing offers a prerelease by
+   `cagents daemon upgrade --version VERSION`. Nothing offers a nightly by
    itself.
 2. Update it from there to a made-up next release, which shows that a computer
    can leave the release again: one whose own updater is broken can't be repaired
@@ -809,6 +850,9 @@ the generation before, and is signed locally with a key that generation trusts:
 see [Trust generations](#trust-generations).
 
 ### Taking a release back
+
+This is for a release that does harm, and it is final. One that only needs more
+time becomes a [nightly](#nightlies) again instead.
 
 1. Make the last good release that leads nobody to the withdrawn one the latest
    again, so that nobody is offered it any more:
