@@ -125,23 +125,26 @@ jobs:
             scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-main"
           )
           rm -rf "$main_src"
-          if [ -n "$FROM_TAG" ] && [ "$FROM_TAG" != "HEAD" ]; then
-            python3 scripts/release-files make \
-              --source-commit "$commit" \
-              --protocol "$protocol" \
-              --output "$RUNNER_TEMP/pkg-main" \
-              "$RUNNER_TEMP/pkg-main/cagents-${version}-aarch64-apple-darwin.tar.gz"
-            python3 scripts/release-metadata write \
-              --dir "$RUNNER_TEMP/pkg-main" \
-              --version "$version" \
-              --source-commit "$commit" \
-              --protocol "$protocol"
-            ssh-keygen -Y sign -f "$REHEARSAL_SIGNING_KEY" -n cagents-release \
-              "$RUNNER_TEMP/pkg-main/release-metadata.json"
-            python3 scripts/release-metadata feed \
-              --dir "$RUNNER_TEMP/pkg-main" \
-              --feed "$RUNNER_TEMP/feed-main"
-          fi
+          case "$FROM_TAG" in
+            ''|[Hh][Ee][Aa][Dd]) ;;
+            *)
+              python3 scripts/release-files make \
+                --source-commit "$commit" \
+                --protocol "$protocol" \
+                --output "$RUNNER_TEMP/pkg-main" \
+                "$RUNNER_TEMP/pkg-main/cagents-${version}-aarch64-apple-darwin.tar.gz"
+              python3 scripts/release-metadata write \
+                --dir "$RUNNER_TEMP/pkg-main" \
+                --version "$version" \
+                --source-commit "$commit" \
+                --protocol "$protocol"
+              ssh-keygen -Y sign -f "$REHEARSAL_SIGNING_KEY" -n cagents-release \
+                "$RUNNER_TEMP/pkg-main/release-metadata.json"
+              python3 scripts/release-metadata feed \
+                --dir "$RUNNER_TEMP/pkg-main" \
+                --feed "$RUNNER_TEMP/feed-main"
+              ;;
+          esac
 
       - name: Build, package, and sign made-up next version feed
         timeout-minutes: 35
@@ -227,26 +230,29 @@ jobs:
           FROM_TAG: ${{ inputs.from_tag }}
         run: |
           set -o pipefail
-          if [ -z "$FROM_TAG" ] || [ "$FROM_TAG" = "HEAD" ]; then
-            python3 scripts/prove-update \
-              --install "$RUNNER_TEMP/pkg-main" \
-              --feed "$RUNNER_TEMP/feed-next" \
-              --back \
-              --keep \
-              --profile "${{ inputs.profile }}" \
-              --report "$RUNNER_TEMP/proof/report.json" \
-              2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
-          else
-            python3 scripts/prove-update \
-              --install "$RUNNER_TEMP/pkg-old" \
-              --feed "$RUNNER_TEMP/feed-main" \
-              --then-feed "$RUNNER_TEMP/feed-next" \
-              --back \
-              --keep \
-              --profile "${{ inputs.profile }}" \
-              --report "$RUNNER_TEMP/proof/report.json" \
-              2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
-          fi
+          case "$FROM_TAG" in
+            ''|[Hh][Ee][Aa][Dd])
+              python3 scripts/prove-update \
+                --install "$RUNNER_TEMP/pkg-main" \
+                --feed "$RUNNER_TEMP/feed-next" \
+                --back \
+                --keep \
+                --profile "${{ inputs.profile }}" \
+                --report "$RUNNER_TEMP/proof/report.json" \
+                2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
+              ;;
+            *)
+              python3 scripts/prove-update \
+                --install "$RUNNER_TEMP/pkg-old" \
+                --feed "$RUNNER_TEMP/feed-main" \
+                --then-feed "$RUNNER_TEMP/feed-next" \
+                --back \
+                --keep \
+                --profile "${{ inputs.profile }}" \
+                --report "$RUNNER_TEMP/proof/report.json" \
+                2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
+              ;;
+          esac
 
       - name: Collect rehearsal logs and summarize report
         if: always()
