@@ -3768,7 +3768,7 @@ mod tests {
         }
 
         // Candidate::due bypasses prompt-cache idle wait only when replace_immediately is set.
-        let host = super::tests::host();
+        let host = service::test_host();
         let state = host.lock().unwrap();
         let now = agent_execution::now();
         let make_candidate = |replace_immediately| Candidate {
