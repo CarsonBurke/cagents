@@ -232,6 +232,8 @@ impl History {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
+        #[cfg(target_os = "macos")]
+        verify_posix_shm(&fd)?;
         let file = File::from(fd);
         if file.metadata()?.len() != expected_file_len()? {
             return Err(io::ErrorKind::InvalidData.into());
@@ -604,6 +606,50 @@ fn expected_file_len() -> io::Result<u64> {
     {
         u64::try_from(size).map_err(|_| io::Error::other("terminal history mapping size overflow"))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn verify_posix_shm(fd: &OwnedFd) -> io::Result<()> {
+    // `PROC_PIDFDPSHMINFO` (4) and `PROX_FDTYPE_PSHM` (4) from `<sys/proc_info.h>`.
+    // XNU rejects non-`DTYPE_PSXSHM` descriptors with `EBADF` (`written == 0`);
+    // a sized POSIX shared memory object cannot be resized after `ftruncate`.
+    const PROC_PIDFDPSHMINFO: libc::c_int = 4;
+    const PROX_FDTYPE_PSHM: i32 = 4;
+
+    #[repr(C)]
+    struct ProcFileInfo {
+        fi_openflags: u32,
+        fi_status: u32,
+        fi_offset: i64,
+        fi_type: i32,
+        fi_guardflags: u32,
+    }
+
+    #[repr(C)]
+    struct PshmFdInfo {
+        pfi: ProcFileInfo,
+        // `struct pshm_info` is 1168 bytes (`vinfo_stat` + `u64` + `MAXPATHLEN`);
+        // leave ample room for the kernel struct while validating `pfi.fi_type`.
+        rest: [u8; 4096],
+    }
+
+    // SAFETY: all-zero bytes are valid for this plain C buffer.
+    let mut info: PshmFdInfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(size_of::<PshmFdInfo>()).expect("buffer fits c_int");
+    // SAFETY: `info` is writable for `size` bytes and `fd` is live.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            std::process::id() as libc::c_int,
+            fd.as_raw_fd(),
+            PROC_PIDFDPSHMINFO,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written < size_of::<ProcFileInfo>() as libc::c_int || info.pfi.fi_type != PROX_FDTYPE_PSHM {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]

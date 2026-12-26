@@ -8851,9 +8851,9 @@ fn screen_survives_two_restart_handovers_including_full_screen_program() {
     let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     let script = "\
         i=1; while [ \"$i\" -le 30 ]; do printf 'PRIMARY-ROW-%02d\\n' \"$i\"; i=$((i+1)); done; \
-        printf 'PRIMARY-READY-1\\n'; read cmd; \
+        printf 'PRIMARY-READY-1'; read cmd; printf '\\n'; \
         i=31; while [ \"$i\" -le 35 ]; do printf 'PRIMARY-ROW-%02d\\n' \"$i\"; i=$((i+1)); done; \
-        printf 'PRIMARY-READY-2\\n'; read cmd; \
+        printf 'PRIMARY-READY-2'; read cmd; printf '\\n'; \
         printf '\\033[?1049h\\033[H\\033[2J'; \
         r=1; while [ \"$r\" -le 23 ]; do printf '\\033[%d;1HFULLSCREEN-LINE-%02d' \"$r\" \"$r\"; r=$((r+1)); done; \
         printf '\\033[24;1HFULLSCREEN-STATUS-READY'; read cmd; \
@@ -8972,6 +8972,24 @@ fn repeated_screen_loss_keeps_notice_visible_every_time() {
         (b"218\r\n".to_vec(), b"416\r\n".as_slice()),
         (b"218\r\n416\r\n".to_vec(), b"591\r\n".as_slice()),
         (b"218".to_vec(), b"416\r\n".as_slice()),
+        // Scroll region with cursor below bottom margin (tmux/vim status bar):
+        // trailing \r\n must scroll rather than leave cursor over the notice.
+        (
+            b"\x1b[1;9r\x1b[10;5Hstatus".to_vec(),
+            b"AFTER-GAP\r\n".as_slice(),
+        ),
+        // Left/right margins (DECLRMM): must not squeeze notice into narrow box.
+        (
+            b"\x1b[?69h\x1b[3;9s\x1b[1;3Hbox".to_vec(),
+            b"AFTER-LR\r\n".as_slice(),
+        ),
+        // DEC Special Graphics charset + SO: notice must render in ASCII.
+        (b"\x1b(0\x0eqqq".to_vec(), b"AFTER-CHARSET\r\n".as_slice()),
+        // Alternate screen with auto-wrap disabled: notice must remain intact.
+        (
+            b"\x1b[?1049h\x1b[?7l\x1b[5;1Halt".to_vec(),
+            b"AFTER-ALT\r\n".as_slice(),
+        ),
     ] {
         let mut term = Terminal::new(TerminalOptions {
             cols: 80,
