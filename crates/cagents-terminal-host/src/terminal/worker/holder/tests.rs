@@ -2691,7 +2691,6 @@ fn attach_without_macos_history_flag_omits_history_fd_and_invalidates() {
         master.as_raw_fd(),
         std::process::id() as i32,
         &root,
-        || (None, Vec::new()),
         &Replay {
             screen_lost: true,
             ..Replay::default()
@@ -2702,6 +2701,7 @@ fn attach_without_macos_history_flag_omits_history_fd_and_invalidates() {
         false,
         Some(&history),
         None,
+        || (None, Vec::new()),
     )
     .unwrap()
     .expect("handover succeeded");
