@@ -290,6 +290,8 @@ enum EntryIdentity {
     ForkChat(CardId),
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
+    PickSlotPane(slots::Pick),
+    OpenSlotHome(CardId),
     Diagnostic(CardId, bool),
     SavedCommand(uuid::Uuid),
     NewCommand,
@@ -331,6 +333,8 @@ impl EntryIdentity {
             }
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
+            Message::Slots(slots::Action::Pick(pick)) => Self::PickSlotPane(*pick),
+            Message::Slots(slots::Action::OpenInChannel(card)) => Self::OpenSlotHome(*card),
             Message::Repository(RepositoryAction::Language {
                 card,
                 action: repository_widget::EditorLspAction::Diagnostic(forward),
@@ -391,6 +395,13 @@ impl EntryIdentity {
                 Self::SlotPane(expected_pick, expected_card),
                 Message::Slots(slots::Action::Choose { pick, card }),
             ) => expected_pick == pick && expected_card == card,
+            (Self::PickSlotPane(expected_pick), Message::Slots(slots::Action::Pick(pick))) => {
+                expected_pick == pick
+            }
+            (
+                Self::OpenSlotHome(expected_card),
+                Message::Slots(slots::Action::OpenInChannel(card)),
+            ) => expected_card == card,
             (
                 Self::Diagnostic(expected_card, expected_forward),
                 Message::Repository(RepositoryAction::Language {
@@ -1108,7 +1119,16 @@ impl Cagents {
                 })
             }
             Action::PickSlotPane(pick) => {
-                if self.workspace_inputs_blocked() || !self.slots_shown() {
+                // Allowed even while the command palette is already open so
+                // picking a slot action from the palette transitions directly
+                // into slot-picker mode instead of being blocked by itself.
+                let blocked =
+                    self.modal_is_open() || self.chrome_ui.is_open() || self.quick_chat.is_shown();
+                let valid = match pick {
+                    slots::Pick::Add => !self.slots_full(),
+                    slots::Pick::Replace(card) => self.is_workspace_slot(card),
+                };
+                if blocked || !self.slots_shown() || !valid {
                     return Task::none();
                 }
                 self.show_palette_page_with_mode(String::new(), |palette| {
@@ -1338,7 +1358,20 @@ impl Cagents {
         }
     }
 
+    /// The slot card currently being replaced by the open slot picker, if any.
+    pub(super) fn slot_picker_target(&self) -> Option<CardId> {
+        match self.palette.slot_pick {
+            Some(slots::Pick::Replace(card)) => Some(card),
+            _ => None,
+        }
+    }
+
     fn run_palette_command(&mut self, message: Message) -> Task<Message> {
+        // Switching from the command palette into the slot picker keeps the
+        // palette open and focused in place.
+        if let Message::Slots(slots::Action::Pick(pick)) = message {
+            return self.update_palette(Action::PickSlotPane(pick));
+        }
         // A saved command runs inside the palette, which shows how it went,
         // and so does reading the commands again.
         if let Message::Palette(Action::SavedCommand(
@@ -2639,6 +2672,14 @@ impl Cagents {
                     Command::OpenCandidates if !self.candidates_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
+                    Command::CloseFocusedCard
+                        if self
+                            .workspace
+                            .focused()
+                            .is_some_and(|card| self.is_workspace_slot(card)) =>
+                    {
+                        "Remove from workspace"
+                    }
                     Command::ToggleTabFocus if self.tab_moves_focus => "Turn off Tab moves focus",
                     Command::ToggleTabFocus => "Turn on Tab moves focus",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
@@ -2717,6 +2758,13 @@ impl Cagents {
         ));
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_menu_palette_entries(card));
+        }
+        if self.slots_shown() && !self.slots_full() {
+            entries.push((
+                "Add workspace slot\u{2026}".into(),
+                "Choose an open pane for a new slot".into(),
+                Message::Slots(slots::Action::Pick(slots::Pick::Add)),
+            ));
         }
         entries.push((
             "Open Accounts".into(),
@@ -2864,6 +2912,20 @@ impl Cagents {
                 .into(),
                 Message::ChromeUi(chrome_ui::Action::CloseOthers(card)),
             ));
+        }
+        if self.is_workspace_slot(card) {
+            entries.push((
+                "Choose another pane for this slot\u{2026}".into(),
+                "Replace this slot in the workspace".into(),
+                Message::Slots(slots::Action::Pick(slots::Pick::Replace(card))),
+            ));
+            if let Some(label) = self.slot_home_label(card) {
+                entries.push((
+                    label.into(),
+                    "Leave workspace for this pane".into(),
+                    Message::Slots(slots::Action::OpenInChannel(card)),
+                ));
+            }
         }
         if let Some(target) = self.chat_fork_target(card) {
             entries.push((
@@ -3057,7 +3119,8 @@ impl Cagents {
                             .center_x(Length::Fixed(design::list::ICON))
                             .into(),
                     );
-                    cells.push(design::heading(format!("Swap slot {}", slot + 1)).into());
+                    cells
+                        .push(design::heading(format!("Choose pane for slot {}", slot + 1)).into());
                     let current = self.slot_card_title(card);
                     if !current.is_empty() {
                         cells.push(
@@ -3484,6 +3547,10 @@ impl Cagents {
                 _ => Icon::Folder,
             },
             Message::MovePaneToChannel { .. } => Icon::Channel,
+            Message::Slots(slots::Action::Pick(slots::Pick::Replace(_))) => Icon::Repeat,
+            Message::Slots(slots::Action::Pick(slots::Pick::Add)) => Icon::Plus,
+            Message::Slots(slots::Action::OpenInChannel(_)) => Icon::Open,
+            Message::Slots(slots::Action::Remove(_)) => Icon::Minus,
             Message::Palette(Action::SavedCommand(command_run::Action::New)) => Icon::Plus,
             Message::Palette(Action::SavedCommand(command_run::Action::Manage)) => Icon::Edit,
             Message::Palette(Action::SavedCommand(command_run::Action::LoadAgain)) => Icon::Refresh,

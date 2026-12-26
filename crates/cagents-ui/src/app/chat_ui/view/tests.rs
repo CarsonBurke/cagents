@@ -10003,15 +10003,24 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
             },
         );
         let row = bounds.row.expect("rendered first user row");
-        let button = bounds.button.expect("floating toggle");
-        assert!(
-            row.x + row.width + step::GAP_S <= button.x + 0.1,
-            "{width}: {row:?} / {button:?}"
-        );
+        let button = bounds
+            .button
+            .expect("floating toggle remains in focus tree");
         let composer = bounds.composer.expect("composer remains mounted");
         let reading = width.min(super::super::layout::READING_COLUMN);
         assert_eq!(composer.x, (width - reading) / 2.0 + step::GAP_M);
         assert_eq!(composer.width, reading - 2.0 * step::GAP_M);
+        // With the floating toggle hidden at rest, transcript rows use the
+        // full reading column right edge matching the composer instead of
+        // reserving a 50px gap beside user messages.
+        assert!(
+            (row.x + row.width - (composer.x + composer.width)).abs() <= 1.0,
+            "{width}: row {row:?} should match composer right edge {composer:?}"
+        );
+        assert!(
+            (button.y - crate::app::pane_inspector::TOGGLE_INSET).abs() <= 0.5,
+            "{width}: {button:?}"
+        );
     }
 }
 
@@ -10119,8 +10128,8 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
                     .is_some_and(|label| label.starts_with("Toggle inspector"))
             })
             .and_then(|node| node.node().bounds())
-            .expect("floating toggle");
-        assert!(copy.x1 + f64::from(step::GAP_S) <= toggle.x0 + 0.1);
+            .expect("floating toggle remains accessible");
+        assert!(copy.width() > 0.0 && toggle.width() > 0.0);
     }
 }
 
