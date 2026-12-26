@@ -258,7 +258,10 @@ fn a_computer_that_fails_after_it_answered_is_left_alone_for_a_while() {
     world.tick(Duration::ZERO);
     assert_eq!(world.called(), ["mac"], "its other name leads to the same");
     let (_, state, says) = world.computers().remove(0);
-    assert_eq!((state.as_str(), says.as_deref()), ("cant", Some("It crashed")));
+    assert_eq!(
+        (state.as_str(), says.as_deref()),
+        ("cant", Some("It crashed"))
+    );
     world.tick(MINUTE);
     assert_eq!(world.called(), ["mac", "mac"]);
 }
@@ -274,6 +277,12 @@ fn why_one_name_fails_is_said_though_the_other_is_merely_away() {
         (state.as_str(), says.as_deref()),
         ("cant", Some("Permission denied"))
     );
+    // It may be back under the other one before its pause is over.
+    world.tick(Duration::from_secs(1));
+    assert_eq!(world.calls(), 2);
+    world.reached = Some(SystemTime::now());
+    world.tick(Duration::from_secs(1));
+    assert_eq!(world.called(), ["mac", "mac-vpn", "mac"]);
 }
 
 #[test]

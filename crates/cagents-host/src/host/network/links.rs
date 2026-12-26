@@ -61,6 +61,8 @@ struct Link {
     way: usize,
     /// What came of those names that didn't reach it, one after the other.
     missed: Vec<Standing>,
+    /// It wasn't there under one of them when all were last tried.
+    away: bool,
     /// How many conversations in a row led to nothing.
     tries: usize,
     /// How far the last one got.
@@ -252,6 +254,7 @@ impl Link {
             standing: None,
             way: 0,
             missed: Vec::new(),
+            away: false,
             tries: 0,
             got: (None, None),
             next: None,
@@ -289,6 +292,7 @@ impl Link {
             self.standing.take_if(|it| !stays(it));
         }
         self.aims = aims;
+        self.missed.clear();
         self.tries = 0;
         self.finished = false;
         if self.aims.is_empty() {
@@ -310,6 +314,7 @@ impl Link {
             Heard::Answer(answer) => {
                 talking.heard = Some(now);
                 self.missed.clear();
+                self.away = false;
                 if let Some(there) = &answer.status {
                     self.there = Some((there.clone(), now));
                 }
@@ -378,6 +383,7 @@ impl Link {
         }
         // One that says why tells more than one that is merely away.
         let missed = std::mem::take(&mut self.missed);
+        self.away = missed.iter().any(|it| it.state == computer::ASLEEP);
         self.standing = missed.into_iter().max_by_key(|it| it.says.is_some());
         self.again(now);
     }
@@ -399,6 +405,8 @@ impl Link {
     /// or, unless `done`, it can't yet.
     fn finish(&mut self, done: bool, now: Instant) {
         self.talking = None;
+        self.missed.clear();
+        self.away = false;
         self.finished = done;
         self.tries = 0;
         // This computer may still follow what it runs.
@@ -412,9 +420,8 @@ impl Link {
 
     /// Whether it wasn't there when it was last called.
     fn is_away(&self) -> bool {
-        self.standing
-            .as_ref()
-            .is_some_and(|it| it.state == computer::ASLEEP)
+        let asleep = |it: &Standing| it.state == computer::ASLEEP;
+        self.away || self.standing.as_ref().is_some_and(asleep)
     }
 }
 
