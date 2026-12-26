@@ -208,10 +208,30 @@ class MergePartsTests(unittest.TestCase):
 
 class ClassificationAndVersionTreeTests(unittest.TestCase):
     def test_network_vs_update_failure_classification(self):
-        self.assertEqual(canary.classify_update_failure("curl: (28) Connection timed out"), "not run")
-        self.assertEqual(canary.classify_update_failure("Could not resolve host: github.com"), "not run")
-        self.assertEqual(canary.classify_update_failure("release signature verification failed"), "failed")
-        self.assertEqual(canary.classify_update_failure("daemon exited with status 1"), "failed")
+        for transient in (
+            "curl: (28) Connection timed out",
+            "Could not resolve host: github.com",
+            "github.com is unreachable. Check your network connection.",
+            "github.com returned HTTP 503 while downloading the release.",
+            "checking for a new release timed out",
+            "downloading the release failed (exit status: 16)",
+            "The connection to objects.example broke off. Try again.",
+            "A secure connection to github.com could not be established.",
+            "The release server has no asset at https://x/y.",
+        ):
+            with self.subTest(transient=transient):
+                self.assertEqual(canary.classify_update_failure(transient), "not run")
+        for real_failure in (
+            "release signature verification failed",
+            "daemon exited with status 1",
+            "installer family settlement timed out",
+            "Daemon inventory verification timed out",
+            "the release signature is malformed",
+            "release metadata names unexpected files",
+            "downloading the release exceeds its size limit",
+        ):
+            with self.subTest(real_failure=real_failure):
+                self.assertEqual(canary.classify_update_failure(real_failure), "failed")
 
     def test_version_matches_both_legacy_and_hashed_trees(self):
         self.assertTrue(canary.version_matches_tree("/tmp/x/versions/0.2.19/bin/cagents-ui", "0.2.19"))

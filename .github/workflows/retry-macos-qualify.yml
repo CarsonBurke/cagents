@@ -48,8 +48,7 @@ jobs:
           jobs_json=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100")
           decision=$(jq -r '
             def is_mac:
-              (.name == "Qualify the Apple Silicon bundle")
-              or (.name == "Qualify the Apple Silicon bundle (fallback)")
+              (.name | startswith("Qualify the Apple Silicon bundle"))
               or (.name | startswith("Build Apple Silicon shard ("));
 
             (.jobs // []) as $jobs
@@ -59,7 +58,8 @@ jobs:
                 "skip:linux-not-success"
               elif ($mac | length) == 0 then
                 "skip:no-macos-jobs"
-              elif any($mac[]; (.name == "Qualify the Apple Silicon bundle" or .name == "Qualify the Apple Silicon bundle (fallback)") and .conclusion == "success") then
+              elif any($mac[]; (.name | startswith("Qualify the Apple Silicon bundle")) and .conclusion == "success"
+                       and any((.steps // [])[]; .name == "Keep the verified Apple Silicon assets" and .conclusion == "success")) then
                 "skip:macos-already-succeeded"
               elif any($jobs[]; .conclusion == "failure" or .conclusion == "timed_out") then
                 "skip:real-failure"
