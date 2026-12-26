@@ -478,10 +478,7 @@ impl Draft {
             // it never writes or stops to ask.
             return crate::design::caption(
                 match crate::automations::prompts::read_only_mode(provider) {
-                    Some(mode) => format!(
-                        "It runs in {}'s {mode} mode. It reads what other agents wrote, so it can't change files or ask for more.",
-                        provider.label()
-                    ),
+                    Some(_) => "It reads what other agents wrote, so it runs read-only: it can't change files or ask for more.".to_owned(),
                     None => format!(
                         "{} can't answer permission requests, because it has no mode that only reads.",
                         provider.label()

@@ -1097,11 +1097,12 @@ pub fn lasting_choice<'a>(
 /// The permission mode an agent of `provider` answers prompts in: one that
 /// never stops to ask, since nobody would answer it, and that reads rather
 /// than writes, since what it reads is untrusted. `None` for a provider that
-/// cannot answer: only Codex's read-only sandbox confines an agent to
-/// reading, whatever the person's own rules allow.
+/// cannot answer: only Codex's read-only sandbox and Claude Code's read-only
+/// launch confine an agent to reading, whatever the person's own rules allow.
 pub fn read_only_mode(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Codex => Some("never/read-only"),
+        Provider::Claude => Some(crate::agent::claude::READ_ONLY),
         _ => None,
     }
 }
@@ -1111,7 +1112,7 @@ pub fn read_only_mode(provider: Provider) -> Option<&'static str> {
 pub fn check_answerer(agent: &agent_execution::Spec) -> Result<(), String> {
     let Some(mode) = read_only_mode(agent.provider) else {
         return Err(format!(
-            "{} can't answer permission prompts: an agent that answers them reads untrusted conversation, so it runs read-only, and only Codex can",
+            "{} can't answer permission prompts: an agent that answers them reads untrusted conversation, so it runs read-only, which {0} can't",
             agent.provider.label()
         ));
     };

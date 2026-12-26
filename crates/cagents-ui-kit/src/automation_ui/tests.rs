@@ -8630,9 +8630,24 @@ fn permissions_are_chosen_from_those_the_agent_has() {
         .unwrap();
     state.update(Action::Permission(accept_edits));
     state.update(Action::Trigger(PERMISSION_PROMPT));
-    state.update(Action::Trigger(0));
+    // Claude Code can only read too, in a mode the editor shows rather than
+    // offers.
     let draft = state.draft.as_ref().unwrap();
-    assert_ne!(AUTOMATION_PROVIDERS[draft.provider], Provider::Claude);
+    assert_eq!(AUTOMATION_PROVIDERS[draft.provider], Provider::Claude);
+    assert_eq!(
+        saved(&state).as_deref(),
+        Some(crate::agent::claude::READ_ONLY)
+    );
+    state.update(Action::Trigger(0));
+    assert_eq!(saved(&state).as_deref(), Some("acceptEdits"));
+    // One that can't gives way to the first that can.
+    state.update(Action::Provider(
+        provider_index(Provider::Antigravity).unwrap(),
+    ));
+    state.update(Action::Trigger(PERMISSION_PROMPT));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(AUTOMATION_PROVIDERS[draft.provider], Provider::Claude);
+    state.update(Action::Trigger(0));
     assert_eq!(saved(&state), None);
 
     let (mut state, _) = editing(None, None);

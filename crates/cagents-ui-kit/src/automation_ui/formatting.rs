@@ -80,7 +80,7 @@ pub(super) fn launch_description<'a>(
                 "{}. {}",
                 permission_label(agent.provider, agent.permission_mode.as_deref()),
                 if definition.when.answers_prompts() {
-                    "It can read files and run commands that change nothing.".to_owned()
+                    "It can read files but change nothing.".to_owned()
                 } else {
                     permission_effect(
                         agent.provider,

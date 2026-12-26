@@ -17562,3 +17562,59 @@ fn a_message_to_a_pausing_chat_is_answered_before_the_next_daemon() {
     work.finish(false);
     releaser.join().unwrap();
 }
+
+/// Claude Code's read-only mode, in which an agent answers permission prompts,
+/// is the launch that confines it: whatever the recipe named before, the last
+/// mode is `dontAsk`, only the tools that read exist, and neither MCP servers
+/// nor a project's settings come with it.
+#[test]
+fn a_claude_agent_that_only_reads_is_launched_confined() {
+    use crate::agent::{
+        Provider,
+        claude::{READ_ONLY, READ_ONLY_OPTIONS, READ_ONLY_TOOLS},
+    };
+    use crate::agent_execution::{Spec, Surface, Target};
+    let spec = Spec {
+        provider: Provider::Claude,
+        account: None,
+        target: Target {
+            repository: "/work".into(),
+            directory: "/work".into(),
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: Some("haiku".into()),
+        permission_mode: Some(READ_ONLY.into()),
+        reasoning_effort: Some("low".into()),
+    };
+    let options = launch_options(&spec);
+    let mut expected = vec!["--model".to_owned(), "haiku".into()];
+    expected.extend(READ_ONLY_OPTIONS.map(str::to_owned));
+    expected.extend(["--effort".into(), "low".into()]);
+    assert_eq!(options, expected);
+    // A fresh recipe can already name the person's default mode.
+    let mut arguments = vec!["--permission-mode".to_owned(), "bypassPermissions".into()];
+    arguments.extend(options);
+    let option = |flag| crate::chat::fresh::claude_option(&arguments, flag);
+    assert_eq!(option("--permission-mode"), Some("dontAsk"));
+    assert_eq!(option("--setting-sources"), Some("user"));
+    let tools = arguments.iter().position(|argument| argument == "--tools");
+    assert_eq!(
+        tools.map(|at| arguments[at + 1].as_str()),
+        Some(READ_ONLY_TOOLS)
+    );
+    for switch in ["--strict-mcp-config", "--no-chrome"] {
+        assert!(
+            arguments.iter().any(|argument| argument == switch),
+            "{switch}"
+        );
+    }
+    // `dontAsk` alone is no such mode.
+    let mut asks = spec.clone();
+    asks.permission_mode = Some("dontAsk".into());
+    assert!(
+        !launch_options(&asks)
+            .iter()
+            .any(|argument| argument == "--tools")
+    );
+}

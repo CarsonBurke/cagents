@@ -2381,8 +2381,13 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
     // An ACP agent's terminal command line names its own modes, which the
     // spec names by what they mean.
     let acp = spec.provider.acp();
-    // Antigravity's bypass is a switch the launch places, not a mode value.
-    if let Some(mode) = spec
+    // Antigravity's bypass is a switch the launch places, not a mode value,
+    // and Claude Code's read-only mode is the options that confine it.
+    if spec.provider == Provider::Claude
+        && spec.permission_mode.as_deref() == Some(crate::agent::claude::READ_ONLY)
+    {
+        arguments.extend(crate::agent::claude::READ_ONLY_OPTIONS.map(str::to_owned));
+    } else if let Some(mode) = spec
         .permission_mode
         .as_ref()
         .filter(|_| !launches_by_switch(spec))

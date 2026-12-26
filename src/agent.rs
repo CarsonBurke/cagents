@@ -741,6 +741,8 @@ impl Provider {
             // Antigravity's bypass is a switch of its launch, which a spec
             // names by its meaning.
             || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
+            // Claude Code's read-only mode is options of its launch too.
+            || self == Self::Claude && mode == claude::READ_ONLY
         {
             return Ok(());
         }

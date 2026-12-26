@@ -73,6 +73,40 @@ pub(crate) fn without_report_plugin<'a>(
     (!paths.is_empty()).then(|| Cow::Owned(std::ffi::OsString::from_vec(paths.join(&b':'))))
 }
 
+/// The permission mode, as a launch spec names it, in which Claude Code can
+/// only read and never asks: the one an agent that reads what anyone could
+/// have written runs in. Claude Code has no such mode of its own, and its
+/// `dontAsk` still runs whatever the person's rules allow, so the launch
+/// spells it as [`READ_ONLY_OPTIONS`].
+pub const READ_ONLY: &str = "dontAsk/read-only";
+
+/// The built-in tools a [`READ_ONLY`] agent has. A tool that isn't there
+/// can't be allowed by any setting.
+pub const READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
+
+/// The options that launch Claude Code in [`READ_ONLY`]. Each closes a way
+/// the agent, or what it reads, could act:
+///
+/// - `dontAsk` refuses what nothing allows without asking, such as a read
+///   outside its folders, so nobody is asked for more;
+/// - only the tools that read exist, so no rule of the person's runs a
+///   command or writes a file;
+/// - no MCP server runs, the person's, a project's or a plugin's, nor
+///   Chrome's, whose tools could act just the same;
+/// - a project's own settings files are left out: Claude Code runs their
+///   hooks and helpers without trust, and any agent that writes in the
+///   project could have put them there.
+pub const READ_ONLY_OPTIONS: [&str; 8] = [
+    "--permission-mode",
+    "dontAsk",
+    "--tools",
+    READ_ONLY_TOOLS,
+    "--strict-mcp-config",
+    "--no-chrome",
+    "--setting-sources",
+    "user",
+];
+
 /// Whether `path` is the npm package's native executable, `bin/claude.exe` on
 /// every system. An update first renames the package's directory, so a Claude
 /// that is still running is in `.claude-code-` and up to eight characters.

@@ -635,13 +635,62 @@ fn create_inner(
 
 /// Launches Claude Code with cagents' scheduling tools in place of its own,
 /// served by the CLI paired with the daemon that serves the chat, and says
-/// whether it did: without that CLI, Claude Code schedules by itself.
+/// whether it did: without that CLI, Claude Code schedules by itself. A launch
+/// that leaves Claude Code without its own, as a read-only one does, gets none.
 fn schedule_tools(arguments: &mut Vec<String>) -> bool {
+    if !offers_own_schedule(arguments) {
+        return false;
+    }
     let Some(cli) = cagents::agent_execution::bundled::serving_cli() else {
         return false;
     };
     arguments.extend(schedule_tool_arguments(&cli));
     true
+}
+
+/// Whether `arguments` leave Claude Code any of its scheduling tools: those
+/// that name its built-in tools with `--tools` may list none of them. Every
+/// such list counts, so a tool any of them names counts as offered.
+fn offers_own_schedule(arguments: &[String]) -> bool {
+    use cagents::agent_execution::schedule::TOOLS;
+    use cagents::chat::fresh::{ArgumentArity, claude_arity};
+
+    let mut named = None::<Vec<&str>>;
+    let mut args = arguments.iter().peekable();
+    while let Some(argument) = args.next() {
+        let (flag, inline) = argument
+            .split_once('=')
+            .map_or((argument.as_str(), None), |(flag, value)| {
+                (flag, Some(value))
+            });
+        match claude_arity(flag) {
+            Some(ArgumentArity::Value) if inline.is_none() => {
+                args.next();
+            }
+            Some(ArgumentArity::Values) => {
+                let mut values: Vec<&str> = inline.into_iter().collect();
+                if inline.is_none() {
+                    while let Some(value) = args.next_if(|value| !value.starts_with('-')) {
+                        values.push(value);
+                    }
+                }
+                if flag == "--tools" {
+                    named.get_or_insert_default().extend(
+                        values
+                            .into_iter()
+                            .flat_map(|value| value.split([',', ' ']))
+                            .map(str::trim),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    named.is_none_or(|tools| {
+        tools
+            .iter()
+            .any(|tool| *tool == "default" || TOOLS.contains(tool))
+    })
 }
 
 /// The options that give Claude Code `cli`'s scheduling tools in place of
@@ -4666,5 +4715,92 @@ mod fresh_recipe_constructor_tests {
             assert!(saved.fresh_start().is_none(), "{arguments:?}");
             assert_eq!(saved, original);
         }
+    }
+}
+
+#[cfg(test)]
+mod read_only_launch_tests {
+    use super::*;
+    use cagents::agent::claude::{READ_ONLY_OPTIONS, READ_ONLY_TOOLS};
+
+    fn strings(arguments: &[&str]) -> Vec<String> {
+        arguments
+            .iter()
+            .map(|argument| (*argument).to_owned())
+            .collect()
+    }
+
+    /// A launch that names its built-in tools may leave out the scheduling
+    /// ones, which cagents then doesn't replace: a read-only agent gets no
+    /// tool that starts turns of its own.
+    #[test]
+    fn only_a_launch_with_its_own_schedule_gets_cagents_one() {
+        assert!(!offers_own_schedule(&strings(&READ_ONLY_OPTIONS)));
+        for leaves in [
+            &[][..],
+            &["--model", "--tools"],
+            &["--tools", "default"],
+            &["--tools", "Read,CronCreate"],
+            &["--tools=Read", "--tools", "Bash", "ScheduleWakeup"],
+        ] {
+            assert!(offers_own_schedule(&strings(leaves)), "{leaves:?}");
+        }
+        for leaves_out in [
+            &["--tools", ""][..],
+            &["--tools=Read,Grep"],
+            &["--tools", "Read", "Grep", "--permission-mode", "dontAsk"],
+        ] {
+            assert!(!offers_own_schedule(&strings(leaves_out)), "{leaves_out:?}");
+        }
+    }
+
+    /// The process a read-only recipe starts keeps every option that confines
+    /// it, after whatever the native transport adds.
+    #[test]
+    fn a_read_only_launch_keeps_what_confines_it() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let cwd = root.path().join("project");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let mut arguments = strings(&["--permission-mode", "bypassPermissions"]);
+        arguments.extend(strings(&READ_ONLY_OPTIONS));
+        let launch = Launch {
+            provider: Provider::Claude,
+            session_id: None,
+            recipe: crate::model::LaunchRecipe {
+                program: root.path().join("claude").to_string_lossy().into_owned(),
+                arguments,
+                working_directory: cwd,
+                environment: [("HOME".into(), home.to_string_lossy().into_owned())].into(),
+                unset_environment: Default::default(),
+            },
+            draft_model: None,
+        };
+        let (spec, _) = create_for_start(&launch).unwrap();
+        let arguments = &spec.arguments;
+        let option = |flag| cagents::chat::fresh::claude_option(arguments, flag);
+        assert_eq!(
+            option("--permission-mode"),
+            Some("dontAsk"),
+            "{arguments:?}"
+        );
+        assert_eq!(option("--setting-sources"), Some("user"), "{arguments:?}");
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["--tools", READ_ONLY_TOOLS]),
+            "{arguments:?}"
+        );
+        for switch in ["--strict-mcp-config", "--no-chrome"] {
+            assert!(
+                arguments.iter().any(|argument| argument == switch),
+                "{arguments:?}"
+            );
+        }
+        assert!(
+            !arguments.iter().any(|argument| argument == "--mcp-config"),
+            "{arguments:?}"
+        );
     }
 }
