@@ -72,7 +72,7 @@ pub(in crate::host) fn end_codex(
     if seen.may_lose_denied_paths() {
         return Err(error(PROFILE));
     }
-    remember(host, terminal, &handle, &seen.hint)?;
+    remember(host, terminal, &handle, &seen)?;
     stop_source(&handle, &mut frozen).map_err(|failure| {
         tracing::warn!(%terminal, error = %failure.message, "Codex didn't end for chat");
         retryable_unavailable(
@@ -88,6 +88,7 @@ struct Conversation {
     process: AgentProcess,
     launch: chat::Launch,
     hint: String,
+    execution: BTreeMap<String, String>,
 }
 
 impl Conversation {
@@ -181,6 +182,7 @@ impl Conversation {
                 draft_model: None,
             },
             hint,
+            execution,
         })
     }
 
@@ -254,26 +256,37 @@ fn own_setup(arguments: &[String]) -> Option<String> {
 }
 
 /// Keeps the conversation with the terminal, so that it is still at hand if
-/// the window never hears the answer.
+/// the window never hears the answer, and remembers the verified process
+/// environment so the chat that takes it over keeps that account.
 fn remember(
     host: &SharedHost,
     terminal: TerminalId,
     handle: &TerminalHandle,
-    hint: &str,
+    seen: &Conversation,
 ) -> Result<(), ProtocolError> {
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = state
         .terminals
         .get_mut(&terminal)
         .ok_or_else(|| error("This terminal no longer exists"))?;
-    if record.set_resume_hint(Some(hint)) {
+    if record.set_resume_hint(Some(&seen.hint)) {
         state
             .presentation
-            .set_resume_hint(terminal, handle, Some(hint.to_owned()));
+            .set_resume_hint(terminal, handle, Some(seen.hint.clone()));
         if let Some(updates) = host.services().terminal_metadata() {
             updates.offer(terminal);
         }
         state.inventory_generation += 1;
+    }
+    if let Some(session_id) = seen.launch.session_id.as_deref() {
+        state.record_terminal_conversation_origin(
+            seen.launch.provider,
+            session_id,
+            &seen.launch.recipe,
+            super::super::state::TerminalConversationOrigin::Exact(
+                crate::terminal_ipc::ChatExecutionEnvironment(seen.execution.clone()),
+            ),
+        );
     }
     Ok(())
 }
