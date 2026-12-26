@@ -419,6 +419,7 @@ impl Server {
         let turn_generation = state.turn_generation;
         let scheduled_turn = state.scheduled_turn;
         let turn_outcome = state.turn_outcome;
+        let finished_at = state.finished_at;
         let parent_turn = super::super::super::active_parent_turn(&state).is_some();
         let ended_turn = state.ended_turn;
         let exited = state.exited;
@@ -541,7 +542,7 @@ impl Server {
             takes_courier_steers,
             compact: Some(compact),
             failure,
-            finished_at: self.actor.finished_at(),
+            finished_at,
             confirmed_session,
             background_subagents,
             interrupt_subagents,
