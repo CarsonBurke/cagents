@@ -2526,6 +2526,52 @@ fn a_wait_appended_after_active_metadata_was_sampled_is_still_open() {
     );
 }
 #[test]
+fn resident_samples_finished_at_failure_and_subagents_coherently_with_busy_state() {
+    let fixture = resident_fixture();
+    {
+        let mut state = fixture.server.actor.0.state.lock().unwrap();
+        state.ready = true;
+        state.busy = false;
+        state.turn_generation = 2;
+        state.finished_at = Some(1_700_000_000_500);
+        state.error = Some("usage limit reached".into());
+        state.capabilities.interrupt_stops_background = true;
+        state.subagents.push(crate::chat::Subagent {
+            id: "bg-1".into(),
+            kind: "Explore".into(),
+            description: "Running task".into(),
+            status: crate::chat::ToolStatus::Running,
+            background: true,
+            model: None,
+            waiting: false,
+            detail: String::new(),
+            items: Vec::new(),
+        });
+    }
+    let sampled = fixture
+        .server
+        .resident_after_copy(|| {
+            // Simulate a subsequent turn starting after `resident_inner` drops
+            // `state.lock()`: `finished_at`, `error`, and `subagents` all move
+            // on, but the sampled `Resident` must stay coherent with the
+            // idle/finished state it already copied.
+            let mut state = fixture.server.actor.0.state.lock().unwrap();
+            state.busy = true;
+            state.turn_generation = 3;
+            state.finished_at = None;
+            state.error = None;
+            state.subagents.clear();
+        })
+        .unwrap();
+    assert!(!sampled.busy);
+    assert_eq!(sampled.close.turn_generation, 2);
+    assert_eq!(sampled.finished_at, Some(1_700_000_000_500));
+    assert_eq!(sampled.failure.as_deref(), Some("usage limit reached"));
+    assert_eq!(sampled.background_subagents, vec!["bg-1".to_string()]);
+    assert_eq!(sampled.interrupt_subagents, vec!["bg-1".to_string()]);
+}
+
+#[test]
 fn concurrent_ready_publication_cannot_be_hidden_by_a_new_revision_on_old_metadata() {
     let mut fixture = resident_fixture();
     fixture.server.actor.0.state.lock().unwrap().ready = false;

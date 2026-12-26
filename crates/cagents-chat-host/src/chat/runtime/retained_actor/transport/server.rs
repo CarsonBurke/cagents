@@ -420,6 +420,19 @@ impl Server {
         let scheduled_turn = state.scheduled_turn;
         let turn_outcome = state.turn_outcome;
         let finished_at = state.finished_at;
+        let state_error = state.error.clone();
+        let background_subagents: Vec<String> = state
+            .subagents
+            .iter()
+            .filter(|agent| agent.background && agent.is_live())
+            .map(|agent| agent.id.clone())
+            .collect();
+        let interrupt_subagents: Vec<String> = state
+            .subagents
+            .iter()
+            .filter(|agent| agent.stopped_by_interrupt(&state.capabilities))
+            .map(|agent| agent.id.clone())
+            .collect();
         let parent_turn = super::super::super::active_parent_turn(&state).is_some();
         let ended_turn = state.ended_turn;
         let exited = state.exited;
@@ -482,10 +495,15 @@ impl Server {
         let owns_work = close.owns_work;
         let completed = close.completed;
         let provider_process = self.actor.provider_process();
-        let actor_failure = self.actor.failure();
+        let actor_failure = self
+            .actor
+            .0
+            .failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .or(state_error);
         let confirmed_session = self.actor.confirmed_session_id();
-        let background_subagents = self.actor.background_subagents();
-        let interrupt_subagents = self.actor.interrupt_subagents();
         let account_reports = self
             .account_reports
             .lock()

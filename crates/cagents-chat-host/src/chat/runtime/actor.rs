@@ -3054,7 +3054,14 @@ impl Actor {
         }
         if let Some(detail) = step.released_reservation {
             self.apply(Event::Waiting(false));
-            deferred_idle = Some(detail);
+            let mut idle = Event::Status {
+                busy: false,
+                detail,
+            };
+            self.place_in_turn(&mut idle, &[]);
+            if let Event::Status { detail, .. } = idle {
+                deferred_idle = Some(detail);
+            }
         }
         if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
             (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
