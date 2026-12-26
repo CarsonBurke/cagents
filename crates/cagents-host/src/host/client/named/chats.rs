@@ -413,65 +413,24 @@ pub(super) fn hosted(
 }
 
 /// The conversation `chat` and its provider, unless that ended for good.
-/// If `chat` was retired after its conversation resumed under a successor,
-/// follow that live successor so a linked device still naming `chat` moves on.
-pub(in crate::host) fn hosted_session(
+fn hosted_session(
     host: &SharedHost,
     chat: TerminalId,
 ) -> Result<(crate::chat::Session, crate::chat::runtime::Handle), ProtocolError> {
     use crate::host::chat::Availability;
-    {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(found) = state
-            .chats
-            .get(&chat)
-            .filter(|_| state.chat_availability(chat) != Availability::Exited)
-            .map(|record| (record.current_session(), record.handle()))
-        {
-            return Ok(found);
-        }
-    }
-    if let Some(registry) = host.services().execution_registry() {
-        let successors: Vec<TerminalId> = {
-            let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-            let lineage = store
-                .session_lineage(chat)
-                .ok()
-                .flatten()
-                .unwrap_or(crate::agent_execution::Lineage(chat));
-            store
-                .lineage_succession(lineage)
-                .ok()
-                .into_iter()
-                .flatten()
-                .filter(|&successor| {
-                    successor != chat
-                        && store
-                            .session_predecessors(successor)
-                            .ok()
-                            .is_some_and(|predecessors| predecessors.contains(&chat))
-                })
-                .collect()
-        };
-        if !successors.is_empty() {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            for successor in successors {
-                if let Some(found) = state
-                    .chats
-                    .get(&successor)
-                    .filter(|_| state.chat_availability(successor) != Availability::Exited)
-                    .map(|record| (record.current_session(), record.handle()))
-                {
-                    return Ok(found);
-                }
-            }
-        }
-    }
-    Err(ProtocolError::new(
-        ProtocolErrorCode::TerminalNotFound,
-        "The chat has ended",
-        false,
-    ))
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    state
+        .chats
+        .get(&chat)
+        .filter(|_| state.chat_availability(chat) != Availability::Exited)
+        .map(|record| (record.current_session(), record.handle()))
+        .ok_or_else(|| {
+            ProtocolError::new(
+                ProtocolErrorCode::TerminalNotFound,
+                "The chat has ended",
+                false,
+            )
+        })
 }
 
 /// Resumes `chat` where the daemon let its provider go while it was idle, as
@@ -485,7 +444,6 @@ fn resume_hosted(
     use crate::host::chat::Availability;
     let refused = |reason: String| ProtocolError::new(ProtocolErrorCode::NotAdmitted, reason, true);
     let (source, parked) = hosted_session(host, chat)?;
-    let chat = source.id;
     // Admitted as a window resuming its own pane.
     let admission = ClientRequest::ChatResumeDirect {
         source,

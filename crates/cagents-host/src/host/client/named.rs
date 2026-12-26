@@ -31,9 +31,6 @@ use crate::terminal_ipc::named::{
     WorktreeCreation,
 };
 
-#[cfg(test)]
-pub(in crate::host) use chats::hosted_session as hosted_chat_session;
-
 mod accounts;
 mod agents;
 mod automations;

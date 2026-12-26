@@ -976,6 +976,29 @@ mod tests {
             },
             "the persisted ordinary pane's provider did not park",
         );
+        // Linked devices watching the parked chat or session list must be
+        // notified when reopening retires the old half, and the saved pane
+        // must move to the successor so other windows follow it.
+        let conversation_watcher = host.lock().unwrap().register_client(19);
+        let sessions_watcher = host.lock().unwrap().register_client(20);
+        let conversation_topic = crate::terminal_ipc::MobileWatch::Conversation(source.id);
+        let sessions_topic = crate::terminal_ipc::MobileWatch::Sessions;
+        crate::host::chat::process(
+            &host,
+            19,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(19, conversation_topic)
+            .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(20, sessions_topic)
+            .unwrap();
         let (successor, replacement) = agent_execution::reopen_parked(&host, source.id, &handle)
             .unwrap()
             .expect("queued work must be able to reopen the ordinary pane");
@@ -983,17 +1006,40 @@ mod tests {
             !host.lock().unwrap().chats.contains_key(&source.id),
             "reopening an ordinary parked pane must retire its superseded parked predecessor"
         );
-        // A linked device still naming the retired half follows the live successor.
-        let (followed, _) = crate::host::client::hosted_chat_session(&host, source.id).unwrap();
-        assert_eq!(followed.id, successor);
+        conversation_watcher.close_after_drain();
+        sessions_watcher.close_after_drain();
+        assert!(
+            std::iter::from_fn(|| conversation_watcher.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic } if topic == conversation_topic
+            )),
+            "retiring the superseded parked half must wake linked devices watching it"
+        );
+        assert!(
+            std::iter::from_fn(|| sessions_watcher.pop()).any(|frame| matches!(
+                frame.into_message(),
+                ServerMessage::MobileChanged { topic } if topic == sessions_topic
+            )),
+            "retiring the superseded parked half must refresh linked-device session lists"
+        );
         assert_eq!(replacement.confirmed_session_id(), source.launch.session_id);
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .chat_pane_descriptor(source.id)
+                .unwrap()
+                .is_none(),
+            "the saved pane must no longer point at the retired half"
+        );
         assert!(
             registry
                 .lock()
                 .unwrap()
                 .chat_pane_descriptor(successor)
                 .unwrap()
-                .is_some()
+                .is_some(),
+            "the saved pane must point at the live successor so other windows follow it"
         );
         let reopened = host.lock().unwrap().chats[&successor].current_session();
         call(ClientRequest::ChatAttach { session: reopened }).unwrap();
