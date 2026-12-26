@@ -162,6 +162,11 @@ enum Request {
         archive_reference: bool,
         #[serde(default)]
         history_version: u32,
+        /// Older macOS daemons send `history_version == 2` without popping a
+        /// history descriptor on Darwin. Only send or advertise Darwin crash
+        /// history when the caller opts in.
+        #[serde(default)]
+        macos_history: bool,
     },
     Attach {
         protocol: u32,
@@ -171,6 +176,8 @@ enum Request {
         protect_replay: bool,
         #[serde(default)]
         history_version: u32,
+        #[serde(default)]
+        macos_history: bool,
         #[serde(default)]
         conversation_reports: bool,
     },
@@ -938,6 +945,7 @@ fn attach_with_replay_protection(
         recovery,
         protect_replay: protect_replay && evidence.is_some(),
         history_version,
+        macos_history: cfg!(target_os = "macos") && history_version == HISTORY_VERSION,
         conversation_reports: true,
     };
     crate::descriptor_frame::send_json_with_fds_until(
@@ -1179,9 +1187,10 @@ fn watched(
 }
 
 fn offered_history(descriptors: &mut Vec<OwnedFd>) -> io::Result<Option<Arc<History>>> {
-    // The optional report socket has already been removed. Linux history
-    // follows the PTY master, root pin and launch directory.
-    if cfg!(target_os = "linux") && descriptors.len() == 4 {
+    // The optional report socket has already been removed. Crash history
+    // follows the PTY master, any Linux root pidfd, and the launch directory.
+    let expected = 1 + usize::from(cfg!(target_os = "linux")) + 1 + 1;
+    if cfg!(any(target_os = "linux", target_os = "macos")) && descriptors.len() == expected {
         let fd = descriptors.pop().expect("counted history descriptor");
         return History::open(fd).map(Arc::new).map(Some);
     }
@@ -3352,13 +3361,17 @@ fn hand_over_with(
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .map_err(io::Error::other)?;
-    let (proposed, protective, history_version, accepts_reports) = match Some(request) {
+    let accepts_history_for = |history_version: u32, macos_history: bool| {
+        history_version == HISTORY_VERSION && (!cfg!(target_os = "macos") || macos_history)
+    };
+    let (proposed, protective, accepts_history, accepts_reports) = match Some(request) {
         Some((
             Request::Inspect {
                 proof,
                 omit_history,
                 archive_reference,
                 history_version,
+                macos_history,
             },
             _,
         )) => {
@@ -3400,7 +3413,8 @@ fn hand_over_with(
                     record: record.clone(),
                     recovery: Box::new(recovery),
                     screen_lost: replay.screen_lost
-                        && !(history_version == HISTORY_VERSION && replay.has_history(history)),
+                        && !(accepts_history_for(history_version, macos_history)
+                            && replay.has_history(history)),
                     protects_replay: true,
                     archives_history: true,
                 },
@@ -3419,13 +3433,14 @@ fn hand_over_with(
                 recovery: proposed,
                 protect_replay,
                 history_version,
+                macos_history,
                 conversation_reports,
             },
             _,
         )) if protocol >= PROTOCOL => (
             proposed,
             record.is_some() && protect_replay,
-            history_version,
+            accepts_history_for(history_version, macos_history),
             conversation_reports,
         ),
         _ => return Err(io::ErrorKind::InvalidData.into()),
@@ -3469,7 +3484,7 @@ fn hand_over_with(
     // effects or transcript. Keep previously acknowledged output in that
     // same presentation payload; only output observed since then is fresh.
     let (presented, fresh) = replay.output.split_at(replay.acknowledged_prefix);
-    let replay_history = history_version == HISTORY_VERSION && replay.has_history(history);
+    let replay_history = accepts_history && replay.has_history(history);
     let screen = if presented.is_empty() {
         replay.screen.clone()
     } else {
@@ -3504,7 +3519,7 @@ fn hand_over_with(
     let mut rights = vec![master];
     rights.extend(RootPin::rights(root));
     rights.push(launch_directory.1.as_fd());
-    if history_version == HISTORY_VERSION {
+    if accepts_history {
         rights.extend(history.map(History::fd));
     }
     rights.extend(report_offer.map(|(_, socket)| socket));
@@ -3518,9 +3533,7 @@ fn hand_over_with(
         crate::descriptor_frame::FrameByteOrder::LittleEndian,
     )
     .map_err(io::Error::other)?;
-    if history_version != HISTORY_VERSION
-        && let Some(history) = history
-    {
+    if !accepts_history && let Some(history) = history {
         // A rollback daemon reads directly but does not publish read offsets.
         history.invalidate();
     }
@@ -3533,7 +3546,7 @@ fn hand_over_with(
     }
     Ok(Some(Handover {
         protective,
-        uses_history: history_version == HISTORY_VERSION && history.is_some(),
+        uses_history: accepts_history && history.is_some(),
     }))
 }
 
@@ -3728,6 +3741,7 @@ fn inspect_replay_until(
             omit_history,
             archive_reference: true,
             history_version: HISTORY_VERSION,
+            macos_history: cfg!(target_os = "macos"),
         },
         &[],
         deadline,

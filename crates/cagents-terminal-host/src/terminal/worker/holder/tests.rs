@@ -165,6 +165,7 @@ fn an_adopter_that_stops_reading_cannot_hold_the_output_loop_forever() {
             recovery: None,
             protect_replay: false,
             history_version: 0,
+            macos_history: false,
             conversation_reports: false,
         },
         &[],
@@ -1367,7 +1368,10 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
         "a reused PID is not the recorded holder"
     );
     let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
-    assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
+    assert_eq!(
+        screen_lost,
+        !cfg!(any(target_os = "linux", target_os = "macos"))
+    );
     assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
     assert_eq!(recovery.launched_ceiling, launched_in("plan"));
     // A daemon of a version without it takes the terminal over.
@@ -1407,7 +1411,10 @@ fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_r
     let adopted = adopt_recoverable(&socket, exits, Some(recovery.clone())).unwrap();
     assert_eq!(adopted.held.child.pid(), record.root.pid);
     assert!(adopted.held.conversation_reports.is_some());
-    assert_eq!(adopted.replay_history, cfg!(target_os = "linux"));
+    assert_eq!(
+        adopted.replay_history,
+        cfg!(any(target_os = "linux", target_os = "macos"))
+    );
     if let Some(history) = &adopted.held.history {
         // The direct PTY reads below stand in for an unrecorded reader.
         history.invalidate();
@@ -2278,6 +2285,7 @@ fn protective_replay_clears_sticky_flag_keeps_d2_budget_and_clears_on_second_com
             recovery: None,
             protect_replay: false,
             history_version: 0,
+            macos_history: false,
             conversation_reports: false,
         },
         &[],
@@ -2368,7 +2376,7 @@ fn protective_replay_clears_sticky_flag_keeps_d2_budget_and_clears_on_second_com
     assert!(replay.is_none());
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn history_fallback_replay_keeps_pending_until_live_writes_advance_history() {
     let history = History::create(size()).unwrap();
@@ -2654,4 +2662,66 @@ fn closing_a_codex_terminal_does_not_wait_for_the_background_process_scan() {
 
     drop(held);
     drop(writer);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn attach_without_macos_history_flag_omits_history_fd_and_invalidates() {
+    let history = History::create(size()).unwrap();
+    assert!(history.available().is_some());
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(
+        &successor,
+        &Request::Attach {
+            protocol: PROTOCOL,
+            recovery: None,
+            protect_replay: false,
+            history_version: HISTORY_VERSION,
+            macos_history: false,
+            conversation_reports: false,
+        },
+        &[],
+    )
+    .unwrap();
+    let directory = pin_launch_directory(&command("true")).unwrap();
+    let master = tempfile::tempfile().unwrap();
+    let root = PinnedProcess::open(std::process::id()).unwrap();
+    let handover = hand_over_with(
+        &holder,
+        master.as_raw_fd(),
+        std::process::id() as i32,
+        &root,
+        &Replay {
+            screen_lost: true,
+            ..Replay::default()
+        },
+        None,
+        &mut None,
+        &directory,
+        false,
+        Some(&history),
+        None,
+        || (None, Vec::new()),
+    )
+    .unwrap()
+    .expect("handover succeeded");
+    assert!(!handover.uses_history);
+    assert!(
+        history.available().is_none(),
+        "rollback daemon without macos_history must invalidate shared history"
+    );
+    let (reply, rights) = receive::<Report>(&successor).unwrap().unwrap();
+    assert!(matches!(
+        reply,
+        Report::Attached {
+            screen_lost: true,
+            replay_history: false,
+            ..
+        }
+    ));
+    assert_eq!(
+        rights.len(),
+        2,
+        "rollback macOS daemon expects only master and launch directory descriptors"
+    );
 }

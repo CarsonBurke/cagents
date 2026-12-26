@@ -589,3 +589,15 @@ fn adoption_checkpoint_prevents_ring_overflow_on_valid_history_double_crash() {
         rows(&recovered)
     );
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn open_rejects_regular_file_of_mapping_size() {
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(expected_file_len().unwrap()).unwrap();
+    let error = match History::open(OwnedFd::from(file)) {
+        Ok(_) => panic!("regular vnode descriptor must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+}
