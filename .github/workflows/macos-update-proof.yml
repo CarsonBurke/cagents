@@ -22,7 +22,7 @@ on:
           - local
           - dev
       from_tag:
-        description: "Starting release tag to install and update from"
+        description: "Starting release tag to install and update from, or HEAD to start from the tested revision"
         default: "v0.2.19"
         type: string
 
@@ -91,6 +91,7 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build and package starting release
+        if: ${{ inputs.from_tag != '' && inputs.from_tag != 'HEAD' }}
         timeout-minutes: 60
         env:
           FROM_TAG: ${{ inputs.from_tag }}
@@ -109,6 +110,7 @@ jobs:
       - name: Build, package, and sign tested revision feed
         timeout-minutes: 60
         env:
+          FROM_TAG: ${{ inputs.from_tag }}
           CAGENTS_CARGO_PROFILE: ${{ inputs.cargo_profile }}
         run: |
           commit=$(git rev-parse HEAD)
@@ -123,21 +125,26 @@ jobs:
             scripts/package-macos --no-smoke --output "$RUNNER_TEMP/pkg-main"
           )
           rm -rf "$main_src"
-          python3 scripts/release-files make \
-            --source-commit "$commit" \
-            --protocol "$protocol" \
-            --output "$RUNNER_TEMP/pkg-main" \
-            "$RUNNER_TEMP/pkg-main/cagents-${version}-aarch64-apple-darwin.tar.gz"
-          python3 scripts/release-metadata write \
-            --dir "$RUNNER_TEMP/pkg-main" \
-            --version "$version" \
-            --source-commit "$commit" \
-            --protocol "$protocol"
-          ssh-keygen -Y sign -f "$REHEARSAL_SIGNING_KEY" -n cagents-release \
-            "$RUNNER_TEMP/pkg-main/release-metadata.json"
-          python3 scripts/release-metadata feed \
-            --dir "$RUNNER_TEMP/pkg-main" \
-            --feed "$RUNNER_TEMP/feed-main"
+          case "$FROM_TAG" in
+            ''|[Hh][Ee][Aa][Dd]) ;;
+            *)
+              python3 scripts/release-files make \
+                --source-commit "$commit" \
+                --protocol "$protocol" \
+                --output "$RUNNER_TEMP/pkg-main" \
+                "$RUNNER_TEMP/pkg-main/cagents-${version}-aarch64-apple-darwin.tar.gz"
+              python3 scripts/release-metadata write \
+                --dir "$RUNNER_TEMP/pkg-main" \
+                --version "$version" \
+                --source-commit "$commit" \
+                --protocol "$protocol"
+              ssh-keygen -Y sign -f "$REHEARSAL_SIGNING_KEY" -n cagents-release \
+                "$RUNNER_TEMP/pkg-main/release-metadata.json"
+              python3 scripts/release-metadata feed \
+                --dir "$RUNNER_TEMP/pkg-main" \
+                --feed "$RUNNER_TEMP/feed-main"
+              ;;
+          esac
 
       - name: Build, package, and sign made-up next version feed
         timeout-minutes: 35
@@ -217,19 +224,35 @@ jobs:
             --feed "$RUNNER_TEMP/feed-next"
           rm -rf "$next_src"
 
-      - name: Run continuous macOS update proof (old -> main -> next -> main)
+      - name: Run continuous macOS update proof
         timeout-minutes: 40
+        env:
+          FROM_TAG: ${{ inputs.from_tag }}
         run: |
           set -o pipefail
-          python3 scripts/prove-update \
-            --install "$RUNNER_TEMP/pkg-old" \
-            --feed "$RUNNER_TEMP/feed-main" \
-            --then-feed "$RUNNER_TEMP/feed-next" \
-            --back \
-            --keep \
-            --profile "${{ inputs.profile }}" \
-            --report "$RUNNER_TEMP/proof/report.json" \
-            2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
+          case "$FROM_TAG" in
+            ''|[Hh][Ee][Aa][Dd])
+              python3 scripts/prove-update \
+                --install "$RUNNER_TEMP/pkg-main" \
+                --feed "$RUNNER_TEMP/feed-next" \
+                --back \
+                --keep \
+                --profile "${{ inputs.profile }}" \
+                --report "$RUNNER_TEMP/proof/report.json" \
+                2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
+              ;;
+            *)
+              python3 scripts/prove-update \
+                --install "$RUNNER_TEMP/pkg-old" \
+                --feed "$RUNNER_TEMP/feed-main" \
+                --then-feed "$RUNNER_TEMP/feed-next" \
+                --back \
+                --keep \
+                --profile "${{ inputs.profile }}" \
+                --report "$RUNNER_TEMP/proof/report.json" \
+                2>&1 | tee "$RUNNER_TEMP/proof/prove-update.log"
+              ;;
+          esac
 
       - name: Collect rehearsal logs and summarize report
         if: always()
