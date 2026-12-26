@@ -1815,6 +1815,13 @@ fn initialize_serving_host(
         }
     };
     steps::done("unfinished chats");
+    // Before any chat is restored, as one may have more to flush.
+    match chat::transcript_flush::start() {
+        Ok(handle) => host.services().set_transcript_flush(Some(handle)),
+        Err(error) => {
+            tracing::warn!(%error, "what agents write is left to the kernel to write out");
+        }
+    }
     if let Err(error) = crate::terminal::sweep_stale_report_sockets(&paths.directory) {
         tracing::warn!(%error, "stale terminal report sockets could not be swept");
     }
