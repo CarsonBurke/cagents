@@ -878,8 +878,8 @@ impl Continuations {
                 with_registry(host, |registry| registry.limit_waits())?,
             ))
         });
-        let (mut held, waits) = match saved {
-            Ok(saved) => saved,
+        let (mut held, unattached, waits) = match saved {
+            Ok(((held, unattached), waits)) => (held, unattached, waits),
             Err(error) => {
                 tracing::warn!(%error, "cannot read what a usage limit stopped");
                 return Some(after(now, RETRY));
@@ -889,15 +889,17 @@ impl Continuations {
         if self.moving() {
             return None;
         }
-        let mut due = self.settle_held(host, &mut held, &waits, limits, now);
+        let mut due = self.settle_held(host, &mut held, &unattached, &waits, limits, now);
         if let Some(at) = modes {
             due = sooner(due, at);
         }
         for (chat, stop) in open {
-            if held
-                .get(&chat)
-                .is_some_and(|held| held.is_automation() || held.waits_for_newer)
-            {
+            if held.get(&chat).is_some_and(|held| {
+                held.is_automation()
+                    || held.waits_for_newer
+                    || held.cause != Cause::Usage
+                    || held.no_allowance
+            }) {
                 // Followed by what stopped the run, or by a later version.
                 self.settle(chat, stop.turn, Next::Settled);
                 continue;
@@ -953,11 +955,20 @@ impl Continuations {
         &self,
         host: &SharedHost,
         held: &mut BTreeMap<TerminalId, HeldRun>,
+        unattached: &[HeldRun],
         waits: &[LimitWait],
         limits: &BTreeMap<TerminalId, UsageLimit>,
         now: u64,
     ) -> Option<u64> {
         let mut due: Option<u64> = None;
+        for held in unattached {
+            if held.waits_for_newer {
+                continue;
+            }
+            if held.cause == Cause::Start {
+                settle_held_start(host, held, now, &mut due);
+            }
+        }
         held.retain(|chat, held| {
             if held.may_go_on
                 && let Some(mut ended) = held.ended_turn
@@ -1001,6 +1012,18 @@ impl Continuations {
                 }
                 return true;
             }
+            if held.cause == Cause::Start {
+                return settle_held_start(host, held, now, &mut due);
+            }
+            if held.cause == Cause::SignIn {
+                return self.settle_held_sign_in(host, *chat, held, now, &mut due);
+            }
+            if held.cause == Cause::Usage
+                && (held.no_allowance
+                    || !matches!(held.agent.spec.provider, Provider::Claude | Provider::Codex))
+            {
+                return self.settle_held_other_usage(host, *chat, held, limits, now, &mut due);
+            }
             let settled = self
                 .state()
                 .stops
@@ -1023,7 +1046,7 @@ impl Continuations {
             // reopened its conversation, which may have other settings now.
             let until = after(held.stopped_ms, RECENT);
             let next = match (settled, handle) {
-                _ if !held.may_go_on || now > until || held.session != *chat => None,
+                _ if !held.may_go_on || now > until || held.session != Some(*chat) => None,
                 // Followed, and looked at below.
                 (Some(false), Some(_)) => Some(u64::MAX),
                 (None, Some(handle)) => {
@@ -1067,6 +1090,251 @@ impl Continuations {
             true
         });
         due
+    }
+
+    /// Decides a non-automation held `Cause::SignIn` run across all providers.
+    /// Keeps the run held while signed out instead of timing out after
+    /// `RECENT`, and resumes once `Event::LoginRecovered` clears the chat
+    /// failure (past `RETRY` so a pre-failure `finished_at` never spuriously
+    /// releases a freshly held run) or the managed account signs in again.
+    /// Returns `true` while it remains held.
+    fn settle_held_sign_in(
+        &self,
+        host: &SharedHost,
+        chat: TerminalId,
+        held: &HeldRun,
+        now: u64,
+        due: &mut Option<u64>,
+    ) -> bool {
+        if !held.may_go_on {
+            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
+                self.leave(host, chat, turn);
+            }
+            if !give_up(host, held.run, None) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        let provider = held.agent.spec.provider;
+        let handle = host
+            .chat_presentation()
+            .handle(chat)
+            .filter(|handle| !handle.is_completed());
+        if handle.is_some() && held.session != Some(chat) {
+            // Reopened in another process, which may carry different settings.
+            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
+                self.leave(host, chat, turn);
+            }
+            if !give_up(host, held.run, None) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        let sure = after(held.stopped_ms, RETRY);
+        let account_recovered = matches!(
+            provider,
+            Provider::Claude | Provider::Codex | Provider::Antigravity
+        ) && matches!(
+            &held.agent.session,
+            Some(HostedSession::Chat(session))
+                if account_signed_in_since(host, session, held.stopped_ms)
+        );
+        let live_recovered = match &handle {
+            Some(handle) if handle.failure().is_none() => {
+                if now < sure && !account_recovered {
+                    *due = sooner(*due, sure);
+                    return true;
+                }
+                now >= sure && handle.finished_at().is_some()
+            }
+            _ => false,
+        };
+        if !live_recovered && !account_recovered {
+            if matches!(
+                provider,
+                Provider::Claude | Provider::Codex | Provider::Antigravity
+            ) {
+                *due = sooner(*due, after(now, RECHECK));
+            }
+            return true;
+        }
+        if let Some(handle) = handle {
+            if let Some(at) = self.run_gives_way(host, chat, held.stopped_ms, now) {
+                *due = sooner(*due, at);
+                return true;
+            }
+            if !handle.takes_courier() {
+                return true;
+            }
+            if !go_on(host, held.run, chat, chat::CONTINUE_SIGNED_IN) {
+                *due = sooner(*due, after(now, RETRY));
+                return true;
+            }
+            return false;
+        }
+        if !release_held(host, held.run, chat::CONTINUE_SIGNED_IN) {
+            *due = sooner(*due, after(now, RETRY));
+            return true;
+        }
+        false
+    }
+
+    /// Decides a non-automation held `Cause::Usage` run for providers without
+    /// multi-account auto-migration (`Antigravity`, `Muse`, `Omp`), or for any
+    /// login with `FailureKind::NoAllowance`. Stays held while limited or
+    /// lacking allowance, and resumes once the reset passes, account readings
+    /// show recovery, or the failure clears. Returns `true` while it remains
+    /// held.
+    fn settle_held_other_usage(
+        &self,
+        host: &SharedHost,
+        chat: TerminalId,
+        held: &HeldRun,
+        limits: &BTreeMap<TerminalId, UsageLimit>,
+        now: u64,
+        due: &mut Option<u64>,
+    ) -> bool {
+        if !held.may_go_on {
+            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
+                self.leave(host, chat, turn);
+            }
+            if !give_up(host, held.run, None) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        let provider = held.agent.spec.provider;
+        let handle = host
+            .chat_presentation()
+            .handle(chat)
+            .filter(|handle| !handle.is_completed());
+        if handle.is_some() && held.session != Some(chat) {
+            // Reopened in another process, which may carry different settings.
+            if let Some(turn) = self.last_turn_of_run(host, chat, held.stopped_ms) {
+                self.leave(host, chat, turn);
+            }
+            if !give_up(host, held.run, None) {
+                *due = sooner(*due, after(now, RETRY));
+            }
+            return false;
+        }
+        let sure = after(held.stopped_ms, RETRY);
+        if held.no_allowance {
+            let Some(handle) = handle else {
+                return true;
+            };
+            if handle.failure().is_some() {
+                return true;
+            }
+            if now < sure {
+                *due = sooner(*due, sure);
+                return true;
+            }
+            if handle.finished_at().is_none() {
+                return true;
+            }
+            if let Some(at) = self.run_gives_way(host, chat, held.stopped_ms, now) {
+                *due = sooner(*due, at);
+                return true;
+            }
+            if !handle.takes_courier() {
+                return true;
+            }
+            if !go_on(host, held.run, chat, chat::CONTINUE_PAST_LIMIT) {
+                *due = sooner(*due, after(now, RETRY));
+                return true;
+            }
+            return false;
+        }
+        if let Some(handle) = handle {
+            if limits.contains_key(&chat) {
+                return true;
+            }
+            let handle_has_usage_failure = handle
+                .failure()
+                .as_deref()
+                .is_some_and(|failure| Cause::of_failure(provider, failure) == Some(Cause::Usage));
+            if handle_has_usage_failure {
+                // Re-check the live handle at `now` so a stale or empty
+                // `limits` snapshot never releases a run whose usage limit
+                // still holds, while a reset or newer account reading that
+                // genuinely lifted the limit still releases it.
+                if let Some(limit) = super::directory::chat_limit(
+                    provider,
+                    &handle,
+                    || {
+                        super::account_info::Accounts::load(host, now)
+                            .and_then(|accounts| accounts.of(provider, &handle))
+                    },
+                    now,
+                ) {
+                    if let Some(at) = limit.resets_at.filter(|at| *at >= 0) {
+                        *due = sooner(*due, (at as u64).saturating_mul(1000));
+                    }
+                    return true;
+                }
+            } else if now < sure {
+                *due = sooner(*due, sure);
+                return true;
+            } else if handle.failure().is_some() || handle.finished_at().is_none() {
+                return true;
+            }
+            if let Some(at) = self.run_gives_way(host, chat, held.stopped_ms, now) {
+                *due = sooner(*due, at);
+                return true;
+            }
+            if !handle.takes_courier() {
+                return true;
+            }
+            if !go_on(host, held.run, chat, chat::CONTINUE_PAST_LIMIT) {
+                *due = sooner(*due, after(now, RETRY));
+                return true;
+            }
+            return false;
+        }
+        let Some(diagnostic) = held.diagnostic.as_deref() else {
+            return true;
+        };
+        let account = match &held.agent.session {
+            Some(HostedSession::Chat(session)) => AccountSelection::current(host)
+                .ok()
+                .and_then(|accounts| accounts.bound(&session.launch))
+                .and_then(|account| {
+                    super::account_info::Accounts::load(host, now).map(|info| {
+                        let account = info.of_account(&account);
+                        if provider == Provider::Antigravity {
+                            let model = held.agent.spec.model.as_deref().or_else(|| {
+                                session
+                                    .launch
+                                    .draft_model
+                                    .as_deref()
+                                    .and_then(|draft| draft.model.as_deref())
+                            });
+                            super::directory::on_antigravity_pool(account, model)
+                        } else {
+                            account
+                        }
+                    })
+                }),
+            _ => None,
+        };
+        if let Some(limit) = super::directory::usage_limit(
+            provider,
+            diagnostic,
+            Some(held.stopped_ms),
+            account.as_ref(),
+            now,
+        ) {
+            if let Some(at) = limit.resets_at.filter(|at| *at >= 0) {
+                *due = sooner(*due, (at as u64).saturating_mul(1000));
+            }
+            return true;
+        }
+        if !release_held(host, held.run, chat::CONTINUE_PAST_LIMIT) {
+            *due = sooner(*due, after(now, RETRY));
+            return true;
+        }
+        false
     }
 
     /// Brings the followed stops up to date with `limits`, and returns those
@@ -4045,16 +4313,92 @@ fn wait_is_unreadable(host: &SharedHost, chat: TerminalId) -> bool {
     with_registry(host, |registry| registry.limit_wait_of(chat)).is_err()
 }
 
-/// The runs a usage limit stopped, by the conversation each was in. Only an
-/// agent with a conversation has one held.
-fn held_runs(host: &SharedHost) -> Result<BTreeMap<TerminalId, HeldRun>, String> {
-    Ok(registry(host)?
+/// The runs held in `agent_run_limits`: those bound to a chat session, and
+/// any launch-failed runs held before their agent bound a first session.
+fn held_runs(host: &SharedHost) -> Result<(BTreeMap<TerminalId, HeldRun>, Vec<HeldRun>), String> {
+    let mut by_chat = BTreeMap::new();
+    let mut unattached = Vec::new();
+    for held in registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .held_agent_runs()?
-        .into_iter()
-        .filter_map(|held| Some((held.agent.session.as_ref()?.id(), held)))
-        .collect())
+    {
+        match &held.agent.session {
+            Some(HostedSession::Chat(session)) => {
+                by_chat.insert(session.id, held);
+            }
+            None if held.cause == Cause::Start => unattached.push(held),
+            _ => {}
+        }
+    }
+    Ok((by_chat, unattached))
+}
+
+/// Decides a held `Cause::Start` run. Returns `true` while it remains held.
+fn settle_held_start(host: &SharedHost, held: &HeldRun, now: u64, due: &mut Option<u64>) -> bool {
+    if !held.may_go_on {
+        if !give_up(host, held.run, None) {
+            *due = sooner(*due, after(now, RETRY));
+        }
+        return false;
+    }
+    if !cli_is_ready(&held.agent) {
+        *due = sooner(*due, after(now, RETRY));
+        return true;
+    }
+    // Space out retries whenever the binary already looks executable (e.g.
+    // `Exec format error` or bad interpreter) so an unchanged broken binary
+    // never burns through retry attempts in seconds.
+    let wait = RETRY * (1u32 << held.stops.saturating_sub(1).min(5));
+    let backoff = after(held.stopped_ms, wait.min(LONGEST_RETRY));
+    if now < backoff {
+        *due = sooner(*due, backoff);
+        return true;
+    }
+    if !release_held(host, held.run, "") {
+        *due = sooner(*due, after(now, RETRY));
+        return true;
+    }
+    false
+}
+
+fn is_executable_path(path: &std::path::Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    path.is_file()
+        && std::ffi::CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::X_OK) } == 0)
+}
+
+/// Whether `agent`'s provider executable is present and executable again,
+/// honoring an explicit path or recorded `PATH` in the session recipe before
+/// falling back to `PATH` lookup when no session recipe exists.
+fn cli_is_ready(agent: &Agent) -> bool {
+    if let Some(HostedSession::Chat(session)) = &agent.session {
+        let recipe = &session.launch.recipe;
+        let program = &recipe.program;
+        if program.contains('/') {
+            return is_executable_path(&recipe.working_directory.join(program));
+        }
+        if let Some(path) = recipe.environment.get("PATH") {
+            return std::env::split_paths(path)
+                .map(|directory| recipe.working_directory.join(directory).join(program))
+                .any(|candidate| is_executable_path(&candidate));
+        }
+    }
+    crate::account::probe::finds_cli(agent.spec.provider)
+}
+
+fn account_signed_in_since(host: &SharedHost, session: &chat::Session, since: u64) -> bool {
+    let Ok(accounts) = AccountSelection::current(host) else {
+        return false;
+    };
+    accounts
+        .running(host, session)
+        .or_else(|| accounts.bound(&session.launch))
+        .is_some_and(|account| {
+            accounts.stops(&account, None, None) != Some(Cause::SignIn)
+                && accounts.signed_in_since(&account, since, None)
+        })
 }
 
 /// Ends every run held at a usage limit where no courier could be started, now
@@ -4071,7 +4415,7 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
         return;
     }
     match held_runs(host) {
-        Ok(held) => {
+        Ok((held, unattached)) => {
             for (chat, held) in &held {
                 // A later version goes on with the others.
                 if !held.waits_for_newer && !wait_is_unreadable(host, *chat) {
@@ -4079,6 +4423,11 @@ pub(super) fn give_up_undecided(host: &SharedHost) {
                         .ended_turn
                         .map(|ended| Ended::from_ended_turn(host, *chat, ended).into_ended_turn());
                     give_up(host, held.run, None, ended);
+                }
+            }
+            for held in &unattached {
+                if !held.waits_for_newer {
+                    give_up(host, held.run, None);
                 }
             }
         }
@@ -4117,6 +4466,13 @@ fn go_on(host: &SharedHost, run: RunId, chat: TerminalId, prompt: &str) -> bool 
     change(host, run, |registry| {
         registry.carry_on_held_run(run, chat, prompt)
     })
+}
+
+/// Releases the held `run` so the queue dispatcher launches or reopens its
+/// conversation with `prompt` (empty when its original prompt was never sent).
+/// False where that could not be recorded.
+fn release_held(host: &SharedHost, run: RunId, prompt: &str) -> bool {
+    change(host, run, |registry| registry.release_held_run(run, prompt))
 }
 
 fn with_registry<T>(
@@ -6565,6 +6921,7 @@ impl Moved {
         match self.left {
             Cause::Usage => {}
             Cause::SignIn => return format!("{on} {from} is signed out."),
+            Cause::Start => return format!("{on} {from} could not start."),
             Cause::Capacity => {
                 return format!("{on} {from} had no capacity for the model.");
             }

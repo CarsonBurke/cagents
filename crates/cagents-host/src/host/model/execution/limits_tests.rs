@@ -2970,3 +2970,560 @@ fn ended_turn_backfill_moved_provider_failure_and_non_limit_exclusions() {
             .unwrap()
     );
 }
+
+/// Non-automation `agent send` queued behind sign-in stays held across all 5
+/// providers, surfaces the wait reason on both the held head and the queued
+/// prompt behind it, and resumes once when released.
+#[test]
+fn non_automation_agent_send_behind_sign_in_stays_held_for_all_providers() {
+    use crate::chat::{ACP_SIGN_IN_PREFIX, waiting_work::For};
+
+    let cases = [
+        (
+            Provider::Claude,
+            "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign in again",
+            "Waiting for Claude Code sign-in",
+        ),
+        (
+            Provider::Codex,
+            "Your access token could not be refreshed. Please log in again.",
+            "Waiting for Codex sign-in",
+        ),
+        (
+            Provider::Antigravity,
+            ACP_SIGN_IN_PREFIX,
+            "Waiting for Antigravity sign-in",
+        ),
+        (
+            Provider::Muse,
+            ACP_SIGN_IN_PREFIX,
+            "Waiting for Muse sign-in",
+        ),
+        (
+            Provider::Omp,
+            "authentication_error: invalid credentials",
+            "Waiting for Oh My Pi sign-in",
+        ),
+    ];
+    for (provider, diagnostic, expected_wait) in cases {
+        let (mut registry, _directory, mut spawn) = fixture();
+        let Destination::New(spec) = &mut spawn.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(head.agent.id, "behind"), 3)
+            .unwrap();
+        report(
+            &mut registry,
+            head.run.id,
+            State::Failed,
+            ResultSummary {
+                diagnostic: Some(diagnostic.into()),
+                ..Default::default()
+            },
+            5,
+        );
+
+        assert!(
+            registry.agent_run_is_held(head.run.id).unwrap(),
+            "{provider:?}"
+        );
+        assert!(
+            registry.queued_agent_runs().unwrap().is_empty(),
+            "{provider:?}"
+        );
+        assert_eq!(
+            registry.run_ahead_of(queued.run.id).unwrap(),
+            Some(head.run.id),
+            "{provider:?}"
+        );
+        let held = registry.held_agent_runs().unwrap();
+        assert_eq!(held.len(), 1, "{provider:?}");
+        assert_eq!(held[0].cause, Cause::SignIn, "{provider:?}");
+        assert!(held[0].may_go_on, "{provider:?}");
+
+        // The held head already started on the provider, so it stays marked
+        // for continuation rather than re-sending its original prompt.
+        assert!(
+            registry
+                .agent_run_resumes_after_update(head.run.id)
+                .unwrap(),
+            "{provider:?}"
+        );
+        let head_run = registry.agent_run(head.run.id).unwrap();
+        let head_wait = registry
+            .agent_run_wait_diagnostic(&head_run)
+            .unwrap()
+            .expect("held head has wait diagnostic");
+        assert!(
+            head_wait.contains(expected_wait),
+            "{provider:?}: {head_wait}"
+        );
+
+        // `standing_agent_run` returns the latest queued run, and its wait
+        // diagnostic surfaces the blocking head reason.
+        let standing = registry.standing_agent_run(head.agent.id).unwrap();
+        assert_eq!(standing.id, queued.run.id, "{provider:?}");
+        let queued_wait = registry
+            .agent_run_wait_diagnostic(&standing)
+            .unwrap()
+            .expect("queued run behind held head surfaces wait diagnostic");
+        assert!(
+            queued_wait.starts_with("Queued behind an earlier run: ")
+                && queued_wait.contains(expected_wait),
+            "{provider:?}: {queued_wait}"
+        );
+
+        // Waiting work behind sign-in is classified as For::Access and stays
+        // withdrawable.
+        let waiting = registry.waiting_agent_runs(head.agent.id).unwrap();
+        assert_eq!(waiting.len(), 1, "{provider:?}");
+        assert_eq!(
+            (waiting[0].id, waiting[0].waits),
+            (queued.run.id, For::Access)
+        );
+
+        // Releasing carries on the head once, then lets the queued prompt go.
+        let chat_id = chat(&registry, head.run.id);
+        assert!(
+            registry
+                .carry_on_held_run(head.run.id, chat_id, crate::chat::CONTINUE_SIGNED_IN)
+                .unwrap()
+        );
+        assert!(claim(&mut registry, head.run.id, 6));
+        assert!(!claim(&mut registry, head.run.id, 6));
+        start(&mut registry, head.run.id, 7);
+        report(
+            &mut registry,
+            head.run.id,
+            State::Succeeded,
+            Default::default(),
+            8,
+        );
+        assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
+        assert_eq!(registry.agent_run_wait_diagnostic(&standing).unwrap(), None);
+    }
+}
+
+/// Non-automation `agent send` behind AccountLimit or NoAllowance stays held
+/// for Antigravity, Muse (402 NoAllowance), and Oh My Pi even when no reset
+/// timestamp is reported.
+#[test]
+fn non_automation_agent_send_behind_usage_or_no_allowance_stays_held_for_other_providers() {
+    use crate::chat::{ACP_NO_ALLOWANCE_PREFIX, waiting_work::For};
+
+    let muse_no_allowance =
+        format!("{ACP_NO_ALLOWANCE_PREFIX}No active subscription on this account");
+    let cases = [
+        (
+            Provider::Antigravity,
+            "quota exceeded for this model",
+            false,
+            "Waiting for Antigravity usage",
+        ),
+        (
+            Provider::Muse,
+            muse_no_allowance.as_str(),
+            true,
+            "has no usage allowance",
+        ),
+        (
+            Provider::Omp,
+            "rate_limit_error: quota exceeded",
+            false,
+            "Waiting for Oh My Pi usage",
+        ),
+    ];
+    for (provider, diagnostic, expected_no_allowance, expected_wait) in cases {
+        let (mut registry, _directory, mut spawn) = fixture();
+        let Destination::New(spec) = &mut spawn.destination else {
+            unreachable!()
+        };
+        spec.provider = provider;
+        let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(head.agent.id, "behind"), 3)
+            .unwrap();
+        report(
+            &mut registry,
+            head.run.id,
+            State::Failed,
+            ResultSummary {
+                diagnostic: Some(diagnostic.into()),
+                ..Default::default()
+            },
+            5,
+        );
+
+        assert!(
+            registry.agent_run_is_held(head.run.id).unwrap(),
+            "{provider:?}"
+        );
+        assert!(
+            registry.queued_agent_runs().unwrap().is_empty(),
+            "{provider:?}"
+        );
+        let held = registry.held_agent_runs().unwrap();
+        assert_eq!(held.len(), 1, "{provider:?}");
+        assert_eq!(held[0].cause, Cause::Usage, "{provider:?}");
+        assert_eq!(held[0].no_allowance, expected_no_allowance, "{provider:?}");
+
+        let standing = registry.standing_agent_run(head.agent.id).unwrap();
+        assert_eq!(standing.id, queued.run.id, "{provider:?}");
+        let wait = registry
+            .agent_run_wait_diagnostic(&standing)
+            .unwrap()
+            .expect("queued run surfaces usage/no-allowance wait diagnostic");
+        assert!(wait.contains(expected_wait), "{provider:?}: {wait}");
+
+        let waiting = registry.waiting_agent_runs(head.agent.id).unwrap();
+        assert_eq!(waiting.len(), 1, "{provider:?}");
+        assert_eq!(
+            (waiting[0].id, waiting[0].waits),
+            (queued.run.id, For::Usage)
+        );
+    }
+}
+
+/// A launch or reopen failure (`Settler::Daemon` / `Cause::Start`) holds Run 1
+/// unsent with a clear wait diagnostic instead of cascading Run 2+, remains
+/// withdrawable, and runs once when released.
+#[test]
+fn non_automation_launch_failure_holds_unsent_run_and_is_withdrawable_or_resumable() {
+    use crate::chat::{failure::provider_not_installed, waiting_work::For};
+
+    // Case 1: Reopen failure on an existing agent (with bound chat session).
+    let (mut registry, _directory, spawn) = fixture();
+    let (first, _source) = agent_in_a_turn(&mut registry, &spawn);
+    report(
+        &mut registry,
+        first.run.id,
+        State::Succeeded,
+        Default::default(),
+        3,
+    );
+    let head = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "reopen-1"), 4)
+        .unwrap();
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(first.agent.id, "reopen-2"), 5)
+        .unwrap();
+    let reopen_err = format!(
+        "Cannot reopen the agent's conversation: {}",
+        provider_not_installed("claude")
+    );
+    let rev = registry.agent_run(head.run.id).unwrap().revision;
+    registry
+        .update_agent_run(
+            head.run.id,
+            rev,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some(reopen_err),
+                    ..Default::default()
+                },
+            },
+            6,
+        )
+        .unwrap();
+
+    assert!(registry.agent_run_is_held(head.run.id).unwrap());
+    assert!(
+        !registry
+            .agent_run_resumes_after_update(head.run.id)
+            .unwrap()
+    );
+    assert_eq!(registry.agent_run(head.run.id).unwrap().provider_key, None);
+    assert!(registry.queued_agent_runs().unwrap().is_empty());
+    assert_eq!(
+        registry.run_ahead_of(queued.run.id).unwrap(),
+        Some(head.run.id)
+    );
+    let held = registry.held_agent_runs().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].cause, Cause::Start);
+    assert!(held[0].session.is_some());
+
+    // Both the held unsent head and the queued follow-up appear in
+    // `waiting_agent_runs` as For::Access and are withdrawable.
+    let waiting = registry.waiting_agent_runs(first.agent.id).unwrap();
+    assert_eq!(
+        waiting
+            .iter()
+            .map(|run| (run.id, run.waits))
+            .collect::<Vec<_>>(),
+        vec![(head.run.id, For::Access), (queued.run.id, For::Access)]
+    );
+
+    let standing = registry.standing_agent_run(first.agent.id).unwrap();
+    let wait = registry
+        .agent_run_wait_diagnostic(&standing)
+        .unwrap()
+        .expect("queued run behind held start failure says why");
+    assert!(
+        wait.starts_with(
+            "Queued behind an earlier run: Waiting because Claude Code could not start"
+        ),
+        "{wait}"
+    );
+
+    // Releasing clears the pinned session (`goes_on_in == None`) so the queue
+    // dispatcher can reopen the conversation and send the prompt once.
+    assert!(registry.release_held_run(head.run.id, "").unwrap());
+    assert!(!registry.agent_run_is_held(head.run.id).unwrap());
+    assert_eq!(registry.held_run_goes_on_in(head.run.id).unwrap(), None);
+    assert_eq!(registry.held_run_prompt(head.run.id).unwrap(), None);
+    assert!(
+        !registry
+            .agent_run_resumes_after_update(head.run.id)
+            .unwrap()
+    );
+    assert!(claim(&mut registry, head.run.id, 7));
+    assert!(!claim(&mut registry, head.run.id, 7));
+    start(&mut registry, head.run.id, 8);
+    report(
+        &mut registry,
+        head.run.id,
+        State::Succeeded,
+        Default::default(),
+        9,
+    );
+    assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
+
+    // Case 2: Initial launch failure before any session is bound, withdrawn
+    // via `drop_waiting_run`.
+    let (mut registry, _directory, spawn) = fixture();
+    let head = registry.submit_agent(&Origin::User, &spawn, 10).unwrap();
+    let queued = registry
+        .submit_agent(&Origin::User, &follow_up(head.agent.id, "after"), 11)
+        .unwrap();
+    registry
+        .update_agent_run(
+            head.run.id,
+            1,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some("Cannot start claude: Permission denied (os error 13)".into()),
+                    ..Default::default()
+                },
+            },
+            12,
+        )
+        .unwrap();
+    assert!(registry.agent_run_is_held(head.run.id).unwrap());
+    let held = registry.held_agent_runs().unwrap();
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].cause, Cause::Start);
+    assert_eq!(held[0].session, None);
+    assert!(held[0].may_go_on);
+
+    // Withdrawing the held head cancels it cleanly and unblocks the queue.
+    let dropped = registry
+        .drop_waiting_run(
+            head.agent.id,
+            head.run.id,
+            false,
+            "Withdrawn by user",
+            "agent",
+            None,
+            None,
+            13,
+        )
+        .unwrap();
+    assert!(dropped.is_some());
+    assert_eq!(
+        registry.agent_run(head.run.id).unwrap().state,
+        State::Cancelled
+    );
+    assert!(!registry.agent_run_is_held(head.run.id).unwrap());
+    assert_eq!(registry.run_ahead_of(queued.run.id).unwrap(), None);
+
+    // Case 3: A single brand-new agent launch failure with nothing else queued
+    // behind it settles immediately as Failed instead of staying held.
+    let (mut registry, _directory, spawn) = fixture();
+    let solo = registry.submit_agent(&Origin::User, &spawn, 20).unwrap();
+    registry
+        .update_agent_run(
+            solo.run.id,
+            1,
+            Update::Finished {
+                state: State::Failed,
+                result: ResultSummary {
+                    diagnostic: Some(provider_not_installed("claude")),
+                    ..Default::default()
+                },
+            },
+            21,
+        )
+        .unwrap();
+    assert!(!registry.agent_run_is_held(solo.run.id).unwrap());
+    assert_eq!(
+        registry.agent_run(solo.run.id).unwrap().state,
+        State::Failed
+    );
+    assert!(registry.held_agent_runs().unwrap().is_empty());
+}
+
+/// Ordinary failures, provider crashes, and Stop MUST still settle immediately
+/// and let queued `agent send` prompts behind them advance as before.
+#[test]
+fn ordinary_failure_crash_and_stop_still_advance_the_queue() {
+    for (label, state, stop_asked, diagnostic) in [
+        (
+            "ordinary failure",
+            State::Failed,
+            false,
+            "The model rejected the request",
+        ),
+        (
+            "provider crash",
+            State::Failed,
+            false,
+            "Provider exited with exit status: 1\nProvider stderr (last 16 KiB): fatal boom",
+        ),
+        ("user stop", State::Cancelled, true, "Stopped by user"),
+    ] {
+        let (mut registry, _directory, spawn) = fixture();
+        let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+        let queued = registry
+            .submit_agent(&Origin::User, &follow_up(head.agent.id, "behind"), 3)
+            .unwrap();
+        if stop_asked {
+            let chat_id = chat(&registry, head.run.id);
+            registry.ask_agent_to_stop(chat_id, true).unwrap();
+        }
+        report(
+            &mut registry,
+            head.run.id,
+            state,
+            ResultSummary {
+                diagnostic: Some(diagnostic.into()),
+                ..Default::default()
+            },
+            5,
+        );
+        assert!(
+            !registry.agent_run_is_held(head.run.id).unwrap(),
+            "{label} must not hold the run"
+        );
+        assert_eq!(
+            registry.agent_run(head.run.id).unwrap().state,
+            state,
+            "{label}"
+        );
+        assert_eq!(
+            registry.run_ahead_of(queued.run.id).unwrap(),
+            None,
+            "{label} must advance queued work"
+        );
+    }
+}
+
+/// An unsent OMP prompt refusal holds as unsent (no double-send), while a
+/// started run on any provider never reverts to unsent.
+#[test]
+fn omp_refused_before_turn_holds_unsent_while_started_run_never_double_sends() {
+    let (mut registry, _directory, mut spawn) = fixture();
+    let Destination::New(spec) = &mut spawn.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Omp;
+    let (head, _source) = agent_in_a_turn(&mut registry, &spawn);
+    report(
+        &mut registry,
+        head.run.id,
+        State::Failed,
+        ResultSummary {
+            diagnostic: Some(format!(
+                "{OMP_PROMPT_REFUSED} authentication_error: invalid api key"
+            )),
+            ..Default::default()
+        },
+        5,
+    );
+    assert!(registry.agent_run_is_held(head.run.id).unwrap());
+    let held = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(held.provider_key, None);
+    assert!(
+        !registry
+            .agent_run_resumes_after_update(head.run.id)
+            .unwrap()
+    );
+
+    // Once it starts a real turn and later hits sign-in, it must stay in
+    // continuation mode (`resumes_after_update == true`) and never re-send its
+    // original prompt.
+    let chat_id = chat(&registry, head.run.id);
+    assert!(
+        registry
+            .carry_on_held_run(head.run.id, chat_id, crate::chat::CONTINUE_SIGNED_IN)
+            .unwrap()
+    );
+    assert!(claim(&mut registry, head.run.id, 6));
+    start(&mut registry, head.run.id, 7);
+    report(
+        &mut registry,
+        head.run.id,
+        State::Failed,
+        ResultSummary {
+            text: "partial answer".into(),
+            diagnostic: Some("authentication_error: token expired".into()),
+            ..Default::default()
+        },
+        8,
+    );
+    assert!(registry.agent_run_is_held(head.run.id).unwrap());
+    assert!(
+        registry
+            .agent_run_resumes_after_update(head.run.id)
+            .unwrap()
+    );
+    assert!(
+        registry
+            .agent_run(head.run.id)
+            .unwrap()
+            .provider_key
+            .is_some()
+    );
+}
+
+/// A held run marked `WAITS_FOR_NEWER` must never have `agent_run_wait_diagnostic`
+/// contradict it by claiming it goes on by itself once usage/sign-in returns.
+#[test]
+fn wait_diagnostic_respects_waits_for_newer_holds() {
+    let (mut registry, _directory, spawn) = fixture();
+    let (head, queued) = stopped_at_limit(&mut registry, &spawn, 5);
+    registry
+        .db
+        .execute(
+            "INSERT INTO holds(subject, feature) VALUES (?1, 'a later one')",
+            [head.run.id.to_string()],
+        )
+        .unwrap();
+
+    let held_run = registry.agent_run(head.run.id).unwrap();
+    assert_eq!(
+        registry.agent_run_wait_diagnostic(&held_run).unwrap(),
+        None,
+        "note_cut already reports WAITS_FOR_NEWER for the held run itself"
+    );
+
+    let standing = registry.standing_agent_run(head.agent.id).unwrap();
+    assert_eq!(standing.id, queued);
+    let queued_wait = registry
+        .agent_run_wait_diagnostic(&standing)
+        .unwrap()
+        .expect("queued run behind newer-held head says why");
+    assert!(
+        queued_wait.contains(crate::agent_execution::WAITS_FOR_NEWER),
+        "{queued_wait}"
+    );
+    assert!(
+        !queued_wait.contains("once usage is back"),
+        "must not claim automatic continuation on this version: {queued_wait}"
+    );
+}
