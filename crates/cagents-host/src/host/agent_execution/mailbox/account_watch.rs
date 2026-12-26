@@ -13,9 +13,9 @@ use std::{
 };
 
 fn canonicalize_watched_file(path: &Path) -> PathBuf {
-    if let Ok(canonical) = path.canonicalize() {
-        return canonical;
-    }
+    // Canonicalize only existing ancestors (for example `/var` -> `/private/var`
+    // on macOS), never the leaf file itself so a symlinked account file stays
+    // aligned with `roots()` across atomic replacement or removal.
     for ancestor in path.ancestors().skip(1) {
         if let Ok(canonical) = ancestor.canonicalize()
             && let Ok(rest) = path.strip_prefix(ancestor)
