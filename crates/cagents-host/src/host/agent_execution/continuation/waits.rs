@@ -1699,14 +1699,49 @@ fn hosted(
     wait: &LimitWait,
 ) -> Result<Option<(TerminalId, Availability, runtime::Handle)>, String> {
     let presentation = host.chat_presentation();
-    Ok(sessions(host, wait)?.into_iter().find_map(|chat| {
-        let (availability, handle) = presentation.availability_and_handle(chat)?;
-        (availability != Availability::Exited && !handle.is_read_only_history()).then_some((
-            chat,
-            availability,
-            handle,
-        ))
-    }))
+    let mut candidates: Vec<(usize, TerminalId, Availability, runtime::Handle)> =
+        sessions(host, wait)?
+            .into_iter()
+            .enumerate()
+            .filter_map(|(rank, chat)| {
+                let (availability, handle) = presentation.availability_and_handle(chat)?;
+                (availability != Availability::Exited && !handle.is_read_only_history())
+                    .then_some((rank, chat, availability, handle))
+            })
+            .collect();
+    if candidates.len() <= 1 {
+        return Ok(candidates
+            .pop()
+            .map(|(_, chat, availability, handle)| (chat, availability, handle)));
+    }
+    let has_pane: std::collections::HashSet<TerminalId> = with_registry(host, |registry| {
+        let mut paned = std::collections::HashSet::new();
+        for &(_, chat, _, _) in &candidates {
+            if registry.chat_pane_descriptor(chat)?.is_some() {
+                paned.insert(chat);
+            }
+        }
+        Ok(paned)
+    })?;
+    let availability_rank = |availability| match availability {
+        Availability::Running => 0u8,
+        Availability::Retiring => 1,
+        Availability::Parked => 2,
+        Availability::Exited => 3,
+    };
+    candidates.sort_by_key(|(rank, chat, availability, handle)| {
+        (
+            availability_rank(*availability),
+            !has_pane.contains(chat),
+            std::cmp::Reverse(super::super::chat_activity_at(handle)),
+            *rank,
+            *chat,
+        )
+    });
+    Ok(candidates
+        .into_iter()
+        .next()
+        .map(|(_, chat, availability, handle)| (chat, availability, handle)))
 }
 
 /// Every process the conversation has had, the latest first.

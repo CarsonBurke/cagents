@@ -4563,3 +4563,303 @@ fn recover_claims_settles_deferred_sending_retained_runs() {
         RunState::Interrupted
     );
 }
+
+#[test]
+fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
+    let fixture = Delivering::new(&[]);
+    let host = &fixture.host;
+    let registry = &fixture.registry;
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
+    host.lock().unwrap().chats.clear();
+
+    let older: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
+    let newer: TerminalId = "ffffffff-0000-4000-8000-000000000002".parse().unwrap();
+    let lineage = registry
+        .lock()
+        .unwrap()
+        .succeed(newer, older, None, |_| false)
+        .unwrap()
+        .lineage;
+    assert_eq!(lineage, Lineage(older));
+
+    let insert_parked = |id: TerminalId| {
+        let snapshot = chat::Snapshot {
+            exited: true,
+            provider_parked: true,
+            session_id: Some("thread-1".into()),
+            ..chat::Snapshot::default()
+        };
+        let handle = chat::runtime::Handle::fixture_ended_showing(snapshot, None);
+        let recipe = crate::model::LaunchRecipe::shell(fixture._directory.path().into()).unwrap();
+        let session = chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Claude,
+                recipe,
+                session_id: Some("thread-1".into()),
+                draft_model: None,
+            },
+        };
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            uuid::Uuid::new_v4(),
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: true,
+                stream,
+            },
+        );
+    };
+    insert_parked(older);
+    insert_parked(newer);
+
+    let sender = Lineage(TerminalId::new());
+    let message = Message {
+        id: MessageId::new(),
+        from: Party {
+            lineage: Some(sender),
+            ..Party::user()
+        },
+        to: Party {
+            lineage: Some(lineage),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Anyone there?".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: super::super::now(),
+    };
+    registry.lock().unwrap().post_message(&message).unwrap();
+
+    // First pass: neither resting half has a pane, so the sender is told once
+    // in plain words and the courier schedules no retry spin.
+    let due = fixture.courier.deliver(host, true).unwrap();
+    assert_eq!(
+        due, None,
+        "unreopenable resting halves must not schedule a retry spin"
+    );
+    let notices = registry
+        .lock()
+        .unwrap()
+        .peek_session_messages(Some(sender), None, &Inbox::default())
+        .unwrap();
+    assert_eq!(notices.len(), 1, "sender must hear it once");
+    assert!(
+        notices[0].body.contains("could not be delivered")
+            && notices[0].body.contains("no open pane"),
+        "{}",
+        notices[0].body
+    );
+
+    // Subsequent passes do not spin and do not duplicate the notice.
+    for _ in 0..2 {
+        assert_eq!(fixture.courier.deliver(host, true).unwrap(), None);
+    }
+    let notices = registry
+        .lock()
+        .unwrap()
+        .peek_session_messages(Some(sender), None, &Inbox::default())
+        .unwrap();
+    assert_eq!(notices.len(), 1, "notice must not be repeated");
+}
+
+#[test]
+fn exact_session_id_in_send_targets_that_half() {
+    let fixture = Delivering::new(&[]);
+    let host = &fixture.host;
+    let registry = &fixture.registry;
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
+    host.services()
+        .set_mailbox_seal(Some(fixture.courier.0.seal.clone()));
+    if let Some(frames) = fixture.courier.0.frames.clone() {
+        host.services().set_delivered_frames(Some(frames));
+    }
+    host.lock().unwrap().chats.clear();
+
+    let first: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
+    let second: TerminalId = "ffffffff-0000-4000-8000-000000000002".parse().unwrap();
+    let first_actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
+    let second_actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
+    let insert_live = |id: TerminalId, handle: chat::runtime::Handle| {
+        let mut recipe =
+            crate::model::LaunchRecipe::shell(fixture._directory.path().into()).unwrap();
+        recipe.program = "/bin/cat".into();
+        recipe.arguments.clear();
+        let session = chat::Session {
+            id,
+            proof: None,
+            terminal: None,
+            native_continuity: Default::default(),
+            owned_codex_listener: None,
+            launch: chat::Launch {
+                provider: crate::agent::Provider::Omp,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+        };
+        let stream = crate::host::chat::presentation::ChatStream::shared(
+            handle,
+            uuid::Uuid::new_v4(),
+            &session,
+            BTreeMap::from([(1, true)]),
+            Default::default(),
+        );
+        host.lock().unwrap().chats.insert(
+            id,
+            crate::host::chat::Record {
+                console_recipe: None,
+                paired_terminal: None,
+                source_process: None,
+                completion_observed: false,
+                stream,
+            },
+        );
+    };
+    insert_live(first, first_actor.handle.clone());
+    insert_live(second, second_actor.handle.clone());
+    registry
+        .lock()
+        .unwrap()
+        .succeed(second, first, None, |_| false)
+        .unwrap();
+
+    // Exact ID of the second half targets the second half, not the first.
+    let to_second = hand(
+        host,
+        &Authority::default(),
+        Outgoing {
+            to: To::Session(second.to_string()),
+            body: "For second half".into(),
+            wait_ms: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        to_second
+            .delivery
+            .recipient
+            .as_ref()
+            .map(|member| member.session.id),
+        Some(second)
+    );
+    assert_eq!(to_second.delivery.sent.message.to.session, Some(second));
+    assert_eq!(second_actor.prompt_count(), 1);
+    assert_eq!(first_actor.prompt_count(), 0);
+
+    // Exact ID of the first half targets the first half.
+    let to_first = hand(
+        host,
+        &Authority::default(),
+        Outgoing {
+            to: To::Session(first.to_string()),
+            body: "For first half".into(),
+            wait_ms: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        to_first
+            .delivery
+            .recipient
+            .as_ref()
+            .map(|member| member.session.id),
+        Some(first)
+    );
+    assert_eq!(to_first.delivery.sent.message.to.session, Some(first));
+    assert_eq!(first_actor.prompt_count(), 1);
+
+    first_actor.close();
+    second_actor.close();
+}
+
+#[test]
+fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
+    use crate::{
+        model::{CardId, CardKind},
+        workspace_model::{
+            ModelEdit,
+            views::{Pane, Scope as ViewScope},
+        },
+    };
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut store =
+        crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap();
+    let dead: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
+    let older: TerminalId = "00000002-0000-4000-8000-000000000002".parse().unwrap();
+    let paned: TerminalId = "ffffffff-0000-4000-8000-000000000003".parse().unwrap();
+    let lineage = store.succeed(older, dead, None, |_| false).unwrap().lineage;
+    store.succeed(paned, older, None, |_| false).unwrap();
+
+    let recipe = crate::model::LaunchRecipe::shell(directory.path().into()).unwrap();
+    let paned_session = chat::Session {
+        id: paned,
+        proof: None,
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        launch: chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe,
+            session_id: Some("thread-paned".into()),
+            draft_model: None,
+        },
+    };
+    store
+        .apply(&ModelEdit::SeedView {
+            scope: ViewScope::Worktree {
+                repository: directory.path().to_path_buf(),
+                path: directory.path().to_path_buf(),
+            },
+            panes: vec![Pane {
+                id: CardId::new(),
+                title: "Paned".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: CardKind::Chat(paned_session),
+                scope: None,
+            }],
+            closed: vec![],
+        })
+        .unwrap();
+
+    let feedback = Message {
+        id: MessageId::new(),
+        from: Party::user(),
+        to: Party {
+            lineage: Some(lineage),
+            ..Party::user()
+        },
+        reply_to: None,
+        body: "Feedback".into(),
+        wait_until_ms: None,
+        state: State::Pending,
+        created_ms: 1,
+    };
+    store.post_exact_user_message(&feedback, dead).unwrap();
+
+    // Both halves are in `live`, with the pane-less older half sorting first by UUID.
+    let live = BTreeMap::from([(older, lineage), (paned, lineage)]);
+    store.retarget_exact_messages(&live).unwrap();
+    let heads = store.delivery_heads(10).unwrap().0;
+    assert_eq!(heads.len(), 1);
+    assert_eq!(heads[0].exact, Some(paned));
+}
