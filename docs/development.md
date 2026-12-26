@@ -4950,7 +4950,11 @@ which `--help` lists.
 
 ```sh
 scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
+scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
+
+The second line updates one published release to the one GitHub offers everybody, with
+its real signatures. Every computer then downloads what changed, some 100 MB.
 
 ## Troubleshooting
 
