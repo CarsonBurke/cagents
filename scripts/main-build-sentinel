@@ -200,10 +200,6 @@ COMPILED_COMMITS_KEPT = 50
 EVIDENCE_TASK = Path.home() / ".local/state/cev-main-sentinel"
 
 
-def run(*command, **kwargs):
-    return subprocess.run(command, check=True, text=True, **kwargs)
-
-
 def save(path, state):
     temporary = path.with_suffix(".new")
     temporary.write_text(json.dumps(state, indent=2) + "\n")
@@ -1849,9 +1845,9 @@ def tick_locked(repository, directory, github_repository):
         if state.get("github_repository", github_repository) != github_repository:
             raise RuntimeError("state belongs to another GitHub repository")
         state["github_repository"] = github_repository
-        # State saved before the list existed names only the newest.
         for obsolete in ("checks_passed", "qualified_dispatched", "qualified_dispatched_at", "qualify_retry_after"):
             state.pop(obsolete, None)
+        # State saved before the list existed names only the newest.
         state.setdefault("compiled_commits", [state["compiled"]] if state.get("compiled") else [])
         forget_moved_lanes(state)
         prune_evidence(directory, state)

@@ -49,9 +49,18 @@ jobs:
 
           runs_json=$(gh api "repos/$REPOSITORY/actions/workflows/release.yml/runs?branch=main&event=workflow_dispatch&per_page=30")
 
-          existing=$(jq -r --arg title "Qualify $commit" '
+          # Mirror scripts/release-actions: a manual workflow_dispatch without commit
+          # gets display_title "Release" and qualifies its own head_sha on main.
+          # Never read the trigger's github.event.workflow_run.head_sha.
+          existing=$(jq -r --arg commit "$commit" '
+              def sha_of:
+                if .display_title == "Release" then
+                  (.head_sha // "" | select(type == "string" and test("^[0-9a-f]{40}$")))
+                else
+                  ((.display_title // "") | select(type == "string") | capture("^Qualify (?<sha>[0-9a-f]{40})$")? | .sha)
+                end;
               [.workflow_runs[]
-                | select(.display_title == $title and (.status != "completed" or .conclusion == "success"))]
+                | select((.status != "completed" or .conclusion == "success") and ((sha_of // "") == $commit))]
               | .[0] | if . then "\(.id)\t\(.status)\t\(.conclusion // "-")" else empty end
             ' <<< "$runs_json")
           if [[ -n $existing ]]; then
@@ -63,21 +72,27 @@ jobs:
           # newer commit so an older Rust run never replaces a waiting newer one.
           candidates=$(jq -r --arg commit "$commit" '
               def sha_of:
-                capture("^Qualify (?<sha>[0-9a-f]{40})$")? | .sha;
+                if .display_title == "Release" then
+                  (.head_sha // "" | select(type == "string" and test("^[0-9a-f]{40}$")))
+                else
+                  ((.display_title // "") | select(type == "string") | capture("^Qualify (?<sha>[0-9a-f]{40})$")? | .sha)
+                end;
+              def dedup_sha:
+                reduce .[] as $item ([]; if any(.[]; .[0] == $item[0]) then . else . + [$item] end);
               (
                 [.workflow_runs[]
                   | select(.status != "completed")
-                  | . as $r | ($r.display_title | sha_of) as $s | select($s != $commit)
+                  | . as $r | ($r | sha_of) as $s | select($s != $commit)
                   | [$s, ($r.id | tostring), $r.status, ($r.conclusion // "-")]]
                 + (
                   [.workflow_runs[]
                     | select(.status == "completed" and .conclusion == "success")
-                    | . as $r | ($r.display_title | sha_of) as $s | select($s != $commit)
+                    | . as $r | ($r | sha_of) as $s | select($s != $commit)
                     | [$s, ($r.id | tostring), $r.status, ($r.conclusion // "-")]]
-                  | .[:3]
+                  | dedup_sha | .[:3]
                 )
               )
-              | reduce .[] as $item ([]; if any(.[]; .[0] == $item[0]) then . else . + [$item] end)
+              | dedup_sha
               | .[] | @tsv
             ' <<< "$runs_json")
 
