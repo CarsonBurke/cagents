@@ -120,6 +120,7 @@ esac
 for command in cc codesign gzip install mktemp otool plutil shasum sort strip tar touch; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
+[ -x /usr/bin/python3 ] || fail 'required command not found: /usr/bin/python3'
 if [ "$DMG" -eq 1 ]; then
     command -v hdiutil >/dev/null 2>&1 || fail 'required command not found: hdiutil'
 fi
@@ -230,7 +231,6 @@ if [ -n "$PREBUILT" ]; then
     DICTATE_BINARY=$PREBUILT/cagents-dictate
 else
     command -v cargo >/dev/null 2>&1 || fail 'required command not found: cargo'
-    [ -x /usr/bin/python3 ] || fail 'required command not found: /usr/bin/python3'
     # As in package-linux.sh: build metadata names the archive and what the
     # binaries report, and a bare version takes the checkout's own.
     if [ "${VERSION#*+}" != "$VERSION" ]; then
@@ -349,11 +349,44 @@ for binary in cagents-ui cagents-dictate; do
         || fail "$binary has no embedded Info.plist"
 done
 
+# Every packaged executable must honor the single deployment floor declared in
+# install-macos.sh, whichever macOS runner image (macos-15 or macos-26) built it.
+verify_deployment_floor() {
+    /usr/bin/python3 -I - "$MINIMUM_MACOS_MAJOR" "$@" <<'PY'
+import re
+import subprocess
+import sys
+
+floor = (int(sys.argv[1]), 0, 0)
+for path in sys.argv[2:]:
+    out = subprocess.check_output(["otool", "-arch", "arm64", "-l", path], text=True)
+    versions = []
+    for block in re.split(r"(?m)^Load command \d+\s*$", out):
+        fields = dict(re.findall(r"(?m)^[ \t]*(cmd|minos|version)[ \t]+(\S+)", block))
+        key = {"LC_BUILD_VERSION": "minos", "LC_VERSION_MIN_MACOSX": "version"}.get(fields.get("cmd"))
+        if key:
+            raw = fields.get(key, "")
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", raw):
+                sys.exit(f"{path}: invalid or missing macOS deployment version")
+            versions.append(tuple(map(int, (raw + ".0.0").split(".")[:3])))
+    if not versions:
+        sys.exit(f"{path}: no macOS deployment versions found")
+    newest = max(versions)
+    if newest > floor:
+        minimum = ".".join(map(str, newest if newest[2] else newest[:2]))
+        sys.exit(f"{path}: requires macOS {minimum}, package declares {sys.argv[1]}.0")
+PY
+}
+
 # The launcher is part of the release, so it carries the same deployment
 # target and is signed with the bundle that names it.
 cc -O2 -Wall -Wextra -Werror -mmacosx-version-min="$MINIMUM_SYSTEM_VERSION" \
     -o "$APP_DIR/Contents/MacOS/Cagents" "$ROOT_DIR/packaging/macos/launcher.c" \
     || fail 'could not build the Cagents.app launcher'
+verify_deployment_floor \
+    "$BIN_DIR/cagents" "$BIN_DIR/cagentsd" "$BIN_DIR/cagents-ui" \
+    "$BIN_DIR/cagents-dictate" "$APP_DIR/Contents/MacOS/Cagents" \
+    || fail 'packaged binary exceeds macOS deployment floor'
 sed -e "s/@VERSION@/$BUNDLE_VERSION/g" -e "s/@MINIMUM_SYSTEM_VERSION@/$MINIMUM_SYSTEM_VERSION/" \
     "$ROOT_DIR/packaging/macos/Info.plist" > "$APP_DIR/Contents/Info.plist"
 plutil -lint -s "$APP_DIR/Contents/Info.plist" || fail 'invalid Cagents.app Info.plist'
@@ -426,6 +459,8 @@ if [ "$DMG" -eq 1 ]; then
     cc -O2 -Wall -Wextra -Werror -mmacosx-version-min="$MINIMUM_SYSTEM_VERSION" -DCAGENTS_DISK_IMAGE \
         -o "$DMG_APP/Contents/MacOS/Cagents" "$ROOT_DIR/packaging/macos/launcher.c" \
         || fail 'could not build the disk image launcher'
+    verify_deployment_floor "$DMG_APP/Contents/MacOS/Cagents" \
+        || fail 'disk image launcher exceeds macOS deployment floor'
     install -m 0644 "$ROOT_DIR/packaging/macos/first-launch" "$DMG_RESOURCES/first-launch"
     printf '%s\n' "$VERSION" > "$DMG_RESOURCES/release-version"
     install -m 0644 "$DIST_DIR/$ARCHIVE_NAME" "$DIST_DIR/$INSTALLER_NAME" \

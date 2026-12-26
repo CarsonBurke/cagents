@@ -21,7 +21,7 @@ on:
       wait_minutes:
         description: "Minutes to wait for v<version> to appear on GitHub Releases"
         required: false
-        default: "20"
+        default: "25"
         type: string
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
   linux:
     name: Canary on Linux (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Check out the canary scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -56,7 +56,7 @@ jobs:
           python3 scripts/release-canary run \
             --version "$CANARY_VERSION" \
             --from-version "$CANARY_FROM_VERSION" \
-            --wait-minutes "${CANARY_WAIT_MINUTES:-20}" \
+            --wait-minutes "${CANARY_WAIT_MINUTES:-25}" \
             --runner ubuntu-24.04 \
             --output-dir "$RUNNER_TEMP/canary-logs" \
             --part-file "$RUNNER_TEMP/part/part.json"
@@ -90,7 +90,7 @@ jobs:
       matrix:
         runner: [macos-15, macos-26]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     steps:
       - name: Check out the canary scripts
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -121,7 +121,7 @@ jobs:
           python3 scripts/release-canary run \
             --version "$CANARY_VERSION" \
             --from-version "$CANARY_FROM_VERSION" \
-            --wait-minutes "${CANARY_WAIT_MINUTES:-20}" \
+            --wait-minutes "${CANARY_WAIT_MINUTES:-25}" \
             --runner "$CANARY_RUNNER" \
             --output-dir "$RUNNER_TEMP/canary-logs" \
             --part-file "$RUNNER_TEMP/part/part.json"

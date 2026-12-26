@@ -841,6 +841,7 @@ impl Cagents {
                     },
                 );
             }
+            runtime.clear_stop_on_return();
             runtime.queue_written(false);
             let busy = runtime.turn_under_way();
             let continued = self.update_resume_continued(target.card);

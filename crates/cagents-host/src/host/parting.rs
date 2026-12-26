@@ -855,12 +855,18 @@ mod tests {
             },
             false,
         );
+        let mut expected_sessions = vec![id.as_uuid(), second.as_uuid()];
+        expected_sessions.sort();
+        let mut actual = judge(&multiple, TAKING_UP, &[]);
+        if let Health::Unwell(unwell) = &mut actual {
+            unwell.missing.sessions.sort();
+        }
         assert_eq!(
-            judge(&multiple, TAKING_UP, &[]),
+            actual,
             Health::Unwell(Unwell {
                 why: "2 running chats or terminals couldn't carry over".into(),
                 missing: Note {
-                    sessions: vec![id.as_uuid(), second.as_uuid()],
+                    sessions: expected_sessions,
                     ..Note::default()
                 },
             })

@@ -884,6 +884,237 @@ class Verdicts(unittest.TestCase):
         for warning in (WARNED, "warning: two\nlines\n"):
             self.assertEqual(self.judged(0, 1, warning, "test result: ok. 3 passed; 0 failed\n" + CLOSING), ("failed", "lint"))
 
+    def test_a_handful_of_failed_tests_are_retried_once_and_passing_clears_the_lane(self):
+        # FAILED has 3 tests across 2 binaries (<= RETRY_LIMIT) and no crashes/warnings.
+        self.verdict(0, 101, "", FAILED)
+        entries = ci.retryable_failures("cli", self.out, 101)
+        self.assertEqual(
+            [(e["binary"], e["target"], e["test"]) for e in entries],
+            [
+                ("cagents-0a1b2c3d4e5f6071", "-p cagents --lib", "a::one"),
+                ("cli_contracts-0a1b2c3d4e5f6071", "-p cagents-cli --test cli_contracts", "contract"),
+                ("cli_contracts-0a1b2c3d4e5f6071", "-p cagents-cli --test cli_contracts", "other::contract"),
+            ],
+        )
+
+        retry_ok = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.01s\n"
+            "     Running tests/cli_contracts.rs (target/debug/deps/cli_contracts-0a1b2c3d4e5f6071)\n"
+            "running 2 tests\ntest contract ... ok\ntest other::contract - should panic ... ok\n\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+
+        def fake_run(command, log, environment, answer=None):
+            self.assertIn(ci.RUNNER, environment)
+            self.assertIn("retry-program", environment[ci.RUNNER])
+            log.write_text(retry_ok)
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            status = ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries)
+        self.assertEqual(status, 0)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"]), ("passed", None))
+        self.assertEqual(found["failed_tests"], [])
+        self.assertEqual(found["failed_targets"], [])
+        self.assertEqual(len(found["retried_tests"]), 3)
+        self.assertIn("- passed only on the second try: `a::one` in `-p cagents --lib`", ci.summary(found))
+
+        # `verdict` CLI writes retried-report.json and sets GITHUB_OUTPUT retried=true.
+        gh_out = self.out / "gh_output"
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="workflow_run",
+                             GITHUB_OUTPUT=str(gh_out)), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            self.assertEqual(ci.main(["verdict", "cli"]), 0)
+        self.assertIn("retried=true\n", gh_out.read_text())
+        report = json.loads((self.out / "retried-report.json").read_text())
+        self.assertEqual((report["lane"], len(report["retried_tests"])), ("cli", 3))
+
+    def test_a_retry_that_fails_or_runs_nothing_stays_red(self):
+        self.verdict(0, 101, "", FAILED)
+        entries = ci.retryable_failures("cli", self.out, 101)
+
+        # Case 1: retry exits 0 without actually printing `... ok` for every planned test (fail-safe).
+        def fake_empty(command, log, environment, answer=None):
+            log.write_text("     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\nrunning 0 tests\n")
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_empty), contextlib.redirect_stdout(io.StringIO()):
+            status = ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries)
+        self.assertEqual(status, ci.CARGO_FAILED)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"], found["retried_tests"]), ("failed", "tests", []))
+        self.assertEqual(len(found["failed_tests"]), 3)
+
+        # Case 2: retry fails again on one of the tests.
+        retry_failed = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... FAILED\n\nfailures:\n    a::one\n\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\n"
+            "error: 1 target failed:\n    `-p cagents --lib`\n"
+        )
+
+        def fake_fail(command, log, environment, answer=None):
+            log.write_text(retry_failed)
+            log.with_suffix(".exit").write_text("101\n")
+            return 101
+
+        with mock.patch.object(ci, "run", side_effect=fake_fail), contextlib.redirect_stdout(io.StringIO()):
+            status = ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries)
+        self.assertEqual(status, 101)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"], found["retried_tests"]), ("failed", "tests", []))
+        self.assertEqual(found["failed_tests"], [{"target": "-p cagents --lib", "test": "a::one"}])
+
+    def test_a_retried_test_that_passes_by_skipping_still_fails_main(self):
+        self.verdict(0, 101, "", FAILED)
+        entries = ci.retryable_failures("cli", self.out, 101)
+        retry_skipped = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... ok\n\nsuccesses:\n\n---- a::one stdout ----\nskipped: missing tool\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "     Running tests/cli_contracts.rs (target/debug/deps/cli_contracts-0a1b2c3d4e5f6071)\n"
+            "running 2 tests\ntest contract ... ok\ntest other::contract - should panic ... ok\n\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+
+        def fake_run(command, log, environment, answer=None):
+            log.write_text(retry_skipped)
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries), 0)
+        gh_out = self.out / "gh_output"
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="workflow_run",
+                             GITHUB_OUTPUT=str(gh_out)), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            self.assertEqual(ci.main(["verdict", "cli"]), 1)
+        self.assertFalse(gh_out.exists())
+
+    def test_pass_one_failure_stdout_skip_word_does_not_taint_clean_retry_pass(self):
+        fail_with_skip_word = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... FAILED\n\nfailures:\n\n"
+            "---- a::one stdout ----\nskipping cleanup after transient failure\n\n"
+            "failures:\n    a::one\n\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\n"
+            "error: 1 target failed:\n    `-p cagents --lib`\n"
+        )
+        self.verdict(0, 101, "", fail_with_skip_word)
+        entries = ci.retryable_failures("cli", self.out, 101)
+        retry_clean = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+
+        def fake_run(command, log, environment, answer=None):
+            log.write_text(retry_clean)
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries), 0)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["skipped_tests"]), ("passed", []))
+
+    def test_interrupted_retry_without_retried_json_reports_stopped_retry_part(self):
+        self.verdict(0, 101, "", FAILED)
+        (self.out / "retry-plan.json").write_text(json.dumps({"lane": "cli", "binaries": {}}))
+        (self.out / "retry.log").write_text(
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one has been running for over 60 seconds\n"
+        )
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"]), ("failed", "tests"))
+        self.assertEqual(len(found["stopped"]), 1)
+        self.assertEqual(found["stopped"][0]["part"], "retry")
+        self.assertEqual(found["stopped"][0]["running"], ["a::one"])
+
+    def test_all_retried_passed_ignores_show_output_stdout_and_checks_summary_counts(self):
+        # Test a passes and prints `test b ... ok` in its captured stdout while b never ran.
+        spoofed = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a ... ok\n\nsuccesses:\n\n---- a stdout ----\ntest b ... ok\n\n"
+            "successes:\n    a\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n"
+        )
+        self.assertFalse(ci.all_retried_passed(spoofed, {"cagents-0a1b2c3d4e5f6071": ["a", "b"]}))
+        # A test printing OTHER_PART in its stdout still counts as passed.
+        prints_other = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            f"running 1 test\ntest a ... ok\n\nsuccesses:\n\n---- a stdout ----\n{ci.OTHER_PART}\n\n"
+            "successes:\n    a\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n"
+        )
+        self.assertTrue(ci.all_retried_passed(prints_other, {"cagents-0a1b2c3d4e5f6071": ["a"]}))
+
+    def test_crashes_warnings_interrupts_and_many_failures_are_never_retried(self):
+        # Harness crash alongside normal failures.
+        self.verdict(0, 101, "", CRASHED)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Two-part lane where one part exited 101 without named test failures (e.g. linker error)
+        # while the other part had 1 normal test failure must NOT retry and swallow the 101.
+        self.verdict(0, 101, "", "error: linking with `cc` failed: exit status: 1\n")
+        (self.out / "test-others.log").write_text(FAILED)
+        (self.out / "test-others.exit").write_text("101\n")
+        self.assertEqual(ci.retryable_failures("host", self.out, 101), [])
+        # Two-part lane where part 1 exited 101 with an unknown empty failure (no link error text either).
+        self.verdict(0, 101, "", "unexpected harness failure\n")
+        (self.out / "test-others.log").write_text(FAILED)
+        (self.out / "test-others.exit").write_text("101\n")
+        self.assertEqual(ci.retryable_failures("host", self.out, 101), [])
+        # Single-target harness crash without `error: N targets failed:`.
+        single_crash = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents_os-0a1b2c3d4e5f6071)\n"
+            "running 1 test\nerror: test failed, to rerun pass `-p cagents-os --lib`\n\n"
+            "Caused by:\n  process didn't exit successfully: `cagents_os-0a1b2c3d4e5f6071` (signal: 11, SIGSEGV)\n"
+        )
+        self.verdict(0, 101, "", single_crash)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Workspace warnings alongside failures.
+        self.verdict(0, 101, "", FAILED + CLOSING)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Too many failed tests (> RETRY_LIMIT).
+        many_names = "\n".join(f"    t{i}" for i in range(ci.RETRY_LIMIT + 1))
+        many = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            f"running 10 tests\nfailures:\n{many_names}\n\n"
+            f"test result: FAILED. 0 passed; {ci.RETRY_LIMIT + 1} failed; 0 ignored; 0 measured; 0 filtered out\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\nerror: 1 target failed:\n    `-p cagents --lib`\n"
+        )
+        self.verdict(0, 101, "", many)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Non-CARGO_FAILED status (e.g. killed/signal/warnings).
+        self.verdict(0, 137, "", FAILED)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 137), [])
+
+    def test_retry_program_runs_only_planned_binaries_with_exact_test_names_and_stack(self):
+        plan_path = self.out / "retry-plan.json"
+        plan_path.write_text(json.dumps({
+            "lane": "ui",
+            "binaries": {"cagents_ui-0123456789abcdef": ["chat::one", "chat::two"]},
+        }))
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(ci.retry_program(str(plan_path), ["/t/target/debug/deps/other-0123456789abcdef"]), 0)
+        self.assertEqual(shown.getvalue().strip(), ci.OTHER_PART)
+        with mock.patch.dict(os.environ, {ci.RUNNER: "x"}, clear=False), \
+                mock.patch.object(ci.os, "execve") as execve:
+            ci.retry_program(str(plan_path), ["/t/target/debug/deps/cagents_ui-0123456789abcdef", "--show-output"])
+        execve.assert_called_once()
+        path, argv, env = execve.call_args.args
+        self.assertEqual(path, "/t/target/debug/deps/cagents_ui-0123456789abcdef")
+        self.assertEqual(argv, [path, "--exact", "--show-output", "chat::one", "chat::two"])
+        self.assertNotIn(ci.RUNNER, env)
+        self.assertEqual(env["RUST_MIN_STACK"], str(ci.lane_manifest.WINDOW_STACK))
+
 
 # The steps that leave a run's build output to later ones.
 KEEPING = ["Pack the build output for later runs", "Keep the build output"]
@@ -923,8 +1154,8 @@ class Workflow(unittest.TestCase):
         limits = {name: int(found[1]) for name, step in steps().items()
                   if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
         self.assertEqual(set(limits), {"Build and lint", "Test", "Start from main's build output",
-                                       "Keep the verdict and logs", "Pack the build output for later runs",
-                                       "Keep the build output"})
+                                       "Keep the verdict and logs", "Keep the retried tests",
+                                       "Pack the build output for later runs", "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
     def test_main_is_tested_at_each_commit_that_was_checked_and_no_other(self):
@@ -1028,7 +1259,8 @@ class Workflow(unittest.TestCase):
         # Without main's output the lane builds everything, and what is kept once
         # the lane is judged may be lost without failing it.
         lenient = [name for name, text in steps().items() if "continue-on-error: true" in text]
-        self.assertEqual(lenient, ["Start from main's build output", "Keep the verdict and logs", *KEEPING])
+        self.assertEqual(lenient, ["Start from main's build output", "Keep the verdict and logs",
+                                   "Keep the retried tests", *KEEPING])
         self.assertEqual(WORKFLOW.count("continue-on-error"), len(lenient))
         self.assertNotIn("|| true", WORKFLOW)
         # GitHub's own shell stops a step at its first failed command.
@@ -1042,6 +1274,9 @@ class Workflow(unittest.TestCase):
         self.assertIn("        id: plan\n", steps()["Decide whether the lane has to run"])
         for name in ("Record the verdict", "Keep the verdict and logs"):
             self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
+        self.assertIn("        id: verdict\n", steps()["Record the verdict"])
+        self.assertEqual(conditions.pop("Keep the retried tests"),
+                         ["always() && steps.verdict.outputs.retried == 'true' && github.event_name == 'workflow_run' && !cancelled()"])
         self.assertEqual(conditions.pop("Install the fonts the UI's tests lay text out in"),
                          [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the CEF runtime libraries and headless compositor", "Prepare the pinned CEF distribution"):

@@ -643,13 +643,13 @@ fn board_seed_publishes_rollback_read_only_and_step_persists_without_duplicate()
         after.here.skipped,
         Some(WentBack {
             version: "0.2.21".into(),
-            reason: "It ended (signal: 11)".into(),
+            reason: "It ended unexpectedly".into(),
         }),
         "About must keep reporting the skipped version after went_back is dismissed"
     );
     assert_eq!(
         after.stands(),
-        "Skipped 0.2.21 — It ended (signal: 11). Waiting for a newer version."
+        "Skipped 0.2.21 — It ended unexpectedly. Waiting for a newer version."
     );
 }
 

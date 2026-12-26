@@ -701,6 +701,7 @@ impl Cagents {
             return Task::none();
         };
         let replacement = recovery.replacement().clone();
+        let snapshot = handle.snapshot();
         let (state, background) = handle.take_activity();
         let activity = Activity::new(replacement.launch.provider, state);
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
@@ -728,13 +729,29 @@ impl Cagents {
         // It may have asked since it was attached.
         runtime.follow_waiting(activity.state);
         runtime.refresh();
+        let stop_target = runtime.take_stop_on_return();
+        let should_stop = stop_target.is_some_and(|stop| {
+            let check_snapshot = if runtime.snapshot.items.is_empty()
+                && runtime.snapshot.generation == snapshot.generation
+            {
+                &snapshot
+            } else {
+                &runtime.snapshot
+            };
+            !runtime.provider_stopped() && stop.matches(&runtime.session, check_snapshot)
+        });
         self.decision_inbox.clear_disconnected(replacement_id);
         self.sync_decision_inbox_summary();
         self.lifecycle.remove(card);
         self.set_residency(card, Residency::Hot);
         self.resolve_notice(NoticeKey::ChatAttach(card));
         self.observe_agent_status_for_card(card, Some(activity), background);
-        self.ask_unconfirmed(target)
+        let stop_returned = if should_stop {
+            self.interrupt_live_turn(target)
+        } else {
+            Task::none()
+        };
+        Task::batch([stop_returned, self.ask_unconfirmed(target)])
     }
 
     pub(in crate::app) fn chat_has_reopening_attachment(&self, card: CardId) -> bool {

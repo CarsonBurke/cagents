@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Shared Apple Silicon release workflow steps for .github/workflows/release.yml
-# so build-macos-shard, build-macos (macos-15) and build-macos-fallback
-# (macos-26) share one verification, toolchain and packaging path.
+# so the racing macos-15/macos-26 shard and packaging jobs share one
+# verification, toolchain and packaging path.
 set -euo pipefail
 
 PROGRAM=release-macos-steps
@@ -79,6 +79,11 @@ install_toolchains() {
     local sccache_size=${SCCACHE_SIZE:-1500M}
     local zig_name archive sccache_name sccache_archive
     test "$(uname -m)" = arm64
+    sw_vers || :
+    xcodebuild -version || :
+    printf 'macOS SDK: %s (deployment floor from install-macos.sh: %s.0)\n' \
+        "$(xcrun --show-sdk-version 2>/dev/null || echo unknown)" \
+        "$(sed -n 's/^MINIMUM_MACOS_MAJOR=//p' install-macos.sh)"
     cargo --version  # rustup reads the pinned rust-toolchain.toml
     if [[ ${MACOS_SCCACHE_OUTCOME:-} != success ]]; then
         rm -rf -- "$RUNNER_TEMP/sccache-cache" ~/.cargo/registry/cache ~/.cargo/registry/index ~/.cargo/git/db
