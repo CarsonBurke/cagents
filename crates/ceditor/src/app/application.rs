@@ -704,8 +704,9 @@ impl Application for Editor {
                     {
                         tab.pending_file = None;
                         tab.clear_pending_view();
-                        return Task::none();
+                        return self.apply_carried_text(id);
                     }
+                    let mut failed = false;
                     match result {
                         Ok(resolved) => {
                             pending.canonical = Some(resolved.canonical);
@@ -718,9 +719,14 @@ impl Application for Editor {
                                 self.history.discard(direction);
                             }
                             self.push_notice(error);
+                            failed = true;
                         }
                     }
-                    self.resume_pending_files()
+                    if failed {
+                        Task::batch([self.apply_carried_text(id), self.resume_pending_files()])
+                    } else {
+                        self.resume_pending_files()
+                    }
                 }
                 Message::Navigate(direction) => {
                     self.clear_pending_sidebar_focus();
@@ -1175,7 +1181,6 @@ impl Application for Editor {
                         | RepositoryAction::FileLoadedAt { identity, .. } => Some(identity.clone()),
                         _ => None,
                     };
-                    let file_loaded = loaded_file_identity.is_some();
                     let background_loaded =
                         matches!(action, RepositoryAction::DocumentReloaded { .. });
                     let focus_loaded = matches!(
@@ -1211,6 +1216,14 @@ impl Application for Editor {
                     let accepted_selected = loaded_file_identity
                         .as_ref()
                         .is_none_or(|identity| tab.runtime.accepts_selected(identity));
+                    let accepted_document_read = match &action {
+                        RepositoryAction::FileLoaded { identity, .. }
+                        | RepositoryAction::FileLoadedAt { identity, .. }
+                        | RepositoryAction::DocumentReloaded { identity, .. } => {
+                            tab.runtime.accepts_selected(identity)
+                        }
+                        _ => false,
+                    };
                     let restoring_reload = tab.runtime.retains_reload_buffer();
                     let measures = action.measures_comments();
                     let suppress_focus = accepted_selected
@@ -1286,7 +1299,8 @@ impl Application for Editor {
                         model.set_file_search(search);
                         tab.sidebar.source_control = Some(model);
                     }
-                    if back_to_files && tab.runtime.selected_path().is_none() {
+                    let left_file = back_to_files && tab.runtime.selected_path().is_none();
+                    if left_file {
                         tab.show_folder();
                         tab.suppress_editor_focus = None;
                     }
@@ -1341,7 +1355,7 @@ impl Application for Editor {
                         }
                         tasks.push(self.save_settings(false));
                     }
-                    if file_loaded {
+                    if accepted_document_read || left_file {
                         tasks.push(self.apply_carried_text(id));
                     }
                     if accepted_file_list

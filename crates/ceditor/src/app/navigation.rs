@@ -322,6 +322,11 @@ impl Editor {
             .runtime
             .update(RepositoryAction::BackToFiles { card: id });
         tab.show_folder();
-        Task::batch([select, repository_task(task), self.drain(id)])
+        Task::batch([
+            select,
+            repository_task(task),
+            self.apply_carried_text(id),
+            self.drain(id),
+        ])
     }
 }

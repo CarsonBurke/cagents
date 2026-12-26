@@ -7543,6 +7543,135 @@ fn edits_older_than_a_renamed_file_still_have_to_be_chosen() {
     );
 }
 
+/// If a file watcher event arrives while a renamed file is still being read,
+/// the first `FileLoadedAt` is discarded for a `DocumentReloaded` re-read.
+/// Carried edits must stay with the reopening file through the re-read, and
+/// closing or starting another file operation during that window must wait.
+#[test]
+fn carried_edits_survive_a_watched_reread_and_close_while_reopening() {
+    use cosmic::iced::futures::StreamExt;
+
+    let (_directory, root) = plain_folder();
+    let configuration = tempfile::tempdir().unwrap();
+    let mut app = configured(&configuration);
+    let id = open_real_folder(&mut app, &root, Some("a.txt"));
+    paste(&mut app, id, "unsaved ");
+    std::fs::write(root.join("a.txt"), "agent\n").unwrap();
+
+    file_command(&mut app, id, "a.txt", FileCommand::Rename);
+    drop(app.update(Message::FileNameChanged("b.txt".into())));
+    let task = app.update(Message::SubmitFileOperation);
+
+    let mut triggered_reread = false;
+    let mut saw_document_reloaded = false;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let mut pending = vec![task];
+            while let Some(task) = pending.pop() {
+                if let Some(mut stream) = iced::runtime::task::into_stream(task) {
+                    while let Some(action) = stream.next().await {
+                        let iced::runtime::Action::Output(cosmic::Action::App(message)) = action
+                        else {
+                            continue;
+                        };
+                        if !triggered_reread
+                            && matches!(
+                                &message,
+                                Message::Repository(RepositoryAction::FileLoadedAt { identity, .. })
+                                    if identity.path == Path::new("b.txt")
+                            )
+                        {
+                            triggered_reread = true;
+                            let recipes = cosmic::iced::advanced::subscription::into_recipes(
+                                app.tab(id).unwrap().runtime.document_subscription(id),
+                            );
+                            let recipe = recipes.into_iter().next().expect("active document watch");
+                            let mut watch_stream =
+                                recipe.stream(cosmic::iced::futures::stream::empty().boxed());
+                            std::fs::write(root.join("b.txt"), "agent again\n").unwrap();
+                            let event =
+                                tokio::time::timeout(Duration::from_secs(5), watch_stream.next())
+                                    .await
+                                    .expect("document watch noticed the write")
+                                    .expect("document watch stream remained open");
+                            assert!(matches!(event, RepositoryAction::DocumentChanged { .. }));
+
+                            let next = app.update(message);
+                            let tab = app.tab(id).unwrap();
+                            assert!(
+                                tab.runtime.rereading_document(),
+                                "watcher bump during initial read must queue a re-read"
+                            );
+                            assert!(
+                                tab.pending_file.is_none() && tab.carried_text.is_some(),
+                                "carried edits must stay attached while the re-read is in flight"
+                            );
+                            assert!(
+                                app.file_operation_blocked(&root.join("b.txt")).is_some(),
+                                "another rename or delete must wait while carried edits are loading"
+                            );
+
+                            // Closing the tab or window while loading must wait, not shunt edits to a note.
+                            drop(app.update(Message::CloseTab(id)));
+                            assert!(app.tab(id).is_some());
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+                            app.exiting = true;
+                            drop(app.continue_exit());
+                            assert!(!app.exiting);
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+
+                            // A stale FileLoaded from before the rename must not disturb carried edits.
+                            let (_, stale_identity) =
+                                RepositoryRuntime::selection_fixture(id, "a.txt");
+                            drop(
+                                app.update(Message::Repository(RepositoryAction::FileLoaded {
+                                    identity: stale_identity,
+                                    result: Err(cagents_ui_kit::editor::FileIoError::Io(
+                                        "stale".into(),
+                                    )),
+                                })),
+                            );
+                            assert!(app.tab(id).unwrap().carried_text.is_some());
+
+                            pending.push(next);
+                            continue;
+                        }
+                        if matches!(
+                            &message,
+                            Message::Repository(RepositoryAction::DocumentReloaded { identity, .. })
+                                if identity.path == Path::new("b.txt")
+                        ) {
+                            saw_document_reloaded = true;
+                        }
+                        pending.push(app.update(message));
+                    }
+                }
+            }
+        });
+
+    assert!(triggered_reread, "expected initial FileLoadedAt for b.txt");
+    assert!(
+        saw_document_reloaded,
+        "expected watcher-triggered DocumentReloaded to settle b.txt"
+    );
+    let tab = app.tab(id).unwrap();
+    assert_eq!(tab.runtime.selected_path(), Some(Path::new("b.txt")));
+    assert_eq!(tab.runtime.editor_text().unwrap(), "unsaved saved\n");
+    assert!(tab.runtime.has_save_conflict());
+    assert!(tab.carried_text.is_none());
+    assert!(
+        app.tabs.iter().all(|tab| !app.tab_is_untitled(tab)),
+        "carried edits must land in the renamed tab, not be shunted into a note"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("b.txt")).unwrap(),
+        "agent again\n"
+    );
+}
+
 #[test]
 fn closing_waits_for_a_renamed_file_to_take_its_carried_edits() {
     let (_directory, root) = plain_folder();

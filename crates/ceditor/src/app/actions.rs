@@ -1080,13 +1080,16 @@ impl Editor {
             tab.suppress_editor_focus = None;
         }
         if RepoPath::parse(&path).is_err() {
-            return Task::none();
+            return self.apply_carried_text(id);
         }
         // Leaving waits for a save already owed; edits that need the reader
         // stay where they are, and the file opens beside them.
         let Some(save) = self.leave_file(id) else {
             let beside_focus = focus_sidebar.map(|(_, target, opener)| (target, opener));
-            return self.open_beside_with_focus(id, path, None, line, beside_focus);
+            return Task::batch([
+                self.apply_carried_text(id),
+                self.open_beside_with_focus(id, path, None, line, beside_focus),
+            ]);
         };
         let awaits_save = self
             .tab(id)
@@ -1328,12 +1331,14 @@ impl Editor {
                 if let OpenOrigin::History(_, epoch) = pending.origin
                     && epoch != self.selection_epoch
                 {
+                    tasks.push(self.apply_carried_text(id));
                     continue;
                 }
                 if let Ok(path) = RepoPath::parse(&pending.path) {
                     tasks.push(self.open_working_change(id, &path, area, pending.origin));
                     tasks.push(self.drain(id));
                 }
+                tasks.push(self.apply_carried_text(id));
                 continue;
             }
             let owner = self.file_owner(&canonical).filter(|owner| *owner != id);
@@ -1343,6 +1348,7 @@ impl Editor {
                 OpenOrigin::History(direction, epoch) => {
                     if epoch != self.selection_epoch {
                         self.tab_mut(id).unwrap().pending_file = None;
+                        tasks.push(self.apply_carried_text(id));
                         continue;
                     }
                     let Some(from) = self.current().map(Tab::location) else {
@@ -1374,6 +1380,7 @@ impl Editor {
                 if let Some(line) = line {
                     tasks.push(self.go_to_line_when_open(owner, &canonical, line));
                 }
+                tasks.push(self.apply_carried_text(id));
                 continue;
             }
             let Some(tab) = self.tab_mut(id) else {
@@ -1389,6 +1396,7 @@ impl Editor {
                 if pending.focus_editor && self.active == Some(id) {
                     tasks.push(self.focus_active_editor());
                 }
+                tasks.push(self.apply_carried_text(id));
                 continue;
             }
             let file_name = pending
@@ -1415,8 +1423,12 @@ impl Editor {
             if let Some(line) = line {
                 tab.runtime.go_to_line_on_open(line.line, line.column);
             }
+            let settled_carried = tab.carried_text.is_some() && !tab.runtime.document_opening();
             if travel {
                 self.active = Some(id);
+            }
+            if settled_carried {
+                tasks.push(self.apply_carried_text(id));
             }
             tasks.push(self.drain(id));
         }
@@ -1674,7 +1686,14 @@ impl Editor {
             .tabs
             .iter()
             .filter(|tab| id.is_none_or(|id| tab.id == id) && tab.carried_text.is_some())
-            .map(|tab| (tab.id, tab.pending_file.is_some()))
+            .map(|tab| {
+                let opening = tab.pending_file.is_some()
+                    || (tab.runtime.document_opening()
+                        && tab.carried_text.as_ref().is_some_and(|(path, _)| {
+                            tab.runtime.selected_path() == Some(path.as_path())
+                        }));
+                (tab.id, opening)
+            })
             .collect();
         if carrying.is_empty() {
             return None;
