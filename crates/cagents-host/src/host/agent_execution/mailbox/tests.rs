@@ -3333,7 +3333,7 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
     assert_eq!(
         fixture
             .courier
-            .hand_now(&fixture.host, message, None)
+            .hand_now(&fixture.host, message, None, None)
             .unwrap(),
         None,
         "a turn that cannot be steered keeps it waiting"
@@ -3342,7 +3342,7 @@ fn a_sender_learns_how_its_message_reached_the_conversation() {
     assert_eq!(
         fixture
             .courier
-            .hand_now(&fixture.host, message, None)
+            .hand_now(&fixture.host, message, None, None)
             .unwrap(),
         Some((fixture.session, Taken::Steered))
     );
@@ -3467,7 +3467,7 @@ fn a_sender_waits_briefly_for_a_steer_its_provider_takes_at_the_turns_next_step(
     let started = Instant::now();
     let handed = fixture
         .courier
-        .hand_now(&fixture.host, &message, None)
+        .hand_now(&fixture.host, &message, None, None)
         .unwrap();
     assert!(
         started.elapsed() < SENDING_WAIT + Duration::from_secs(1),
@@ -3500,7 +3500,7 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap();
     let handed = fixture
         .courier
-        .hand_now(&fixture.host, &message, None)
+        .hand_now(&fixture.host, &message, None, None)
         .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
@@ -3519,7 +3519,7 @@ fn a_sender_whose_message_a_courier_pass_took_first_is_told_it_was_handed_over()
         .unwrap();
     let handed = fixture
         .courier
-        .hand_now(&fixture.host, &message, None)
+        .hand_now(&fixture.host, &message, None, None)
         .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
@@ -3546,7 +3546,7 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     );
     let handed = fixture
         .courier
-        .hand_now(&fixture.host, &message, None)
+        .hand_now(&fixture.host, &message, None, None)
         .unwrap();
     assert_eq!(handed, None);
     assert_eq!(
@@ -3563,7 +3563,7 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     assert_eq!(
         fixture
             .courier
-            .hand_now(&fixture.host, &message, None)
+            .hand_now(&fixture.host, &message, None, None)
             .unwrap(),
         None
     );
@@ -3581,7 +3581,7 @@ fn a_sender_is_told_of_no_arrival_the_courier_would_not_give() {
     let message = fixture.messages[0].clone();
     let handed = fixture
         .courier
-        .hand_now(&fixture.host, &message, None)
+        .hand_now(&fixture.host, &message, None, None)
         .unwrap();
     assert_eq!(handed, Some((fixture.session, Taken::Unconfirmed)));
     assert_eq!(told(&message, handed), HANDED);
@@ -4655,7 +4655,14 @@ fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
     let notices = registry
         .lock()
         .unwrap()
-        .peek_session_messages(Some(sender), None, &Inbox::default())
+        .peek_session_messages(
+            Some(sender),
+            None,
+            &Inbox {
+                all: false,
+                replies_to: None,
+            },
+        )
         .unwrap();
     assert_eq!(notices.len(), 1, "sender must hear it once");
     assert!(
@@ -4672,9 +4679,67 @@ fn unreopenable_resting_halves_notify_sender_once_and_do_not_spin() {
     let notices = registry
         .lock()
         .unwrap()
-        .peek_session_messages(Some(sender), None, &Inbox::default())
+        .peek_session_messages(
+            Some(sender),
+            None,
+            &Inbox {
+                all: false,
+                replies_to: None,
+            },
+        )
         .unwrap();
     assert_eq!(notices.len(), 1, "notice must not be repeated");
+
+    // A second message from another sender also notifies that sender once,
+    // without spinning or repeating the first sender's notice.
+    let sender_b = Lineage(TerminalId::new());
+    registry
+        .lock()
+        .unwrap()
+        .post_message(&Message {
+            id: MessageId::new(),
+            from: Party {
+                lineage: Some(sender_b),
+                ..Party::user()
+            },
+            to: Party {
+                lineage: Some(lineage),
+                ..Party::user()
+            },
+            reply_to: None,
+            body: "Second sender".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms: super::super::now() + 1,
+        })
+        .unwrap();
+    assert_eq!(fixture.courier.deliver(host, true).unwrap(), None);
+    let notices_b = registry
+        .lock()
+        .unwrap()
+        .peek_session_messages(
+            Some(sender_b),
+            None,
+            &Inbox {
+                all: false,
+                replies_to: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(notices_b.len(), 1, "second sender must hear it once");
+    let notices_a = registry
+        .lock()
+        .unwrap()
+        .peek_session_messages(
+            Some(sender),
+            None,
+            &Inbox {
+                all: false,
+                replies_to: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(notices_a.len(), 1, "first sender's notice must not repeat");
 }
 
 #[test]
@@ -4693,8 +4758,8 @@ fn exact_session_id_in_send_targets_that_half() {
 
     let first: TerminalId = "00000001-0000-4000-8000-000000000001".parse().unwrap();
     let second: TerminalId = "ffffffff-0000-4000-8000-000000000002".parse().unwrap();
-    let first_actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
-    let second_actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
+    let mut first_actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
+    let mut second_actor = crate::chat::runtime::courier_tests::RequestRaceFixture::new();
     let insert_live = |id: TerminalId, handle: chat::runtime::Handle| {
         let mut recipe =
             crate::model::LaunchRecipe::shell(fixture._directory.path().into()).unwrap();

@@ -1176,6 +1176,7 @@ impl Registry {
     /// is hosted, prefers `preferred`, then a session with an open pane, then
     /// the newest in lineage succession. Messages with no live successor keep
     /// waiting for their session.
+    #[cfg(test)]
     pub(crate) fn retarget_exact_messages(
         &mut self,
         live: &BTreeMap<TerminalId, Lineage>,

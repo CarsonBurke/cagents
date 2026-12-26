@@ -674,13 +674,17 @@ pub(super) fn resume(
         .map(|gate| gate.lock().unwrap_or_else(|p| p.into_inner()));
     let source = descriptor(host, &registry, id, agent.as_ref())?;
     let Some(source) = source else {
-        let session = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .get(&id)
-            .filter(|record| record.provider_running())
-            .map(|record| record.session().launch.provider);
+        let session = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            (state.chat_availability(id) == crate::host::chat::Availability::Running)
+                .then(|| {
+                    state
+                        .chats
+                        .get(&id)
+                        .map(|record| record.session().launch.provider)
+                })
+                .flatten()
+        };
         return match session {
             Some(provider) => {
                 drop(starting_gate);
@@ -2060,7 +2064,9 @@ fn descriptor_in(
     let reader = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         match state.chats.get(&id) {
-            Some(record) if record.provider_running() => return Ok(None),
+            Some(_) if state.chat_availability(id) == crate::host::chat::Availability::Running => {
+                return Ok(None);
+            }
             Some(record) if record.handle().is_read_only_history() => {
                 Some(record.current_session())
             }
@@ -2115,12 +2121,9 @@ pub(super) enum Resolved<'a> {
     Stopped(TerminalId, Option<String>),
 }
 
-/// The one conversation `handle` names among the listed provider sessions
-/// and open agents, by an open agent's `--name` handle or by session, lineage
-/// or agent ID (whole or a prefix), as `cagents send` names its recipient. A
 /// Whether `member` truly has a provider process running (or starting) now.
-/// A parked chat has no running provider and must not be reported as already
-/// running by `cagents resume`.
+/// A parked or retiring chat has no running provider and must not be reported
+/// as already running by `cagents resume`.
 fn member_runs(host: &SharedHost, member: &Member) -> bool {
     if member.exited {
         return false;
@@ -2135,6 +2138,9 @@ fn member_runs(host: &SharedHost, member: &Member) -> bool {
     }
 }
 
+/// The one conversation `handle` names among the listed provider sessions
+/// and open agents, by an open agent's `--name` handle or by session, lineage
+/// or agent ID (whole or a prefix), as `cagents send` names its recipient. A
 /// lineage with a running session resolves to that session; `latest_first`
 /// reads a lineage's sessions, latest first, `mine` says whether the caller
 /// may resume a session, `runs` says whether a member actually has a running
@@ -2268,7 +2274,9 @@ pub(super) fn resolve<'a>(
         .copied()
         .filter(|member| runs(member))
         .min_by_key(|member| {
+            let exact_match = member.session.id != lineage_id.0 && matches(&member.session.id);
             (
+                !exact_match,
                 member.session.surface != Surface::Chat,
                 !has_pane(member.session.id),
                 std::cmp::Reverse(member.active_at),

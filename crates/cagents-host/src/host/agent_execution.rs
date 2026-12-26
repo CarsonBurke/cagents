@@ -1830,8 +1830,6 @@ pub(in crate::host) fn reopen_for_prompt(
     resume::reopen(host, source, resume::Basis::Prompt).map(|reopened| reopened.session)
 }
 
-/// Restarts a parked provider for work addressed to its conversation, without
-/// submitting a managed run. The caller can retry when the exact attachment
 pub(super) enum ReopenParked {
     Reopened(TerminalId, chat::runtime::Handle),
     /// Another start or availability transition is in progress; retry later.
@@ -1843,12 +1841,14 @@ pub(super) enum ReopenParked {
 
 pub(super) fn chat_activity_at(handle: &chat::runtime::Handle) -> Option<u64> {
     let latest = handle.latest();
-    [latest.finished_at, latest.started_at]
+    [handle.finished_at(), latest.finished_at, latest.started_at]
         .into_iter()
         .flatten()
         .max()
 }
 
+/// Restarts a parked provider for work addressed to its conversation, without
+/// submitting a managed run. The caller can retry when the exact attachment
 /// or the agent's start gate is already changing hands.
 pub(super) fn reopen_parked(
     host: &SharedHost,
@@ -1889,7 +1889,7 @@ pub(super) fn reopen_parked_status(
         return Err("The parked conversation no longer has a native agent".into());
     };
     if agent.closed {
-        return Err("The parked conversation's agent has closed".into());
+        return Ok(ReopenParked::Unavailable);
     }
     if source.id != id {
         // A prompt may have reopened the exact conversation first. Queued
@@ -1902,7 +1902,18 @@ pub(super) fn reopen_parked_status(
         drop(store);
         return Ok(match live_chat(host, source) {
             Some(handle) => ReopenParked::Reopened(source.id, handle),
-            None => ReopenParked::Busy,
+            None => {
+                let state = host.lock().unwrap_or_else(|p| p.into_inner());
+                if state.chat_spawning.contains_key(&source.id)
+                    || state.chat_availability(source.id) == Availability::Retiring
+                {
+                    ReopenParked::Busy
+                } else {
+                    // The agent has already moved to `source.id`; this older
+                    // half is stale and should not block trying `source.id`.
+                    ReopenParked::Unavailable
+                }
+            }
         });
     }
     drop(store);
@@ -4863,37 +4874,35 @@ fn retire_superseded_parked_predecessors(
     if candidates.is_empty() {
         return Ok(());
     }
-    let removed: Vec<(TerminalId, super::chat::Record)> = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !restart.is_current(&state) {
-            return Ok(());
-        }
-        let mut removed = Vec::new();
-        for predecessor in candidates {
-            if state.chat_spawning.contains_key(&predecessor) {
-                continue;
+    let removed: Vec<(TerminalId, super::chat::Record)> =
+        {
+            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if !restart.is_current(&state) {
+                return Ok(());
             }
-            let superseded = state.chats.get(&predecessor).is_some_and(|record| {
-                if !record.handle().provider_parked() {
-                    return false;
+            let mut removed = Vec::new();
+            for predecessor in candidates {
+                if state.chat_spawning.contains_key(&predecessor) {
+                    continue;
                 }
-                let previous = record.current_session();
-                previous.launch.provider == successor.launch.provider
-                    && previous
-                        .launch
-                        .session_id
-                        .as_ref()
-                        .is_none_or(|id| Some(id) == successor.launch.session_id.as_ref())
-            });
-            if superseded && let Some(record) = state.remove_chat(predecessor) {
-                removed.push((predecessor, record));
+                let superseded =
+                    state.chat_availability(predecessor) == super::chat::Availability::Parked
+                        && state.chats.get(&predecessor).is_some_and(|record| {
+                            let previous = record.current_session();
+                            previous.launch.provider == successor.launch.provider
+                                && previous.launch.session_id.as_ref().is_none_or(|id| {
+                                    Some(id) == successor.launch.session_id.as_ref()
+                                })
+                        });
+                if superseded && let Some(record) = state.remove_chat(predecessor) {
+                    removed.push((predecessor, record));
+                }
             }
-        }
-        if !removed.is_empty() {
-            state.inventory_changed();
-        }
-        removed
-    };
+            if !removed.is_empty() {
+                state.inventory_changed();
+            }
+            removed
+        };
     for (predecessor, record) in removed {
         drop(record);
         super::state::retire_unattached_upgrade_chat(host, predecessor);
