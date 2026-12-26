@@ -353,7 +353,7 @@ impl Back {
 #[serde(default)]
 pub struct Unfit {
     pub program: PathBuf,
-    /// One clause for a person, such as "it ended (signal: 11)".
+    /// One clause for a person, such as "it ended unexpectedly".
     pub reason: String,
 }
 
@@ -1250,10 +1250,13 @@ impl Service {
                     }
                 }
                 Some((_, Heard::Ended(status))) => {
-                    return Ok(Warmed::Refused(format!(
-                        "it ended before it was ready{}",
-                        how(status)
-                    )));
+                    if let Some(status) = status {
+                        tracing::warn!(%status, "the next daemon ended before it was ready");
+                        eprintln!(
+                            "cagentsd supervisor: the next daemon ended before it was ready ({status})"
+                        );
+                    }
+                    return Ok(Warmed::Refused(ended_before_ready(status)));
                 }
                 Some((_, Heard::Silent)) => {
                     return Ok(Warmed::Refused("it can't be heard".into()));
@@ -1382,6 +1385,10 @@ impl Service {
                     }
                 }
                 Some((_, Heard::Ended(status))) => {
+                    if let Some(status) = status {
+                        tracing::warn!(%status, "the new daemon ended during its trial");
+                        eprintln!("cagentsd supervisor: the new daemon ended ({status})");
+                    }
                     return Ok(Proved::Failed(format!("it ended{}", how(status)).into()));
                 }
                 Some((_, Heard::Silent)) => {
@@ -1390,7 +1397,7 @@ impl Service {
                 None if health.healthy => break,
                 None if self.served.is_some() => {
                     return Ok(Proved::Failed(
-                        "it didn't say that everything goes on".into(),
+                        "it didn't finish restoring your sessions".into(),
                     ));
                 }
                 None => return Ok(Proved::Failed("it didn't serve in time".into())),
@@ -1435,6 +1442,12 @@ impl Service {
                 return Ok(Some(Proved::Settled));
             }
             Warmed::Without(Outcome::Died(status)) => {
+                if let Some(status) = status {
+                    tracing::warn!(%status, "the new daemon ended while handing back");
+                    eprintln!(
+                        "cagentsd supervisor: the new daemon ended while handing back ({status})"
+                    );
+                }
                 old.kill()?;
                 return Ok(Some(Proved::Failed(
                     format!("it ended{}", how(status)).into(),
@@ -1586,8 +1599,17 @@ fn trial() -> Duration {
 fn how(status: Option<ExitStatus>) -> String {
     match status {
         Some(status) if needs_newer(status) => format!(": {NEEDS_NEWER}"),
-        Some(status) => format!(" ({status})"),
-        None => String::new(),
+        _ => " unexpectedly".into(),
+    }
+}
+
+/// Why a warming daemon ended before becoming ready.
+fn ended_before_ready(status: Option<ExitStatus>) -> String {
+    match status {
+        Some(status) if needs_newer(status) => {
+            format!("it ended before it was ready: {NEEDS_NEWER}")
+        }
+        _ => "it ended before it was ready".into(),
     }
 }
 
@@ -3186,7 +3208,7 @@ mod tests {
             back: Some(Back {
                 unfit: Unfit {
                     program: "/versions/two/bin/cagentsd".into(),
-                    reason: "a running session wasn't taken up".into(),
+                    reason: "a running chat or terminal couldn't carry over".into(),
                 },
                 missing: Note {
                     sessions: vec![uuid::Uuid::nil()],
@@ -3253,7 +3275,7 @@ mod tests {
         assert_eq!(line.wanted(), None);
         assert_eq!(
             line.unfit().unwrap().reason,
-            "a running session wasn't taken up"
+            "a running chat or terminal couldn't carry over"
         );
     }
 
@@ -3459,5 +3481,33 @@ mod tests {
         };
         let frame = serde_json::to_vec(&word).unwrap();
         assert_eq!(daemon::supervision::LEAVING[4..], frame);
+    }
+
+    #[test]
+    fn how_hides_raw_exit_and_signal_details_except_newer_store() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exit_one = ExitStatus::from_raw(1 << 8);
+        let segv = ExitStatus::from_raw(11);
+        let newer = ExitStatus::from_raw(i32::from(daemon::NEWER_STORE_EXIT) << 8);
+
+        assert_eq!(how(None), " unexpectedly");
+        assert_eq!(how(Some(exit_one)), " unexpectedly");
+        assert_eq!(how(Some(segv)), " unexpectedly");
+        assert_eq!(how(Some(newer)), format!(": {NEEDS_NEWER}"));
+
+        assert_eq!(ended_before_ready(None), "it ended before it was ready");
+        assert_eq!(
+            ended_before_ready(Some(exit_one)),
+            "it ended before it was ready"
+        );
+        assert_eq!(
+            ended_before_ready(Some(segv)),
+            "it ended before it was ready"
+        );
+        assert_eq!(
+            ended_before_ready(Some(newer)),
+            format!("it ended before it was ready: {NEEDS_NEWER}")
+        );
     }
 }

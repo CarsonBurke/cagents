@@ -129,10 +129,14 @@ pub struct UpdateSummary {
 /// An update that the background service carries out by itself.
 pub struct UpdateFace {
     pub stands: String,
+    /// Whether `stands` reports trouble or a skipped version.
+    pub trouble: bool,
     /// The version to go on to.
     pub offer: Option<String>,
     /// The label of the button that looks for one, where nothing else does.
     pub check: Option<&'static str>,
+    /// Whether `check` can run now.
+    pub can_check: bool,
     /// The version to go back to.
     pub back: Option<String>,
     /// The address of its release notes.
@@ -941,7 +945,10 @@ fn settings_category_controls<'a>(
                 Some(face) => &face.stands,
                 None => &updates.status,
             };
-            let failed = updates.failed && updates.face.is_none();
+            let failed = match &updates.face {
+                Some(face) => face.trouble,
+                None => updates.failed,
+            };
             let noticed = updates.noticed && updates.face.is_none();
             let status = design::body(stands.clone())
                 .wrapping(iced::widget::text::Wrapping::Word)
@@ -964,10 +971,10 @@ fn settings_category_controls<'a>(
                     .width(Length::Fill)
                     .into(),
             ];
-            let check_button = |label: &'static str| -> Element<'a, Action> {
+            let check_button = |label: &'static str, enabled: bool| -> Element<'a, Action> {
                 ui_controls::button::secondary(label)
                     .id(widget::Id::new("settings.updates.check"))
-                    .on_press_maybe(updates.can_check.then_some(Action::CheckForUpdates))
+                    .on_press_maybe(enabled.then_some(Action::CheckForUpdates))
                     .into()
             };
             let installer = updates
@@ -984,7 +991,7 @@ fn settings_category_controls<'a>(
                         format!("Update to {version} — chats and terminals carry on"),
                     ));
                 }
-                update_row.extend(face.check.map(check_button));
+                update_row.extend(face.check.map(|label| check_button(label, face.can_check)));
             } else if let Some((url, _)) = installer {
                 update_row.push(release_notes_button(url));
                 update_row.push(
@@ -1016,7 +1023,11 @@ fn settings_category_controls<'a>(
                             .into(),
                     );
                 }
-                update_row.extend(updates.check_label.map(check_button));
+                update_row.extend(
+                    updates
+                        .check_label
+                        .map(|label| check_button(label, updates.can_check)),
+                );
             }
             let version = design::body(version);
             let version: Element<'a, Action> =
@@ -1064,7 +1075,7 @@ fn settings_category_controls<'a>(
                 {
                     let row = widget::row::with_children(update_row)
                         .align_y(Alignment::Center)
-                        .spacing(space::S)
+                        .spacing(space::M)
                         .width(Length::Fill);
                     let linked = updates
                         .face
@@ -6171,8 +6182,10 @@ mod keyboard_table_tests {
         let mut context = test_context(&invalid, DictationSettings::default());
         context.updates.face = Some(UpdateFace {
             stands: "0.2.21 is ready".into(),
+            trouble: false,
             offer: Some("0.2.21".into()),
             check: None,
+            can_check: false,
             back: Some("0.2.20".into()),
             notes: Some("https://example.invalid/release/0.2.21".into()),
             computers: Vec::new(),
@@ -6252,8 +6265,10 @@ mod keyboard_table_tests {
 
         let with_linked = render_texts(UpdateFace {
             stands: "Up to date".into(),
+            trouble: false,
             offer: None,
             check: None,
+            can_check: false,
             back: Some("0.2.20".into()),
             notes: None,
             computers: vec!["laptop updates when it's back".into()],
@@ -6293,8 +6308,10 @@ mod keyboard_table_tests {
 
         let without_linked = render_texts(UpdateFace {
             stands: "Up to date".into(),
+            trouble: false,
             offer: None,
             check: None,
+            can_check: false,
             back: None,
             notes: None,
             computers: Vec::new(),

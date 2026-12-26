@@ -36,14 +36,11 @@ fn status_mark(
 mod kept;
 mod notice_visibility;
 
-/// What a tab spends beside its title at its natural width: its frame and
-/// mark, then room for a close control, a chat switch and an attention mark
-/// with its count, so none of them cuts into a title the tab was sized for.
-const TAB_CHROME_WIDTH: f32 = 4.0 * space::XS
-    + design::ROW_ICON_SIZE as f32
-    + space::S
-    + 2.0 * (design::PRIMARY_CONTROL_SIZE + space::XXS)
-    + 40.0;
+/// What a tab spends beside its title at its natural width: its frame,
+/// leading provider/card icon, and optional trailing state mark. Hover
+/// actions (`switch`, `×`) overlay the trailing end on pointer hover or
+/// keyboard focus and take no resting room.
+const TAB_CHROME_WIDTH: f32 = 144.0;
 
 /// The room a page's title asks for, whatever it says: a page may change its
 /// title every second, and the tabs share the width of the longest.
@@ -3594,13 +3591,12 @@ impl Cagents {
         let status = self.tab_status(id, labels.starting);
         let attention = self.sidebar_state.card_attention(id);
         let marked = self.tab_attention(id);
-        // A status takes the place of the tab's mark, as a browser's loading
-        // or crashed tab does, rather than a slot after the title: on a
-        // shrunk tab every trailing icon is title the reader cannot see. So
-        // does what the agent is up to there, which a wider tab shows after
-        // its title: only a failure beside something it asks for keeps a
-        // mark there, since neither hides the other. The tab's tip says it.
-        let mut trailing_attention = sidebar::pane_attention_indicator(marked);
+        // At rest a tab keeps its provider/card icon on the left, its name in
+        // the middle, and any agent state mark at the trailing end (only a
+        // lifecycle status spinner/warning replaces the leading mark). Hover
+        // and keyboard actions (`switch`, `×`) overlay the trailing end via
+        // `row_end` and never steal resting room from the open tab's name.
+        let trailing_attention = sidebar::pane_attention_indicator(marked);
         let mark: Element<'_, Message> = match status_mark(status.as_ref(), marked, compact) {
             Some(TabMark::Spinner) => crate::ui_controls::activity_spinner(
                 design::TAB_STATUS_ICON_SIZE as f32,
@@ -3611,19 +3607,9 @@ impl Cagents {
                 .icon()
                 .size(design::TAB_STATUS_ICON_SIZE)
                 .into(),
-            Some(TabMark::Own) | None => match marked.state().filter(|_| compact) {
-                Some(state) => {
-                    let failed_too = state.waits_on_user() && marked.failure().is_some();
-                    trailing_attention = failed_too.then(|| {
-                        sidebar::attention_mark(
-                            crate::sidebar::AttentionState::Failed,
-                            design::ROW_ICON_SIZE,
-                        )
-                    });
-                    sidebar::attention_mark(state, design::ROW_ICON_SIZE)
-                }
-                None => self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into(),
-            },
+            Some(TabMark::Own) | None => {
+                self.card_icon(id).icon().size(design::ROW_ICON_SIZE).into()
+            }
         };
         let mut title_children = vec![
             widget::container(mark)
@@ -3743,42 +3729,64 @@ impl Cagents {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
             }
         });
-        let mut children = vec![crate::interaction::tooltip_described(
+        let title_entry: Element<'_, Message> = crate::interaction::tooltip_described(
             crate::reorder::handle(title_control, id),
             tip,
             unsaid.join("\n"),
-        )];
+        );
         // In the workspace, the tab names its slot, and marks the one what
         // is opened next goes into.
-        if let Some(mark) = self.slots_tab_mark(id) {
-            children.insert(0, mark);
-        }
+        let leading: Element<'_, Message> = match self.slots_tab_mark(id) {
+            Some(mark) => widget::row::with_children(vec![mark, title_entry])
+                .align_y(Alignment::Center)
+                .height(Length::Fill)
+                .spacing(space::XXS)
+                .width(Length::Fill)
+                .into(),
+            None => title_entry,
+        };
+
+        // Resting trailing state marks: zero width when absent, replaced on
+        // hover or keyboard focus by the tab's action controls.
+        let mut mark_items: Vec<Element<'_, Message>> = Vec::new();
         // A pane shown in another project than the one it works in
         // says so at every width, so no one mistakes whose files it edits.
-        if let Some(works_in) = chrome.and_then(|chrome| chrome.works_in.as_deref()) {
-            children.push(tooltip(
-                crate::ui_controls::passive_icon(
-                    Icon::Folder.handle(),
-                    design::TAB_STATUS_ICON_SIZE,
-                ),
-                works_in,
+        // The tab's own tooltip already carries `works_in`.
+        if chrome
+            .and_then(|chrome| chrome.works_in.as_deref())
+            .is_some()
+        {
+            mark_items.push(crate::ui_controls::passive_icon(
+                Icon::Folder.handle(),
+                design::TAB_STATUS_ICON_SIZE,
             ));
         }
-        if let Some(target) = self.dictation_microphone_in(id) {
-            // The microphone is on for this chat, wherever its tab is.
-            children.push(
+        mark_items.extend(trailing_attention);
+        let marks = (!mark_items.is_empty()).then(|| {
+            widget::row::with_children(mark_items)
+                .align_y(Alignment::Center)
+                .spacing(space::XXS)
+                .into()
+        });
+        // An active dictation microphone control stays live outside `RowEnd`
+        // so hovering the tab never hides or disables the button that stops
+        // recording.
+        let stop_dictating: Option<Element<'_, Message>> =
+            self.dictation_microphone_in(id).map(|target| {
                 crate::ui_controls::icon_button(Icon::Microphone, "Microphone on: stop dictating")
                     .selected(true)
                     .tone(crate::design::Tone::Themed(design::accent_color))
                     .id(card_control_id(id, "stop-dictating"))
                     .on_press(Message::ChatUi(chat_ui::Action::DictationStop(target)))
-                    .into(),
-            );
-        }
-        children.extend(trailing_attention);
-        // A shrunk tab keeps its room for the title: the switch stays in
-        // the tab's menu, where the close control has no equivalent.
-        if focused && !compact && self.chat_switch_available(id) {
+                    .into()
+            });
+
+        // Hover / keyboard-focus actions overlaid over the trailing end of the
+        // tab (taking any resting state mark's place) so the open tab's title
+        // is never truncated more than its neighbors'.
+        let mut action_items: Vec<Element<'_, Message>> = Vec::with_capacity(2);
+        let show_actions = focused || width >= COMPACT_HOVER_CLOSE_MIN_WIDTH;
+        if show_actions && self.chat_switch_available(id) {
             let blocker = self.chat_switch_blocker(id);
             let ready = blocker.is_none();
             let switch = crate::ui_controls::icon_button(
@@ -3791,16 +3799,19 @@ impl Cagents {
             )
             .id(card_control_id(id, "switch"))
             .on_press_maybe(ready.then_some(Message::ChatUi(chat_ui::Action::Switch(id))));
+            let switch = if compact {
+                switch.compact()
+            } else {
+                switch.dense()
+            };
             // A tooltip hides on a disabled control unless it says why, and
             // the reason is what someone pointing at it needs.
-            children.push(match blocker {
+            action_items.push(match blocker {
                 Some(reason) => switch.disabled_reason(reason).into(),
                 None => switch.into(),
             });
         }
-        if focused
-            || (self.chrome_ui.hovered_tab == Some(id) && width >= COMPACT_HOVER_CLOSE_MIN_WIDTH)
-        {
+        if show_actions {
             let close_label: crate::interaction::TipBody<'_> = {
                 let label = if self.is_workspace_slot(id) {
                     Cow::Owned(format!("Remove {title} from workspace"))
@@ -3829,21 +3840,38 @@ impl Cagents {
                     || card_control_id(id, "close"),
                     |chrome| chrome.close_id.clone(),
                 ));
-            children.push(if compact {
+            action_items.push(if compact {
                 close.compact().into()
             } else {
-                close.into()
+                close.dense().into()
             });
         }
-        let tab = crate::tab_strip::middle_click_close(
-            widget::container(
-                widget::row::with_children(children)
+
+        let tab_hovered = self.chrome_ui.hovered_tab == Some(id);
+        let region = crate::ui_controls::hover_reveal::Region::new();
+        let mut body = crate::ui_controls::row_end(leading, marks)
+            .gap(space::XXS)
+            .end_inset(space::XS)
+            .height(Length::Fill);
+        if !action_items.is_empty() {
+            let actions = widget::container(
+                widget::row::with_children(action_items)
                     .align_y(Alignment::Center)
-                    .height(Length::Fill)
-                    .spacing(space::XXS)
-                    .width(Length::Fill),
+                    .spacing(0.0),
             )
-            .padding([0.0, space::XS])
+            .padding(Padding::ZERO.right(space::XXS));
+            body = body.tab_actions(actions, &region, focused, tab_hovered);
+        }
+        let tab_content: Element<'_, Message> = match stop_dictating {
+            Some(mic) => widget::row::with_children(vec![body.into(), mic])
+                .align_y(Alignment::Center)
+                .height(Length::Fill)
+                .spacing(space::XXS)
+                .into(),
+            None => body.into(),
+        };
+        let tab_box = widget::container(tab_content)
+            .padding(Padding::ZERO.left(space::XS))
             .height(design::PRIMARY_CONTROL_SIZE)
             .id(chrome.map_or_else(
                 || card_control_id(id, "tab"),
@@ -3851,8 +3879,10 @@ impl Cagents {
             ))
             .width(width)
             .class(cosmic::theme::Container::custom(move |theme| {
-                crate::tab_strip::tab_style(theme, focused, self.chrome_ui.hovered_tab == Some(id))
-            })),
+                crate::tab_strip::tab_style(theme, focused, tab_hovered)
+            }));
+        let tab = crate::tab_strip::middle_click_close(
+            crate::ui_controls::hover_reveal::region(tab_box, &region),
             self.close_control_message(id),
         );
         let tab = crate::tab_strip::focus_outline(tab, focus_id);

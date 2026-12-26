@@ -320,6 +320,8 @@ pub enum Action {
         pressed: Button,
         answer: Result<Option<crate::update::direct::Answer>, String>,
     },
+    /// The background service answered a manual request to check again.
+    ServiceCheckAsked(Result<(), String>),
 }
 
 #[derive(Clone, Hash)]
@@ -2094,14 +2096,15 @@ impl Cagents {
             // Still retrying quietly, but the person may ask now.
             Some("Try again")
         };
+        let can_check = !development && !state.checking && !state.updating();
         UpdateSummary {
-            face: self.face_summary(&status, check_label),
+            face: self.face_summary(&status, failed, check_label, can_check),
             status,
             failed,
             noticed,
             check_label,
             open_log,
-            can_check: !development && !state.checking && !state.updating(),
+            can_check,
             apply_blocker: available
                 .as_ref()
                 .and_then(|_| self.window_update_blocker()),
@@ -2227,7 +2230,15 @@ impl Cagents {
                 }
                 self.start_update_check(CheckOrigin::Background)
             }
-            Action::CheckNow => self.start_update_check(CheckOrigin::Person),
+            Action::CheckNow => {
+                if self.face_check_in_flight() {
+                    Task::none()
+                } else if self.can_retry_service_check() {
+                    self.ask_service_to_check()
+                } else {
+                    self.start_update_check(CheckOrigin::Person)
+                }
+            }
             Action::AboutShown => {
                 if !self.about_check_due() {
                     return Task::none();
@@ -2251,6 +2262,10 @@ impl Cagents {
             Action::GoBack(version) => self.press_update(Button::GoingBack { version }),
             Action::Answered { pressed, answer } => {
                 self.update_answered(&pressed, answer);
+                Task::none()
+            }
+            Action::ServiceCheckAsked(result) => {
+                self.service_check_answered(result);
                 Task::none()
             }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {

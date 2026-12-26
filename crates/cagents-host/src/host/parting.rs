@@ -201,7 +201,8 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
             Ok(fence) => break (fence, FenceIsOurs::new()),
             Err(_) if stopping() => return LetGo::Stopping,
             Err(error) if error.kind() != io::ErrorKind::WouldBlock => {
-                return LetGo::Cant(format!("the launch fence can't be held ({error})"));
+                tracing::warn!(%error, "the launch fence can't be held");
+                return LetGo::Cant("couldn't prepare to switch versions".into());
             }
             Err(_) if Instant::now() >= patience => {
                 return LetGo::Cant("an update is running".into());
@@ -650,8 +651,8 @@ impl Waiting {
             ("it can't open the saved projects".into(), lacking(PROJECTS))
         } else if elapsed >= TAKING_UP && !self.sessions.is_empty() {
             let why = match self.sessions.len() {
-                1 => "a running session wasn't taken up".into(),
-                count => format!("{count} running sessions weren't taken up"),
+                1 => "a running chat or terminal couldn't carry over".into(),
+                count => format!("{count} running chats or terminals couldn't carry over"),
             };
             let missing = Note {
                 sessions: self.sessions.iter().map(|id| id.as_uuid()).collect(),
@@ -839,9 +840,33 @@ mod tests {
         assert_eq!(
             judge(&waiting, TAKING_UP, &[]),
             Health::Unwell(Unwell {
-                why: "a running session wasn't taken up".into(),
+                why: "a running chat or terminal couldn't carry over".into(),
                 missing: Note {
                     sessions: vec![id.as_uuid()],
+                    ..Note::default()
+                },
+            })
+        );
+        let second = TerminalId::new();
+        let multiple = Waiting::new(
+            Note {
+                sessions: vec![id.as_uuid(), second.as_uuid()],
+                ..Note::default()
+            },
+            false,
+        );
+        let mut expected_sessions = vec![id.as_uuid(), second.as_uuid()];
+        expected_sessions.sort();
+        let mut actual = judge(&multiple, TAKING_UP, &[]);
+        if let Health::Unwell(unwell) = &mut actual {
+            unwell.missing.sessions.sort();
+        }
+        assert_eq!(
+            actual,
+            Health::Unwell(Unwell {
+                why: "2 running chats or terminals couldn't carry over".into(),
+                missing: Note {
+                    sessions: expected_sessions,
                     ..Note::default()
                 },
             })

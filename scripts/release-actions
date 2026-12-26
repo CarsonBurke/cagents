@@ -744,14 +744,24 @@ files_job_missing() {
         '
 }
 
-# When JOB (or optional FALLBACK job) ran and finished in RUN's ATTEMPT, itself
+# When JOB (or, when REQUIRED_STEP is set, JOB or any racing "JOB (…)" job
+# whose REQUIRED_STEP succeeded) ran and finished in RUN's ATTEMPT, itself
 # started at HEAD, if it succeeded there, as a tab-separated pair.
 qualified_job_span() {
-    local run=$1 attempt=$2 job=$3 head=$4 fallback=${5:-}
+    local run=$1 attempt=$2 job=$3 head=$4 required_step=${5:-}
     gh api --method GET "repos/$REPOSITORY/actions/runs/$run/attempts/$attempt/jobs" -F per_page=100 \
-        | jq -r --arg job "$job" --arg fallback "$fallback" --arg sha "$head" \
+        | jq -r --arg job "$job" --arg step "$required_step" --arg sha "$head" \
             --argjson run "$run" --argjson attempt "$attempt" '
-            [.jobs[] | select((.name == $job or ($fallback != "" and .name == $fallback))
+            [.jobs[] | select(
+                (if $step != "" then
+                    (.name == $job or (.name | startswith($job + " (")))
+                    and (
+                        ((.steps // []) | length) == 0
+                        or any((.steps // [])[]; .name == $step and .conclusion == "success")
+                    )
+                 else
+                    .name == $job
+                 end)
                 and .run_id == $run and .run_attempt == $attempt
                 and .head_sha == $sha and .status == "completed" and .conclusion == "success"
                 and (.started_at | type) == "string" and (.completed_at | type) == "string")]
@@ -797,7 +807,7 @@ prepared_bundle() {
     case $platform in
         linux) label='Linux' job='Qualify the Linux bundle' ;;
         macos) label='Apple Silicon' job='Qualify the Apple Silicon bundle'
-               fallback='Qualify the Apple Silicon bundle (fallback)' ;;
+               fallback='Keep the verified Apple Silicon assets' ;;
         release) label='complete' job=$FILES_JOB ;;
         *) fail "prepared-bundle platform must be linux, macos or release, not $platform" ;;
     esac
@@ -923,7 +933,7 @@ qualified_commits() {
             else
                 for attempt in ${macos_attempts//,/ }; do
                     span=$(qualified_job_span "$run" "$attempt" 'Qualify the Apple Silicon bundle' "$head" \
-                        'Qualify the Apple Silicon bundle (fallback)') \
+                        'Keep the verified Apple Silicon assets') \
                         || fail "cannot list the jobs of prepared release run $run attempt $attempt"
                     if [[ -n $span ]]; then
                         macos_ready+="$sha"$'\n'

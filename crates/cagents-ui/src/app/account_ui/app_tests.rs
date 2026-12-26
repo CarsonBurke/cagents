@@ -488,6 +488,75 @@ fn usage_preview_toggle_adds_only_that_row_and_rejects_unknown_rows() {
     assert!(!app.settings.usage_preview_rows.contains_key("codex"));
 }
 
+/// With no saved entry for an agent, its status-bar preview defaults to the
+/// main weekly window: ticking 5-hour keeps Weekly instead of dropping it, and
+/// unticking Weekly saves an explicit empty list ("Only when low").
+#[test]
+fn first_preview_row_tick_starts_from_the_week_and_unticking_week_saves_only_when_low() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let seed = |app: &mut Cagents, provider: Provider| -> AccountId {
+        let account = app
+            .account_ui
+            .accounts
+            .iter_mut()
+            .find(|state| state.account.provider == provider)
+            .unwrap();
+        account.usage_for_test().present = true;
+        let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
+        usage.windows = vec![
+            UsageWindow {
+                key: "five_hour".into(),
+                kind: account::WindowKind::Session,
+                label: "5 hour".into(),
+                used: 0.4,
+                resets_at: None,
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+            UsageWindow {
+                key: "weekly".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.2,
+                resets_at: None,
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+        ];
+        account.usage_for_test().snapshot = Some(usage);
+        account.id.clone()
+    };
+    let claude = seed(&mut app, Provider::Claude);
+    let codex = seed(&mut app, Provider::Codex);
+    assert!(!app.settings.usage_preview_rows.contains_key("claude"));
+    assert!(!app.settings.usage_preview_rows.contains_key("codex"));
+
+    // First tick on Claude (ticking 5-hour) starts from Weekly so the week
+    // does not vanish.
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id: claude,
+        key: "window:five_hour".into(),
+        included: true,
+    });
+    assert_eq!(
+        app.settings.usage_preview_rows["claude"],
+        ["window:weekly", "window:five_hour"]
+    );
+
+    // Unticking Weekly on Codex with no entry yet saves an empty list
+    // ("Only when low").
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id: codex,
+        key: "window:weekly".into(),
+        included: false,
+    });
+    assert_eq!(
+        app.settings.usage_preview_rows.get("codex"),
+        Some(&Vec::new())
+    );
+}
+
 fn signed_out(app: &mut Cagents) -> AccountId {
     let state = &mut app.account_ui.accounts[0];
     state.usage_for_test().present = true;

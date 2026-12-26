@@ -2778,7 +2778,7 @@ fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
         },
     });
     stands(&mut app, back.clone());
-    let words = "cagents 0.2.21 didn't work here, so 0.2.20 is back. It didn't start";
+    let words = "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't work here: It didn't start.";
     assert_eq!(said(&app), [words]);
     stands(&mut app, back);
     assert_eq!(said(&app), [words]);
@@ -2924,4 +2924,113 @@ fn header_update_chip_is_short_and_calm_while_switching() {
             false,
         )
     );
+}
+
+#[test]
+fn about_face_surfaces_skipped_and_offline_trouble_truthfully() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = true;
+    app.update_ui.service_gets_versions = true;
+
+    // Skipped version after went_back notice is dismissed stays truthful and troubled.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "skipped": {"version": "0.2.21", "reason": "It didn't start"},
+            },
+        }),
+    );
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(
+        about.stands,
+        "Skipped 0.2.21 — It didn't start. Waiting for a newer version."
+    );
+    assert!(about.trouble);
+    assert_eq!(about.check, None);
+
+    // Routine offline-since-start renders in calm tone (not destructive) with an enabled
+    // "Check again" button, including in development/fixture builds.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "offline": true,
+            },
+        }),
+    );
+    for development in [false, true] {
+        let about = app.summarize_updates(development).face.unwrap();
+        assert_eq!(about.stands, crate::update::face::OFFLINE_SINCE_START);
+        assert!(
+            !about.trouble,
+            "routine offline must not use destructive tone"
+        );
+        assert_eq!(about.check, Some("Check again"));
+        assert!(about.can_check);
+    }
+
+    // Clicking "Check again" guards against double-clicks and immediately shows checking state.
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(app.face_check_in_flight());
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Checking for updates…");
+    assert!(!about.trouble);
+    assert_eq!(about.check, None);
+
+    // A second press while in flight is a no-op and does not trigger a window check.
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(!app.update_ui.checking);
+
+    // Completing the request clears the in-flight guard.
+    drop(app.update_update_ui(Action::ServiceCheckAsked(Ok(()))));
+    assert!(!app.face_check_in_flight());
+
+    // Service-reported checking state shows "Checking for updates…" with no button.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "checking": true,
+            },
+        }),
+    );
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Checking for updates…");
+    assert!(!about.trouble);
+    assert_eq!(about.check, None);
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(!app.update_ui.checking);
+
+    // Hard trouble renders in destructive tone and offers an enabled "Check again".
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "trouble": "It needs more space",
+            },
+        }),
+    );
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "It needs more space");
+    assert!(about.trouble);
+    assert_eq!(about.check, Some("Check again"));
+    assert!(about.can_check);
+
+    // While updating, CheckNow is a no-op.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "updating": "0.2.21",
+            },
+        }),
+    );
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(!app.update_ui.checking);
 }

@@ -62,7 +62,7 @@ pub(super) const MAX_SWITCH_TRIES: u32 = 3;
 
 pub(super) fn too_many_tries(version: &str) -> String {
     format!(
-        "It didn't finish taking over after {MAX_SWITCH_TRIES} tries. Run `cagents update {version}` to try again, or wait for a newer version."
+        "It couldn't finish switching. Run `cagents update {version}` to try again, or wait for a newer version."
     )
 }
 
@@ -288,6 +288,17 @@ impl Network {
             self.seeded_returned = news.updated.is_some();
         }
         let state = self.install.state();
+        let checked = has_checked_successfully(&state);
+        let skipped = match (
+            news.went_back
+                .as_ref()
+                .filter(|wb| later(&wb.version, self.running.version())),
+            skipped_version(&state, self.running.version()),
+        ) {
+            (Some(wb), Some(existing)) if later(&existing.version, &wb.version) => Some(existing),
+            (Some(wb), _) => Some(wb.clone()),
+            (None, existing) => existing,
+        };
         let mut wanted = state.wanted.map(|wanted| wanted.version);
         if returned {
             wanted = None;
@@ -310,7 +321,9 @@ impl Network {
             on_trial: proving && !returned,
             offer: None,
             preparing: self.handle.preparing(),
+            checked,
             back,
+            skipped,
             trouble: None,
         };
         host.services()
@@ -452,6 +465,8 @@ impl Network {
         self.trouble_cell().clone_from(&trouble);
         self.tell_others(&state, next.as_deref(), now);
 
+        let checked = has_checked_successfully(&state);
+        let skipped = skipped_version(&state, self.running.version());
         let seen = Seen {
             running: self.running.version().to_owned(),
             wanted: state.wanted.map(|wanted| wanted.version),
@@ -459,12 +474,14 @@ impl Network {
             on_trial: proving && !returned,
             offer: self.offer(next.filter(|_| selected), now),
             preparing: self.handle.preparing(),
+            checked,
             back: self
                 .install
                 .before(&self.running)
                 .ok()
                 .flatten()
                 .map(|before| before.version().to_owned()),
+            skipped,
             trouble,
         };
         let computers = self.links.computers();
@@ -960,6 +977,36 @@ enum CountedTry {
     Uncount(Box<Tree>),
 }
 
+/// Whether this installation has ever completed an update check without an
+/// error (including a previous successful check preserved across a later
+/// offline attempt).
+fn has_checked_successfully(state: &State) -> bool {
+    state
+        .checked
+        .as_ref()
+        .is_some_and(|checked| checked.error.is_none() || checked.version.is_some())
+}
+
+/// The newest later version refused permanently here, if any.
+fn skipped_version(state: &State, running: &str) -> Option<WentBack> {
+    let mut best: Option<&crate::install::Failed> = None;
+    for failed in &state.failed {
+        if failed.retry.is_some() || !later(&failed.version, running) {
+            continue;
+        }
+        let newer = best.is_none_or(|current| {
+            later(&failed.version, &current.version)
+                || (failed.version == current.version && failed.at >= current.at)
+        });
+        if newer {
+            best = Some(failed);
+        }
+    }
+    best.map(|failed| WentBack {
+        version: failed.version.clone(),
+        reason: sentence(&failed.reason),
+    })
+}
 /// How it is with this computer.
 struct Seen {
     running: String,
@@ -971,7 +1018,11 @@ struct Seen {
     on_trial: bool,
     offer: Option<String>,
     preparing: Option<Preparing>,
+    /// Whether this installation has ever checked for updates successfully.
+    checked: bool,
     back: Option<String>,
+    /// The newest later version skipped permanently here, if any.
+    skipped: Option<WentBack>,
     trouble: Option<String>,
 }
 
@@ -986,6 +1037,14 @@ impl Seen {
         // waits for it needs to know.
         let trouble = why.or(offline.filter(|_| wanted.is_some()));
         here.trouble = self.trouble.or(trouble);
+        here.checking = self
+            .preparing
+            .as_ref()
+            .is_some_and(|it| it.state == Preparing::LOOKING && it.version.is_none() && goes_on);
+        here.offline = self
+            .preparing
+            .as_ref()
+            .is_some_and(|it| it.state == Preparing::OFFLINE && !self.checked && wanted.is_none());
         here.updating = self
             .coming
             .or_else(|| wanted.filter(|_| here.trouble.is_none()))
@@ -1014,6 +1073,14 @@ impl Seen {
         if news.went_back.is_some() {
             here.went_back = news.went_back;
         }
+        here.skipped = self.skipped.filter(|it| {
+            later(&it.version, &self.running)
+                && here.updating.is_none()
+                && !status
+                    .offer
+                    .as_ref()
+                    .is_some_and(|other| later(&other.version, &it.version))
+        });
         here.running = self.running;
     }
 }

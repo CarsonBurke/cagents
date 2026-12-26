@@ -182,10 +182,10 @@ fn every_header_and_heading_control_stays_whole_inside_a_narrow_pane() {
 }
 
 /// #5703: a Git project's key is its common Git directory. Its heading
-/// names the folder a person opened, and a bare repository, which has no
-/// checkout, keeps its own path. Either is said once: not in the heading
-/// while the folder has a row of its own. The project menu's Copy path item names
-/// the same [`SidebarProject::folder`]; this renders only the heading.
+/// names the folder a person opened once, and a bare repository, which has no
+/// checkout, keeps its own path. The main checkout row omits that path so it
+/// is never repeated underneath. The project menu's Copy path item names the
+/// same [`SidebarProject::folder`].
 #[test]
 fn a_project_is_shown_by_its_folder_not_its_git_directory() {
     use cosmic::iced::advanced::{layout, mouse, widget::Tree};
@@ -195,35 +195,26 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
     // A search for the other worktree leaves the folder's row out.
     let fix = || worktree("/src/acme-api-fix", "fix", 0);
     let main = |folder| worktree(folder, "main", 0);
-    for (key, folder, worktrees, query, listed) in [
-        (
-            "/src/acme-api/.git",
-            "/src/acme-api",
-            vec![fix()],
-            "",
-            false,
-        ),
+    for (key, folder, worktrees, query) in [
+        ("/src/acme-api/.git", "/src/acme-api", vec![fix()], ""),
         (
             "/src/acme-api/.git",
             "/src/acme-api",
             vec![main("/src/acme-api"), fix()],
             "",
-            true,
         ),
         (
             "/src/acme-api/.git",
             "/src/acme-api",
             vec![main("/src/acme-api"), fix()],
             "api-fix",
-            false,
         ),
-        ("/src/mirror.git", "/src/mirror.git", vec![], "", false),
+        ("/src/mirror.git", "/src/mirror.git", vec![], ""),
         (
             "/src/mirror.git",
             "/src/mirror.git",
             vec![main("/src/mirror.git"), fix()],
             "",
-            true,
         ),
     ] {
         let mut entity = project("acme-api", worktrees);
@@ -268,9 +259,8 @@ fn a_project_is_shown_by_its_folder_not_its_git_directory() {
             .flatten()
             .map(str::to_owned)
             .collect();
-        assert_eq!(
+        assert!(
             text.iter().any(|text| text.contains(folder)),
-            !listed,
             "{key}: {text:?}"
         );
         if key.ends_with("/.git") {
@@ -1688,4 +1678,123 @@ fn a_worktree_with_only_untracked_files_shows_dirty_icon_and_label() {
             .any(|name| name == "Open feat/auth-middleware, current, 1 change, 1 pane open in it"),
         "untracked-only worktree row label should include change count: {dirty_names:?}"
     );
+}
+
+#[test]
+fn worktree_path_label_hides_standard_locations_and_highlights_custom_ones() {
+    let primary = worktree("/src/acme-api", "main", 0);
+    let standard = worktree("/src/acme-api/.worktrees/feat-search", "feat-search", 1);
+    let nested_slashed = worktree("/src/acme-api/.worktrees/fix/cache-key", "fix/cache-key", 2);
+    let slugged = worktree("/src/acme-api/.worktrees/fix-cache-key", "fix/cache-key", 3);
+    let custom_inside = worktree("/src/acme-api/.worktrees/cache-key", "fix/cache-key", 4);
+    let external = worktree("/scratch/acme-hotfix", "hotfix/login", 5);
+    let repo = project(
+        "acme-api",
+        vec![
+            primary,
+            standard,
+            nested_slashed,
+            slugged,
+            custom_inside,
+            external,
+        ],
+    );
+
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[0]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[1]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[2]), None);
+    assert_eq!(worktree_path_label(&repo, &repo.worktrees[3]), None);
+    assert_eq!(
+        worktree_path_label(&repo, &repo.worktrees[4]).as_deref(),
+        Some(".worktrees/cache-key")
+    );
+    assert_eq!(
+        worktree_path_label(&repo, &repo.worktrees[5]).as_deref(),
+        Some("/scratch/acme-hotfix")
+    );
+}
+
+#[test]
+fn a_detached_worktree_explains_why_create_pull_request_is_disabled() {
+    let mut wt = worktree("/src/cagents/.worktrees/exp", "a1b2c3d", 0);
+    wt.detached = true;
+    wt.branch = None;
+    let mut repo = project("cagents", vec![wt]);
+    repo.github_ready = true;
+    let state = State::default();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: std::slice::from_ref(&repo),
+        editors: &[],
+        device: None,
+        current: None,
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let item = view
+        .pull_request_item(&repo, &repo.worktrees[0])
+        .expect("GitHub-ready project offers pull request item");
+    assert_eq!(
+        controls(item).into_iter().next(),
+        Some((
+            "Create pull request…. Detached HEAD has no branch".to_owned(),
+            true
+        ))
+    );
+}
+
+#[test]
+fn long_branch_name_keeps_trailing_facts_and_menu_inside_narrow_row() {
+    let long_branch =
+        "fix/auth-token-refresh-race-on-reconnect-with-concurrent-daemon-restart-handoff";
+    let mut wt = worktree(
+        &format!("/src/acme-api/.worktrees/{long_branch}"),
+        long_branch,
+        1,
+    );
+    wt.apply_status(&crate::repository::StatusSnapshot {
+        dirty: crate::repository::DirtyState {
+            unstaged: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let repo = project("acme-api", vec![worktree("/src/acme-api", "main", 0), wt]);
+    let state = State::default();
+    let shortcuts = crate::settings::KeyboardShortcuts::default();
+    let view = View {
+        state: &state,
+        projects: std::slice::from_ref(&repo),
+        editors: &[],
+        device: None,
+        current: Some((repo.id, repo.worktrees[1].id)),
+        focused: true,
+        modal_open: false,
+        shortcuts: &shortcuts,
+    };
+    let action_name = format!("{long_branch} actions");
+    let control_rect = |width: f32, target: &str| {
+        crate::ui_controls::accessibility_probe::control_bounds(
+            view.worktree(&repo, &repo.worktrees[1]),
+            width,
+        )
+        .into_iter()
+        .find(|(name, _)| name == target)
+        .unwrap_or_else(|| panic!("missing {target:?} at width {width}"))
+        .1
+    };
+    let wide_actions = control_rect(1200.0, &action_name);
+    for width in [900.0, 420.0, 320.0] {
+        let narrow_actions = control_rect(width, &action_name);
+        assert!(
+            narrow_actions.x >= 0.0 && narrow_actions.x + narrow_actions.width <= width + 0.5,
+            "{width}: actions button left row bounds: {narrow_actions:?}"
+        );
+        assert!(
+            (narrow_actions.width - wide_actions.width).abs() < 0.5,
+            "{width}: actions button was cut to {narrow_actions:?} from {wide_actions:?}"
+        );
+    }
 }
