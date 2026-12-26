@@ -1192,6 +1192,10 @@ mod tests {
 
         let courier = agent_execution::mailbox::Courier::start(&host).unwrap();
         let message_id = MessageId::new();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
         registry
             .lock()
             .unwrap()
@@ -1209,7 +1213,7 @@ mod tests {
                 body: "Reach the open half".into(),
                 wait_until_ms: None,
                 state: MailState::Pending,
-                created_ms: 1,
+                created_ms: now_ms,
             })
             .unwrap();
         agent_execution::mailbox::wake(&host);

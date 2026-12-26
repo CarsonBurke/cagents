@@ -1730,9 +1730,10 @@ fn hosted(
         Availability::Exited => 3,
     };
     candidates.sort_by_key(|(rank, chat, availability, handle)| {
+        let needs_pane = *availability != Availability::Running && !has_pane.contains(chat);
         (
             availability_rank(*availability),
-            !has_pane.contains(chat),
+            needs_pane,
             *rank,
             std::cmp::Reverse(super::super::chat_activity_at(handle)),
             *chat,

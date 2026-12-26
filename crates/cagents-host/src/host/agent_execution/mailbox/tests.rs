@@ -4814,7 +4814,7 @@ fn exact_session_id_in_send_targets_that_half() {
     };
     insert_live(first, first_actor.handle.clone());
     insert_live(second, second_actor.handle.clone());
-    registry
+    let _ = registry
         .lock()
         .unwrap()
         .succeed(second, first, None, |_| false)
@@ -4886,7 +4886,7 @@ fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
     let older: TerminalId = "00000002-0000-4000-8000-000000000002".parse().unwrap();
     let paned: TerminalId = "ffffffff-0000-4000-8000-000000000003".parse().unwrap();
     let lineage = store.succeed(older, dead, None, |_| false).unwrap().lineage;
-    store.succeed(paned, older, None, |_| false).unwrap();
+    let _ = store.succeed(paned, older, None, |_| false).unwrap();
 
     let recipe = crate::model::LaunchRecipe::shell(directory.path().into()).unwrap();
     let paned_session = chat::Session {
