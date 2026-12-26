@@ -2416,6 +2416,155 @@ fn reader_rides_out_transient_empty_and_syntax_errors_and_preserves_permanent_er
 
 #[cfg(feature = "host")]
 #[test]
+fn reader_rejects_and_retries_valid_json_torn_rewrites_via_digest() {
+    use std::{os::unix::fs::FileExt, time::Duration};
+
+    #[derive(Deserialize, Debug, PartialEq, Eq)]
+    struct Metadata {
+        pid: u32,
+        proof: HostSessionProof,
+    }
+
+    let root = tempdir().unwrap();
+    let paths = paths(root.path().join("runtime"));
+    prepare_runtime_directory(&paths.directory).unwrap();
+
+    let file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .mode(PRIVATE_FILE_MODE)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+    let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+
+    let long_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new(
+            "long-incarnation-0000000000000000000000000000000000000000",
+        ),
+        ..proof()
+    };
+    let short_proof = HostSessionProof {
+        host_incarnation: HostIncarnation::new("s"),
+        ..proof()
+    };
+    let long_record = lock_owner_bytes(9_999_999, &long_proof, DaemonTurn::FIRST).unwrap();
+    let short_record = lock_owner_bytes(42, &short_proof, DaemonTurn::FIRST.next()).unwrap();
+    let mut reader = OpenOptions::new()
+        .read(true)
+        .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+        .open(&paths.lock)
+        .unwrap();
+
+    // Case 1: syntactically valid JSON with a shifted key ("session_id" instead
+    // of "host_session_id"), producing serde_json's `is_data()` error.
+    let long_text = std::str::from_utf8(&long_record).unwrap();
+    let short_text = std::str::from_utf8(&short_record).unwrap();
+    let shifted_cut = long_text.find("host_session_id").unwrap();
+    let shifted = [&long_record[..shifted_cut], &short_record[shifted_cut..]].concat();
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&shifted).is_ok(),
+        "shifted tear is syntactically valid JSON: {}",
+        String::from_utf8_lossy(&shifted)
+    );
+    assert!(matches!(
+        serde_json::from_slice::<Metadata>(&shifted),
+        Err(error) if error.is_data()
+    ));
+    held.write_all_at(&shifted, 0).unwrap();
+    held.set_len(shifted.len() as u64).unwrap();
+    let mut retries = 0;
+    let parsed: Metadata =
+        read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
+            retries += 1;
+            if retries == 1 {
+                write_lock_owner_bytes(&held, &short_record).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(retries, 1);
+    assert_eq!(
+        parsed,
+        Metadata {
+            pid: 42,
+            proof: short_proof.clone(),
+        }
+    );
+
+    // Case 2: syntactically valid AND schema-valid JSON mixing `long_record`'s
+    // pid/digest with `short_record`'s proof — would parse as `Ok(Metadata)`
+    // without digest verification.
+    let long_proof_at = long_text.find("\"proof\":").unwrap();
+    let short_proof_at = short_text.find("\"proof\":").unwrap();
+    let franken = [
+        &long_record[..long_proof_at],
+        &short_record[short_proof_at..],
+    ]
+    .concat();
+    assert!(
+        serde_json::from_slice::<Metadata>(&franken).is_ok(),
+        "mixed tear parses as Metadata without digest verification"
+    );
+    assert!(matches!(
+        parse_lock_metadata::<Metadata>(&franken),
+        Err(PlatformError::LockMetadata(error)) if error.is_data()
+    ));
+    held.write_all_at(&franken, 0).unwrap();
+    held.set_len(franken.len() as u64).unwrap();
+    let mut digest_retries = 0;
+    let parsed: Metadata =
+        read_lock_metadata_while_held_with(&mut reader, Duration::from_secs(5), |_| {
+            digest_retries += 1;
+            if digest_retries == 1 {
+                write_lock_owner_bytes(&held, &long_record).unwrap();
+            }
+        })
+        .unwrap();
+    assert_eq!(digest_retries, 1);
+    assert_eq!(
+        parsed,
+        Metadata {
+            pid: 9_999_999,
+            proof: long_proof,
+        }
+    );
+
+    // Case 3: permanently corrupted digest still fails with `LockMetadata`.
+    held.write_all_at(&franken, 0).unwrap();
+    held.set_len(franken.len() as u64).unwrap();
+    assert!(matches!(
+        read_lock_metadata_while_held_with::<Metadata>(&mut reader, Duration::ZERO, |_| {}),
+        Err(PlatformError::LockMetadata(error)) if error.is_data()
+    ));
+
+    // Case 4: a space-padded authenticated record (interrupted shrink before
+    // `set_len`) still verifies cleanly, while a mixed old+new record carrying
+    // `turn` without a leading `digest` is rejected.
+    let mut padded = short_record.clone();
+    padded.extend_from_slice(b"                ");
+    assert_eq!(
+        parse_lock_metadata::<Metadata>(&padded).unwrap(),
+        Metadata {
+            pid: 42,
+            proof: short_proof,
+        }
+    );
+    let unsigned_with_turn = serde_json::to_vec(&serde_json::json!({
+        "pid": 42,
+        "proof": proof(),
+        "turn": 1,
+    }))
+    .unwrap();
+    assert!(matches!(
+        parse_lock_metadata::<Metadata>(&unsigned_with_turn),
+        Err(PlatformError::LockMetadata(error)) if error.is_data()
+    ));
+    drop(held);
+}
+
+#[cfg(feature = "host")]
+#[test]
 fn first_this_boot_survives_crash_before_epoch_is_settled() {
     let root = tempdir().unwrap();
     let paths = paths(root.path().join("runtime"));

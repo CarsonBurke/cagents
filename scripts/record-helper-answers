@@ -197,6 +197,8 @@ def record(installation):
         fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         owner = json.loads(file.read())
         owner["pid"] = os.getpid()
+        owner.pop("digest", None)
+        owner.pop("turn", None)
         file.seek(0)
         file.truncate()
         file.write(json.dumps(owner).encode())

@@ -882,7 +882,7 @@ mod tests {
                 .mode(0o600)
                 .open(directory.path().join("cagentsd.lock"))
                 .unwrap();
-            writeln!(lease, r#"{{"pid":{},"turn":2}}"#, holder.id()).unwrap();
+            writeln!(lease, r#"{{"pid":{}}}"#, holder.id()).unwrap();
             if held {
                 lease.lock().unwrap();
             }

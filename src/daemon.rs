@@ -815,14 +815,65 @@ fn store_maintenance_guard(
     })
 }
 
-const LOCK_METADATA_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(25);
+const LOCK_METADATA_RETRY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 const LOCK_METADATA_RETRY_POLL: std::time::Duration = std::time::Duration::from_millis(2);
+const LOCK_DIGEST_PREFIX: &[u8] = b"{\"digest\":\"";
+const LOCK_DIGEST_HEX_LEN: usize = 64;
+const LOCK_DIGEST_SUFFIX: &[u8] = b"\",";
 
-/// Reads `cagentsd.lock` metadata from offset 0, briefly retrying EOF and JSON
-/// syntax errors while `lock` remains held (covering older versions that
-/// truncate before rewriting and transient in-place rewrite tearing, while
-/// still failing with `LockMetadata` on a permanently empty or damaged held
-/// lock).
+fn lock_metadata_digest_mismatch() -> PlatformError {
+    PlatformError::LockMetadata(serde::de::Error::custom("lock metadata digest mismatch"))
+}
+
+/// Checks the SHA-256 integrity prefix written by [`lock_owner_bytes`].
+/// Every record written by this version starts with `{"digest":"<64-hex>",`,
+/// so any torn mix of two records either fails JSON parsing or fails this
+/// check (including torn reads that remain syntactically valid JSON with a
+/// shifted key or mixed fields). Records from older versions carry neither
+/// `digest` nor `turn` and pass through unchanged.
+fn verify_lock_metadata_integrity(raw: &[u8]) -> Result<(), PlatformError> {
+    let trimmed = raw.trim_ascii();
+    if let Some(after_prefix) = trimmed.strip_prefix(LOCK_DIGEST_PREFIX) {
+        let Some(digest) = after_prefix.get(..LOCK_DIGEST_HEX_LEN) else {
+            return Err(lock_metadata_digest_mismatch());
+        };
+        let Some(body) = after_prefix
+            .get(LOCK_DIGEST_HEX_LEN..)
+            .and_then(|rest| rest.strip_prefix(LOCK_DIGEST_SUFFIX))
+        else {
+            return Err(lock_metadata_digest_mismatch());
+        };
+        let mut payload = Vec::with_capacity(1 + body.len());
+        payload.push(b'{');
+        payload.extend_from_slice(body);
+        if crate::digest::sha256_hex(&payload).as_bytes() != digest {
+            return Err(lock_metadata_digest_mismatch());
+        }
+        return Ok(());
+    }
+    #[derive(Deserialize)]
+    struct IntegrityFields {
+        digest: Option<serde::de::IgnoredAny>,
+        turn: Option<serde::de::IgnoredAny>,
+    }
+    let fields: IntegrityFields = serde_json::from_slice(trimmed)?;
+    if fields.digest.is_some() || fields.turn.is_some() {
+        return Err(lock_metadata_digest_mismatch());
+    }
+    Ok(())
+}
+
+fn parse_lock_metadata<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, PlatformError> {
+    let parsed: T = serde_json::from_slice(raw)?;
+    verify_lock_metadata_integrity(raw)?;
+    Ok(parsed)
+}
+
+/// Reads `cagentsd.lock` metadata from offset 0, briefly retrying EOF, JSON
+/// syntax/data errors, and torn-record digest mismatches while `lock` remains
+/// held (covering older versions that truncate before rewriting and concurrent
+/// in-place page-cache rewrites, while still failing with `LockMetadata` on a
+/// permanently empty or damaged held lock).
 fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
     lock: &mut File,
 ) -> Result<T, PlatformError> {
@@ -840,9 +891,7 @@ fn read_lock_metadata_while_held_with<T: serde::de::DeserializeOwned>(
     let mut buffer = [0_u8; 4096];
     loop {
         let parsed = match lock.read_at(&mut buffer, 0) {
-            Ok(length) if length < buffer.len() => {
-                serde_json::from_slice::<T>(&buffer[..length]).map_err(PlatformError::from)
-            }
+            Ok(length) if length < buffer.len() => parse_lock_metadata::<T>(&buffer[..length]),
             Ok(_) => {
                 lock.seek(SeekFrom::Start(0))?;
                 read_lock_metadata::<T>(&mut *lock)
@@ -852,7 +901,9 @@ fn read_lock_metadata_while_held_with<T: serde::de::DeserializeOwned>(
         };
         match parsed {
             Ok(metadata) => return Ok(metadata),
-            Err(PlatformError::LockMetadata(error)) if error.is_eof() || error.is_syntax() => {
+            Err(PlatformError::LockMetadata(error))
+                if error.is_eof() || error.is_syntax() || error.is_data() =>
+            {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() || !instance::exclusive_lock_is_held(lock)? {
                     return Err(PlatformError::LockMetadata(error));
@@ -909,7 +960,7 @@ fn lock_recorded_different_boot(lock: &File, current_boot: &BootId) -> bool {
     }
     lease_handoff::read_owner_bytes(lock)
         .ok()
-        .and_then(|record| serde_json::from_slice::<Previous>(&record).ok())
+        .and_then(|record| parse_lock_metadata::<Previous>(&record).ok())
         .is_some_and(|previous| {
             previous.pid > 1
                 && previous.proof.is_complete()
@@ -1152,7 +1203,21 @@ pub(crate) fn lock_owner_bytes(
     proof: &HostSessionProof,
     turn: DaemonTurn,
 ) -> io::Result<Vec<u8>> {
-    let mut record = serde_json::to_vec(&LockMetadata { pid, proof, turn })?;
+    let payload = serde_json::to_vec(&LockMetadata { pid, proof, turn })?;
+    let Some(body) = payload.strip_prefix(b"{") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "lock metadata payload must serialize as a JSON object",
+        ));
+    };
+    let digest = crate::digest::sha256_hex(&payload);
+    let mut record = Vec::with_capacity(
+        LOCK_DIGEST_PREFIX.len() + digest.len() + LOCK_DIGEST_SUFFIX.len() + body.len() + 1,
+    );
+    record.extend_from_slice(LOCK_DIGEST_PREFIX);
+    record.extend_from_slice(digest.as_bytes());
+    record.extend_from_slice(LOCK_DIGEST_SUFFIX);
+    record.extend_from_slice(body);
     record.push(b'\n');
     Ok(record)
 }
@@ -1170,7 +1235,7 @@ fn next_turn(lock: &File, boot: &BootId) -> DaemonTurn {
     }
     lease_handoff::read_owner_bytes(lock)
         .ok()
-        .and_then(|record| serde_json::from_slice::<Previous>(&record).ok())
+        .and_then(|record| parse_lock_metadata::<Previous>(&record).ok())
         .filter(|previous| previous.proof.is_complete() && previous.proof.boot_id == *boot)
         .map_or(DaemonTurn::FIRST, |previous| previous.turn.next())
 }
@@ -1186,7 +1251,8 @@ pub fn stand_in_for_daemon(lock: &File) -> io::Result<()> {
         proof: HostSessionProof,
         turn: DaemonTurn,
     }
-    let Ended { proof, turn } = serde_json::from_slice(&lease_handoff::read_owner_bytes(lock)?)?;
+    let Ended { proof, turn } = parse_lock_metadata(&lease_handoff::read_owner_bytes(lock)?)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     write_lock_owner_bytes(lock, &lock_owner_bytes(std::process::id(), &proof, turn)?)
 }
 
@@ -1359,7 +1425,7 @@ fn read_lock_metadata<T: serde::de::DeserializeOwned>(
 ) -> Result<T, PlatformError> {
     let mut metadata = Vec::with_capacity(512);
     io::Read::read_to_end(&mut lock, &mut metadata)?;
-    Ok(serde_json::from_slice(&metadata)?)
+    parse_lock_metadata(&metadata)
 }
 
 /// The process that serves as the daemon, as the lock it holds open records
