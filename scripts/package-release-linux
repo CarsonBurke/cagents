@@ -50,7 +50,12 @@ if [[ -n $SHARD_OUTPUT ]]; then
 fi
 
 staging=$(mktemp -d)
+ceditor_pid=
 cleanup() {
+    if [[ -n $ceditor_pid ]]; then
+        kill "$ceditor_pid" 2>/dev/null || :
+        wait "$ceditor_pid" 2>/dev/null || :
+    fi
     rm -rf -- "$staging"
 }
 trap cleanup EXIT
@@ -88,15 +93,33 @@ if [[ -n $ASSEMBLE_SHARDS ]]; then
     # host shard linked, which the packager verifies file by file.
     scripts/cef-dist ensure > /dev/null
     printf '%s\n' "$full_ids" > "$staging/full/resolved-package-ids"
-
-    scripts/package-linux.sh --variant full --package-stage "$staging/full"
 else
     scripts/package-linux.sh --variant full --stage "$staging/full"
-    scripts/package-linux.sh --variant full --package-stage "$staging/full"
 fi
-# The standalone archive shares the staged editor and companion binaries.
-mkdir -p -- "$staging/ceditor"
+# Package the standalone ceditor archive in parallel with the full bundle into
+# a private staging directory, publishing into DIST_DIR only once both pass so
+# a full-package failure never leaves partial output in DIST_DIR.
+mkdir -p -- "$staging/ceditor" "$staging/ceditor-dist"
 ln -- "$staging/full/ceditor" "$staging/full/cagents" "$staging/full/cagentsd" "$staging/ceditor/"
 standalone_started=$SECONDS
-scripts/package-ceditor-linux.sh --package-stage "$staging/ceditor"
-printf 'Standalone ceditor packaging took %s seconds\n' "$((SECONDS - standalone_started))"
+CAGENTS_DIST_DIR="$staging/ceditor-dist" scripts/package-ceditor-linux.sh --package-stage "$staging/ceditor" \
+    > "$staging/ceditor.log" 2>&1 &
+ceditor_pid=$!
+
+full_status=0
+scripts/package-linux.sh --variant full --package-stage "$staging/full" || full_status=$?
+ceditor_status=0
+wait "$ceditor_pid" || ceditor_status=$?
+ceditor_pid=
+if ((full_status != 0)); then
+    exit "$full_status"
+fi
+cat -- "$staging/ceditor.log"
+if ((ceditor_status != 0)); then
+    exit "$ceditor_status"
+fi
+dist_dir=${CAGENTS_DIST_DIR:-"$PWD/dist"}
+for asset in "$staging/ceditor-dist"/*; do
+    cp -f -- "$asset" "$dist_dir/${asset##*/}"
+done
+printf 'Standalone ceditor packaging finished in %s seconds (overlapped with full packaging)\n' "$((SECONDS - standalone_started))"

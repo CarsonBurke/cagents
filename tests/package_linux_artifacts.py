@@ -202,10 +202,10 @@ print(archive.read_text(), end='')
         self.tool("dpkg-deb", r'''
 import tarfile
 args = sys.argv[1:]
-if args[:2] == ['--root-owner-group', '--build']:
-    assert len(args) == 4, args
-    with tarfile.open(args[3], 'w') as archive:
-        archive.add(args[2], arcname='.')
+if args[:4] == ['--root-owner-group', '-Zzstd', '-z9', '--build']:
+    assert len(args) == 6, args
+    with tarfile.open(args[5], 'w') as archive:
+        archive.add(args[4], arcname='.')
 elif args[0] == '--fsys-tarfile':
     assert len(args) == 2, args
     sys.stdout.buffer.write(Path(args[1]).read_bytes())
@@ -540,7 +540,7 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.tool("gzip", f"os.execv({gzip!r}, sys.argv)\n")
         result = self.package_release()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.events("gzip"), [["-n", "-8", "-c"]] * 2)
+        self.assertEqual(self.events("gzip"), [["-n", "-6", "-c"]] * 2)
         builds = self.builds()
         products = [args[args.index("--bin") + 1] if "--bin" in args else "ceditor" for args in builds]
         self.assertEqual(products, list(PRODUCTS))
@@ -729,12 +729,24 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         self.assertEqual(archive.read_bytes(), b"previous archive")
         self.assertEqual(list(self.dist.iterdir()), [archive])
 
+    def test_failed_parallel_portable_archive_leaves_previous_full_bundle_intact(self):
+        first = self.package("full")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        prior = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.dist.iterdir()}
+        self.tool("gzip", 'print("partial gzip output")\nsys.exit(19)\n')
+        result = self.package("full", SOURCE_DATE_EPOCH="1")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual({path.name for path in self.dist.iterdir()}, set(prior))
+        for name, checksum in prior.items():
+            with self.subTest(asset=name):
+                self.assertEqual(hashlib.sha256((self.dist / name).read_bytes()).hexdigest(), checksum)
+
     def test_failed_debian_writer_leaves_the_previous_bundle_intact(self):
         first = self.package("full")
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         prior = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in self.dist.iterdir()}
         self.tool("dpkg-deb", r'''
-assert sys.argv[1:3] == ['--root-owner-group', '--build']
+assert sys.argv[1:5] == ['--root-owner-group', '-Zzstd', '-z9', '--build']
 Path(sys.argv[-1]).write_bytes(b'partial Debian package')
 sys.exit(17)
 ''')

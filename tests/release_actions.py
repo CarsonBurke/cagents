@@ -644,19 +644,20 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             return calls.read_text().splitlines(), gh_env.read_text().splitlines()
 
-        # Default mode: purges unused toolchains and creates 8G swap on /mnt/cagents.
+        # Default mode with >=55 GiB free skips the slow toolchain purge and still creates 8G swap.
         full_calls, full_env = run_setup([], mnt_avail_k=65_000_000, root_avail_k=15_000_000)
         self.assertIn("sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0", full_calls)
         self.assertIn("apt-get -qq install -y bubblewrap", full_calls)
-        self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in full_calls))
+        self.assertFalse(any(c.startswith("rm -rf ") for c in full_calls))
         self.assertTrue(any(c.startswith("fallocate -l 8G /mnt/cagents.swap") for c in full_calls))
         self.assertIn("CAGENTS_WORK_ROOT=/mnt/cagents", full_env)
 
-        # Default mode re-measures / after purging so a larger post-purge / wins over /mnt.
+        # Default mode with <55 GiB on both disks purges unused toolchains and re-measures /.
         post_purge_calls, post_purge_env = run_setup(
             [], mnt_avail_k=30_000_000, root_avail_k=20_000_000, post_purge_root_avail_k=45_000_000,
         )
         self.assertTrue(any(c.startswith("rm -rf /usr/share/dotnet") for c in post_purge_calls))
+        self.assertTrue(any(c.startswith("fallocate -l 8G /var/cagents.swap") for c in post_purge_calls))
         self.assertIn("CAGENTS_WORK_ROOT=/var/cagents", post_purge_env)
 
         # --smoke-only with >=20 GiB free on /mnt: skips both toolchain purge and swap.
