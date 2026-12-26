@@ -679,8 +679,10 @@ impl Cagents {
     }
 
     /// The figures drawn for `account` in the bar. Without an explicit row
-    /// selection: the main models' week, plus the 5-hour limit only while it
-    /// warns. With a selection: those rows, plus any weekly or 5-hour warning.
+    /// selection (or when a non-empty selection names no row this account
+    /// reports): the main models' week, plus the 5-hour limit only while it
+    /// warns. With a selection that matches this account: those rows, plus any
+    /// weekly or 5-hour warning.
     fn segment_figures(&self, account: &AccountState, chosen: bool, now: Millis) -> Vec<Chip> {
         let mode = self.settings.account_usage_display;
         let provider = account.account.provider;
@@ -694,7 +696,8 @@ impl Cagents {
             .is_some_and(|snapshot| is_out(snapshot, lead_window, now));
         let selected = (chosen && !out)
             .then(|| self.settings.usage_preview_rows.get(provider.executable()))
-            .flatten();
+            .flatten()
+            .filter(|rows| rows.is_empty() || reports_any_preview_row(account, rows));
         let mut figures = if selected.is_some() {
             let mut figures = preview_chips(account, account.name(), now, selected, mode);
             let lead_selected = lead_window.is_some_and(|window| {
@@ -1321,6 +1324,21 @@ impl Cagents {
             tip,
         )
     }
+}
+
+/// Whether `account`'s latest snapshot reports at least one row in `selected`.
+fn reports_any_preview_row(account: &AccountState, selected: &[String]) -> bool {
+    let Some(snapshot) = account.usage().snapshot.as_ref() else {
+        return false;
+    };
+    let provider = account.account.provider;
+    selected.iter().any(|row| {
+        (row == "credits" && snapshot.credits.is_some())
+            || snapshot
+                .windows
+                .iter()
+                .any(|window| preview_window_key(provider, window) == *row)
+    })
 }
 
 /// The agent a saved pane runs, and how it was launched.
