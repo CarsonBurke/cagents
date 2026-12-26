@@ -521,6 +521,15 @@ pub enum Message {
     },
     /// A surface's scale changed. Only the main window's counts.
     WindowScaleFactorChanged(window::Id, f32),
+    /// A surface's first native geometry. `position`, when reported (macOS,
+    /// X11), is in display logical coordinates (`outer_position / display_scale`,
+    /// independent of the in-app `ui_scale`), whereas `size` is in UI logical
+    /// coordinates.
+    WindowOpened {
+        window: window::Id,
+        position: Option<iced::Point>,
+        size: iced::Size,
+    },
     /// A surface's logical size. Only the main window's is the size the
     /// application lays itself out in.
     WindowResized {

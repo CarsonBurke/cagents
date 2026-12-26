@@ -131,12 +131,29 @@ impl Drop for ThreadWriter {
     }
 }
 
-/// A Codex stand-in that records its arguments and stays running.
+const CODEX_ARGS_END: &str = "__END__";
+
+/// Read a fake `bin/codex` receipt only once its trailing sentinel line is
+/// present so the shell script needs no external `mv` fork (on macOS, a
+/// `NOTE_FORK` marks `Tracker::lost_coverage = true` and blocks proved cleanup).
+fn read_codex_arguments(path: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut lines: Vec<&str> = text.lines().collect();
+    if lines.pop()? != CODEX_ARGS_END {
+        return None;
+    }
+    Some(lines.into_iter().map(str::to_owned).collect())
+}
+
+/// A Codex stand-in that records its arguments and stays running without
+/// forking a child process before `exec`.
 fn install_codex(root: &Path) {
     let program = root.join("bin/codex");
     std::fs::write(
         &program,
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"$HOME/../codex-arguments.partial\"\nmv \"$HOME/../codex-arguments.partial\" \"$HOME/../codex-arguments\"\nexec /bin/sleep 60\n",
+        format!(
+            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" '{CODEX_ARGS_END}' > \"$HOME/../codex-arguments\"\nexec /bin/sleep 60\n"
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -294,14 +311,14 @@ fn starts_on_its_own_listener(by_hand: bool) {
         thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(10);
             let arguments = loop {
-                if let Ok(arguments) = std::fs::read_to_string(root.join("codex-arguments")) {
+                if let Some(arguments) = read_codex_arguments(&root.join("codex-arguments")) {
                     break arguments;
                 }
                 assert!(Instant::now() < deadline, "no Codex server was launched");
                 thread::sleep(Duration::from_millis(10));
             };
             assert_eq!(
-                arguments.lines().collect::<Vec<_>>(),
+                arguments,
                 [
                     "app-server",
                     "--listen",
@@ -415,17 +432,18 @@ fn resume_paired_fixture(mode: PairedResume) {
     let program = root.join("bin/codex");
     std::fs::write(
         &program,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
 case "$1" in
     app-server) receipt="$HOME/../codex-server" ;;
     resume|--remote) receipt="$HOME/../codex-view" ;;
     *) exit 1 ;;
 esac
-printf '%s\n' "$@" > "$receipt.partial"
-mv "$receipt.partial" "$receipt"
+printf '%s\n' "$@" '{CODEX_ARGS_END}' > "$receipt"
 exec /bin/sleep 60
-"#,
+"#
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -521,9 +539,9 @@ exec /bin/sleep 60
         thread::spawn(move || {
             let arguments =
                 crate::test_timing::wait_for("the resumed Codex server to start", || {
-                    std::fs::read_to_string(server_root.join("codex-server")).ok()
+                    read_codex_arguments(&server_root.join("codex-server"))
                 });
-            let arguments: Vec<_> = arguments.lines().collect();
+            let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
             let ["app-server", "--listen", address] = arguments.as_slice() else {
                 panic!("unexpected server arguments {arguments:?}");
             };
@@ -687,19 +705,22 @@ exec /bin/sleep 60
         .unwrap();
     assert_eq!(current, persisted);
     let arguments = crate::test_timing::wait_for("the paired CLI to record its arguments", || {
-        std::fs::read_to_string(root.join("codex-view")).ok()
+        read_codex_arguments(&root.join("codex-view"))
     });
     // The CLI joins the thread in the mode it is in, whatever the launch
     // recorded: Codex refuses permission options on another server's thread.
     assert_eq!(
-        arguments.lines().collect::<Vec<_>>(),
+        arguments,
         current
             .launch
             .terminal_recipe_with_permission_mode(None)
             .unwrap()
             .arguments,
     );
-    assert!(!arguments.contains("dangerously"), "{arguments}");
+    assert!(
+        !arguments.iter().any(|arg| arg.contains("dangerously")),
+        "{arguments:?}"
+    );
     let Reply::Resumed(again) = request(Operation::Resume(saved.id.to_string())).unwrap() else {
         panic!("expected already running");
     };
@@ -1006,7 +1027,7 @@ fn long_stale_shared_endpoint_waits_for_writer(name: &str, missing_row: bool) {
     let server = thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(10);
         let arguments = loop {
-            if let Ok(arguments) = std::fs::read_to_string(server_root.join("codex-arguments")) {
+            if let Some(arguments) = read_codex_arguments(&server_root.join("codex-arguments")) {
                 break arguments;
             }
             assert!(
@@ -1015,12 +1036,7 @@ fn long_stale_shared_endpoint_waits_for_writer(name: &str, missing_row: bool) {
             );
             thread::sleep(Duration::from_millis(10));
         };
-        let socket = arguments
-            .lines()
-            .last()
-            .unwrap()
-            .strip_prefix("unix://")
-            .unwrap();
+        let socket = arguments.last().unwrap().strip_prefix("unix://").unwrap();
         serve(
             crate::descriptor::bind(socket).unwrap(),
             server_home,

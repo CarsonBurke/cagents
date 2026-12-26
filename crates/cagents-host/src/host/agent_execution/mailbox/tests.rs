@@ -968,11 +968,12 @@ fn an_edge_after_a_pass_begins_ends_the_next_wait() {
 #[test]
 fn atomic_account_cache_replacement_wakes_the_courier() {
     let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().canonicalize().unwrap();
     let handle = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         host: Weak::new(),
         registry: Arc::new(Mutex::new(
-            crate::host::model::Registry::at(&temporary.path().join("model.sqlite3")).unwrap(),
+            crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap(),
         )),
         seal: Arc::new(Seal::new([7; 32])),
         frames: None,
@@ -990,11 +991,19 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
         scanned: Condvar::new(),
         answering: Default::default(),
     }));
-    let account = temporary.path().join("account-usage.json");
+    let account = root.join("account-usage.json");
     std::fs::write(&account, "initial fixture").unwrap();
     let mut watched = account_watch::AccountWatch::for_files(vec![account.clone()].into());
     assert!(watched.refresh(&handle));
-    let sibling = temporary.path().join("replacement.json");
+    #[cfg(target_os = "macos")]
+    {
+        // FSEvents' SinceNow journal cursor can still deliver the initial write
+        // that immediately preceded stream start; let that settle before testing
+        // metadata-only changes.
+        std::thread::sleep(Duration::from_millis(250));
+        handle.0.wait.begin_pass();
+    }
+    let sibling = root.join("replacement.json");
     std::fs::write(&sibling, "fixture replacement").unwrap();
     // Private reads of the account registry repeat its chmod.
     std::fs::set_permissions(&account, std::fs::metadata(&account).unwrap().permissions()).unwrap();

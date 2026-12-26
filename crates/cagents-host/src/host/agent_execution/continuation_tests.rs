@@ -2743,6 +2743,10 @@ fn a_mode_that_a_killed_helper_saved_counts_before_the_one_kept() {
 /// A process with a helper of its own leaves that when it is paused, which
 /// doesn't count as the conversation still running.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     if isolated_retained() {
         return;
@@ -2764,6 +2768,10 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
 /// The account found for a conversation whose own was removed can begin to bill
 /// each use after that. Nothing opens it there until it doesn't any more.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
     if isolated_retained() {
         return;
@@ -6446,6 +6454,10 @@ fn a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prom
 
 /// As installed, where whoever opens it waits for its name before the prompt.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_conversation_lost_with_the_power_begins_anew_in_a_helper_of_its_own() {
     if isolated_retained() {
         return;

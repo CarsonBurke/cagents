@@ -345,6 +345,7 @@ impl Cagents {
                 | Message::PaneWidgetFocused(_)
                 | Message::TerminalReviewMode { .. }
                 | Message::FocusAdjacent(_)
+                | Message::WindowOpened { .. }
                 | Message::WindowResized { .. }
         );
         let model_update = observes_workspace_model(&message);
@@ -2317,6 +2318,55 @@ impl Cagents {
                 self.window_observed(|geometry, _| {
                     geometry.observe_queried_fill(fill, asked_at, generation);
                 })
+            }
+            Message::WindowOpened {
+                window,
+                position,
+                size,
+            } => {
+                if self.core.main_window_id() != Some(window) {
+                    #[cfg(target_os = "linux")]
+                    return self
+                        .chrome_tip_surface_opened(window)
+                        .unwrap_or_else(|| self.chrome_popup_surface_opened(window));
+                    #[cfg(not(target_os = "linux"))]
+                    return Task::none();
+                }
+                let kept = self.window_observed(|geometry, ui_scale| {
+                    geometry.observe_resize(size, ui_scale);
+                    if let Some(position) = position {
+                        // `window::Event::Opened` reports `outer_position`
+                        // scaled only by the display scale factor, not `ui_scale`.
+                        geometry.observe_position(position, 1.0);
+                    }
+                });
+                let filled = self.query_window_filled();
+                #[cfg(target_os = "macos")]
+                let filled = {
+                    let measured = || {
+                        macos_window::measure(window).map(|controls| {
+                            cosmic::Action::App(Message::MacosWindowControlsMeasured {
+                                window,
+                                controls,
+                            })
+                        })
+                    };
+                    Task::batch([
+                        filled,
+                        measured(),
+                        Task::perform(
+                            async { tokio::time::sleep(Duration::from_millis(650)).await },
+                            |()| (),
+                        )
+                        .then(move |()| measured()),
+                        Task::perform(
+                            async { tokio::time::sleep(Duration::from_millis(650)).await },
+                            |()| (),
+                        )
+                        .map(move |()| cosmic::Action::App(Message::WindowStateChanged(window))),
+                    ])
+                };
+                Task::batch([kept, filled])
             }
             Message::WindowResized { window, size } => {
                 // A popup is sized to its menu: taken for the window, it

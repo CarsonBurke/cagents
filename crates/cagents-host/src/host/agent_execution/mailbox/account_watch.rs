@@ -2,7 +2,7 @@
 
 use super::Handle;
 use cagents::path_watch::PathWatcher;
-use notify::{Event, EventKindMask, RecursiveMode, Watcher};
+use notify::{Event, EventKind, EventKindMask, RecursiveMode, Watcher, event::ModifyKind};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -11,6 +11,20 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+fn canonicalize_watched_file(path: &Path) -> PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    for ancestor in path.ancestors().skip(1) {
+        if let Ok(canonical) = ancestor.canonicalize()
+            && let Ok(rest) = path.strip_prefix(ancestor)
+        {
+            return canonical.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
 
 pub(super) struct AccountWatch {
     files: Arc<[PathBuf]>,
@@ -56,7 +70,11 @@ impl AccountWatch {
     }
 
     fn install(&self, courier: &Handle) -> notify::Result<PathWatcher> {
-        let files = Arc::clone(&self.files);
+        let files: Arc<[PathBuf]> = self
+            .files
+            .iter()
+            .map(|file| canonicalize_watched_file(file))
+            .collect();
         let changed = Arc::clone(&self.changed);
         let notify_courier = courier.clone();
         let roots = self.roots();
@@ -66,11 +84,19 @@ impl AccountWatch {
                 let mut relevant = false;
                 if let Ok(event) = event {
                     rebuild = event.need_rescan();
-                    for path in &event.paths {
-                        relevant |= files.iter().any(|file| file == path);
-                        rebuild |= files
-                            .iter()
-                            .any(|file| file != path && file.starts_with(path));
+                    let metadata_or_access = matches!(
+                        event.kind,
+                        EventKind::Access(_) | EventKind::Modify(ModifyKind::Metadata(_))
+                    );
+                    if !metadata_or_access || rebuild {
+                        for path in &event.paths {
+                            let canonical = canonicalize_watched_file(path);
+                            relevant |= files.iter().any(|file| file == path || file == &canonical);
+                            rebuild |= files.iter().any(|file| {
+                                (file != path && file.starts_with(path))
+                                    || (file != &canonical && file.starts_with(&canonical))
+                            });
+                        }
                     }
                 }
                 if rebuild {

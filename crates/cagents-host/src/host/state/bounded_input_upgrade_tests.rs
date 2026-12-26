@@ -498,17 +498,7 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
             .clone();
         assert_eq!(adopted.holder_identity(), Some(&owner));
         wait_file(&case.join("reply-received"));
-        // Without Linux's crash history, an unplanned adoption writes its
-        // lost-output notice on line 1 (with `\r\n`), leaving the cursor on row 2.
-        let expected_reply: &[u8] = if fault != "none" && !cfg!(target_os = "linux") {
-            b"\x1b[2;1R"
-        } else {
-            b"\x1b[1;1R"
-        };
-        assert_eq!(
-            fs::read(case.join("reply-received")).unwrap(),
-            expected_reply
-        );
+        assert_eq!(fs::read(case.join("reply-received")).unwrap(), b"\x1b[1;1R");
         // Restoration detaches its internal subscriber and keeps parsing while
         // hidden. Reattach and reveal through HOST before asking for a rendered
         // grid; reading the cached snapshot alone does not request a capture.
