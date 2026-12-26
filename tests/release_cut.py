@@ -2458,6 +2458,67 @@ exec /usr/bin/git "$@"
         accepted = self.release("rehearse", "0.2.4", "--from-draft")
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
 
+    def test_draft_accepts_failed_mac_twin_when_sibling_produced_the_bundle(self):
+        self.drafted()
+        run_url = "https://github.com/CarsonBurke/cagents/actions/runs/77"
+        (self.root / "runs").write_text(json.dumps([{
+            "databaseId": 77,
+            "status": "completed",
+            "conclusion": "failure",
+            "url": run_url,
+        }]))
+
+        # Failed Mac bundle twin + successful sibling bundle twin + publish succeeded -> accepted.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Linux bundle", "status": "completed", "conclusion": "success"},
+            {"name": "Qualify the Apple Silicon bundle (macos-15)", "status": "completed", "conclusion": "failure",
+             "steps": [{"name": "Check out the release source", "conclusion": "success"}]},
+            {"name": "Qualify the Apple Silicon bundle (macos-26)", "status": "completed", "conclusion": "success",
+             "steps": [
+                 {"name": "Check out the release source", "conclusion": "success"},
+                 {"name": "Keep the verified Apple Silicon assets", "conclusion": "success"},
+             ]},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        accepted = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+        # Failed Mac shard twin + successful sibling shard + bundle + publish -> accepted.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Build Apple Silicon shard (ui, macos-15)", "status": "completed", "conclusion": "failure"},
+            {"name": "Build Apple Silicon shard (ui, macos-26)", "status": "completed", "conclusion": "success",
+             "steps": [{"name": "Check out the release source", "conclusion": "success"}]},
+            {"name": "Qualify the Apple Silicon bundle (macos-26)", "status": "completed", "conclusion": "success",
+             "steps": [{"name": "Keep the verified Apple Silicon assets", "conclusion": "success"}]},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        accepted_shard = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertEqual(accepted_shard.returncode, 0, accepted_shard.stderr)
+
+        # Failed Mac bundle twin where the sibling merely yielded (skipped upload) -> refused!
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Apple Silicon bundle (macos-15)", "status": "completed", "conclusion": "failure"},
+            {"name": "Qualify the Apple Silicon bundle (macos-26)", "status": "completed", "conclusion": "success",
+             "steps": [
+                 {"name": "Check out the release source", "conclusion": "skipped"},
+                 {"name": "Keep the verified Apple Silicon assets", "conclusion": "skipped"},
+             ]},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        refused_yielded = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused_yielded.returncode, 0)
+        self.assertIn("ended failure", refused_yielded.stderr)
+
+        # Non-Mac job failure is still refused even if publish somehow succeeded.
+        (self.root / "run-jobs-77").write_text(json.dumps({"jobs": [
+            {"name": "Qualify the Linux bundle", "status": "completed", "conclusion": "failure"},
+            {"name": "Qualify the Apple Silicon bundle (macos-15)", "status": "completed", "conclusion": "success"},
+            {"name": "Leave the release as a draft", "status": "completed", "conclusion": "success"},
+        ]}))
+        refused_linux = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertNotEqual(refused_linux.returncode, 0)
+        self.assertIn("ended failure", refused_linux.stderr)
+
     def shippable(self, *, canaries=True):
         """Main has a commit GitHub has built for both platforms and whose tests
         passed; its tag's workflow signs a draft. Returns it and the digest of its metadata."""
