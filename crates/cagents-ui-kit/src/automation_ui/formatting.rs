@@ -328,9 +328,14 @@ pub(super) fn crumb_style() -> cosmic::theme::Button {
     // Focus rings the crumb rather than filling it: a filled crumb reads as
     // the level the trail is on.
     let appearance = |focused: bool, theme: &cosmic::Theme| {
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
         crate::ui_controls::focus_ring(
             widget::button::Style {
-                text_color: Some(crate::design::muted_color(theme)),
+                text_color: Some(if keyboard_focused {
+                    theme.current_container().component.on.into()
+                } else {
+                    crate::design::muted_color(theme)
+                }),
                 ..crate::design::button_style()
             },
             focused,
@@ -343,10 +348,15 @@ pub(super) fn crumb_style() -> cosmic::theme::Button {
             text_color: Some(crate::design::disabled_color(theme)),
             ..appearance(false, theme)
         }),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(Background::Color(crate::ui_controls::hover_fill(theme))),
-            text_color: Some(theme.current_container().component.on.into()),
-            ..appearance(focused, theme)
+        hovered: Box::new(move |focused, theme| {
+            let base = appearance(focused, theme);
+            widget::button::Style {
+                background: base
+                    .background
+                    .or_else(|| Some(Background::Color(crate::ui_controls::hover_fill(theme)))),
+                text_color: Some(theme.current_container().component.on.into()),
+                ..base
+            }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(Background::Color(crate::ui_controls::pressed_fill(theme))),

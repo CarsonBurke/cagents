@@ -90,9 +90,15 @@ impl Runtime {
     ///
     /// The plan is the lead's, so a subagent's transcript doesn't show it;
     /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self) -> Option<Element<'_, Message>> {
+    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
         let working = self.plan_shown()?;
-        Some(plan_card(&self.snapshot.plan, working))
+        Some(plan_card_in(
+            &self.snapshot.plan,
+            working,
+            self.plan_collapsed,
+            plan_ceiling(pane_height),
+            Some(Action::TogglePlan(self.target)),
+        ))
     }
 
     /// Whether the pinned plan is drawn, and if so whether the agent is at
@@ -891,6 +897,24 @@ impl Runtime {
         Some((anchor.into(), popup))
     }
 
+    /// Whether `row` in the `+` menu sits beneath the hairline divider between
+    /// Actions and Commands/Skills.
+    pub(in crate::app::chat_ui) fn composer_menu_row_after_divider(
+        &self,
+        row: usize,
+        transitioning: bool,
+        waiting: bool,
+    ) -> bool {
+        let entries = self.composer_menu(transitioning, waiting);
+        let has_actions = entries
+            .iter()
+            .any(|(entry, _)| matches!(entry, MenuEntry::Row(_)));
+        has_actions
+            && entries
+                .get(row)
+                .is_some_and(|(entry, _)| matches!(entry, MenuEntry::Named(_)))
+    }
+
     /// The `+` menu's own list: a search when there are commands or skills
     /// to find, then the composer's actions, then the commands and skills
     /// the search matches.
@@ -913,12 +937,23 @@ impl Runtime {
             .then(|| self.composer_menu_choice(&entries, &controls))
             .flatten();
         let marked = chosen.map(|index| controls[index].clone());
-        let rows: Vec<Element<'_, Message>> = entries
-            .into_iter()
-            .zip(controls)
-            .enumerate()
-            .map(|(index, ((entry, enabled), control))| match entry {
+        let mut rows: Vec<Element<'_, Message>> = Vec::with_capacity(entries.len() + 1);
+        let mut saw_action = false;
+        let mut divided = false;
+        for (index, ((entry, enabled), control)) in entries.into_iter().zip(controls).enumerate() {
+            let is_named = matches!(entry, MenuEntry::Named(_));
+            if is_named && saw_action && !divided {
+                rows.push(
+                    widget::container(step::hairline_divider())
+                        .padding(iced::Padding::from([space::XS, design::list::INSET]))
+                        .width(Length::Fill)
+                        .into(),
+                );
+                divided = true;
+            }
+            let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
+                    saw_action = true;
                     let pressed = enabled.then(|| action(self.composer_row_action(row)));
                     let (icon, label, description, name): (_, Cow<'_, str>, Cow<'_, str>, _) =
                         match row {
@@ -958,19 +993,19 @@ impl Runtime {
                                 if wait {
                                     (
                                         Icon::Jump,
-                                        "Reads messages when it's done".into(),
-                                        "Read at its next step".into(),
+                                        "Read at next step".into(),
+                                        "Now waits until turn ends".into(),
                                         Some(
-                                            "Reads messages when it's done. Press to read them at its next step instead",
+                                            "Read at next step. Now waits until the turn ends; press to read messages at its next step",
                                         ),
                                     )
                                 } else {
                                     (
                                         Icon::Jump,
-                                        "Reads messages at its next step".into(),
-                                        "Read when it's done".into(),
+                                        "Wait until turn ends".into(),
+                                        "Now reads at next step".into(),
                                         Some(
-                                            "Reads messages at its next step. Press to read them when it's done instead",
+                                            "Wait until turn ends. Now reads messages at its next step; press to wait until it finishes",
                                         ),
                                     )
                                 }
@@ -985,46 +1020,55 @@ impl Runtime {
                                 Icon::Compress,
                                 "Compact chat".into(),
                                 "Summarize earlier turns".into(),
-                                Some(
-                                    "Compact the chat: summarize earlier turns to free context",
-                                ),
+                                Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
                     let current = RowCurrent::Menu {
                         enter: chosen == Some(index),
                     };
-                    let lead = MenuLead::Column(Some(icon));
-                    let mut button = menu_row(lead, label.clone(), description, None, current)
-                        .id(control)
-                        .on_press_maybe(pressed);
+                    let mut button = menu_row(
+                        Some(icon),
+                        label.clone(),
+                        description,
+                        crate::ui_controls::FadeEdge::End,
+                        None,
+                        current,
+                    )
+                    .id(control)
+                    .on_press_maybe(pressed);
                     button = button.name(name.map_or(label, Cow::Borrowed));
                     Element::from(button)
                 }
                 MenuEntry::Named(name) => {
                     let insertion = name.insertion.clone().into_owned();
                     let kind = completion_kind(name.kind);
+                    // Leading `/` already tells a reader a row is a command;
+                    // only skills carry a quiet tag so command descriptions
+                    // keep the room they need.
+                    let badge = (name.kind == completion::Kind::Skill).then_some(kind);
                     menu_row(
-                        MenuLead::Column(None),
+                        None,
                         name.label(),
                         name.description,
-                        Some(kind),
+                        crate::ui_controls::FadeEdge::End,
+                        badge,
                         RowCurrent::Menu {
                             enter: chosen == Some(index),
                         },
                     )
-                        .name(format!("{kind}: {}", name.label()))
-                        .id(control)
-                        .on_press_maybe(
-                            enabled.then(|| action(Action::ComposerName(target, insertion))),
-                        )
-                        .into()
+                    .name(format!("{kind}: {}", name.label()))
+                    .id(control)
+                    .on_press_maybe(
+                        enabled.then(|| action(Action::ComposerName(target, insertion))),
+                    )
+                    .into()
                 }
-            })
-            .enumerate()
-            .map(|(index, row)| {
-                crate::ui_controls::listbox::option(row, chosen == Some(index))
-            })
-            .collect();
+            };
+            rows.push(crate::ui_controls::listbox::option(
+                row_element,
+                chosen == Some(index),
+            ));
+        }
         let empty = rows.is_empty();
         // The rows scroll beneath the search field inside the popover.
         let list = crate::interaction::overflow_fade_y(
@@ -1324,6 +1368,21 @@ impl Runtime {
         // avatar only repeats the name beside it. An account with no current
         // figure keeps the avatar.
         let gauge = accounts.gauge;
+        let shorter_warning = || -> Option<Element<'a, Message>> {
+            if !named || self.said_out_of_usage().is_some() {
+                return None;
+            }
+            let (words, tone) = gauge?.shorter_warning.as_ref()?;
+            let text =
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+            Some(if fit == FooterFit::Wide {
+                text.into()
+            } else {
+                text.limit(fit.label_limit())
+                    .least(FOOTER_NAME_LEAST)
+                    .into()
+            })
+        };
         let glyph = |passive: bool| -> Element<'a, Message> {
             match gauge {
                 Some(gauge) => {
@@ -1356,7 +1415,9 @@ impl Runtime {
             return crate::interaction::tooltip_above(
                 footer_cell(crate::ui_controls::labelled(
                     widget::row::with_children(
-                        std::iter::once(glyph(true)).chain(named.then(label)),
+                        std::iter::once(glyph(true))
+                            .chain(named.then(label))
+                            .chain(shorter_warning()),
                     )
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
@@ -1395,7 +1456,14 @@ impl Runtime {
                 // The name gives way where the row is short; the chevron
                 // that says this is a picker keeps its place.
                 if named {
-                    crate::ui_controls::trailing(label(), chevron, step::GAP_XS)
+                    let body: Element<'a, Message> = match shorter_warning() {
+                        Some(warning) => widget::row::with_children([label(), warning])
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        None => label(),
+                    };
+                    crate::ui_controls::trailing(body, chevron, step::GAP_XS)
                 } else {
                     chevron
                 },
@@ -1492,10 +1560,26 @@ impl Runtime {
                     }
                     let mut text: Vec<Element<'a, Message>> =
                         vec![crate::ui_controls::fade_text(choice.label).into()];
+                    let mut captions: Vec<Element<'a, Message>> = Vec::new();
                     if !choice.detail.is_empty() {
-                        text.push(
+                        captions.push(
                             design::caption(choice.detail)
                                 .class(choice.tone.text_class())
+                                .into(),
+                        );
+                    }
+                    if let Some(shorter) = choice.shorter {
+                        captions.push(
+                            design::caption(shorter.text.as_str())
+                                .class(shorter.tone.alert_class())
+                                .into(),
+                        );
+                    }
+                    if !captions.is_empty() {
+                        text.push(
+                            widget::row::with_children(captions)
+                                .spacing(space::S)
+                                .wrap()
                                 .into(),
                         );
                     }

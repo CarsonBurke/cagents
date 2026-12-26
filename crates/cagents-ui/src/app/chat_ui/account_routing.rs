@@ -3145,21 +3145,20 @@ impl Cagents {
                 );
             }
             for choice in choices.into_iter().filter(|_| !waiting_for_workspace) {
+                let mut parts = vec![choice.label];
+                if !choice.detail.is_empty() {
+                    parts.push(choice.detail);
+                }
+                if let Some(shorter) = choice.shorter.filter(|shorter| shorter.warns) {
+                    parts.push(shorter.text.as_str());
+                }
                 content.push(
-                    crate::ui_controls::button::secondary(format!(
-                        "{}{}",
-                        choice.label,
-                        if choice.detail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", choice.detail)
-                        }
-                    ))
-                    .on_press_maybe((!busy).then_some(Message::ChatUi(Action::RecoverAccount(
-                        card,
-                        choice.id.clone(),
-                    ))))
-                    .into(),
+                    crate::ui_controls::button::secondary(parts.join(" · "))
+                        .on_press_maybe((!busy).then_some(Message::ChatUi(Action::RecoverAccount(
+                            card,
+                            choice.id.clone(),
+                        ))))
+                        .into(),
                 );
             }
             content.push(

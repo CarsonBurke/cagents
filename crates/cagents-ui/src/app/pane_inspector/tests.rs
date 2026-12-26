@@ -16,6 +16,7 @@ fn the_inspector_toggle_stays_pressed_while_a_dialog_disables_it() {
                     open,
                     None,
                     modal_open,
+                    None,
                 ),
                 &crate::ui_controls::accessibility_probe::headless_renderer(),
                 iced::Size::new(200.0, 200.0),
@@ -3039,9 +3040,7 @@ fn closing_a_pane_forgets_its_inspector() {
 }
 
 #[test]
-fn terminal_and_fileless_repository_reserve_clearance_while_toggle_floats() {
-    use cosmic::iced::advanced::{layout, widget::Tree};
-
+fn terminal_and_fileless_repository_keep_floating_toggle_without_resting_clearance() {
     let wide = iced::Size::new(1200.0, 800.0);
     let narrow = iced::Size::new(600.0, 800.0);
     let dir = tempfile::tempdir().unwrap();
@@ -3055,60 +3054,27 @@ fn terminal_and_fileless_repository_reserve_clearance_while_toggle_floats() {
     }));
     app.settle_pane_inspectors();
 
-    // With the inspector closed, the terminal shows a floating toggle and
-    // reserves top clearance so row 0 at the top-right stays uncovered.
+    // With the inspector closed, the terminal shows its toggle only on top-band
+    // hover or keyboard focus and reserves no resting top clearance.
     assert!(app.pane_shows_inspector_toggle(terminal));
-    let CardRuntime::Terminal(handle) = &app.cards[&terminal] else {
-        panic!("expected terminal card");
-    };
-    let props = app.terminal_content_props(
-        terminal,
-        handle,
-        app.card_state(terminal),
-        app.card_chrome.get(&terminal),
-        true,
-    );
-    assert!(props.reserve_toggle_clearance);
+    let _toggle = mounted_toggle(&app, terminal, wide).expect("floating toggle in focus tree");
 
-    // Docking the inspector moves the toggle into the inspector header so
-    // the terminal reclaims its full height.
+    // Docking the inspector moves the toggle into the inspector header.
     app.open_pane_inspector_now(terminal);
     assert!(!app.pane_shows_inspector_toggle(terminal));
-    let CardRuntime::Terminal(handle) = &app.cards[&terminal] else {
-        panic!("expected terminal card");
-    };
-    let docked_props = app.terminal_content_props(
-        terminal,
-        handle,
-        app.card_state(terminal),
-        app.card_chrome.get(&terminal),
-        true,
-    );
-    assert!(!docked_props.reserve_toggle_clearance);
 
-    // Narrowing defers the inspector and floats the toggle again, so the
-    // terminal restores clearance automatically.
+    // Narrowing defers the inspector and returns the toggle to the top-right
+    // hover group while still keeping full terminal height at rest.
     drop(app.update(Message::Viewport {
         generation: app.workspace_view_generation,
         event: WorkspaceViewportEvent::Resized(narrow.width),
     }));
     app.settle_pane_inspectors();
     assert!(app.pane_shows_inspector_toggle(terminal));
-    let CardRuntime::Terminal(handle) = &app.cards[&terminal] else {
-        panic!("expected terminal card");
-    };
-    let narrow_props = app.terminal_content_props(
-        terminal,
-        handle,
-        app.card_state(terminal),
-        app.card_chrome.get(&terminal),
-        true,
-    );
-    assert!(narrow_props.reserve_toggle_clearance);
+    let _narrow_toggle = mounted_toggle(&app, terminal, narrow).expect("deferred floating toggle");
 
-    // A file-less Repository pane with a floating toggle reserves top
-    // clearance so its centered placeholder stays below the toggle even
-    // when the pane is short.
+    // A file-less Repository pane keeps its toggle in the hover/focus corner
+    // group without reserving resting top clearance.
     let descriptor = crate::model::RepositoryView {
         project: ProjectId::new(),
         repository: PathBuf::from("/srv/demo/.git"),
@@ -3126,29 +3092,7 @@ fn terminal_and_fileless_repository_reserve_clearance_while_toggle_floats() {
 
     let short = iced::Size::new(420.0, 140.0);
     let toggle = mounted_toggle(&app, repo, short).expect("floating toggle");
-    let mut view = app.card_view(repo, true, false);
-    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
-    let mut tree = Tree::new(view.as_widget());
-    let root =
-        view.as_widget_mut()
-            .layout(&mut tree, &renderer, &layout::Limits::new(short, short));
-    let mut cleared_body_y: Option<f32> = None;
-    let mut stack = vec![cosmic::iced::advanced::Layout::new(&root)];
-    while let Some(node) = stack.pop() {
-        let bounds = node.bounds();
-        if bounds.y >= TOGGLE_CLEARANCE - 0.5
-            && bounds.height > 0.0
-            && bounds.width > 0.0
-            && (bounds.x - toggle.x).abs() > 1.0
-        {
-            cleared_body_y = Some(cleared_body_y.map_or(bounds.y, |best| best.min(bounds.y)));
-        }
-        stack.extend(node.children());
-    }
-    assert!(
-        cleared_body_y.is_some_and(|y| y >= toggle.y + toggle.height),
-        "placeholder should clear floating toggle {toggle:?}, got {cleared_body_y:?}"
-    );
+    assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");
 }
 
 /// A chord pressed on a control in the inspector is known to be there, so

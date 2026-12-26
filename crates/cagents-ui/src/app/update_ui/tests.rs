@@ -2614,14 +2614,15 @@ fn an_update_is_told_once_and_again_when_every_computer_has_it() {
         })
     };
     stands(&mut app, linked(Some("0.2.20"), "asleep"));
-    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 2 computers)"]);
     let entry = app.notices.recent().next().unwrap();
     assert_eq!(
         entry.notice.details.as_deref(),
         Some("laptop updates when it's back")
     );
     stands(&mut app, linked(None, "asleep"));
-    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 2 computers)"]);
+    assert_eq!(app.notices.recent().next().unwrap().repeats, 1);
     stands(&mut app, linked(None, "updated"));
     assert_eq!(said(&app), ["Both computers run 0.2.21"]);
 
@@ -2629,6 +2630,142 @@ fn an_update_is_told_once_and_again_when_every_computer_has_it() {
     stands(&mut app, linked(None, "asleep"));
     stands(&mut app, linked(None, "updated"));
     assert!(said(&app).is_empty(), "it is no news any more");
+}
+
+#[test]
+fn linked_computer_progress_updates_the_single_notice_in_place() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let three = |updated: Option<&str>, workstation: &str, laptop: &str| {
+        serde_json::json!({
+            "here": {"running": "0.2.21", "updated": updated},
+            "computers": [
+                {"name": "workstation", "state": workstation},
+                {"name": "laptop", "state": laptop},
+            ],
+        })
+    };
+
+    stands(&mut app, three(Some("0.2.20"), "updating", "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 3 computers)"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    let entry = app.notices.recent().next().unwrap();
+    assert_eq!(
+        entry.notice.details.as_deref(),
+        Some("laptop updates when it's back")
+    );
+    assert_eq!(entry.repeats, 1);
+
+    let about = app.update_summary().face.expect("About face present");
+    assert_eq!(
+        about.linked_computers,
+        ["workstation — updating…", "laptop — updates when it's back",]
+    );
+
+    // Identical follow-up status does not spam or bump repeats.
+    stands(&mut app, three(None, "updating", "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21 (1 of 3 computers)"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    assert_eq!(app.notices.recent().next().unwrap().repeats, 1);
+
+    // Second computer finishes: single notice updates in place to 2 of 3.
+    stands(&mut app, three(None, "updated", "asleep"));
+    assert_eq!(said(&app), ["Updated to 0.2.21 (2 of 3 computers)"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    assert_eq!(
+        app.notices
+            .recent()
+            .next()
+            .unwrap()
+            .notice
+            .details
+            .as_deref(),
+        Some("laptop updates when it's back")
+    );
+
+    // Third computer finishes: single notice updates in place to All 3,
+    // clearing exception details and stopping further updates.
+    stands(&mut app, three(None, "updated", "updated"));
+    assert_eq!(said(&app), ["All 3 computers run 0.2.21"]);
+    assert_eq!(app.notices.entries.len(), 1);
+    assert_eq!(app.notices.recent().next().unwrap().notice.details, None);
+
+    // Once all computers finished, later changes do not re-open the notice.
+    app.notices.clear();
+    stands(&mut app, three(None, "updated", "asleep"));
+    stands(&mut app, three(None, "updated", "updated"));
+    assert!(said(&app).is_empty());
+}
+
+#[test]
+fn dismissing_or_superseding_updated_notice_stops_linked_progress_reopens() {
+    let three = |running: &str, updated: Option<&str>, workstation: &str, laptop: &str| {
+        serde_json::json!({
+            "here": {"running": running, "updated": updated},
+            "computers": [
+                {"name": "workstation", "state": workstation},
+                {"name": "laptop", "state": laptop},
+            ],
+        })
+    };
+
+    // Dismissing or hiding the updated notice stops later progress updates
+    // from popping it back open.
+    let ways: [fn(u64) -> Message; 4] = [
+        Message::DismissNotice,
+        |_| Message::DismissAllNotices,
+        |_| Message::DismissStatus,
+        |id| {
+            Message::NoticeRow(crate::app::notice_row::Action::PutAway(
+                crate::app::notice_row::Source::Logged(id),
+            ))
+        },
+    ];
+    for put_away in ways {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        stands(
+            &mut app,
+            three("0.2.21", Some("0.2.20"), "updating", "asleep"),
+        );
+        let id = app.notices.recent().next().unwrap().id;
+        drop(app.update(put_away(id)));
+        stands(&mut app, three("0.2.21", None, "updated", "asleep"));
+        stands(&mut app, three("0.2.21", None, "updated", "updated"));
+        assert!(
+            app.notices.answers().next().is_none(),
+            "dismissed or hidden updated notice must not re-open"
+        );
+    }
+
+    // If this computer moves to a different version seen elsewhere while
+    // waiting on linked computers, do not falsely announce the new version.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    stands(
+        &mut app,
+        three("0.2.21", Some("0.2.20"), "updating", "asleep"),
+    );
+    app.notices.clear();
+    stands(&mut app, three("0.2.22", None, "updated", "updated"));
+    assert!(said(&app).is_empty());
+    // Nor does returning to 0.2.21 without `updated` re-open it.
+    stands(&mut app, three("0.2.21", None, "updated", "updated"));
+    assert!(said(&app).is_empty());
+
+    // Apart-only computers do not leave `said_updated` waiting.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {"running": "0.2.21", "updated": "0.2.20"},
+            "computers": [{"name": "server", "state": "apart"}],
+        }),
+    );
+    assert_eq!(said(&app), ["Updated to 0.2.21"]);
+    app.notices.clear();
+    stands(&mut app, three("0.2.21", None, "updated", "updated"));
+    assert!(
+        said(&app).is_empty(),
+        "apart-only update must not leave said_updated waiting"
+    );
 }
 
 #[test]
@@ -2641,7 +2778,7 @@ fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
         },
     });
     stands(&mut app, back.clone());
-    let words = "cagents 0.2.21 didn't work here, so 0.2.20 is back. It didn't start";
+    let words = "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't work here: It didn't start.";
     assert_eq!(said(&app), [words]);
     stands(&mut app, back);
     assert_eq!(said(&app), [words]);
@@ -2683,4 +2820,217 @@ fn concurrent_window_press_does_not_show_failure_when_switch_is_underway_or_done
         ))),
     }));
     assert_eq!(said(&app), ["Couldn't update to 0.2.21"]);
+}
+
+#[test]
+fn going_back_by_choice_shows_quiet_notice_without_whats_new_action() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.20", "updated": "0.2.21"}}),
+    );
+    assert_eq!(said(&app), ["0.2.20 is back"]);
+    let back_entry = app.notices.recent().next().unwrap();
+    assert_eq!(
+        back_entry.notice.key,
+        Some(NoticeKey::WentBackByChoice("0.2.20".into()))
+    );
+    assert!(
+        app.logged_actions(back_entry).is_empty(),
+        "going back by choice must not offer What's new"
+    );
+
+    // Moving forward to a newer version still offers What's new.
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.21", "updated": "0.2.20"}}),
+    );
+    let forward_entry = app.notices.recent().next().unwrap();
+    assert_eq!(forward_entry.notice.message, "Updated to 0.2.21");
+    assert_eq!(
+        forward_entry.notice.key,
+        Some(NoticeKey::Updated("0.2.21".into()))
+    );
+    let actions = app.logged_actions(forward_entry);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].label, "What's new");
+}
+
+#[test]
+fn header_update_chip_is_short_and_calm_while_switching() {
+    use iced::advanced::{Layout, layout, mouse, widget::Tree};
+
+    let inspect_chip = |app: &Cagents| -> (String, Option<String>, bool) {
+        let mut control = app.face_control().expect("header chip shown");
+        let renderer = crate::app::tests::headless_renderer();
+        let mut tree = Tree::new(control.as_widget());
+        let layout_node = control.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 60.0)),
+        );
+        let nodes = control.as_widget().a11y_nodes(
+            Layout::new(&layout_node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let button = crate::app::chat_ui::test_support::a11y_nodes(&nodes)
+            .map(iced_accessibility::A11yNode::node)
+            .find(|node| node.role() == iced_accessibility::accesskit::Role::Button)
+            .expect("chip exposes a button");
+        (
+            button.label().unwrap_or_default().to_owned(),
+            button.description().map(str::to_owned),
+            !button.is_disabled(),
+        )
+    };
+
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {"running": "0.2.20"},
+            "offer": {"version": "0.2.21"},
+        }),
+    );
+    assert_eq!(
+        inspect_chip(&app),
+        (
+            "Update".into(),
+            Some("Update to 0.2.21 — chats and terminals carry on".into()),
+            true,
+        )
+    );
+
+    drop(app.update_update_ui(Action::UpdateTo("0.2.21".into())));
+    assert_eq!(
+        inspect_chip(&app),
+        (
+            "Updating…".into(),
+            Some("Updating to 0.2.21 — chats and terminals carry on".into()),
+            false,
+        )
+    );
+
+    stands(
+        &mut app,
+        serde_json::json!({"here": {"running": "0.2.21", "updating": "0.2.20"}}),
+    );
+    assert_eq!(
+        inspect_chip(&app),
+        (
+            "Going back…".into(),
+            Some("Going back to 0.2.20 — chats and terminals carry on".into()),
+            false,
+        )
+    );
+}
+
+#[test]
+fn about_face_surfaces_skipped_and_offline_trouble_truthfully() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = true;
+    app.update_ui.service_gets_versions = true;
+
+    // Skipped version after went_back notice is dismissed stays truthful and troubled.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "skipped": {"version": "0.2.21", "reason": "It didn't start"},
+            },
+        }),
+    );
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(
+        about.stands,
+        "Skipped 0.2.21 — It didn't start. Waiting for a newer version."
+    );
+    assert!(about.trouble);
+    assert_eq!(about.check, None);
+
+    // Routine offline-since-start renders in calm tone (not destructive) with an enabled
+    // "Check again" button, including in development/fixture builds.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "offline": true,
+            },
+        }),
+    );
+    for development in [false, true] {
+        let about = app.summarize_updates(development).face.unwrap();
+        assert_eq!(about.stands, crate::update::face::OFFLINE_SINCE_START);
+        assert!(
+            !about.trouble,
+            "routine offline must not use destructive tone"
+        );
+        assert_eq!(about.check, Some("Check again"));
+        assert!(about.can_check);
+    }
+
+    // Clicking "Check again" guards against double-clicks and immediately shows checking state.
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(app.face_check_in_flight());
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Checking for updates…");
+    assert!(!about.trouble);
+    assert_eq!(about.check, None);
+
+    // A second press while in flight is a no-op and does not trigger a window check.
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(!app.update_ui.checking);
+
+    // Completing the request clears the in-flight guard.
+    drop(app.update_update_ui(Action::ServiceCheckAsked(Ok(()))));
+    assert!(!app.face_check_in_flight());
+
+    // Service-reported checking state shows "Checking for updates…" with no button.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "checking": true,
+            },
+        }),
+    );
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Checking for updates…");
+    assert!(!about.trouble);
+    assert_eq!(about.check, None);
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(!app.update_ui.checking);
+
+    // Hard trouble renders in destructive tone and offers an enabled "Check again".
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "trouble": "It needs more space",
+            },
+        }),
+    );
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "It needs more space");
+    assert!(about.trouble);
+    assert_eq!(about.check, Some("Check again"));
+    assert!(about.can_check);
+
+    // While updating, CheckNow is a no-op.
+    stands(
+        &mut app,
+        serde_json::json!({
+            "here": {
+                "running": "0.2.20",
+                "updating": "0.2.21",
+            },
+        }),
+    );
+    drop(app.update_update_ui(Action::CheckNow));
+    assert!(!app.update_ui.checking);
 }

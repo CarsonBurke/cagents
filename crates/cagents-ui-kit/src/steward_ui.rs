@@ -17,7 +17,7 @@ use crate::{
     github_identity::PullRequestKey,
     interaction::{RichTip, tooltip},
     model::AgentId,
-    ui_controls::{Icon, owned, pointer_moves_focus, popover_item},
+    ui_controls::{Icon, owned, pointer_moves_focus, popover_item, popover_item_unavailable},
     work::{Forge, Item, ItemKey, Project, PullRequestState},
 };
 
@@ -458,9 +458,14 @@ pub(crate) fn popover_rows<'a, Message: Clone + 'static>(
                     message(command),
                 )),
             ),
-            None => design::caption(choice.detail)
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
+            None => owned(
+                choice.label,
+                crate::interaction::keyboard_list_row(popover_item_unavailable(
+                    choice.icon.handle(),
+                    choice.label,
+                    choice.detail,
+                )),
+            ),
         });
     }
     items
@@ -931,5 +936,70 @@ mod tests {
                 "{item:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unavailable_popover_choice_keeps_its_title_reason_and_keyboard_stop() {
+        use cosmic::iced::{
+            Rectangle, Size,
+            advanced::{
+                Layout, layout, mouse,
+                widget::{Tree, operation},
+            },
+        };
+
+        let mut starting = entry(branch("starts"), State::Running);
+        starting.agent = None;
+        let queue = Queue {
+            entries: vec![starting],
+        };
+        let mut menu: Element<'_, Command> =
+            popover_choices(choices(&queue, &branch("starts")), |command| command);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(menu.as_widget());
+        let bounds = Rectangle::with_size(Size::new(320.0, 240.0));
+        let node = menu.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let a11y =
+            menu.as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let unavailable = a11y
+            .root()
+            .iter()
+            .chain(a11y.children())
+            .map(|entry| entry.node())
+            .find(|entry| entry.label() == Some("Open its chat") && entry.description().is_some())
+            .expect("unavailable steward choice exposes its label and reason");
+        assert_eq!(
+            unavailable.description(),
+            Some("Its agent hasn’t started yet")
+        );
+        assert!(unavailable.is_disabled());
+
+        #[derive(Default)]
+        struct CountFocusables(usize);
+        impl operation::Operation for CountFocusables {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&widget::Id>,
+                _bounds: Rectangle,
+                _state: &mut dyn operation::Focusable,
+            ) {
+                self.0 += 1;
+            }
+        }
+        let mut count = CountFocusables::default();
+        menu.as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut count);
+        assert_eq!(
+            count.0, 2,
+            "both the unavailable chat row and Stop its run are keyboard stops"
+        );
     }
 }

@@ -351,6 +351,8 @@ pub enum Action {
     /// Opens or closes a finished exchange's fold, the work between its
     /// prompt and its answer, by the fold's key.
     ToggleFold(Target, String),
+    /// Folds or unfolds the pinned Plan card above the transcript.
+    TogglePlan(Target),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -1184,6 +1186,7 @@ impl Action {
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
             Self::ToggleFold(..) => "ToggleFold",
+            Self::TogglePlan(..) => "TogglePlan",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",
@@ -1507,6 +1510,7 @@ impl Action {
             | Self::ToggleTurn(..)
             | Self::OpenTurn(..)
             | Self::ToggleFold(..)
+            | Self::TogglePlan(..)
             | Self::SelectSubagent(..)
             | Self::AgentsFinished(..)
             | Self::AgentsMore(..)

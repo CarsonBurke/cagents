@@ -1384,7 +1384,7 @@ impl Shared {
                 let image = handle.id();
                 let preview = crate::interaction::a11y_target(
                     widget::button::custom(super::preview::image(handle))
-                        .class(crate::ui_controls::control_style(false, None))
+                        .class(crate::ui_controls::media_control_style())
                         .padding(0)
                         .name(name.clone())
                         .on_press(action(Action::Figure(target, id, open))),
