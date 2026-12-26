@@ -2539,28 +2539,312 @@ fn reader_rejects_and_retries_valid_json_torn_rewrites_via_digest() {
     ));
 
     // Case 4: a space-padded authenticated record (interrupted shrink before
-    // `set_len`) still verifies cleanly, while a mixed old+new record carrying
-    // `turn` without a leading `digest` is rejected.
+    // `set_len`) still verifies cleanly, while a record carrying `digest`
+    // outside the leading prefix or with a malformed/null value is rejected.
     let mut padded = short_record.clone();
     padded.extend_from_slice(b"                ");
     assert_eq!(
         parse_lock_metadata::<Metadata>(&padded).unwrap(),
         Metadata {
             pid: 42,
-            proof: short_proof,
+            proof: short_proof.clone(),
         }
     );
-    let unsigned_with_turn = serde_json::to_vec(&serde_json::json!({
-        "pid": 42,
-        "proof": proof(),
-        "turn": 1,
-    }))
+    for bad_digest in [
+        serde_json::to_vec(&serde_json::json!({
+            "pid": 42,
+            "proof": short_proof,
+            "digest": "0".repeat(64),
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "pid": 42,
+            "proof": short_proof,
+            "digest": serde_json::Value::Null,
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "digest": "short",
+            "pid": 42,
+            "proof": short_proof,
+        }))
+        .unwrap(),
+    ] {
+        assert!(matches!(
+            parse_lock_metadata::<Metadata>(&bad_digest),
+            Err(PlatformError::LockMetadata(error)) if error.is_data()
+        ));
+    }
+
+    // Case 5: unsigned records (from older versions or during an upgrade
+    // overwrite) require two identical consecutive reads while the lock is
+    // held; a write between the first and second read causes a retry.
+    let unsigned_a = format!(
+        r#"{{"pid":42,"proof":{{"host_session_id":"{}","boot_id":"{}","host_incarnation":"{}"}},"turn":2}}"#,
+        short_proof.host_session_id.as_str(),
+        short_proof.boot_id.as_str(),
+        short_proof.host_incarnation.as_str(),
+    )
+    .into_bytes();
+    let unsigned_b = format!(
+        r#"{{"pid":77,"proof":{{"host_session_id":"{}","boot_id":"{}","host_incarnation":"{}"}},"turn":3}}"#,
+        short_proof.host_session_id.as_str(),
+        short_proof.boot_id.as_str(),
+        short_proof.host_incarnation.as_str(),
+    )
+    .into_bytes();
+    held.write_all_at(&unsigned_a, 0).unwrap();
+    held.set_len(unsigned_a.len() as u64).unwrap();
+    let mut confirm_calls = 0;
+    let mut unstable_retries = 0;
+    let parsed: Metadata = read_lock_metadata_while_held_with_hooks(
+        &mut reader,
+        Duration::from_secs(5),
+        || {
+            confirm_calls += 1;
+            if confirm_calls == 1 {
+                write_lock_owner_bytes(&held, &unsigned_b).unwrap();
+            }
+        },
+        |_| unstable_retries += 1,
+    )
     .unwrap();
+    assert_eq!(confirm_calls, 2);
+    assert_eq!(unstable_retries, 1);
+    assert_eq!(parsed.pid, 77);
+
+    // Transition from an unsigned 0.2.20 record to an authenticated record
+    // between read 1 and read 2 retries and then accepts the authenticated
+    // record in a single read (without a second confirmation read).
+    held.write_all_at(&unsigned_a, 0).unwrap();
+    held.set_len(unsigned_a.len() as u64).unwrap();
+    let mut transition_confirms = 0;
+    let mut transition_retries = 0;
+    let parsed: Metadata = read_lock_metadata_while_held_with_hooks(
+        &mut reader,
+        Duration::from_secs(5),
+        || {
+            transition_confirms += 1;
+            if transition_confirms == 1 {
+                write_lock_owner_bytes(&held, &short_record).unwrap();
+            }
+        },
+        |_| transition_retries += 1,
+    )
+    .unwrap();
+    assert_eq!(transition_confirms, 1);
+    assert_eq!(transition_retries, 1);
+    assert_eq!(parsed.pid, 42);
+
+    // Permanent instability when the deadline expires fails with `LockMetadata`.
+    held.write_all_at(&unsigned_a, 0).unwrap();
+    held.set_len(unsigned_a.len() as u64).unwrap();
     assert!(matches!(
-        parse_lock_metadata::<Metadata>(&unsigned_with_turn),
+        read_lock_metadata_while_held_with_hooks::<Metadata>(
+            &mut reader,
+            Duration::ZERO,
+            || write_lock_owner_bytes(&held, &unsigned_b).unwrap(),
+            |_| {},
+        ),
         Err(PlatformError::LockMetadata(error)) if error.is_data()
     ));
     drop(held);
+}
+
+#[cfg(feature = "host")]
+#[test]
+fn lock_records_stay_compatible_with_0_2_19_and_0_2_20_formats() {
+    use std::os::unix::fs::FileExt;
+
+    #[derive(Deserialize, Debug, PartialEq, Eq)]
+    struct Release0219Reader {
+        pid: u32,
+        proof: HostSessionProof,
+    }
+
+    #[derive(Deserialize, Debug, PartialEq, Eq)]
+    struct Release0220Reader {
+        pid: u32,
+        proof: HostSessionProof,
+        turn: DaemonTurn,
+    }
+
+    let expected_proof = HostSessionProof {
+        host_session_id: HostSessionId::new("00000000-0000-4000-8000-000000000019"),
+        boot_id: BootId::new("00000000-0000-4000-8000-000000000020"),
+        host_incarnation: HostIncarnation::new("00000000-0000-4000-8000-000000000021"),
+    };
+    let other_boot = BootId::new("00000000-0000-4000-8000-000000000099");
+    let pid = std::process::id();
+
+    // Literal byte formats written by 0.2.19 (no `turn`, no `digest`) and
+    // 0.2.20 (`turn`, no `digest`).
+    let literal_0219 = format!(
+        "{{\"pid\":{pid},\"proof\":{{\"host_session_id\":\"00000000-0000-4000-8000-000000000019\",\"boot_id\":\"00000000-0000-4000-8000-000000000020\",\"host_incarnation\":\"00000000-0000-4000-8000-000000000021\"}}}}\n"
+    )
+    .into_bytes();
+    let literal_0220 = format!(
+        "{{\"pid\":{pid},\"proof\":{{\"host_session_id\":\"00000000-0000-4000-8000-000000000019\",\"boot_id\":\"00000000-0000-4000-8000-000000000020\",\"host_incarnation\":\"00000000-0000-4000-8000-000000000021\"}},\"turn\":2}}\n"
+    )
+    .into_bytes();
+
+    for (label, literal, expected_next_turn, has_turn) in [
+        ("0.2.19", &literal_0219, DaemonTurn::FIRST, false),
+        (
+            "0.2.20",
+            &literal_0220,
+            DaemonTurn::FIRST.next().next(),
+            true,
+        ),
+    ] {
+        let root = tempdir().unwrap();
+        let paths = paths(root.path().join(format!("runtime-{label}")));
+        prepare_runtime_directory(&paths.directory).unwrap();
+
+        let file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(PRIVATE_FILE_MODE)
+            .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+            .open(&paths.lock)
+            .unwrap();
+        let held = instance::owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB).unwrap();
+        held.write_all_at(literal, 0).unwrap();
+        held.set_len(literal.len() as u64).unwrap();
+
+        let mut reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(LOCK_OPEN_FLAGS | libc::O_CLOEXEC)
+            .open(&paths.lock)
+            .unwrap();
+
+        // All readers accept the literal record while the lock is held.
+        let direct: Release0219Reader = read_lock_metadata(&mut reader).unwrap();
+        assert_eq!(direct.pid, pid, "{label} direct while held");
+        assert_eq!(
+            direct.proof, expected_proof,
+            "{label} direct proof while held"
+        );
+
+        let retried: Release0219Reader = read_lock_metadata_while_held(&mut reader).unwrap();
+        assert_eq!(retried.pid, pid, "{label} while_held while held");
+        assert_eq!(
+            retried.proof, expected_proof,
+            "{label} while_held proof while held"
+        );
+
+        assert_eq!(
+            locked_owner_pid_at(&paths.socket).unwrap(),
+            Some(pid),
+            "{label} locked_owner_pid_at while held"
+        );
+        assert!(
+            daemon_process_alive_at(&paths).unwrap(),
+            "{label} daemon_process_alive_at while held"
+        );
+        assert_eq!(
+            lease_handoff::decode_owner(literal).unwrap(),
+            (expected_proof.clone(), pid),
+            "{label} decode_owner"
+        );
+        assert_eq!(
+            lease_handoff::recorded_owner(&held).unwrap(),
+            (expected_proof.clone(), pid),
+            "{label} recorded_owner"
+        );
+        assert_eq!(
+            next_turn(&held, &expected_proof.boot_id),
+            expected_next_turn,
+            "{label} next_turn"
+        );
+        assert!(
+            lock_recorded_different_boot(&held, &other_boot),
+            "{label} lock_recorded_different_boot (different)"
+        );
+        assert!(
+            !lock_recorded_different_boot(&held, &expected_proof.boot_id),
+            "{label} lock_recorded_different_boot (same)"
+        );
+        if has_turn {
+            // `stand_in_for_daemon` accepts a 0.2.20 record, preserves its
+            // proof and turn, and writes back an authenticated record.
+            stand_in_for_daemon(&held).unwrap();
+            let rewritten = lease_handoff::read_owner_bytes(&held).unwrap();
+            assert!(rewritten.starts_with(LOCK_DIGEST_PREFIX));
+            let stood_in: Release0220Reader = parse_lock_metadata(&rewritten).unwrap();
+            assert_eq!(stood_in.pid, pid);
+            assert_eq!(stood_in.proof, expected_proof);
+            assert_eq!(stood_in.turn, DaemonTurn::FIRST.next());
+            // Restore the literal 0.2.20 bytes before releasing the lock.
+            held.write_all_at(literal, 0).unwrap();
+            held.set_len(literal.len() as u64).unwrap();
+        }
+
+        // Release the lock and verify readers still accept the literal record.
+        drop(held);
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        let direct_free: Release0219Reader = read_lock_metadata(&mut reader).unwrap();
+        assert_eq!(direct_free.pid, pid, "{label} direct after free");
+        assert_eq!(
+            direct_free.proof, expected_proof,
+            "{label} direct proof after free"
+        );
+
+        let retried_free: Release0219Reader = read_lock_metadata_while_held(&mut reader).unwrap();
+        assert_eq!(retried_free.pid, pid, "{label} while_held after free");
+        assert_eq!(
+            retried_free.proof, expected_proof,
+            "{label} while_held proof after free"
+        );
+
+        assert_eq!(
+            locked_owner_pid_at(&paths.socket).unwrap(),
+            None,
+            "{label} locked_owner_pid_at after free"
+        );
+        assert!(
+            !daemon_process_alive_at(&paths).unwrap(),
+            "{label} daemon_process_alive_at after free"
+        );
+        assert_eq!(
+            lease_handoff::recorded_owner(&reader).unwrap(),
+            (expected_proof.clone(), pid),
+            "{label} recorded_owner after free"
+        );
+        assert_eq!(
+            next_turn(&reader, &expected_proof.boot_id),
+            expected_next_turn,
+            "{label} next_turn after free"
+        );
+        assert!(
+            lock_recorded_different_boot(&reader, &other_boot),
+            "{label} lock_recorded_different_boot after free"
+        );
+    }
+
+    // Reverse compatibility: the 0.2.19 and 0.2.20 reader structs both accept
+    // the new digest-prefixed record written by `lock_owner_bytes`.
+    let turn = DaemonTurn::FIRST.next();
+    let new_record = lock_owner_bytes(pid, &expected_proof, turn).unwrap();
+    assert!(new_record.starts_with(LOCK_DIGEST_PREFIX));
+    let as_0219: Release0219Reader = serde_json::from_slice(&new_record).unwrap();
+    assert_eq!(
+        as_0219,
+        Release0219Reader {
+            pid,
+            proof: expected_proof.clone(),
+        }
+    );
+    let as_0220: Release0220Reader = serde_json::from_slice(&new_record).unwrap();
+    assert_eq!(
+        as_0220,
+        Release0220Reader {
+            pid,
+            proof: expected_proof,
+            turn,
+        }
+    );
 }
 
 #[cfg(feature = "host")]

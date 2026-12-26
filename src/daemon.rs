@@ -825,13 +825,24 @@ fn lock_metadata_digest_mismatch() -> PlatformError {
     PlatformError::LockMetadata(serde::de::Error::custom("lock metadata digest mismatch"))
 }
 
+fn lock_metadata_unstable_read() -> PlatformError {
+    PlatformError::LockMetadata(serde::de::Error::custom(
+        "unsigned lock metadata changed between consecutive reads",
+    ))
+}
+
 /// Checks the SHA-256 integrity prefix written by [`lock_owner_bytes`].
 /// Every record written by this version starts with `{"digest":"<64-hex>",`,
-/// so any torn mix of two records either fails JSON parsing or fails this
-/// check (including torn reads that remain syntactically valid JSON with a
-/// shifted key or mixed fields). Records from older versions carry neither
-/// `digest` nor `turn` and pass through unchanged.
-fn verify_lock_metadata_integrity(raw: &[u8]) -> Result<(), PlatformError> {
+/// so any torn mix of two authenticated records either fails JSON parsing or
+/// fails this check (including torn reads that remain syntactically valid JSON
+/// with a shifted key or mixed fields).
+///
+/// Records without a `digest` field come from older released versions (0.2.18
+/// and 0.2.19 write `pid` and `proof`; 0.2.20 writes `pid`, `proof` and
+/// `turn`) and return `Ok(false)` so held-lock readers require two identical
+/// consecutive reads before accepting them. Any record carrying a `digest`
+/// field outside the leading prefix or with a mismatched hash is rejected.
+fn verify_lock_metadata_integrity(raw: &[u8]) -> Result<bool, PlatformError> {
     let trimmed = raw.trim_ascii();
     if let Some(after_prefix) = trimmed.strip_prefix(LOCK_DIGEST_PREFIX) {
         let Some(digest) = after_prefix.get(..LOCK_DIGEST_HEX_LEN) else {
@@ -849,30 +860,78 @@ fn verify_lock_metadata_integrity(raw: &[u8]) -> Result<(), PlatformError> {
         if crate::digest::sha256_hex(&payload).as_bytes() != digest {
             return Err(lock_metadata_digest_mismatch());
         }
-        return Ok(());
+        return Ok(true);
+    }
+    fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(true)
     }
     #[derive(Deserialize)]
-    struct IntegrityFields {
-        digest: Option<serde::de::IgnoredAny>,
-        turn: Option<serde::de::IgnoredAny>,
+    struct DigestField {
+        #[serde(default, deserialize_with = "field_present")]
+        digest: bool,
     }
-    let fields: IntegrityFields = serde_json::from_slice(trimmed)?;
-    if fields.digest.is_some() || fields.turn.is_some() {
+    let fields: DigestField = serde_json::from_slice(trimmed)?;
+    if fields.digest {
         return Err(lock_metadata_digest_mismatch());
     }
-    Ok(())
+    Ok(false)
+}
+
+fn parse_lock_metadata_checked<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+) -> Result<(T, bool), PlatformError> {
+    let parsed: T = serde_json::from_slice(raw)?;
+    let authenticated = verify_lock_metadata_integrity(raw)?;
+    Ok((parsed, authenticated))
 }
 
 fn parse_lock_metadata<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, PlatformError> {
-    let parsed: T = serde_json::from_slice(raw)?;
-    verify_lock_metadata_integrity(raw)?;
-    Ok(parsed)
+    parse_lock_metadata_checked(raw).map(|(parsed, _)| parsed)
+}
+
+enum LockSnapshot<'a> {
+    Inline(&'a [u8]),
+    Large(Vec<u8>),
+}
+
+impl LockSnapshot<'_> {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline(bytes) => bytes,
+            Self::Large(bytes) => bytes,
+        }
+    }
+}
+
+fn read_lock_snapshot<'a>(
+    lock: &mut File,
+    buffer: &'a mut [u8; 4096],
+) -> Result<LockSnapshot<'a>, PlatformError> {
+    use std::os::unix::fs::FileExt;
+
+    loop {
+        match lock.read_at(buffer, 0) {
+            Ok(length) if length < buffer.len() => {
+                return Ok(LockSnapshot::Inline(&buffer[..length]));
+            }
+            Ok(_) => {
+                lock.seek(SeekFrom::Start(0))?;
+                let mut bytes = Vec::new();
+                io::Read::read_to_end(lock, &mut bytes)?;
+                return Ok(LockSnapshot::Large(bytes));
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Reads `cagentsd.lock` metadata from offset 0, briefly retrying EOF, JSON
-/// syntax/data errors, and torn-record digest mismatches while `lock` remains
-/// held (covering older versions that truncate before rewriting and concurrent
-/// in-place page-cache rewrites, while still failing with `LockMetadata` on a
+/// syntax/data errors, torn-record digest mismatches, and changing unsigned
+/// records while `lock` remains held (covering older versions that write
+/// without a digest or truncate before rewriting and concurrent in-place
+/// page-cache rewrites, while still failing with `LockMetadata` on a
 /// permanently empty or damaged held lock).
 fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
     lock: &mut File,
@@ -883,24 +942,40 @@ fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
 fn read_lock_metadata_while_held_with<T: serde::de::DeserializeOwned>(
     lock: &mut File,
     timeout: std::time::Duration,
+    on_retry: impl FnMut(std::time::Duration),
+) -> Result<T, PlatformError> {
+    read_lock_metadata_while_held_with_hooks(lock, timeout, || {}, on_retry)
+}
+
+fn read_lock_metadata_while_held_with_hooks<T: serde::de::DeserializeOwned>(
+    lock: &mut File,
+    timeout: std::time::Duration,
+    mut before_confirm: impl FnMut(),
     mut on_retry: impl FnMut(std::time::Duration),
 ) -> Result<T, PlatformError> {
-    use std::os::unix::fs::FileExt;
-
     let deadline = std::time::Instant::now() + timeout;
-    let mut buffer = [0_u8; 4096];
+    let mut first_buf = [0_u8; 4096];
+    let mut second_buf = [0_u8; 4096];
     loop {
-        let parsed = match lock.read_at(&mut buffer, 0) {
-            Ok(length) if length < buffer.len() => parse_lock_metadata::<T>(&buffer[..length]),
-            Ok(_) => {
-                lock.seek(SeekFrom::Start(0))?;
-                read_lock_metadata::<T>(&mut *lock)
+        let first = read_lock_snapshot(lock, &mut first_buf)?;
+        match parse_lock_metadata_checked::<T>(first.as_bytes()) {
+            Ok((metadata, true)) => return Ok(metadata),
+            Ok((metadata, false)) => {
+                // An unsigned record (from 0.2.18/0.2.19/0.2.20, or the
+                // transition moment when a newer daemon overwrites an older
+                // lock) carries no digest; accept it only when two consecutive
+                // reads return the exact same bytes.
+                before_confirm();
+                let second = read_lock_snapshot(lock, &mut second_buf)?;
+                if first.as_bytes() == second.as_bytes() {
+                    return Ok(metadata);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() || !instance::exclusive_lock_is_held(lock)? {
+                    return Err(lock_metadata_unstable_read());
+                }
+                on_retry(LOCK_METADATA_RETRY_POLL.min(remaining));
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error.into()),
-        };
-        match parsed {
-            Ok(metadata) => return Ok(metadata),
             Err(PlatformError::LockMetadata(error))
                 if error.is_eof() || error.is_syntax() || error.is_data() =>
             {
