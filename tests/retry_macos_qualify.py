@@ -130,12 +130,31 @@ class RetryMacosQualifyWorkflowTests(unittest.TestCase):
     def test_does_not_retry_when_fallback_succeeded(self):
         jobs = [
             {"name": "Qualify the Linux bundle", "conclusion": "success", "steps": [{"name": "a"}]},
-            {"name": "Qualify the Apple Silicon bundle", "conclusion": "cancelled", "steps": []},
-            {"name": "Qualify the Apple Silicon bundle (fallback)", "conclusion": "success", "steps": [{"name": "a"}]},
+            {"name": "Qualify the Apple Silicon bundle (macos-15)", "conclusion": "cancelled", "steps": []},
+            {
+                "name": "Qualify the Apple Silicon bundle (macos-26)",
+                "conclusion": "success",
+                "steps": [{"name": "Keep the verified Apple Silicon assets", "conclusion": "success"}],
+            },
         ]
         res, calls = self._run_step(jobs)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertFalse(self._retried(calls))
+
+    def test_retries_when_packaging_twin_only_yielded_and_other_was_unacquired(self):
+        jobs = [
+            {"name": "Qualify the Linux bundle", "conclusion": "success", "steps": [{"name": "a"}]},
+            {"name": "Build Apple Silicon shard (ui, macos-15)", "conclusion": "cancelled", "steps": []},
+            {"name": "Build Apple Silicon shard (ui, macos-26)", "conclusion": "cancelled", "steps": []},
+            {
+                "name": "Qualify the Apple Silicon bundle (macos-26)",
+                "conclusion": "success",
+                "steps": [{"name": "Claim Apple Silicon job", "conclusion": "success"}],
+            },
+        ]
+        res, calls = self._run_step(jobs)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue(self._retried(calls))
 
     def test_does_not_retry_when_newer_qualification_is_active_or_succeeded(self):
         jobs = [

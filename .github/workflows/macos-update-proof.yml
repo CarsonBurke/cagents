@@ -30,8 +30,9 @@ permissions:
   contents: read
 
 concurrency:
-  # Releases and macOS behavior share the account's few macOS runners.
-  group: macos-behavior
+  # Keep update proofs serialized with each other without blocking macos.yml
+  # narrow or daily behavior runs.
+  group: macos-update-proof
 
 env:
   RUSTUP_TOOLCHAIN: 1.93.0

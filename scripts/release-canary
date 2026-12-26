@@ -68,11 +68,18 @@ VALID_STATES = ("passed", "failed", "not run")
 
 # Transient transport/network errors from curl or the updater should be
 # classified as "not run" rather than abandoning a healthy release version.
+# Bare "timed out" must NOT match: a daemon or handover timeout is a real failure.
 NETWORK_ERROR_RE = re.compile(
     r"Could not resolve host|Connection timed out|Operation timed out|"
     r"Failed to connect|Network is unreachable|Temporary failure in name resolution|"
     r"curl: \((?:6|7|28|35|52|56)\)|HTTP/2 stream .* was not closed cleanly|"
-    r"Recv failure: Connection reset|SSL connect error|timed out waiting for release",
+    r"Recv failure: Connection reset|SSL connect error|timed out waiting for release|"
+    r"is unreachable\. Check your network connection|"
+    r"returned HTTP \d+ while (?:checking for a new release|downloading the release)|"
+    r"(?:checking for a new release|downloading the release) (?:timed out|failed \()|"
+    r"The connection to \S+ broke off|"
+    r"A secure connection to \S+ could not be established|"
+    r"The release server has no asset at",
     re.IGNORECASE,
 )
 
@@ -1375,7 +1382,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="run one platform's published-release upgrade canary")
     run_p.add_argument("--version", required=True, help="target release version (X.Y.Z)")
     run_p.add_argument("--from-version", default="", help="starting release version (default: newest offered < version)")
-    run_p.add_argument("--wait-minutes", type=float, default=20.0, help="minutes to wait for vVERSION on GitHub")
+    run_p.add_argument("--wait-minutes", type=float, default=25.0, help="minutes to wait for vVERSION on GitHub")
     run_p.add_argument("--repository", default="CarsonBurke/cagents", help="GitHub OWNER/REPO")
     run_p.add_argument("--output-dir", required=True, help="directory for logs, report, and screenshots")
     run_p.add_argument("--part-file", default="", help="where to write the per-runner part JSON")
