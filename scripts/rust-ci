@@ -170,6 +170,7 @@ LOW_MEMORY_STEP_KIB = 64 * 1024
 CRITICAL_MEMORY_KIB = 256 * 1024
 CRITICAL_MEMORY_STEP_KIB = 16 * 1024
 _STDOUT_LOCK = threading.Lock()
+_ACTIVE_CHILD_PID = None
 
 
 class Refused(Exception):
@@ -525,16 +526,19 @@ class MemoryWatch:
                 self.max_swap_used_kib = swap_used
             if available < self.low_kib:
                 step = self.critical_step_kib if available < self.critical_kib else self.step_kib
-                if self._reported_low_kib is None or available <= self._reported_low_kib - step:
+                crossed_zero = (self._reported_low_kib is not None
+                                and available // 1024 == 0 and self._reported_low_kib // 1024 > 0)
+                if self._reported_low_kib is None or available <= self._reported_low_kib - step or crossed_zero:
                     self._reported_low_kib = available
                     line = f"rust-ci: memory low: {available // 1024} MiB available, {swap_used // 1024} MiB swap used\n"
         if line is not None:
             self._write(line.encode())
 
     def format_summary(self):
-        if self.min_available_kib is None:
+        min_available = self.min_available_kib
+        if min_available is None:
             return None
-        return (f"rust-ci: memory: least available {self.min_available_kib // 1024} MiB, "
+        return (f"rust-ci: memory: least available {min_available // 1024} MiB, "
                 f"most swap used {self.max_swap_used_kib // 1024} MiB\n")
 
     def emit_summary(self):
@@ -569,12 +573,19 @@ def run(command, log, environment, answer=None):
     """Runs COMMAND, copying its output to LOG; returns its exit status, which
     it leaves beside LOG for the verdict. With ANSWER, that file gets what the
     command answers, and LOG, after what it holds, the rest."""
+    global _ACTIVE_CHILD_PID
+    open_files()
     with open(log, "ab" if answer else "wb") as copy, open(answer or os.devnull, "wb") as answered, subprocess.Popen(
             command, cwd=ROOT, env=environment, stdin=subprocess.DEVNULL, stdout=answered if answer else subprocess.PIPE,
-            stderr=subprocess.PIPE if answer else subprocess.STDOUT, preexec_fn=open_files) as process:
-        for line in process.stderr if answer else process.stdout:
-            copy.write(line)
-            _write_stdout(line)
+            stderr=subprocess.PIPE if answer else subprocess.STDOUT) as process:
+        _ACTIVE_CHILD_PID = process.pid
+        try:
+            for line in process.stderr if answer else process.stdout:
+                copy.write(line)
+                copy.flush()
+                _write_stdout(line)
+        finally:
+            _ACTIVE_CHILD_PID = None
     log.with_suffix(".exit").write_text(f"{process.returncode}\n")
     return process.returncode
 
@@ -615,10 +626,10 @@ def run_in_two(command, out, environment, longest):
         settings = LONGEST_SETTINGS.get(longest, {}) if name == "longest" else {}
         return {**environment, **settings, RUNNER: f"{sys.executable} -I -B {ROOT / 'scripts/rust-ci'} program {name} {longest}"}
 
+    open_files()
     log = out / "test-others.log"
     with open(log, "wb") as copy, subprocess.Popen(
-            command, cwd=ROOT, env=part("others"), stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT,
-            preexec_fn=open_files) as others:
+            command, cwd=ROOT, env=part("others"), stdin=subprocess.DEVNULL, stdout=copy, stderr=subprocess.STDOUT) as others:
         status = run(command, out / "test.log", part("longest"))
     log.with_suffix(".exit").write_text(f"{others.returncode}\n")
     sys.stdout.buffer.write(log.read_bytes())
@@ -1037,6 +1048,7 @@ def main(arguments=None):
             # Warnings show here and fail the test step, so the tests still run.
             command = [*lane_command(ROOT, options.lane, "--allow-warnings"), "--no-run"]
             environment = lane_environment(options.lane)
+            open_files()
             with MemoryWatch() as watch:
                 previous = signal.getsignal(signal.SIGTERM)
 
@@ -1050,10 +1062,16 @@ def main(arguments=None):
                                 os.write(1, line.encode())
                             except OSError:
                                 pass
+                    if (child_pid := _ACTIVE_CHILD_PID) is not None:
+                        try:
+                            os.kill(child_pid, signal.SIGTERM)
+                        except OSError:
+                            pass
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
                     os.kill(os.getpid(), signal.SIGTERM)
 
-                signal.signal(signal.SIGTERM, on_sigterm)
+                if previous != signal.SIG_IGN:
+                    signal.signal(signal.SIGTERM, on_sigterm)
                 try:
                     status = run(command, out / "build.log", environment)
                     if status or options.lane != "host":
@@ -1062,7 +1080,8 @@ def main(arguments=None):
                               *lane_command(ROOT, "host")[2:]]
                     return run(helper, out / "build.log", environment, answer=out / "host-helper")
                 finally:
-                    signal.signal(signal.SIGTERM, previous)
+                    if previous != signal.SIG_IGN:
+                        signal.signal(signal.SIGTERM, previous)
         if options.command == "check":
             return run(lane_command(ROOT, options.lane, does=("check",)), out / "check.log", lane_environment(options.lane))
         if options.command == "shipped":

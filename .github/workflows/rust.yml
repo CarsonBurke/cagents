@@ -289,14 +289,14 @@ jobs:
         timeout-minutes: 2
         continue-on-error: true
         run: |
-          df -h
-          sudo swapon --show
+          if ! df -h --local; then :; fi
+          if ! sudo swapon --show; then :; fi
           headroom_mb=4096
           size_mb=12288
           avail_mb=""
           mount=""
           while IFS=$'\t' read -r cand_mb cand_mount; do
-            if [ -d "$cand_mount" ] && [ "$cand_mb" -gt "$((headroom_mb + 1024))" ]; then
+            if [ -d "$cand_mount" ] && [ "$cand_mb" -gt "$((headroom_mb + 1024))" ] && sudo test -w "$cand_mount"; then
               avail_mb=$cand_mb
               mount=$cand_mount
               break
@@ -311,7 +311,7 @@ jobs:
               | sort -t$'\t' -k1,1nr
           )
           if [ -z "$mount" ]; then
-            echo "rust-ci: no local disk with enough free space for swap; continuing without extra swap"
+            echo "rust-ci: no writable local disk with enough free space for swap; continuing without extra swap"
             exit 0
           fi
           if [ $((avail_mb - headroom_mb)) -lt "$size_mb" ]; then
@@ -332,8 +332,8 @@ jobs:
           sudo mkswap "$swapfile"
           sudo swapon "$swapfile"
           trap - EXIT
-          sudo swapon --show
-          free -h
+          if ! sudo swapon --show; then :; fi
+          if ! free -h; then :; fi
 
       # A job that reaches its own limit ends cancelled, which reads as a run
       # nobody needed. A step that does fails the job, and main's issue says so.

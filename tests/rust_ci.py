@@ -424,6 +424,7 @@ class Running(unittest.TestCase):
         commands = []
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
                 mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), mock.patch.object(ci, "lane_environment", lambda lane: {}), \
+                mock.patch.object(ci, "MEMINFO", Path(out, "no-meminfo")), \
                 mock.patch.object(ci, "run", lambda command, log, environment: commands.append((log.name, command)) or 7):
             self.assertEqual([ci.main([step, "cli"]) for step in ("build", "test")], [7, 7])
         (build_log, build), (test_log, test) = commands
@@ -450,6 +451,7 @@ class Running(unittest.TestCase):
                 return 0
 
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), mock.patch.object(ci, "run", run), \
+                    mock.patch.object(ci, "MEMINFO", Path(home, "no-meminfo")), \
                     mock.patch.object(ci, "run_in_two", lambda command, out, environment, longest: run(
                         command, out / "test.log", environment)), \
                     mock.patch.object(ci, "lane_environment", lambda lane: {}), \
@@ -1250,7 +1252,7 @@ class Workflow(unittest.TestCase):
         self.assertLess(names.index(swap), names.index("Build and lint"))
         script = step_script(swap)
 
-        def run_swap(df_rows, *, fail_cmd="", existing_swapfile=False):
+        def run_swap(df_rows, *, fail_cmd="", existing_swapfile=False, ro_mounts=(), fail_df_h=False, fail_swapon_show=False):
             with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
                 root = Path(scratch)
                 bin_dir = root / "bin"
@@ -1258,52 +1260,83 @@ class Workflow(unittest.TestCase):
                 mnt = root / "mnt"
                 disk_root = root / "disk-root"
                 loop_dir = root / "loop-ct"
-                for path in (mnt, disk_root, loop_dir):
+                spaced = root / "my disk"
+                ro_dir = root / "ro-mnt"
+                for path in (mnt, disk_root, loop_dir, spaced, ro_dir):
                     path.mkdir()
                 if existing_swapfile:
                     (mnt / "cagents-ci-swapfile").write_text("existing")
-                table = "\n".join(df_rows).format(mnt=mnt, disk_root=disk_root, loop_dir=loop_dir)
+                fmt = dict(mnt=mnt, disk_root=disk_root, loop_dir=loop_dir, spaced=spaced, ro_dir=ro_dir)
+                table = "\n".join(df_rows).format(**fmt)
+                ro_paths = {str(fmt[name]) for name in ro_mounts}
                 calls = root / "sudo-calls"
                 (bin_dir / "df").write_text(
                     "#!/bin/sh\n"
-                    'if [ "$1" = "-h" ]; then echo "df -h ok"; exit 0; fi\n'
+                    'if [ "$1" = "-h" ]; then '
+                    + ('echo "df: inaccessible mount" >&2; exit 1' if fail_df_h else 'echo "df -h ok"; exit 0')
+                    + '; fi\n'
                     f"cat <<'EOF'\nFilesystem Type Avail Mounted on\n{table}\nEOF\n"
                 )
                 (bin_dir / "free").write_text("#!/bin/sh\necho 'free -h ok'\n")
+                ro_case = "|".join(re.escape(p).replace(r"\/", "/") for p in ro_paths)
                 (bin_dir / "sudo").write_text(
                     "#!/bin/sh\n"
                     f'printf "%s\\n" "$*" >> "{calls}"\n'
                     'cmd=$1; shift\n'
+                    f'if [ "$cmd" = "swapon" ] && [ "${{1:-}}" = "--show" ]; then exit {1 if fail_swapon_show else 0}; fi\n'
                     f'if [ "$cmd" = "{fail_cmd}" ]; then exit 1; fi\n'
                     'case $cmd in\n'
-                    '  fallocate) : > "$3" ;;\n'
-                    '  dd) for a; do case $a in of=*) : > "${a#of=}" ;; esac; done ;;\n'
-                    '  rm) rm "$@" ;;\n'
+                    '  test)\n'
+                    + (f'    case "${{2:-}}" in {ro_case}) exit 1 ;; esac\n' if ro_paths else '')
+                    + '    [ -d "${2:-}" ]\n'
+                    '    ;;\n'
+                    f'  fallocate) case "$3" in "{root}"/*) : > "$3" ;; esac ;;\n'
+                    f'  dd) for a; do case $a in of="{root}"/*) : > "${{a#of=}}" ;; esac; done ;;\n'
+                    f'  rm) for a; do case $a in "{root}"/*) rm -f "$a" ;; esac; done ;;\n'
                     '  chmod|mkswap|swapon) ;;\n'
                     'esac\n'
                 )
                 for name in ("df", "free", "sudo"):
                     (bin_dir / name).chmod(0o755)
                 result = subprocess.run(
-                    ["bash", "--noprofile", "--norc", "-e", "-c", script],
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
                     capture_output=True, text=True,
                     env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
                 )
                 recorded = calls.read_text().splitlines() if calls.exists() else []
-                leftover = [str(p) for p in (mnt, disk_root, loop_dir) if (p / "cagents-ci-swapfile").exists()]
+                leftover = [str(p) for p in (mnt, disk_root, loop_dir, spaced, ro_dir) if (p / "cagents-ci-swapfile").exists()]
                 return result.returncode, result.stdout, recorded, leftover
 
-        # Picks /mnt (roomiest non-loop ext4), caps at 12288M, ignores RAM-backed loop ext4 and tmpfs.
+        # Picks /mnt (roomiest non-loop ext4), caps at 12288M, ignores RAM-backed loop ext4, tmpfs, and diagnostic errors.
         code, _, recorded, leftover = run_swap([
             "tmpfs tmpfs 99999 /dev/shm",
             "/dev/loop0 ext4 90000 {loop_dir}",
             "/dev/sda1 ext4 20000 {disk_root}",
             "/dev/sdb1 ext4 70000 {mnt}",
-        ])
+        ], fail_df_h=True, fail_swapon_show=True)
         self.assertEqual(code, 0)
         self.assertTrue(any(line.startswith("fallocate -l 12288M ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
         self.assertTrue(any(line.startswith("swapon ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
         self.assertEqual(len(leftover), 1)
+
+        # Skips read-only mount even when it has the most space and falls through to the next writable disk.
+        code, _, recorded, leftover = run_swap([
+            "/dev/sdc1 ext4 90000 {ro_dir}",
+            "/dev/sdb1 ext4 30000 {mnt}",
+        ], ro_mounts=("ro_dir",))
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("swapon ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+        self.assertEqual(len(leftover), 1)
+
+        # Handles mountpoints containing spaces and root `/` cleanly.
+        code, _, recorded, leftover = run_swap(["/dev/sdc1 xfs 30000 {spaced}"])
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("swapon ") and line.endswith("/my disk/cagents-ci-swapfile") for line in recorded), recorded)
+        self.assertEqual(len(leftover), 1)
+
+        code, _, recorded, _ = run_swap(["/dev/sda1 ext4 30000 /"])
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line == "swapon /cagents-ci-swapfile" for line in recorded), recorded)
 
         # Caps size to leave 4096M headroom when disk has less than 16384M free.
         code, _, recorded, _ = run_swap(["/dev/sdb1 ext4 10000 {mnt}"])
@@ -1316,15 +1349,20 @@ class Workflow(unittest.TestCase):
         self.assertTrue(any("dd if=/dev/zero" in line and "count=12288" in line for line in recorded), recorded)
         self.assertEqual(len(leftover), 1)
 
-        # Cleans up swapfile via EXIT trap if swapon fails.
-        code, _, recorded, leftover = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], fail_cmd="swapon")
-        self.assertNotEqual(code, 0)
-        self.assertEqual(leftover, [])
+        # Cleans up swapfile via EXIT trap when mkswap or swapon activation fails (after fallocate actually created it).
+        for fail_step in ("mkswap", "swapon"):
+            with self.subTest(fail_step=fail_step):
+                code, _, recorded, leftover = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], fail_cmd=fail_step)
+                self.assertNotEqual(code, 0)
+                self.assertTrue(any(line.startswith("fallocate -l 12288M ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+                self.assertTrue(any(line.startswith(f"{fail_step} ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+                self.assertTrue(any(line.startswith("rm -f ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+                self.assertEqual(leftover, [])
 
         # Skips cleanly without failing when no local disk has enough room or swapfile already exists.
         code, out, recorded, _ = run_swap(["/dev/loop0 ext4 90000 {loop_dir}", "/dev/sda1 ext4 4096 {disk_root}"])
         self.assertEqual(code, 0)
-        self.assertIn("no local disk with enough free space", out)
+        self.assertIn("no writable local disk with enough free space", out)
         self.assertFalse(any("fallocate" in line or "swapon /" in line for line in recorded), recorded)
 
         code, out, recorded, _ = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], existing_swapfile=True)
@@ -1730,12 +1768,14 @@ class BuildMemoryWatch(unittest.TestCase):
             # Drop >= 64 MiB below reported 1000 MiB: prints.
             self.write_meminfo(meminfo, 900, swap_used_mib=512)
             watch.sample()
-            # Critical zone (< 256 MiB): prints, then steps every 16 MiB.
+            # Critical zone (< 256 MiB): prints, then steps every 16 MiB, and always logs crossing to 0 MiB.
             self.write_meminfo(meminfo, 240, swap_used_mib=2048)
             watch.sample()
             self.write_meminfo(meminfo, 230, swap_used_mib=2100)
             watch.sample()
-            self.write_meminfo(meminfo, 220, swap_used_mib=2400)
+            self.write_meminfo(meminfo, 10, swap_used_mib=2400)
+            watch.sample()
+            self.write_meminfo(meminfo, 0, swap_used_mib=2600)
             watch.sample()
             watch.emit_summary()
             watch.emit_summary()  # idempotent
@@ -1743,8 +1783,9 @@ class BuildMemoryWatch(unittest.TestCase):
                 "rust-ci: memory low: 1000 MiB available, 128 MiB swap used\n",
                 "rust-ci: memory low: 900 MiB available, 512 MiB swap used\n",
                 "rust-ci: memory low: 240 MiB available, 2048 MiB swap used\n",
-                "rust-ci: memory low: 220 MiB available, 2400 MiB swap used\n",
-                "rust-ci: memory: least available 220 MiB, most swap used 2400 MiB\n",
+                "rust-ci: memory low: 10 MiB available, 2400 MiB swap used\n",
+                "rust-ci: memory low: 0 MiB available, 2600 MiB swap used\n",
+                "rust-ci: memory: least available 0 MiB, most swap used 2600 MiB\n",
             ])
 
     def test_build_command_emits_memory_summary_at_end(self):
@@ -1752,14 +1793,87 @@ class BuildMemoryWatch(unittest.TestCase):
             out = Path(scratch, "out")
             meminfo = Path(scratch, "meminfo")
             self.write_meminfo(meminfo, 3200, swap_used_mib=64)
+            # Live run(): memory lines go to stdout, never build.log, and verdict stays clean.
             emitted = []
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), \
                     mock.patch.object(ci, "MEMINFO", meminfo), \
-                    mock.patch.object(ci, "lane_environment", lambda lane: {}), \
-                    mock.patch.object(ci, "_write_stdout", lambda data: emitted.append(data.decode())), \
-                    mock.patch.object(ci, "run", lambda command, log, environment: 0):
+                    mock.patch.object(ci, "MEMORY_POLL_SECONDS", 0.05), \
+                    mock.patch.object(ci, "lane_environment", lambda lane: dict(os.environ)), \
+                    mock.patch.object(ci, "lane_command", lambda root, lane, *opts, **kw: [
+                        sys.executable, "-c",
+                        f"from pathlib import Path; Path({str(meminfo)!r}).write_text("
+                        "'MemTotal: 16777216 kB\\nMemAvailable: 524288 kB\\nSwapTotal: 12582912 kB\\nSwapFree: 11534336 kB\\n'); "
+                        "print('   Compiling cagents-ui'); import time; time.sleep(0.15)"
+                    ]), \
+                    mock.patch.object(ci, "_write_stdout", lambda data: emitted.append(data.decode())):
                 self.assertEqual(ci.main(["build", "ui"]), 0)
-            self.assertEqual(emitted, ["rust-ci: memory: least available 3200 MiB, most swap used 64 MiB\n"])
+            stdout_text = "".join(emitted)
+            self.assertIn("   Compiling cagents-ui\n", stdout_text)
+            self.assertIn("rust-ci: memory low: 512 MiB available, 1024 MiB swap used\n", stdout_text)
+            self.assertIn("rust-ci: memory: least available 512 MiB, most swap used 1024 MiB\n", stdout_text)
+            self.assertEqual((out / "build.log").read_text(), "   Compiling cagents-ui\n")
+            self.assertEqual(ci.ended(out, "build"), 0)
+
+            # Non-zero build exit and two-command host build each emit one summary line.
+            for lane, status in (("ui", 101), ("host", 0)):
+                with self.subTest(lane=lane, status=status):
+                    emitted.clear()
+                    self.write_meminfo(meminfo, 2048, swap_used_mib=128)
+                    with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), \
+                            mock.patch.object(ci, "MEMINFO", meminfo), \
+                            mock.patch.object(ci, "lane_environment", lambda l: {}), \
+                            mock.patch.object(ci, "_write_stdout", lambda data: emitted.append(data.decode())), \
+                            mock.patch.object(ci, "run", lambda command, log, env, answer=None: status):
+                        self.assertEqual(ci.main(["build", lane]), status)
+                    self.assertEqual(emitted, ["rust-ci: memory: least available 2048 MiB, most swap used 128 MiB\n"])
+
+    def test_build_logs_memory_summary_and_exits_with_sigterm_without_build_exit(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            out = Path(scratch, "out")
+            meminfo = Path(scratch, "meminfo")
+            ready = Path(scratch, "ready")
+            self.write_meminfo(meminfo, 768, swap_used_mib=512)
+            child_code = (
+                f"from pathlib import Path; import time; "
+                f"print('   Compiling cagents-ui', flush=True); "
+                f"Path({str(ready)!r}).write_text('ok'); "
+                f"time.sleep(30)"
+            )
+            harness = (
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+                "import script_loader\n"
+                f"ci = script_loader.load_repo_script(Path({str(ROOT)!r}), 'scripts/rust-ci', name='rust_ci', register=False)\n"
+                f"ci.MEMINFO = Path({str(meminfo)!r})\n"
+                "ci.lane_environment = lambda lane: dict(os.environ)\n"
+                f"ci.lane_command = lambda root, lane, *opts, **kw: [sys.executable, '-c', {child_code!r}]\n"
+                "sys.exit(ci.main(['build', 'ui']))\n"
+            )
+            env = {**os.environ, "RUST_CI_OUT": str(out)}
+            with subprocess.Popen([sys.executable, "-c", harness], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    deadline = ci.time.time() + 10
+                    while not ready.exists() and ci.time.time() < deadline:
+                        if proc.poll() is not None:
+                            break
+                        ci.time.sleep(0.05)
+                    self.assertTrue(ready.exists(), f"child build process did not start (rc={proc.poll()})")
+                    while not (out / "build.log").exists() or not (out / "build.log").read_text():
+                        if ci.time.time() >= deadline:
+                            break
+                        ci.time.sleep(0.02)
+                    proc.terminate()
+                    stdout, stderr = proc.communicate(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+            self.assertEqual(proc.returncode, -ci.signal.SIGTERM, stderr)
+            self.assertIn("rust-ci: memory: least available 768 MiB, most swap used 512 MiB\n", stdout)
+            self.assertFalse((out / "build.exit").exists())
+            found = ci.verdict(SHA, "ui", out)
+            self.assertEqual((found["result"], found["step"]), ("none", "build"))
 
 
 if __name__ == "__main__":
