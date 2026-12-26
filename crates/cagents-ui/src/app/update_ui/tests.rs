@@ -2778,7 +2778,7 @@ fn a_version_that_did_not_work_is_told_until_somebody_has_seen_it() {
         },
     });
     stands(&mut app, back.clone());
-    let words = "cagents 0.2.21 didn't work here, so 0.2.20 is back. It didn't start";
+    let words = "Your chats and terminals are still running on cagents 0.2.20. cagents 0.2.21 didn't work here: It didn't start.";
     assert_eq!(said(&app), [words]);
     stands(&mut app, back);
     assert_eq!(said(&app), [words]);
