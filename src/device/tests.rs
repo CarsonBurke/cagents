@@ -1518,8 +1518,8 @@ fn a_device_is_known_once_it_has_connected_and_can_again() {
     );
 }
 
-/// A name more for the same device is no other computer to update, and one the
-/// person keeps apart says so.
+/// A name more for the same device is no other computer to update, only
+/// another way to it, and one the person keeps apart says so.
 #[cfg(feature = "host")]
 #[test]
 fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
@@ -1541,14 +1541,18 @@ fn a_device_is_updated_together_with_this_computer_unless_it_says_otherwise() {
     let linked = linked_from_path(&path).unwrap();
     let linked: Vec<_> = linked
         .iter()
-        .map(|linked| (linked.device.name.as_str(), linked.together))
+        .map(|linked| {
+            let also = linked.also.iter().map(|device| device.name.as_str());
+            let name = linked.device.name.as_str();
+            (name, also.collect::<Vec<_>>(), linked.together)
+        })
         .collect();
     let expected = [
-        ("desk", true),
-        ("server", false),
-        ("shared", false),
-        ("nas", false),
-        ("mac", true),
+        ("desk", vec!["desk-vpn"], true),
+        ("server", vec![], false),
+        ("shared", vec!["shared-vpn"], false),
+        ("nas", vec![], false),
+        ("mac", vec![], true),
     ];
     assert_eq!(linked, expected);
 }

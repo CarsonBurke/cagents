@@ -1616,6 +1616,9 @@ fn known_from_path(path: &Path) -> io::Result<Vec<(DeviceId, Device)>> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Linked {
     pub device: Device,
+    /// The same device under the other names it is saved under. It may answer
+    /// under one of them where it doesn't under the first, as away from home.
+    pub also: Vec<Device>,
     /// Whether it is updated together with this computer. It is unless
     /// `devices.json` says `"update_together": false` for it.
     pub together: bool,
@@ -1630,7 +1633,7 @@ pub fn linked() -> io::Result<Vec<Linked>> {
 
 #[cfg(feature = "host")]
 fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let saved = read_devices(path)?;
     let is_apart = |saved: &SavedDevice| {
@@ -1644,17 +1647,24 @@ fn linked_from_path(path: &Path) -> io::Result<Vec<Linked>> {
         .filter(|saved| is_apart(saved))
         .filter_map(|saved| saved.device_id)
         .collect();
-    let mut known = BTreeSet::new();
-    let mut linked = Vec::new();
+    let mut known = BTreeMap::<DeviceId, usize>::new();
+    let mut linked = Vec::<Linked>::new();
     for saved in saved {
         let id = saved.device_id;
         let together = !is_apart(&saved) && id.is_none_or(|id| !apart.contains(&id));
         let Ok(device) = saved.into_connectable() else {
             continue;
         };
-        if id.is_none_or(|id| known.insert(id)) {
-            linked.push(Linked { device, together });
+        if let Some(at) = id.and_then(|id| known.get(&id)) {
+            linked[*at].also.push(device);
+            continue;
         }
+        known.extend(id.map(|id| (id, linked.len())));
+        linked.push(Linked {
+            device,
+            also: Vec::new(),
+            together,
+        });
     }
     Ok(linked)
 }
