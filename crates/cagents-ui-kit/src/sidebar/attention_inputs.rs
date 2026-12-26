@@ -12,6 +12,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::agent::Provider;
 use crate::model::{CardId, CardKind, ChannelId, ProjectId, WorkspaceState};
 
 /// The logical resource behind a card. Shared native and console recipes can
@@ -25,8 +26,8 @@ pub(super) enum Conversation {
 /// Whether a card is a pane the list may give a row of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pane {
-    Chat,
-    Terminal,
+    Chat(Provider),
+    Terminal(Option<Provider>),
     Other,
 }
 
@@ -36,7 +37,15 @@ impl Pane {
     }
 
     pub(super) fn is_terminal(self) -> bool {
-        self == Self::Terminal
+        matches!(self, Self::Terminal(_))
+    }
+
+    pub(super) fn provider(self) -> Option<Provider> {
+        match self {
+            Self::Chat(provider) => Some(provider),
+            Self::Terminal(provider) => provider,
+            Self::Other => None,
+        }
     }
 }
 
@@ -137,12 +146,14 @@ fn open_cards(durable: &WorkspaceState) -> impl Iterator<Item = CardRef<'_>> {
         .filter(|card| card.existence.is_open())
         .map(|card| {
             let (conversation, pane) = match &card.kind {
-                CardKind::Chat(session) => {
-                    (Conversation::Session(session.id.as_uuid()), Pane::Chat)
-                }
-                CardKind::Terminal(session) => {
-                    (Conversation::Session(session.id.as_uuid()), Pane::Terminal)
-                }
+                CardKind::Chat(session) => (
+                    Conversation::Session(session.id.as_uuid()),
+                    Pane::Chat(session.launch.provider),
+                ),
+                CardKind::Terminal(session) => (
+                    Conversation::Session(session.id.as_uuid()),
+                    Pane::Terminal(Provider::recognize_launch(&session.launch)),
+                ),
                 _ => (Conversation::Card(card.id.as_uuid()), Pane::Other),
             };
             CardRef {

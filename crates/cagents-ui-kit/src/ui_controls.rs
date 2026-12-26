@@ -9,6 +9,8 @@ mod checkbox;
 pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
 pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
+mod corner_actions;
+pub use corner_actions::{Fade, corner_actions};
 mod culled_column;
 mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};
@@ -89,8 +91,8 @@ pub use icon::{
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
     focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,
-    outlined_control_style, pressed_fill, ring_clip, segmented_controls, selected_fill,
-    sunken_control_style, toolbar_actions,
+    media_control_style, outlined_control_style, pressed_fill, ring_clip, segmented_controls,
+    selected_fill, sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::{labelled, spoken};

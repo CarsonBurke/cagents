@@ -1710,6 +1710,25 @@ fn a_chat_goes_on_in_the_narrower_mode_somebody_chose_in_its_terminal() {
     std::fs::write(&live.transcript, "{\"permissionMode\": cut\n").unwrap();
     assert_eq!(bypassing().as_deref(), Some("manual"));
     assert_eq!(planning(), None);
+    // Nor does a record that has another name as well, except for a mode that
+    // allows less than asking.
+    live.is_written_to_in("bypassPermissions");
+    let other_name = directory.path().join("record.jsonl");
+    std::fs::hard_link(&live.transcript, &other_name).unwrap();
+    assert_eq!(bypassing().as_deref(), Some("manual"));
+    assert_eq!(planning(), None);
+    live.is_written_to_in("plan");
+    assert_eq!(bypassing().as_deref(), Some("plan"));
+    std::fs::remove_file(&other_name).unwrap();
+    live.is_written_to_in("bypassPermissions");
+    assert_eq!(bypassing(), None);
+
+    // Not every Claude Code says which conversation its process holds.
+    let says = format!("sessions/{}.json", live.process.0);
+    std::fs::remove_file(live.config.join(says)).unwrap();
+    assert_eq!(bypassing(), None);
+    live.is_written_to_in("plan");
+    assert_eq!(bypassing().as_deref(), Some("plan"));
 }
 
 /// Claude Code in a terminal, which only stays open there. It lists what

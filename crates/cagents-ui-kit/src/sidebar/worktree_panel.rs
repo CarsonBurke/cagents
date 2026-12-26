@@ -4105,7 +4105,7 @@ fn commit_input_border(theme: &cosmic::Theme, focused: bool) -> cosmic::iced::Bo
         radius: design::RADIUS_S.into(),
         width: design::BORDER_WIDTH,
         color: if focused {
-            design::accent_color(theme)
+            design::field_edge_focused(theme)
         } else {
             design::hairline(theme)
         },

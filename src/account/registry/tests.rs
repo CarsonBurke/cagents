@@ -805,18 +805,16 @@ step = 2
         })
         .unwrap();
     assert!(
-        after_remove
+        !after_remove
             .records
             .account_others
-            .get(&claude_key)
-            .is_none()
+            .contains_key(&claude_key)
     );
     assert!(
-        after_remove
+        !after_remove
             .records
             .pending_others
-            .get(&pending_key)
-            .is_none()
+            .contains_key(&pending_key)
     );
     assert!(after_remove.records.account_others.contains_key(&agy_key));
     assert!(

@@ -1881,7 +1881,7 @@ delivery_outcomes! {
     refused send ACCOUNT_SWITCH_BUSY: "cagents was busy and couldn't switch accounts, so your message wasn't sent.",
         "Send it again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
-    /// the connection but never answered it. Nothing was asked of it, so the
+    /// the connection but never answered it, and as far as is known the
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
     refused send ACCOUNT_SWITCH_UNANSWERED: "Couldn't switch accounts in time, so your message wasn't sent.",

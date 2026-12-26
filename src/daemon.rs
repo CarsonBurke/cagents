@@ -2184,5 +2184,7 @@ pub(crate) fn isolated_handoff_coordinator() -> bool {
     false
 }
 
+#[cfg(all(test, target_os = "macos", feature = "host"))]
+mod darwin_trial_admission;
 #[cfg(test)]
 mod tests;
