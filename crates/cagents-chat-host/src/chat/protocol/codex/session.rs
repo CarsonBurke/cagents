@@ -1494,6 +1494,25 @@ impl Codex {
         Ok(())
     }
 
+    /// What a fork of this thread is told, but for where it ends. Codex would
+    /// start it on the account's default model, effort and speed, and without
+    /// word of the project's trust and modes. Its permission mode is set once it
+    /// is made, by [`Self::fork_made`].
+    pub(super) fn fork_params(&self) -> Value {
+        let mut params = json!({
+            "threadId": self.thread,
+            "excludeTurns": true,
+            "model": self.selected,
+            "serviceTier": self.service_tier.as_deref().filter(|tier| *tier != "default"),
+        });
+        // The branch has the modes of its source, as a resumed one has.
+        self.settle_project(&mut params, false);
+        if let Some(effort) = &self.reasoning {
+            params["config"][REASONING_EFFORT_KEY] = json!(effort);
+        }
+        params
+    }
+
     /// Start or resume the thread, and ask for what goes with it.
     pub(super) fn attach_thread(&mut self, step: &mut Step) -> Result<(), String> {
         self.find_settings();
@@ -2100,6 +2119,7 @@ impl Codex {
                 };
                 for mut item in parsed {
                     placing.place_item(&mut item, false);
+                    self.show_stopped(&mut item);
                     // Its turn ended, which is all history knows of it.
                     if self.terminals.holds(&item.id)
                         && let Some(running) = self.active_items.get(&item.id)

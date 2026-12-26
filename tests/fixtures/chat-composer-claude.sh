@@ -78,6 +78,11 @@ fi
 # with fractional read timeouts, so it needs bash 5. macOS's /bin/bash is
 # 3.2: put a newer bash, such as Homebrew's, ahead of it on PATH.
 if [ "${BASH_VERSINFO:-0}" -lt 5 ]; then
+    for bash5 in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+        if [ -x "$bash5" ] && "$bash5" -c '[ "${BASH_VERSINFO:-0}" -ge 5 ]' 2>/dev/null; then
+            exec "$bash5" "$0" ${1+"$@"}
+        fi
+    done
     printf '%s needs bash 5 or later, not %s. Put a newer bash ahead of it on PATH.\n' \
         "$0" "${BASH_VERSION:-a shell that is not bash}" >&2
     exit 1
@@ -1358,9 +1363,14 @@ handle_control() {
 
 # Claude Code takes "next" input into the running turn at its next step: each
 # message is replayed and started there, and the turn answers it before it
-# goes on.
+# goes on. Optional executable fixture-steer runs for each taken "next" message
+# with the transcript path and turn number, the message text on stdin, and
+# FIXTURE_MODE set to the session's permission mode, so steered inputs can run
+# side effects before the turn marks them completed.
+steer_file=$config/fixture-steer
+steer_seq=0
 take_steers() {
-    local queued uuid kept=() taken=()
+    local queued uuid steer_prompt steer_id kept=() taken=()
     for queued in "${queued_frames[@]}"; do
         if [ "$(printf '%s' "$queued" | jq -r '.priority // empty')" = next ]; then
             taken+=("$queued")
@@ -1376,7 +1386,23 @@ take_steers() {
         printf '%s' "$queued" | jq -c '. + {isReplay: true}'
         jq -cn --arg uuid "$uuid" '{type:"command_lifecycle",command_uuid:$uuid,state:"started"}'
     done
-    emit_record "$(jq -cn --arg id "fixture-steered-$turn-$frame_line" \
+    if [ -x "$steer_file" ]; then
+        for queued in "${taken[@]}"; do
+            steer_prompt=$(jq -r '.message.content | if type == "array" then map(.text // "") | join("") else . end' <<< "$queued")
+            printf '%s' "$steer_prompt" | FIXTURE_MODE=$current_mode \
+                "$steer_file" "$history" "$turn" 3<&- >/dev/null || {
+                printf '%s\n' "fixture: $steer_file failed" >&2
+                exit 2
+            }
+        done
+    fi
+    steer_seq=$((steer_seq + 1))
+    if [ "$steer_seq" -eq 1 ]; then
+        steer_id="fixture-steered-$turn-$frame_line"
+    else
+        steer_id="fixture-steered-$turn-$frame_line-$steer_seq"
+    fi
+    emit_record "$(jq -cn --arg id "$steer_id" \
         '{type:"assistant",uuid:$id,message:{id:$id,role:"assistant",content:[{type:"text",text:"Thanks, that changes what I do next. I\u2019ll take it into account before going on."}]}}')"
     for queued in "${taken[@]}"; do
         jq -cn --arg uuid "$(printf '%s' "$queued" | jq -r '.uuid')" \
@@ -1399,6 +1425,7 @@ forget_queued() {
 deliver_queued() {
     local queued uuid uuids=()
     turn=$((turn + 1))
+    steer_seq=0
     if [ "${1:-}" = send_now ] && [ -e "$config/fixture-compaction" ] && ! auto_compact; then
         return
     fi
@@ -1649,9 +1676,11 @@ while next_frame; do
                 queue_user "$frame"
             elif [ "$(printf '%s' "$frame" | jq -r '.message.content | if type == "array" then map(.text // "") | join("") else . end')" = /compact ]; then
                 turn=$((turn + 1))
+                steer_seq=0
                 compact_turn
             else
                 turn=$((turn + 1))
+                steer_seq=0
                 log_turn started "[$frame]"
                 persist_record "$frame"
                 if [ -f "$frames_file" ] && [ -e "$config/fixture-frames-before-start" ]; then

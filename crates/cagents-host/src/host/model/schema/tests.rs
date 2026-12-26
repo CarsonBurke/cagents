@@ -748,6 +748,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
             account_chosen: false,
+            command: None,
             precheck: None,
         },
         100,
@@ -2868,4 +2869,148 @@ fn complete_and_legacy_kind_admission_distinguish_open_from_strict_layout() {
     assert!(require_open_layout(&damaged).is_err());
     assert!(require_openable(&damaged).is_err());
     assert!(require_layout(&damaged.objects).is_err());
+}
+
+#[test]
+fn execution_connection_uses_fast_sibling_open_and_falls_back_on_drift() {
+    let _clear = Clear;
+    let dir = fixture_dir();
+    let path = dir.path().join("fast-sibling.sqlite3");
+    let mut registry = Registry::at(&path).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: "/work".into(),
+            name: "Work".into(),
+            kind: ProjectKind::Git,
+        })
+        .unwrap();
+
+    let stages = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let observed = stages.clone();
+    hook(move |stage| {
+        observed.borrow_mut().push(stage.to_owned());
+        Ok(())
+    });
+
+    // When schema cookie and file identity match, execution_connection takes
+    // the fast sibling path without entering schema::open or writing WAL bytes.
+    let before = (bytes(&path), bytes(&wal(&path)));
+    let mut sibling = registry.execution_connection().unwrap();
+    assert!(
+        stages.borrow().is_empty(),
+        "fast sibling open must bypass full schema::open: {:?}",
+        stages.borrow()
+    );
+    assert_eq!((bytes(&path), bytes(&wal(&path))), before);
+    assert!(sibling.validated_schema_cookie.get().is_some());
+    assert_eq!(
+        sibling.validated_schema_cookie.get(),
+        registry.validated_schema_cookie.get()
+    );
+    assert!(sibling.validated_file_id.is_some());
+    assert_eq!(sibling.validated_file_id, registry.validated_file_id);
+    assert!(std::sync::Arc::ptr_eq(
+        &registry.concurrency,
+        &sibling.concurrency
+    ));
+    assert!(std::sync::Arc::ptr_eq(
+        &registry.mail_posted,
+        &sibling.mail_posted
+    ));
+
+    // Connection settings (foreign_keys=ON, synchronous=FULL, WAL) are active.
+    let foreign_keys: i64 = sibling
+        .db
+        .pragma_query_value(None, "foreign_keys", |row| row.get(0))
+        .unwrap();
+    let synchronous: i64 = sibling
+        .db
+        .pragma_query_value(None, "synchronous", |row| row.get(0))
+        .unwrap();
+    let journal: String = sibling
+        .db
+        .pragma_query_value(None, "journal_mode", |row| row.get(0))
+        .unwrap();
+    assert_eq!(foreign_keys, 1);
+    assert_eq!(synchronous, 2);
+    assert!(journal.eq_ignore_ascii_case("wal"), "{journal}");
+    assert!(
+        sibling
+            .db
+            .execute(
+                "INSERT INTO channels(id,repository,title,ordinal,title_source) \
+                 VALUES(?1,'/missing','Nope',1,2)",
+                [ChannelId::new().to_string()],
+            )
+            .is_err(),
+        "foreign keys must be enforced on the fast sibling connection"
+    );
+
+    // Session-scoped execution_deltas triggers and automation_changes hooks are
+    // installed and active on the fast sibling connection.
+    let channel = ChannelId::new();
+    sibling
+        .db
+        .execute(
+            "INSERT INTO channels(id,repository,title,ordinal,title_source) \
+             VALUES(?1,'/work','Fast',1,2)",
+            [channel.to_string()],
+        )
+        .unwrap();
+    let (_, effects) = sibling.execution_delta().unwrap();
+    assert_eq!(effects.channels.len(), 1);
+    assert_eq!(effects.channels[0].id, channel);
+
+    let signal = super::super::AutomationsChanged::for_database(&path);
+    let before_generation = signal.generation();
+    sibling
+        .db
+        .execute(
+            "INSERT INTO automation_builtins_added(key, added_ms) VALUES('fast-sibling-test', 1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(signal.generation(), before_generation + 1);
+
+    // A schema_version bump falls back transparently to full Registry::at.
+    sibling
+        .db
+        .execute_batch("CREATE TABLE future_sibling_table(id INTEGER PRIMARY KEY) STRICT;")
+        .unwrap();
+    stages.borrow_mut().clear();
+    let drifted = registry.execution_connection().unwrap();
+    assert_eq!(*stages.borrow(), ["inspected", "admitted", "committed"]);
+    assert_ne!(
+        drifted.validated_schema_cookie.get(),
+        registry.validated_schema_cookie.get()
+    );
+    drop(drifted);
+    drop(sibling);
+
+    // Replacing the file at `path` changes (dev, ino) and falls back cleanly.
+    let replacement_path = dir.path().join("replacement.sqlite3");
+    let replacement = Registry::at(&replacement_path).unwrap();
+    let (busy, _, _): (i64, i64, i64) = replacement
+        .db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(busy, 0);
+    drop(replacement);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar));
+    }
+    std::fs::rename(&replacement_path, &path).unwrap();
+    stages.borrow_mut().clear();
+    let replaced = registry.execution_connection().unwrap();
+    assert!(
+        stages.borrow().iter().any(|stage| stage == "admitted"),
+        "replacing the file must fall back to full schema::open: {:?}",
+        stages.borrow()
+    );
+    assert_ne!(replaced.validated_file_id, registry.validated_file_id);
+    assert_eq!(replaced.validated_file_id, super::super::file_id(&path));
 }

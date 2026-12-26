@@ -343,7 +343,7 @@ impl<'a> markdown::Viewer<'a, Action, cosmic::Theme, cosmic::Renderer> for Page<
             said.as_str()
         };
         let picture = button::custom(picture)
-            .class(ui_controls::control_style(false, None))
+            .class(ui_controls::media_control_style())
             .padding(0)
             .name(name.to_owned())
             .on_press(Action::Open(url.clone()));

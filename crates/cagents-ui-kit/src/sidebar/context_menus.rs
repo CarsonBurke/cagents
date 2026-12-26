@@ -565,6 +565,7 @@ pub(super) fn file_commands(
         FileCommand::CopyPath
         | FileCommand::CopyRelativePath
         | FileCommand::RevealInFileManager => true,
+        FileCommand::AddToGitignore => false,
     })
 }
 
@@ -583,13 +584,21 @@ pub(super) fn new_entry_commands(
 }
 
 /// The command a key pressed on a focused file row asks for: F2 renames
-/// it and Delete deletes it, as file managers do, where the host manages
-/// files.
+/// it and Delete (or Cmd+Backspace on macOS) deletes it, as file managers
+/// do, where the host manages files.
 pub(super) fn file_row_key(
     event: &cosmic::iced::keyboard::Event,
     menus: FileMenus<'_>,
 ) -> Option<FileCommand> {
-    use cosmic::iced::keyboard::{Event, Key, key::Named};
+    file_row_key_for(event, menus, cfg!(target_os = "macos"))
+}
+
+fn file_row_key_for(
+    event: &cosmic::iced::keyboard::Event,
+    menus: FileMenus<'_>,
+    macos: bool,
+) -> Option<FileCommand> {
+    use cosmic::iced::keyboard::{Event, Key, Modifiers, key::Named};
     let Event::KeyPressed {
         key: Key::Named(key),
         modifiers,
@@ -598,19 +607,26 @@ pub(super) fn file_row_key(
     else {
         return None;
     };
-    if !menus.file_management || !modifiers.is_empty() {
+    if !menus.file_management {
         return None;
     }
-    match key {
-        Named::F2 => Some(FileCommand::Rename),
-        Named::Delete => Some(FileCommand::Delete),
-        _ => None,
+    let held = modifiers.difference(Modifiers::CAPS_LOCK);
+    if held.is_empty() {
+        match key {
+            Named::F2 => Some(FileCommand::Rename),
+            Named::Delete => Some(FileCommand::Delete),
+            _ => None,
+        }
+    } else if macos && held == Modifiers::LOGO && matches!(key, Named::Backspace) {
+        Some(FileCommand::Delete)
+    } else {
+        None
     }
 }
 
 /// The right-click menu for one file-tree row. Every row has one: see
-/// [`file_commands`]. Where the host manages files, F2 and Delete on the
-/// focused row rename and delete it.
+/// [`file_commands`]. Where the host manages files, F2 and Delete (and
+/// Cmd+Backspace on macOS) on the focused row rename and delete it.
 pub(super) fn file_context_controls<'a>(
     content: Element<'a, SidebarAction>,
     key: &ActiveWorktreeKey,
@@ -648,6 +664,8 @@ pub(super) fn file_context_controls<'a>(
                 delete = Some((label, icon));
                 continue;
             }
+            // The Changes list's alone.
+            FileCommand::AddToGitignore => continue,
         };
         if previous_group.is_some_and(|previous| previous != group) {
             entries.push(widget::menu::Item::Divider);
@@ -788,4 +806,124 @@ pub(super) fn change_context_controls<'a>(
             .collect();
         widget::menu::items(&keys, items)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+
+    fn press(named: Named, modifiers: Modifiers) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        }
+    }
+
+    fn menus(file_management: bool) -> FileMenus<'static> {
+        FileMenus {
+            editors: &[],
+            file_management,
+            device: None,
+        }
+    }
+
+    #[test]
+    fn macos_cmd_backspace_deletes_managed_file_rows_without_affecting_linux() {
+        // macOS: Cmd+Backspace deletes in addition to plain Delete; extra
+        // modifiers, plain Backspace, and unmanaged hosts do not.
+        assert_eq!(
+            file_row_key_for(&press(Named::Backspace, Modifiers::LOGO), menus(true), true),
+            Some(FileCommand::Delete),
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::LOGO | Modifiers::CAPS_LOCK),
+                menus(true),
+                true,
+            ),
+            Some(FileCommand::Delete),
+        );
+        assert_eq!(
+            file_row_key_for(&press(Named::Delete, Modifiers::empty()), menus(true), true),
+            Some(FileCommand::Delete),
+        );
+        assert_eq!(
+            file_row_key_for(&press(Named::F2, Modifiers::empty()), menus(true), true),
+            Some(FileCommand::Rename),
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::empty()),
+                menus(true),
+                true
+            ),
+            None,
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::LOGO | Modifiers::SHIFT),
+                menus(true),
+                true,
+            ),
+            None,
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::LOGO | Modifiers::ALT),
+                menus(true),
+                true,
+            ),
+            None,
+        );
+        assert_eq!(
+            file_row_key_for(&press(Named::Backspace, Modifiers::CTRL), menus(true), true),
+            None,
+        );
+        assert_eq!(
+            file_row_key_for(&press(Named::Delete, Modifiers::LOGO), menus(true), true),
+            None,
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::LOGO),
+                menus(false),
+                true
+            ),
+            None,
+        );
+
+        // Non-macOS: plain Delete and F2 work; Super+Backspace and Ctrl+Backspace do not.
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Delete, Modifiers::empty()),
+                menus(true),
+                false
+            ),
+            Some(FileCommand::Delete),
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::LOGO),
+                menus(true),
+                false
+            ),
+            None,
+        );
+        assert_eq!(
+            file_row_key_for(
+                &press(Named::Backspace, Modifiers::CTRL),
+                menus(true),
+                false
+            ),
+            None,
+        );
+    }
 }

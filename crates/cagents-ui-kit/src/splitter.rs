@@ -549,8 +549,9 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
         let active = !self.modal_open
             && (state.drag.is_some()
                 || (state.hover_shown && cursor.is_over(Self::hit_bounds(layout.bounds()))));
-        let color: Color = if active || state.is_focused {
-            crate::design::accent_color(theme)
+        let keyboard_focused = state.is_focused && !crate::interaction::pointer_pressed_last();
+        let color: Color = if active || keyboard_focused {
+            crate::design::focus_edge(theme)
         } else if self.rule_at_rest {
             crate::design::rule(theme)
         } else {

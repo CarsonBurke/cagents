@@ -28,12 +28,23 @@ pub(in crate::host) struct AutomaticSwitch<'a, 'gate> {
     /// The person chose the other account, so a conversation that keeps its
     /// own moves too.
     pub(in crate::host) chosen: bool,
-    /// The switch gives the conversation the settings it had. Without this
-    /// its caller does.
+    /// The switch gives the conversation the settings it had, for a client
+    /// that waits for the answer. Without this its caller gives them.
     pub(in crate::host) keeps_settings: bool,
 }
 
 impl AutomaticSwitch<'_, '_> {
+    /// When the conversation must have opened and been given its settings,
+    /// where a client waits for the answer. It counts from when the client
+    /// asked, so a wait to be admitted leaves less for the rest.
+    fn deadline(&self) -> Option<Instant> {
+        self.keeps_settings.then(|| {
+            self.until
+                + chat::ACCOUNT_SWITCH_LIMIT
+                    .saturating_sub(crate::host::client::ACCOUNT_SWITCH_PATIENCE)
+        })
+    }
+
     /// A switch that runs through under its caller's own admission.
     pub(super) fn in_place(generation: u64) -> Self {
         Self {
@@ -85,7 +96,13 @@ impl MovingChat {
         switch: &mut AutomaticSwitch<'_, '_>,
     ) -> Result<(Self, crate::account::handoff::Staged), ProtocolError> {
         require_movable(host, source, replacement, switch.chosen)?;
-        let moving = Self::reserve(host, source, replacement, switch.withdrawn)?;
+        let moving = Self::reserve(
+            host,
+            source,
+            replacement,
+            switch.deadline(),
+            switch.withdrawn,
+        )?;
         // One already out of date needs no copy of the history to say so.
         moving.require_generation(switch.generation)?;
         let (until, withdrawn) = (switch.until, switch.withdrawn);
@@ -111,6 +128,7 @@ impl MovingChat {
         host: &SharedHost,
         source: &Session,
         replacement: &Session,
+        deadline: Option<Instant>,
         withdrawn: &dyn Fn() -> bool,
     ) -> Result<Self, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
@@ -131,6 +149,9 @@ impl MovingChat {
         let original = CloseTarget::from_record(record);
         let fence = capacity::Reservation::closing(host, &mut state, source)?;
         state.account_moves.insert(source.id, replacement.id);
+        if let Some(deadline) = deadline {
+            state.account_move_deadlines.insert(source.id, deadline);
+        }
         state.retiring_providers.insert(
             source.id,
             Arc::new(capacity::provider_retirement::Completion::default()),
@@ -604,7 +625,7 @@ fn start_successor(
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
 ) -> Result<ServerResponse, ProtocolError> {
     let id = replacement.id;
-    {
+    let goal = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
             record.session().launch.provider != source.launch.provider
@@ -631,7 +652,11 @@ fn start_successor(
                 "The original conversation still owns work; reconnect or close it before changing accounts",
             ));
         }
-    }
+        state
+            .chats
+            .get(&source.id)
+            .and_then(|record| record.handle().unfinished_goal())
+    };
     // The checks above prove the candidate replaces the source, so it joins the
     // source's lineage, unless another of its sessions runs, before its
     // provider can delegate as anything else. Its pane sees it starting until
@@ -678,6 +703,7 @@ fn start_successor(
         .ok_or_else(|| unavailable("The account recovery candidate disappeared"))?
         .handle()
         .clone();
+    let deadline = opening_deadline(host, id);
     let confirmation = outside(
         host,
         shared,
@@ -689,7 +715,7 @@ fn start_successor(
                 &handle,
                 source.launch.session_id.as_deref().unwrap(),
                 false,
-                Instant::now() + opening_patience(host, id),
+                deadline,
                 stopping,
             );
             if confirmed.is_ok()
@@ -699,10 +725,12 @@ fn start_successor(
                 // Codex confirms a thread before it has the mode it was asked
                 // for. Refused only then, that is refused all the same. A
                 // thread that shows its mode goes on without one it doesn't
-                // take.
+                // take. What it isn't given in time stays owed, and is given or
+                // chosen before anything runs there.
                 let opening =
                     source.launch.provider == Provider::Codex && handle.permission_mode().is_none();
-                carried.give(host, id, &handle, TAKES_SETTINGS);
+                let left = deadline.saturating_duration_since(Instant::now());
+                carried.give(host, id, &handle, left.min(TAKES_SETTINGS));
                 #[cfg(test)]
                 given();
                 if opening
@@ -750,6 +778,11 @@ fn start_successor(
             )));
         }
         return Err(failure);
+    }
+    if let Some(goal) = goal
+        && let Err(failure) = handle.goal_stayed_behind(goal)
+    {
+        tracing::warn!(%failure, "cannot say that the goal stayed with the other account");
     }
     if let Ok(ServerResponse::ChatAttached { session, .. }) = &response {
         crate::host::agent_execution::follow_restart(host, session);

@@ -449,6 +449,9 @@ pub enum Recovery {
     /// time, so nothing was asked of it. As with [`Self::Busy`], the request
     /// changed nothing and may be sent again, but nothing says the daemon is
     /// finishing another operation: it may be hung.
+    /// A send's account switch says so too when it was asked, went unanswered,
+    /// and its conversation wasn't found on the other account: what the
+    /// original shows then says whether it goes on.
     Unresponsive,
     /// An account switch could not reach a daemon to ask anything of it: the
     /// socket could not be found or connected, the connection closed before
@@ -530,6 +533,12 @@ impl Recovery {
         )
     }
 }
+
+/// How long the daemon takes over an automatic account switch, from when it is
+/// asked until the conversation has opened on the other account and has the
+/// settings it had. The rest of what the client waits for the answer is for
+/// closing a process that didn't open it, and for a step that overruns.
+pub const ACCOUNT_SWITCH_LIMIT: std::time::Duration = std::time::Duration::from_secs(55);
 
 /// The daemon's refusal of a retained conversation whose earlier
 /// process ended without recording its close. Only a later boot proves that
@@ -1118,7 +1127,7 @@ impl Session {
     /// Without a remote, a begun thread joins the account's shared daemon just
     /// as a bare `unix://` does. A Codex that a person ran by hand in a
     /// terminal is saved that way.
-    fn codex_arguments_naming_remote(&self) -> Vec<String> {
+    pub(crate) fn codex_arguments_naming_remote(&self) -> Vec<String> {
         let mut arguments = self.launch.recipe.arguments.clone();
         if self.launch.provider == Provider::Codex
             && self.launch.session_id.is_some()
@@ -1393,6 +1402,10 @@ pub struct Snapshot {
     #[serde(skip)]
     #[doc(hidden)]
     pub request_readings: std::collections::BTreeMap<String, RequestReading>,
+    /// Unix milliseconds when each pending request was first observed, by request ID.
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub request_asked_at: std::collections::BTreeMap<String, u64>,
     pub capabilities: Capabilities,
     pub models: Vec<Model>,
     pub selected_model: Option<String>,
@@ -2978,6 +2991,21 @@ pub struct ReviewedAnswer {
     /// whose sender gave up never lands after the reviewer is turned off.
     pub expires_at_ms: u64,
 }
+
+/// How a request to stop one task left running went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStop {
+    /// The agent took it. The task leaves
+    /// [`Snapshot::left_running`] once it has ended.
+    Taken,
+    /// It wasn't stopped, and why.
+    Refused(String),
+    /// Nobody said whether it was.
+    Unanswered,
+}
+
+/// Why one task left running wasn't stopped: it had ended by itself.
+pub const TASK_NOT_RUNNING: &str = "It's no longer running";
 
 /// Why an answer was refused: no prompt waits under the id it was read by.
 /// An id names one prompt as it was asked, so another in its place has its own.

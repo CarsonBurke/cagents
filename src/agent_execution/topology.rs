@@ -35,7 +35,7 @@ pub fn member_needs_attention(member: &Member) -> bool {
     !member.exited
         && (member.shown() == Some(Shown::Limited)
             || failed(member)
-            || member.session.state.waits_on_user()
+            || member.waits_on_user()
             || member
                 .session
                 .delegation
@@ -117,6 +117,9 @@ pub struct PendingApproval {
     pub provider: Option<String>,
     pub project_name: Option<String>,
     pub summary: String,
+    /// Unix milliseconds when this pending request was first observed, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_at_ms: Option<u64>,
 }
 
 /// Parent → child session forest with summary activity counters.
@@ -410,6 +413,7 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
                     .map(|provider| provider.executable().to_owned()),
                 project_name: member.session.project_name.clone(),
                 summary: request.summary.clone(),
+                asked_at_ms: request.asked_at_ms,
             });
         }
     }
@@ -592,7 +596,7 @@ fn unique_members(sessions: &Sessions) -> Vec<Member> {
 }
 
 fn is_waiting(member: &Member) -> bool {
-    member.session.state.waits_on_user() || member.request.is_some()
+    member.waits_on_user() || member.request.is_some()
 }
 
 fn member_rank(member: &Member) -> (u8, u8, &str, TerminalId) {
@@ -941,6 +945,23 @@ mod tests {
             (totals.waiting_sessions, totals.rate_limited_sessions),
             (1, 0)
         );
+        // So is one whose provider knows nothing of what it asked to save,
+        // until its session ends.
+        for state in [ActivityState::Idle, ActivityState::Working] {
+            let mut saved = agent(state, Some(Standing::Approval));
+            assert!(member_needs_attention(&saved));
+            let mut totals = ScopeRollup::default();
+            totals.observe(&saved);
+            assert_eq!(
+                (
+                    totals.waiting_sessions,
+                    totals.idle_sessions + totals.active_sessions
+                ),
+                (1, 0)
+            );
+            saved.exited = true;
+            assert!(!member_needs_attention(&saved));
+        }
 
         let totals = build_rollup(&listed).totals;
         assert_eq!(
@@ -991,6 +1012,7 @@ mod tests {
             id: "req-1".into(),
             token: "tok-1".into(),
             quick: Vec::new(),
+            asked_at_ms: Some(1_700_000_000_000),
         });
         a.account = Some(crate::agent_execution::directory::SessionAccount {
             id: "claude/system".parse().unwrap(),
@@ -1031,6 +1053,7 @@ mod tests {
         assert_eq!(topology.approvals.len(), 1);
         assert_eq!(topology.approvals[0].session_id, a.session.id);
         assert_eq!(topology.approvals[0].summary, "Run cargo test");
+        assert_eq!(topology.approvals[0].asked_at_ms, Some(1_700_000_000_000));
 
         let report = build_rollup(&sessions);
         assert_eq!(report.totals.pending_requests, 1);

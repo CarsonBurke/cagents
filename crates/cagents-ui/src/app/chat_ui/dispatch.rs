@@ -228,7 +228,9 @@ impl Cagents {
         let task = match draft_before {
             Some((target, before)) if attached || self.draft_mark(target) != before => {
                 // Written in, a placeholder is a chat that every window shows.
-                let save = if self.chat_ui.default_chats.contains(&target.card)
+                let save = if self.quick_chat.card(target.card).is_some() {
+                    self.save_unsent_text_soon()
+                } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
                 {
                     self.save_navigation_soon()
@@ -1138,6 +1140,9 @@ impl Cagents {
             Action::CancelQueued(target) => return self.cancel_queued(target),
             Action::RetryRefusedView(target) => return self.retry_refused_view_send(target),
             Action::Switch(card) => return self.handle_chat_switch(card),
+            Action::CodexEnded(card, terminal, result) => {
+                return self.codex_ended_for_chat(card, terminal, result);
+            }
             Action::RetainedCopyCommitted(card, result) => {
                 if let Err(error) = result {
                     self.status = Some(TransientNotice::failure(
@@ -2853,7 +2858,9 @@ impl Cagents {
                     runtime.composer_search_focused = true;
                     // The list may be scrolled to a row the arrows marked.
                     if let Some(row) = runtime.composer_menu_marked(transitioning, waiting) {
-                        return view::reveal_composer_row(target, row);
+                        let after_divider =
+                            runtime.composer_menu_row_after_divider(row, transitioning, waiting);
+                        return view::reveal_composer_row(target, row, after_divider);
                     }
                 }
             }
@@ -2870,7 +2877,9 @@ impl Cagents {
                 // The arrow says the search has the keyboard, as typing does.
                 runtime.composer_search_focused = true;
                 if let Some(row) = runtime.step_composer_menu(transitioning, waiting, backwards) {
-                    return view::reveal_composer_row(target, row);
+                    let after_divider =
+                        runtime.composer_menu_row_after_divider(row, transitioning, waiting);
+                    return view::reveal_composer_row(target, row, after_divider);
                 }
             }
             Action::ComposerActionsSubmit(target) => {
@@ -3010,6 +3019,20 @@ impl Cagents {
                 }
                 return self.chat_send(target, command, false);
             }
+            Action::StopTask(target, item) => {
+                if self.pressed_again(target) {
+                    return Task::none();
+                }
+                return self.stop_left_running(target, item);
+            }
+            Action::TaskStopFinished(target, item, at, outcome) => {
+                self.note_task_stop(target, &item, at, Some(outcome));
+            }
+            Action::TaskStopOverdue(target, item, at) => {
+                self.note_task_stop(target, &item, at, None);
+            }
+            // The transcript is drawn again with what was learnt.
+            Action::TaskStopsKnown(_) => {}
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
@@ -3369,6 +3392,17 @@ impl Cagents {
                         }
                         None
                     }
+                    // Held for the next turn, they met one that began by
+                    // itself. They stay held, for when that one has ended.
+                    (Err(error), None)
+                        if !pending.followups.is_empty()
+                            && error == chat::failure::delivery::TURN_BEGAN =>
+                    {
+                        runtime.commands.expect_turn(&pending);
+                        resave = true;
+                        let _ = runtime.present();
+                        None
+                    }
                     (Err(error), None)
                         if provider == Provider::Omp
                             && chat::failure::omp_prompt_returned(&error) =>
@@ -3677,6 +3711,11 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.find_navigation.cancel();
                     runtime.toggle_fold(&key);
+                }
+            }
+            Action::TogglePlan(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.plan_collapsed = !runtime.plan_collapsed;
                 }
             }
             Action::ToggleFailure(target, key) => {

@@ -1284,7 +1284,7 @@ fn explicit_revocation_aborts_inflight_requests_at_once() {
 
         let (mut client_stream, server_stream) = UnixStream::pair().unwrap();
         client_stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(crate::test_timing::EVENTUALLY))
             .unwrap();
         let (entered_tx, entered_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -1321,7 +1321,7 @@ fn explicit_revocation_aborts_inflight_requests_at_once() {
                         ClientRequest::Agent { .. } => {
                             let _ = entered_tx.send(());
                             release_rx
-                                .recv_timeout(Duration::from_secs(5))
+                                .recv_timeout(crate::test_timing::EVENTUALLY)
                                 .expect("test must release the in-flight request");
                             Ok((
                                 ServerResponse::Agent(AgentReply::Listed(Vec::new())),
@@ -1349,7 +1349,7 @@ fn explicit_revocation_aborts_inflight_requests_at_once() {
             },
         );
         entered_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(crate::test_timing::EVENTUALLY)
             .expect("the accepted request must enter the handler");
 
         if rekey_after_lapse {

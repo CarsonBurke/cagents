@@ -427,6 +427,7 @@ impl Server {
         let usage = state.usage.clone();
         let requests = state.open_requests().to_vec();
         let request_readings = state.request_readings.clone();
+        let request_asked_at = state.request_asked_at.clone();
         let active_model = state.active_model.clone();
         let active_model_revision = state.active_model_revision;
         let background = state.background();
@@ -514,6 +515,7 @@ impl Server {
             usage,
             requests,
             request_readings,
+            request_asked_at,
             binds_requests: true,
             raw_requests: Default::default(),
             notification_content: Vec::new(),
@@ -551,6 +553,7 @@ impl Server {
             turn_outcome,
             parent_turn: Some(parent_turn),
             stops_one_turn: true,
+            stops_one_task: true,
             takes_once: true,
             ended_turn,
             // Read after the mode, which a restart changes only once the new
@@ -1178,6 +1181,11 @@ impl Server {
                     ),
                     InputPayload::InterruptTurn { generation } => (
                         super::super::super::ActorCommand::InterruptTurn { generation },
+                        None,
+                        None,
+                    ),
+                    InputPayload::StopTask(item) => (
+                        super::super::super::ActorCommand::StopTask(item),
                         None,
                         None,
                     ),

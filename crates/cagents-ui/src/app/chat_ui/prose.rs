@@ -53,10 +53,22 @@ pub(super) fn view(
     target: Target,
     find: Option<&str>,
 ) -> Element<'static, Message> {
+    view_on(cached, settings, target, find, design::base)
+}
+
+/// As [`view`], over a card or container surface whose background is `surface`
+/// so overflowing table fades blend cleanly into it.
+pub(super) fn view_on(
+    cached: &CachedItem,
+    settings: markdown::Settings,
+    target: Target,
+    find: Option<&str>,
+    surface: fn(&cosmic::Theme) -> iced::Color,
+) -> Element<'static, Message> {
     if cached.placeholder {
         return widget::text::caption("Loading message…").into();
     }
-    renderer(cached, target, find).items(cached.markdown.iter(), settings)
+    renderer(cached, target, find, surface).items(cached.markdown.iter(), settings)
 }
 
 /// The path an item's own Markdown is drawn from, which its logical
@@ -64,7 +76,12 @@ pub(super) fn view(
 pub(super) const ROOT: [u32; 1] = [0];
 
 /// What draws `cached`'s own Markdown, from its root.
-fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer {
+fn renderer(
+    cached: &CachedItem,
+    target: Target,
+    find: Option<&str>,
+    surface: fn(&cosmic::Theme) -> iced::Color,
+) -> Renderer {
     Renderer {
         document: cached.document.clone().expect("prepared prose document"),
         root_path: ROOT.len(),
@@ -87,6 +104,7 @@ fn renderer(cached: &CachedItem, target: Target, find: Option<&str>) -> Renderer
         path: ROOT.to_vec(),
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
+        surface,
     }
 }
 
@@ -99,6 +117,7 @@ pub(super) fn content_view(
     settings: markdown::Settings,
     target: Target,
     find: Option<&str>,
+    surface: fn(&cosmic::Theme) -> iced::Color,
 ) -> Element<'static, Message> {
     Renderer {
         document: cached
@@ -138,6 +157,7 @@ pub(super) fn content_view(
         ],
         dark: cosmic::theme::is_dark(),
         find: find.map(|_| find_navigation::render_revision(target)),
+        surface,
     }
     .items(content.iter(), settings)
 }
@@ -178,6 +198,7 @@ fn renderer_for_test(cached: &CachedItem, items: &[markdown::Item], target: Targ
         path: vec![0],
         dark: true,
         find: None,
+        surface: design::base,
     }
 }
 
@@ -199,6 +220,7 @@ struct Renderer {
     /// The item's [flow revision](CachedItem::flow_revision).
     flow_revision: u64,
     dark: bool,
+    surface: fn(&cosmic::Theme) -> iced::Color,
 }
 
 /// The most pictures a table shows as pictures rather than as cells, each of
@@ -264,6 +286,7 @@ impl Renderer {
             presentation: self.presentation,
             flow_revision: self.flow_revision,
             dark: self.dark,
+            surface: self.surface,
         }
     }
     fn node(&self) -> prose_document::Node<'_> {
@@ -844,15 +867,25 @@ impl Renderer {
             measures.hash(&mut style);
             style
         };
-        let descriptors = (0..=rows.len())
+        let last_row = rows.len();
+        let descriptors = (0..=last_row)
             .map(|row| {
                 use std::hash::{Hash, Hasher};
                 let renderer = self.child(row as u32);
-                let revision = renderer.node_revision(&style).finish();
+                let has_divider = row < last_row;
+                let mut revision = renderer.node_revision(&style);
+                has_divider.hash(&mut revision);
+                let revision = revision.finish();
                 let style = style.clone();
                 let key = selection::logical_identity(&self.item, &renderer.path);
                 let descendants = renderer.descendants(false);
-                let estimate = renderer.stats().estimate(settings) + settings.spacing.0;
+                let row_estimate = renderer.stats().estimate(settings) + settings.spacing.0;
+                let estimate = row_estimate
+                    + if has_divider {
+                        design::BORDER_WIDTH
+                    } else {
+                        0.0
+                    };
                 let alignments = alignments.clone();
                 let widths = widths.clone();
                 let mut descriptor =
@@ -894,7 +927,14 @@ impl Renderer {
                                 descriptor
                             })
                             .collect();
-                        virtualized::row(descriptors, estimate, Default::default())
+                        let line = virtualized::row(descriptors, row_estimate, Default::default());
+                        if has_divider {
+                            widget::column::with_children(vec![line, step::hairline_divider()])
+                                .width(Length::Fill)
+                                .into()
+                        } else {
+                            line
+                        }
                     });
                 descriptor.descendants = descendants;
                 descriptor.anchor = true;
@@ -902,23 +942,28 @@ impl Renderer {
             })
             .collect();
         let table = widths.body(virtualized::column(descriptors, Default::default()));
+        let rail = design::SCROLLBAR_GUTTER + settings.spacing.0 / 2.0;
         let table = scroll::block(
-            iced::widget::scrollable(selection::wrap(
-                table,
-                selection::Kind::Table {
-                    columns: columns.len(),
-                    rows: rows.len() + 1,
-                },
-            ))
-            .direction(iced::widget::scrollable::Direction::Horizontal(
-                design::scrollbar(),
-            ))
-            .id(scroll::block_id(
-                self.target,
-                self.reader_context.as_deref(),
-                selection::logical_identity(&self.item, &self.path),
-            ))
-            .spacing(settings.spacing.0 / 2.0),
+            crate::interaction::overflow_fade_x_with_rail(
+                iced::widget::scrollable(selection::wrap(
+                    table,
+                    selection::Kind::Table {
+                        columns: columns.len(),
+                        rows: rows.len() + 1,
+                    },
+                ))
+                .direction(iced::widget::scrollable::Direction::Horizontal(
+                    design::scrollbar(),
+                ))
+                .id(scroll::block_id(
+                    self.target,
+                    self.reader_context.as_deref(),
+                    selection::logical_identity(&self.item, &self.path),
+                ))
+                .spacing(settings.spacing.0 / 2.0),
+                self.surface,
+                rail,
+            ),
             self.reader_memory.clone(),
             self.reader_context.clone(),
             selection::logical_identity(&self.item, &self.path),
@@ -1020,22 +1065,28 @@ impl Renderer {
         );
         step::code_frame(
             scroll::block_source(
-                widget::scrollable(scroll::minimum_width(
-                    widget::container(text).padding([step::GAP_S as u16, step::GAP_M as u16]),
-                    self.reader_memory.reader_width_for(
+                crate::interaction::overflow_fade_x_with_rail(
+                    widget::scrollable(scroll::minimum_width(
+                        widget::container(text).padding(design::with_horizontal_rail(
+                            iced::Padding::from([step::GAP_S, step::GAP_M]),
+                        )),
+                        self.reader_memory.reader_width_for(
+                            self.reader_context.as_deref(),
+                            selection::logical_identity(&self.item, &self.path),
+                            reader_source,
+                        ),
+                    ))
+                    .direction(iced::widget::scrollable::Direction::Horizontal(
+                        design::scrollbar(),
+                    ))
+                    .id(scroll::block_id(
+                        self.target,
                         self.reader_context.as_deref(),
                         selection::logical_identity(&self.item, &self.path),
-                        reader_source,
-                    ),
-                ))
-                .direction(iced::widget::scrollable::Direction::Horizontal(
-                    design::scrollbar(),
-                ))
-                .id(scroll::block_id(
-                    self.target,
-                    self.reader_context.as_deref(),
-                    selection::logical_identity(&self.item, &self.path),
-                )),
+                    )),
+                    design::sunken,
+                    design::SCROLLBAR_GUTTER,
+                ),
                 self.reader_memory.clone(),
                 self.reader_context.clone(),
                 selection::logical_identity(&self.item, &self.path),
@@ -1702,7 +1753,7 @@ mod tests {
             &[4, 1, 0],
         ];
         let keys = |cached: &CachedItem| {
-            let root = renderer(cached, target, None);
+            let root = renderer(cached, target, None, design::base);
             paths
                 .iter()
                 .map(|path| {
@@ -1740,7 +1791,7 @@ mod tests {
             card: CardId::new(),
             generation: 0,
         };
-        let mut moved = renderer(&cached, elsewhere, None);
+        let mut moved = renderer(&cached, elsewhere, None, design::base);
         moved.path.push(0);
         assert_ne!(moved.block_revision(&settings).finish(), after[0]);
         let presented_anew = CachedItem::new(

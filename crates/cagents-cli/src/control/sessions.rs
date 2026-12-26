@@ -434,11 +434,12 @@ fn format_tokens(tokens: u64) -> String {
     }
 }
 
+#[cfg(test)]
 pub(super) fn format_member_line(member: &Member) -> String {
     format_member_line_at(member, now_ms())
 }
 
-fn format_member_line_at(member: &Member, now: u64) -> String {
+pub(super) fn format_member_line_at(member: &Member, now: u64) -> String {
     let id = member.session.id.to_string();
     let short = &id[..id.len().min(8)];
     let provider = member
@@ -472,7 +473,11 @@ fn format_member_line_at(member: &Member, now: u64) -> String {
         extras.push(super::format::plain(&stopped_phrase(limit, now)));
     }
     if let Some(needs) = needs(member) {
-        extras.push(format!("needs: {}", super::format::plain(needs)));
+        extras.push(needs_phrase(
+            &super::format::plain(needs),
+            asked_at_ms(member),
+            now,
+        ));
     }
     if member.limit.is_none() {
         extras.extend(left_going(member, now));
@@ -564,8 +569,14 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
                 .as_deref()
                 .filter(|title| !title.is_empty())
                 .map_or_else(|| "untitled".to_owned(), super::format::plain);
+            let meta = match approval.asked_at_ms {
+                Some(since_ms) => {
+                    format!("{label}, waiting {}", super::format::elapsed(since_ms, now))
+                }
+                None => label,
+            };
             lines.push(format!(
-                "  {} ({label}): {}",
+                "  {} ({meta}): {}",
                 approval.session_id, approval.summary
             ));
         }
@@ -1088,6 +1099,7 @@ pub(super) fn session_row(
             member.state_label().map(|state| state.replace(' ', "_")),
         )
         .put("needs", needs(member))
+        .put("asked_at_ms", asked_at_ms(member))
         .put("background", left_going(member, now))
         .put("title", &entry.title)
         .put("project", &entry.project_name)
@@ -1256,6 +1268,17 @@ fn stopped_phrase(limit: &UsageLimit, now: u64) -> String {
 /// account is named by its provider and its label or email, which
 /// `--account` takes, and by its whole ID only when nothing names it.
 pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
+    account_phrase_for_model(account, None, None, now)
+}
+
+/// Like [`account_phrase`], choosing the model pool `model` draws on for
+/// Antigravity when known.
+pub(super) fn account_phrase_for_model(
+    account: &SessionAccount,
+    provider: Option<cagents::agent::Provider>,
+    model: Option<&str>,
+    now: u64,
+) -> String {
     let name = match shown_label(account) {
         Some(label) => format!(
             "{} {}",
@@ -1268,63 +1291,104 @@ pub(super) fn account_phrase(account: &SessionAccount, now: u64) -> String {
         ),
         None => account.id.to_string(),
     };
-    format!("{name}: {}", allowance_phrase(account, now))
+    format!(
+        "{name}: {}",
+        allowance_phrase(account, provider, model, now)
+    )
 }
 
-/// What is left of an account: "17% of Weekly left, resets in 3 days".
-fn allowance_phrase(account: &SessionAccount, now: u64) -> String {
-    let tightest = account.tightest();
-    match (
-        tightest,
-        allowance(tightest, &account.remaining, account.standing(), now),
-    ) {
-        (None, (unknown, _)) => unknown,
-        (Some(_), (left, resets)) => {
-            let mut phrase = format!("{left} left");
-            if let Some(resets) = resets {
-                phrase.push_str(&format!(", resets {resets}"));
-            }
-            if account.stale {
-                phrase.push_str(" (as last read; may be out of date)");
-            }
-            phrase
-        }
+/// What is left of an account: "17% of Weekly left, resets in 3 days",
+/// followed by the shorter limit on the same models when it is nearly gone
+/// or used up.
+fn allowance_phrase(
+    account: &SessionAccount,
+    provider: Option<cagents::agent::Provider>,
+    model: Option<&str>,
+    now: u64,
+) -> String {
+    let focus = provider.map_or(cagents::account::AllowanceFocus::Main, |provider| {
+        cagents::account::AllowanceFocus::for_model(provider, model)
+    });
+    let summary = account.summary(focus);
+    let (left, resets) = allowance(summary, account.standing(), now, false);
+    if summary.limited_beyond || summary.lead.is_none() {
+        return left;
     }
+    let mut phrase = format!("{left} left");
+    if let Some(resets) = resets {
+        phrase.push_str(&format!(", resets {resets}"));
+    }
+    if let Some(note) = shorter_warning_text(summary.shorter, now, true) {
+        phrase.push_str(&format!("; {note}"));
+    }
+    if account.stale {
+        phrase.push_str(" (as last read; may be out of date)");
+    }
+    phrase
 }
 
-/// What is left of `tightest`, the window that limits an account most, as a
-/// whole percentage, such as "17% of Weekly", or why none of its `remaining`
-/// windows says; and when the window resets, such as "in 3 days". A listing
-/// marks a stale reading after the percentage. `standing` is how the account
-/// stands now, where known.
+/// The shorter limit on the same models, in words, only when it is next to
+/// its end (`Critical`) or used up (`Out`).
+fn shorter_warning_text(
+    shorter: Option<(
+        &cagents::account::UsageWindow,
+        cagents::account::ShorterState,
+    )>,
+    now: u64,
+    phrase: bool,
+) -> Option<String> {
+    let (window, state) = shorter?;
+    let status = match state {
+        cagents::account::ShorterState::Calm => return None,
+        cagents::account::ShorterState::Out => "out".to_owned(),
+        cagents::account::ShorterState::Critical => {
+            format!("{}% left", cagents::account::percent_left(window.used))
+        }
+    };
+    let name = cagents::account::window_name(window);
+    let resets = window
+        .reset_ms()
+        .filter(|at| *at > now)
+        .map(|at| super::format::relative_time(at, now));
+    Some(match resets {
+        Some(resets) if phrase => format!("{name}: {status}, resets {resets}"),
+        Some(resets) => format!("{name}: {status} ({resets})"),
+        None => format!("{name}: {status}"),
+    })
+}
+
+/// What is left of `summary`'s leading window, as a whole percentage such as
+/// `"17% of Weekly"` (plus the shorter limit when `include_shorter` is set and
+/// it warns), or why nothing says; and when the window resets, such as
+/// `"in 3 days"`.
 pub(super) fn allowance(
-    tightest: Option<&cagents::account::info::RemainingWindow>,
-    remaining: &[cagents::account::info::RemainingWindow],
+    summary: cagents::account::UsageSummary<'_>,
     standing: Option<cagents::account::UsageStatus>,
     now: u64,
+    include_shorter: bool,
 ) -> (String, Option<String>) {
-    use cagents::account::{UsageStatus, info::RemainingWindow};
-    let Some(window) = tightest else {
+    use cagents::account::UsageStatus;
+    let Some(window) = (!summary.limited_beyond).then_some(summary.lead).flatten() else {
         return (
             match standing {
                 Some(UsageStatus::NeedsLogin) => "needs sign-in",
                 Some(UsageStatus::Limited) => "limited",
-                // Every window it read has reset since, so what is left now
-                // is not known until it is read again.
-                _ if RemainingWindow::refilled(remaining) => "reset since last read",
+                _ if summary.refilled => "reset since last read",
                 _ => "usage limit unknown",
             }
             .into(),
             None,
         );
     };
-    let left = format!(
+    let mut left = format!(
         "{}% of {}",
-        cagents::account::percent_left(window.window.used),
-        window.window.label
+        cagents::account::percent_left(window.used),
+        cagents::account::summary_label(window)
     );
+    if include_shorter && let Some(note) = shorter_warning_text(summary.shorter, now, false) {
+        left.push_str(&format!("; {note}"));
+    }
     let resets = window
-        .window
         .reset_ms()
         .filter(|at| *at > now)
         .map(|at| super::format::relative_time(at, now));
@@ -1536,6 +1600,28 @@ fn needs(member: &Member) -> Option<&str> {
     Some(&request.summary)
 }
 
+/// Unix milliseconds when `member`'s leading pending request was first
+/// observed, when it is live and known.
+fn asked_at_ms(member: &Member) -> Option<u64> {
+    member
+        .request
+        .as_ref()
+        .filter(|_| !member.exited)
+        .and_then(|request| request.asked_at_ms)
+}
+
+/// `needs: {summary}`, or `needs (waiting {elapsed}): {summary}` when the
+/// request's observation time is known.
+fn needs_phrase(summary: &str, asked_at: Option<u64>, now: u64) -> String {
+    match asked_at {
+        Some(since_ms) => format!(
+            "needs (waiting {}): {summary}",
+            super::format::elapsed(since_ms, now)
+        ),
+        None => format!("needs: {summary}"),
+    }
+}
+
 /// What an agent that does nothing itself left running, or when it runs
 /// again, in the words every view says it.
 pub(super) fn left_going(member: &Member, now: u64) -> Option<String> {
@@ -1726,12 +1812,8 @@ pub(super) fn list_human<'a>(
             pressing
                 .iter()
                 .map(|account| {
-                    let (mut left, resets) = allowance(
-                        account.tightest(),
-                        &account.remaining,
-                        account.standing(),
-                        now,
-                    );
+                    let summary = account.summary(cagents::account::AllowanceFocus::Main);
+                    let (mut left, resets) = allowance(summary, account.standing(), now, true);
                     if account.stale {
                         left.push_str(" (stale)");
                     }
@@ -1752,18 +1834,18 @@ pub(super) fn list_human<'a>(
 }
 
 /// Whether a listing's account table names `account`: a listed row on it
-/// is limited, or its reading says it is limited or running low, or that it
-/// needs sign-in. A stale reading is no basis for saying it runs low. What
-/// is left of every account is in `cagents account list`.
+/// is limited, or its reading says it is limited or running low on its main
+/// allowance (or needs sign-in). A stale reading is no basis for saying it
+/// runs low, nor is a special allowance running out alone. What is left of
+/// every account is in `cagents account list`.
 fn pressing(account: &SessionAccount, rows: &[Row<'_>]) -> bool {
-    use cagents::account::UsageStatus;
+    use cagents::account::{AllowanceFocus, UsageStatus};
     rows.iter()
         .any(|row| row.limit.is_some() && row.account.is_some_and(|other| other.id == account.id))
-        || match account.status {
-            Some(UsageStatus::NeedsLogin) => true,
-            Some(UsageStatus::Limited | UsageStatus::Warning) => !account.stale,
-            _ => false,
-        }
+        || account.status == Some(UsageStatus::NeedsLogin)
+        || (!account.stale
+            && account.standing().is_some()
+            && account.summary(AllowanceFocus::Main).needs_attention)
 }
 
 /// The fewest columns a row's context is cut to, however wide the columns
@@ -1901,9 +1983,11 @@ fn context_parts(
         context.push(Part::Kept(stopped_phrase(limit, now)));
     }
     if let Some(needs) = needs(row.member) {
-        context.push(Part::Kept(format!(
-            "needs: {}",
-            super::format::clip(&super::format::plain(needs), TITLE_WIDTH)
+        let summary = super::format::clip(&super::format::plain(needs), TITLE_WIDTH);
+        context.push(Part::Kept(needs_phrase(
+            &summary,
+            asked_at_ms(row.member),
+            now,
         )));
     }
     if row.limit.is_none()
@@ -2165,6 +2249,10 @@ fn read(scope: Scope) -> Result<Sessions, AppError> {
     let mut directory = read_with(&mut client, scope)?;
     let standings = standings(&mut client);
     tell_standings(&mut directory.caller, &mut directory.sessions, &standings);
+    if has_pending_requests(directory.caller.as_ref(), &directory.sessions) {
+        let times = request_times(&mut client);
+        tell_request_times(&mut directory.caller, &mut directory.sessions, &times);
+    }
     Ok(directory)
 }
 
@@ -2230,6 +2318,9 @@ fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Fo
             DaemonListing::Members(members) => (&mut members.caller, &mut members.sessions),
         };
         tell_standings(caller, sessions, &standings(&mut client));
+        if has_pending_requests(caller.as_ref(), sessions) {
+            tell_request_times(caller, sessions, &request_times(&mut client));
+        }
         let any_channel = has_channels(caller.as_ref(), sessions);
         let (devices, channel_titles) = match also {
             AlsoRead::Elsewhere => (devices(&mut client), BTreeMap::new()),
@@ -2246,7 +2337,7 @@ fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Fo
         });
     }
     let operation = baseline_operation(listed, answerers)?;
-    let listing = match client
+    let mut listing = match client
         .agent(effective_authority(), operation)
         .map_err(protocol_error)?
     {
@@ -2254,13 +2345,17 @@ fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Fo
         Reply::Members(members) => DaemonListing::Members(members),
         _ => return Err(unexpected_reply()),
     };
-    let any_channel = match &listing {
+    let (caller, sessions) = match &mut listing {
         DaemonListing::Sessions(listing) => {
-            let read = &listing.context.sessions;
-            has_channels(read.caller.as_ref(), &read.sessions)
+            let read = &mut listing.context.sessions;
+            (&mut read.caller, &mut read.sessions)
         }
-        DaemonListing::Members(members) => has_channels(members.caller.as_ref(), &members.sessions),
+        DaemonListing::Members(members) => (&mut members.caller, &mut members.sessions),
     };
+    if has_pending_requests(caller.as_ref(), sessions) {
+        tell_request_times(caller, sessions, &request_times(&mut client));
+    }
+    let any_channel = has_channels(caller.as_ref(), sessions);
     let channel_titles = if matches!(also, AlsoRead::ChannelTitles) && any_channel {
         read_channel_titles(&mut client)
     } else {
@@ -2330,6 +2425,44 @@ pub(super) fn tell_standings(
 ) {
     for member in caller.iter_mut().chain(sessions) {
         member.standing = standings.get(&member.session.id).copied();
+    }
+}
+
+pub(super) fn has_pending_requests(caller: Option<&Member>, sessions: &[Member]) -> bool {
+    caller
+        .into_iter()
+        .chain(sessions)
+        .any(|member| member.request.is_some())
+}
+
+fn request_times(client: &mut ControlClient) -> BTreeMap<(TerminalId, String), u64> {
+    client
+        .chat_request_times(effective_authority())
+        .unwrap_or_else(|error| {
+            tracing::debug!(%error, "cannot read when pending requests were asked");
+            BTreeMap::new()
+        })
+}
+
+pub(super) fn tell_request_times(
+    caller: &mut Option<Member>,
+    sessions: &mut [Member],
+    times: &BTreeMap<(TerminalId, String), u64>,
+) {
+    for member in caller.iter_mut().chain(sessions) {
+        let Some(request) = member.request.as_mut() else {
+            continue;
+        };
+        let asked_at = if !request.id.is_empty() {
+            times.get(&(member.session.id, request.id.clone())).copied()
+        } else {
+            times
+                .iter()
+                .filter(|((chat_id, _), _)| *chat_id == member.session.id)
+                .map(|(_, &at)| at)
+                .min()
+        };
+        request.asked_at_ms = asked_at;
     }
 }
 

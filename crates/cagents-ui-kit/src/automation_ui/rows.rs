@@ -432,19 +432,19 @@ fn automation_button(row: &AutomationRow, selected: bool, busy: bool) -> Element
         .selected(selected)
         .on_press_maybe((!busy).then_some(Action::Select(row.id)));
     line = match row.end {
-        Some(End::UnseenPause) => line.trailing(crate::sidebar::attention_mark(
+        Some(End::UnseenPause) => line.title_trailing(crate::sidebar::attention_mark(
             crate::sidebar::AttentionState::Unread,
             crate::design::ROW_ICON_SIZE,
         )),
-        Some(End::WaitsForInput) => line.trailing(
+        Some(End::WaitsForInput) => line.title_trailing(
             crate::design::caption(FiringState::Waiting.label())
                 .class(cosmic::theme::Text::Custom(crate::design::warning_text)),
         ),
-        Some(End::Failed) => line.trailing(
+        Some(End::Failed) => line.title_trailing(
             crate::design::caption(FiringState::Failed.label())
                 .class(cosmic::theme::Text::Custom(crate::design::destructive_text)),
         ),
-        Some(End::Paused) => line.trailing(crate::design::caption("Paused")),
+        Some(End::Paused) => line.title_trailing(crate::design::caption("Paused")),
         None => line,
     };
     let content = widget::column::with_capacity(2)
@@ -545,6 +545,8 @@ mod tests {
             account: None,
             said: None,
             stopped_by: None,
+            command: None,
+            agreed_command: None,
         }
     }
 
