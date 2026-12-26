@@ -497,10 +497,11 @@ Apple Silicon and updates GitHub Actions has built and checked. It says how many
 commits that is behind main and which it leaves out, shows what people will
 read, and asks for the version once. Then it tags the commit, waits while the
 [Release workflow](#signing-in-github-actions) signs those files and leaves a
-draft, publishes the draft as a prerelease, which nobody is offered, and starts
-the [canaries](#canaries): a fresh Linux and a fresh Mac machine that update to it
-from GitHub. When both did, it offers the release to everybody and starts the
-next version on main. Each step says how long it took.
+draft, and publishes the draft as a prerelease, which nobody is offered. The
+[canaries](#canaries), a fresh Linux and a fresh Mac machine, start with the tag:
+they set the release before to work meanwhile, and update to this one from
+GitHub once it is published. When both did, it offers the release to everybody
+and starts the next version on main. Each step says how long it took.
 
 - `--dry-run` shows what it would release and changes nothing. `--commit SHA`
   names the commit, and `--yes` asks nothing.
@@ -509,8 +510,8 @@ next version on main. Each step says how long it took.
   the workflow is run again once by itself.
 - If a canary could not update, it gives the version up, as
   [below](#canaries), and says where the logs are. Canaries that never got a
-  machine or broke off say nothing about the release, so the next `ship` starts
-  them again.
+  machine or broke off say nothing about the release: `ship` starts them once
+  more by itself, and again each time you run it.
 - From a checkout whose release tooling isn't main's, it goes on in a worktree of
   main that it keeps in `.worktrees/ship`.
 
@@ -755,8 +756,9 @@ installed on the host.
 
 The canaries, a Linux computer and a Mac, are the first to take a release from
 GitHub. `ship` has the workflow `release-canary.yml` do it on two fresh machines,
-once main has that workflow, and reads its result, the artifact `canaries` with
-`canaries.json`. By hand, after `publish`, on each of the two:
+once main has that workflow. It starts them with the tag, so they wait for the
+release instead of it for them, and reads their result, the artifact `canaries`
+with `canaries.json`. By hand, after `publish`, on each of the two:
 
 1. Update an installed copy of an earlier release to it by naming it:
    `cagents daemon upgrade --version VERSION`. Nothing offers a prerelease by
@@ -982,16 +984,16 @@ because the workflow only admits commits in main's history.
    took a version newer than the newest release's.
 
    `mise run release -- cut --actions` picks the newest `main` commit with both
-   a passing fw16 verdict and qualified Actions bundles (preferring commits
-   where both Linux and Apple Silicon are ready), falling back to fw16's newest
-   prebuilt bundle when none is qualified on Actions yet. From 0.2.20, a
-   qualification run counts only if its **files** job passed too; the cut names
-   each newer commit it passes over for that, and what became of the job. Pass
-   `--commit SHA` to tag a specific `main` commit `vVERSION` locally, even if
-   main has moved: the cut requires the exact passing fw16 verdict and asks the
-   sentinel to test that SHA if no verdict exists. From 0.2.5, the source must
-   include the workflow that builds both desktop packages. The cut copies and
-   signs nothing.
+   a passing six-lane GitHub `Rust` verdict and qualified Actions bundles
+   (preferring commits where both Linux and Apple Silicon are ready), falling
+   back to fw16's newest prebuilt bundle when none is qualified on Actions yet.
+   From 0.2.20, a qualification run counts only if its **files** job passed
+   too; the cut names each newer commit it passes over for that, and what
+   became of the job. Pass `--commit SHA` to tag a specific `main` commit
+   `vVERSION` locally, even if main has moved: the cut requires the exact
+   passing GitHub `Rust` verdict. From 0.2.5, the source must include the
+   workflow that builds both desktop packages. The cut copies and signs
+   nothing.
 2. `mise run release -- publish VERSION --actions` checks the tag as the
    workflow's admission will. From 0.2.20 it also refuses a commit without a
    qualification run whose **files** job passed, however the commit was chosen:
@@ -1000,13 +1002,13 @@ because the workflow only admits commits in main's history.
    which refuses the commit if `release.yml` on `main` has changed since: cut a
    newer one then;
    bundles of a run older than three days no longer count. If eligible, it
-   requires the tagged commit's passing test verdict on fw16 and records it as
+   requires the tagged commit's passing six-lane GitHub `Rust` run and records
    the `cagents/fw16-tests` commit status before pushing the tag. The
    publishing account needs write access to commit statuses. The push starts
    the workflow, and the command prints its page and what to run next. It exits
    non-zero until the release is published. If a pushed tag is missing its
-   passing status, run this command again to record it, then rerun the failed
-   Release workflow.
+   passing tests, rerun the failed Release workflow once its six-lane `Rust`
+   run passes.
 3. Once the workflow has left the draft, `mise run release -- rehearse
    VERSION --from-draft` rehearses the in-app update to it, as
    [Publishing](#publishing) describes. It refuses while the tag's workflow
@@ -1040,7 +1042,9 @@ because the workflow only admits commits in main's history.
    and lands the next version's bump, as [Publishing](#publishing) describes. It
    takes the digest from GitHub.
 
-The workflow's jobs:
+The workflow's jobs, of which a tag runs only **admit**, **sign** and
+**publish** when a qualification run on main has made its commit's complete
+bundle:
 
 - **admit** proceeds only for a tag on a commit on main whose manifests declare
   the tag's version, which is newer than every published release and not
@@ -1054,7 +1058,17 @@ The workflow's jobs:
     `publish-release` requires;
   - the tagged `release-keys.pub` lists exactly the repository variable
     `RELEASE_TRUSTED_KEYS`;
-  - the exact tagged commit has a passing `cagents/fw16-tests` status.
+  - the exact tagged commit has a passing GitHub `Rust` run covering all six
+    lanes (`cli`, `editor`, `ui`, `host`, `dictate`, `cef`); a lane skipped
+    because nothing in it changed counts as green.
+
+  It then looks for the complete bundle that **files** kept in a manual run on
+  main of exactly this commit. Of that it takes only the metadata, which lists
+  every file's size and digest, and gives it the notes that the current tags
+  make. Without such a bundle, or if anything about this step fails, the jobs
+  below make one in the tag's own run. If **publish** can't use the bundle that
+  was found, delete the qualification run's `qualified-release-N` artifact and
+  rerun all jobs of the tag's run, which then make their own.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.
@@ -1103,19 +1117,27 @@ The workflow's jobs:
   checks the [file lists and pieces](#file-lists-and-pieces) of both platforms.
   A manual Release run does the same with what it built, and `publish --actions`
   pushes no tag of a commit that didn't pass there, so a fault in them shows
-  before a tag is pushed. That run keeps nothing, and makes them of the Linux
-  archive alone when it has no Apple Silicon one.
-- **sign** takes the three artifacts by ID and verifies them as one inventory
-  before signing its metadata. The `release` environment exposes `RELEASE_SIGNING_KEY`
-  to this job's signing step on `v*` tags. The step uses memory-backed storage
-  and checks the result against `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads
-  the combined bundle with its signature in one artifact.
-- **publish** downloads that signed artifact by ID and pins its metadata digest
-  to the signing job's output. It checks the files, trust history and bridges,
-  then creates a draft and compares what GitHub serves against the verified
-  bytes. Draft verification and promotion require that same desktop inventory
-  from 0.2.5 onward, with the file lists and pieces from 0.2.20. Earlier drafts
-  retain their original asset contract.
+  before a tag is pushed. With both platforms' bundles, that run also joins them
+  and these files into the complete bundle a tag signs and publishes, and keeps
+  it for three days. It makes them of the Linux archive alone, and keeps
+  nothing, when it has no Apple Silicon one.
+- **sign** signs the metadata of the complete bundle, after checking that it
+  lists all of a release's files; **publish** compares the files with it.
+  Otherwise it takes the three artifacts by ID and verifies them as one
+  inventory before signing its metadata. The `release` environment exposes
+  `RELEASE_SIGNING_KEY` to this job's signing step on `v*` tags. The step uses
+  memory-backed storage and checks the result against
+  `RELEASE_SIGNING_PUBLIC_KEY`. The job uploads what it signed with its
+  signature in one artifact.
+- **publish** downloads that signed artifact by ID, and the complete bundle from
+  the run that made it, and pins the metadata digest to the signing job's
+  output. Every file must have the size and digest that were signed. It installs
+  and runs the Linux files offline first, except those of a complete bundle:
+  its qualification did that, and mounted and checked its disk image. It checks
+  the files, trust history and bridges, then creates a draft and compares what
+  GitHub serves against the verified bytes. Draft verification and promotion
+  require that same desktop inventory from 0.2.5 onward, with the file lists and
+  pieces from 0.2.20. Earlier drafts retain their original asset contract.
 
 Manual Release runs qualify unsigned packages. A run on `refs/heads/main`
 can supply its Linux bundle—and, when run with `verify_macos=true`, its Apple

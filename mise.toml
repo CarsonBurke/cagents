@@ -317,8 +317,8 @@ run = "scripts/check-format --write"
 description = "Check the formatting of the Rust files changed since origin/main (-- --all: the whole workspace)"
 run = "scripts/check-format"
 
-# What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui and
-# test:host run.
+# What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui,
+# test:host, test:dictate and test:cef run.
 [tasks.ci]
 description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'

@@ -69,6 +69,8 @@ QUEUE_FULL = re.compile(r"already has \d+ prompts waiting")
 USABLE_MS = 2000
 # How long a new version is on trial: `TRIAL` in crates/cagents-host/src/supervisor.rs.
 TRIAL_SECONDS = 60.0
+# Maximum automatic switch tries before stopping: `MAX_SWITCH_TRIES` in crates/cagents-host/src/host/network.rs.
+MAX_SWITCH_TRIES = 3
 # A first start flushes to the disk about a hundred times, which took 30 s on a very busy one.
 START_SECONDS = 120.0
 
@@ -1749,6 +1751,7 @@ class InstalledProof(Proof):
         self.initial_previous = None
         self.broken_name = None
         self.broken_previous = None
+        self.broken_tries_log = None
 
     def rehearse_in(self, root, *arguments, timeout=300.0):
         result = subprocess.run([str(REHEARSE), "--root", str(root), *map(str, arguments)],
@@ -1935,12 +1938,18 @@ class InstalledProof(Proof):
         self.stop_keeper()
         ended = started or killed
         broken_bin = self.prefix / "versions" / self.broken_name / "bin"
+        self.broken_tries_log = self.root / "broken-tries.log"
+        self.broken_tries_log.write_text("", encoding="utf-8")
         mode_before = broken_bin.stat().st_mode & 0o777
         if not (mode_before & 0o200):
             broken_bin.chmod(mode_before | 0o200)
         try:
             # Unlink first so any hard links to `previous` stay intact.
-            for program, content in (("cagents", b""), ("cagentsd", b"#!/bin/sh\nexit 126\n")):
+            for program in ("cagents", "cagentsd"):
+                content = (
+                    f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(program)} >> "
+                    f"{shlex.quote(str(self.broken_tries_log))}\nexit 126\n"
+                ).encode("utf-8")
                 path = broken_bin / program
                 path.unlink()
                 path.write_bytes(content)
@@ -2164,10 +2173,12 @@ class InstalledProof(Proof):
         check_previous = getattr(options, "back_in_trial", False) or getattr(options, "broken_current", False)
 
         def settled():
+            state = install_state(self.prefix)
             cur_ok = link_version(install_link(self.prefix, "current")) == self.version
-            failed_ok = self.version not in failed_versions(install_state(self.prefix))
+            failed_ok = self.version not in failed_versions(state)
+            wanted_ok = state.get("wanted") is None
             prev_ok = (not check_previous) or link_version(install_link(self.prefix, "previous")) == self.route[0]
-            return cur_ok and failed_ok and prev_ok
+            return cur_ok and failed_ok and wanted_ok and prev_ok
 
         comes_true(settled, 25.0)
         current = install_link(self.prefix, "current")
@@ -2178,6 +2189,9 @@ class InstalledProof(Proof):
         if self.version in failed_versions(state):
             self.record_failure("version_still_failed", "switch",
                                 f"{self.version} is still listed in state.failed: {state.get('failed')}")
+        if state.get("wanted") is not None:
+            self.record_failure("wanted_not_cleared", "switch",
+                                f"state.wanted is still set after final update: {state.get('wanted')}")
         if check_previous:
             previous = install_link(self.prefix, "previous")
             if link_version(previous) != self.route[0]:
@@ -2304,6 +2318,20 @@ class InstalledProof(Proof):
             self.record_failure("broken_current_not_refused", "switch",
                                 f"broken tree {self.broken_name!r} not in state.failed: {failed}",
                                 kill_index=kill_index - 1)
+        tries_log = getattr(self, "broken_tries_log", None)
+        if tries_log is not None:
+            lines = tries_log.read_text(encoding="utf-8").splitlines() if tries_log.exists() else []
+            cagents_tries = sum(1 for line in lines if line == "cagents")
+            cagentsd_tries = sum(1 for line in lines if line == "cagentsd")
+            leg["broken_tries"] = {"cagents": cagents_tries, "cagentsd": cagentsd_tries}
+            if cagents_tries == 0 and cagentsd_tries == 0:
+                self.record_failure("broken_current_never_tried", "switch",
+                                    "broken current shim was never invoked during fallback",
+                                    kill_index=kill_index - 1)
+            if cagentsd_tries > MAX_SWITCH_TRIES:
+                self.record_failure("broken_current_retried_too_many_times", "switch",
+                                    f"broken cagentsd was tried {cagentsd_tries} times, exceeding cap {MAX_SWITCH_TRIES}",
+                                    kill_index=kill_index - 1)
 
     def asks(self):
         """What any version may ask of the running service. Up to 0.2.19 it hangs up instead of answering."""

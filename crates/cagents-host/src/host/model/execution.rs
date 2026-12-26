@@ -35,6 +35,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// Daemon-private record of the provider turn that ended a run, stored under
+/// `agent_runs.request -> '$.ended_turn'` and inside `agent_run_limits.result`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::host) struct EndedTurn {
+    pub(in crate::host) instance: Uuid,
+    pub(in crate::host) turn: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::host) finished_at: Option<u64>,
+}
+
 /// Prefixes the key of the run that sends an agent's first prompt again after
 /// its provider asked it to sign in; the first run's ID follows.
 pub(in crate::host) const RESUMED_SIGN_IN_KEY: &str = "resume-sign-in:";
@@ -1293,6 +1303,7 @@ impl Registry {
                 },
                 now_ms,
                 Settler::Daemon,
+                None,
             )?;
         }
         let stopping = tx
@@ -2703,6 +2714,89 @@ impl Registry {
             .optional().map(|value| value.map(|value| value.unwrap_or(false)).unwrap_or(true)).map_err(|error| error.to_string())
     }
 
+    /// Whether `turn` of provider `instance` already belongs to a non-interactive
+    /// run of `agent` that ended (`Failed`, `Cancelled`, or `Interrupted`).
+    ///
+    /// Decides by `(instance, turn)`. Uses `finished_at` only when `refused` is
+    /// true (a prompt refused before its provider bumped `turn_generation`,
+    /// leaving no newer turn number to compare), since the wall clock can step.
+    pub(in crate::host) fn agent_turn_ended(
+        &self,
+        agent: AgentId,
+        instance: Uuid,
+        turn: u64,
+        at: u64,
+        refused: bool,
+    ) -> Result<bool, String> {
+        let mut stmt = self
+            .db
+            .prepare_cached(
+                "SELECT json_extract(request, '$.ended_turn')
+                 FROM agent_runs
+                 WHERE agent = ?1
+                   AND state IN ('failed', 'cancelled', 'interrupted')
+                   AND json_valid(request)
+                   AND json_type(request, '$.ended_turn') = 'object'
+                   AND json_extract(request, '$.ended_turn.instance') = ?2",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = stmt
+            .query_map(params![agent.to_string(), instance.to_string()], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .map_err(|error| error.to_string())?;
+        for row in rows {
+            let Some(raw) = row.map_err(|error| error.to_string())? else {
+                continue;
+            };
+            let Ok(ended) = serde_json::from_str::<EndedTurn>(&raw) else {
+                continue;
+            };
+            if ended.instance != instance {
+                continue;
+            }
+            if ended.turn > turn
+                || (ended.turn == turn
+                    && (!refused || ended.finished_at.is_none_or(|finished| finished >= at)))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Records `finished_at` on any ended run of `agent` whose `$.ended_turn`
+    /// matches `(instance, turn)` and does not yet carry `finished_at`.
+    pub(in crate::host) fn note_ended_turn_finished_at(
+        &mut self,
+        agent: AgentId,
+        instance: Uuid,
+        turn: u64,
+        finished_at: u64,
+    ) -> Result<(), String> {
+        let Ok(turn) = i64::try_from(turn) else {
+            return Ok(());
+        };
+        let Ok(finished_at) = i64::try_from(finished_at) else {
+            return Ok(());
+        };
+        self.db
+            .execute(
+                "UPDATE agent_runs
+                 SET request = json_set(request, '$.ended_turn.finished_at', ?4)
+                 WHERE agent = ?1
+                   AND state IN ('failed', 'cancelled', 'interrupted')
+                   AND json_valid(request)
+                   AND json_type(request, '$.ended_turn') = 'object'
+                   AND json_extract(request, '$.ended_turn.instance') = ?2
+                   AND json_extract(request, '$.ended_turn.turn') = ?3
+                   AND json_extract(request, '$.ended_turn.finished_at') IS NULL",
+                params![agent.to_string(), instance.to_string(), turn, finished_at],
+            )
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
+
     /// The conversation in its provider's history that `agent` was started to
     /// go on with, if it was.
     pub(crate) fn agent_saved_conversation(
@@ -3569,6 +3663,7 @@ impl Registry {
             },
             now_ms,
             Settler::Daemon,
+            None,
         )?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(true)
@@ -6816,7 +6911,7 @@ impl Registry {
         update: &Update,
         now_ms: u64,
     ) -> Result<bool, ExecutionError> {
-        self.record_native_agent_run_with_provider_end(source, id, update, now_ms, false)
+        self.record_native_agent_run_with_provider_end(source, id, update, now_ms, false, None)
             .map(|(recorded, _)| recorded)
     }
 
@@ -6832,6 +6927,7 @@ impl Registry {
         update: &Update,
         now_ms: u64,
         provider_ended: bool,
+        ended_turn: Option<EndedTurn>,
     ) -> Result<(bool, bool), ExecutionError> {
         let stopping = self.stopping;
         let tx = self
@@ -6856,7 +6952,7 @@ impl Registry {
                 tracing::warn!(%id, reason, "provider observation does not match the run");
             } else {
                 let settler = Settler::Provider { stopping };
-                apply_run_update(&tx, run, update.clone(), now_ms, settler)?;
+                apply_run_update(&tx, run, update.clone(), now_ms, settler, ended_turn)?;
                 recorded = true;
             }
         }
@@ -6957,7 +7053,7 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let run = advance_agent_run_in(&tx, id, revision, update, now_ms, settler)?;
+        let run = advance_agent_run_in(&tx, id, revision, update, now_ms, settler, None)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(run)
     }
@@ -7223,9 +7319,10 @@ pub(super) fn update_agent_run_in(
     update: Update,
     now_ms: u64,
     stopping: bool,
+    ended_turn: Option<EndedTurn>,
 ) -> Result<Run, String> {
     let settler = Settler::Provider { stopping };
-    advance_agent_run_in(tx, id, revision, update, now_ms, settler)
+    advance_agent_run_in(tx, id, revision, update, now_ms, settler, ended_turn)
 }
 
 /// Ends `run` as cancelled, for the reason `why`, if it still waits in its
@@ -7247,7 +7344,7 @@ pub(super) fn withdraw_unsent_in(
             ..Default::default()
         },
     };
-    advance_agent_run_in(tx, run, revision, cancelled, now_ms, Settler::Daemon)?;
+    advance_agent_run_in(tx, run, revision, cancelled, now_ms, Settler::Daemon, None)?;
     Ok(true)
 }
 
@@ -7258,6 +7355,7 @@ fn advance_agent_run_in(
     update: Update,
     now_ms: u64,
     settler: Settler,
+    ended_turn: Option<EndedTurn>,
 ) -> Result<Run, String> {
     let run = read_agent_run(tx, id)?;
     if run.revision != revision || run.state.is_terminal() {
@@ -7271,7 +7369,7 @@ fn advance_agent_run_in(
         return Ok(run);
     }
     validate_run_update(&run, &update)?;
-    apply_run_update(tx, run, update, now_ms, settler).map_err(Into::into)
+    apply_run_update(tx, run, update, now_ms, settler, ended_turn).map_err(Into::into)
 }
 
 fn read_agent_run(db: &Connection, id: RunId) -> Result<Run, ExecutionError> {
@@ -7313,9 +7411,13 @@ fn apply_run_update(
     update: Update,
     now_ms: u64,
     settler: Settler,
+    ended_turn: Option<EndedTurn>,
 ) -> Result<Run, ExecutionError> {
     let id = run.id;
     let was_accepted = run.state == State::Accepted;
+    let mut resolved_ended_turn = None;
+    let mut was_limited = false;
+    let mut provider_diagnostic = None;
     match update {
         Update::Started { provider_key } => {
             run.provider_key = Some(provider_key);
@@ -7345,9 +7447,12 @@ fn apply_run_update(
             } else {
                 state
             };
+            if state != State::Succeeded && ended_turn.is_some() {
+                provider_diagnostic = result.diagnostic.clone();
+            }
             // The turn a usage limit stopped may go on under another account.
             if matches!(settler, Settler::Provider { .. }) && state == State::Failed {
-                if let Some(held) = limits::hold(tx, &run, &result, now_ms)? {
+                if let Some(held) = limits::hold(tx, &run, &result, now_ms, ended_turn)? {
                     return Ok(held);
                 }
                 limits::say_why_over(tx, &run, &mut result)?;
@@ -7364,6 +7469,32 @@ fn apply_run_update(
             let mut left = limits::left(tx, id)?;
             let limited = run.state == State::Accepted
                 && left.as_ref().is_some_and(limits::Stopped::is_limited);
+            was_limited = limited;
+            resolved_ended_turn = if limited {
+                match (
+                    left.as_ref().and_then(limits::Stopped::ended_turn),
+                    ended_turn,
+                ) {
+                    (Some(stored), Some(caller))
+                        if matches!(settler, Settler::Provider { .. })
+                            && caller.instance != stored.instance =>
+                    {
+                        Some(caller)
+                    }
+                    (Some(stored), Some(caller))
+                        if caller.instance == stored.instance && caller.turn == stored.turn =>
+                    {
+                        Some(EndedTurn {
+                            finished_at: stored.finished_at.or(caller.finished_at),
+                            ..stored
+                        })
+                    }
+                    (Some(stored), _) => Some(stored),
+                    (None, caller) => caller,
+                }
+            } else {
+                ended_turn
+            };
             let carrying_on =
                 run.state == State::Accepted && !limited && resumes_after_update(tx, id)?;
             let forgone = continuation_forgone(tx, id)?;
@@ -7526,16 +7657,47 @@ fn apply_run_update(
         && run.state == State::Interrupted
         && run.started_ms.is_none()
         && run.provider_key.is_none();
+    let ended_turn_json = match resolved_ended_turn {
+        Some(ended_turn)
+            if matches!(
+                run.state,
+                State::Failed | State::Cancelled | State::Interrupted
+            ) && (was_limited || {
+                let provider = read_agent(tx, run.agent)?.spec.provider;
+                provider_diagnostic
+                    .as_deref()
+                    .or(run.result.diagnostic.as_deref())
+                    .and_then(|diagnostic| Cause::of_failure(provider, diagnostic))
+                    .is_some()
+            }) && !is_person_interactive_run(tx, run.agent, id)? =>
+        {
+            Some(encode(&ended_turn)?)
+        }
+        _ => None,
+    };
     tx.execute(
         "UPDATE agent_runs SET state = ?2, revision = ?3, record = ?4,
              request = CASE WHEN json_valid(request) THEN
-                 CASE WHEN ?5 AND json_type(request, '$.pre_launch_claim') = 'object'
+                 CASE WHEN ?6 IS NOT NULL THEN
+                     json_set(
+                         CASE WHEN ?5 AND json_type(request, '$.pre_launch_claim') = 'object'
+                              THEN json_set(
+                                  json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt'),
+                                  '$.prompt_unsent',
+                                  json('true')
+                              )
+                              ELSE json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                         END,
+                         '$.ended_turn',
+                         json(?6)
+                     )
+                 WHEN ?5 AND json_type(request, '$.pre_launch_claim') = 'object'
                       THEN json_set(
                           json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt'),
                           '$.prompt_unsent',
                           json('true')
                       )
-                      ELSE json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
+                 ELSE json_remove(request, '$.pre_launch_claim', '$.retained_send_attempt')
                  END
              ELSE request END
          WHERE id = ?1",
@@ -7545,6 +7707,7 @@ fn apply_run_update(
             run.revision,
             run_over_stored(tx, &run)?,
             interrupted_before_send,
+            ended_turn_json,
         ],
     )?;
     super::automation_attention::stage(tx, &run)?;
@@ -7970,6 +8133,22 @@ pub(super) fn agent_is_interactive_in(db: &Connection, id: AgentId) -> Result<bo
     .optional()
     .map(|value| value.unwrap_or(false))
     .map_err(|error| error.to_string())
+}
+
+/// Whether `run` is the person's own console prompt on an interactive `agent`.
+fn is_person_interactive_run(
+    db: &Connection,
+    agent: AgentId,
+    run: RunId,
+) -> Result<bool, ExecutionError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM agent_policies
+             WHERE agent = ?1 AND interactive = 1 AND interactive_run = ?2
+         )",
+        params![agent.to_string(), run.to_string()],
+        |row| row.get(0),
+    )?)
 }
 
 /// Whether nothing is left of the process that `run` of `agent` was sent to

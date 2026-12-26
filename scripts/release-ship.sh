@@ -246,6 +246,28 @@ fetch_canaries() {
     done
 }
 
+canary_workflow_on_main() {
+    repository_git cat-file -e "$MAIN:.github/workflows/$CANARY_WORKFLOW" 2>/dev/null
+}
+
+start_canaries() {
+    gh workflow run "$CANARY_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref main -f "version=$VERSION" >/dev/null
+}
+
+# Starts the canaries of a release that is still to be signed, unless some are
+# on their way. They get their machines and set the release before to work
+# meanwhile, and update to this one once it is published. ship_canaries starts
+# those that could not be started here, or gave up waiting.
+prepare_canaries() {
+    local row status=''
+    [[ -z $CANARIES ]] && canary_workflow_on_main || return 0
+    if row=$(newest_run "$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION"); then
+        read -r _ _ status _ <<< "$row"
+        if [[ -n $status && $status != completed ]] || start_canaries; then return 0; fi
+    fi
+    printf 'The canaries of %s start once it is published.\n' "$TAG"
+}
+
 # Sets CANARIES to a file which says that a Linux computer and a Mac updated to
 # the prerelease. Gives the release up if one of them could not.
 ship_canaries() {
@@ -259,7 +281,7 @@ ship_canaries() {
         [[ $outcome == passed ]] || fail "$CANARIES does not say that both canaries updated to $TAG with metadata $digest; see docs/releasing.md#canaries"
         return
     fi
-    if ! repository_git cat-file -e "$MAIN:.github/workflows/$CANARY_WORKFLOW" 2>/dev/null; then
+    if ! canary_workflow_on_main; then
         print_canary_steps
         exit 1
     fi
@@ -267,8 +289,7 @@ ship_canaries() {
     row=$(newest_run "${run[@]}") || fail "cannot read the runs of $CANARY_WORKFLOW on GitHub; run ship again to go on"
     while :; do
         if [[ -z $row ]]; then
-            gh workflow run "$CANARY_WORKFLOW" -R "$GITHUB_REPOSITORY" --ref main -f "version=$VERSION" >/dev/null \
-                || fail "cannot start the canaries of $TAG; run ship again to go on"
+            start_canaries || fail "cannot start the canaries of $TAG; run ship again to go on"
             started=true
         fi
         await_run "${run[@]}" "$after" || fail "GitHub has not started the canaries of $TAG; run ship again to go on"
@@ -328,6 +349,7 @@ ship() {
         repository_git fetch --quiet --no-tags origin '+refs/tags/v*:refs/tags/v*' || fail 'cannot fetch the release tags from origin'
     fi
     if [[ $state == none || $state == draft ]]; then
+        prepare_canaries
         ship_draft
         state=prerelease
     fi

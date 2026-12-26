@@ -72,6 +72,7 @@ class Repository(unittest.TestCase):
                                 "crates/cagents-cli/tests/cli_contracts/ceditor_install_contract.rs"),
                                # Used for that source, which does not name it.
                                ("scripts/cargo-host-test-helper.py", "crates/cagents-host/tests/support/cli.rs"),
+                               ("scripts/sherpa-onnx-libs", "crates/cagents-dictate/build.rs"),
                                # Through a package's relative imports.
                                ("scripts/fixture_workspace/content.py", "crates/cagents-fixture-workspace/src/lib.rs")):
             with self.subTest(script=script):

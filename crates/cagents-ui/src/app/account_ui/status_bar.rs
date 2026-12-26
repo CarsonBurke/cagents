@@ -1,10 +1,11 @@
 //! The bar along the bottom of the window, and its accounts popup.
 //!
-//! The bar speaks up when an agent may soon not keep going. It names the
-//! account the agent in front runs on once that is nearly out, with what is
-//! left of the limit that will stop it first and when that resets, then any
-//! other account in use that is. What a chat in view says already it leaves
-//! out. Every other account, and every other figure, is in the popup.
+//! The bar speaks up when an agent's main weekly allowance runs low (or an
+//! account needs sign-in). It names the account the agent in front runs on
+//! when its main week is low or the reader chose rows for its provider, then
+//! any other account in use whose main week is low. What a chat in view says
+//! already it leaves out. Every other account, and every other figure, is in
+//! the popup.
 
 use super::*;
 use crate::app::chat_ui::limit_wait::SaidOut;
@@ -143,8 +144,10 @@ fn one_line<'a>(
     design::caption(text).wrapping(cosmic::iced::widget::text::Wrapping::None)
 }
 
-/// How soon an account that warns stops work: one that is out before one
-/// that is running low, and of those, the one with the least left.
+/// Whether `account` belongs in "Running low" (its main week runs low or is
+/// spent, its provider refuses work beyond what the meters explain, or it
+/// needs signing in) and its sort key within that group. The shorter limit
+/// never moves an account or puts it in "Running low".
 fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f32)) {
     let Some(snapshot) = &account.usage().snapshot else {
         return (false, false, (3, 0.0));
@@ -156,6 +159,9 @@ fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f
         return (false, false, (3, 0.0));
     }
     let summary = snapshot.summary(now);
+    if !summary.needs_attention {
+        return (false, false, (3, 0.0));
+    }
     let lead_tone = if summary.limited_beyond {
         if is_stale(snapshot, now) {
             ChipTone::Stale
@@ -169,33 +175,16 @@ fn account_attention(account: &AccountState, now: Millis) -> (bool, bool, (u8, f
             .lead
             .map_or(ChipTone::Stale, |window| account.usage_tone(window, now))
     };
-    let shorter_stale = summary
-        .shorter
-        .is_some_and(|(window, _)| window_is_stale(snapshot, window, now));
-    let shorter_out =
-        !shorter_stale && matches!(summary.shorter, Some((_, account::ShorterState::Out)));
-    let shorter_warns = !shorter_stale && summary.shorter_warns();
-    let warns = lead_tone.warns() || shorter_warns;
-    let exhausted = lead_tone == ChipTone::Exhausted || shorter_out;
+    let warns = lead_tone.warns();
+    let exhausted = lead_tone == ChipTone::Exhausted;
     let lead_used = summary.lead.map_or(1.0, |window| window.used);
-    let used = match summary.shorter.filter(|_| shorter_warns) {
-        Some((shorter, _)) => lead_used.max(shorter.used),
-        None => lead_used,
-    };
     let lead_group = match lead_tone {
         ChipTone::Attention => 0,
         ChipTone::Exhausted => 1,
         ChipTone::Low => 2,
         ChipTone::Current | ChipTone::Stale => 3,
     };
-    let shorter_group = if shorter_out {
-        1
-    } else if shorter_warns {
-        2
-    } else {
-        3
-    };
-    (warns, exhausted, (lead_group.min(shorter_group), -used))
+    (warns, exhausted, (lead_group, -lead_used))
 }
 
 impl Cagents {
@@ -401,15 +390,14 @@ impl Cagents {
         named
     }
 
-    /// Whether `account` belongs in "Running low": its main week is low, its
-    /// shorter limit is next to its end (or used up), or it needs sign-in.
-    /// Never because a special allowance ran out.
+    /// Whether `account` belongs in "Running low": its main week is low or
+    /// spent, its provider refuses work beyond its meters, or it needs sign-in.
+    /// Never because a shorter limit or special allowance ran out.
     fn account_warns(&self, account: &AccountState, now: Millis) -> bool {
         account_attention(account, now).0
     }
 
-    /// Whether `account` has stopped work right now (its main week is
-    /// exhausted/limited or its shorter limit is used up).
+    /// Whether `account`'s main week is spent (or limited beyond its meters).
     fn account_exhausted(&self, account: &AccountState, now: Millis) -> bool {
         account_attention(account, now).1
     }
@@ -563,7 +551,7 @@ impl Cagents {
         {
             return (None, agent.to_owned());
         }
-        let name = state.display_name(account);
+        let name = state.short_name(account);
         let says_agent = name.starts_with(agent);
         ((!says_agent).then_some(agent), name)
     }
@@ -775,12 +763,69 @@ impl Cagents {
     /// have them do so. Nothing where there is no choice to make: one
     /// account, one its agent picks between itself, or a disputed login.
     fn new_chats_choice<'a>(&self, account: &AccountState) -> Option<Element<'a, Message>> {
-        let starts = self.starts_new_work(account.account.provider)?;
+        let provider = account.account.provider;
+        let starts = self.starts_new_work(provider)?;
         if account.account.is_brokered() || self.account_ui.login_conflict(account).is_some() {
             return None;
         }
+        let state = &self.account_ui;
         let mut rows: Vec<Element<'a, Message>> = Vec::new();
-        if let Some((_, why)) = starts.tag(&account.id) {
+        let why: Option<String> = match &starts.default {
+            None => {
+                let mut line =
+                    "Automatic: cagents picks the account for each new chat by what every account has left."
+                        .to_owned();
+                if let Some(next) = self
+                    .most_to_spare(provider)
+                    .filter(|next| next.account == account.id)
+                {
+                    line.push(' ');
+                    line.push_str("Most to spare right now: ");
+                    line.push_str(&next.caption(state.forecasts.accounts.get(&account.id)));
+                    line.push('.');
+                }
+                Some(line)
+            }
+            Some(default) if default == &account.id => {
+                if starts.account == account.id {
+                    Some(format!(
+                        "Default for new {} chats. While it is out, they start on another.",
+                        account.name()
+                    ))
+                } else {
+                    let reason = if starts.default_signed_out {
+                        "signed out"
+                    } else {
+                        "out"
+                    };
+                    let fallback = state
+                        .account(&starts.account)
+                        .map(|other| state.short_name(other))
+                        .unwrap_or_else(|| "another account".to_owned());
+                    Some(format!(
+                        "Default for new {} chats, currently {reason}. New chats start on {fallback} until it is ready.",
+                        account.name()
+                    ))
+                }
+            }
+            Some(default) if starts.account == account.id => {
+                let reason = if starts.default_signed_out {
+                    "signed out"
+                } else {
+                    "out"
+                };
+                let default_name = state
+                    .account(default)
+                    .map(|other| state.short_name(other))
+                    .unwrap_or_else(|| "your default account".to_owned());
+                Some(format!(
+                    "New {} chats start here while {default_name} is {reason}.",
+                    account.name()
+                ))
+            }
+            Some(_) => None,
+        };
+        if let Some(why) = why {
             rows.push(
                 design::caption(why)
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -847,6 +892,7 @@ impl Cagents {
                 } else {
                     "Running low"
                 },
+                None,
             ));
             rows.extend(
                 low.iter()
@@ -863,7 +909,14 @@ impl Cagents {
             if rest.peek().is_none() {
                 continue;
             }
-            rows.push(list_heading(Some(provider), provider.label()));
+            let automatic = self
+                .starts_new_work(provider)
+                .is_some_and(|starts| starts.default.is_none())
+                .then_some((
+                    "Automatic",
+                    "cagents picks the account for each new chat by what every account has left.",
+                ));
+            rows.push(list_heading(Some(provider), provider.label(), automatic));
             rows.extend(rest.map(|account| self.account_row(account, false, current)));
         }
         vec![crate::ui_controls::pointer_moves_focus(
@@ -905,7 +958,7 @@ impl Cagents {
             None if !account.usage().present => (None, "Unavailable".to_owned(), ChipTone::Stale),
             None => (window, summary.words().into_owned(), summary.tone),
         };
-        let name = state.display_name(account);
+        let name = state.short_name(account);
         let mut spoken = vec![
             name.clone(),
             match window {
@@ -939,24 +992,21 @@ impl Cagents {
             spoken.push("this chat".to_owned());
             tags.push(one_line("This chat").into());
         }
-        if let Some((tag, why)) = self
-            .starts_new_work(provider)
-            .and_then(|starts| starts.tag(&account.id))
+        // In the list, say the one thing that matters: which single account
+        // new chats will start on when a default is set (whether the default
+        // itself or the fallback while it is out). Automatic mode is shown on
+        // the provider heading, and default/origin details live in the account
+        // details view.
+        if let Some(starts) = self.starts_new_work(provider)
+            && starts.default.is_some()
+            && starts.account == account.id
         {
-            spoken.push(tag.to_owned());
-            tags.push(crate::interaction::tooltip(one_line(tag), why));
-        }
-        // Why, as the pane's caption says it, so the tag does not sit
-        // unexplained above a forecast that runs the account out.
-        if let Some(next) = self
-            .most_to_spare(provider)
-            .filter(|next| next.account == account.id)
-        {
-            spoken.push("most to spare".to_owned());
-            tags.push(crate::interaction::tooltip(
-                one_line("Most to spare"),
-                next.caption(state.forecasts.accounts.get(&account.id)),
-            ));
+            let why = starts
+                .tag(&account.id)
+                .map(|(_, why)| why)
+                .unwrap_or("New chats start on this account.");
+            spoken.push("New chats".to_owned());
+            tags.push(crate::interaction::tooltip(one_line("New chats"), why));
         }
         let caption =
             |text: String| crate::ui_controls::FadeText::caption(text).class(tone.alert_class());
@@ -973,8 +1023,7 @@ impl Cagents {
             (None, Some(_)) => caption(figure).into(),
             (None, None) => caption(figure).width(Length::Fill).into(),
         };
-        let has_shorter = shorter.is_some();
-        let mut under: Vec<Element<'a, Message>> = vec![match shorter {
+        let under: Vec<Element<'a, Message>> = vec![match shorter {
             Some(shorter) => {
                 let secondary = widget::container(
                     crate::ui_controls::FadeText::caption(shorter.text)
@@ -993,19 +1042,6 @@ impl Cagents {
             }
             None => lead_caption,
         }];
-        // An account named for where it lives is not told so twice. When the
-        // caption carries both the week and the shorter limit, put the origin
-        // on the top line beside any tags so the usage figures keep the width.
-        if let Some(origin) = state
-            .account_origin(account)
-            .filter(|origin| *origin != name)
-        {
-            if has_shorter {
-                tags.push(one_line(origin).into());
-            } else {
-                under.push(one_line(origin).into());
-            }
-        }
         if !tags.is_empty() {
             let mut separated: Vec<Element<'a, Message>> = Vec::with_capacity(tags.len() * 2 - 1);
             for (index, tag) in tags.into_iter().enumerate() {
@@ -1072,21 +1108,28 @@ fn same_login(one: &AccountState, other: &AccountState) -> bool {
 }
 
 /// Names the rows beneath it in the popup's list, with the agent's icon in
-/// the rows' icon column.
-fn list_heading<'a>(provider: Option<Provider>, label: &'static str) -> Element<'a, Message> {
+/// the rows' icon column and an optional trailing note (such as `Automatic`).
+fn list_heading<'a>(
+    provider: Option<Provider>,
+    label: &'static str,
+    note: Option<(&'static str, &'static str)>,
+) -> Element<'a, Message> {
     let icon: Option<Element<'a, Message>> = provider.map(|provider| {
         widget::icon(crate::ui_controls::provider_icon(provider))
             .size(CHIP_ICON_SIZE)
             .into()
     });
+    let mut items: Vec<Element<'a, Message>> = icon
+        .into_iter()
+        .chain([design::section_heading(label).width(Length::Fill).into()])
+        .collect();
+    if let Some((tag, tip)) = note {
+        items.push(crate::interaction::tooltip(one_line(tag), tip));
+    }
     widget::container(
-        widget::row::with_children(
-            icon.into_iter()
-                .chain([design::section_heading(label).into()])
-                .collect::<Vec<_>>(),
-        )
-        .spacing(space::S)
-        .align_y(Alignment::Center),
+        widget::row::with_children(items)
+            .spacing(space::S)
+            .align_y(Alignment::Center),
     )
     .padding(Padding {
         top: space::S,

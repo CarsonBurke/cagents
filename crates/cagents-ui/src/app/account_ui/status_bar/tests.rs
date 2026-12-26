@@ -305,7 +305,7 @@ fn the_figure_and_the_reset_are_of_the_same_limit() {
     // Both are in what the pointer shows.
     let tip = app.account_tip(account, NOW).plain();
     assert!(tip.contains("Weekly: 40% left"), "{tip}");
-    assert!(tip.contains("Session: 90% left"), "{tip}");
+    assert!(tip.contains("5-hour: 90% left"), "{tip}");
 }
 
 #[test]
@@ -429,7 +429,7 @@ fn a_choice_of_rows_never_hides_that_the_account_is_nearly_out() {
     };
     assert!(figures(&app).is_empty(), "they chose none");
     app.account_ui.set_session_usage_fixture(&id, Some(0.9));
-    assert_eq!(figures(&app), ["Session: 10% left · resets in 1h 00m"]);
+    assert_eq!(figures(&app), ["5-hour: 10% left · resets in 1h 00m"]);
     app.account_ui.set_session_usage_fixture(&id, Some(1.0));
     let out = figures(&app);
     assert_eq!(out.len(), 1);
@@ -467,12 +467,13 @@ fn the_popup_lists_the_low_accounts_first() {
     assert!(fine_row.contains("this chat"), "{fine_row}");
 }
 
-/// "Running low" includes an account whose main week is low or whose shorter
-/// limit is next to its end (or used up), and never because a special
-/// allowance ran out. The bar adds the shorter limit only while it warns,
-/// both with and without user-chosen preview rows.
+/// "Running low" and the status bar go by the week of the main models only
+/// (or signed out), never because a shorter limit is next to its end or used
+/// up, and never because a special allowance ran out. Where an account is in
+/// the bar anyway (because the reader chose rows for its provider or its main
+/// week is low), the shorter limit adds its warning words beside the week.
 #[test]
-fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_allowances() {
+fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowances() {
     let mut app = app();
     let now = unix_seconds(NOW);
     let agy_win =
@@ -517,7 +518,6 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     };
 
     // Account 1: 3p Weekly is 0% left, Gemini Weekly is 31% left, Gemini 5h is 20% left.
-    // Neither main week (> 75% used) nor 5h (> 90% used) warns.
     let tp_out = app
         .account_ui
         .add_managed_fixture(Provider::Antigravity, 11);
@@ -527,12 +527,57 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
         .account_ui
         .add_managed_fixture(Provider::Antigravity, 12);
     set_agy(&mut app, &low_5h, 0.46, 0.94, 0.10);
+    // Account 3: Claude account with 62% week left and Session 0% out (Limited).
+    let session_out = app.account_ui.add_managed_fixture(Provider::Claude, 13);
+    {
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Limited, "", NOW);
+        snapshot.detail = None;
+        snapshot.windows = vec![
+            UsageWindow {
+                key: "session".into(),
+                kind: account::WindowKind::Session,
+                label: "Session".into(),
+                used: 1.0,
+                resets_at: Some(now + 90 * 60),
+                span_secs: Some(H5),
+                binding: true,
+            },
+            UsageWindow {
+                key: "weekly".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.38,
+                resets_at: Some(now + 5 * 86_400),
+                span_secs: Some(W7),
+                binding: false,
+            },
+        ];
+        app.account_ui
+            .account_mut(&session_out)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot);
+    }
+    chat_on(&mut app, &session_out);
     chat_on(&mut app, &tp_out);
     chat_on(&mut app, &low_5h);
 
-    // Only account 2 is in "Running low"; account 1's exhausted 3p pool does
-    // not put it there.
-    assert_eq!(named(&app), (Some(low_5h.clone()), Vec::new()));
+    // None of the three belongs in "Running low" or the status bar: every one
+    // has a healthy main week, even though 3p is spent, 5-hour is at 6%, and
+    // Claude's session is out.
+    assert_eq!(named(&app), (None, Vec::new()));
+    assert!(app.low_accounts_in_use().is_empty());
+
+    // Used-up 5-hour with 54% week left still does not put the account in
+    // "Running low" or the bar on its own.
+    set_agy(&mut app, &low_5h, 0.46, 1.0, 0.10);
+    assert_eq!(named(&app), (None, Vec::new()));
+    assert!(app.low_accounts_in_use().is_empty());
+
+    // Where the segment is drawn anyway, the ring stays at 54% in Current
+    // color, and 5-hour colours its own words ("out until …" in destructive
+    // ink, or "6% left · 55m" in warning ink).
+    set_agy(&mut app, &low_5h, 0.46, 0.94, 0.10);
     let seg = app.segment(app.account_ui.account(&low_5h).unwrap(), false, NOW);
     assert_eq!(seg.figures.len(), 2);
     assert_eq!(seg.figures[0].text, "54% left");
@@ -547,12 +592,14 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     assert_eq!(calm_seg.figures.len(), 1);
     assert_eq!(calm_seg.figures[0].text, "31% left");
 
-    // With checkboxes choosing Weekly, the bar shows Weekly plus the warning
-    // shorter limit (and does not duplicate it when 5-hour itself is checked).
+    // With checkboxes choosing Weekly, the front chat's account appears in
+    // the bar with Weekly plus the warning shorter limit (and does not
+    // duplicate it when 5-hour itself is checked).
     app.settings.usage_preview_rows.insert(
         Provider::Antigravity.executable().to_owned(),
         vec!["window:agy:Gemini Models:gemini-weekly".into()],
     );
+    assert_eq!(named(&app), (Some(low_5h.clone()), Vec::new()));
     let chosen_seg = app.segment(app.account_ui.account(&low_5h).unwrap(), true, NOW);
     assert_eq!(chosen_seg.figures.len(), 2);
     assert_eq!(chosen_seg.figures[0].text, "Weekly: 54% left");
@@ -570,6 +617,23 @@ fn running_low_and_the_bar_follow_main_week_and_critical_shorter_never_special_a
     assert_eq!(both_chosen.figures.len(), 2);
     assert_eq!(both_chosen.figures[0].text, "Weekly: 54% left");
     assert_eq!(both_chosen.figures[1].text, "5-hour: 6% left");
+
+    // An account whose main week actually runs low DOES enter "Running low"
+    // and the status bar.
+    app.settings.usage_preview_rows.clear();
+    let low_week = app
+        .account_ui
+        .add_managed_fixture(Provider::Antigravity, 14);
+    set_agy(&mut app, &low_week, 0.88, 0.20, 0.10);
+    chat_on(&mut app, &low_week);
+    assert_eq!(named(&app), (Some(low_week.clone()), Vec::new()));
+    assert_eq!(
+        app.low_accounts_in_use()
+            .into_iter()
+            .map(|account| account.id.clone())
+            .collect::<Vec<_>>(),
+        vec![low_week]
+    );
 
     // Used-up 5-hour with 54% week left: ring stays at 54% in Current color,
     // and 5-hour says "out until …" in destructive ink.
@@ -657,4 +721,205 @@ fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
         assert!((wide(1_200.0) - wide(2_560.0)).abs() < 1.0);
         assert!(wide(1_199.0) < wide(1_200.0) / 2.0);
     }
+}
+
+/// Accounts popup & details clarity:
+/// - "5-hour" is used everywhere people read it (never "Session").
+/// - Provider names are not repeated under a provider heading or in details.
+/// - The list never shows "Linked account" or competing "Default" / "Used for
+///   new chats" tags; details explain linked folders and bar pinning.
+#[test]
+fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
+    let mut app = app();
+    let now = unix_seconds(NOW);
+    let dir = tempfile::tempdir().unwrap();
+    let agy_home = dir.path().join("agy-account-1");
+    std::fs::create_dir_all(&agy_home).unwrap();
+    let mut registry = app.account_ui.registry.clone();
+    let linked_key = registry
+        .link(
+            Provider::Antigravity,
+            uuid::Uuid::new_v4(),
+            agy_home.clone(),
+            None,
+            None,
+            0,
+        )
+        .unwrap();
+    app.account_ui.set_registry(registry);
+    let agy_system = Account::system(Provider::Antigravity).id();
+    let agy_linked = Account::linked(Provider::Antigravity, linked_key, agy_home).id();
+    for id in [&agy_system, &agy_linked] {
+        let state = app.account_ui.account_mut(id).unwrap();
+        state.usage_for_test().present = true;
+        let mut snap = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
+        snap.windows = vec![
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-weekly".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Gemini Models · Weekly".into(),
+                used: 0.69,
+                resets_at: Some(now + 6 * 86_400),
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-5h".into(),
+                kind: account::WindowKind::Scoped,
+                label: "Gemini Models · 5-hour".into(),
+                used: 0.25,
+                resets_at: Some(now + 3 * 3_600),
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+        ];
+        state.usage_for_test().snapshot = Some(snap);
+    }
+
+    // Two Claude accounts: default is out on its 5-hour limit, fallback takes
+    // new chats.
+    let claude_default = account(&mut app, Provider::Claude, 21, 1.0);
+    let claude_other = account(&mut app, Provider::Claude, 22, 0.2);
+    for (id, week_used, sess_used, status) in [
+        (&claude_default, 0.38, 1.0, UsageStatus::Limited),
+        (&claude_other, 0.52, 0.2, UsageStatus::Ok),
+    ] {
+        let snap = app
+            .account_ui
+            .account_mut(id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap();
+        snap.status = status;
+        snap.windows[0].used = sess_used;
+        snap.windows.push(UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used: week_used,
+            resets_at: Some(now + 5 * 86_400),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        });
+    }
+    let default_acc = app
+        .account_ui
+        .account(&claude_default)
+        .unwrap()
+        .account
+        .clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&default_acc));
+
+    // Short names drop the repeated provider prefix under provider headings.
+    assert_eq!(
+        app.account_ui
+            .short_name(app.account_ui.account(&agy_system).unwrap()),
+        "Own login"
+    );
+    assert_eq!(
+        app.account_ui
+            .short_name(app.account_ui.account(&agy_linked).unwrap()),
+        "agy-account-1"
+    );
+
+    // Popup list: unified "5-hour" (never "Session"), no repeated provider
+    // name, no "Linked account", no competing "Default" / "Used for new chats".
+    let list_labels = controls(app.account_popover_content(), 360.0);
+    assert!(
+        list_labels.iter().any(|l| l.starts_with("agy-account-1, ")),
+        "{list_labels:?}"
+    );
+    assert!(
+        list_labels.iter().any(|l| l.starts_with("Own login, ")),
+        "{list_labels:?}"
+    );
+    assert!(
+        list_labels.iter().any(|l| l.contains("5-hour: out until ")),
+        "{list_labels:?}"
+    );
+    assert!(
+        list_labels.iter().all(|l| !l.contains("Session:")
+            && !l.contains("Linked account")
+            && !l.contains("Antigravity · agy-account-1")
+            && !l.contains("Antigravity's own login")
+            && !l.contains("Default")
+            && !l.contains("Used for new chats")),
+        "{list_labels:?}"
+    );
+    assert_eq!(
+        list_labels
+            .iter()
+            .filter(|l| l.contains(", New chats"))
+            .count(),
+        1,
+        "only the single account next chats use carries New chats: {list_labels:?}"
+    );
+
+    // Account details: collapsed by default (no per-meter checkboxes), reveals
+    // status-bar checkboxes on ToggleBarChoices, and names the linked folder.
+    let agy_acc = app.account_ui.account(&agy_linked).unwrap();
+    assert!(app.account_details_origin(agy_acc).is_some_and(|origin| {
+        origin.starts_with("Linked folder: ") && origin.contains("agy-account-1")
+    }));
+    let checkboxes = |element: Element<'_, Message>| -> Vec<String> {
+        use iced::advanced::mouse;
+        use iced::runtime::{UserInterface, user_interface::Cache};
+        let mut renderer = crate::app::tests::headless_renderer();
+        let ui = UserInterface::build(
+            element,
+            iced::Size::new(360.0, 900.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+        tree.root()
+            .iter()
+            .chain(tree.children())
+            .filter(|node| node.node().role() == iced_accessibility::accesskit::Role::CheckBox)
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    };
+    let collapsed = controls(
+        app.account_popover_body(app.account_popover_details(agy_acc)),
+        360.0,
+    );
+    assert!(
+        collapsed
+            .iter()
+            .any(|l| l == "Choose which limits show in the status bar"),
+        "{collapsed:?}"
+    );
+    let collapsed_boxes =
+        checkboxes(app.account_popover_body(app.account_popover_details(agy_acc)));
+    assert!(
+        collapsed_boxes.is_empty(),
+        "checkboxes stay tucked inside Status bar until expanded: {collapsed_boxes:?}"
+    );
+    let _ = app.update_account_ui(Action::ToggleBarChoices);
+    let agy_acc = app.account_ui.account(&agy_linked).unwrap();
+    let expanded_labels = controls(
+        app.account_popover_body(app.account_popover_details(agy_acc)),
+        360.0,
+    );
+    assert!(
+        expanded_labels
+            .iter()
+            .any(|l| l == "Hide status bar limit choices"),
+        "{expanded_labels:?}"
+    );
+    let expanded_boxes = checkboxes(app.account_popover_body(app.account_popover_details(agy_acc)));
+    assert!(
+        expanded_boxes
+            .iter()
+            .any(|l| l.contains("Gemini Models · Weekly")),
+        "{expanded_boxes:?}"
+    );
+    assert!(
+        expanded_boxes
+            .iter()
+            .any(|l| l.contains("Gemini Models · 5-hour")),
+        "{expanded_boxes:?}"
+    );
 }

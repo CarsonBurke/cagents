@@ -10735,7 +10735,7 @@ fn workspace_switcher_names_the_selected_workspace_to_assistive_technologies() {
         assert_eq!(lists.len(), 1);
         let list = lists[0].node();
         assert!(list.is_modal());
-        assert_eq!(list.label(), Some("Workspaces"));
+        assert_eq!(list.label(), Some("Channels and worktrees"));
         let options = accessible
             .iter()
             .filter(|node| node.node().role() == Role::ListBoxOption)

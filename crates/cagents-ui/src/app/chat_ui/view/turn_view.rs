@@ -2183,7 +2183,7 @@ impl Runtime {
         {
             controls.push(
                 widget::tooltip(
-                    design::body(stamp.clone())
+                    design::caption(stamp.clone())
                         .class(cosmic::theme::Text::Custom(design::timeline_text)),
                     design::caption(full.clone()),
                     widget::tooltip::Position::Top,
@@ -3148,7 +3148,13 @@ impl Runtime {
             let detail = if notice.is_some() {
                 literal_content::notice_body(self, item, cached, settings, None)
             } else {
-                prose::view(cached, settings, self.target, self.find.as_deref())
+                prose::view_on(
+                    cached,
+                    settings,
+                    self.target,
+                    self.find.as_deref(),
+                    design::raised,
+                )
             };
             rows.push(
                 widget::container(detail)
@@ -3388,7 +3394,13 @@ impl Runtime {
                 rows.push(step::hairline_divider());
                 rows.push(
                     widget::container(message_actions(
-                        prose::view(cached, settings, target, self.find.as_deref()),
+                        prose::view_on(
+                            cached,
+                            settings,
+                            target,
+                            self.find.as_deref(),
+                            design::raised,
+                        ),
                         self.message_copy(item),
                         Alignment::Start,
                         self.row_copy_note_shown(item),

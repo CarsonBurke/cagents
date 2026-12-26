@@ -1054,7 +1054,7 @@ fn the_toolbar_clears_the_inspector_toggle() {
     let gallery = app.image_viewer(host).unwrap();
     assert_eq!(gallery.zoom_label(), "10000%");
     let renderer = crate::app::tests::headless_renderer();
-    let clearance = crate::app::pane_inspector::TOGGLE_CLEARANCE;
+    let clearance = 50.0_f32;
     // A pane as narrow as the transcript allows keeps every command too.
     for width in [360.0_f32, 640.0] {
         let mut element = gallery.pane_view(target, clearance, true);

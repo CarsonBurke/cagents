@@ -392,6 +392,9 @@ impl Cagents {
         // controls.
         // A pane with no inspector here, such as an application page, has
         // no toggle either.
+        let slot_corner = self
+            .is_workspace_slot(id)
+            .then(|| self.slot_corner_props(id));
         let inspector = card.is_some() && self.pane_has_inspector(id);
         let inspector_closed = inspector && self.pane_shows_inspector_toggle(id);
         let toolbar_toggle = || inspector_closed.then(|| self.pane_inspector_toggle(id, false));
@@ -470,7 +473,23 @@ impl Cagents {
                             Message::BrowserReload(id)
                         }))
                         .into(),
-                        address_input.into(),
+                        if let Some(slot) = slot_corner.as_ref() {
+                            let fade = crate::ui_controls::Fade::new();
+                            pane_inspector::pane_corner_actions(
+                                id,
+                                address_input.into(),
+                                Some(slot),
+                                None,
+                                fade,
+                                self.modal_is_open(),
+                                Padding::ZERO.right(space::XXS),
+                                BROWSER_TOOLBAR_HEIGHT,
+                                true,
+                                true,
+                            )
+                        } else {
+                            address_input.into()
+                        },
                     ]
                     .into_iter()
                     .chain(
@@ -575,9 +594,26 @@ impl Cagents {
                     |chrome| chrome.browser_address_id.clone(),
                 ))
                 .width(Length::Fill);
+            let address_control: Element<'a, Message> = if let Some(slot) = slot_corner.as_ref() {
+                let fade = crate::ui_controls::Fade::new();
+                pane_inspector::pane_corner_actions(
+                    id,
+                    address.into(),
+                    Some(slot),
+                    None,
+                    fade,
+                    self.modal_is_open(),
+                    Padding::ZERO.right(space::XXS),
+                    BROWSER_TOOLBAR_HEIGHT,
+                    true,
+                    true,
+                )
+            } else {
+                address.into()
+            };
             let toolbar = widget::container(
                 widget::row::with_children(
-                    vec![address.into()]
+                    vec![address_control]
                         .into_iter()
                         .chain(agent_indicator)
                         .chain([
@@ -677,18 +713,9 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
-                // With a file selected, the editor toolbar hosts the closed
-                // inspector's toggle. Without a file, the toggle floats in
-                // the top-right corner, so keep the placeholder below it.
-                let top = if runtime.selected_path().is_none() && inspector_closed {
-                    pane_inspector::TOGGLE_CLEARANCE
-                } else {
-                    0.0
-                };
                 let body = repository_widget::view_with_review(id, runtime, None, self.tab_focus())
                     .map(Message::Repository);
                 widget::container(body)
-                    .padding(Padding::ZERO.top(top))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
@@ -1144,6 +1171,37 @@ impl Cagents {
         if let Some(toolbar) = browser_toolbar {
             rows.push(toolbar);
         }
+        // For an open file in Repository, mount workspace slot actions on the
+        // editor/diff body below `file_chrome` so hovering the toolbar never
+        // covers Save, More file actions, Preview HTML, or the inspector toggle.
+        let file_toolbar_open = matches!(
+            self.cards.get(&id),
+            Some(CardRuntime::Repository(runtime)) if runtime.selected_path().is_some()
+        );
+        let content = if file_toolbar_open && let Some(slot) = slot_corner.as_ref() {
+            let fade = crate::ui_controls::Fade::new();
+            let right_offset = if self.pane_inspector_layout(id).is_none() {
+                self.card_trailing_gap(id) + pane_inspector::CARD_PADDING
+            } else {
+                space::S
+            };
+            pane_inspector::pane_corner_actions(
+                id,
+                content,
+                Some(slot),
+                None,
+                fade,
+                self.modal_is_open(),
+                Padding::ZERO
+                    .top(pane_inspector::TOGGLE_INSET)
+                    .right(right_offset),
+                pane_inspector::CORNER_TRIGGER_BAND,
+                false,
+                false,
+            )
+        } else {
+            content
+        };
         rows.push(content);
         // A failed pane, or one a Retry is checking, shows its own Close,
         // next attempt and diagnostics, so its footer only says how the
@@ -1174,7 +1232,23 @@ impl Cagents {
         // Beside the browser's surface rather than inside it, so a native
         // page never draws over the inspector.
         let surface = if inspector {
-            self.with_pane_inspector(id, surface, toolbar_hosts_toggle)
+            self.with_pane_inspector(id, surface, toolbar_hosts_toggle, slot_corner.as_ref())
+        } else if !toolbar_hosts_toggle && let Some(slot) = slot_corner.as_ref() {
+            let fade = crate::ui_controls::Fade::new();
+            pane_inspector::pane_corner_actions(
+                id,
+                surface,
+                Some(slot),
+                None,
+                fade,
+                self.modal_is_open(),
+                Padding::ZERO
+                    .top(pane_inspector::TOGGLE_INSET)
+                    .right(self.card_trailing_gap(id) + pane_inspector::CARD_PADDING),
+                pane_inspector::CORNER_TRIGGER_BAND,
+                false,
+                false,
+            )
         } else {
             surface
         };

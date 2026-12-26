@@ -2367,7 +2367,7 @@ impl Gallery {
                 widget::container::Style {
                     border: iced::Border {
                         color: if ringed {
-                            design::accent_color(theme)
+                            design::focus_edge(theme)
                         } else {
                             iced::Color::TRANSPARENT
                         },
@@ -3161,7 +3161,7 @@ impl Runtime {
         let button = crate::interaction::a11y_target(
             widget::button::custom(preview)
                 .name(label.clone())
-                .class(crate::ui_controls::control_style(false, None))
+                .class(crate::ui_controls::media_control_style())
                 .padding(tiles::INSET)
                 .on_press(action(Action::OpenImage(
                     self.target,

@@ -1223,6 +1223,8 @@ class FreshEyesTrials(unittest.TestCase):
             run.prefix = prefix
             run.broken_name = "0.2.21-abc"
             run.broken_previous = "versions/0.2.20"
+            run.broken_tries_log = Path(folder) / "broken-tries.log"
+            run.broken_tries_log.write_text("cagents\ncagentsd\n", encoding="utf-8")
             run.serving_since = 0.0
             run.legs = [{"leg": 2}]
             failures = []
@@ -1232,18 +1234,38 @@ class FreshEyesTrials(unittest.TestCase):
             self.assertEqual(failures, [])
             self.assertEqual(run.legs[-1]["recovered_current"], "versions/0.2.20")
             self.assertEqual(run.legs[-1]["state_failed"], ["0.2.21"])
+            self.assertEqual(run.legs[-1]["broken_tries"], {"cagents": 1, "cagentsd": 1})
 
-            # Missing replacement and refusal are reported as switch failures on leg 2.
+            # Missing replacement, refusal, and exceeding the try cap are reported as switch failures on leg 2.
             (prefix / "current").unlink()
             (prefix / "current").symlink_to("versions/0.2.21-abc")
             (prefix / "previous").symlink_to("versions/0.2.20")
             (prefix / "state.json").write_text(json.dumps({"failed": []}))
+            run.broken_tries_log.write_text("cagents\n" + "cagentsd\n" * 4, encoding="utf-8")
             with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
                 run.wait_for_broken_current_recovery("0.2.21", 3)
             self.assertEqual(
                 failures,
-                [("broken_current_not_replaced", 2), ("previous_not_cleared", 2), ("broken_current_not_refused", 2)],
+                [
+                    ("broken_current_not_replaced", 2),
+                    ("previous_not_cleared", 2),
+                    ("broken_current_not_refused", 2),
+                    ("broken_current_retried_too_many_times", 2),
+                ],
             )
+
+            # Zero invocations of the broken shim also reports a switch failure.
+            failures.clear()
+            (prefix / "current").unlink()
+            (prefix / "current").symlink_to("versions/0.2.20")
+            (prefix / "previous").unlink()
+            (prefix / "state.json").write_text(json.dumps({
+                "failed": [{"tree": "0.2.21-abc", "version": "0.2.21", "reason": "it could not start on this computer"}]
+            }))
+            run.broken_tries_log.write_text("", encoding="utf-8")
+            with patch.object(proof, "comes_true", lambda cond, seconds: cond()):
+                run.wait_for_broken_current_recovery("0.2.21", 3)
+            self.assertEqual(failures, [("broken_current_never_tried", 2)])
 
     def test_double_press_in_trial_records_presses_and_rejects_failures(self):
         run = object.__new__(proof.InstalledProof)
@@ -1329,8 +1351,9 @@ class FreshEyesTrials(unittest.TestCase):
                     patch.object(proof.torture, "close_process_pin"):
                 ended, _, pid = run.broken_current_fallback(leg, "0.2.20", 10, 11)
             self.assertEqual((ended, pid, failures), (1.0, 42, []))
-            self.assertEqual((cur_bin / "cagents").read_bytes(), b"")
-            self.assertEqual((cur_bin / "cagentsd").read_bytes(), b"#!/bin/sh\nexit 126\n")
+            self.assertEqual(run.broken_tries_log, root / "broken-tries.log")
+            self.assertIn(b"exit 126\n", (cur_bin / "cagents").read_bytes())
+            self.assertIn(b"exit 126\n", (cur_bin / "cagentsd").read_bytes())
             self.assertEqual((prev_bin / "cagents").read_bytes(), b"#!/bin/sh\necho intact\n")
             self.assertEqual((prev_bin / "cagentsd").read_bytes(), b"#!/bin/sh\necho intact\n")
             self.assertTrue(run.use_starter)

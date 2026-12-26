@@ -179,6 +179,9 @@ pub(super) struct State {
     /// The account whose details the status bar's accounts popup shows, or
     /// None while it lists every account or is closed.
     popover: Option<AccountId>,
+    /// Whether the "Status bar" pinning choices inside account details are
+    /// expanded.
+    popover_bar_choices: bool,
     pub(super) cache: Option<Cache>,
     logins: Vec<Login>,
     /// A dismissed preparation may still return a newly created pending home.
@@ -526,6 +529,7 @@ impl State {
             now_ms: now_ms(),
             looking_since: now_ms(),
             popover: None,
+            popover_bar_choices: false,
             cache,
             logins: Vec::new(),
             cancelled_code_preparations: BTreeSet::new(),
@@ -656,6 +660,18 @@ impl State {
         self.name(account, true)
     }
 
+    /// What the reader calls `account` under its provider's own heading or
+    /// right beside its provider's icon/name, without repeating the provider.
+    fn short_name(&self, account: &AccountState) -> String {
+        self.name_in_context(account, true, false)
+    }
+
+    /// Like [`Self::short_name`], naming both logins a disputed login's
+    /// records name when `both`.
+    fn short_name_with_dispute(&self, account: &AccountState, both: bool) -> String {
+        self.name_in_context(account, both, false)
+    }
+
     /// What another row's message calls `account`: [`Self::display_name`],
     /// but with the address it is listed as alone where its records name
     /// two logins, which that row's own message explains, and the system
@@ -677,6 +693,15 @@ impl State {
     /// [`Self::display_name`], naming both logins a disputed login's
     /// records name when `both`.
     fn name(&self, account: &AccountState, both: bool) -> String {
+        self.name_in_context(account, both, true)
+    }
+
+    fn name_in_context(
+        &self,
+        account: &AccountState,
+        both: bool,
+        include_provider: bool,
+    ) -> String {
         if let Some(service) = account.account.brokered_service() {
             let service = omp::service_label(service);
             return match account.email(&self.registry) {
@@ -714,16 +739,30 @@ impl State {
             return email;
         }
         if let Some(hint) = linked_hint {
-            return format!("{} · {hint}", account.name());
+            return if include_provider {
+                format!("{} · {hint}", account.name())
+            } else {
+                hint
+            };
         }
         if account.account.is_system() {
-            // Named for its CLI rather than as a "default", which another
-            // account may be.
-            format!("{}'s own login", probe::cli_name(account.account.provider))
+            if include_provider {
+                // Named for its CLI rather than as a "default", which another
+                // account may be.
+                format!("{}'s own login", probe::cli_name(account.account.provider))
+            } else {
+                "Own login".to_owned()
+            }
         } else if let Some(number) = self.unnamed_number(account) {
-            format!("{} account {number}", account.name())
-        } else {
+            if include_provider {
+                format!("{} account {number}", account.name())
+            } else {
+                format!("Account {number}")
+            }
+        } else if include_provider {
             format!("{} account", account.name())
+        } else {
+            "Account".to_owned()
         }
     }
 
@@ -985,23 +1024,6 @@ impl State {
             identity: account.usage().identity.clone()?,
             expected: Box::new(self.registry.find(account.account.registry_key()?)?.clone()),
         })
-    }
-
-    /// Where an account's login lives, under its name in the switcher, when
-    /// that tells it apart: a linked home, or a provider's own account. An
-    /// account cagents manages is what the switcher lists, and the CLI's own
-    /// login is named by its address like any other, as the pane names it,
-    /// so saying where either lives adds nothing.
-    fn account_origin(&self, account: &AccountState) -> Option<Cow<'static, str>> {
-        if account.account.registry_key().is_none() && !account.account.is_brokered() {
-            None
-        } else if account.account.is_linked() {
-            Some("Linked account".into())
-        } else if account.account.is_brokered() {
-            Some("Provider account".into())
-        } else {
-            None
-        }
     }
 
     /// A current, unchanged login to retain when archiving a duplicate.
@@ -2474,6 +2496,8 @@ pub enum Action {
         key: String,
         included: bool,
     },
+    /// Show or hide the status-bar pinning checkboxes inside account details.
+    ToggleBarChoices,
     OpenPane,
     SignIn(AccountId),
     UseReportedLogin {
@@ -2643,6 +2667,7 @@ impl Action {
                 | Self::ResetCancel(_)
                 | Self::ResetRecover(..)
                 | Self::PreviewRow { .. }
+                | Self::ToggleBarChoices
         )
     }
 
@@ -3128,7 +3153,7 @@ fn preview_row_name(row: &str) -> String {
         return format!("{pool} · {period}");
     }
     match key.split_once(':') {
-        _ if key == "session" => "Session".into(),
+        _ if key == "session" => "5-hour".into(),
         _ if key == "weekly_all" => "Weekly".into(),
         Some(("weekly_scoped", scope)) => format!("Weekly · {scope}"),
         _ => account::humanize(key),
@@ -3499,6 +3524,14 @@ fn chip_with_window(
             if let Some(as_of) = as_of.as_ref() {
                 tooltip = tooltip.note(format!("Figures {as_of}"));
             }
+            if account.account.provider == Provider::Claude
+                && snapshot
+                    .windows
+                    .iter()
+                    .any(|w| w.kind == account::WindowKind::Session)
+            {
+                tooltip = tooltip.note("Claude calls the 5-hour limit the session limit.");
+            }
             // The row greys these figures once a check fails; the status bar
             // says the same rather than presenting them as current.
             if let Some(failure) = &account.usage().failure {
@@ -3526,15 +3559,17 @@ fn window_row(
     mode: AccountUsageDisplay,
     now_seconds: i64,
 ) -> TipRow<'static> {
-    let row = TipRow::new(window.label.clone(), usage_figure(window.used, mode).text).detail_maybe(
-        window.resets_at.filter(|at| *at > now_seconds).map(|at| {
-            if at - now_seconds < 86_400 {
-                format!("resets in {}", account::format_remaining(at - now_seconds))
-            } else {
-                format!("resets {}", account::format_local_moment(at, now_seconds))
-            }
-        }),
-    );
+    let row = TipRow::new(
+        account::display_window_label(window).into_owned(),
+        usage_figure(window.used, mode).text,
+    )
+    .detail_maybe(window.resets_at.filter(|at| *at > now_seconds).map(|at| {
+        if at - now_seconds < 86_400 {
+            format!("resets in {}", account::format_remaining(at - now_seconds))
+        } else {
+            format!("resets {}", account::format_local_moment(at, now_seconds))
+        }
+    }));
     if window.used >= 1.0 {
         row.warning()
     } else {
@@ -3549,7 +3584,11 @@ fn window_row_at(
     mode: AccountUsageDisplay,
 ) -> TipRow<'static> {
     if snapshot.window_has_reset(window, now) {
-        TipRow::new(window.label.clone(), "Refilled").detail("since the last check")
+        TipRow::new(
+            account::display_window_label(window).into_owned(),
+            "Refilled",
+        )
+        .detail("since the last check")
     } else {
         window_row(window, mode, unix_seconds(now))
     }
@@ -3628,9 +3667,10 @@ impl StartsNewWork {
     }
 }
 
-/// What a conversation's footer shows of the account it runs on: the
-/// allowance the account has least of, as a ring in place of an avatar, and
-/// every window and limit reset behind it in words.
+/// What a conversation's footer shows of the account it runs on: the leading
+/// weekly allowance of the models it uses, as a ring in place of an avatar,
+/// with any warning shorter limit beside it and every window and limit reset
+/// behind it in words.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct AccountGauge {
     /// The ring's fill, as the usage display setting states the window:
@@ -3808,6 +3848,17 @@ fn account_gauge_for_focus(
     }
     if let Some(failure) = &account.usage().failure {
         notes.push((format!("Last check failed: {failure}"), TipTone::Error));
+    }
+    if account.account.provider == Provider::Claude
+        && snapshot
+            .windows
+            .iter()
+            .any(|w| w.kind == account::WindowKind::Session)
+    {
+        notes.push((
+            "Claude calls the 5-hour limit the session limit.".to_owned(),
+            TipTone::Secondary,
+        ));
     }
     // In the words the status bar and the pickers use.
     let out = || {
@@ -4757,28 +4808,36 @@ fn retry_failed_check<'a>(
 }
 
 fn usage_window_row<'a>(
+    provider: Provider,
     window: &'a UsageWindow,
     now: Millis,
     tone: ChipTone,
-    toggle: Element<'a, Message>,
     mode: AccountUsageDisplay,
 ) -> Element<'a, Message> {
     let figure = usage_figure(window.used, mode);
+    let label = account::display_window_label(window).into_owned();
+    let title: Element<'a, Message> = design::body(label).width(Length::Fill).into();
+    let header: Element<'a, Message> = widget::row::with_children(vec![
+        title,
+        design::caption(figure.text).class(tone.text_class()).into(),
+    ])
+    .spacing(space::S)
+    .align_y(Alignment::Center)
+    .into();
     let mut rows: Vec<Element<'a, Message>> = vec![
-        widget::row::with_children(vec![
-            toggle,
-            design::caption(figure.text).class(tone.text_class()).into(),
-        ])
-        .align_y(Alignment::Center)
-        .into(),
+        header,
         crate::ui_controls::budget_bar(figure.fraction, tone.bar_tone()),
     ];
     if let Some(line) = reset_line(window, now) {
         rows.push(design::caption(line).into());
     }
-    widget::column::with_children(rows)
+    let content: Element<'a, Message> = widget::column::with_children(rows)
         .spacing(space::XS)
-        .into()
+        .into();
+    match account::claude_session_note(provider, window) {
+        Some(note) => crate::interaction::tooltip(content, note),
+        None => content,
+    }
 }
 
 #[cfg(test)]

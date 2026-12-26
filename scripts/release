@@ -116,14 +116,15 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    Add the signed bundle to a file feed, for rehearsing the
                    update before publishing (docs/releasing.md#rehearsing).
   cut --actions [--wait] [--commit SHA]
-                   Choose the newest main commit with passing fw16 tests and
-                   qualified Actions bundles (falling back to fw16's newest
-                   prebuilt bundle), or select SHA on main with passing fw16
-                   tests. Tag it here so GitHub Actions can reuse or qualify
-                   the bundle and sign after the tag is pushed.
+                   Choose the newest main commit with passing GitHub Rust tests
+                   and qualified Actions bundles (falling back to fw16's newest
+                   prebuilt bundle), or select SHA on main with passing GitHub
+                   Rust tests. Tag it here so GitHub Actions can reuse or
+                   qualify the bundle and sign after the tag is pushed.
   publish VERSION --actions [--yes] [--build-host HOST]
-                   Record the tagged commit's passing test verdict from HOST,
-                   then push the tag to start the release workflow. It leaves
+                   Verify the tagged commit's passing GitHub Rust run and
+                   record its test status, then push the tag to start the
+                   release workflow. It leaves
                    the signed release as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
                    as a prerelease, which only those who name the version
@@ -175,6 +176,7 @@ CANARIES=
 REASON=
 # Set while main gives VERSION up instead of going on from its release.
 ABANDON_REASON=
+BUMP_HEAD=
 # The command that goes on after a version bump that did not land.
 AGAIN=
 MACOS_FLAG=false
@@ -792,11 +794,12 @@ cut_notes() {
         --to "$sha" --tags-from-stdin <<< "$tags"
 }
 
-# Whether the tests of each SHA passed, as {"verdicts": {SHA: true, false or null}}.
+# Whether the tests of each SHA passed on GitHub, as {"verdicts": {SHA: true, false or null}}.
 tested_commits() {
-    prebuilt "$MAIN" "$@" | jq -c '{verdicts}'
+    (($# > 0)) || { printf '{"verdicts":{}}\n'; return 0; }
+    CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" test-verdicts "$@"
 }
-
 # The newest bundle main contains whose tests passed and whose version is not
 # released yet, as "SHA BEHIND", where BEHIND counts the main commits after it.
 newest_bundle() {
@@ -814,7 +817,7 @@ newest_bundle() {
     [[ -n $best ]] && printf '%s %s\n' "$best" "$fewest"
 }
 
-# Pick the newest main commit that has both a passing fw16 verdict and a
+# Pick the newest main commit that has both a passing test verdict and a
 # qualified GitHub Actions bundle (preferring commits where both Linux and
 # Apple Silicon are ready) for an unreleased version.
 newest_qualified_actions() {
@@ -947,8 +950,8 @@ tag_commit() {
 
 # Named apart from the cut command, which it would otherwise shadow.
 cut_release() {
-    local status released selected sha behind tip answer bundle protocol key building tags
-    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false
+    local status='' released selected sha behind tip answer bundle protocol key building='' tags
+    local prebuild_status=0 tip_version qualified_rows='' qualified_has_macos='' qualified_selected=false actions_verdicts=''
     local -a qualified_shas=()
     trap cut_cleanup EXIT
     trap 'exit 129' HUP
@@ -963,39 +966,50 @@ cut_release() {
             printf 'release: cannot tell what GitHub Actions has qualified; going on with the bundles on %s.\n' "$BUILD_HOST" >&2
             qualified_rows=
         }
-        while IFS=$'\t' read -r sha _; do
-            [[ $sha =~ ^[0-9a-f]{40}$ ]] || continue
+        local qualified_state
+        while IFS=$'\t' read -r sha qualified_state _; do
+            [[ $sha =~ ^[0-9a-f]{40}$ && ( $qualified_state == true || $qualified_state == false ) ]] || continue
             qualified_shas+=("$sha")
         done <<< "$qualified_rows"
         sha=
-    fi
-    if [[ $ACTIONS == false || -z $COMMIT ]]; then
-        status=$(prebuilt "$tip" "${qualified_shas[@]}") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
+        if ((${#qualified_shas[@]} > 0)); then
+            actions_verdicts=$(tested_commits "${qualified_shas[@]}") || {
+                printf 'release: cannot tell which commits passed their tests on GitHub; going on with the bundles on %s.\n' "$BUILD_HOST" >&2
+                actions_verdicts=
+            }
+        fi
     fi
     released=$(sed -n 's#.*refs/tags/v##p' <<< "$tags" | jq -R . | jq -sc .)
     if [[ -n $COMMIT ]]; then
         sha=$(commit_on_main "$COMMIT") || exit 1
         if [[ $ACTIONS == false ]]; then
+            status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
             jq -e --arg sha "$sha" '.bundles[] | select(.sha == $sha and .passed == true)' <<< "$status" >/dev/null \
                 || fail "$sha has no prebuilt bundle with passing tests on $BUILD_HOST"
             pin_bundle "$sha"
         fi
-    elif [[ $ACTIONS == true && $WAIT == false ]] && selected=$(newest_qualified_actions "$qualified_rows" "$status" "$released"); then
+    elif [[ $ACTIONS == true && $WAIT == false && -n $actions_verdicts ]] \
+        && selected=$(newest_qualified_actions "$qualified_rows" "$actions_verdicts" "$released"); then
         read -r sha behind qualified_has_macos <<< "$selected"
         qualified_selected=true
-    elif selected=$(newest_bundle "$status" "$released"); then
-        read -r sha behind <<< "$selected"
-        pin_bundle "$sha"
     else
-        sha=
+        status=$(prebuilt "$tip") || fail "cannot read the prebuilt bundles on $BUILD_HOST"
+        if selected=$(newest_bundle "$status" "$released"); then
+            read -r sha behind <<< "$selected"
+            pin_bundle "$sha"
+        else
+            sha=
+        fi
     fi
     print_unqualified "$qualified_rows" "$sha"
     if [[ $WAIT == false && -z $COMMIT && -n $sha && $behind -gt 0 ]]; then
         printf 'The newest bundle with passing tests, %s, is %s commit(s) behind main (%s):\n' \
             "${sha:0:12}" "$behind" "${tip:0:12}"
         repository_git log --oneline --first-parent "$sha..$MAIN" | sed 's/^/  /'
-        building=$(jq -r '.building | select(. != null) | "\(.sha) for \((now - .started_at) / 60 | floor) min"' \
-            <<< "$status")
+        if [[ -n $status ]]; then
+            building=$(jq -r '.building | select(. != null) | "\(.sha) for \((now - .started_at) / 60 | floor) min"' \
+                <<< "$status")
+        fi
         [[ -z $building ]] || printf 'Prebuilding %s now.\n' "$building"
         if [[ -t 0 ]]; then
             read -r -p 'Release it, or wait for a prebuild of the tip? [r/w] ' answer
@@ -1066,7 +1080,7 @@ cut_release() {
     require_update_sources "$sha"
     if [[ $ACTIONS == true ]]; then
         # Actions qualifies its own bundle for the exact tested commit.
-        [[ -z $COMMIT ]] || require_fw16_verdict "$sha" >/dev/null
+        [[ $qualified_selected == true ]] || require_fw16_verdict "$sha" >/dev/null
         unpin_bundle
         tag_commit "$sha"
         printf '\nTagged %s at %s for GitHub Actions to qualify and sign. Its notes will be:\n\n' "$TAG" "$sha"
@@ -1154,8 +1168,8 @@ cut_release() {
 # offer` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
-# which also updates its open pull request. The bump is mechanical, so
-# regenerating it is always right.
+# which also updates its open pull request, and sets BUMP_HEAD to the commit
+# pushed. The bump is mechanical, so regenerating it is always right.
 bump_branch() {
     local next=$1 branch=$2 worktree=$3
     if [[ -d $worktree ]]; then
@@ -1181,6 +1195,20 @@ bump_branch() {
     repository_git -C "$worktree" commit --quiet -am "$BUMP_TITLE" \
         || fail "cannot commit the version bump in $worktree"
     repository_git -C "$worktree" push --quiet --force -u origin "$branch" || fail "cannot push $branch"
+    BUMP_HEAD=$(repository_git -C "$worktree" rev-parse HEAD) || exit 1
+}
+
+# Lands pull request NUMBER, at BUMP_HEAD if this run pushed it: status 4 of
+# land-pr then says that GitHub still shows the head from before that push, or
+# that somebody pushed another, which stays so and is not landed.
+land_bump() {
+    local status tries
+    for ((tries = 1; ; tries++)); do
+        status=0
+        "$ROOT_DIR/scripts/land-pr" "$1" -R "$GITHUB_REPOSITORY" ${BUMP_HEAD:+--expect-head "$BUMP_HEAD"} || status=$?
+        [[ $status == 4 && -n $BUMP_HEAD ]] && ((tries < 4)) || return "$status"
+        sleep "$SHIP_POLL_SECONDS"
+    done
 }
 
 start_next_version() {
@@ -1230,13 +1258,13 @@ start_next_version() {
             printf 'Opened #%s to start %s; landing it.\n' "$number" "$next"
         fi
     fi
-    "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
+    land_bump "$number" || status=$?
     if ((status == 3)); then
         # land-pr's status for a conflict with main.
         printf '#%s conflicts with main; making the bump again on main.\n' "$number"
         bump_branch "$next" "$branch" "$worktree"
         status=0
-        "$ROOT_DIR/scripts/land-pr" "$number" -R "$GITHUB_REPOSITORY" || status=$?
+        land_bump "$number" || status=$?
     fi
     ((status == 0)) \
         || fail "#$number, which starts $next, did not land; run $again again once it can"
@@ -1563,26 +1591,23 @@ HOST
 }
 
 require_fw16_verdict() {
-    local sha=$1 verdict
-    verdict=$(on_host "$sha" <<'HOST'
-set -euo pipefail
-cd ~/"$1"
-scripts/main-build-sentinel --repository "$PWD" --require-tests "$2" </dev/null >/dev/null
-cat "$HOME/.local/state/cagents-main-sentinel/verdicts/$2.json"
-HOST
-    ) || fail "no passing fw16 sentinel verdict for $sha; see the sentinel logs on $BUILD_HOST"
-    jq -es --arg sha "$sha" 'length == 1 and (.[0] | .sha == $sha and .passed == true and (.outside_code | not))' \
-        <<< "$verdict" >/dev/null || fail "no passing fw16 sentinel verdict for $sha; see the sentinel logs on $BUILD_HOST"
-    printf '%s\n' "$verdict"
+    local sha=$1 status=0
+    CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
+        "$ROOT_DIR/scripts/release-actions" require-tests "$sha" || status=$?
+    case $status in
+        0) printf '{"sha":"%s","passed":true}\n' "$sha" ;;
+        3) fail "no passing GitHub Rust verdict for $sha; wait for https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml" ;;
+        *) fail "cannot verify the GitHub Rust test verdict for $sha" ;;
+    esac
 }
 
-# The hosted signing workflow checks the status reported from fw16's verdict.
+# The hosted signing workflow checks the GitHub Rust run; recording the status
+# keeps compatibility with tags cut before admission read Rust runs directly.
 record_fw16_tests() {
-    local sha=$1 verdict
-    verdict=$(require_fw16_verdict "$sha") || exit 1
+    local sha=$1
     CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-        "$ROOT_DIR/scripts/release-actions" record-tests "$sha" <<< "$verdict" \
-        || fail "the fw16 test status for $TAG could not be recorded"
+        "$ROOT_DIR/scripts/release-actions" record-tests "$sha" \
+        || fail "the GitHub test status for $TAG could not be recorded"
 }
 
 # A pushed tag cannot be moved or deleted, so ask first what the workflow's
@@ -1640,24 +1665,20 @@ publish_in_actions() {
             reason=$(draft_not_ready)
             fail "$TAG is pushed and has no draft yet: ${reason:-its workflow run succeeded but left none}"
         fi
-        ((status == 3)) || fail "cannot verify the fw16 test status for $TAG on origin"
+        ((status == 3)) || fail "cannot verify the GitHub test status for $TAG on origin"
+        fail "$TAG is pushed and $sha has no passing GitHub Rust run yet; wait for https://github.com/$GITHUB_REPOSITORY/actions/workflows/rust.yml and rerun the failed Release workflow"
     else
         CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
             "$ROOT_DIR/scripts/release-actions" require-checked-files "$sha" \
             || fail "$TAG would use up its version if its files then failed; nothing is pushed"
     fi
     require_admission "$sha"
-    if [[ -z $pushed && $YES == false ]]; then
+    if [[ $YES == false ]]; then
         printf 'Pushing %s starts the workflow for its signed release draft. The tag cannot be moved.\n' "$TAG"
         read -r -p "Type $VERSION to push it: " answer
         [[ $answer == "$VERSION" ]] || fail 'not pushed'
     fi
     record_fw16_tests "$sha"
-    if [[ -n $pushed ]]; then
-        printf 'Recorded the passing fw16 verdict for %s. Rerun the failed Release workflow:\n' "$TAG"
-        printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
-        return 1
-    fi
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
     printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
