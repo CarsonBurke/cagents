@@ -749,6 +749,20 @@ class TestLib(unittest.TestCase):
         del env["CAGENTS_BUILD_REMOTE"]
         return env
 
+    def test_only_host_tests_that_may_start_the_daemon_have_it_built(self):
+        for lane, prefix, env, skipped in (
+                ("host", "module::", {}, True),
+                ("host", "host::provider_update_contract::", {}, False),
+                ("host", "module::", {"CAGENTS_TEST_HELPER": "1"}, False),
+                ("chat-host", "module::", {}, False)):
+            with self.subTest(lane=lane, prefix=prefix, env=env):
+                # The fixture's harness has only `module::` tests, so the
+                # other selection runs an exact one with it.
+                names = [] if prefix == "module::" else ["module::one"]
+                result = self.invoke(lane, *names, "--prefix", prefix, env={**self.env, **env})
+                self.assertEqual("without the matched cagentsd" in result.stderr, skipped, result.stderr)
+                self.assertIn("test-lib: running", result.stderr)
+
     def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
         env = self.on_a_build_host()
         # Without a check, the test command leases its own slot.
