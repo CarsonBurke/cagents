@@ -516,14 +516,22 @@ pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_
 fn composer_text_reach_stops_inside_its_border() {
     let padding = composer_editor_padding();
     let reach = (COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH);
-    // The editor itself is borderless: the border is the composer's.
-    let own_border = composer_editor_style(
-        &cosmic::Theme::dark(),
-        iced::widget::text_editor::Status::Active,
-    )
-    .border
-    .width;
-    for scale in [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0] {
+    // The editor itself is borderless, as the border is the composer's, but
+    // for its focus ring in a high-contrast theme.
+    let own_borders = [cosmic::Theme::dark(), cosmic::Theme::dark_hc()].map(|theme| {
+        composer_editor_style(
+            &theme,
+            iced::widget::text_editor::Status::Focused { is_hovered: false },
+        )
+        .border
+        .width
+    });
+    assert_eq!(own_borders, [0.0, design::BORDER_WIDTH]);
+    let scales = [0.8, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
+    for (scale, own_border) in scales
+        .into_iter()
+        .flat_map(|scale| own_borders.map(|border| (scale, border)))
+    {
         for top in [0.0, 573.73, 580.4, 580.5, 611.15, 777.95] {
             let bounds = iced::Rectangle {
                 x: 326.3,
@@ -534,7 +542,7 @@ fn composer_text_reach_stops_inside_its_border() {
             let (drawn, depth) = crate::ui_controls::field::padding_fade_geometry(
                 bounds, padding, reach, own_border, reach, None, scale,
             );
-            let context = format!("scale {scale}, top {top}: {drawn:?}");
+            let context = format!("border {own_border}, scale {scale}, top {top}: {drawn:?}");
             let border_top = ((bounds.y + design::BORDER_WIDTH) * scale).ceil();
             let border_bottom = ((bounds.y + bounds.height - design::BORDER_WIDTH) * scale).floor();
             let drawn_top = (drawn.y * scale).round();
@@ -545,6 +553,37 @@ fn composer_text_reach_stops_inside_its_border() {
             assert!(drawn_top - border_top <= 1.0, "{context}");
             assert!(border_bottom - drawn_bottom <= 1.0, "{context}");
             assert!(depth.0 > 0.0 && depth.1 > 0.0, "{context}");
+        }
+    }
+}
+
+/// The caret alone marks the composer's focus, except in a high-contrast
+/// theme, which rings the draft in full ink while it has the keyboard and
+/// only then (#11494).
+#[test]
+fn only_high_contrast_rings_the_focused_composer() {
+    use iced::widget::text_editor::Status;
+    let focused = [
+        Status::Focused { is_hovered: false },
+        Status::Focused { is_hovered: true },
+    ];
+    let resting = [Status::Active, Status::Hovered];
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        for status in focused.into_iter().chain(resting) {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border, iced::Border::default(), "{status:?}");
+        }
+    }
+    for theme in [cosmic::Theme::dark_hc(), cosmic::Theme::light_hc()] {
+        for status in focused {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border.width, design::BORDER_WIDTH, "{status:?}");
+            assert_eq!(border.color, design::field_edge_focused(&theme));
+            assert_ne!(border.color, design::hairline(&theme));
+        }
+        for status in resting {
+            let border = composer_editor_style(&theme, status).border;
+            assert_eq!(border, iced::Border::default(), "{status:?}");
         }
     }
 }

@@ -4330,7 +4330,8 @@ impl Runtime {
             )
             .id(card_control_id(target.card, "chat-composer-surface"))
             // One quiet hairline whether or not the draft has focus: the
-            // caret says where typing goes.
+            // caret says where typing goes, and the editor's own ring in a
+            // high-contrast theme.
             .class(design::surface(
                 Some(composer_fill),
                 [design::RADIUS_M; 4],
