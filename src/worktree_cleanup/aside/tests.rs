@@ -749,11 +749,7 @@ fn what_a_running_git_still_works_on_is_not_ended() {
     let aside = fixture.interrupted(|removal| {
         removal.set_aside().unwrap();
         let command = CommandSpec::new("/bin/sh").args(["-c", "read line"]);
-        let mut command = removal
-            .share()
-            .shared_with(command)
-            .unwrap()
-            .to_command();
+        let mut command = removal.share().shared_with(command).unwrap().to_command();
         git = Some(command.stdin(std::process::Stdio::piped()).spawn().unwrap());
     });
     recover(&fixture.common);
