@@ -2845,6 +2845,13 @@ impl Application for Cagents {
             Some(catch_up) => Task::batch([task, catch_up]),
             None => task,
         };
+        let task = match (self.dispatching == 0)
+            .then(|| self.read_device_statuses_shown())
+            .flatten()
+        {
+            Some(read) => Task::batch([task, read]),
+            None => task,
+        };
         let task = match self.commit_box_due() {
             Some(focus) => Task::batch([task, focus]),
             None => task,

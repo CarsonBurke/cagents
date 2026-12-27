@@ -1122,26 +1122,31 @@ impl Cagents {
         self.start_git_reads()
     }
 
-    /// The checkouts whose rows are drawn: in the sidebar, and every one
-    /// while a Worktrees pane is on screen.
-    fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {
-        let pane = self.work_ui.shows_worktrees()
+    /// Whether a Worktrees pane, which draws every checkout, is on screen.
+    pub(super) fn shows_worktrees_pane(&self) -> bool {
+        self.work_ui.shows_worktrees()
             && self.durable.cards.iter().any(|card| {
                 card.kind == CardKind::Work
                     && card.existence.is_open()
                     && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            });
+            })
+    }
+
+    /// The checkouts whose rows are drawn: in the sidebar, and every one
+    /// while a Worktrees pane is on screen.
+    fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {
+        let pane = self.shows_worktrees_pane();
+        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
         self.sidebar_model
             .projects
             .iter()
             .flat_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .filter(move |worktree| {
-                        pane || self.sidebar_state.draws_worktree_row(project, worktree)
-                    })
-                    .map(move |worktree| (project.id, worktree.id))
+                let drawn = if pane {
+                    project.worktrees.iter().collect()
+                } else {
+                    self.sidebar_state.drawn_worktrees(project, compact)
+                };
+                drawn.into_iter().map(|worktree| (project.id, worktree.id))
             })
             .collect()
     }

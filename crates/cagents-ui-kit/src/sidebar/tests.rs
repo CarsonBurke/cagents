@@ -24707,3 +24707,64 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
         );
     }
 }
+
+/// What is read for the drawn checkouts must cover every row the list shows.
+#[test]
+fn the_drawn_checkouts_are_those_the_list_shows() {
+    use crate::settings::SidebarWorktrees;
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    entity.worktrees.push(worktree(4, "another", false));
+    let id = entity.id;
+    let ids = entity
+        .worktrees
+        .iter()
+        .map(|worktree| worktree.id)
+        .collect::<Vec<_>>();
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+    let entity = &model.projects[0];
+    let mut counts = HashSet::new();
+    for display in SidebarWorktrees::ALL {
+        for filter in [SidebarFilter::All, SidebarFilter::Attention] {
+            for query in ["", "fix", "cagents", "nothing like it"] {
+                for (open, group) in [(true, false), (true, true), (false, true)] {
+                    for selected in [None, Some(ids[0]), Some(ids[2])] {
+                        let mut state = SidebarState::default();
+                        state.nav.sidebar_worktrees = display;
+                        state.nav.filter = filter;
+                        state.nav.query = query.into();
+                        if !open {
+                            state.nav.collapsed_projects.insert(id);
+                        }
+                        if group {
+                            state.nav.expanded_worktree_groups.insert(id);
+                        }
+                        state.nav.selection =
+                            selected.map(|worktree_id| SidebarSelection::Worktree {
+                                project_id: id,
+                                worktree_id,
+                            });
+                        let drawn = state
+                            .drawn_worktrees(entity, false)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<HashSet<_>>();
+                        let shown = visible_selection_rows(&model, &state, false)
+                            .into_iter()
+                            .filter_map(|row| match row {
+                                SelectionRow::Worktree(_, worktree) => Some(worktree),
+                                _ => None,
+                            })
+                            .collect::<HashSet<_>>();
+                        assert_eq!(
+                            drawn, shown,
+                            "{display:?} {filter:?} {query:?} {open} {group} {selected:?}"
+                        );
+                        counts.insert(drawn.len());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(counts, HashSet::from([0, 1, 2, 3]), "each case arises");
+}

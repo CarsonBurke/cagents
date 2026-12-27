@@ -3921,10 +3921,56 @@ impl NavigationListState {
         }
     }
 
-    /// Whether the list draws `worktree`'s row, scrolled into view or not:
-    /// its project is expanded and the project's checkout display shows it.
-    fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        self.project_expanded(project.id) && self.shows_worktree(project, worktree)
+    /// The checkouts whose rows the list draws, scrolled into view or not,
+    /// found without asking of each one where a folded group draws two of a
+    /// thousand. The compact rail counts the rows it leaves out for having no
+    /// news.
+    fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        // The Attention list names panes instead.
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+        {
+            return Vec::new();
+        }
+        let selected = self.selected_worktree(project);
+        let query = project_filter_query(self, compact);
+        if !query.is_empty() {
+            // What a search finds shows even in a folded project.
+            let whole = project.matches(&query);
+            return project
+                .worktrees
+                .iter()
+                .filter(|worktree| {
+                    whole || selected == Some(worktree.id) || worktree.matches(&query)
+                })
+                .collect();
+        }
+        if !self.project_expanded(project.id) {
+            return Vec::new();
+        }
+        if self.worktree_display(project.id) == SidebarWorktrees::Expanded
+            || self.worktree_group_expanded(project)
+        {
+            return project.worktrees.iter().collect();
+        }
+        let primary = project
+            .worktrees
+            .iter()
+            .position(|worktree| project.is_primary_worktree(&worktree.path));
+        let selected = selected
+            .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
+            .filter(|selected| primary != Some(*selected));
+        [primary, selected]
+            .into_iter()
+            .flatten()
+            .map(|row| &project.worktrees[row])
+            .collect()
     }
 
     /// The checkout row marked as the one in use, if any.
