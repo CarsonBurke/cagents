@@ -16,6 +16,24 @@ impl Codex {
         }
     }
 
+    /// Notes from the answer that opened this subagent's thread whether a turn
+    /// was under way there that this connection wasn't told the start of: the
+    /// warnings Codex opens a thread with came before it. The start of any
+    /// other is still to be read, after those warnings.
+    pub(super) fn joined_turn_under_way(&mut self, result: &Value) {
+        let turns = result["initialTurnsPage"]["data"]
+            .as_array()
+            .or_else(|| result["thread"]["turns"].as_array());
+        if turns.into_iter().flatten().any(|turn| {
+            turn["status"] == "inProgress"
+                && turn["id"]
+                    .as_str()
+                    .is_some_and(|id| !self.live_turns.contains(id))
+        }) {
+            self.opening_warnings = false;
+        }
+    }
+
     pub(super) fn adopted_parent_turn(&self) -> bool {
         !self.is_child && matches!(self.turn_boundary, NamedTurnBoundary::Adopted { .. })
     }
@@ -386,6 +404,7 @@ impl Codex {
             child.cwd = self.cwd.clone();
             child.expected_home = self.expected_home.clone();
             child.is_child = true;
+            child.opening_warnings = true;
             child.parent_child = parent;
             // One the server has loaded isn't compared to what it is given.
             let not_loaded = match origin {
