@@ -15,8 +15,8 @@ use super::{
 use crate::{
     agent_execution::Lineage,
     candidates::{
-        Author, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination, FeedbackReceipt,
-        StewardMode, TimelinePage,
+        Author, CommentOutcome, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
+        FeedbackReceipt, StewardMode, TimelinePage,
     },
     model::TerminalId,
     work::{self, Checks, Column, Item, Size},
@@ -893,6 +893,39 @@ fn a_row_says_what_holds_its_work_up_before_what_it_is_about() {
     set(&mut item, |pull_request| pull_request.mergeable = None);
     let lapsed = name(&item);
     assert!(!lapsed.contains("merge conflicts"), "{lapsed}");
+}
+
+/// A comment is said on its row before anything else until it has arrived,
+/// for its text may be lost, and what holds the work up is still said.
+#[test]
+fn a_row_says_first_that_a_comment_has_not_arrived() {
+    let mut item = branch("atlas", "feat/labels", "wip", 2);
+    let mut conflicting = pull_request(48, "Keep labels upright");
+    conflicting.mergeable = Some(false);
+    conflicting.read = Some(work::Read {
+        at_unix_ms: NOW,
+        reader: 1,
+        checks_at_unix_ms: NOW,
+    });
+    let address = conflicting.url.clone();
+    item.pull_request = Some(conflicting);
+    let mut state = viewing(board(&["atlas"], vec![item]), Vec::new());
+    let comment = state.send_comment(address, "Split this".to_owned());
+    let name = row_name(&state);
+    assert!(
+        name.contains("#48, Sending your comment…, Has merge conflicts, "),
+        "{name}"
+    );
+    let lost = CommentOutcome::NotSent("no agent has it".to_owned());
+    assert!(state.comment_answered(comment, Err(lost)).is_some());
+    let name = row_name(&state);
+    assert!(
+        name.contains("#48, Your comment wasn’t sent: no agent has it, Has merge conflicts, "),
+        "{name}"
+    );
+    state.comment_answered(comment, Ok(()));
+    let name = row_name(&state);
+    assert!(name.contains("#48, Has merge conflicts, "), "{name}");
 }
 
 /// A chat nobody asked to stop, as the daemon says it.

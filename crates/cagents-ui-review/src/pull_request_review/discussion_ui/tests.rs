@@ -3582,7 +3582,9 @@ fn what_was_written_as_another_account_waits_for_it() {
             "You wrote this as {wrote}. Switch back to that account to send it, or cut the text and paste it back to send it as another."
         );
         for shown in [
-            state.comment_box(widget::Id::unique()).unwrap(),
+            state
+                .comment_box(widget::Id::unique(), Answering::default())
+                .unwrap(),
             state.review_popup_for_test(),
         ] {
             let texts = crate::pull_request_review::tests::element_texts(shown);
@@ -3722,7 +3724,7 @@ fn press_in_box(state: &State, name: &str) -> Option<Action> {
     let pressed = crate::pull_request_review::tests::press_named(
         || {
             state
-                .comment_box(widget::Id::unique())
+                .comment_box(widget::Id::unique(), Answering::default())
                 .expect("a pull request is open")
         },
         name,
@@ -3842,7 +3844,12 @@ fn sent_from<'a>(
 fn ctrl_enter_in_the_comment_box_asks_an_agent() {
     let (state, _) = commented("Rename this");
     let id = widget::Id::unique();
-    let asked = sent_from(state.comment_box(id.clone()).expect("it is open"), &id);
+    let asked = sent_from(
+        state
+            .comment_box(id.clone(), Answering::default())
+            .expect("it is open"),
+        &id,
+    );
     assert!(
         matches!(
             asked.as_slice(),
@@ -3971,7 +3978,9 @@ fn a_comment_that_was_not_posted_stays_in_the_box() {
     assert_eq!(state.discussion.comment.text(), "Reads well.");
     assert!(state.notice.is_none());
     let texts = crate::pull_request_review::tests::element_texts(
-        state.comment_box(widget::Id::unique()).unwrap(),
+        state
+            .comment_box(widget::Id::unique(), Answering::default())
+            .unwrap(),
     );
     assert!(
         texts.contains(&"Not posted. The conversation is locked.".to_owned()),
@@ -4206,7 +4215,7 @@ fn posting_a_comment_is_blocked_while_asking_an_agent() {
     let post_node = |state: &State| {
         accessible_nodes(
             state
-                .comment_box(widget::Id::unique())
+                .comment_box(widget::Id::unique(), Answering::default())
                 .expect("a pull request is open")
                 .map(|_| Action::Preview),
         )
@@ -4219,7 +4228,13 @@ fn posting_a_comment_is_blocked_while_asking_an_agent() {
     assert_eq!(post.description(), Some("Wait for the agent chat to open"));
     let id = widget::Id::unique();
     assert!(
-        sent_from(state.comment_box(id.clone()).expect("it is open"), &id).is_empty(),
+        sent_from(
+            state
+                .comment_box(id.clone(), Answering::default())
+                .expect("it is open"),
+            &id
+        )
+        .is_empty(),
         "Ctrl+Enter does nothing while opening a chat"
     );
 
@@ -5748,4 +5763,28 @@ async fn clearing_a_parked_summary_while_loading_is_not_clobbered_by_cache_and_p
     assert!(!state.waits_for_draft());
     assert!(state.restart_blocker().is_none());
     assert!(store.load(&key).unwrap().unwrap().drafts.is_none());
+}
+
+/// What is typed before the pull request loaded is the signed-in account's,
+/// unless it goes on from a text kept from another: then all of it is that
+/// one's.
+#[test]
+fn early_text_belongs_to_whoever_wrote_what_it_goes_on_from() {
+    for (kept, whose, text) in [
+        (None, "next", " Tests too"),
+        (Some("Reads well."), "first", "Reads well. Tests too"),
+    ] {
+        let mut state = ready_unselected();
+        if let Some(kept) = kept {
+            sign_in(&mut state, "first");
+            write_comment(&mut state, kept);
+        }
+        state.load = LoadState::Loading;
+        write_comment(&mut state, " Tests too");
+        state.load = LoadState::Ready;
+        sign_in(&mut state, "next");
+        state.keep_early_text();
+        assert_eq!(state.discussion.comment.text().trim_end(), text);
+        assert_eq!(state.discussion.comment_by.as_deref(), Some(whose));
+    }
 }
