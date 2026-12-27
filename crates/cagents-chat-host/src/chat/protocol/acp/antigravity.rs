@@ -356,73 +356,125 @@ pub(super) fn bypass_settings(
     previous: Option<Arc<SettingsDocument>>,
 ) -> Option<PermissionSettings> {
     let root = settings_root(launch)?;
-    let account = read_settings(&root.join(SETTINGS_FILE)).map(Option::unwrap_or_default);
-    let document = match (previous, account) {
-        (Some(previous), Ok(account)) => {
-            Arc::new(tightened(Arc::unwrap_or_clone(previous), &account))
+    let account = read_settings(&root.join(SETTINGS_FILE))
+        .map(Option::unwrap_or_default)
+        .inspect_err(|error| {
+            tracing::warn!(
+                %error,
+                resumed = previous.is_some(),
+                "cannot read the account's settings for an Antigravity conversation that bypasses permissions; what they restrict since is not added to the ones it had"
+            );
+        })
+        .ok();
+    let document = match previous {
+        Some(previous) => {
+            let account = account.unwrap_or_else(|| previous.as_ref().clone());
+            tightened(Arc::unwrap_or_clone(previous), &account)
         }
-        (Some(previous), Err(_)) => previous,
-        (None, account) => Arc::new(account.ok()?),
+        None => account?,
     };
     Some(PermissionSettings {
         delegation_restrictions: crate::agent::antigravity::restrictions(
             arguments, &document, false,
         ),
-        document,
+        document: Arc::new(document),
         root,
         directory: None,
     })
 }
 
-/// `kept` with whatever `account` restricts beyond it: its sandbox, its `ask`
-/// and `deny` rules, and what it doesn't allow. Antigravity 1.6.4 reads its
-/// settings once, as it starts, so a rule added since would have counted from
-/// the next process on. Nothing the account allows since is taken.
+/// `kept` with whatever `account` restricts beyond it. Antigravity 1.6.4 reads
+/// its settings once, as it starts, so a rule added since would have counted
+/// from the next process on. Nothing the account allows since is taken.
+///
+/// Antigravity ignores a whole setting when any part of it has the wrong type,
+/// so the rules this leaves are all text: one that isn't, on either side,
+/// would take the others with it.
 fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> SettingsDocument {
     const SANDBOX: &str = "enableTerminalSandbox";
-    const OUTSIDE: &str = "allowNonWorkspaceAccess";
-    fn rules<'a>(settings: &'a SettingsDocument, kind: &str) -> &'a [Value] {
-        settings
-            .get("permissions")
-            .and_then(|rules| rules.get(kind))
-            .and_then(Value::as_array)
-            .map_or(&[], Vec::as_slice)
-    }
+    const PERMISSION: &str = "toolPermission";
     let is_on = |settings: &SettingsDocument, key: &str| {
         settings.get(key).and_then(Value::as_bool) == Some(true)
     };
     if is_on(account, SANDBOX) {
         kept.insert(SANDBOX.into(), true.into());
     }
-    if is_on(&kept, OUTSIDE) && !is_on(account, OUTSIDE) {
-        kept.insert(OUTSIDE.into(), false.into());
-    }
-    let mut changed = Vec::new();
-    for kind in ["ask", "deny"] {
-        let had = rules(&kept, kind);
-        let added: Vec<_> = rules(account, kind)
-            .iter()
-            .filter(|rule| !had.contains(rule))
-            .collect();
-        if !added.is_empty() {
-            changed.push((kind, had.iter().chain(added).cloned().collect::<Vec<_>>()));
+    for grant in ["allowNonWorkspaceAccess", "useG1Credits"] {
+        if is_on(&kept, grant) && !is_on(account, grant) {
+            kept.insert(grant.into(), false.into());
         }
     }
-    let (allowed, allows) = (rules(&kept, "allow"), rules(account, "allow"));
-    if allowed.iter().any(|rule| !allows.contains(rule)) {
-        let still = allowed.iter().filter(|rule| allows.contains(rule));
-        changed.push(("allow", still.cloned().collect()));
+    if ToolPermission::from_settings(account) == Some(ToolPermission::Strict) {
+        kept.insert(PERMISSION.into(), "strict".into());
     }
-    if !changed.is_empty() {
-        let permissions = kept.entry("permissions").or_insert(Value::Null);
-        if !permissions.is_object() {
-            *permissions = Value::Object(SettingsDocument::new());
+
+    let (had, has) = (Rules::of(&kept), Rules::of(account));
+    let mut permissions = match kept.remove("permissions") {
+        Some(Value::Object(permissions)) => permissions,
+        _ => SettingsDocument::new(),
+    };
+    let both = |had: Vec<String>, has: Vec<String>| {
+        let mut rules = had;
+        for rule in has {
+            if !rules.contains(&rule) {
+                rules.push(rule);
+            }
         }
-        for (kind, rules) in changed {
-            permissions[kind] = rules.into();
+        rules
+    };
+    let mut allow = had.allow;
+    allow.retain(|rule| has.allow.contains(rule));
+    for (kind, rules) in [
+        ("allow", allow),
+        ("ask", both(had.ask, has.ask)),
+        ("deny", both(had.deny, has.deny)),
+    ] {
+        if rules.is_empty() {
+            permissions.remove(kind);
+        } else {
+            permissions.insert(kind.into(), rules.into());
         }
+    }
+    if !permissions.is_empty() {
+        kept.insert("permissions".into(), permissions.into());
     }
     kept
+}
+
+/// The permission rules of a settings document, as far as they are text.
+#[derive(Default)]
+struct Rules {
+    /// None where any rule isn't text: Antigravity then allows none of them.
+    allow: Vec<String>,
+    ask: Vec<String>,
+    deny: Vec<String>,
+}
+
+impl Rules {
+    fn of(settings: &SettingsDocument) -> Self {
+        let Some(permissions) = settings.get("permissions") else {
+            return Self::default();
+        };
+        let mut readable = true;
+        let mut read = |kind: &str| match permissions.get(kind) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(rules)) => {
+                readable &= rules.iter().all(Value::is_string);
+                let text = rules.iter().filter_map(Value::as_str);
+                text.map(str::to_owned).collect()
+            }
+            Some(_) => {
+                readable = false;
+                Vec::new()
+            }
+        };
+        let (allow, ask, deny) = (read("allow"), read("ask"), read("deny"));
+        Self {
+            allow: if readable { allow } else { Vec::new() },
+            ask,
+            deny,
+        }
+    }
 }
 
 /// The directory `launch`'s process has its account's settings in.
@@ -569,6 +621,32 @@ mod tests {
                 "permissions": {"allow": ["read_file(/b)"], "ask": ["command(c)"],
                     "deny": ["command(a)", "command(b)"]},
             })
+        );
+        // Antigravity ignores every rule beside one that isn't text, so none
+        // is taken from the account, nor kept from the launch.
+        let old = json!({"permissions": {"deny": ["command(a)"]}});
+        let mixed = json!({"permissions": {
+            "allow": ["command(*)"],
+            "ask": 7,
+            "deny": ["command(b)", {"tool": "command"}, 7],
+        }});
+        let clean = json!({"permissions": {"deny": ["command(a)", "command(b)"]}});
+        assert_eq!(tightened(old.clone(), mixed.clone()), clean);
+        assert_eq!(
+            tightened(mixed.clone(), old),
+            json!({"permissions": {"deny": ["command(b)", "command(a)"]}})
+        );
+        // Its account can't be read, so it is compared with itself.
+        assert_eq!(
+            tightened(mixed.clone(), mixed),
+            json!({"permissions": {"deny": ["command(b)"]}})
+        );
+        assert_eq!(
+            tightened(
+                json!({"toolPermission": "always-proceed", "useG1Credits": true}),
+                json!({"toolPermission": "strict"})
+            ),
+            json!({"toolPermission": "strict", "useG1Credits": false})
         );
         // One that had no restrictions, or none that Antigravity can read.
         let strict =

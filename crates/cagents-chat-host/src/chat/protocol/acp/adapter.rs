@@ -716,12 +716,12 @@ impl Adapter for Acp {
 
     fn can_reopen_after_idle_retirement(&self) -> bool {
         // One that bypasses permissions is opened again in the mode that goes
-        // with the switch. While it plans, say, that would let it carry on.
+        // with the switch, so it has to have said that it is in that one.
         let keeps_mode = !self.bypass
             || self
                 .config
                 .current_mode()
-                .is_none_or(|mode| mode == crate::agent::antigravity::BYPASS_SESSION_MODE);
+                .is_some_and(|mode| mode == crate::agent::antigravity::BYPASS_SESSION_MODE);
         self.load_session && keeps_mode && self.stopped_policy().is_some()
     }
 

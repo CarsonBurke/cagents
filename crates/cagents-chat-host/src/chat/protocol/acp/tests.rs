@@ -11575,9 +11575,9 @@ fn a_job_set_in_the_running_process_is_pending() {
 }
 
 /// One that bypasses permissions is reopened in the mode that goes with the
-/// switch, so it isn't put away in another, as `/plan` leaves it.
+/// switch, so it isn't put away while it says it is in another.
 #[test]
-fn a_conversation_that_plans_despite_the_bypass_is_not_put_away() {
+fn a_bypassed_conversation_in_another_mode_is_not_put_away() {
     let home = tempfile::tempdir().unwrap();
     let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
     acp.antigravity_startup_policy = Some(acp.permission_policy(BYPASS.into()));
