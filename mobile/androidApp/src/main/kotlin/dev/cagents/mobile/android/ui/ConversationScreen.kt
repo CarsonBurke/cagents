@@ -681,8 +681,8 @@ internal fun answering(vm: MainViewModel, conversation: Conversation, directory:
 
 /**
  * Messages the agent hasn't read: those it already has, and those waiting
- * for the turn to end. Where the provider can, a waiting one can be taken
- * back, and all of them handed to the turn now.
+ * for the turn to end, or for the person if none runs. Where the provider
+ * can, a waiting one can be taken back, and all the waiting ones sent now.
  */
 @Composable
 private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
