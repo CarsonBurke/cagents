@@ -127,7 +127,7 @@ fn started_agent_icon(child: &Child) -> Icon {
 }
 
 /// How an agent stands, at the end of its row, as a sidebar row ends. One
-/// that finished well has no mark: it is listed with the finished ones.
+/// that finished well asks nothing and has no mark, as a chat at rest.
 fn state_mark<'a>(state: Icon) -> Option<Element<'a, Message>> {
     (state != Icon::Check).then(|| {
         widget::container(crate::sidebar::status_glyph(state, design::ROW_ICON_SIZE))
