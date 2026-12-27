@@ -71,10 +71,16 @@ impl Login {
     }
 
     /// Records what the main conversation says next: `report` is the message
-    /// when the API marked it as failed.
+    /// when the API marked it as failed. Preserves both refused-login codes
+    /// and `"rate_limit"` so neutral prose on the closing `result` retains
+    /// the error classification.
     pub(super) fn said(&mut self, report: Option<&str>) {
         self.refused = report
-            .filter(|report| ClaudeLogin::parse(report).is_some())
+            .filter(|report| {
+                ClaudeLogin::parse(report).is_some()
+                    || chat::failure::claude_error_parts(report)
+                        .is_some_and(|(code, _)| code == "rate_limit")
+            })
             .map(str::to_owned);
     }
 
@@ -241,6 +247,33 @@ mod tests {
         // And the code belongs to one turn.
         let closed = adapter.receive(result("t", LIMIT)).unwrap();
         assert_eq!(errors(&closed), [LIMIT]);
+    }
+
+    #[test]
+    fn a_turn_s_closing_error_keeps_rate_limit_code_for_neutral_prose() {
+        const NEUTRAL: &str = "Please try again later";
+        let expected = chat::failure::claude_error_report("rate_limit", NEUTRAL);
+        let limited = json!({"type":"assistant","uuid":"rl","error":"rate_limit","message":{"id":"rl","role":"assistant","model":"<synthetic>","content":[{"type":"text","text":NEUTRAL}]}});
+        let mut adapter = Claude::default();
+        let said = adapter.receive(limited.clone()).unwrap();
+        assert_eq!(errors(&said), [expected.as_str()]);
+        let closed = adapter.receive(result("r1", NEUTRAL)).unwrap();
+        assert_eq!(errors(&closed), [expected.as_str()]);
+        assert_eq!(
+            chat::failure::Failure::parse(Provider::Claude, errors(&closed)[0])
+                .map(|failure| failure.kind),
+            Some(chat::failure::FailureKind::AccountLimit)
+        );
+
+        // Replaying a rate-limit error in history never triggers a sign-in check.
+        let mut reopened = Claude::default();
+        reopened
+            .message_with_tools(&limited, &mut Step::default(), true)
+            .unwrap();
+        reopened.login.resumed();
+        let mut asked = Step::default();
+        reopened.check_reopened_login(&mut asked);
+        assert!(asked.writes.is_empty());
     }
 
     /// Claude words a refused key and a refused login the same, and only the

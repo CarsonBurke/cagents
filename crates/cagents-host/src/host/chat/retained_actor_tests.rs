@@ -6877,11 +6877,14 @@ fn resume_exited_claude(case: ExitedClaudeCase) {
                 },
                 "the provider never said it takes queued messages",
             );
+            // The fixture provider waits on stdin to acknowledge a wire-queued
+            // message before exiting; Claude writes Steer prompts to the wire
+            // while buffering Queue prompts locally.
             handle
                 .command(chat::Command::Prompt {
                     text: STILL_WAITING.into(),
                     attachments: Vec::new(),
-                    mode: chat::PromptMode::Queue,
+                    mode: chat::PromptMode::Steer,
                 })
                 .unwrap();
         }
