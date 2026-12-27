@@ -8,7 +8,7 @@
 //! for an agent caller; a session whose own mode it cannot confirm or rank
 //! counts as [`Tier::Ask`]. A person's own connection has no ceiling.
 
-use crate::agent::Provider;
+use crate::agent::{Provider, claude::READ_ONLY};
 
 #[cfg(feature = "host")]
 mod claude_live;
@@ -38,6 +38,12 @@ pub enum Tier {
 
 /// Claude's modes, which an ACP agent also names its own by, from strictest.
 ///
+/// `dontAsk/read-only` is no mode of Claude Code's but the options cagents
+/// launches an agent with ([`crate::agent::claude::READ_ONLY_OPTIONS`]). They
+/// leave it no tool that acts, whatever the settings allow, and `plan` still
+/// runs what the settings allow, so it ranks below `plan`. Its process reports
+/// `dontAsk`, and counts as that.
+///
 /// `dontAsk` runs only what the settings already allow and denies the rest
 /// where `default` would ask, so it allows no more than `default` without
 /// anyone approving it, and never asks. `auto` approves edits and the commands
@@ -47,6 +53,7 @@ pub enum Tier {
 /// requires it" is its `auto`: the agent, not a sandbox, decides what asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Claude {
+    ReadOnly,
     Plan,
     DontAsk,
     Default,
@@ -152,6 +159,7 @@ impl Sandbox {
 impl Claude {
     fn parse(value: &str) -> Option<Self> {
         Some(match value {
+            READ_ONLY => Self::ReadOnly,
             "plan" => Self::Plan,
             "dontAsk" => Self::DontAsk,
             "default" | "manual" => Self::Default,
@@ -164,6 +172,7 @@ impl Claude {
 
     fn name(self) -> &'static str {
         match self {
+            Self::ReadOnly => READ_ONLY,
             Self::Plan => "plan",
             Self::DontAsk => "dontAsk",
             Self::Default => "default",
@@ -253,7 +262,7 @@ impl Mode {
         match self {
             // These deny what they would otherwise ask about.
             Self::Codex(Approval::Never, _)
-            | Self::Claude(Claude::DontAsk)
+            | Self::Claude(Claude::ReadOnly | Claude::DontAsk)
             | Self::Acp(Claude::DontAsk, _) => false,
             mode => mode.tier() < Tier::Full,
         }
@@ -273,7 +282,7 @@ impl Mode {
     fn tier(self) -> Tier {
         match self {
             Self::Acp(mode, _) => Self::Claude(mode).tier(),
-            Self::Claude(Claude::Plan) => Tier::ReadOnly,
+            Self::Claude(Claude::ReadOnly | Claude::Plan) => Tier::ReadOnly,
             // What the settings allow runs unasked in both, and `dontAsk`
             // denies what `default` would ask about.
             Self::Claude(Claude::DontAsk | Claude::Default) => Tier::Ask,
@@ -1566,6 +1575,12 @@ fn launched_mode(
                 Some(named) => (named, false),
                 None => (claude_settings()?, true),
             };
+            // Only the options cagents launches it with make it read-only.
+            // Claude Code knows no mode by this name, and starts in `default`
+            // where its environment or settings give it.
+            if named == READ_ONLY {
+                return None;
+            }
             let mode = Mode::parse(provider, &named)?;
             if from_settings
                 && matches!(claude_settings_policy, ClaudeSettings::CappedAtAsk)
