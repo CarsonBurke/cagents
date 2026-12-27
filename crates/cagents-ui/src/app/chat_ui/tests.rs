@@ -8986,8 +8986,14 @@ fn a_device_window_draft_starts_where_the_device_s_daemon_routes_it() {
     answer(&mut app, target, route_draft_reply(&alternate));
     assert_eq!(started(&app, card), Some(alternate.clone()));
 
+    // Routing reads the other account first, and finds that it starts drafts
+    // in another mode.
     let (card, target) = draft(&mut app, "Permissions only its own account has");
-    answer(&mut app, target, route_draft_reply(&alternate));
+    assert!(
+        app.permissions_elsewhere(chat_runtime(&app, card))
+            .is_some()
+    );
+    answer(&mut app, target, CapacityRouteOutcome::OtherPermissions);
     assert_eq!(started(&app, card), Some(shown.clone()));
 
     let (card, target) = draft(&mut app, "An older device");
