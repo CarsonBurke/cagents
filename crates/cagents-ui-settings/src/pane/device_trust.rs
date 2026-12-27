@@ -126,7 +126,7 @@ pub fn reset_trust_detail(device: &str, unreadable: bool) -> String {
 /// The master switch in words, where `off` is what chats do when it's off.
 pub(super) fn detail(off: &str) -> String {
     format!(
-        "Uses the permission rules, tools and settings a project brings. When off, {off}, but Claude Code still runs a project’s hooks and most MCP servers until you turn it off."
+        "Uses the permission rules, tools and settings a project brings. When off, {off}, unless you already trusted the project in the agent. Claude Code still runs some of it, such as hooks and most MCP servers, until you turn the project off."
     )
 }
 

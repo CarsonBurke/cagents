@@ -496,8 +496,8 @@ fn side_by_side_detail(workspace_width: f32) -> String {
         cagents_ui_kit::workspace::WorkspaceConfig::default(),
         *settings::PANES_SIDE_BY_SIDE.end() as usize,
     ) {
-        1 => "At this width, Fit panes to window shows 1.".to_owned(),
-        room => format!("At this width, Fit panes to window shows up to {room}."),
+        1 => "For Fit panes to window. At this width, only 1 fits.".to_owned(),
+        room => format!("For Fit panes to window. At this width, up to {room} fit."),
     }
 }
 
@@ -898,7 +898,7 @@ fn settings_category_controls<'a>(
                     vec![
                         toggle(
                             SettingsField::Notifications(Field::MessagePreviews),
-                            "Also on your phone, and on a locked screen.",
+                            "Also on your phone and on locked screens.",
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
@@ -1121,7 +1121,7 @@ fn settings_category_controls<'a>(
             fields.push(
                 toggle(
                     SettingsField::CheckForUpdates,
-                    "Nothing updates until you ask.",
+                    "cagents updates only when you ask.",
                     draft.check_for_updates,
                 )
                 .keywords("automatic checks check_for_updates"),
@@ -1138,7 +1138,7 @@ fn settings_category_controls<'a>(
                 fields.push(
                     toggle(
                         SettingsField::RelaunchAgentsOnUpgrade,
-                        "Some agents in terminals can’t continue by themselves. When off, updates wait until those are closed.",
+                        "Some agents in terminals can’t continue by themselves. When off, cagents can’t update while one is open.",
                         draft.relaunch_agents_on_upgrade,
                     )
                     .keywords("general relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"),
@@ -1172,7 +1172,7 @@ vec![settings_group("", "", fields),            settings_group(
             // strictly, and where one is, shows nowhere else, and matters
             // once there are others to stand in for it.
             let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
-                "When it runs out, work moves to another account. To prevent that, choose “Use for … only” in a project’s Accounts."
+                "When the account you choose runs out, work moves to another. To prevent that, choose “Use for … only” in a project’s Accounts."
             } else {
                 ""
             };
@@ -1284,7 +1284,7 @@ vec![settings_group("", "", fields),            settings_group(
                                 SettingsField::ManagedWorktreeDirectory,
                                 invalid,
                             )
-                            .keywords("managed worktree directory location managed_worktree_directory"),
+                            .keywords("managed worktree directory folder location managed_worktree_directory"),
                             context.device,
                         ),
                         settings_choice(
@@ -1327,10 +1327,10 @@ vec![settings_group("", "", fields),            settings_group(
                         },
                         toggle(
                             SettingsField::CandidatesEnabled,
-                            "Work to review before it becomes a pull request.",
+                            "Your open pull requests and unfinished branches, in one list.",
                             draft.candidates_enabled,
                         )
-                        .keywords("show candidates candidates_enabled draft"),
+                        .keywords("show candidates candidates_enabled draft review"),
                     ]
                     .into_iter()
                     // Only Linux can say that no other program uses a folder.
@@ -1369,7 +1369,7 @@ vec![settings_group("", "", fields),            settings_group(
                         daemon_setting(
                             toggle(
                                 SettingsField::SendProblemsBack,
-                                "Conflicts, failed checks and requested changes. Only for work started from the command line or your phone.",
+                                "Conflicts, failed checks and requested changes in work started from the command line or your phone. Uses your usage limit.",
                                 draft.send_problems_back,
                             )
                             .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
@@ -1818,7 +1818,7 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("osc 52 tmux vim yank copy ssh terminal_clipboard_write"),
                     toggle(
                         SettingsField::ConfirmMultilinePaste,
-                        "Only where each line would run at once.",
+                        "Only where each line would run as soon as it’s pasted.",
                         draft.confirm_multiline_paste,
                     )
                     .keywords("confirm multiline paste multiline_paste bracketed"),
@@ -1863,7 +1863,21 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .keywords("in-app browser system default link_open_destination"),
                     settings_choice(
-                        "The other opens it in cagents.",
+                        // The gesture that isn't chosen.
+                        match (draft.link_open_gesture, cfg!(target_os = "macos")) {
+                            (LinkOpenGesture::ControlClick, false) => {
+                                "Ctrl+Shift+click opens it in cagents."
+                            }
+                            (LinkOpenGesture::ControlClick, true) => {
+                                "Cmd+Shift+click opens it in cagents."
+                            }
+                            (LinkOpenGesture::ControlShiftClick, false) => {
+                                "Ctrl+click opens it in cagents."
+                            }
+                            (LinkOpenGesture::ControlShiftClick, true) => {
+                                "Cmd+click opens it in cagents."
+                            }
+                        },
                         SettingsField::LinkOpenGesture,
                         [
                             (
@@ -3061,17 +3075,17 @@ mod keyboard_table_tests {
         assert_eq!(side_by_side_detail(f32::NAN), "", "unmeasured");
         assert_eq!(
             side_by_side_detail(700.0),
-            "At this width, Fit panes to window shows 1."
+            "For Fit panes to window. At this width, only 1 fits."
         );
         // A 2560 px window less the sidebar, whatever the setting says.
         assert_eq!(
             side_by_side_detail(2_300.0),
-            "At this width, Fit panes to window shows up to 4."
+            "For Fit panes to window. At this width, up to 4 fit."
         );
         // Wider than the largest setting still names that most.
         assert_eq!(
             side_by_side_detail(8_000.0),
-            "At this width, Fit panes to window shows up to 8."
+            "For Fit panes to window. At this width, up to 8 fit."
         );
     }
 
@@ -4351,7 +4365,7 @@ mod keyboard_table_tests {
             assert_eq!(sections, 0, "section titled like its page at {width}");
             let description = texts
                 .iter()
-                .filter(|(text, _)| text.starts_with("Not finished"))
+                .filter(|(text, _)| text.starts_with("These may change"))
                 .count();
             assert_eq!(description, 1, "page description at {width}");
         }
@@ -4689,7 +4703,7 @@ mod keyboard_table_tests {
         context.accounts = vec![(agent::Provider::Claude, choices(2))];
         assert_eq!(
             detail(&context),
-            "When it runs out, work moves to another account. To prevent that, choose “Use for … only” in a project’s Accounts."
+            "When the account you choose runs out, work moves to another. To prevent that, choose “Use for … only” in a project’s Accounts."
         );
         for query in [
             "automatic",
@@ -5968,7 +5982,8 @@ mod keyboard_table_tests {
         ))
         .1;
         for said in [
-            "but Claude Code still runs a project’s hooks and most MCP servers until you turn it off.",
+            "unless you already trusted the project in the agent.",
+            "Claude Code still runs some of it, such as hooks and most MCP servers, until you turn the project off.",
             "leave out what a project you turn off brings.",
         ] {
             assert!(
@@ -5992,7 +6007,8 @@ mod keyboard_table_tests {
         }))
         .1;
         for said in [
-            "but Claude Code still runs a project’s hooks and most MCP servers until you turn it off.",
+            "unless you already trusted the project in the agent.",
+            "Claude Code still runs some of it, such as hooks and most MCP servers, until you turn the project off.",
             "leave out what a project you turn off brings.",
         ] {
             assert!(
