@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    Feed, Fetch,
+    ATTEMPTS, Feed, Fetch,
     frame::tests::{noise, pack},
     only_one,
 };
@@ -30,6 +30,10 @@ struct Server {
     /// Bytes of pieces it sent.
     sent: Cell<u64>,
     requests: Cell<u32>,
+    /// How often somebody asked which nightly is the newest.
+    nightly_asked: Cell<u32>,
+    /// How many of the next requests for a release's metadata fail.
+    stumbles: Cell<u32>,
     /// Ends each of the next connections after this many bytes.
     cuts: RefCell<Vec<u64>>,
     /// What happens while somebody reads a file for the next time.
@@ -55,6 +59,15 @@ impl Fetch for Rc<Server> {
     }
 
     fn small(&self, path: &str, _: u64) -> Result<Vec<u8>, FetchError> {
+        if path == NIGHTLY {
+            self.nightly_asked.set(self.nightly_asked.get() + 1);
+        }
+        if path.ends_with(METADATA)
+            && let Some(left) = self.stumbles.get().checked_sub(1)
+        {
+            self.stumbles.set(left);
+            return Err(FetchError::Offline("the connection broke".into()));
+        }
         if self.away.get() || (path == NIGHTLY && self.nightly_away.get()) {
             return Err(FetchError::Offline("nobody answers".into()));
         }
@@ -725,6 +738,31 @@ fn a_slow_look_does_not_undo_what_another_one_read() {
     assert!(world.prepare().unwrap().is_none());
     let state = world.install.state();
     assert_eq!((state.status_number, state.withdrawn.len()), (2, 1));
+}
+
+#[test]
+fn a_nightly_nobody_can_name_takes_no_patience_from_the_rest_of_the_look() {
+    let world = World::new("0.2.19", &old());
+    world.publish("0.2.20", &new(), &old());
+    world.say(Purpose::Status, json!({"number": 1}));
+    world.nightly_offline(true);
+    world.server.stumbles.set(ATTEMPTS - 1);
+    let early = Stager {
+        early: true,
+        ..world.stager(false)
+    };
+    let only = only_one(&world.install).unwrap();
+    let tree = early.prepare(&only, &mut |_| ()).unwrap().unwrap();
+    assert_eq!(tree.version(), "0.2.20");
+    assert_eq!(world.server.nightly_asked.get(), 2);
+    // Nor does a server that asks for a longer pause get one.
+    let refused = |seconds| FetchError::Refused {
+        status: 503,
+        retry_after: Some(Duration::from_secs(seconds)),
+    };
+    assert!(Patience::little().after(refused(1)).is_ok());
+    assert!(Patience::little().after(refused(2)).is_err());
+    assert!(Patience::default().after(refused(60)).is_ok());
 }
 
 #[test]
