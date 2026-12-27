@@ -4672,6 +4672,9 @@ pub(super) struct Runtime {
     continuing: std::cell::Cell<bool>,
     /// Whether the keyboard belonged to the pane when it was last drawn.
     has_keyboard: std::cell::Cell<bool>,
+    /// How far the inspector's toggle, floating at the pane's top right,
+    /// reaches over the reading column; `0.0` where it doesn't.
+    under_toggle: std::cell::Cell<f32>,
     /// How the chat was cut off, by the daemon's word when the pane was last
     /// drawn, until it goes on or the person says it is done.
     cut_off: std::cell::RefCell<Option<cut_off::CutOff>>,

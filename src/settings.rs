@@ -406,6 +406,10 @@ const fn default_inspector_open_by_default() -> bool {
     true
 }
 
+const fn default_inspector_toggle_every_pane() -> bool {
+    true
+}
+
 const fn default_inspector_show_activity() -> bool {
     true
 }
@@ -1245,6 +1249,10 @@ pub struct AppSettings {
     /// that pane's. On: the inspector shows what the agent does and where.
     #[serde(default = "default_inspector_open_by_default")]
     pub inspector_open_by_default: bool,
+    /// Whether the inspector toggle in a pane's corner opens or closes every
+    /// pane's inspector rather than that pane's alone.
+    #[serde(default = "default_inspector_toggle_every_pane")]
+    pub inspector_toggle_every_pane: bool,
     /// Legacy preference retained for settings-file compatibility, and read
     /// by nothing: an inspector no longer leads with an activity block that
     /// it could hide. What its agent is doing shows on the pane's tab, its
@@ -1634,6 +1642,7 @@ impl Default for AppSettings {
             show_mentioned_pull_requests: false,
             pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),
+            inspector_toggle_every_pane: default_inspector_toggle_every_pane(),
             inspector_show_activity: default_inspector_show_activity(),
             inspector_show_work: default_inspector_show_work(),
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),

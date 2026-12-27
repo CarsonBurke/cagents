@@ -2969,16 +2969,16 @@ impl Runtime {
         };
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
-        // shares and its leading inset. The trailing side keeps extra
-        // clearance for the pane toggle, which also protects a row scrolled
-        // beneath that fixed control. The viewport runs right up to whatever
-        // is pinned above and below it, the composer included, so a line
-        // scrolling past either edge meets that surface rather than a strip
+        // shares and its leading inset. The first row rests below the pane
+        // toggle where that reaches over the column. The viewport runs right up
+        // to whatever is pinned above and below it, the composer included, so a
+        // line scrolling past either edge meets that surface rather than a strip
         // of pane laid over it. The gap the pane keeps between its blocks
         // moves inside the viewport instead: it is the room the first and
         // last rows rest at, and scrolled content passes through it.
         let above = content;
         let has_above = !above.is_empty();
+        let under_toggle = self.under_toggle.get();
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         #[cfg(test)]
         TRANSCRIPT_ROWS.with(|rows| {
@@ -2989,7 +2989,15 @@ impl Runtime {
         });
         let transcript_layer = if show_transcript {
             let padding = iced::Padding::new(step::GAP_M)
-                .top(step::GAP_M + if has_above { space::S } else { 0.0 })
+                .top(if has_above {
+                    step::GAP_M + space::S
+                } else if under_toggle > 0.0 {
+                    crate::app::pane_inspector::TOGGLE_INSET
+                        + design::PRIMARY_CONTROL_SIZE
+                        + space::S
+                } else {
+                    step::GAP_M
+                })
                 .bottom(step::GAP_M + step::GAP_S)
                 .right(step::GAP_M.max(transcript_clearance));
             let catalog = self.ready_selection_catalog();
@@ -3109,6 +3117,7 @@ impl Runtime {
                         theme_hash,
                         has_header_above: has_above,
                         transcript_clearance_bits: transcript_clearance.to_bits(),
+                        under_toggle: under_toggle > 0.0,
                         follow_end,
                         aliases: RcIdentity(std::rc::Rc::clone(&aliases)),
                         restoration_pending,
@@ -3654,7 +3663,8 @@ impl Runtime {
                 });
                 // The first block sits beside the pane toggle.
                 if index == 0 {
-                    padding = padding.right(step::GAP_M.max(transcript_clearance));
+                    padding =
+                        padding.right(step::GAP_M.max(transcript_clearance).max(under_toggle));
                 }
                 widget::container(child)
                     .padding(padding)
