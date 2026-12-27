@@ -991,7 +991,7 @@ fn status_line_view(
         } else {
             widget::selectable_text(output.join("\n"))
                 .focus_stop(true)
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .font(cosmic::iced::Font::MONOSPACE)
                 .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
@@ -1034,7 +1034,7 @@ fn toned_glyph(
 
 /// `runs` as one wrapping paragraph, its code in monospace.
 fn runs_view(runs: &[Run]) -> Element<'static, InspectorAction> {
-    let size = design::TEXT_CAPTION;
+    let size = design::text_caption();
     let spans: Vec<cosmic::iced::widget::text::Span<'static, ()>> = runs
         .iter()
         .map(|run| {
@@ -1050,7 +1050,7 @@ fn runs_view(runs: &[Run]) -> Element<'static, InspectorAction> {
     cosmic::iced::widget::rich_text(spans)
         .size(size)
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-            design::LINE_CAPTION.into(),
+            design::line_caption().into(),
         ))
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
@@ -1309,7 +1309,7 @@ fn pressable_fact(value: String) -> Element<'static, InspectorAction> {
 fn selectable_fact(value: String, focus_stop: bool) -> Element<'static, InspectorAction> {
     widget::selectable_text(value)
         .focus_stop(focus_stop)
-        .size(design::TEXT_BODY)
+        .size(design::text_body())
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
             18.0.into(),
         ))

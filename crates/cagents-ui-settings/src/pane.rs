@@ -418,6 +418,64 @@ fn editor_font_size_setting<'a>(
         .keywords("editor font size editor_font_size zoom same as the terminal")
 }
 
+/// Chat font size stepper: steps from one pixel above the interface size while
+/// unset, and resets back to following the interface with an empty value.
+fn chat_font_size_setting<'a>(
+    draft: &SettingsDraft,
+    invalid: &'a HashMap<SettingsField, String>,
+) -> Setting<'a, Action> {
+    let field = SettingsField::ChatFontSize;
+    let label = field.label();
+    let interface_size = draft
+        .interface_font_size
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|size| size.is_finite())
+        .unwrap_or(settings::DEFAULT_INTERFACE_FONT_SIZE);
+    let inherited = (interface_size + 1.0).clamp(
+        *settings::CHAT_FONT_SIZE_RANGE.start(),
+        *settings::CHAT_FONT_SIZE_RANGE.end(),
+    );
+    let explicit = !draft.chat_font_size.trim().is_empty();
+    let current = draft
+        .chat_font_size
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|size| size.is_finite())
+        .unwrap_or(inherited);
+    let detail = if explicit {
+        ""
+    } else {
+        "Follows the interface."
+    };
+    let reset = explicit.then(|| {
+        (
+            format!("Reset {label} to follow the interface"),
+            Action::SettingsChanged {
+                field,
+                value: String::new(),
+            },
+        )
+    });
+    let control = stepper_control(
+        label,
+        field,
+        current,
+        StepBounds {
+            min: *settings::CHAT_FONT_SIZE_RANGE.start(),
+            max: *settings::CHAT_FONT_SIZE_RANGE.end(),
+            step: 1.0,
+        },
+        reset,
+        pixels,
+    );
+    setting_field(label, detail, control)
+        .error(invalid.get(&field).map(String::as_str))
+        .keywords("chat markdown prose font size chat_font_size follows the interface")
+}
+
 fn percent(value: f32) -> String {
     format!("{:.0}%", value * 100.0)
 }
@@ -1415,6 +1473,20 @@ vec![settings_group("", "", fields),            settings_group(
             .keywords("general"),
         ],
         SettingsCategory::NativeChat => {
+            let text = settings_group(
+                "Text",
+                "",
+                vec![
+                    font_picker::font_setting(
+                        &draft.chat_font_family,
+                        font_picker::CHAT_FONT_UNSET,
+                        SettingsField::ChatFontFamily,
+                        invalid,
+                        context.font_picker,
+                    ),
+                    chat_font_size_setting(draft, invalid),
+                ],
+            );
             let messages = settings_group(
                 "Messages",
                 "",
@@ -1468,7 +1540,7 @@ vec![settings_group("", "", fields),            settings_group(
             let composer_status_bar =
                 settings_group("Under the message box", "", status_bar_toggles)
                     .keywords("composer status bar");
-            [messages, composer_status_bar]
+            [text, messages, composer_status_bar]
                 .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
@@ -1542,7 +1614,7 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    font_picker::monospace_font_setting(
+                    font_picker::font_setting(
                         &draft.editor_font_family,
                         SAME_AS_TERMINAL,
                         SettingsField::EditorFontFamily,
@@ -1651,6 +1723,32 @@ vec![settings_group("", "", fields),            settings_group(
                 ],
             ),
             settings_group(
+                "Text",
+                "",
+                vec![
+                    font_picker::font_setting(
+                        &draft.interface_font_family,
+                        font_picker::INTERFACE_FONT_UNSET,
+                        SettingsField::InterfaceFontFamily,
+                        invalid,
+                        context.font_picker,
+                    ),
+                    setting_stepper(
+                        "",
+                        &draft.interface_font_size,
+                        SettingsField::InterfaceFontSize,
+                        Steps {
+                            min: *settings::INTERFACE_FONT_SIZE_RANGE.start(),
+                            max: *settings::INTERFACE_FONT_SIZE_RANGE.end(),
+                            step: 1.0,
+                            default: settings::DEFAULT_INTERFACE_FONT_SIZE,
+                        },
+                        pixels,
+                    )
+                    .keywords("interface font size ui text interface_font_size"),
+                ],
+            ),
+            settings_group(
                 "Panes",
                 "",
                 vec![
@@ -1683,7 +1781,7 @@ vec![settings_group("", "", fields),            settings_group(
                 "Text",
                 "",
                 vec![
-                    font_picker::monospace_font_setting(
+                    font_picker::font_setting(
                         &draft.terminal_font_family,
                         font_picker::TERMINAL_FONT_UNSET,
                         SettingsField::TerminalFontFamily,
@@ -3718,6 +3816,50 @@ mod keyboard_table_tests {
 
     /// A device's answers are switches only once it gave them, and one that
     /// waits for the device can't be turned over again.
+    #[test]
+    fn a_text_font_that_is_not_installed_says_so() {
+        let installed = vec!["Inter".to_owned(), "Source Serif 4".to_owned()];
+        let invalid = HashMap::new();
+        for (field, unset) in [
+            (
+                SettingsField::InterfaceFontFamily,
+                font_picker::INTERFACE_FONT_UNSET,
+            ),
+            (SettingsField::ChatFontFamily, font_picker::CHAT_FONT_UNSET),
+        ] {
+            for (family, warns) in [
+                ("Missing Sans", true),
+                ("Inter", false),
+                ("inter", false),
+                ("", false),
+            ] {
+                let shown = announced_in(
+                    settings_group(
+                        "Text",
+                        "",
+                        vec![font_picker::font_setting_with_families(
+                            family,
+                            unset,
+                            field,
+                            &invalid,
+                            &FontPicker::default(),
+                            &installed,
+                        )],
+                    )
+                    .view("Text", "")
+                    .unwrap(),
+                );
+                assert_eq!(
+                    shown
+                        .iter()
+                        .any(|control| control.name == font_picker::MISSING_TEXT_FONT_WARNING),
+                    warns,
+                    "{field:?} {family:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_devices_trust_switches_show_what_it_answered() {
         let known = |saving, automatic_error, projects_error| {
@@ -5786,7 +5928,7 @@ mod keyboard_table_tests {
                 settings_group(
                     "Text",
                     "",
-                    vec![font_picker::monospace_font_setting_with_families(
+                    vec![font_picker::font_setting_with_families(
                         value, unset, field, &invalid, &picker, &installed,
                     )],
                 )
@@ -5819,7 +5961,7 @@ mod keyboard_table_tests {
             let mut closed_row = settings_group(
                 "Text",
                 "",
-                vec![font_picker::monospace_font_setting_with_families(
+                vec![font_picker::font_setting_with_families(
                     value, unset, field, &invalid, &picker, &installed,
                 )],
             )
@@ -5854,7 +5996,7 @@ mod keyboard_table_tests {
             let mut open_row = settings_group(
                 "Text",
                 "",
-                vec![font_picker::monospace_font_setting_with_families(
+                vec![font_picker::font_setting_with_families(
                     value, unset, field, &invalid, &picker, &installed,
                 )],
             )
@@ -5957,7 +6099,7 @@ mod keyboard_table_tests {
                     settings_group(
                         "Text",
                         "",
-                        vec![font_picker::monospace_font_setting_with_families(
+                        vec![font_picker::font_setting_with_families(
                             clear_value,
                             unset,
                             field,

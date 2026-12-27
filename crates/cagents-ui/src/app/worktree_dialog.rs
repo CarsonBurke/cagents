@@ -1590,7 +1590,7 @@ impl Cagents {
                 widget::container(
                     widget::selectable_text(error.message.as_str())
                         .focus_stop(true)
-                        .size(design::TEXT_BODY)
+                        .size(design::text_body())
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .width(Length::Fill)
                         .class(cosmic::theme::Text::Custom(design::destructive_text)),
@@ -1718,7 +1718,7 @@ fn outcome_row<'a>(
             .map(|base| (format!("Use {base}"), base))
     };
     let text = widget::text::caption(text)
-        .size(design::TEXT_CAPTION)
+        .size(design::text_caption())
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .class(cosmic::theme::Text::Custom(if offer.is_some() {
@@ -1780,7 +1780,7 @@ pub(super) fn error_note(message: &str) -> Element<'_, Message> {
 /// [`error_note`], but for what a region beside it says.
 pub(super) fn error_text(message: &str) -> iced::widget::Text<'_, cosmic::Theme, cosmic::Renderer> {
     widget::text::caption(message)
-        .size(design::TEXT_CAPTION)
+        .size(design::text_caption())
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .class(cosmic::theme::Text::Custom(design::destructive_text))
 }
@@ -1934,7 +1934,7 @@ fn worktree_setup_section<'a>(
                 widget::column::with_children(vec![
                     design::heading("Worktree setup (.cagents/worktree.toml)").into(),
                     widget::text::caption(format!("Setup will be skipped: {message}"))
-                        .size(design::TEXT_CAPTION)
+                        .size(design::text_caption())
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                         .class(cosmic::theme::Text::Custom(design::warning_text))
                         .into(),
@@ -1991,7 +1991,7 @@ fn worktree_setup_section<'a>(
                     items.push(
                         widget::text::caption(preview)
                             .font(iced::Font::MONOSPACE)
-                            .size(design::TEXT_CAPTION)
+                            .size(design::text_caption())
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .into(),
                     );
@@ -2008,13 +2008,13 @@ fn worktree_setup_section<'a>(
                 } else {
                     "Commands don't run until you trust them. Files are copied either way."
                 })
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into()
             } else if plan.requires_trust() {
                 widget::text::caption("Trusted — runs in a setup terminal after creation.")
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .class(cosmic::theme::Text::Custom(design::success_text))
                     .into()

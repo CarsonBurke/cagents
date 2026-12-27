@@ -3917,8 +3917,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     text::Text {
                         content: LOADING_LABEL.to_owned(),
                         bounds: bounds.size(),
-                        size: design::TEXT_CAPTION.into(),
-                        line_height: text::LineHeight::Absolute(design::LINE_CAPTION.into()),
+                        size: design::text_caption().into(),
+                        line_height: text::LineHeight::Absolute(design::line_caption().into()),
                         font: renderer.default_font(),
                         align_x: text::Alignment::Center,
                         align_y: iced::alignment::Vertical::Center,

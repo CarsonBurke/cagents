@@ -461,3 +461,14 @@ applies the theme `Core` last heard of.
 `a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts` and
 `a_window_follows_a_desktop_that_saved_no_theme` in
 `crates/cagents-ui-kit/src/window_system.rs` cover both.
+
+# An application chooses its interface font
+
+`config::set_interface_font_family` sets the family `font::default` and the
+faces derived from it use. Upstream takes the family only from the desktop's
+toolkit settings, which replace `COSMIC_TK` whenever they change, so a font an
+application wrote there would be lost, and one it set on its own text alone
+would leave the toolkit's buttons and menus in another.
+
+`the_interface_font_is_the_toolkits_too` in
+`crates/cagents-ui-kit/tests/typography.rs` covers it.

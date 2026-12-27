@@ -709,12 +709,12 @@ impl<'a> View<'a> {
                 widget::row::with_children(title)
                     .spacing(space::M)
                     .align_y(Alignment::Center)
-                    .height(design::LINE_BODY)
+                    .height(design::line_body())
                     .into(),
                 widget::row::with_children(about)
                     .spacing(space::S)
                     .align_y(Alignment::Center)
-                    .height(design::LINE_CAPTION)
+                    .height(design::line_caption())
                     .into(),
             ])
             .spacing(space::XXS)
@@ -1438,8 +1438,8 @@ impl<'a> Words<'a> {
     /// clear stays in view beside an agent that stopped.
     fn line(self) -> Element<'a, Action> {
         let sized = |line: FadeText<'a>| {
-            line.size(design::TEXT_DESCRIPTION).line_height(
-                iced::widget::text::LineHeight::Absolute(design::LINE_CAPTION.into()),
+            line.size(design::text_description()).line_height(
+                iced::widget::text::LineHeight::Absolute(design::line_caption().into()),
             )
         };
         let class = cosmic::theme::Text::Custom(self.class);

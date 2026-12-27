@@ -2626,7 +2626,7 @@ impl Runtime {
         // ten pixels.
         let dark = cosmic::theme::is_dark();
         let active_theme = cosmic::theme::active();
-        let markdown_settings = design::markdown_settings(&active_theme, design::TEXT_TRANSCRIPT);
+        let markdown_settings = design::markdown_settings(&active_theme, design::text_transcript());
         let selected = self
             .selected_subagent
             .as_ref()
@@ -3734,7 +3734,8 @@ impl Runtime {
         // which counting newlines could not see. The ceiling keeps a very
         // long paste from squeezing the transcript out, past which the editor
         // scrolls as before.
-        let composer_ceiling = 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y;
+        let chat_size = design::text_transcript();
+        let composer_ceiling = 12.0 * composer_line_height() + 2.0 * composer_inset_y();
         let composer_ceiling = if place.fitted {
             composer_ceiling.min(self.boxed_text_ceiling(pane_height))
         } else {
@@ -3772,11 +3773,12 @@ impl Runtime {
         let editor = crate::ui_controls::field::editor("Message", &self.composer)
             .id(card_control_id(target.card, "chat-composer"))
             .placeholder(placeholder)
-            .size(design::TEXT_PROSE)
+            .font(design::chat_font())
+            .size(chat_size)
             .height(Length::Shrink)
             .max_height(composer_ceiling)
             .padding(composer_editor_padding())
-            .fade_into_surface(COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH, composer_fill)
+            .fade_into_surface(composer_text_reach(), composer_text_reach(), composer_fill)
             .class(cosmic::theme::iced::TextEditor::Custom(Box::new(
                 composer_editor_style,
             )))
@@ -4252,7 +4254,7 @@ impl Runtime {
         // single line of text.
         let control = |control: Element<'a, Message>| -> Element<'a, Message> {
             widget::container(control)
-                .padding(iced::Padding::ZERO.bottom(COMPOSER_CONTROL_INSET))
+                .padding(iced::Padding::ZERO.bottom(composer_control_inset()))
                 .into()
         };
         let (plus, menu) = match self.composer_actions(transitioning, waiting_for_workspace) {
@@ -4430,7 +4432,7 @@ impl Runtime {
                         crate::ui_controls::FadeText::caption(words).into()
                     },
                 ))
-                .height(design::LINE_CAPTION),
+                .height(design::line_caption()),
             ));
         }
         let notice = permissions::notice(snapshot).map(|notice| {

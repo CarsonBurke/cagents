@@ -515,7 +515,7 @@ pub(super) fn card_view(app: &Cagents, target: Target, width: f32) -> Element<'_
 #[test]
 fn composer_text_reach_stops_inside_its_border() {
     let padding = composer_editor_padding();
-    let reach = (COMPOSER_TEXT_REACH, COMPOSER_TEXT_REACH);
+    let reach = (composer_text_reach(), composer_text_reach());
     // The editor itself is borderless, as the border is the composer's, but
     // for its focus ring in a high-contrast theme.
     let own_borders = [cosmic::Theme::dark(), cosmic::Theme::dark_hc()].map(|theme| {
@@ -537,7 +537,7 @@ fn composer_text_reach_stops_inside_its_border() {
                 x: 326.3,
                 y: top,
                 width: 720.0,
-                height: 12.0 * COMPOSER_LINE_HEIGHT + 2.0 * COMPOSER_INSET_Y,
+                height: 12.0 * composer_line_height() + 2.0 * composer_inset_y(),
             };
             let (drawn, depth) = crate::ui_controls::field::padding_fade_geometry(
                 bounds, padding, reach, own_border, reach, None, scale,
@@ -21474,7 +21474,7 @@ fn single_command_with_surrounding_thoughts_renders_flat_without_duplicate_strip
     assert!(!runtime.strip_stands_for_step(turn));
     assert_eq!(
         runtime.steps_row_estimate(turn),
-        3.0 * TIMELINE_ROW + 2.0 * step::GAP_XS
+        3.0 * timeline_row() + 2.0 * step::GAP_XS
     );
 
     let mut view = runtime.turn_part_view(turn, TurnPart::Steps, settings);
@@ -21643,7 +21643,7 @@ fn single_work_step_with_thoughts_across_tools_edits_pauses_and_failures_renders
     assert!(rt_pause.flat_steps(turn_pause));
     assert_eq!(
         rt_pause.steps_row_estimate(turn_pause),
-        3.0 * TIMELINE_ROW + 2.0 * step::GAP_XS
+        3.0 * timeline_row() + 2.0 * step::GAP_XS
     );
     let mut pause_view = rt_pause.turn_part_view(turn_pause, TurnPart::Steps, settings);
     let pause_said = texts(&mut pause_view, iced::Size::new(640.0, 400.0));
@@ -21704,7 +21704,7 @@ fn two_work_steps_with_thoughts_still_group_under_collapsible_strip() {
     let turn = &runtime.turns[0];
     assert!(!runtime.flat_steps(turn));
     assert!(!runtime.steps_shown(turn));
-    assert_eq!(runtime.steps_row_estimate(turn), TIMELINE_ROW);
+    assert_eq!(runtime.steps_row_estimate(turn), timeline_row());
 
     let mut collapsed = runtime.turn_part_view(turn, TurnPart::Steps, settings);
     let collapsed_said = texts(&mut collapsed, iced::Size::new(640.0, 400.0));

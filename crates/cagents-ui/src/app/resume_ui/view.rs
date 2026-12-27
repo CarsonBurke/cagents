@@ -53,13 +53,15 @@ const DETAIL_MIN_HEIGHT: f32 = 360.0;
 const EMPTY_HEIGHT: f32 = 3.0 * 52.0;
 /// The header above the list: the title and the search, then the places to
 /// look when there is a choice of them. Each line an agent adds, saying why
-/// it listed nothing, adds one [`NOTICE_HEIGHT`].
+/// it listed nothing, adds one [`notice_height`].
 const HEADER_HEIGHT: f32 = 115.0;
 const PLACES_HEIGHT: f32 = 36.0;
 /// How tall the list is taken to be until it first reports its view: as in a
 /// window with room for the whole panel.
 pub(super) const FIRST_VIEW: f32 = PANEL_MAX_HEIGHT - HEADER_HEIGHT;
-const NOTICE_HEIGHT: f32 = design::LINE_CAPTION + space::S;
+fn notice_height() -> f32 {
+    design::line_caption() + space::S
+}
 
 /// How tall the header is laid out, with or without the places to look.
 pub(super) fn header_height(places: bool) -> f32 {
@@ -73,7 +75,9 @@ pub(super) fn header_height(places: bool) -> f32 {
 /// lines: who answered, where and when; whether it is open or may not resume
 /// as expected; and its last exchange. Kept whatever the chosen row holds, so
 /// the panel's edge stays put while the selection moves.
-const DETAILS_HEIGHT: f32 = 4.0 * design::LINE_CAPTION + 4.0 * space::XXS + space::S;
+fn details_height() -> f32 {
+    4.0 * design::line_caption() + 4.0 * space::XXS + space::S
+}
 /// Above what the search found a conversation by, beneath its first message.
 const FURTHER_ON: &str = "Further on";
 /// Lines of a prompt the preview shows in its bubble, and characters that fit
@@ -137,7 +141,7 @@ impl Geometry {
         } else if detail {
             ROWS.content(rows).max(DETAIL_MIN_HEIGHT)
         } else {
-            ROWS.content(rows) + DETAILS_HEIGHT
+            ROWS.content(rows) + details_height()
         };
         let natural = header + body + workspace_switcher::FOOTER_HEIGHT;
         Self {
@@ -195,7 +199,7 @@ impl Cagents {
             state.visible.len(),
             header_height(state.scope.is_some())
                 + (self.resume_unlisted().len() + usize::from(state.withdrawn.is_some())) as f32
-                    * NOTICE_HEIGHT,
+                    * notice_height(),
         )
     }
 
@@ -301,7 +305,7 @@ impl Cagents {
                         transcript.display()
                     ))
                     .focus_stop(true)
-                    .size(design::TEXT_CAPTION)
+                    .size(design::text_caption())
                     .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                     .width(Length::Fill)
                     .class(cosmic::theme::Text::Custom(design::warning_text)),
@@ -371,7 +375,7 @@ impl Cagents {
                     design::list::icon_x(),
                 ])
                 .width(Length::Fill)
-                .height(Length::Fixed(DETAILS_HEIGHT - design::BORDER_WIDTH))
+                .height(Length::Fixed(details_height() - design::BORDER_WIDTH))
                 .into(),
         ])
         .height(Length::Fill)
@@ -968,7 +972,7 @@ impl Cagents {
         }
         if let Some(reply) = reply {
             let theme = cosmic::theme::active();
-            let settings = design::markdown_settings(&theme, design::TEXT_BODY);
+            let settings = design::markdown_settings(&theme, design::text_body());
             parts.push(
                 match state
                     .preview
@@ -1238,10 +1242,10 @@ fn marked<'a>(passage: &str, query: &str) -> Element<'a, Message> {
     }
     spans.push(Span::new(passage[end..].to_owned()));
     iced::widget::rich_text(spans)
-        .size(design::TEXT_BODY)
+        .size(design::text_body())
         .font(cosmic::font::default())
         .line_height(iced::widget::text::LineHeight::Absolute(
-            design::LINE_BODY.into(),
+            design::line_body().into(),
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .into()
@@ -1528,8 +1532,8 @@ mod tests {
         assert_eq!(none.top, many.top);
         // An agent's notice takes its own line from the list.
         assert_eq!(
-            Geometry::new(window, 2, HEADER_HEIGHT + NOTICE_HEIGHT).height,
-            few.height + NOTICE_HEIGHT
+            Geometry::new(window, 2, HEADER_HEIGHT + notice_height()).height,
+            few.height + notice_height()
         );
     }
 
@@ -1540,13 +1544,13 @@ mod tests {
         assert_eq!(narrow.width, 640.0 - 2.0 * space::XL);
         assert_eq!(
             narrow.height,
-            HEADER_HEIGHT + ROWS.content(3) + DETAILS_HEIGHT + workspace_switcher::FOOTER_HEIGHT
+            HEADER_HEIGHT + ROWS.content(3) + details_height() + workspace_switcher::FOOTER_HEIGHT
         );
         for (width, height) in [(1_100.0, 600.0), (880.0, 480.0), (400.0, 300.0)] {
             let geometry = Geometry::new(
                 iced::Size::new(width, height),
                 600,
-                HEADER_HEIGHT + 2.0 * NOTICE_HEIGHT,
+                HEADER_HEIGHT + 2.0 * notice_height(),
             );
             assert!(
                 geometry.top + geometry.height + space::L <= height,

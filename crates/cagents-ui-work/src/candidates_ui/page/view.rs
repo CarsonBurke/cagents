@@ -631,7 +631,7 @@ impl Page {
             let theme = cosmic::theme::active();
             crate::code_fence::view(
                 &self.description,
-                design::markdown_settings(&theme, design::TEXT_BODY),
+                design::markdown_settings(&theme, design::text_body()),
                 &self.fences,
             )
             .map(|uri| Action::OpenUrl(uri.to_string()))
@@ -821,7 +821,7 @@ impl Page {
                 let theme = cosmic::theme::active();
                 crate::code_fence::view(
                     items,
-                    design::markdown_settings(&theme, design::TEXT_BODY),
+                    design::markdown_settings(&theme, design::text_body()),
                     &self.fences,
                 )
                 .map(|uri| Action::OpenUrl(uri.to_string()))

@@ -728,7 +728,7 @@ fn turned_off<'a>(state: &State) -> Option<Element<'a, Message>> {
             design::caption(provider.label()).into(),
             crate::interaction::tooltip(
                 widget::button::link("Turn on")
-                    .font_size(design::TEXT_CAPTION as u16)
+                    .font_size(design::text_caption() as u16)
                     .padding(0)
                     .name(format!("Turn on {}", provider.label()))
                     .on_press(use_provider(provider, true)),

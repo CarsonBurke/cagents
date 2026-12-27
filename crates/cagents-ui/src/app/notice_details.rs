@@ -149,7 +149,7 @@ fn is_cut(text: &str, width: f32) -> bool {
     paragraph(
         text,
         width,
-        design::TEXT_CAPTION,
+        design::text_caption(),
         text::LineHeight::default(),
     )
     .buffer()

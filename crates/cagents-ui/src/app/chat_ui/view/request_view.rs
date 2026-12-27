@@ -371,7 +371,7 @@ impl<'a> RequestCard<'a> {
                     let label = design::caption(detail.label.as_str())
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                         .line_height(iced::widget::text::LineHeight::Absolute(
-                            design::LINE_BODY.into(),
+                            design::line_body().into(),
                         ));
                     widget::row::with_children(vec![
                         label.width(DETAIL_LABEL).into(),
@@ -563,7 +563,7 @@ impl<'a> RequestCard<'a> {
         let theme = cosmic::theme::active();
         let plan = crate::code_fence::view(
             &plan.items,
-            design::markdown_settings(&theme, design::TEXT_BODY),
+            design::markdown_settings(&theme, design::text_body()),
             &plan.fences,
         )
         .map(move |uri| action(Action::OpenSharedUrl(target, uri.as_str().into())));
@@ -1092,7 +1092,7 @@ impl<'a> RequestCard<'a> {
         if self.asks_with_keys() {
             return height(&[("Escape", LEAVES_QUESTION)])
                 .max(from_composer)
-                .max(design::LINE_CAPTION);
+                .max(design::line_caption());
         }
         let label = |choice: &chat::Choice| self.answer_label(&choice.id).map(short_hint_label);
         let refuses = refusal(self.request).and_then(label);
@@ -1109,7 +1109,7 @@ impl<'a> RequestCard<'a> {
             })
             .map(|hints| height(&hints))
             .chain([height(&[("Escape", CLEARS_SELECTION)])])
-            .fold(from_composer.max(design::LINE_CAPTION), f32::max)
+            .fold(from_composer.max(design::line_caption()), f32::max)
     }
 
     /// The keys that answer this card from where the keyboard is.
@@ -1343,7 +1343,7 @@ fn prose(text: &str) -> Element<'_, Message> {
 
 /// How much is left of what is being read, for `below` pixels of it.
 fn lines_below(below: f32) -> String {
-    let lines = (below / design::LINE_BODY).ceil().max(1.0) as usize;
+    let lines = (below / design::line_body()).ceil().max(1.0) as usize;
     match lines {
         1 => "One more line. Scroll to read it.".into(),
         2..20 => format!("{lines} more lines. Scroll to read the rest."),

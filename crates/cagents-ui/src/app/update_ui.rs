@@ -552,7 +552,7 @@ fn session_heading<'a>(
 ) -> Vec<Element<'a, Message>> {
     vec![
         widget::selectable_text(name)
-            .size(design::TEXT_HEADING)
+            .size(design::text_heading())
             .font(design::heading_font())
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .width(Length::Fill)
@@ -1077,9 +1077,9 @@ impl Cagents {
         let preview = &confirmation.preview;
         let title: Element<'_, Message> =
             widget::selectable_text(format!("Update to {}?", preview.candidate.version))
-                .size(design::TEXT_TITLE)
+                .size(design::text_title())
                 .line_height(iced::widget::text::LineHeight::Absolute(
-                    design::LINE_TITLE.into(),
+                    design::line_title().into(),
                 ))
                 .font(design::title_font())
                 .width(Length::Fill)
@@ -1136,7 +1136,7 @@ impl Cagents {
                 if let Some(attention) = attention_summary(daemon) {
                     body.push(
                         widget::selectable_text(attention)
-                            .size(design::TEXT_BODY)
+                            .size(design::text_body())
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .width(Length::Fill)
                             .class(cosmic::theme::Text::Custom(design::warning_text))
@@ -1731,9 +1731,9 @@ impl Cagents {
                 .size(design::ROW_ICON_SIZE)
                 .into(),
             widget::text(label)
-                .size(design::TEXT_BODY)
+                .size(design::text_body())
                 .line_height(iced::widget::text::LineHeight::Absolute(
-                    design::LINE_BODY.into(),
+                    design::line_body().into(),
                 ))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),
@@ -1790,7 +1790,7 @@ impl Cagents {
                 .map(|(id, title, reason)| -> Element<'_, Message> {
                     let mut header: Vec<Element<'_, Message>> = vec![
                         widget::text(title)
-                            .size(design::TEXT_BODY)
+                            .size(design::text_body())
                             .font(design::heading_font())
                             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                             .width(Length::Fill)

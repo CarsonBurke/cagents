@@ -1196,7 +1196,7 @@ pub(super) fn notice_surface_with_footer<'a>(
 pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::selectable_text(text)
         .focus_stop(true)
-        .size(design::TEXT_BODY)
+        .size(design::text_body())
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .into()
@@ -1205,7 +1205,7 @@ pub(super) fn notice_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
 /// What a confirmation would lose, in the warning color.
 pub(super) fn notice_warning<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
     widget::text::body(text)
-        .size(design::TEXT_BODY)
+        .size(design::text_body())
         .class(cosmic::theme::Text::Custom(design::warning_text))
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
@@ -1237,7 +1237,7 @@ pub(super) fn notice_detail<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'
 fn notice_detail_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
         .focus_stop(true)
-        .size(design::TEXT_CAPTION)
+        .size(design::text_caption())
         // Named, so that measuring it shapes the same glyphs.
         .font(cosmic::font::default())
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)

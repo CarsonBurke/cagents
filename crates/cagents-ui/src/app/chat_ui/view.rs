@@ -277,15 +277,16 @@ pub(super) fn copied_body<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a,
 
 fn body_text<'a>(text: impl Into<Cow<'a, str>> + 'a) -> widget::SelectableText<'a> {
     widget::selectable_text(text)
-        .size(design::TEXT_BODY)
+        .font(design::interface_font())
+        .size(design::text_body())
         .width(Length::Fill)
 }
 
 fn transcript_body(text: impl Into<String>, target: Target) -> Element<'static, Message> {
     widget::container(selectable_prose::plain(
         text,
-        design::TEXT_TRANSCRIPT,
-        iced::Font::default(),
+        design::text_transcript(),
+        design::chat_font(),
         target,
     ))
     .width(Length::Fill)
@@ -298,9 +299,11 @@ const PREVIEW_TURNS: usize = 8;
 /// The composer's own line height and inner padding.
 ///
 /// Named because the composer's height is computed from the draft rather than
-/// fixed, so the two constants have to agree with what the editor draws.
+/// fixed, so the two have to agree with what the editor draws.
 /// iced's default line height, 1.4 em, at the editor's prose size.
-const COMPOSER_LINE_HEIGHT: f32 = design::TEXT_PROSE * 1.4;
+fn composer_line_height() -> f32 {
+    design::text_transcript() * 1.4
+}
 /// Where the composer's glyphs and captions start: the `+` glyph, and the
 /// suggestion hint and footer aligned beneath it.
 const COMPOSER_PADDING: f32 =
@@ -308,16 +311,20 @@ const COMPOSER_PADDING: f32 =
 /// The controls' inset from the composer's sides, the same as from its foot,
 /// so the hover square of `+` or send sits evenly in the composer's corner,
 /// concentric with it.
-const COMPOSER_TOOLBAR_PADDING: f32 = COMPOSER_CONTROL_INSET;
+const COMPOSER_TOOLBAR_PADDING: f32 = space::XS;
 /// The editor's vertical inset in the composer row.
 ///
 /// A single line of text is then as tall as a control with a small margin on
 /// either side, so the row is no taller than its buttons need.
-const COMPOSER_INSET_Y: f32 =
-    (design::PRIMARY_CONTROL_SIZE + 2.0 * space::XS - COMPOSER_LINE_HEIGHT) / 2.0;
+/// Text taller than its controls keeps the small margin.
+fn composer_inset_y() -> f32 {
+    ((design::PRIMARY_CONTROL_SIZE + 2.0 * space::XS - composer_line_height()) / 2.0).max(space::XS)
+}
 /// How far a scrolled draft runs on into the editor's vertical inset (#2824):
 /// up to the composer's border, never over it.
-const COMPOSER_TEXT_REACH: f32 = COMPOSER_INSET_Y - design::BORDER_WIDTH;
+fn composer_text_reach() -> f32 {
+    composer_inset_y() - design::BORDER_WIDTH
+}
 /// The height of an attachment's chip, an image's or a file's.
 const ATTACHMENT_CHIP: f32 = 40.0;
 /// How tall a picture above the message is, and the widest and narrowest it
@@ -506,7 +513,7 @@ fn quoted_lines(
         design::added_text(&theme).color,
         design::removed_text(&theme).color,
     );
-    let size = iced::Pixels(design::TEXT_BODY);
+    let size = iced::Pixels(design::text_body());
     let font = syntax_fences::CodeBlock::FONT;
     let code = match sent {
         Some((identity, find)) => prose::code_text(
@@ -892,12 +899,13 @@ fn attachment_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
 /// The composer editor's padding: its vertical inset, and its sides with the
 /// rail for the vertical scrollbar.
 fn composer_editor_padding() -> iced::Padding {
-    design::with_vertical_rail(iced::Padding::from([COMPOSER_INSET_Y, space::XS]))
+    design::with_vertical_rail(iced::Padding::from([composer_inset_y(), space::XS]))
 }
 /// How far a composer control sits above the row's foot: centered on a single
 /// line of text, and beside the last line of a longer one.
-const COMPOSER_CONTROL_INSET: f32 =
-    COMPOSER_INSET_Y + (COMPOSER_LINE_HEIGHT - design::PRIMARY_CONTROL_SIZE) / 2.0;
+fn composer_control_inset() -> f32 {
+    composer_inset_y() + (composer_line_height() - design::PRIMARY_CONTROL_SIZE) / 2.0
+}
 
 /// The widest a user's message is drawn.
 ///
@@ -934,7 +942,9 @@ const MESSAGE_ACTION_FOOTER: f32 = 0.0;
 /// What one row of the timeline draws: its line box and the padding above
 /// and below it. Rows are [`step::GAP_XS`] apart, so this plus that gap is
 /// the timeline's pitch.
-pub(super) const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_XS;
+pub(super) fn timeline_row() -> f32 {
+    design::line_transcript() + 2.0 * step::GAP_XS
+}
 
 /// How tall a row is taken to be until it is first measured, so a long
 /// transcript scrolls without the rows below a mounted one jumping: one
@@ -942,13 +952,14 @@ pub(super) const TIMELINE_ROW: f32 = design::LINE_TRANSCRIPT + 2.0 * step::GAP_X
 /// many lines as its length would fill at `width`, set as answers are.
 /// Either way with the room its actions reserve beneath it.
 fn row_estimate(item: &chat::Item, rhythm: Rhythm, footer: f32, width: f32) -> f32 {
+    let transcript_size = design::text_transcript();
     let drawn = match (rhythm, CachedItem::prose(&item.content)) {
-        (Rhythm::Line, _) | (_, None) => TIMELINE_ROW,
+        (Rhythm::Line, _) | (_, None) => timeline_row(),
         (_, Some(body)) => {
             // About half an em a character, on average, at the prose size.
-            let per_line = (width / (design::TEXT_TRANSCRIPT / 2.0)).max(20.0);
+            let per_line = (width / (transcript_size / 2.0)).max(20.0);
             let line = iced::widget::text::LineHeight::default()
-                .to_absolute(design::TEXT_TRANSCRIPT.into())
+                .to_absolute(transcript_size.into())
                 .0;
             (body.len() as f32 / per_line).ceil().max(1.0) * line
         }
@@ -1039,7 +1050,7 @@ impl<'a> VirtualRows<'a> {
     /// A single-line row on the timeline rhythm (e.g. a turn-state row).
     fn push_line(&mut self, row: Element<'a, Message>) -> usize {
         self.append(
-            virtualized::Row::once(0, 0, TIMELINE_ROW, None, move || row),
+            virtualized::Row::once(0, 0, timeline_row(), None, move || row),
             Some(Rhythm::Line),
             0.0,
         )
@@ -2621,7 +2632,7 @@ fn notice_entry(message: &str, target: Target, identity: u64) -> Element<'static
                         .color(design::warning_color(&cosmic::theme::active())),
                 ]
                 .into(),
-                design::TEXT_CAPTION.into(),
+                design::text_caption().into(),
                 iced::Font::default(),
                 target,
                 None,
@@ -4867,7 +4878,7 @@ fn pause_row<'a>(id: &str, millis: u64) -> virtualized::Row<'a, Message> {
     virtualized::Row::once(
         selection::logical_identity(id, &[9]),
         millis,
-        step::GAP_XS + TIMELINE_ROW,
+        step::GAP_XS + timeline_row(),
         None,
         move || pause_line(millis),
     )
@@ -5095,7 +5106,7 @@ fn field_view<'a>(
             .id(question_text_id(target, request, index))
             .name(name)
             .secure(field.secret)
-            .size(design::TEXT_BODY)
+            .size(design::text_body())
             .on_input_maybe(available.then_some(move |value| {
                 action(Action::Field(
                     target,

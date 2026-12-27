@@ -90,7 +90,7 @@ where
         on_select: Box::new(on_select),
         placeholder: None,
         width: Length::Shrink,
-        text_size: design::TEXT_BODY,
+        text_size: design::text_body(),
         quiet: false,
     }
 }
@@ -287,7 +287,7 @@ fn measure_label(label: &str, text_size: f32, bold: bool) -> f32 {
         content: label.to_owned(),
         bounds: Size::new(f32::MAX, f32::MAX),
         size: Pixels(text_size),
-        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
         font,
         align_x: text::Alignment::Left,
         align_y: alignment::Vertical::Top,
@@ -654,9 +654,9 @@ where
                     renderer,
                     Text {
                         content: content.to_owned(),
-                        bounds: Size::new(f32::INFINITY, design::LINE_BODY),
+                        bounds: Size::new(f32::INFINITY, design::line_body()),
                         size: Pixels(self.text_size),
-                        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+                        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
                         font: cosmic::font::default(),
                         align_x: text::Alignment::Left,
                         align_y: alignment::Vertical::Center,
@@ -1195,9 +1195,9 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     renderer,
                     Text {
                         content: option.as_ref().to_owned(),
-                        bounds: Size::new(f32::INFINITY, design::LINE_BODY),
+                        bounds: Size::new(f32::INFINITY, design::line_body()),
                         size: Pixels(self.text_size),
-                        line_height: text::LineHeight::Absolute(Pixels(design::LINE_BODY)),
+                        line_height: text::LineHeight::Absolute(Pixels(design::line_body())),
                         font: if is_selected {
                             design::heading_font()
                         } else {

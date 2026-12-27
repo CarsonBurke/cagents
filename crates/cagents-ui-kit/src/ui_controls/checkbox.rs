@@ -123,8 +123,8 @@ impl<'a, Message> Checkbox<'a, Message> {
             wrapping: Wrapping::default(),
             size: tile::SIZE,
             text: Label {
-                size: design::TEXT_BODY,
-                line: design::LINE_BODY,
+                size: design::text_body(),
+                line: design::line_body(),
                 gap: space::S,
             },
         }
@@ -195,8 +195,8 @@ impl<'a, Message> Checkbox<'a, Message> {
     pub fn caption(mut self) -> Self {
         self.size = f32::from(design::LEADING_ICON_SIZE);
         self.text = Label {
-            size: design::TEXT_CAPTION,
-            line: design::LINE_CAPTION,
+            size: design::text_caption(),
+            line: design::line_caption(),
             gap: space::XS + space::XXS,
         };
         self

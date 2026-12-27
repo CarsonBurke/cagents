@@ -575,8 +575,8 @@ fn shape_caption(content: &str, font: cosmic::iced::Font) -> CaptionParagraph {
     CaptionParagraph::with_text(text::Text {
         content,
         bounds: Size::new(f32::INFINITY, f32::INFINITY),
-        size: Pixels(design::TEXT_CAPTION),
-        line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
+        size: Pixels(design::text_caption()),
+        line_height: text::LineHeight::Absolute(Pixels(design::line_caption())),
         font,
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,
@@ -654,7 +654,7 @@ impl CaptionMetrics {
         let full = shape_caption("100%", font).min_bounds();
         let dash = shape_caption("—", font).min_bounds();
         let value_slot_width = full.width.max(dash.width).ceil();
-        let line_height = full.height.max(dash.height).max(design::LINE_CAPTION);
+        let line_height = full.height.max(dash.height).max(design::line_caption());
         let full = shape_caption("full", font);
         let full_width = full.min_bounds().width.ceil();
         Self {

@@ -857,7 +857,7 @@ fn a_pull_request_title_runs_under_its_hidden_actions() {
         let [row, .., browser] = focusables[..] else {
             panic!("the row and its actions: {focusables:?}");
         };
-        assert_eq!(row.height, list::TWO_LINE_HEIGHT, "two-line PR row");
+        assert_eq!(row.height, list::two_line_height(), "two-line PR row");
         assert!(
             subtitle_num.y >= resting.y + resting.height - 0.5,
             "number {subtitle_num:?} sits on the second line below title {resting:?}"

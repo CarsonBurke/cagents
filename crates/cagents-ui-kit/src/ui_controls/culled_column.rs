@@ -109,13 +109,14 @@ impl<Message> CulledColumn<'_, Message> {
 
 #[derive(Default)]
 struct State {
-    /// Measured row heights, by key, at `width`.
+    /// Measured row heights, by key, at `width` and `typography`.
     heights: HashMap<u64, f32>,
     /// The sum of `heights`, for their mean.
     measured: f32,
     /// The height assumed for rows not yet measured.
     assumed: Option<f32>,
     width: f32,
+    typography: u64,
     /// The gap between rows, as the last layout placed them.
     spacing: f32,
     /// The keys whose trees are `tree.children`, in order.
@@ -377,9 +378,11 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             let end = (tops[tops.len() - 1] - self.spacing + past_view).max(0.0);
             anchor.map(|(index, offset)| (tops[index] + offset).min(end))
         };
-        if (state.width - width).abs() > 0.5 {
+        let typography = crate::design::typography_epoch();
+        if (state.width - width).abs() > 0.5 || state.typography != typography {
             state.forget_heights();
             state.width = width;
+            state.typography = typography;
         }
         state.prune(&self.keys);
         let tops = self.tops(state);

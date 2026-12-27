@@ -1169,7 +1169,7 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     let line = |text: String| {
         design::caption(text)
             .line_height(iced::widget::text::LineHeight::Absolute(
-                list::CAPTION_LINE.into(),
+                list::caption_line().into(),
             ))
             .wrapping(iced::widget::text::Wrapping::Word)
             .width(Length::Fill)
@@ -1777,7 +1777,7 @@ fn subtitle<'a>(
         line.push(
             crate::ui_controls::FadeText::caption(number)
                 .line_height(iced::widget::text::LineHeight::Absolute(
-                    list::CAPTION_LINE.into(),
+                    list::caption_line().into(),
                 ))
                 .whole()
                 .into(),

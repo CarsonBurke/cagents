@@ -429,9 +429,9 @@ impl Cagents {
                 .size(design::ROW_ICON_SIZE)
                 .into(),
             widget::text(label)
-                .size(design::TEXT_BODY)
+                .size(design::text_body())
                 .line_height(iced::widget::text::LineHeight::Absolute(
-                    design::LINE_BODY.into(),
+                    design::line_body().into(),
                 ))
                 .wrapping(iced::widget::text::Wrapping::None)
                 .into(),

@@ -555,10 +555,10 @@ impl FileList {
     pub(super) fn built(&self, count: usize) -> std::ops::Range<usize> {
         // A resize that makes every row fit stops the scrollable reporting
         // its size. Keep short lists whole even under the previous viewport.
-        if FILE_ROWS.content(count) <= FILE_DIALOG_MAX_HEIGHT {
+        if file_rows().content(count) <= FILE_DIALOG_MAX_HEIGHT {
             0..count
         } else {
-            FILE_ROWS.built(self.scroll.offset(), self.viewport(), count)
+            file_rows().built(self.scroll.offset(), self.viewport(), count)
         }
     }
 

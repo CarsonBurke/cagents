@@ -33,13 +33,16 @@ const COPY_DELAY: Duration = Duration::from_millis(100);
 const SAVING: &str = "Saving…";
 const FILE_ROW_PADDING_Y: f32 = 6.0;
 const FILE_DIALOG_MAX_HEIGHT: f32 = 820.0;
-const FILE_ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
-    // A single body line next to a 16 px file icon, with the button's padding.
-    height: design::LINE_BODY + 2.0 * FILE_ROW_PADDING_Y,
-    gap: space::XXS,
-    padding: 0.0,
-    rail_in_padding: false,
-};
+
+fn file_rows() -> crate::interaction::UniformRows {
+    crate::interaction::UniformRows {
+        // A single body line next to a 16 px file icon, with the button's padding.
+        height: design::line_body() + 2.0 * FILE_ROW_PADDING_Y,
+        gap: space::XXS,
+        padding: 0.0,
+        rail_in_padding: false,
+    }
+}
 
 fn content_matches_str(content: &text_editor::Content<cosmic::Renderer>, expected: &str) -> bool {
     let line_count = content.line_count();
@@ -4428,7 +4431,7 @@ impl Cagents {
         let count = entries.len();
         let list = &mut self.device_ui.file_list;
         list.focused.set(Some(index));
-        let offset = FILE_ROWS.reveal(index, list.viewport(), count, list.scroll.current());
+        let offset = file_rows().reveal(index, list.viewport(), count, list.scroll.current());
         list.scroll.scroll_to(offset);
         // The list may just have entered the widget tree. Mount the row and
         // restore its scroll position before giving it the keyboard.
@@ -5232,7 +5235,7 @@ impl Cagents {
                 .padding([space::L, 0.0])
                 .into()
         } else {
-            let rows = FILE_ROWS.keyed_column(
+            let rows = file_rows().keyed_column(
                 viewport.built(state.entries.len()),
                 state.entries.len(),
                 viewport.keyboard_rows(state.busy),
@@ -5245,7 +5248,7 @@ impl Cagents {
             );
             // Scrolling is told only when it would build other rows, not on
             // every frame it moves.
-            FILE_ROWS.report_scroll(
+            file_rows().report_scroll(
                 crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
                     widget::scrollable(rows)
                         .id(widget::Id::new(FILE_LIST_SCROLL))
@@ -5303,7 +5306,7 @@ impl Cagents {
         .selected(selected)
         .class(crate::ui_controls::control_style(selected, None))
         .padding([FILE_ROW_PADDING_Y, space::S])
-        .height(FILE_ROWS.height)
+        .height(file_rows().height)
         .width(Length::Fill)
         // A link to a folder opens the folder it names. A linked
         // file stays unread: the device reads files only beneath

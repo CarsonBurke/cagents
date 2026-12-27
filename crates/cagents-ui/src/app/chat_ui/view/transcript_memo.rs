@@ -471,7 +471,7 @@ impl Runtime {
         let estimate = match (card, open) {
             (true, _) => 120.0,
             (false, true) => 140.0,
-            (false, false) => TIMELINE_ROW,
+            (false, false) => timeline_row(),
         };
         let spec = LogicalRowSpec {
             key: key.finish(),
@@ -524,7 +524,7 @@ impl Runtime {
 
         let items = &self.snapshot.items;
         let mut common = self.turn_common_hasher(turn, dark);
-        prose::inks(&settings.style).hash(&mut common);
+        prose::appearance(&settings).hash(&mut common);
         let mut leading = Vec::with_capacity(2);
         leading.push(self.find_anchor(&turn.key));
         let mut rows = 0usize;
@@ -716,7 +716,7 @@ impl Runtime {
                     self.attached_files_estimate(turn, part, content_width)
                 }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
-                (TurnPart::Worked, _) => TIMELINE_ROW,
+                (TurnPart::Worked, _) => timeline_row(),
                 (TurnPart::Card(_), Some(item)) => self.card_estimate(
                     item,
                     cached.and_then(|cached| cached.coordination.as_deref()),
@@ -1011,7 +1011,7 @@ impl Runtime {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
-                estimate: TIMELINE_ROW,
+                estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
                 footer: 0.0,
@@ -1173,7 +1173,7 @@ impl Runtime {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: 0,
-                estimate: TIMELINE_ROW,
+                estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
                 footer: 0.0,
@@ -1253,7 +1253,7 @@ impl Runtime {
             target: self.target,
             dark,
             syntax_theme: self.syntax_theme,
-            prose_inks: hash_value(&prose::inks(&settings.style)),
+            prose_inks: hash_value(&prose::appearance(&settings)),
             content_width_bits: content_width.to_bits(),
             tool_groups_expanded: self.tool_groups_expanded,
             failure_revision: self.failure_ui.revision,
@@ -3824,5 +3824,27 @@ mod tests {
         let _ = elem2.as_widget_mut().layout(&mut tree, &renderer, &limits);
         assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 1);
         assert_eq!(runtime.transcript_memo.borrow().fast_hits, 1);
+    }
+
+    #[test]
+    fn changing_chat_font_family_or_size_invalidates_prose_appearance_fingerprint() {
+        let theme = cosmic::theme::active();
+        let base = design::markdown_settings_with_font(&theme, 14.0, iced::Font::default());
+        let larger = design::markdown_settings_with_font(&theme, 18.0, iced::Font::default());
+        let serif = design::markdown_settings_with_font(
+            &theme,
+            14.0,
+            design::named_font("Source Serif 4", iced::Font::default()),
+        );
+        assert_ne!(
+            hash_value(&prose::appearance(&base)),
+            hash_value(&prose::appearance(&larger)),
+            "changing chat font size must invalidate retained prose rows"
+        );
+        assert_ne!(
+            hash_value(&prose::appearance(&base)),
+            hash_value(&prose::appearance(&serif)),
+            "changing chat font family must invalidate retained prose rows"
+        );
     }
 }

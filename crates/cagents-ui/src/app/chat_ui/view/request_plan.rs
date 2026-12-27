@@ -124,7 +124,7 @@ pub(super) fn plan_card_in<'a>(
         let lead = match current {
             Some(entry) => widget::container(step_marker(entry.status))
                 .center_x(PLAN_MARKER)
-                .center_y(design::LINE_BODY)
+                .center_y(design::line_body())
                 .into(),
             None => tinted(Icon::Check, design::success_color),
         };
@@ -230,7 +230,7 @@ pub(super) fn plan_card_in<'a>(
                 // The marker sits on the step's first line, not its middle.
                 widget::container(marker)
                     .center_x(PLAN_MARKER)
-                    .center_y(design::LINE_BODY)
+                    .center_y(design::line_body())
                     .into(),
                 text,
             ])

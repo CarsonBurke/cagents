@@ -371,8 +371,8 @@ fn shape_elapsed(content: &str, font: cosmic::iced::Font) -> CaptionParagraph {
     CaptionParagraph::with_text(text::Text {
         content,
         bounds: Size::new(f32::INFINITY, f32::INFINITY),
-        size: Pixels(design::TEXT_CAPTION),
-        line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
+        size: Pixels(design::text_caption()),
+        line_height: text::LineHeight::Absolute(Pixels(design::line_caption())),
         font,
         align_x: text::Alignment::Left,
         align_y: iced::alignment::Vertical::Top,
@@ -493,7 +493,7 @@ impl ElapsedLabelState {
                 let bounds = paragraph.min_bounds();
                 iced::Size::new(
                     bounds.width.ceil(),
-                    bounds.height.max(design::LINE_CAPTION).ceil(),
+                    bounds.height.max(design::line_caption()).ceil(),
                 )
             }
             None => iced::Size::ZERO,

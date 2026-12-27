@@ -1,4 +1,4 @@
-//! Editable monospace-font combobox for Settings rows, composed from the
+//! Editable font combobox for Settings rows, composed from the
 //! shared `cagents-ui-kit` editable field, listbox, option rows, and scrolling
 //! popover.
 
@@ -21,6 +21,9 @@ use crate::form::{SettingsDraft, SettingsField};
 
 pub(super) const TERMINAL_FONT_UNSET: &str = "System monospace";
 pub(super) const MISSING_FONT_WARNING: &str = "Not installed; using system monospace";
+pub(super) const INTERFACE_FONT_UNSET: &str = "System default";
+pub(super) const CHAT_FONT_UNSET: &str = "Same as the interface";
+pub(super) const MISSING_TEXT_FONT_WARNING: &str = "Not installed; using another font";
 
 const FONT_MENU_MAX_HEIGHT: f32 = 280.0;
 const FONT_MENU_PAGE_ROWS: usize = 8;
@@ -41,7 +44,7 @@ impl FontOption {
     }
 }
 
-/// Ephemeral dropdown state for the editable monospace-font comboboxes in
+/// Ephemeral dropdown state for the editable font comboboxes in
 /// Settings. At most one font dropdown is open at a time.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FontPicker {
@@ -58,7 +61,7 @@ struct OpenFontPicker {
     highlighted: Option<usize>,
 }
 
-/// Interactions produced by a monospace-font combobox row.
+/// Interactions produced by a font combobox row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontPickerAction {
     /// Toggle the dropdown open or closed from its trailing chevron button.
@@ -145,7 +148,7 @@ impl FontPicker {
 
     /// Opens or updates filtered suggestions when a font draft changes.
     pub fn on_draft_changed(&mut self, field: SettingsField, value: &str) {
-        self.on_draft_changed_with_families(field, value, installed_monospace_fonts());
+        self.on_draft_changed_with_families(field, value, installed_fonts(field));
     }
 
     fn on_draft_changed_with_families(
@@ -174,17 +177,20 @@ impl FontPicker {
 
     /// Applies `action` against the current settings `draft`.
     pub fn update(&mut self, action: FontPickerAction, draft: &SettingsDraft) -> FontPickerEffect {
-        let current = match &action {
+        let field = match &action {
             FontPickerAction::Toggle(field)
             | FontPickerAction::Focused(field)
             | FontPickerAction::Unfocused(field)
             | FontPickerAction::Open(field)
             | FontPickerAction::Step { field, .. }
             | FontPickerAction::Submit { field, .. }
-            | FontPickerAction::Pick { field, .. } => draft_value(draft, *field),
-            FontPickerAction::Close | FontPickerAction::Dismiss(_) => "",
+            | FontPickerAction::Pick { field, .. } => Some(*field),
+            FontPickerAction::Close | FontPickerAction::Dismiss(_) => None,
         };
-        self.update_with_families(action, current, installed_monospace_fonts())
+        let (current, installed) = field.map_or(("", &[][..]), |field| {
+            (draft_value(draft, field), installed_fonts(field))
+        });
+        self.update_with_families(action, current, installed)
     }
 
     fn open_all(
@@ -353,6 +359,8 @@ fn field_key(field: SettingsField) -> &'static str {
     match field {
         SettingsField::TerminalFontFamily => "terminal",
         SettingsField::EditorFontFamily => "editor",
+        SettingsField::InterfaceFontFamily => "interface",
+        SettingsField::ChatFontFamily => "chat",
         _ => "font",
     }
 }
@@ -361,6 +369,8 @@ fn unset_label(field: SettingsField) -> Option<&'static str> {
     match field {
         SettingsField::TerminalFontFamily => Some(TERMINAL_FONT_UNSET),
         SettingsField::EditorFontFamily => Some(SAME_AS_TERMINAL),
+        SettingsField::InterfaceFontFamily => Some(INTERFACE_FONT_UNSET),
+        SettingsField::ChatFontFamily => Some(CHAT_FONT_UNSET),
         _ => None,
     }
 }
@@ -369,6 +379,8 @@ fn draft_value(draft: &SettingsDraft, field: SettingsField) -> &str {
     match field {
         SettingsField::TerminalFontFamily => &draft.terminal_font_family,
         SettingsField::EditorFontFamily => &draft.editor_font_family,
+        SettingsField::InterfaceFontFamily => &draft.interface_font_family,
+        SettingsField::ChatFontFamily => &draft.chat_font_family,
         _ => "",
     }
 }
@@ -391,6 +403,41 @@ fn scroll_id(field: SettingsField) -> widget::Id {
 
 fn option_id(field: SettingsField, index: usize) -> widget::Id {
     ui_controls::listbox::option_id(format!("settings.font.{}.option.{index}", field_key(field)))
+}
+
+/// Whether `field` names a font for text rather than for code and terminals.
+fn sets_text(field: SettingsField) -> bool {
+    matches!(
+        field,
+        SettingsField::InterfaceFontFamily | SettingsField::ChatFontFamily
+    )
+}
+
+/// The installed families `field` offers.
+fn installed_fonts(field: SettingsField) -> &'static [String] {
+    if sets_text(field) {
+        installed_text_fonts()
+    } else {
+        installed_monospace_fonts()
+    }
+}
+
+fn installed_text_fonts() -> &'static [String] {
+    static FAMILIES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        let fonts = cosmic::iced::advanced::graphics::text::font_system()
+            .read()
+            .unwrap_or_else(|error| error.into_inner());
+        let mut names: Vec<_> = fonts
+            .db()
+            .faces()
+            .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+            .filter(|name| !name.trim().is_empty() && name != "Iced-Icons")
+            .collect();
+        names.sort_by_cached_key(|name| name.to_lowercase());
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
+    });
+    FAMILIES.as_slice()
 }
 
 fn installed_monospace_fonts() -> &'static [String] {
@@ -422,7 +469,7 @@ fn named_monospace(name: &str) -> bool {
         .any(|word| ["Mono", "Monospace", "Nerd"].contains(&word))
 }
 
-fn is_installed_monospace(family: &str, installed: &[String]) -> bool {
+fn is_installed(family: &str, installed: &[String]) -> bool {
     let family = family.trim();
     family.is_empty()
         || installed
@@ -469,27 +516,28 @@ fn visible_indices(options: &[FontOption], family: &str, filtering: bool) -> Vec
         .collect()
 }
 
-/// An editable font combobox backed by the fixed-pitch families installed here.
+/// An editable font combobox backed by the families installed here that suit
+/// `field`.
 /// `unset` is what an empty value means. Any non-empty family not present in
 /// the installed list still saves, with an inline fallback warning.
-pub(super) fn monospace_font_setting<'a>(
+pub(super) fn font_setting<'a>(
     family: &'a str,
     unset: &'static str,
     field: SettingsField,
     invalid: &'a HashMap<SettingsField, String>,
     picker: &FontPicker,
 ) -> Setting<'a, Action> {
-    monospace_font_setting_with_families(
+    font_setting_with_families(
         family,
         unset,
         field,
         invalid,
         picker,
-        installed_monospace_fonts(),
+        installed_fonts(field),
     )
 }
 
-pub(super) fn monospace_font_setting_with_families<'a>(
+pub(super) fn font_setting_with_families<'a>(
     family: &'a str,
     unset: &'static str,
     field: SettingsField,
@@ -519,7 +567,11 @@ pub(super) fn monospace_font_setting_with_families<'a>(
     };
 
     let error = invalid.get(&field).map(String::as_str);
-    let warning = (!is_installed_monospace(family, installed)).then_some(MISSING_FONT_WARNING);
+    let warning = (!is_installed(family, installed)).then_some(if sets_text(field) {
+        MISSING_TEXT_FONT_WARNING
+    } else {
+        MISSING_FONT_WARNING
+    });
 
     let mut input = ui_controls::field::text(unset, family)
         .name(field.label())
@@ -649,9 +701,18 @@ pub(super) fn monospace_font_setting_with_families<'a>(
     let mut setting = setting_field(field.label(), "", control)
         .error(error)
         .warning(warning)
-        .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")
+        .keywords(match field {
+            SettingsField::InterfaceFontFamily => {
+                "interface font family ui sans interface_font_family"
+            }
+            SettingsField::ChatFontFamily => {
+                "chat markdown prose font family reading chat_font_family"
+            }
+            _ => "font family monospace fixed-pitch installed monospace fonts nerd font",
+        })
         .keywords(unset);
-    if !installed.is_empty() {
+    // Every installed family would answer any search with these two settings.
+    if !sets_text(field) && !installed.is_empty() {
         setting = setting.keywords(installed.join(" "));
     }
     setting
@@ -720,7 +781,7 @@ mod tests {
         settings_group(
             "Text",
             "",
-            vec![monospace_font_setting_with_families(
+            vec![font_setting_with_families(
                 value, unset, field, invalid, picker, families,
             )],
         )
@@ -929,6 +990,19 @@ mod tests {
             &mut renderer,
         );
         assert!(!picker.is_open(), "outside click closes the dropdown");
+    }
+
+    #[test]
+    fn text_fonts_suggest_as_you_type() {
+        let families = vec!["Inter".to_owned(), "Source Serif 4".to_owned()];
+        for field in [
+            SettingsField::InterfaceFontFamily,
+            SettingsField::ChatFontFamily,
+        ] {
+            let mut picker = FontPicker::default();
+            picker.on_draft_changed_with_families(field, "serif", &families);
+            assert!(picker.is_open_for(field), "{field:?}");
+        }
     }
 
     #[test]

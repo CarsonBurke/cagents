@@ -4035,7 +4035,7 @@ impl State {
                     let theme = cosmic::theme::active();
                     crate::code_fence::view(
                         items,
-                        design::markdown_settings(&theme, design::TEXT_BODY),
+                        design::markdown_settings(&theme, design::text_body()),
                         &self.discussion.fences,
                     )
                     .map(|uri| Action::OpenLink(uri.to_string()))
@@ -4240,7 +4240,7 @@ impl State {
                         &composer.markdown,
                         crate::design::markdown_settings(
                             &cosmic::theme::active(),
-                            crate::design::TEXT_BODY,
+                            crate::design::text_body(),
                         ),
                         &composer.fences,
                     )

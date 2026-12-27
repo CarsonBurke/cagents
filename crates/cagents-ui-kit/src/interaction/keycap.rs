@@ -214,7 +214,9 @@ const SEPARATOR_INK: f32 = 0.42;
 const CAP_PADDING: f32 = space::XS + 1.0;
 /// The narrowest a cap is: a little wider than it is tall, so a cap holding
 /// one letter is not a sliver beside `Ctrl` and a row of them reads as keys.
-pub const MIN_CAP_WIDTH: f32 = design::LINE_CAPTION + space::XS;
+pub fn min_cap_width() -> f32 {
+    design::line_caption() + space::XS
+}
 /// Between the caps of one chord.
 pub const CAP_GAP: f32 = space::XXS;
 /// Between chords shown side by side, such as the several bound to one
@@ -322,7 +324,8 @@ pub fn key_hints_height(hints: &[(&str, &str)], width: f32) -> f32 {
             .keys()
             .into_iter()
             .map(|key| {
-                (design::caption_width_bound(key) + 2.0 * CAP_PADDING).max(MIN_CAP_WIDTH) + CAP_GAP
+                (design::caption_width_bound(key) + 2.0 * CAP_PADDING).max(min_cap_width())
+                    + CAP_GAP
             })
             .sum::<f32>()
             + space::XS;
@@ -334,8 +337,10 @@ pub fn key_hints_height(hints: &[(&str, &str)], width: f32) -> f32 {
         if height > 0.0 {
             height += space::XS;
         }
-        let lines = (action / (width - caps).max(MIN_CAP_WIDTH)).ceil().max(1.0);
-        height += lines * design::LINE_CAPTION;
+        let lines = (action / (width - caps).max(min_cap_width()))
+            .ceil()
+            .max(1.0);
+        height += lines * design::line_caption();
         // Words that wrap leave no room beside them.
         room = if lines > 1.0 {
             0.0
@@ -349,16 +354,16 @@ pub fn key_hints_height(hints: &[(&str, &str)], width: f32) -> f32 {
 fn cap<'a, Message: 'a>(key: String) -> Element<'a, Message> {
     Element::new(Cap {
         key: widget::text::caption(key)
-            .size(design::TEXT_CAPTION)
+            .size(design::text_caption())
             .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-                design::LINE_CAPTION.into(),
+                design::line_caption().into(),
             ))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     })
 }
 
-/// One key cap: its key centered in an outline at least [`MIN_CAP_WIDTH`]
+/// One key cap: its key centered in an outline at least [`min_cap_width`]
 /// wide.
 struct Cap<'a, Message> {
     key: Element<'a, Message>,
@@ -393,7 +398,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Cap<'_, Message> {
             Length::Shrink,
             Length::Shrink,
             Size::new(
-                (inner.width + 2.0 * CAP_PADDING).max(MIN_CAP_WIDTH),
+                (inner.width + 2.0 * CAP_PADDING).max(min_cap_width()),
                 inner.height,
             ),
         );
@@ -465,9 +470,9 @@ impl<Message> Widget<Message, Theme, Renderer> for Cap<'_, Message> {
 fn chord_separator<'a, Message: 'a>() -> Element<'a, Message> {
     Element::new(ChordSeparator {
         slash: widget::text::caption("/")
-            .size(design::TEXT_CAPTION)
+            .size(design::text_caption())
             .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
-                design::LINE_CAPTION.into(),
+                design::line_caption().into(),
             ))
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
@@ -509,7 +514,7 @@ impl<Message> Widget<Message, Theme, Renderer> for ChordSeparator<'_, Message> {
         let size = limits.resolve(
             Length::Shrink,
             Length::Shrink,
-            Size::new(inner.width, inner.height.max(design::LINE_CAPTION)),
+            Size::new(inner.width, inner.height.max(design::line_caption())),
         );
         let slash = slash.move_to(Point::new(
             0.0,
@@ -788,8 +793,8 @@ mod tests {
         let node = layout_of("Alt+I");
         let caps: Vec<Rectangle> = node.children().iter().map(|cap| cap.bounds()).collect();
         assert_eq!(caps.len(), 2);
-        assert!(caps[1].width >= MIN_CAP_WIDTH, "{caps:?}");
-        assert!(caps[0].width > caps[1].width || caps[0].width >= MIN_CAP_WIDTH);
+        assert!(caps[1].width >= min_cap_width(), "{caps:?}");
+        assert!(caps[0].width > caps[1].width || caps[0].width >= min_cap_width());
         assert_eq!(caps[0].y, caps[1].y);
         // The letter is centered in its cap.
         let letter = node.children()[1].children()[0].bounds();

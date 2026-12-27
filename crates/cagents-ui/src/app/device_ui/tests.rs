@@ -58,7 +58,7 @@ fn file_list_entries() -> Vec<crate::device_service::Entry> {
 
 #[test]
 fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
-    let view = 10.0 * FILE_ROWS.pitch();
+    let view = 10.0 * file_rows().pitch();
     let mut list = FileList::default();
     list.scroll.reported(0.0, view);
     assert_eq!(list.built(0), 0..0);
@@ -66,15 +66,15 @@ fn device_file_window_projects_only_nearby_rows_and_clamps_after_reload() {
 
     // A partially visible first row at a deep offset, with one viewport
     // of overscan on each side.
-    list.scroll.reported(FILE_ROWS.top(12_000) + 1.0, view);
+    list.scroll.reported(file_rows().top(12_000) + 1.0, view);
     assert_eq!(list.built(20_000), 11_990..12_021);
     assert_eq!(list.built(30), 9..30);
     assert_eq!(list.built(3), 0..3);
 
-    list.scroll.reported(FILE_ROWS.top(20_000), view);
+    list.scroll.reported(file_rows().top(20_000), view);
     assert_eq!(list.built(20_000), 19_979..20_000);
 
-    list.scroll.reported(FILE_ROWS.top(20_000), 132.0);
+    list.scroll.reported(file_rows().top(20_000), 132.0);
     assert_eq!(
         list.built(15),
         0..15,
@@ -135,7 +135,7 @@ fn tab_from_a_wheel_scrolled_file_focuses_the_next_file_in_directory_order() {
             Event::Mouse(mouse::Event::WheelScrolled {
                 delta: mouse::ScrollDelta::Pixels {
                     x: 0.0,
-                    y: -FILE_ROWS.top(300),
+                    y: -file_rows().top(300),
                 },
             }),
         ],
@@ -191,7 +191,7 @@ fn directory_reload_keeps_the_mounted_scroll_position_and_focus() {
     app.device_ui.path = path.into();
     app.device_ui
         .replace_file_entries(path.into(), entries.clone());
-    let offset = FILE_ROWS.top(403);
+    let offset = file_rows().top(403);
     let focus = entry_id("file-407.txt");
     drop(app.update_device(Action::FilesScrolled {
         offset,
@@ -2498,7 +2498,7 @@ fn a_refused_link_read_scrolls_the_new_directory_to_the_top() {
     let entries = file_list_entries();
     app.device_ui
         .replace_file_entries("/remote/old".into(), entries.clone());
-    let offset = FILE_ROWS.top(300);
+    let offset = file_rows().top(300);
     drop(app.update_device(Action::FilesScrolled {
         offset,
         height: 680.0,

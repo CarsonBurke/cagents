@@ -58,7 +58,7 @@ impl RunResult {
             &self.items,
             crate::design::markdown_settings(
                 &cosmic::theme::active(),
-                crate::design::TEXT_TRANSCRIPT,
+                crate::design::text_transcript(),
             ),
             &self.fences,
         )

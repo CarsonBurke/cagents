@@ -309,7 +309,7 @@ pub(super) fn search_view(
     cached: &CachedItem,
     mut settings: markdown::Settings,
 ) -> Element<'static, Message> {
-    settings.text_size = design::TEXT_BODY.into();
+    settings.text_size = design::text_body().into();
     let Some(Content::Search(document)) = runtime.prepared_literal(item) else {
         return design::caption("Loading search results…").into();
     };
@@ -356,7 +356,7 @@ pub(super) fn search_view(
                 let mut settings = settings;
                 settings.style.font = iced::Font::default();
                 if part == 1 {
-                    settings.text_size = design::TEXT_CAPTION.into();
+                    settings.text_size = design::text_caption().into();
                 }
                 settings.style.link_color = design::accent_color(&cosmic::theme::active());
                 fields.push(prose::paragraph(
@@ -399,7 +399,7 @@ pub(super) fn image_field(
     mut settings: markdown::Settings,
 ) -> Option<Element<'static, Message>> {
     if index == 0 {
-        settings.text_size = design::TEXT_BODY.into();
+        settings.text_size = design::text_body().into();
     }
     let Content::Image { document, .. } = runtime.prepared_literal(item)? else {
         return None;
@@ -425,7 +425,7 @@ pub(super) fn notice_body(
         return design::caption("Loading notice…").into();
     };
     let text = notice.body.shown(runtime.row_expanded(item));
-    settings.text_size = design::TEXT_CAPTION.into();
+    settings.text_size = design::text_caption().into();
     settings.style.font = iced::Font::MONOSPACE;
     let identity = selection::logical_identity(&item.id, &[2]);
     let body = prose::paragraph(

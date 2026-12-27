@@ -646,7 +646,7 @@ impl File {
             Some((done, from)) => {
                 let note = |text: String| {
                     ui_controls::fade_text(text)
-                        .size(design::TEXT_CAPTION)
+                        .size(design::text_caption())
                         .class(cosmic::theme::Text::Custom(design::muted_text))
                 };
                 let note: Element<'static, M> = match from {

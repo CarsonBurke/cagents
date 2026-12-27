@@ -1290,7 +1290,7 @@ fn large_paragraphs_lay_out_inline_code_as_small_paragraphs_do() {
     // Paragraphs past the flow threshold are shaped here rather than by
     // iced; inline code set smaller must keep the same lines either way.
     let spans = super::selectable_prose::inline_code_answer_spans(&cosmic::Theme::dark());
-    let size = iced::Pixels(design::TEXT_TRANSCRIPT);
+    let size = iced::Pixels(design::text_transcript());
     let pitch = iced::widget::text::LineHeight::default()
         .to_absolute(size)
         .0;
@@ -2150,7 +2150,7 @@ fn continuous_append_publishes_versioned_progress_and_eventually_exact_final_geo
         Arc::new(result)
     }
     let cache = Cache::default();
-    let style = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT).style;
+    let style = design::markdown_settings(&cosmic::Theme::dark(), design::text_transcript()).style;
     let mut content = markdown::Content::parse(&"word ".repeat(600));
     let mut entry = cache.markdown_entry(7, text(&content), style);
     entry
@@ -2693,7 +2693,7 @@ fn last_geometry_owner_retires_off_thread_after_widget_and_cache_release() {
 
 #[test]
 fn last_flow_entry_request_and_action_retire_real_raw_spans_after_canonical_and_document_owners() {
-    let style = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT).style;
+    let style = design::markdown_settings(&cosmic::Theme::dark(), design::text_transcript()).style;
     for final_owner in 0..3 {
         let (sent, disposed) = std::sync::mpsc::channel();
         let (canonical, document, bytes, expected, styled) = std::thread::spawn(move || {
@@ -2889,7 +2889,7 @@ fn queued_none_flow_results_hold_admission_through_cancellation_error_and_worker
             unreachable!()
         };
         let style =
-            design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT).style;
+            design::markdown_settings(&cosmic::Theme::dark(), design::text_transcript()).style;
         let cache = Cache::default();
         let entry = cache.markdown_entry(95, text.clone(), style);
         let target = Target {

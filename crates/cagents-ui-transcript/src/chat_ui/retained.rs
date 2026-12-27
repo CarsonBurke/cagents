@@ -10,11 +10,15 @@
 //! A widget inside that changes its own size asks for a new layout through the
 //! shell, which is honored here. An overlay (a tooltip) that asks for one only
 //! lays out itself, never the exchange beneath it, so it needs nothing here.
-//! The application loads its fonts before any transcript is shown; a system
-//! font changed while it runs reaches a kept exchange's measurements the next
-//! time the exchange changes or is given different room.
+//! The application loads its fonts before any transcript is shown. Changing the
+//! font settings builds every kept row again; a system font changed while it
+//! runs reaches a kept exchange's measurements the next time the exchange
+//! changes or is given different room.
 
-use crate::chat_stage::{self, Stage};
+use crate::{
+    chat_stage::{self, Stage},
+    design,
+};
 use cosmic::{
     Element,
     iced::{self, Length},
@@ -45,7 +49,7 @@ pub fn kept<'a, Message: 'static>(
     build: impl Fn() -> Element<'static, Message> + 'a,
 ) -> Element<'a, Message> {
     Element::new(Retained {
-        fingerprint,
+        fingerprint: in_typography(fingerprint),
         build: Builder::Repeat(Box::new(build)),
         pending: RefCell::new(None),
     })
@@ -58,7 +62,7 @@ pub(super) fn kept_once<'a, Message: 'static>(
     build: Box<dyn FnOnce() -> Element<'static, Message> + 'a>,
 ) -> Element<'a, Message> {
     Element::new(Retained {
-        fingerprint,
+        fingerprint: in_typography(fingerprint),
         build: Builder::Once(RefCell::new(Some(build))),
         pending: RefCell::new(None),
     })
@@ -79,7 +83,14 @@ pub(super) fn passive<Message: 'static>() -> Element<'static, Message> {
 /// matches `fingerprint`.
 pub(super) fn has_fingerprint<Message: 'static>(tree: &Tree, fingerprint: u64) -> bool {
     tree.tag == tree::Tag::of::<Memo<Message>>()
-        && tree.state.downcast_ref::<Memo<Message>>().fingerprint() == Some(fingerprint)
+        && tree.state.downcast_ref::<Memo<Message>>().fingerprint()
+            == Some(in_typography(fingerprint))
+}
+
+/// `fingerprint` in the fonts now set, which a kept row is built with whatever
+/// it draws.
+fn in_typography(fingerprint: u64) -> u64 {
+    fingerprint ^ design::typography_epoch().wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 enum Builder<'a, Message> {

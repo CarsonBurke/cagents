@@ -950,7 +950,7 @@ fn stranded_discard_notice<'a>(
             "Can’t undo {what} {files} here: this folder may have been moved or replaced \
              since. {kept}"
         ))
-        .size(design::TEXT_CAPTION)
+        .size(design::text_caption())
         .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
         .into(),
@@ -1072,7 +1072,7 @@ fn mutation_problem<'a>(
             widget::selectable_text(&*problem.cause)
                 // With more output than this, Copy takes all of it.
                 .focus_stop(problem.output.is_none())
-                .size(design::TEXT_CAPTION)
+                .size(design::text_caption())
                 .wrapping(Wrapping::WordOrGlyph)
                 .width(Length::Fill),
         );
@@ -1111,7 +1111,7 @@ fn mutation_problem<'a>(
                 widget::container(widget::scrollable(
                     widget::container(
                         widget::selectable_text(&**output)
-                            .size(design::TEXT_CAPTION)
+                            .size(design::text_caption())
                             .font(cosmic::iced::Font::MONOSPACE)
                             .wrapping(Wrapping::WordOrGlyph)
                             .width(Length::Fill),
@@ -4764,8 +4764,8 @@ fn changes_footer<'a>(
             ))
             .font(cosmic::iced::Font::DEFAULT)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
-            .height(Length::Fixed(design::TEXT_BODY * 1.3 + 16.0))
-            .size(design::TEXT_BODY)
+            .height(Length::Fixed(design::text_body() * 1.3 + 16.0))
+            .size(design::text_body())
             .padding([space::S, 10.0])
             .style(commit_description_style)
             .key_binding(move |press| {
@@ -4810,11 +4810,12 @@ fn changes_footer<'a>(
                 key.worktree_id,
             ))
             .height(Length::Fixed(
-                (draft.composer.0.line_count().clamp(2, 4) as f32) * design::TEXT_BODY * 1.3 + 16.0,
+                (draft.composer.0.line_count().clamp(2, 4) as f32) * design::text_body() * 1.3
+                    + 16.0,
             ))
             .font(cosmic::iced::Font::DEFAULT)
             .style(commit_description_style)
-            .size(design::TEXT_BODY)
+            .size(design::text_body())
             .padding([space::XS, space::S])
             .key_binding(move |press| {
                 commit_description_key_binding_for(
