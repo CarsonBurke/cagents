@@ -457,8 +457,7 @@ pub fn run(request: Request) -> Result<(), Box<dyn std::error::Error>> {
                 icon: Some(crate::ui_controls::application_window_icon()),
                 ..iced::window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = crate::window_system::starting_core(window);
             let (shell, task) = Shell::init((
                 core,
                 request

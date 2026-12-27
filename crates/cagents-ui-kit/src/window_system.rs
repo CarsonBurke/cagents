@@ -5,6 +5,18 @@
 use cosmic::app::cosmic::Cosmic;
 use cosmic::iced;
 
+/// What the shell of `window`, an application's only or first, starts from:
+/// the desktop's theme, so that not even its first frame shows the stock one.
+///
+/// Every cagents window opens through `iced::daemon` rather than libcosmic's
+/// `app::run`, which does this for the applications that use it.
+pub fn starting_core(window: iced::window::Id) -> cosmic::Core {
+    cosmic::theme::start_from_system();
+    let mut core = cosmic::Core::default();
+    core.set_main_window_id(Some(window));
+    core
+}
+
 /// Whether the active windowing backend is X11.
 pub fn is_x11() -> bool {
     iced_winit::platform_specific::is_x11()
@@ -187,5 +199,105 @@ mod tests {
     fn macos_always_uses_an_opaque_window() {
         assert!(!select_window_transparent(true, false, false));
         assert!(!select_window_transparent(true, false, true));
+    }
+
+    /// An application that only shows the active theme.
+    struct Shown(cosmic::Core);
+
+    impl cosmic::Application for Shown {
+        type Executor = cosmic::executor::Default;
+        type Flags = ();
+        type Message = ();
+        const APP_ID: &'static str = "dev.cagents.Cagents.ThemeTest";
+
+        fn init(core: cosmic::Core, (): ()) -> (Self, cosmic::app::Task<()>) {
+            (Self(core), cosmic::app::Task::none())
+        }
+        fn core(&self) -> &cosmic::Core {
+            &self.0
+        }
+        fn core_mut(&mut self) -> &mut cosmic::Core {
+            &mut self.0
+        }
+        fn view(&self) -> cosmic::Element<'_, ()> {
+            cosmic::widget::text("").into()
+        }
+    }
+
+    const THEME_TEST: &str = "CAGENTS_STARTING_THEME_TEST";
+
+    /// The active theme is the process's, and the desktop's is read from the
+    /// person's configuration, so this has both to itself.
+    #[test]
+    fn a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts() {
+        if std::env::var_os(THEME_TEST).is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "window_system::tests::a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts",
+                    "--nocapture",
+                ])
+                .env(THEME_TEST, "1")
+                .env("HOME", root.path())
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("XDG_STATE_HOME", root.path())
+                .env_remove("HOST_XDG_CONFIG_HOME")
+                .env(
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    format!("unix:path={}/no-session-bus", root.path().display()),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        use cosmic::{
+            app::Action,
+            cosmic_config::CosmicConfigEntry,
+            cosmic_theme::{Theme, ThemeMode, palette::Srgba},
+        };
+        let accent = |theme: &cosmic::Theme| theme.cosmic().accent_color();
+        let mode = ThemeMode {
+            is_dark: true,
+            auto_switch: false,
+        };
+        mode.write_entry(&ThemeMode::config().unwrap()).unwrap();
+        let config = Theme::dark_config().unwrap();
+        Theme::dark_default()
+            .with_accent(Srgba::new(0.9, 0.2, 0.6, 1.0))
+            .write_entry(&config)
+            .unwrap();
+        // As saved, in which colors are rounded.
+        let desktop = Theme::get_entry(&config).unwrap();
+        assert_ne!(desktop.accent_color(), accent(&cosmic::theme::active()));
+
+        let core = starting_core(iced::window::Id::unique());
+        assert_eq!(accent(&cosmic::theme::active()), desktop.accent_color());
+        assert_eq!(accent(core.system_theme()), desktop.accent_color());
+
+        // The application asks to follow the desktop, whose theme changes
+        // before that is done. Nothing tells of the change again.
+        let follow = Action::AppThemeChange(crate::theme::resolve_theme(
+            cagents::settings::AppTheme::System,
+            core.system_theme(),
+        ));
+        let (mut shell, _) = Cosmic::<Shown>::init((core, ()));
+        let changed = Theme::dark_default().with_accent(Srgba::new(0.2, 0.8, 0.4, 1.0));
+        for action in [
+            Action::SystemThemeChange(
+                vec!["accent"],
+                cosmic::Theme::system(std::sync::Arc::new(changed.clone())),
+            ),
+            follow,
+        ] {
+            let _ = shell.update(cosmic::Action::Cosmic(action));
+        }
+        assert_eq!(accent(&cosmic::theme::active()), changed.accent_color());
     }
 }

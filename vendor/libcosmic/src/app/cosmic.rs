@@ -924,8 +924,13 @@ impl<T: Application> Cosmic<T> {
             }
 
             Action::AppThemeChange(mut theme) => {
-                if let ThemeType::System { theme: _, .. } = theme.theme_type {
+                if let ThemeType::System { prefer_dark, .. } = theme.theme_type {
                     self.app.core_mut().theme_sub_counter += 1;
+
+                    // The desktop's theme can have changed while this was on
+                    // its way, and it is told of only once.
+                    theme = self.app.core().system_theme.clone();
+                    theme.theme_type.prefer_dark(prefer_dark);
 
                     let portal_accent = self.app.core().portal_accent;
                     if let Some(a) = portal_accent {
