@@ -278,7 +278,8 @@ impl Claude {
                 marked = Some(step.events.len());
             }
             if let Some(gap) = record.gap {
-                step.events.push(Event::Item(gap_item(gap)));
+                step.events
+                    .push(Event::Item(gap_item(gap, !self.history_only)));
                 continue;
             }
             if let Some(message) = message {
