@@ -636,6 +636,9 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     /// What the pane's agent is doing, which also follows its connection.
     standing: Option<(Provider, crate::agent::standing::Standing)>,
+    /// Whether its turn was asked to stop, which the standing leaves out of an
+    /// agent that isn't reported at work.
+    stopping: bool,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -679,6 +682,8 @@ impl ProjectionInputs {
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
             standing: scope.card(app).and_then(|state| app.card_agent(state)),
+            stopping: card
+                .is_some_and(|card| app.cards.get(&card).is_some_and(super::standing::stopping)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
