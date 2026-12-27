@@ -25,14 +25,11 @@ use super::{
     off::{merge, settings_of, take_settings},
     *,
 };
-use crate::{
-    account::{
-        claude_settings::{
-            ADDRESS, CREDENTIALS, HEADERS, MODELS, PLAN_TOKEN, PROFILES, address, is_set,
-            needs_a_cloud, parse, payer_names, put, replaces_the_sign_in, sends_a_credential,
-            turns_on_a_cloud, value,
-        },
-        shell_route::is_route,
+use cagents::{
+    account::claude_settings::{
+        ADDRESS, CREDENTIALS, HEADERS, MODELS, PLAN_TOKEN, PROFILES, address, is_route, is_set,
+        needs_a_cloud, parse, payer_names, put, replaces_the_sign_in, sends_a_credential,
+        turns_on_a_cloud, value,
     },
     process::{CancellationToken, CommandSpec, ProcessExecutor as _, SystemProcessExecutor},
 };
@@ -289,7 +286,7 @@ impl Place {
     /// What an answer about paying is kept for. A checkout that borrows
     /// another repository's `.git` has answers of its own.
     fn payer_project(&self) -> &Path {
-        let confirmed = crate::project_location::git_directories(&self.checkout)
+        let confirmed = cagents::project_location::git_directories(&self.checkout)
             .is_none_or(|git| standing(&self.checkout, &git) == Standing::Confirmed);
         if confirmed {
             &self.root
@@ -547,7 +544,7 @@ impl Agreed {
 
     fn includes(&self, found: &Found, sends_sign_in: bool) -> bool {
         let agreed = self.projects.get(&found.project);
-        let checkout = crate::workspace_model::primary_checkout(&found.directory);
+        let checkout = cagents::workspace_model::primary_checkout(&found.directory);
         !self.settled
             || self.unread.contains(checkout)
             || self.unread.contains(Path::new(&found.project))
@@ -571,7 +568,7 @@ pub struct Store {
 
 impl Store {
     pub fn installation() -> Option<Self> {
-        crate::instance::project_dirs().map(|dirs| Self::at(dirs.config_dir().to_owned()))
+        cagents::instance::project_dirs().map(|dirs| Self::at(dirs.config_dir().to_owned()))
     }
 
     pub fn at(directory: PathBuf) -> Self {
@@ -646,14 +643,14 @@ impl Store {
         self.write(&agreed)
     }
 
-    fn lock(&self) -> io::Result<crate::instance::OwnedLock> {
-        crate::secure_file::prepare_private_directory(&self.directory)?;
-        crate::instance::owned_lock(&self.directory.join("project-payers.lock"), libc::LOCK_EX)
+    fn lock(&self) -> io::Result<cagents::instance::OwnedLock> {
+        cagents::secure_file::prepare_private_directory(&self.directory)?;
+        cagents::instance::owned_lock(&self.directory.join("project-payers.lock"), libc::LOCK_EX)
     }
 
     /// The file as it is, and nothing agreed or settled where there is none.
     fn read(&self) -> io::Result<Agreed> {
-        let file = match crate::secure_file::open_existing_private_file(&self.path()) {
+        let file = match cagents::secure_file::open_existing_private_file(&self.path()) {
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(Agreed::default());

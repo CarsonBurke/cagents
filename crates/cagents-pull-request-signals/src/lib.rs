@@ -5,15 +5,19 @@
 //! pull request only as precisely as the transcript does, and resolving a
 //! number or a branch to a pull request is the forge poller's job.
 
-use crate::chat::shell::{self, OutputLink, Simple, Stdin};
-use crate::github_identity::{GitHubRepoKey, PullRequestKey, repository_selector};
+// Track the configured checkout identity in compiler dep-info, including when
+// another worktree's source mtimes predate the shared cached artifact.
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
+use cagents::chat::shell::{self, OutputLink, Simple, Stdin};
+use cagents::github_identity::{GitHubRepoKey, PullRequestKey, repository_selector};
 use serde::{Deserialize, Serialize};
 
 pub mod scope;
 #[cfg(test)]
 mod tests;
 
-pub use crate::{
+pub use cagents::{
     github_identity::{issue_urls, pull_request_urls},
     work::Relation,
 };
@@ -513,8 +517,8 @@ fn result_source(commands: &[Simple], index: usize) -> usize {
 /// settled or when `content` is no call. A command is read with its output,
 /// and as failed when it exited nonzero; one that only read, searched or
 /// listed files names no work.
-pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
-    use crate::chat::{CommandAction, ItemContent, ToolStatus};
+pub fn call(content: &cagents::chat::ItemContent) -> Option<Vec<Signal>> {
+    use cagents::chat::{CommandAction, ItemContent, ToolStatus};
     match content {
         ItemContent::Command {
             command,
@@ -537,7 +541,7 @@ pub fn call(content: &crate::chat::ItemContent) -> Option<Vec<Signal>> {
             } else {
                 format!(
                     "cd {} && {command}",
-                    crate::process::shell_quote(working_directory)
+                    cagents::process::shell_quote(working_directory)
                 )
             };
             let succeeded = match status {
@@ -1076,7 +1080,7 @@ fn pushed_branches(output: &str) -> Vec<(Option<GitHubRepoKey>, String)> {
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(remote) = trimmed.strip_prefix("To ") {
-            repository = crate::github::remote_repository_key(remote.trim());
+            repository = cagents_repository::github::remote_repository_key(remote.trim());
             fetched = false;
             continue;
         }
@@ -1518,3 +1522,5 @@ fn json_pull_request(input: &str) -> Option<PullRequestKey> {
     let repository = GitHubRepoKey::new("github.com", None, owner, name).ok()?;
     PullRequestKey::new(repository, number).ok()
 }
+
+cagents::test_binary_setup!();

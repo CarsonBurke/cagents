@@ -1050,6 +1050,7 @@ dependencies = [
  "cagents",
  "cagents-daemon-process",
  "cagents-fixture-workspace",
+ "cagents-project-trust",
  "croner",
  "crossbeam-channel",
  "image",
@@ -1081,6 +1082,7 @@ dependencies = [
  "cagents",
  "cagents-build-meta",
  "cagents-mobile-api",
+ "cagents-project-trust",
  "cagents-terminal-client",
  "cagents-window-keeper",
  "cagents-work-client",
@@ -1109,6 +1111,7 @@ name = "cagents-conversation-history"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "cagents-project-trust",
  "jiff",
  "libc",
  "memchr",
@@ -1202,6 +1205,8 @@ dependencies = [
  "cagents-daemon-process",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-project-trust",
+ "cagents-pull-request-signals",
  "cagents-source-control",
  "cagents-stage",
  "cagents-terminal-client",
@@ -1307,6 +1312,33 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tracing",
+]
+
+[[package]]
+name = "cagents-project-trust"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-os",
+ "cagents-repository",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.1.4+spec-1.1.0",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "cagents-pull-request-signals"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "cagents-repository",
+ "pulldown-cmark",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1420,6 +1452,7 @@ dependencies = [
  "cagents-dictate",
  "cagents-fixture-workspace",
  "cagents-git-watch",
+ "cagents-project-trust",
  "cagents-source-control",
  "cagents-terminal-client",
  "cagents-ui-accounts",
@@ -1521,6 +1554,7 @@ dependencies = [
  "async-lsp",
  "blake3",
  "cagents",
+ "cagents-pull-request-signals",
  "cagents-source-control",
  "crossbeam-channel",
  "directories",
@@ -1633,6 +1667,7 @@ dependencies = [
  "async-channel",
  "blake3",
  "cagents",
+ "cagents-pull-request-signals",
  "cagents-ui-kit",
  "iced_accessibility",
  "image",

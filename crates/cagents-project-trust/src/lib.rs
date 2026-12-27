@@ -12,6 +12,10 @@
 //! turned the project off in cagents: see [`off`]. Antigravity and Oh My Pi
 //! hold nothing back in a chat.
 
+// Track the configured checkout identity in compiler dep-info, including when
+// another worktree's source mtimes predate the shared cached artifact.
+const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -20,7 +24,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
-use crate::{
+use cagents::{
     agent::Provider,
     chat::{DeliveryKind, Item, ItemContent, Role, fresh},
     model::LaunchRecipe,
@@ -31,7 +35,6 @@ use crate::{
 
 mod kept;
 mod off;
-#[cfg(any(feature = "ui", feature = "host"))]
 pub mod payer;
 
 pub use kept::KeptLimits;
@@ -129,7 +132,7 @@ impl Place {
         let place = match checkout_around(&directory).map(Path::to_path_buf) {
             Some(checkout) => {
                 let (project, root, primary, standing) =
-                    match crate::project_location::git_directories(&checkout) {
+                    match cagents::project_location::git_directories(&checkout) {
                         Some(git) => {
                             let primary = primary(&git.common);
                             let root = if git.private == git.common {
@@ -211,7 +214,7 @@ impl Place {
         let (checkout, root, primary) = directory
             .ancestors()
             .find_map(|ancestor| {
-                let git = crate::project_location::git_directories(ancestor)?;
+                let git = cagents::project_location::git_directories(ancestor)?;
                 let checkout = ancestor.to_path_buf();
                 if git.private == git.common {
                     return Some((checkout.clone(), checkout, None));
@@ -311,7 +314,7 @@ impl Place {
     fn turned_off_by(&self, answer: impl Fn(&Path) -> Option<bool>) -> Option<No> {
         let no = |folder: &Path| {
             (answer(folder) == Some(false))
-                .then(|| crate::workspace_model::primary_checkout(folder).to_path_buf())
+                .then(|| cagents::workspace_model::primary_checkout(folder).to_path_buf())
         };
         // By its own path, or as a checkout of a repository.
         let turned_off = |folder: &Path| {
@@ -343,7 +346,7 @@ impl Place {
         while let Some(line) = innermost.get(next).cloned() {
             next += 1;
             for repository in line.ancestors().flat_map(repositories) {
-                let repository = crate::workspace_model::primary_checkout(&repository);
+                let repository = cagents::workspace_model::primary_checkout(&repository);
                 if !innermost.iter().any(|known| known.starts_with(repository)) {
                     innermost.push(repository.to_path_buf());
                 }
@@ -372,7 +375,7 @@ impl Place {
     /// Whether `folder` is the project itself or in the chat's checkout,
     /// rather than around it.
     fn is_own(&self, folder: &Path) -> bool {
-        let main = crate::workspace_model::primary_checkout;
+        let main = cagents::workspace_model::primary_checkout;
         folder.starts_with(&self.checkout)
             || !self.checkout.starts_with(folder)
                 && [&*self.root, main(&self.project), main(&self.claimed)].contains(&folder)
@@ -447,7 +450,7 @@ impl Place {
     /// The folder the person turned off that the project is off with, where it
     /// isn't the project itself.
     fn off_with(&self) -> Option<&Path> {
-        let project = crate::workspace_model::primary_checkout(&self.project);
+        let project = cagents::workspace_model::primary_checkout(&self.project);
         self.off
             .as_ref()
             .map(|off| off.folder.as_path())
@@ -507,7 +510,7 @@ pub fn listed(
             _ => Some(false),
         })
     };
-    let own = crate::workspace_model::primary_checkout(folder);
+    let own = cagents::workspace_model::primary_checkout(folder);
     let off_with = off.map(|off| off.folder).filter(|folder| folder != own);
     (trusted, off_with)
 }
@@ -515,10 +518,10 @@ pub fn listed(
 /// The repositories `folder` is a checkout of, by the directories an answer
 /// for one may be kept under.
 fn repositories(folder: &Path) -> Vec<PathBuf> {
-    if !crate::git_marker::present(&folder.join(".git")).unwrap_or(true) {
+    if !cagents::git_marker::present(&folder.join(".git")).unwrap_or(true) {
         return Vec::new();
     }
-    match crate::project_location::git_directories(folder) {
+    match cagents::project_location::git_directories(folder) {
         Some(git) => {
             let primary = primary(&git.common);
             [Some(git.common), primary].into_iter().flatten().collect()
@@ -533,11 +536,11 @@ fn repositories(folder: &Path) -> Vec<PathBuf> {
 fn checkout_around(directory: &Path) -> Option<&Path> {
     directory
         .ancestors()
-        .find(|ancestor| crate::git_marker::present(&ancestor.join(".git")).unwrap_or(true))
+        .find(|ancestor| cagents::git_marker::present(&ancestor.join(".git")).unwrap_or(true))
 }
 
 /// Whether the repository whose directories are `git` has `checkout`.
-fn standing(checkout: &Path, git: &crate::project_location::GitDirectories) -> Standing {
+fn standing(checkout: &Path, git: &cagents::project_location::GitDirectories) -> Standing {
     let marker = checkout.join(".git");
     let metadata = fs::symlink_metadata(&marker);
     if git.private == git.common {
@@ -553,7 +556,7 @@ fn standing(checkout: &Path, git: &crate::project_location::GitDirectories) -> S
         return Standing::Unconfirmed;
     }
     if matches!(
-        crate::workspace_model::canonical_checkout(&git.common, checkout),
+        cagents::workspace_model::canonical_checkout(&git.common, checkout),
         Ok(Some(_))
     ) {
         return Standing::Confirmed;
@@ -602,7 +605,8 @@ fn primary(common: &Path) -> Option<PathBuf> {
     common
         .parent()
         .filter(|parent| {
-            crate::project_location::git_directories(parent).is_some_and(|git| git.common == common)
+            cagents::project_location::git_directories(parent)
+                .is_some_and(|git| git.common == common)
         })
         .map(Path::to_path_buf)
 }
@@ -624,7 +628,7 @@ pub enum Decision {
 
 /// The settings read, unless what they say about trust can't be used. A value
 /// that can't be must not turn into the default, which trusts.
-pub fn readable(read: crate::settings::FileRead) -> Option<AppSettings> {
+pub fn readable(read: cagents::settings::FileRead) -> Option<AppSettings> {
     if let Some(problem) = &read.problem
         && problem.hides_trust()
     {
@@ -632,6 +636,22 @@ pub fn readable(read: crate::settings::FileRead) -> Option<AppSettings> {
         return None;
     }
     Some(read.settings.unwrap_or_default())
+}
+
+/// The model `recipe` itself or `provider`'s settings on this machine start it
+/// on, skipping project settings when the project is off or cagents' settings
+/// cannot be read.
+pub fn draft_model_configured(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
+    cagents::chat::draft_model::configured(recipe, provider, || {
+        // A chat starts without the files of a project that is off.
+        // Settings that can't be read may say so of any.
+        cagents::instance::settings_path()
+            .and_then(|path| readable(cagents::settings::read_file(&path)))
+            .is_none_or(|settings| {
+                let home = recipe.environment.get("HOME").map(Path::new);
+                is_off_around(&recipe.working_directory, home, &settings)
+            })
+    })
 }
 
 /// The folders the person turned off, whether or not they are projects still.
@@ -1123,7 +1143,7 @@ fn plain(text: &str, limit: usize) -> String {
 /// Whether `text` seems to hold a password or key. Options are read by other
 /// programs on the computer, so none that does goes there.
 fn holds_secret(text: &str) -> bool {
-    crate::chat::redact_credentials(text).is_some()
+    cagents::chat::redact_credentials(text).is_some()
         || cagents_os::credentials::without_credentials(text) != text
 }
 
@@ -2155,7 +2175,7 @@ mod codex {
             .find(|line| !line.is_empty())
             .unwrap_or("nothing more");
         let line = cagents_os::credentials::without_credentials(line);
-        let line = crate::chat::redact_credentials(&line).unwrap_or(line);
+        let line = cagents::chat::redact_credentials(&line).unwrap_or(line);
         plain(line.trim_end_matches('.'), MAX_WORDS)
     }
 
@@ -2398,3 +2418,5 @@ mod muse {
 
 #[cfg(test)]
 mod tests;
+
+cagents::test_binary_setup!();

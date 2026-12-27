@@ -229,6 +229,8 @@ class TestLib(unittest.TestCase):
         (self.root / "crates/cagents-terminal-host").mkdir(parents=True)
         (self.root / "crates/cagents-window-store").mkdir(parents=True)
         (self.root / "crates/cagents-os").mkdir(parents=True)
+        (self.root / "crates/cagents-project-trust").mkdir(parents=True)
+        (self.root / "crates/cagents-pull-request-signals").mkdir(parents=True)
         (self.root / "crates/cagents-cli").mkdir(parents=True)
         (self.root / "crates/cagents-terminal-client").mkdir(parents=True)
         (self.root / "crates/cagents-ui-terminal").mkdir(parents=True)
@@ -362,6 +364,7 @@ class TestLib(unittest.TestCase):
         for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("daemon-process", None), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
                               ("storage-host", None), ("storage-ui", None),
                               ("os", None), ("os-host", None), ("os-ui", None),
+                              ("project-trust", None), ("pull-request-signals", None),
                               ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-automation", None), ("ui-composer", None), ("ui-kit", None), ("ui-review", None), ("ui-settings", None), ("ui-transcript", None), ("ui-work", None),
                               ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None), ("window-keeper", None)):
             with self.subTest(lane=lane):
@@ -374,6 +377,7 @@ class TestLib(unittest.TestCase):
                            "terminal-client": "cagents-terminal-client", "terminal-client-ui": "cagents-terminal-client", "ui-terminal": "cagents-ui-terminal",
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "os": "cagents-os", "os-host": "cagents-os", "os-ui": "cagents-os",
+                           "project-trust": "cagents-project-trust", "pull-request-signals": "cagents-pull-request-signals",
                            "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "ui-work": "cagents-ui-work",
                            "window-keeper": "cagents-window-keeper"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
@@ -688,16 +692,16 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
-                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
+                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-pull-request-signals",
                           "--package", "cagents-daemon-process", "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-stage", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
                           "--features", "cagents/host"],
-                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
+                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-pull-request-signals",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-automation", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-review", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-ui-work", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]}
-        lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
-        lanes["shared-host"] = lanes["daemon-process"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
+        lanes["shared-cli"] = lanes["project-trust"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
+        lanes["shared-host"] = lanes["pull-request-signals"] = lanes["daemon-process"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["storage-host"] = lanes["os-host"] = lanes["host"]
         lanes["ui"] = lanes["ui-kit"] = lanes["terminal-client-ui"] = lanes["ui-terminal"] = lanes["shared-ui"]
         lanes["storage-ui"] = lanes["os-ui"] = lanes["shared-ui"]

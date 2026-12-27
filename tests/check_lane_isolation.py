@@ -292,7 +292,8 @@ class LaneIsolationTests(unittest.TestCase):
         """Gives the fixture the library test commands the shared library check compares."""
         commands = {
             "shared-cli": ("cagents", ()), "shared-host": ("cagents", ("host",)), "shared-ui": ("cagents", ("ui",)),
-            "cli": ("cagents-cli", ()), "terminal-client": ("cagents-cli", ()),
+            "cli": ("cagents-cli", ()), "project-trust": ("cagents-cli", ()),
+            "pull-request-signals": ("cagents-cli", ()), "terminal-client": ("cagents-cli", ()),
             "ui-accounts": ("cagents-ui-accounts", ()),
             **dict.fromkeys(("host", "daemon-process", "chat-host", "terminal-host", "source-control", "conversation-history",
                              "storage-host"), ("cagents-host", ())),
