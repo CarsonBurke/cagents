@@ -312,7 +312,8 @@ pub(super) fn create_antigravity_with_policy(
         restore_confirmed,
         follows_choice,
     )?;
-    create_antigravity(launch, startup, records, previous)
+    let previous = previous.map(|policy| policy.started_again(launch));
+    create_antigravity(launch, startup, records, previous.as_ref())
 }
 
 fn create_antigravity(
@@ -1341,8 +1342,8 @@ impl Acp {
     }
 
     /// Gives a conversation started with the bypass switch a copy of its
-    /// account's settings, or the `previous` one it had with what the account
-    /// restricts since. Without either, the account's own bind it.
+    /// account's settings, or the `previous` one it had. Without either, the
+    /// account's own bind it.
     fn pin_bypass_settings(
         &mut self,
         launch: &Launch,

@@ -243,6 +243,31 @@ impl StartupPermissionPolicy {
         self.preserves_tool_rules() || self.pinned.is_some()
     }
 
+    /// This policy for a conversation of `launch` that is started again. One
+    /// that bypasses permissions also takes what its account restricts since.
+    pub(super) fn started_again(&self, launch: &Launch) -> Self {
+        let mut policy = self.clone();
+        if policy.mode != chat::ANTIGRAVITY_BYPASS {
+            return policy;
+        }
+        let Some(kept) = policy.bypass.take().map(Arc::unwrap_or_clone) else {
+            return policy;
+        };
+        let account = settings_root(launch)
+            .ok_or_else(|| std::io::Error::other(permission::NO_ACCOUNT_DIRECTORY))
+            .and_then(|root| read_settings(&root.join(SETTINGS_FILE)))
+            .map(Option::unwrap_or_default)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    %error,
+                    "cannot read the account's settings for a resumed Antigravity conversation that bypasses permissions; what they restrict since is not added to the ones it had"
+                );
+                kept.clone()
+            });
+        policy.bypass = Some(Arc::new(tightened(kept, &account)));
+        policy
+    }
+
     /// This policy with `mode` in place of its own. It keeps the tool rules it
     /// had in that mode, and takes the account's where it was never in it, as
     /// a running conversation does.
@@ -345,45 +370,34 @@ pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<
 }
 
 /// The settings of a conversation started with the bypass switch: the
-/// account's as they are now, unchanged, or the `previous` ones with what the
-/// account's restrict since. Its process reads a copy, so that it can be
-/// started again under the sandbox and permission rules it had. None where the
-/// account's can't be read and there are no previous ones: the process then
-/// makes of them what it can, as it did before it had a copy.
+/// `previous` ones, or the account's as they are now, unchanged. Its process
+/// reads a copy, so that it can be started again under the sandbox and
+/// permission rules it had. None where the account's can't be read: the
+/// process then makes of them what it can, as it did before it had a copy.
 pub(super) fn bypass_settings(
     launch: &Launch,
     arguments: &[String],
     previous: Option<Arc<SettingsDocument>>,
 ) -> Option<PermissionSettings> {
     let root = settings_root(launch)?;
-    let account = read_settings(&root.join(SETTINGS_FILE))
-        .map(Option::unwrap_or_default)
-        .inspect_err(|error| {
-            if previous.is_some() {
-                tracing::warn!(
-                    %error,
-                    "cannot read the account's settings for a resumed Antigravity conversation that bypasses permissions; what they restrict since is not added to the ones it had"
-                );
-            } else {
+    let document = match previous {
+        Some(previous) => previous,
+        None => match read_settings(&root.join(SETTINGS_FILE)) {
+            Ok(account) => Arc::new(account.unwrap_or_default()),
+            Err(error) => {
                 tracing::warn!(
                     %error,
                     "cannot read the account's settings for an Antigravity conversation that bypasses permissions; it goes by the account's own file and is not paused"
                 );
+                return None;
             }
-        })
-        .ok();
-    let document = match previous {
-        Some(previous) => {
-            let account = account.unwrap_or_else(|| previous.as_ref().clone());
-            tightened(Arc::unwrap_or_clone(previous), &account)
-        }
-        None => account?,
+        },
     };
     Some(PermissionSettings {
         delegation_restrictions: crate::agent::antigravity::restrictions(
             arguments, &document, false,
         ),
-        document: Arc::new(document),
+        document,
         root,
         directory: None,
     })
