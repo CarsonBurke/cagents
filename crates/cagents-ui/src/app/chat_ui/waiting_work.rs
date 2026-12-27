@@ -61,6 +61,7 @@ pub(super) struct Row {
     /// Whether the reader's own queued messages go before it.
     pub(super) after_person: bool,
     pub(super) by_cagents: bool,
+    pub(super) slots: Option<crate::agent_execution::concurrency::SlotOccupancy>,
 }
 
 impl Row {
@@ -95,6 +96,7 @@ impl Row {
             waits: entry.waits,
             after_person: entry.after_person,
             by_cagents,
+            slots: entry.slots,
         }
     }
 }

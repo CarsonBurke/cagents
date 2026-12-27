@@ -37,6 +37,10 @@ pub struct Entry {
     /// conversation itself, as a message does, and whatever is behind one.
     #[serde(default)]
     pub after_person: bool,
+    /// When [`Self::waits`] is [`For::Slot`], what currently holds the agent
+    /// slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<crate::agent_execution::concurrency::SlotOccupancy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +88,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&For::Newer).unwrap(), r#""newer""#);
         assert_eq!(entry.files, 0);
         assert!(!entry.after_person);
+        assert_eq!(entry.slots, None);
     }
 
     #[test]
