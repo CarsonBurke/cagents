@@ -1575,14 +1575,27 @@ const PREFETCH_SCREENS: f32 = 2.0;
 /// together, the way a reader sees it. Letting the editor paint its own filled
 /// bordered box inside that surface is what produced a box inside a box, which
 /// is most of what made the old composer look like stacked slabs.
+///
+/// Only a high-contrast theme, which marks every focus, rings the draft while
+/// it holds keyboard focus, as it rings any text field.
 fn composer_editor_style(
     theme: &cosmic::Theme,
-    _status: iced::widget::text_editor::Status,
+    status: iced::widget::text_editor::Status,
 ) -> iced::widget::text_editor::Style {
     let cosmic = theme.cosmic();
+    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+    let border = if focused && cosmic.is_high_contrast {
+        iced::Border {
+            radius: design::RADIUS_S.into(),
+            width: design::BORDER_WIDTH,
+            color: design::focused_edge(theme, design::hairline(theme)),
+        }
+    } else {
+        iced::Border::default()
+    };
     iced::widget::text_editor::Style {
         background: iced::Background::Color(iced::Color::TRANSPARENT),
-        border: iced::Border::default(),
+        border,
         placeholder: design::field_placeholder_color(theme),
         value: design::field_text_color(theme),
         selection: cosmic.accent.base.into(),
