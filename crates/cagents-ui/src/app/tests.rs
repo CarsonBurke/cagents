@@ -12108,7 +12108,13 @@ mod repository_clone_navigation {
 
     fn position(app: &Cagents, card: CardId) -> String {
         let chords = crate::shortcut_hints::EditorChords::default();
-        app.diff_review(card, &chords).stepper.unwrap().position
+        let review = app.diff_review(card, &chords);
+        let position = review.stepper.unwrap().position;
+        match review.note {
+            Some(note) if position.is_empty() => note.label.to_owned(),
+            Some(note) => format!("{} \u{b7} {position}", note.label),
+            None => position,
+        }
     }
 
     /// An agent stages and commits the file being read. The pane says so, stays

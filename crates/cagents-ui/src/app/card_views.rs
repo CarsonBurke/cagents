@@ -133,10 +133,9 @@ impl Cagents {
             pane.runtime
                 .shows_diff()
                 .then(|| repository_widget::DiffReview {
-                    stepper: None,
-                    action: None,
                     files: [false, true]
                         .map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+                    ..Default::default()
                 }),
             Message::Repository,
         ) {

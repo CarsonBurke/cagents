@@ -68,6 +68,7 @@ where
     placeholder: Option<Cow<'a, str>>,
     width: Length,
     text_size: f32,
+    quiet: bool,
 }
 
 /// Builds a [`Select`] control over `options`.
@@ -90,6 +91,7 @@ where
         placeholder: None,
         width: Length::Shrink,
         text_size: design::TEXT_BODY,
+        quiet: false,
     }
 }
 
@@ -110,6 +112,13 @@ where
 
     pub fn id(mut self, id: Id) -> Self {
         self.id = Some(id);
+        self
+    }
+
+    /// Fills the trigger only under the pointer and while its menu is open,
+    /// as the icons of a bar are.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -540,7 +549,9 @@ where
         let disabled = self.options.is_empty();
         let on: Color = theme.current_container().on.into();
 
-        let background = if disabled {
+        let background = if self.quiet && (disabled || !(hovered || state.is_open)) {
+            Color::TRANSPARENT
+        } else if disabled {
             super::button::disabled_fill(theme)
         } else {
             super::button::secondary_fill(theme, hovered, state.is_open)

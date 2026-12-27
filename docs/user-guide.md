@@ -530,12 +530,13 @@ in and takes it off the list. If you have changes to the same files, commit or s
 those first. If it conflicts with what was committed since, it stays on the list until
 you delete it.
 
-To read each change before staging it, click a file. Above its diff are where it
-is in the list, arrows to the files before and after it, and **Stage file**, or
-`Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
-there, the button is **Save and stage**. New files come after the changed ones,
-and after the last file the diff stays open. For a file with conflicts the button
-is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
+To read each change before staging it, click a file. Above its diff are arrows to
+the previous and next change, which go on to the files before and after it and say
+where you are, and **Stage**, or `Ctrl+Shift+S`, which stages the file and opens
+the next one. If you edited the file there, it saves your edits first. New files
+come after the changed ones, and after the last file the diff stays open. For a
+file with conflicts the button is **Mark resolved**, and in a diff opened from
+**Staged** it is **Unstage**.
 
 A file in conflict shows who changed it on each side. **Keep this version** takes one
 side's whole file and marks it resolved; **Undo** in the panel brings the conflict
@@ -2427,15 +2428,18 @@ the moment an alert is sent can lose or repeat it.
   lines stand folded above what you write: press them to read them, and **×** or
   Delete to take them off. Several can go in one message. Nothing is sent until
   you send it.
+- The **⋯** menu above a diff also has **Side by side**, **Wrap long lines** and
+  the previous and next changed file.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged lines in diffs**.
-- **Ignore whitespace** above a diff hides lines whose only change is in spaces,
-  tabs or line endings, such as re-indented code, and says how many it hides.
-  Press that count to show them again. The choice holds for every diff in the
-  editor and the pull request pane until you change it. While it hides changes
-  or matches moved lines differently, you can't stage, revert or copy one change
-  as a patch; staging the whole file always includes everything.
+- **Ignore whitespace** in the **⋯** menu above a diff hides lines whose only
+  change is in spaces, tabs or line endings, such as re-indented code, and says
+  how many it hides. Press that count to show them again. The choice holds for
+  every diff in the editor and the pull request pane until you change it. While
+  it hides changes or matches moved lines differently, you can't stage, revert
+  or copy one change as a patch; staging the whole file always includes
+  everything.
 
 ## Browser panes
 

@@ -31,6 +31,7 @@ pub fn pane_toolbar<'a, Message: 'a>(
     PaneToolbar {
         children: vec![title.into()],
         flexible: vec![None],
+        kept: false,
         spacing: 0.0,
         line_spacing: 0.0,
         line_height: 0.0,
@@ -51,10 +52,13 @@ pub fn field_toolbar<'a, Message: 'a>(
 }
 
 pub struct PaneToolbar<'a, Message> {
-    /// The title or field, then each control in order.
+    /// The title or field, what keeps the first line's end, then each
+    /// control in order; see [`order`](Self::order).
     children: Vec<Element<'a, Message>>,
     /// For each child, the narrowest a flexible one may become.
     flexible: Vec<Option<f32>>,
+    /// Whether the second child keeps the end of the first line.
+    kept: bool,
     spacing: f32,
     line_spacing: f32,
     line_height: f32,
@@ -80,6 +84,29 @@ impl<'a, Message> PaneToolbar<'a, Message> {
         self.children.push(control.into());
         self.flexible.push(Some(min_width));
         self
+    }
+
+    /// Controls that keep the end of the first line whatever wraps beneath
+    /// it, such as the ones that open and close what is beside the pane.
+    /// They hold on to their state, the keyboard's focus with it, as the
+    /// controls before them come and go.
+    pub fn keep(mut self, control: impl Into<Element<'a, Message>>) -> Self {
+        debug_assert!(!self.kept, "one control keeps the first line's end");
+        self.children.insert(1, control.into());
+        self.flexible.insert(1, None);
+        self.kept = true;
+        self
+    }
+
+    /// The children as they are read: what is kept comes after the rest,
+    /// though its place among them never changes.
+    fn order(&self) -> Vec<usize> {
+        let count = self.children.len();
+        if self.kept {
+            std::iter::once(0).chain(2..count).chain([1]).collect()
+        } else {
+            (0..count).collect()
+        }
     }
 
     /// The gap after the title and between controls on a line.
@@ -133,33 +160,47 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
         let spacing = self.spacing;
         let loose = layout::Limits::new(Size::ZERO, Size::new(width, height));
         // A flexible control is laid out once its line's width is known.
-        let mut nodes: Vec<Option<layout::Node>> = self
-            .children
-            .iter_mut()
-            .zip(&mut tree.children)
-            .zip(&self.flexible)
-            .map(|((child, tree), flexible)| {
-                flexible
-                    .is_none()
-                    .then(|| child.as_widget_mut().layout(tree, renderer, &loose))
+        // Everything below goes by the order the children are read in.
+        let order = self.order();
+        let flexible: Vec<Option<f32>> = order.iter().map(|&child| self.flexible[child]).collect();
+        let mut nodes: Vec<Option<layout::Node>> = order
+            .iter()
+            .zip(&flexible)
+            .map(|(&child, flexible)| {
+                flexible.is_none().then(|| {
+                    self.children[child].as_widget_mut().layout(
+                        &mut tree.children[child],
+                        renderer,
+                        &loose,
+                    )
+                })
             })
             .collect();
         let widths: Vec<f32> = nodes
             .iter()
-            .zip(&self.flexible)
+            .zip(&flexible)
             .map(|(node, flexible)| match (node, flexible) {
                 (Some(node), _) => node.size().width,
                 (None, minimum) => minimum.unwrap_or_default(),
             })
             .collect();
 
+        // The first line ends where the controls that keep its end start.
+        let placed = widths.len() - usize::from(self.kept);
+        let first_width = if self.kept {
+            (width - widths[placed] - spacing).max(0.0)
+        } else {
+            width
+        };
+
         // Fill each line in order; the title or field always starts the first.
         let mut lines = vec![0..1];
         let mut used = widths[0];
-        for (index, child_width) in widths.iter().enumerate().skip(1) {
+        for (index, child_width) in widths[..placed].iter().enumerate().skip(1) {
+            let room = if lines.len() == 1 { first_width } else { width };
             // Every line holds at least the child that started it.
             let line = lines.last_mut().expect("the title's line");
-            if used + spacing + child_width > width {
+            if used + spacing + child_width > room {
                 lines.push(index..index + 1);
                 used = *child_width;
             } else {
@@ -169,36 +210,45 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
         }
 
         // A field that starts the header is laid out as its controls are.
-        let titled = self.flexible[0].is_none();
+        let titled = flexible[0].is_none();
         let mut y = 0.0;
         for line in &lines {
+            let room = if line.start == 0 { first_width } else { width };
             let first = titled && line.start == 0;
             let controls = line.start + usize::from(first)..line.end;
             let natural = widths[line.clone()].iter().sum::<f32>()
                 + spacing * line.len().saturating_sub(1) as f32;
-            let flexible = controls
+            let sharing = controls
                 .clone()
-                .filter(|index| self.flexible[*index].is_some())
+                .filter(|index| flexible[*index].is_some())
                 .count();
             // Without a bound, a flexible control keeps its minimum.
-            let share = if flexible == 0 || !width.is_finite() {
+            let share = if sharing == 0 || !width.is_finite() {
                 0.0
             } else {
-                (width - natural).max(0.0) / flexible as f32
+                (room - natural).max(0.0) / sharing as f32
             };
             for index in controls.clone() {
                 if nodes[index].is_none() {
-                    let fixed = widths[index] + share;
-                    nodes[index] = Some(self.children[index].as_widget_mut().layout(
-                        &mut tree.children[index],
+                    // Alone on its line, even its minimum may be too much.
+                    let fixed = if line.len() == 1 {
+                        (widths[index] + share).min(room)
+                    } else {
+                        widths[index] + share
+                    };
+                    let child = order[index];
+                    nodes[index] = Some(self.children[child].as_widget_mut().layout(
+                        &mut tree.children[child],
                         renderer,
                         &layout::Limits::new(Size::new(fixed, 0.0), Size::new(fixed, height)),
                     ));
                 }
             }
             let laid = |index: usize| nodes[index].as_ref().expect("laid out").size();
+            let kept = (self.kept && line.start == 0).then_some(placed);
             let line_height = line
                 .clone()
+                .chain(kept)
                 .map(laid)
                 .map(|size| size.height)
                 .fold(self.line_height, f32::max);
@@ -218,7 +268,7 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 .map(|size| size.width)
                 .sum::<f32>()
                 + spacing * controls.len().saturating_sub(1) as f32;
-            let mut x = (width - controls_width).max(0.0);
+            let mut x = (room - controls_width).max(0.0);
             if first {
                 let size = laid(0);
                 nodes[0]
@@ -233,14 +283,23 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 node.move_to_mut(Point::new(x, y + offset(size.height)));
                 x += size.width + spacing;
             }
+            if let Some(index) = kept {
+                let node = nodes[index].as_mut().expect("laid out");
+                let size = node.size();
+                let x = (width - size.width).max(0.0);
+                node.move_to_mut(Point::new(x, y + offset(size.height)));
+            }
             y += line_height + self.line_spacing;
         }
+        let mut nodes: Vec<(usize, layout::Node)> = order
+            .into_iter()
+            .zip(nodes)
+            .map(|(child, node)| (child, node.expect("laid out")))
+            .collect();
+        nodes.sort_unstable_by_key(|(child, _)| *child);
         layout::Node::with_children(
             Size::new(width, y - self.line_spacing),
-            nodes
-                .into_iter()
-                .map(|node| node.expect("laid out"))
-                .collect(),
+            nodes.into_iter().map(|(_, node)| node).collect(),
         )
     }
 
@@ -252,16 +311,16 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
         operation: &mut dyn Operation,
     ) {
         operation.container(None, layout.bounds());
+        let order = self.order();
+        let layouts: Vec<_> = layout.children().collect();
         operation.traverse(&mut |operation| {
-            for ((child, state), layout) in self
-                .children
-                .iter_mut()
-                .zip(&mut tree.children)
-                .zip(layout.children())
-            {
-                child
-                    .as_widget_mut()
-                    .operate(state, layout, renderer, operation);
+            for &child in &order {
+                self.children[child].as_widget_mut().operate(
+                    &mut tree.children[child],
+                    layouts[child],
+                    renderer,
+                    operation,
+                );
             }
         });
     }
@@ -357,19 +416,14 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
         tree: &Tree,
         cursor: mouse::Cursor,
     ) -> iced_accessibility::A11yTree {
-        iced_accessibility::A11yTree::join(
-            self.children
-                .iter()
-                .zip(layout.children())
-                .zip(&tree.children)
-                .map(|((child, child_layout), state)| {
-                    child.as_widget().a11y_nodes(
-                        child_layout.with_virtual_offset(layout.virtual_offset()),
-                        state,
-                        cursor,
-                    )
-                }),
-        )
+        let layouts: Vec<_> = layout.children().collect();
+        iced_accessibility::A11yTree::join(self.order().into_iter().map(|child| {
+            self.children[child].as_widget().a11y_nodes(
+                layouts[child].with_virtual_offset(layout.virtual_offset()),
+                &tree.children[child],
+                cursor,
+            )
+        }))
     }
 }
 
@@ -534,5 +588,44 @@ mod tests {
         assert_eq!(small.y, 2.0, "{bounds:?}");
         assert_eq!(button.y, 0.0, "{bounds:?}");
         assert_eq!(node.size().height, 46.0);
+    }
+
+    /// What keeps the first line's end is there however many of the controls
+    /// before it wrap, and the field gives way to it where nothing else can.
+    #[test]
+    fn kept_controls_stay_at_the_end_of_the_first_line() {
+        let field = || {
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(20.0))
+        };
+        let toolbar = || {
+            field_toolbar(field(), 50.0)
+                .push(control(40.0))
+                .push(control(30.0))
+                .keep(control(20.0))
+        };
+        let lay_out = |width| {
+            let mut bounds = lay_out_after(toolbar(), &[], width);
+            // As they are read: what is kept is the second child.
+            bounds[1..].rotate_left(1);
+            bounds
+        };
+        // Wide enough: the field fills, then the controls, then what is kept.
+        let wide = lay_out(200.0);
+        assert_eq!((wide[0].x, wide[0].width), (0.0, 98.0));
+        assert_eq!((wide[1].x, wide[2].x, wide[3].x), (102.0, 146.0, 180.0));
+        assert!(wide.iter().all(|bounds| bounds.y == 0.0));
+        // The last control wraps beneath, to the end of its own line.
+        let narrow = lay_out(120.0);
+        assert_eq!((narrow[0].width, narrow[1].x), (52.0, 56.0));
+        assert_eq!((narrow[2].x, narrow[2].y), (90.0, 26.0));
+        assert_eq!((narrow[3].x, narrow[3].y), (100.0, 0.0));
+        // Both do, and the field is narrower than it asked to be.
+        let least = lay_out(74.0);
+        assert_eq!((least[0].width, least[3].x), (50.0, 54.0));
+        assert_eq!((least[1].x, least[2].x), (0.0, 44.0));
+        assert_eq!((least[1].y, least[2].y), (26.0, 26.0));
+        assert_eq!(lay_out(60.0)[0].width, 36.0);
     }
 }
