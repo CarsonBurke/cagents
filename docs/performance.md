@@ -1296,9 +1296,11 @@ starts with a conditional REST request for the user's latest changes there; a
 `304` costs none of the account's rate limit. The user's pull requests are read
 again only when that shows a change, while checks run or GitHub works out a
 merge, or once the last read is old: 5 minutes while watched, 30 minutes
-otherwise or with nothing open. That read is one GraphQL request, which counts
-the checks of up to 50 open pull requests by state, and one more per 10 whose
-counts, commit or date moved, which lists theirs. Every check is listed again,
+otherwise or with nothing open. That read is one GraphQL request per 25 open
+pull requests, up to 50, which counts their checks by state, and one more per 10
+whose counts, commit or date moved, which lists theirs. If GitHub fails to
+answer it, or takes too long, every check is listed at once instead, and for the
+next 30 minutes. Every check is listed again,
 10 pull requests to a request and one request per further hundred checks of any
 of them, when someone asks for a refresh, when the last read is over 10 minutes
 old, and every 15 minutes: two checks run again can trade places without

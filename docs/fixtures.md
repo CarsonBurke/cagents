@@ -790,7 +790,8 @@ open query computes the aggregate check state from the seed's
 `statusCheckRollup`; history omits checks. As GitHub does, the board's open
 search lists a hundred checks per pull request with their total and a cursor,
 and its `CagentsPullRequestChecks` reads the next hundred from there. Reading
-again soon after, the board's `CagentsAuthoredSummaries` only counts each pull
+again soon after, the board's `CagentsAuthoredSummaries`, with
+`CagentsAuthoredSummariesPage` for further pages, only counts each pull
 request's checks by state, and `CagentsAuthoredChecks` lists those of the pull
 requests whose counts moved. This exercises the native sidebar's
 actual query and decoder without a GitHub account.
