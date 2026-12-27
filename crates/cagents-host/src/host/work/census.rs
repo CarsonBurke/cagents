@@ -242,6 +242,11 @@ fn waits_for_later(error: &RepositoryError) -> bool {
             || failure.signal.is_some())
 }
 
+fn exceeds_output(error: &RepositoryError) -> bool {
+    matches!(error, RepositoryError::Process(failure)
+        if failure.kind == ProcessFailureKind::OutputLimit)
+}
+
 /// Reads every batch, and one that fails again in halves, so that a bad head
 /// is found in a few reads and costs the others nothing. Returns the batches
 /// given up on, none of which was read even in part, and why. Those are bad
@@ -341,10 +346,11 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
 
     /// Ahead/behind of each of `heads`, in three processes for every
     /// [`MOST_COUNTED_TOGETHER`]. They are commits rather than refs, since Git
-    /// looks a ref up again while counting, when it may have moved. One that
-    /// cannot be counted with others, for a damaged history or one too far
-    /// from theirs to list, is counted alone. The result lacks heads that are
-    /// not here, those Git cannot count, and any left when it was cancelled.
+    /// looks a ref up again while counting, when it may have moved. One whose
+    /// history is damaged is found by halves and counted alone. All those
+    /// read together are, when they are too far apart to list or the read
+    /// takes too long. The result lacks heads that are not here, those Git
+    /// cannot count, and any left when it was cancelled.
     pub(super) fn revisions_divergence(
         &self,
         repository: &Path,
@@ -374,8 +380,20 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             |batch| {
                 if let [head] = batch {
                     alone.push(*head);
-                } else {
-                    counts.extend(self.counted_together(repository, base, batch, cancellation)?);
+                    return Ok(());
+                }
+                match self.counted_together(repository, base, batch, cancellation) {
+                    Ok(counted) => counts.extend(counted),
+                    // Only a long walk ends so, and each half with an old
+                    // commit in it would take one as long.
+                    Err(error)
+                        if !cancellation.is_cancelled()
+                            && (exceeds_output(&error) || waits_for_later(&error)) =>
+                    {
+                        tracing::debug!(%error, commits = batch.len(), "counting commits one at a time");
+                        alone.extend(batch);
+                    }
+                    Err(error) => return Err(error),
                 }
                 Ok(())
             },

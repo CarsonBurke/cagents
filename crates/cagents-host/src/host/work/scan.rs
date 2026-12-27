@@ -1518,22 +1518,27 @@ mod tests {
     /// the lines it is to read first, says that one is to fail.
     struct Checked<F>(F);
 
+    /// The command's arguments, then the lines it is to read.
+    fn words(command: &CommandSpec) -> Vec<String> {
+        command
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .chain(
+                String::from_utf8_lossy(command.stdin.as_deref().unwrap_or_default())
+                    .lines()
+                    .map(str::to_owned),
+            )
+            .collect()
+    }
+
     impl<F: Fn(&[String]) -> bool + Send + Sync> ProcessExecutor for Checked<F> {
         fn execute(
             &self,
             command: &CommandSpec,
             cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
-            let arguments = command
-                .arguments
-                .iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .chain(
-                    String::from_utf8_lossy(command.stdin.as_deref().unwrap_or_default())
-                        .lines()
-                        .map(str::to_owned),
-                )
-                .collect::<Vec<_>>();
+            let arguments = words(command);
             if (self.0)(&arguments) {
                 // Not a plain exit 1, which is an answer to some questions.
                 let fails = CommandSpec::new("git").args(["--no-such-option"]);
@@ -1897,6 +1902,69 @@ mod tests {
         assert_eq!(*alone.lock().unwrap(), heads.len());
         // Splitting all the way would take 127.
         assert!(*together.lock().unwrap() < 64);
+    }
+
+    /// Runs Git with each command as changed by this.
+    struct Limited<F>(F);
+
+    impl<F: Fn(CommandSpec) -> CommandSpec + Send + Sync> ProcessExecutor for Limited<F> {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            SystemProcessExecutor.execute(&(self.0)(command.clone()), cancellation)
+        }
+    }
+
+    /// Such a read fails only once it has walked far, and would again for
+    /// each half.
+    #[test]
+    fn a_read_that_lists_too_much_or_takes_too_long_is_not_split() {
+        let fixture = fixture();
+        let heads = many(&fixture, 8);
+        type Limit = fn(CommandSpec) -> CommandSpec;
+        // It is the read of all eight, or that of the first four once the
+        // read of all eight has failed for another reason.
+        let cases: [(Limit, bool, usize, usize); 4] = [
+            (|command| command.output_limits(64, 1024), false, 1, 8),
+            (|command| command.timeout(Duration::ZERO), false, 1, 8),
+            (|command| command.output_limits(64, 1024), true, 3, 4),
+            (|command| command.timeout(Duration::ZERO), true, 3, 4),
+        ];
+        for (limit, halves, together, alone) in cases {
+            let commands = Mutex::new(Vec::new());
+            let service = RepositoryService::new(
+                "git",
+                Arc::new(Limited(|command: CommandSpec| {
+                    let mut commands = commands.lock().unwrap();
+                    let words = words(&command);
+                    let listed = commands
+                        .iter()
+                        .filter(|one| asks(one, "--topo-order"))
+                        .count();
+                    let lists = asks(&words, "--topo-order");
+                    commands.push(words);
+                    match (lists, listed, halves) {
+                        (true, 0, true) => command.arg("--no-such-option"),
+                        (true, 0, false) | (true, 1, true) => limit(command),
+                        _ => command,
+                    }
+                })),
+            );
+            let counts = Census::new(&service).revisions_divergence(
+                &fixture.root,
+                "main",
+                &heads.iter().map(String::as_str).collect::<Vec<_>>(),
+                &CancellationToken::new(),
+            );
+            assert_eq!(counts.len(), heads.len());
+            assert!(counts.values().all(|one| (one.ahead, one.behind) == (1, 0)));
+            let commands = commands.lock().unwrap();
+            let ran = |words: &str| commands.iter().filter(|one| asks(one, words)).count();
+            assert_eq!(ran("--octopus"), together);
+            assert_eq!(ran("--left-right"), alone);
+        }
     }
 
     #[test]
