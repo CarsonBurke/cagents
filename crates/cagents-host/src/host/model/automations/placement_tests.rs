@@ -1,4 +1,6 @@
-// Included in the existing Registry automation tests; no provider or shell runs.
+// Submodule of the Registry automation tests; no provider or shell runs.
+use super::slot_wait_tests::{slot_wait_hold, slot_wait_release, slot_wait_rows};
+use super::*;
 
 /// Creates a channel in `repository` for an automation to be placed in.
 fn placement_channel(
@@ -25,7 +27,7 @@ fn placement_channels(registry: &Registry) -> Vec<crate::model::ChannelId> {
 
 /// Runs `claim` to its end and releases its automation, closing the agent as
 /// a fresh conversation's release does.
-fn placement_finish(registry: &mut Registry, claim: Claimed, now_ms: u64) {
+pub(super) fn placement_finish(registry: &mut Registry, claim: Claimed, now_ms: u64) {
     let accepted = claim.accepted.expect("the firing runs");
     let agent = if accepted.agent.session.is_some() {
         accepted.agent
@@ -313,7 +315,7 @@ fn a_reused_agent_in_a_missing_worktree_view_continues_in_a_new_channel() {
             )
             .unwrap();
         if view_kept {
-            super::super::views::store::register(&registry.db, &agent.placement).unwrap();
+            super::super::super::views::store::register(&registry.db, &agent.placement).unwrap();
         }
         let claim = placement_claim(&mut registry, automation.id, Uuid::new_v4(), 300);
         assert_eq!(claim.firing.diagnostic, None, "view kept: {view_kept}");

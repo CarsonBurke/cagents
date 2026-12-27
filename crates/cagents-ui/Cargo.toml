@@ -39,6 +39,9 @@ test = false
 bench = false
 required-features = ["hot-reload"]
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["ui"] }
 cagents-work-client = { path = "../cagents-work-client" }
@@ -55,6 +58,7 @@ cagents-ui-automation = { path = "../cagents-ui-automation" }
 cagents-ui-composer = { path = "../cagents-ui-composer" }
 # The widgets and views the application composes; see crates/cagents-ui-kit.
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+cagents-ui-review = { path = "../cagents-ui-review" }
 cagents-ui-settings = { path = "../cagents-ui-settings" }
 # The chat pane's rendering leaves; see crates/cagents-ui-transcript.
 cagents-ui-transcript = { path = "../cagents-ui-transcript" }
@@ -141,6 +145,7 @@ cagents-ui-accounts = { path = "../cagents-ui-accounts", features = ["test-suppo
 cagents-ui-automation = { path = "../cagents-ui-automation", features = ["test-support"] }
 cagents-ui-composer = { path = "../cagents-ui-composer", features = ["test-support"] }
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+cagents-ui-review = { path = "../cagents-ui-review", features = ["test-support"] }
 cagents-ui-transcript = { path = "../cagents-ui-transcript", features = ["test-support"] }
 cagents-ui-work = { path = "../cagents-ui-work", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

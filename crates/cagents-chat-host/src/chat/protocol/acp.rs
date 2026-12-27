@@ -82,11 +82,9 @@ const MAX_SEGMENT_IDS: usize = 4096;
 /// The approvals that may be open at once; an agent asking for more is
 /// refused rather than piling them up in front of the reader.
 const MAX_PERMISSIONS: usize = 64;
-/// Bound recoverable input until it reaches the transport, including inline
-/// images. A turn takes all of it in one frame, which the runtime bounds at
-/// 32 MiB.
-const MAX_QUEUED: usize = 32;
-const MAX_QUEUED_BYTES: usize = 31 * 1024 * 1024;
+use super::session_core::{BufferedQueue, CourierSteerSlot, QueueHold, QueuedPrompt};
+#[cfg(test)]
+use super::session_core::{MAX_QUEUED, MAX_QUEUED_BYTES};
 /// Let the actor retire an unconfirmed start before its command wait expires.
 const FIRST_MODEL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -564,28 +562,6 @@ enum TurnPhase {
     Cancelling,
 }
 
-/// Why the queue is held between turns rather than starting by itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueueHold {
-    /// Held because a turn failed for want of sign-in; verified sign-in
-    /// recovery on a provider that rereads its sign-in can release it.
-    SignIn,
-    /// Held by a reader Stop, a usage limit or lack of allowance, or a
-    /// returned unread steer. Only the reader's own action releases it.
-    Other,
-}
-
-impl QueueHold {
-    /// Combines two hold reasons; a non-sign-in hold (such as a person's Stop)
-    /// always outranks a sign-in hold.
-    fn combine(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::SignIn, Self::SignIn) => Self::SignIn,
-            _ => Self::Other,
-        }
-    }
-}
-
 struct PromptResult {
     request: u64,
     outcome: Kind,
@@ -609,6 +585,22 @@ struct Queued {
     bytes: usize,
 }
 
+impl QueuedPrompt for Queued {
+    const PREFIX: &'static str = "acp-queued";
+
+    fn input(&self) -> &QueuedInput {
+        &self.input
+    }
+
+    fn into_input(self) -> QueuedInput {
+        self.input
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 /// Adds a message's `blocks` to `prompt`. An agent may keep the text of a
 /// prompt as one, so a message after another begins below a blank line, or
 /// nothing would tell where it does once the conversation is read back.
@@ -625,11 +617,6 @@ fn add_message(prompt: &mut Vec<Value>, blocks: impl IntoIterator<Item = Value>)
     if let Some(Value::String(text)) = text {
         text.insert_str(0, "\n\n");
     }
-}
-
-struct StagedQueue {
-    inputs: Vec<QueuedInput>,
-    bytes: usize,
 }
 
 /// A message sent into the running turn that the agent has yet to read.
@@ -847,7 +834,7 @@ struct Acp {
     permissions: BTreeMap<String, Permission>,
     next_permission: u64,
     usage: chat::Usage,
-    queued: Vec<Queued>,
+    queue: BufferedQueue<Queued>,
     /// Messages sent into the running turn that the agent has yet to read,
     /// in the order they were sent.
     steered: Vec<Steered>,
@@ -864,21 +851,8 @@ struct Acp {
     /// or not yet: one begins with the turn and as the foreground tools it
     /// called finish, and ends as it reports its usage.
     generating: bool,
-    /// The agent's answer to the courier's steer, once it has read it or
-    /// let it go; see [`Adapter::take_courier_steer`].
-    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
-    queued_turn_reserved: bool,
-    /// The last turn left the queue for the reader to start, which a new
-    /// process for another permission mode does not change.
-    queue_hold: Option<QueueHold>,
-    /// A reply can arrive before its request is fully written. Keep transport
-    /// custody separate from settlement, ordered by ACP request ID.
-    staged_queue: BTreeMap<u64, StagedQueue>,
-    next_queued: u64,
-    /// Names this adapter's queued messages apart from those of the one
-    /// before it, whose queue went with its process: removing one of those
-    /// cannot be answered as if it had been delivered.
-    queue_tag: String,
+    /// Single-flight courier steer tracking; see [`Adapter::take_courier_steer`].
+    courier: CourierSteerSlot<(), true>,
 }
 
 impl Acp {
@@ -941,17 +915,12 @@ impl Acp {
             permissions: BTreeMap::new(),
             next_permission: 0,
             usage: chat::Usage::default(),
-            queued: Vec::new(),
+            queue: BufferedQueue::default(),
             steered: Vec::new(),
             responding: false,
             response_message: None,
             generating: false,
-            courier_steer: None,
-            queued_turn_reserved: false,
-            queue_hold: None,
-            staged_queue: BTreeMap::new(),
-            next_queued: 0,
-            queue_tag: uuid::Uuid::new_v4().simple().to_string()[..8].to_owned(),
+            courier: CourierSteerSlot::default(),
         }
     }
 
@@ -1190,8 +1159,8 @@ impl Acp {
             || self.subagents.working()
             || self.setting_in_flight
             || !self.settings.is_empty()
-            || self.queued_turn_reserved
-            || !self.staged_queue.is_empty()
+            || self.queue.is_reserved()
+            || self.queue.has_staged()
             || self.tracked_compaction.is_some()
             || self.first_model_deadline.is_some()
             || self.reply_pending()
@@ -1305,13 +1274,11 @@ impl Acp {
         fresh.last_saved_antigravity_mode = self.last_saved_antigravity_mode.clone();
         fresh.last_saved_chosen = self.last_saved_chosen;
         fresh.commands = self.commands.clone();
-        fresh.next_queued = self.next_queued;
-        fresh.queue_tag = self.queue_tag.clone();
-        fresh.queue_hold = self.queue_hold;
+        self.queue.copy_identity_and_hold_to(&mut fresh.queue);
         let mut initial = fresh.initialize()?;
         // Nothing fallible follows: what moves cannot be lost to a failure.
         fresh.segment_ids = std::mem::take(&mut self.segment_ids);
-        fresh.queued = std::mem::take(&mut self.queued);
+        self.queue.move_queued_to(&mut fresh.queue);
         // The process starts over; the queue it takes on does not.
         initial
             .events
@@ -1923,9 +1890,9 @@ impl Acp {
         step.events.push(Event::Ready(true));
         // What was queued behind the turn the restart waited on goes now,
         // unless that turn left it to the reader.
-        if self.resumed_in_place && !self.queued.is_empty() && self.queue_hold.is_none() {
+        if self.resumed_in_place && !self.queue.is_empty() && !self.queue.is_held() {
             self.activity.set_reserved(true);
-            self.queued_turn_reserved = true;
+            self.queue.reserve_next();
         }
         step.events.push(self.activity.status("Ready"));
     }
@@ -2008,7 +1975,7 @@ impl Acp {
         let reserved = self.activity.reserve_turn();
         debug_assert!(reserved);
         self.activity.set_reserved(false);
-        self.queue_hold = None;
+        self.queue.clear_hold();
         self.turn = Some(Turn {
             requests: vec![id],
             first_request: id,
@@ -2072,7 +2039,9 @@ impl Acp {
                 withdrawn: false,
             }
         }));
-        if !courier {
+        if courier {
+            self.courier.begin();
+        } else {
             self.queue_changed(step);
         }
         self.at_work(&mut step.events);
@@ -2095,7 +2064,7 @@ impl Acp {
         self.segment = None;
         let listed = read.iter().any(|steered| !steered.courier);
         if read.iter().any(|steered| steered.courier) {
-            self.courier_steer = Some(Ok(()));
+            self.courier.accept();
         }
         events.extend(
             read.into_iter()
@@ -2135,7 +2104,7 @@ impl Acp {
             .into_iter()
             .partition::<Vec<_>, _>(|steered| steered.courier);
         if !couriers.is_empty() {
-            self.courier_steer = Some(Err(courier()));
+            self.courier.reject(courier(), None);
         }
         let unread: Vec<_> = unread
             .into_iter()
@@ -2144,14 +2113,11 @@ impl Acp {
         if unread.is_empty() {
             return false;
         }
-        self.queued.splice(
-            0..0,
-            unread.into_iter().map(|steered| {
-                let mut message = steered.message;
-                message.input.preview.delivery = chat::QueueDelivery::NextTurn;
-                message
-            }),
-        );
+        self.queue.prepend(unread.into_iter().map(|steered| {
+            let mut message = steered.message;
+            message.input.preview.delivery = chat::QueueDelivery::NextTurn;
+            message
+        }));
         self.queue_changed(step);
         true
     }
@@ -2246,7 +2212,7 @@ impl Acp {
         items: Vec<Item>,
     ) -> Result<Step, String> {
         let message = self.waiting_message(text, attachments, blocks, items)?;
-        self.queued.push(message);
+        self.queue.enqueue(message);
         let mut step = Step::default();
         self.send_after_stop(true, &mut step);
         self.queue_changed(&mut step);
@@ -2262,32 +2228,27 @@ impl Acp {
         blocks: Vec<Value>,
         items: Vec<Item>,
     ) -> Result<Queued, String> {
-        let message = self.message(text, attachments, blocks, items);
-        let (count, held) = self.held_for_agent();
-        if count >= MAX_QUEUED || held + message.bytes > MAX_QUEUED_BYTES {
-            self.next_queued -= 1;
-            return Err(format!(
-                "{} has as many messages waiting as it can hold. Send the queued ones first, or remove one.",
-                self.profile.label
-            ));
-        }
-        Ok(message)
+        let bytes = blocks
+            .iter()
+            .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
+            .sum::<usize>();
+        let (steered_count, steered_bytes) = self.listed_steers_counts();
+        self.queue
+            .check_capacity(bytes, steered_count, steered_bytes, self.profile.label)?;
+        Ok(self.message_with_bytes(text, attachments, blocks, items, bytes))
+    }
+
+    fn listed_steers_counts(&self) -> (usize, usize) {
+        self.listed_steers()
+            .fold((0, 0), |(count, bytes), steered| {
+                (count + 1, bytes + steered.message.bytes)
+            })
     }
 
     /// How many messages wait for the agent, and their blocks' size.
     fn held_for_agent(&self) -> (usize, usize) {
-        let listed = self.listed_steers().map(|steered| &steered.message);
-        self.staged_queue.values().fold(
-            (
-                self.queued.len() + listed.clone().count(),
-                self.queued
-                    .iter()
-                    .chain(listed)
-                    .map(|queued| queued.bytes)
-                    .sum::<usize>(),
-            ),
-            |(count, held), staged| (count + staged.inputs.len(), held + staged.bytes),
-        )
+        let (steered_count, steered_bytes) = self.listed_steers_counts();
+        self.queue.held_counts(steered_count, steered_bytes)
     }
 
     /// The reader's messages steered into the turn that the agent has yet
@@ -2310,9 +2271,19 @@ impl Acp {
             .iter()
             .map(|block| encoded_len(block, usize::MAX).unwrap_or_default())
             .sum::<usize>();
-        self.next_queued += 1;
+        self.message_with_bytes(text, attachments, blocks, items, bytes)
+    }
+
+    fn message_with_bytes(
+        &mut self,
+        text: String,
+        attachments: Vec<chat::Attachment>,
+        blocks: Vec<Value>,
+        items: Vec<Item>,
+        bytes: usize,
+    ) -> Queued {
         let input = QueuedInput::new(
-            self.queued_id(self.next_queued),
+            self.queue.allocate_id(),
             text,
             attachments,
             chat::QueueDelivery::NextTurn,
@@ -2325,20 +2296,6 @@ impl Acp {
         }
     }
 
-    fn queued_id(&self, number: u64) -> String {
-        format!("acp-queued:{}:{number}", self.queue_tag)
-    }
-
-    /// Whether `id` names a message this adapter queued, whether or not it
-    /// is still queued.
-    fn queued_here(&self, id: &str) -> bool {
-        id.strip_prefix("acp-queued:")
-            .and_then(|rest| rest.strip_prefix(self.queue_tag.as_str()))
-            .and_then(|rest| rest.strip_prefix(':'))
-            .and_then(|number| number.parse::<u64>().ok())
-            .is_some_and(|number| (1..=self.next_queued).contains(&number))
-    }
-
     fn queue_changed(&self, step: &mut Step) {
         step.events.push(self.queue_listing());
     }
@@ -2346,12 +2303,9 @@ impl Acp {
     /// What waits for the agent: first what it has yet to read of the
     /// running turn, then the queue for the next.
     fn queue_listing(&self) -> Event {
-        Event::QueueChanged(
+        self.queue.listing(
             self.listed_steers()
-                .map(|steered| &steered.message)
-                .chain(&self.queued)
-                .map(|queued| queued.input.preview.clone())
-                .collect(),
+                .map(|steered| steered.message.input.preview.clone()),
         )
     }
 
@@ -2361,19 +2315,17 @@ impl Acp {
     /// actor has written the prompt's full frame.
     fn begin_held_turn(&mut self, messages: Vec<Queued>, step: &mut Step) {
         let (mut blocks, mut items) = (Vec::new(), Vec::new());
-        let mut staged = StagedQueue {
-            inputs: Vec::with_capacity(messages.len()),
-            bytes: 0,
-        };
+        let mut inputs = Vec::with_capacity(messages.len());
+        let mut bytes = 0;
         for message in messages {
             add_message(&mut blocks, message.blocks);
             items.extend(message.items);
-            staged.inputs.push(message.input);
-            staged.bytes += message.bytes;
+            inputs.push(message.input);
+            bytes += message.bytes;
         }
         self.queue_changed(step);
         let request = self.begin_turn(blocks, items, step);
-        self.staged_queue.insert(request, staged);
+        self.queue.stage_batch(request, inputs, bytes);
         step.held_prompt = Some(HeldPrompt::Turn(request));
     }
 
@@ -2671,7 +2623,7 @@ impl Acp {
                 .filter(|&(blocked, _)| request <= blocked || kind != Kind::Succeeded)
                 .map(|(_, reason)| reason);
             // Held through a command, which lets go of nothing.
-            let mut hold = self.queue_hold;
+            let mut hold = self.queue.hold_reason();
             let combine = |current: Option<QueueHold>, next: QueueHold| {
                 Some(current.map_or(next, |existing| existing.combine(next)))
             };
@@ -2686,14 +2638,14 @@ impl Acp {
             }
             hold
         };
-        self.queue_hold = hold;
+        self.queue.set_hold(hold);
         let held = hold.is_some();
         // A mode change waiting on this turn goes first: the new process
         // takes the queue and starts it once it is ready.
-        let follows = !held && !self.queued.is_empty() && self.restart_to.is_none();
+        let follows = !held && !self.queue.is_empty() && self.restart_to.is_none();
         if follows {
             self.activity.set_reserved(true);
-            self.queued_turn_reserved = true;
+            self.queue.reserve_next();
         } else {
             step.events
                 .push(self.activity.status(if kind == Kind::Cancelled {

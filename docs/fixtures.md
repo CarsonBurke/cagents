@@ -789,7 +789,11 @@ A cancelled check with a later run of the same `name`, `workflowName` and
 open query computes the aggregate check state from the seed's
 `statusCheckRollup`; history omits checks. As GitHub does, the board's open
 search lists a hundred checks per pull request with their total and a cursor,
-and its `CagentsPullRequestChecks` reads the next hundred from there. This exercises the native sidebar's
+and its `CagentsPullRequestChecks` reads the next hundred from there. Reading
+again soon after, the board's `CagentsAuthoredSummaries`, with
+`CagentsAuthoredSummariesPage` for further pages, only counts each pull
+request's checks by state, and `CagentsAuthoredChecks` lists those of the pull
+requests whose counts moved. This exercises the native sidebar's
 actual query and decoder without a GitHub account.
 
 To spend the account's GraphQL quota, write the Unix time it resets to
@@ -1358,10 +1362,11 @@ file to let it answer.
 one ordinary turn: `{"name", "items", "answer"}` name the thread, list completed
 app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
-captures, `"running"` holds the turn working mid-task, and `"tokenUsage"`
-publishes its context counts. Without the file the thread is named `Offline
-tool rows`. A thread that `home/.codex/session_index.jsonl` names, as a seeded
-workspace's are, keeps that name either way. The sidebar's row is the `Open channel NAME` target that
+captures, `"running"` holds the turn working mid-task, with its `"thinking"`
+streamed word by word meanwhile, and `"tokenUsage"` publishes its context
+counts. Without the file the thread is named `Offline tool rows`. A thread that
+`home/.codex/session_index.jsonl` names, as a seeded workspace's are, keeps
+that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
 prompt with a file attached:
 

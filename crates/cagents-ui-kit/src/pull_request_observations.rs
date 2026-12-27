@@ -29,6 +29,156 @@ use crate::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+/// The review requests a repository's watcher last read for the active viewer.
+#[derive(Debug, Clone, Default)]
+pub struct ReviewRequestsSnapshot {
+    pub viewer: Option<crate::github::review_requests::Viewer>,
+    pub requested: std::collections::BTreeMap<u64, crate::github::review_requests::scan::Requested>,
+    pub error: Option<String>,
+    /// When GitHub last confirmed this repository's review requests (Unix ms).
+    pub confirmed_at_unix_ms: Option<u64>,
+}
+
+/// One pull-request browser result and the successful request that supplied it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedPullRequest {
+    pull_request: Arc<crate::github::PullRequest>,
+    /// When the browser itself read this row (vouches for its checks).
+    read_at: u64,
+    /// Whose credentials read it, when known.
+    reader: Option<u64>,
+    /// Latest credential-scoped confirmation of its lifecycle state.
+    confirmed_at: u64,
+    updated_at: Option<jiff::Timestamp>,
+}
+
+impl ListedPullRequest {
+    pub fn from_arc(
+        pull_request: Arc<crate::github::PullRequest>,
+        read_at: u64,
+        reader: Option<u64>,
+    ) -> Self {
+        Self {
+            updated_at: pull_request.updated_at.parse().ok(),
+            pull_request,
+            read_at,
+            reader,
+            confirmed_at: read_at,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn new(
+        pull_request: crate::github::PullRequest,
+        read_at: u64,
+        reader: Option<u64>,
+    ) -> Self {
+        Self::from_arc(Arc::new(pull_request), read_at, reader)
+    }
+
+    pub fn evidence_order(&self) -> (Option<jiff::Timestamp>, u64) {
+        (self.updated_at, self.read_at)
+    }
+
+    pub fn pull_request(&self) -> &crate::github::PullRequest {
+        &self.pull_request
+    }
+
+    pub fn pull_request_arc(&self) -> &Arc<crate::github::PullRequest> {
+        &self.pull_request
+    }
+
+    pub fn reader(&self) -> Option<u64> {
+        self.reader
+    }
+
+    pub fn confirmed_at(&self) -> u64 {
+        self.confirmed_at
+    }
+
+    pub fn updated_at(&self) -> Option<jiff::Timestamp> {
+        self.updated_at
+    }
+
+    pub fn read_at(&self) -> u64 {
+        self.read_at
+    }
+
+    /// When its checks were read, which can be before the listing was.
+    pub fn checks_read_at(&self) -> u64 {
+        self.pull_request
+            .checks_read_at
+            .map_or(self.read_at, |at| at.min(self.read_at))
+    }
+
+    pub fn extend_confirmed_at(&mut self, confirmed_at: u64) -> bool {
+        if confirmed_at <= self.confirmed_at {
+            return false;
+        }
+        self.confirmed_at = confirmed_at;
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_observation(
+        &mut self,
+        title: &str,
+        state: PullRequestState,
+        draft: bool,
+        head_oid: &str,
+        updated_at: &str,
+        parsed_updated: Option<jiff::Timestamp>,
+        keep_checks: bool,
+        confirmed_at: u64,
+    ) {
+        let pr = Arc::make_mut(&mut self.pull_request);
+        let same_phase = (pr.state.0 == "OPEN") == matches!(state, PullRequestState::Open);
+        pr.title = title.to_owned();
+        pr.state = crate::github::RemoteValue(match state {
+            PullRequestState::Open => "OPEN".to_owned(),
+            PullRequestState::Closed => "CLOSED".to_owned(),
+            PullRequestState::Merged => "MERGED".to_owned(),
+        });
+        pr.is_draft = draft;
+        pr.head_ref_oid = head_oid.to_owned();
+        pr.updated_at = updated_at.to_owned();
+        if !keep_checks {
+            pr.status_check_rollup = None;
+            pr.mergeable = None;
+            pr.merge_state_status = None;
+        }
+        if !same_phase {
+            pr.review_decision = None;
+        }
+        self.updated_at = parsed_updated;
+        self.confirmed_at = confirmed_at;
+    }
+
+    pub fn lapses_at(&self, now: u64) -> Option<u64> {
+        let state = WorktreePullRequestState::from_github(&self.pull_request)?;
+        let state_until = state.holds_until(Some(self.confirmed_at));
+        let open = matches!(
+            state,
+            WorktreePullRequestState::Open | WorktreePullRequestState::Draft
+        );
+        let has_conflicts = self.pull_request.merges_cleanly() == Some(false)
+            || self
+                .pull_request
+                .merge_state_status
+                .as_ref()
+                .is_some_and(|status| status.0 == "DIRTY");
+        let evidence_until = (open && (self.pull_request.work_review().is_some() || has_conflicts))
+            .then(|| state.holds_until(Some(self.read_at)));
+        let checks_until = (open && CheckStatus::of(&self.pull_request) != CheckStatus::Unknown)
+            .then(|| state.holds_until(Some(self.checks_read_at())));
+        [Some(state_until), evidence_until, checks_until]
+            .into_iter()
+            .flatten()
+            .filter(|&at| at > now && at != u64::MAX)
+            .min()
+    }
+}
+
 /// Pull requests kept; beyond these the longest unread go first.
 const KEPT: usize = 4096;
 
@@ -393,10 +543,7 @@ impl Observations {
     /// Updates a PR browser row to the newest credential-scoped read of its
     /// pull request, extending its lifecycle confirmation while leaving its
     /// checks tied to the browser's own read time.
-    pub(crate) fn show_browser(
-        &self,
-        row: &mut crate::pull_request_review::ListedPullRequest,
-    ) -> bool {
+    pub fn show_browser(&self, row: &mut ListedPullRequest) -> bool {
         let Some(seen) = row
             .reader()
             .and_then(|reader| self.seen(reader, row.pull_request().url.as_str()))
@@ -431,7 +578,7 @@ impl Observations {
     /// `is_draft`, `updated_at`) to the newest credential-scoped read of its
     /// pull request, while keeping `head_ref_oid` tied to the diff the review
     /// actually holds. Reports whether anything changed.
-    pub(crate) fn show_target(
+    pub fn show_target(
         &self,
         pull_request: &mut Arc<crate::github::PullRequest>,
         reader: Option<u64>,
@@ -884,8 +1031,7 @@ mod tests {
             "statusCheckRollup": [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
         }))
         .unwrap();
-        let mut listed =
-            crate::pull_request_review::ListedPullRequest::new(newer_pr, 2_000, Some(reader));
+        let mut listed = ListedPullRequest::new(newer_pr, 2_000, Some(reader));
         assert!(!seen.show_browser(&mut listed));
         assert_eq!(listed.pull_request().head_ref_oid, "b2");
         assert!(listed.pull_request().status_check_rollup.is_some());

@@ -1,7 +1,7 @@
 //! Whole-repository reads that stay cheap on very large checkouts: every
-//! branch tip in one process, ahead/behind counts only for the refs a caller
-//! asks about, and a worktree status that never descends into an untracked or
-//! ignored tree such as `node_modules`.
+//! branch tip in one process, ahead/behind counts only for the commits a
+//! caller asks about, and a worktree status that never descends into an
+//! untracked or ignored tree such as `node_modules`.
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, hash_map},
     ffi::{OsStr, OsString},
@@ -142,8 +142,8 @@ const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
 /// is all subject.
 const SUBJECT_CHARS: usize = 240;
 
-/// How many times reading commits may fail before those still unread wait for
-/// the next read: enough to find three bad heads among several hundred.
+/// How many times a read of many heads may fail before those that fail are no
+/// longer split: enough to find three bad heads among several hundred.
 const MOST_FAILURES: usize = 32;
 
 /// How many commits one read may count against the default branch. It keeps
@@ -242,6 +242,46 @@ fn waits_for_later(error: &RepositoryError) -> bool {
             || failure.signal.is_some())
 }
 
+fn exceeds_output(error: &RepositoryError) -> bool {
+    matches!(error, RepositoryError::Process(failure)
+        if failure.kind == ProcessFailureKind::OutputLimit)
+}
+
+/// Reads every batch, and one that fails again in halves, so that a bad head
+/// is found in a few reads and costs the others nothing. Returns the batches
+/// given up on, none of which was read even in part, and why. Those are bad
+/// heads, what still failed after [`MOST_FAILURES`], and everything left once
+/// a failure says to stop.
+fn read_in_halves<'b, T>(
+    mut waiting: Vec<&'b [T]>,
+    cancellation: &CancellationToken,
+    mut read: impl FnMut(&'b [T]) -> Result<(), RepositoryError>,
+) -> (Vec<&'b [T]>, Option<RepositoryError>) {
+    let mut unread = Vec::new();
+    let mut failed = None;
+    let mut failures = 0;
+    while let Some(batch) = waiting.pop() {
+        let Err(error) = read(batch) else {
+            continue;
+        };
+        failures += 1;
+        if waits_for_later(&error) || cancellation.is_cancelled() {
+            waiting.push(batch);
+            failed = Some(error);
+            break;
+        }
+        if batch.len() > 1 && failures < MOST_FAILURES {
+            let (first, rest) = batch.split_at(batch.len() / 2);
+            waiting.extend([rest, first]);
+        } else {
+            unread.push(batch);
+            failed = Some(error);
+        }
+    }
+    unread.extend(waiting);
+    (unread, failed)
+}
+
 pub(super) struct Census<'a, E> {
     git: &'a RepositoryService<E>,
 }
@@ -304,27 +344,88 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         })
     }
 
-    /// Ahead/behind of each of `heads`, at most [`MOST_COUNTED_TOGETHER`]
-    /// commits, in three processes. They are commits rather than refs, since
-    /// Git looks a ref up again while counting, when it may have moved. Heads
-    /// that are not here are absent from the result. It fails when they and
-    /// `base` are more commits apart than one read may list.
+    /// Ahead/behind of each of `heads`, in three processes for every
+    /// [`MOST_COUNTED_TOGETHER`]. They are commits rather than refs, since Git
+    /// looks a ref up again while counting, when it may have moved. One whose
+    /// history is damaged is found by halves and counted alone. All those
+    /// read together are, when they are too far apart to list or the read
+    /// takes too long. The result lacks heads that are not here, those Git
+    /// cannot count, and any left when it was cancelled.
     pub(super) fn revisions_divergence(
         &self,
         repository: &Path,
         base: &str,
         heads: &[&str],
         cancellation: &CancellationToken,
-    ) -> Result<HashMap<String, Divergence>, RepositoryError> {
-        let missing = self.missing(repository, heads.iter().copied(), cancellation)?;
+    ) -> HashMap<String, Divergence> {
+        let missing = if heads.len() > 1 {
+            self.missing(repository, heads.iter().copied(), cancellation)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "which commits are here could not be read at once");
+                    BTreeSet::new()
+                })
+        } else {
+            BTreeSet::new()
+        };
         let heads = heads
             .iter()
             .copied()
             .filter(|head| !missing.contains(*head))
             .collect::<Vec<_>>();
-        if heads.is_empty() {
-            return Ok(HashMap::new());
+        let mut counts = HashMap::new();
+        let mut alone = Vec::new();
+        let (unread, failed) = read_in_halves(
+            heads.chunks(MOST_COUNTED_TOGETHER).collect(),
+            cancellation,
+            |batch| {
+                if let [head] = batch {
+                    alone.push(*head);
+                    return Ok(());
+                }
+                match self.counted_together(repository, base, batch, cancellation) {
+                    Ok(counted) => counts.extend(counted),
+                    // Only a long walk ends so, and each half with an old
+                    // commit in it would take one as long.
+                    Err(error)
+                        if !cancellation.is_cancelled()
+                            && (exceeds_output(&error) || waits_for_later(&error)) =>
+                    {
+                        tracing::debug!(%error, commits = batch.len(), "counting commits one at a time");
+                        alone.extend(batch);
+                    }
+                    Err(error) => return Err(error),
+                }
+                Ok(())
+            },
+        );
+        alone.extend(unread.into_iter().flatten().copied());
+        if let Some(error) = failed {
+            tracing::debug!(%error, commits = alone.len(), "counting some commits one at a time");
         }
+        for head in alone {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            match self.revision_divergence(repository, base, head, cancellation) {
+                Ok(count) => {
+                    counts.insert(head.to_owned(), count);
+                }
+                Err(error) => tracing::debug!(%error, head, "a commit could not be counted"),
+            }
+        }
+        counts
+    }
+
+    /// Ahead/behind of each of `heads`, all of which are here, in two
+    /// processes. It fails when they and `base` are more commits apart than
+    /// one read may list.
+    fn counted_together(
+        &self,
+        repository: &Path,
+        base: &str,
+        heads: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<HashMap<String, Divergence>, RepositoryError> {
         // What all of them reach counts for none, and is most of a history.
         // Unrelated histories share nothing to leave out. This command takes
         // commits only as arguments.
@@ -355,7 +456,7 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             )
             .local_objects()
             .stdin(listed)
-            .parse(cancellation, |output| parse_reached(output, base, &heads))
+            .parse(cancellation, |output| parse_reached(output, base, heads))
     }
 
     /// Every commit one of `heads` reaches and `base` doesn't, in as few
@@ -371,33 +472,14 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         cancellation: &CancellationToken,
     ) -> Result<Log, RepositoryError> {
         let refs = heads.iter().map(OsString::from).collect::<Vec<_>>();
-        let mut waiting = ref_batches(&refs).collect::<Vec<_>>();
         let mut log = Log::default();
-        let mut failed = None;
-        let mut failures = 0;
-        while let Some(batch) = waiting.pop() {
-            let error = match self.log_beyond(repository, base, batch, cancellation) {
-                Ok(read) => {
-                    log.commits.extend(read);
-                    continue;
-                }
-                Err(error) => error,
-            };
-            failures += 1;
-            if waits_for_later(&error) || cancellation.is_cancelled() {
-                waiting.push(batch);
-                failed = Some(error);
-                break;
-            }
-            if batch.len() > 1 && failures < MOST_FAILURES {
-                let (first, rest) = batch.split_at(batch.len() / 2);
-                waiting.extend([rest, first]);
-            } else {
-                log.unread.extend(names(batch));
-                failed = Some(error);
-            }
-        }
-        log.unread.extend(waiting.into_iter().flat_map(names));
+        let (unread, failed) =
+            read_in_halves(ref_batches(&refs).collect(), cancellation, |batch| {
+                log.commits
+                    .extend(self.log_beyond(repository, base, batch, cancellation)?);
+                Ok(())
+            });
+        log.unread.extend(unread.into_iter().flat_map(names));
         match failed {
             Some(error) if log.unread.len() == refs.len() => Err(error),
             Some(error) => {
@@ -1123,19 +1205,17 @@ mod tests {
             };
             let base = tip("main");
             let tips = names.map(tip);
-            let together = census
-                .revisions_divergence(
-                    repository,
-                    &base,
-                    &tips
-                        .each_ref()
-                        .map(String::as_str)
-                        .into_iter()
-                        .chain([B])
-                        .collect::<Vec<_>>(),
-                    &cancellation,
-                )
-                .unwrap();
+            let together = census.revisions_divergence(
+                repository,
+                &base,
+                &tips
+                    .each_ref()
+                    .map(String::as_str)
+                    .into_iter()
+                    .chain([B])
+                    .collect::<Vec<_>>(),
+                &cancellation,
+            );
             assert!(!together.contains_key(B), "a missing commit has no counts");
             names
                 .into_iter()

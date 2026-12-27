@@ -140,10 +140,14 @@ qualification-dependency={path="../dependency"}
     # Use the real CLI stamp producer in a fixture package at the root.
     # Inline the shared module so the checkout-specific script body can vary.
     build = (ROOT / "crates/cagents-cli/build.rs").read_text()
-    include = 'include!("../../build/checkout_metadata.rs");'
+    use_meta = 'use cagents_build_meta::checkout_metadata::stamp_checkout_metadata;'
     checkout_stamp = 'stamp_checkout_metadata(&checkout.join("../.."));'
-    assert build.count(include) == build.count(checkout_stamp) == 1
-    build = build.replace(include, (ROOT / "build/checkout_metadata.rs").read_text())
+    assert build.count(use_meta) == build.count(checkout_stamp) == 1
+    meta_source = "\n".join(
+        line for line in (ROOT / "crates/cagents-build-meta/src/checkout_metadata.rs").read_text().splitlines()
+        if not line.startswith("//!")
+    )
+    build = build.replace(use_meta, meta_source)
     build = build.replace(checkout_stamp, 'stamp_checkout_metadata(&checkout);')
     if not fixed:
         build = build.replace(ANCHOR, "")
@@ -470,7 +474,8 @@ def main():
             'include!("modules.rs");'
         ) == 1, source
     for source in (
-        "src/modules.rs", "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
+        "src/modules.rs", "crates/cagents-build-meta/src/lib.rs",
+        "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
         "crates/cagents-daemon-process/src/lib.rs",
         "crates/cagents-chat-host/src/lib.rs",
         "crates/cagents-terminal-host/src/lib.rs",
@@ -478,7 +483,7 @@ def main():
         "crates/cagents-ui/build.rs", "crates/cagents-ui/src/modules.rs",
         "crates/cagents-ui-automation/src/lib.rs",
         "crates/cagents-ui-composer/src/lib.rs",
-        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
+        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-review/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
         "crates/cagents-ui-transcript/src/lib.rs",
         "crates/cagents-ui-work/src/lib.rs",
         "crates/browser-import/src/lib.rs", "crates/ceditor/src/main.rs",

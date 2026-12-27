@@ -444,6 +444,33 @@ impl ToolPermission {
     }
 }
 
+/// Whether Antigravity may take `key` for the setting `name`. Go's decoder can
+/// ignore case, and dashes and underscores with it.
+#[cfg(any(feature = "ui", feature = "host", test))]
+fn same_name(key: &str, name: &str) -> bool {
+    let folded = |name: &str| -> String {
+        name.chars()
+            .filter(|c| !matches!(c, '-' | '_'))
+            // Through capitals, as those of some letters are ASCII.
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    folded(key) == folded(name)
+}
+
+/// The values `settings` has for `name`, however it is spelled.
+#[cfg(any(feature = "ui", feature = "host", test))]
+fn spelled<'a>(
+    settings: &'a serde_json::Map<String, serde_json::Value>,
+    name: &str,
+) -> impl Iterator<Item = &'a serde_json::Value> {
+    settings
+        .iter()
+        .filter(move |(key, _)| same_name(key, name))
+        .map(|(_, value)| value)
+}
+
 /// How Antigravity's command line and settings restrict what the agent does
 /// beyond its mode, which neither its children nor its own terminals may
 /// escape. A sandbox comes first, since it also keeps the agent from its own
@@ -470,11 +497,12 @@ pub fn restrictions(
     if reviewed && ToolPermission::from_settings(settings) == Some(ToolPermission::Strict) {
         active.push(Restriction::StrictReview);
     } else if let Some(rules) = settings.get("permissions")
+        && let Some(rules) = rules.as_object()
+        // Antigravity takes these names in any case.
         && ["ask", "deny"].into_iter().any(|kind| {
-            rules
-                .get(kind)
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|rules| !rules.is_empty())
+            spelled(rules, kind)
+                .filter_map(serde_json::Value::as_array)
+                .any(|rules| !rules.is_empty())
         })
     {
         active.push(Restriction::PermissionRules);
@@ -856,6 +884,28 @@ mod tests {
             let chat = chat_sign_in_advice(version);
             assert!(chat.starts_with("sign in to Antigravity from cagents, then try again."));
             assert!(chat.contains("not the desktop keyring"), "{chat}");
+        }
+    }
+
+    #[test]
+    fn permission_rules_count_in_whatever_case_their_names_are() {
+        use crate::agent_execution::permission::Restriction;
+        for (rules, counted) in [
+            (r#"{"deny":["command(rm)"]}"#, true),
+            (r#"{"Deny":["command(rm)"]}"#, true),
+            (r#"{"ASK":["command(rm)"]}"#, true),
+            (r#"{"deny":[],"Deny":["command(rm)"]}"#, true),
+            (r#"{"Deny":[],"Allow":["command(rm)"]}"#, false),
+            ("null", false),
+        ] {
+            let settings = format!(r#"{{"permissions":{rules}}}"#);
+            let settings = serde_json::from_str(&settings).unwrap();
+            let expected: &[_] = if counted {
+                &[Restriction::PermissionRules]
+            } else {
+                &[]
+            };
+            assert_eq!(restrictions(&[], &settings, false), expected, "{rules}");
         }
     }
 

@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-daemon-process", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-automation", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-ui-work", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
+members = [".", "crates/cagents-build-meta", "crates/cagents-cli", "crates/cagents-daemon-process", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-automation", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-review", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-ui-work", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -175,6 +175,9 @@ name = "enrich-shared-terminal-hint"
 required-features = ["ui"]
 
 [dependencies]
+# Build metadata and stated-version helpers shared by the workspace's build
+# scripts and executables.
+cagents-build-meta = { path = "crates/cagents-build-meta" }
 # The phone's stable API, which `cagents daemon bridge --mobile` serves.
 cagents-mobile-api = { path = "crates/mobile-api" }
 # Descriptors, processes, locks and safe filesystem operations, re-exported

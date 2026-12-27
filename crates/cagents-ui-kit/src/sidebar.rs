@@ -97,9 +97,9 @@ use project_list::{
 };
 use project_list::{
     ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
-    folder_root, footer, lists_kept_attention_rows, member_is_grouped, ordered_members,
-    pinned_header_fill, primary_worktree_id, pull_how_focus_id, scheduled_line,
-    sidebar_scroll_direction, worktree_group_focus_id,
+    folder_root, footer, lists_kept_attention_rows, ordered_members, pinned_header_fill,
+    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
+    worktree_group_focus_id,
 };
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
@@ -131,7 +131,7 @@ use worktree_panel::{
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
 };
-pub(crate) use worktree_panel::{is_folded, toggle_folded};
+pub use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -5283,7 +5283,7 @@ fn reveal_scroll(
 /// them.
 pub type ReviewRequests<'a> = Option<(
     &'a crate::github::GitHubRepoKey,
-    &'a crate::pull_request_review::request_ui::Snapshot,
+    &'a crate::pull_request_observations::ReviewRequestsSnapshot,
 )>;
 
 /// Whether `row` awaits the viewer's review, and whether that was asked

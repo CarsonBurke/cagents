@@ -1,7 +1,7 @@
 //! A conversation's reported edits, independent of the visible transcript page.
 use super::*;
-mod scroll_restore;
 use crate::chat::{FileChangeKey, FileChangeSource, FilePatchCursor};
+use cagents_ui_transcript::chat_ui::scroll_restore;
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 // Tasks can outlive a Runtime replacement on the same card. A request ID

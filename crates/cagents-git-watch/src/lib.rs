@@ -1694,6 +1694,14 @@ impl Monitor {
                             // The listing and bookkeeping could have moved
                             // before these watches were installed.
                             change = Change::recovering(change.worktrees);
+                            if metadata_covered {
+                                // Nobody can take this change before the
+                                // record is made, and its rescan compares the
+                                // file with what each status read found. So a
+                                // write is either in the record and caught by
+                                // that, or reported as an event.
+                                Settings::record(&project.common_dir, &mut pending.settings, id);
+                            }
                         }
                         if metadata_covered {
                             project.catch_up_administrative_watches(

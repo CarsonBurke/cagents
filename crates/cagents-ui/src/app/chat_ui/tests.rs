@@ -3636,7 +3636,8 @@ fn a_take_back_this_version_cannot_do_is_not_called_a_failed_try() {
 
 /// A message already with the agent, as Antigravity lists one steered into
 /// its turn until it reads it, cannot be taken back, moved, removed or sent
-/// again, and only the rest of the queue goes early.
+/// again, and only the rest of the queue goes early — while still rendering
+/// under the unified `"Queued"` heading instead of a bespoke `"Sent"` banner.
 #[test]
 fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -3653,10 +3654,7 @@ fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.newest_take_back(), None);
     assert_eq!(runtime.send_now_count(), 0);
-    assert_eq!(
-        runtime.queue_title(1),
-        "Sent · 1 · Antigravity reads it at its next step"
-    );
+    assert_eq!(runtime.queue_title(1), "Queued · 1");
     publish(&mut app, target, &handle, |snapshot| {
         snapshot
             .queued_messages

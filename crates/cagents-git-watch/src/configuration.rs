@@ -29,16 +29,38 @@ pub(super) enum Moved {
 }
 
 impl Settings {
+    /// What the configuration in `common_dir` holds, where it can be read.
+    fn read(common_dir: &Path) -> Option<Self> {
+        let text = std::fs::read(common_dir.join("config")).ok()?;
+        Some(Self::parse(&text))
+    }
+
+    /// Records the configuration in `common_dir` as what `project` has now, so
+    /// that the first write after this can be told from the settings it left
+    /// alone.
+    ///
+    /// A write made before this then counts as no change once its event
+    /// arrives. The caller must be about to publish a change that has every
+    /// status read before now checked against the file.
+    pub fn record(common_dir: &Path, known: &mut BTreeMap<ProjectId, Self>, project: ProjectId) {
+        // An earlier record goes, even for a file that can't be read. Statuses
+        // are about to be read under the settings there are now, and a write
+        // that brings the earlier ones back must not look like no change.
+        match Self::read(common_dir) {
+            Some(now) => known.insert(project, now),
+            None => known.remove(&project),
+        };
+    }
+
     /// Compares the configuration in `common_dir` with what `known` recorded,
     /// and records it.
     pub fn moved(common_dir: &Path, known: Entry<'_, ProjectId, Self>) -> Moved {
-        let Ok(text) = std::fs::read(common_dir.join("config")) else {
+        let Some(now) = Self::read(common_dir) else {
             if let Entry::Occupied(known) = known {
                 known.remove();
             }
             return Moved::Shared;
         };
-        let now = Self::parse(&text);
         match known {
             Entry::Vacant(known) => {
                 known.insert(now);
@@ -205,6 +227,29 @@ mod tests {
         assert_eq!(look(), Moved::Shared);
         std::fs::write(root.path().join("config"), CONFIG).unwrap();
         assert_eq!(look(), Moved::Shared);
+    }
+
+    #[test]
+    fn a_record_replaces_an_earlier_one_and_needs_a_readable_file() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("config");
+        let mut known = BTreeMap::new();
+        let project = ProjectId::new();
+        std::fs::write(&config, CONFIG).unwrap();
+        Settings::record(root.path(), &mut known, project);
+
+        // The settings move while nothing watches them, and back afterwards.
+        std::fs::write(&config, CONFIG.replace("url = one", "url = two")).unwrap();
+        Settings::record(root.path(), &mut known, project);
+        std::fs::write(&config, CONFIG).unwrap();
+        assert_eq!(
+            Settings::moved(root.path(), known.entry(project)),
+            Moved::Shared
+        );
+
+        std::fs::remove_file(&config).unwrap();
+        Settings::record(root.path(), &mut known, project);
+        assert!(known.is_empty());
     }
 
     #[test]

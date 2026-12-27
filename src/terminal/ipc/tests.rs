@@ -1,6 +1,12 @@
-use std::io::{Cursor, Read};
+use std::{
+    io::{Cursor, Read},
+    sync::Arc,
+};
 
-use crate::model::{BootId, HostIncarnation, HostSessionId};
+use crate::{
+    model::{BootId, HostIncarnation, HostSessionId},
+    terminal::TerminalEvent,
+};
 
 use super::framing::{FRAME_REUSE_FLOOR, LENGTH_PREFIX_BYTES, encode_frame};
 use super::*;

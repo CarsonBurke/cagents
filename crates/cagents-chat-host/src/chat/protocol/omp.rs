@@ -12,7 +12,7 @@ use crate::chat::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -33,9 +33,8 @@ const MAX_READER_ABORTS: usize = 128;
 const MAX_CHILDREN: usize = 32;
 const MAX_ROSTER_FINISHED: usize = 256;
 const MAX_DETACHED_FAILURES: usize = 16;
+use super::session_core::{BufferedQueue, QueueHold, QueuedPrompt};
 const MAX_STEERS: usize = 64;
-const MAX_QUEUED: usize = 32;
-const MAX_QUEUED_BYTES: usize = 31 * 1024 * 1024;
 const UNCONFIRMED_SLASH_COMMAND: &str = "Oh My Pi went idle without reporting this slash command's result, so its reply and usage weren't recorded. The command may still be running. This agent takes no more work from other agents until the result shows in its chat; start a new Oh My Pi agent to go on meanwhile.";
 const HISTORY_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -246,21 +245,9 @@ struct Omp {
     /// Follow-ups OMP itself reported in `get_state` (`queuedMessages.followUp`),
     /// separate from prompts buffered by this adapter.
     external_follow_ups: Vec<String>,
-    /// Adapter-buffered `PromptMode::Queue` prompts, dispatched FIFO one per turn.
-    queued: VecDeque<QueuedOmpPrompt>,
-    /// Buffered prompts whose `"prompt"` wire frame has been staged for the
-    /// actor but not yet fully written to OMP's stdin pipe.
-    staged_queue: BTreeMap<u64, QueuedOmpPrompt>,
-    /// Unique per-adapter tag for `omp-queued:{tag}:{n}` identifiers.
-    queue_tag: ProcessTag,
-    /// Monotonic sequence for `omp-queued:{tag}:{n}` identifiers.
-    next_queued: u64,
-    /// Whether buffered `queued` prompts are held (after a Stop or a blocking
-    /// sign-in/usage failure) until the reader releases or removes them.
-    queue_held: bool,
-    /// Whether the last turn boundary reserved the next buffered queued turn
-    /// for the actor to dispatch.
-    queued_turn_reserved: bool,
+    /// Adapter-buffered `PromptMode::Queue` prompts, dispatched FIFO one per turn,
+    /// together with staged transport custody, hold reason, and turn reservation.
+    queue: BufferedQueue<QueuedOmpPrompt>,
     /// Whether OMP may still read a message that nothing follows any more: its
     /// state couldn't tell what a Stop did to it, or too many were waiting.
     lost_track: bool,
@@ -442,6 +429,22 @@ struct QueuedOmpPrompt {
     wire_message: String,
     images: Vec<Value>,
     bytes: usize,
+}
+
+impl QueuedPrompt for QueuedOmpPrompt {
+    const PREFIX: &'static str = "omp-queued";
+
+    fn input(&self) -> &QueuedInput {
+        &self.input
+    }
+
+    fn into_input(self) -> QueuedInput {
+        self.input
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
 }
 
 /// A message returned to the reader when OMP changes conversations before
@@ -1154,8 +1157,8 @@ impl Omp {
         let mut step = Step::default();
         self.cancel_stopped_execution(&mut step);
         self.release_direct_prompt();
-        if !self.queued.is_empty() {
-            self.queue_held = true;
+        if !self.queue.is_empty() {
+            self.queue.hold(QueueHold::Other);
         }
         step.events.push(self.activity_status());
         step
@@ -1320,36 +1323,18 @@ impl Omp {
         Ok((wire_message, images, bytes))
     }
 
-    fn held_queue_counts(&self) -> (usize, usize) {
-        let count = self.queued.len() + self.staged_queue.len();
-        let bytes = self
-            .queued
-            .iter()
-            .chain(self.staged_queue.values())
-            .map(|queued| queued.bytes)
-            .sum();
-        (count, bytes)
-    }
-
     fn build_queued_prompt(
         &mut self,
         typed: String,
         attachments: Vec<chat::Attachment>,
     ) -> Result<QueuedOmpPrompt, String> {
         let (wire_message, images, bytes) = Self::prepare_prompt_payload(&typed, &attachments)?;
-        let (count, held) = self.held_queue_counts();
-        if count >= MAX_QUEUED || held + bytes > MAX_QUEUED_BYTES {
-            return Err(
-                "Oh My Pi has as many messages waiting as it can hold. Send the queued ones first, or remove one."
-                    .into(),
-            );
-        }
+        self.queue.check_capacity(bytes, 0, 0, "Oh My Pi")?;
         for attachment in &attachments {
             crate::chat::attachment_assets::retain(attachment)?;
         }
-        self.next_queued += 1;
         self.sequence = self.sequence.wrapping_add(1);
-        let id = format!("omp-queued:{}:{}", self.queue_tag.0, self.next_queued);
+        let id = self.queue.allocate_id();
         let input = QueuedInput::new(id, typed, attachments, chat::QueueDelivery::NextTurn);
         Ok(QueuedOmpPrompt {
             input,
@@ -1358,14 +1343,6 @@ impl Omp {
             images,
             bytes,
         })
-    }
-
-    fn queued_here(&self, id: &str) -> bool {
-        id.strip_prefix("omp-queued:")
-            .and_then(|rest| rest.strip_prefix(self.queue_tag.0.as_str()))
-            .and_then(|rest| rest.strip_prefix(':'))
-            .and_then(|number| number.parse::<u64>().ok())
-            .is_some_and(|number| (1..=self.next_queued).contains(&number))
     }
 
     fn queue_listing(&self) -> Event {
@@ -1380,16 +1357,7 @@ impl Omp {
                 message.delivery = chat::QueueDelivery::WithAgent;
                 message
             });
-        let buffered = self
-            .queued
-            .iter()
-            .map(|queued| queued.input.preview.clone());
-        Event::QueueChanged(
-            external
-                .chain(buffered)
-                .take(chat::QueuedMessage::LIMIT)
-                .collect(),
-        )
+        self.queue.listing(external)
     }
 
     fn queue_changed(&self, step: &mut Step) {
@@ -1416,7 +1384,7 @@ impl Omp {
     }
 
     fn reserve_queued_turn(&mut self) {
-        self.queued_turn_reserved = true;
+        self.queue.reserve_next();
         self.activity.set_reserved(true);
     }
 
@@ -1456,7 +1424,7 @@ impl Omp {
         // QueueChanged must come first for store.apply_queued_turn.
         self.queue_changed(step);
         step.events.push(self.activity_status());
-        self.staged_queue.insert(sequence, queued);
+        self.queue.stage_one(sequence, queued);
         step.held_prompt = Some(HeldPrompt::Turn(sequence));
         step.writes.push(request);
     }
@@ -1622,10 +1590,15 @@ impl Omp {
                 );
             }
         }
-        if !busy && !self.queued.is_empty() {
-            if direct_stopped || blocks_omp_queue(reason) {
-                self.queue_held = true;
-            } else if !self.queue_held && !refused && !has_execution {
+        if !busy && !self.queue.is_empty() {
+            let hold = if direct_stopped {
+                Some(QueueHold::Other)
+            } else {
+                omp_queue_hold(reason)
+            };
+            if let Some(reason) = hold {
+                self.queue.hold(reason);
+            } else if !self.queue.is_held() && !refused && !has_execution {
                 self.reserve_queued_turn();
             }
         }
@@ -1893,8 +1866,6 @@ impl Omp {
     /// Returns whether any adapter-buffered prompts were cleared.
     fn leave_handed(&mut self, requested: u64, state: &Value, step: &mut Step) -> bool {
         self.lost_track = false;
-        self.queued_turn_reserved = false;
-        self.queue_held = false;
         self.external_follow_ups.clear();
         let tracked = self.handed_before(requested);
         let mut lost = Vec::new();
@@ -1924,8 +1895,9 @@ impl Omp {
                 });
             }
         }
-        let had_queued = !self.queued.is_empty();
-        for queued in std::mem::take(&mut self.queued) {
+        let queued_prompts = self.queue.reset_for_session_change();
+        let had_queued = !queued_prompts.is_empty();
+        for queued in queued_prompts {
             let recovery = queued.input.recovery();
             returned.push(ReturnedDraft {
                 sequence: queued.sequence,
@@ -2264,16 +2236,27 @@ impl Omp {
             execution.finish(outcome, true, &mut step.events);
         }
         let stopped = outcome == Some(Kind::Cancelled) || stop_requested || reader_abort_accepted;
-        let blocking_failure = outcome == Some(Kind::Failed)
-            && failure_reason.as_deref().is_some_and(blocks_omp_queue);
-        let held = self.queue_held || stopped || blocking_failure;
-        if !self.queued.is_empty() {
-            self.queue_held = held;
-            if !held && !self.activity.is_busy() && !self.has_pending_legacy_execution() {
+        let failure_hold = (outcome == Some(Kind::Failed))
+            .then_some(failure_reason.as_deref())
+            .flatten()
+            .and_then(omp_queue_hold);
+        let next_hold = if stopped {
+            Some(QueueHold::Other)
+        } else {
+            failure_hold
+        };
+        if !self.queue.is_empty() {
+            if let Some(reason) = next_hold {
+                self.queue.hold(reason);
+            }
+            if !self.queue.is_held()
+                && !self.activity.is_busy()
+                && !self.has_pending_legacy_execution()
+            {
                 self.reserve_queued_turn();
             }
         } else {
-            self.queue_held = false;
+            self.queue.clear_hold();
         }
     }
 

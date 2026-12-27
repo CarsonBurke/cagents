@@ -66,7 +66,7 @@ impl Acp {
                 let step = match mode {
                     // What a stop or a refusal held in the queue was written
                     // first, so it goes first, in the same prompt.
-                    PromptMode::Send if self.queued.is_empty() => {
+                    PromptMode::Send if self.queue.is_empty() => {
                         let mut step = Step::default();
                         self.begin_turn(prompt.blocks, prompt.items, &mut step);
                         step
@@ -76,7 +76,7 @@ impl Acp {
                     PromptMode::Send => {
                         let message =
                             self.waiting_message(text, attachments, prompt.blocks, prompt.items)?;
-                        let mut queued = std::mem::take(&mut self.queued);
+                        let mut queued = self.queue.take_all();
                         queued.push(message);
                         let mut step = Step::default();
                         self.begin_held_turn(queued, &mut step);
@@ -93,7 +93,7 @@ impl Acp {
                         step
                     }
                 };
-                self.queue_hold = None;
+                self.queue.clear_hold();
                 Ok(step)
             }
             Command::Slash { command } => {
@@ -105,7 +105,7 @@ impl Acp {
                 };
                 let id = self.item_id();
                 // Only a message lets go of what a stop or a refusal held.
-                let held = self.queue_hold;
+                let held = self.queue.hold_reason();
                 let step = self.start_turn(
                     vec![json!({"type": "text", "text": text})],
                     vec![Item {
@@ -123,7 +123,7 @@ impl Acp {
                 if let Some(turn) = &mut self.turn {
                     turn.command = true;
                 }
-                self.queue_hold = held;
+                self.queue.set_hold(held);
                 Ok(step)
             }
             Command::Compact if self.compacts() => self.command(Command::Slash {
@@ -380,17 +380,11 @@ impl Acp {
             Command::SetInterruptMode { .. } => Err(format!("{label} stops a turn only one way.")),
             Command::RemoveQueued { id } => {
                 // Queued by an earlier process of the agent, it went with it.
-                if !self.queued_here(&id) {
+                if !self.queue.owns_id(&id) {
                     return Err(format!("That message is no longer queued with {label}."));
                 }
                 let mut step = Step::default();
-                let position = self
-                    .queued
-                    .iter()
-                    .position(|queued| queued.input.preview.id == id);
-                if let Some(position) = position {
-                    self.queued.remove(position);
-                }
+                let removed_queued = self.queue.remove(&id).is_some();
                 // A turn being stopped gives up what it has yet to read.
                 let stopping = self
                     .turn
@@ -401,7 +395,7 @@ impl Acp {
                     .iter_mut()
                     .filter(|steered| stopping && !steered.courier && !steered.withdrawn)
                     .find(|steered| steered.message.input.preview.id == id);
-                let removed = position.is_some() || withdrawn.is_some();
+                let removed = removed_queued || withdrawn.is_some();
                 if let Some(steered) = withdrawn {
                     steered.withdrawn = true;
                 }
@@ -418,8 +412,8 @@ impl Acp {
                     // turn of its own.
                     None => {
                         self.accepts_turn()?;
-                        if !self.queued.is_empty() {
-                            let queued = std::mem::take(&mut self.queued);
+                        if !self.queue.is_empty() {
+                            let queued = self.queue.take_all();
                             self.begin_held_turn(queued, &mut step);
                         }
                     }
@@ -435,8 +429,8 @@ impl Acp {
                         return Err(RUN_TURN_REFUSAL.into());
                     }
                     Some(_) => {
-                        if !self.queued.is_empty() {
-                            let queued = std::mem::take(&mut self.queued);
+                        if !self.queue.is_empty() {
+                            let queued = self.queue.take_all();
                             self.steer(queued, false, &mut step);
                         }
                     }
@@ -462,17 +456,15 @@ impl Acp {
                         "{label} already has that message; it reads it at its next step."
                     ));
                 }
-                let position = self
-                    .queued
-                    .iter()
-                    .position(|queued| queued.input.preview.id == id)
-                    .ok_or_else(|| format!("That message is no longer queued with {label}."))?;
+                if !self.queue.contains_id(&id) {
+                    return Err(format!("That message is no longer queued with {label}."));
+                }
                 let between = self.turn.is_none();
                 if between {
                     self.accepts_turn()?;
                 }
                 let mut step = Step::default();
-                let queued = self.queued.remove(position);
+                let queued = self.queue.remove(&id).expect("checked present");
                 if between {
                     // Between turns, as a stop or a refusal leaves them, it
                     // starts the next turn, and the rest follow it.
@@ -480,8 +472,8 @@ impl Acp {
                 } else {
                     // During one, it goes first when the turn ends, though
                     // the turn is a command that left the queue held.
-                    self.queue_hold = None;
-                    self.queued.insert(0, queued);
+                    self.queue.clear_hold();
+                    self.queue.push_front(queued);
                     self.queue_changed(&mut step);
                 }
                 Ok(step)
@@ -582,38 +574,33 @@ impl Adapter for Acp {
     }
 
     fn queued_turn_pending(&self) -> bool {
-        self.queued_turn_reserved
+        self.queue.is_reserved()
     }
 
     fn defer_queued_turn(&mut self) {
         debug_assert!(self.queued_turn_pending());
-        self.queued_turn_reserved = false;
+        self.queue.defer();
         self.activity.set_reserved(false);
     }
 
     fn login_recovered(&mut self) {
-        if !self.profile.rereads_sign_in || self.queue_hold != Some(QueueHold::SignIn) {
-            return;
-        }
-        self.queue_hold = None;
-        if !self.queued.is_empty()
-            && !self.queued_turn_reserved
-            && self.turn.is_none()
-            && self.accepts_turn().is_ok()
+        let can_start = self.turn.is_none() && self.accepts_turn().is_ok();
+        if self
+            .queue
+            .login_recovered(self.profile.rereads_sign_in, can_start)
         {
             self.activity.set_reserved(true);
-            self.queued_turn_reserved = true;
         }
     }
 
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
-        if !self.queued_turn_pending() || self.queued.is_empty() {
+        if !self.queued_turn_pending() || self.queue.is_empty() {
             return Err("ACP has no reserved queued turn to prepare".into());
         }
         // Only this transition can consume the queue's admission reservation.
         self.check_turn_admission(self.activity.turn_is_busy())?;
-        let queued = std::mem::take(&mut self.queued);
-        self.queued_turn_reserved = false;
+        let queued = self.queue.take_all();
+        self.queue.defer();
 
         let mut step = Step::default();
         self.begin_held_turn(queued, &mut step);
@@ -622,7 +609,7 @@ impl Adapter for Acp {
     }
 
     fn queued_turn_written(&mut self, request: u64) {
-        self.staged_queue.remove(&request);
+        self.queue.mark_written(request);
         for steered in &mut self.steered {
             if steered.request == request {
                 steered.written = true;
@@ -636,19 +623,14 @@ impl Adapter for Acp {
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
+        // What the agent had yet to read went with it, held as a stop would
+        // leave it.
         Some(
-            self.staged_queue
-                .values()
-                .flat_map(|staged| &staged.inputs)
-                .map(QueuedInput::recovery)
-                // What the agent had yet to read went with it, held as a
-                // stop would leave it.
-                .chain(self.listed_steers().map(|steered| chat::QueuedMessage {
+            self.queue
+                .recovery_queue(self.listed_steers().map(|steered| chat::QueuedMessage {
                     delivery: chat::QueueDelivery::NextTurn,
                     ..steered.message.input.recovery()
-                }))
-                .chain(self.queued.iter().map(|queued| queued.input.recovery()))
-                .collect(),
+                })),
         )
     }
 
@@ -871,7 +853,7 @@ impl Adapter for Acp {
         }
         // A prompt sent now takes what the reader's queue holds with it;
         // the run must not answer for messages the reader never sent it.
-        if !self.queued.is_empty() {
+        if !self.queue.is_empty() {
             return Err(format!(
                 "{} has the reader's queued messages to send first",
                 self.profile.label
@@ -927,8 +909,7 @@ impl Adapter for Acp {
                 .turn
                 .as_ref()
                 .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
-            && self.courier_steer.is_none()
-            && !self.courier_steer_pending()
+            && self.courier.can_steer(None::<&()>)
     }
 
     fn takes_courier_steers(&self) -> bool {
@@ -957,17 +938,17 @@ impl Adapter for Acp {
 
     /// Until the agent reads the message, or lets it go unread.
     fn courier_steer_pending(&self) -> bool {
-        self.steered.iter().any(|steered| steered.courier)
+        self.courier.is_in_flight()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer.take()
+        self.courier.take_outcome()
     }
 
     /// An agent that exits forgets what it had yet to read, and showed
     /// each response that began.
     fn courier_steer_unrun_at_close(&self) -> bool {
-        self.courier_steer_pending()
+        self.courier.unrun_at_close()
     }
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
@@ -1056,10 +1037,10 @@ impl Adapter for Acp {
             // It goes on in a mode the person chose to leave.
             self.may_approve_files = false;
         }
-        if restarted.is_err() && !self.queued.is_empty() && self.queue_hold.is_none() {
+        if restarted.is_err() && !self.queue.is_empty() && !self.queue.is_held() {
             // The turn this change waited on held the queue back for it.
             self.activity.set_reserved(true);
-            self.queued_turn_reserved = true;
+            self.queue.reserve_next();
         }
         Some(restarted)
     }

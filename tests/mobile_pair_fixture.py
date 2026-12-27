@@ -1,7 +1,8 @@
 #!/usr/bin/python3
-"""Contracts for scripts/mobile-pair-fixture's directory, with fake pkill and pgrep; no sshd, phone or cagents."""
+"""Contracts for scripts/mobile-pair-fixture's directory and the processes it ends, with fake pkill and pgrep; no sshd, phone or cagents."""
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -84,6 +85,29 @@ class PairFixtureDirectoryTest(unittest.TestCase):
         stopped = self.run_script("stop")
         self.assertEqual(stopped.returncode, 0, stopped.stderr)
         self.assertFalse(self.base.exists())
+
+    def test_stop_ends_what_outlives_the_daemon(self):
+        """A chat's process is named cagents-native, not cagentsd, and goes on without its daemon."""
+        self.base.mkdir()
+        (self.base / "sshd_config").write_text(f"PidFile {self.base}/sshd.pid\n")
+
+        def process(runtime, *command):
+            child = subprocess.Popen(command, env={"PATH": "/usr/bin:/bin", "XDG_RUNTIME_DIR": str(runtime)},
+                                     stdout=subprocess.PIPE, text=True)
+            self.addCleanup(child.stdout.close)
+            self.addCleanup(child.wait)
+            self.addCleanup(child.kill)
+            return child
+
+        chat = process(self.base / "run", "sleep", "600")
+        stubborn = process(self.base / "run", "bash", "-c", "trap '' TERM; echo ready; read -rt 600 <> <(:)")
+        other = process(self.temp / "phone-two/run", "sleep", "600")
+        self.assertEqual(stubborn.stdout.readline(), "ready\n")
+        stopped = self.run_script("stop")
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertEqual(chat.wait(HANG_GUARD), -signal.SIGTERM)
+        self.assertEqual(stubborn.wait(HANG_GUARD), -signal.SIGKILL)
+        self.assertIsNone(other.poll(), "it ended another fixture's process")
 
     def test_stop_without_a_fixture_is_harmless(self):
         self.assertEqual(self.run_script("stop").returncode, 0)

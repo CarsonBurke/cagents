@@ -1289,10 +1289,23 @@ bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
 
-GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
-lookup for a checked-out branch whose pull request someone else opened. While
-a board is being read, listings refresh every 30 seconds; otherwise every 10
-minutes, enough to keep merges and pins current. Failures back off, and a
+GitHub is read with `gh`. While a board is being read, each repository is asked
+every 30 seconds, otherwise every 10 minutes, enough to keep merges and pins
+current. Repositories several projects share are asked about once. A poll
+starts with a conditional REST request for the user's latest changes there; a
+`304` costs none of the account's rate limit. The user's pull requests are read
+again only when that shows a change, while checks run or GitHub works out a
+merge, or once the last read is old: 5 minutes while watched, 30 minutes
+otherwise or with nothing open. That read is one GraphQL request per 25 open
+pull requests, up to 50, which counts their checks by state, and one more per 10
+whose counts, commit or date moved, which lists theirs. If GitHub fails to
+answer it, or takes too long, every check is listed at once instead, and for the
+next 30 minutes. Every check is listed again,
+10 pull requests to a request and one request per further hundred checks of any
+of them, when someone asks for a refresh, when the last read is over 10 minutes
+old, and every 15 minutes: two checks run again can trade places without
+changing the counts. A checked-out branch whose pull request someone else
+opened costs one cached lookup. Failures back off, and a
 project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
 or listing from the last five seconds. It, and a merge made in cagents, also ask
 sooner about checked-out branches with someone else's pull request or none: one
@@ -1372,8 +1385,12 @@ The last question needs no command: a commit that adds nothing to the default
 branch is one it holds, and the counts already say so. The commits of branches
 and detached checkouts are now counted together in three commands: which of
 them are here, what they all share, and one listing of the commits beyond
-that. A read takes up to 2,048 commits. When one fails, such as for commits
-more than about 200,000 apart, Git answers for each of its commits alone.
+that. A read takes up to 2,048 commits. One that fails, such as for a damaged
+history, is split in half until the commit at fault is alone. That one is
+counted by itself, as are any left without a partner and whatever still fails
+after 32 failures. A read that lists more than 16 MB, about 200,000 commits,
+or takes too long is not split, since each half could take as long again: all
+its commits are counted one at a time.
 
 Git is given commits, never ref names. `git for-each-ref` looks a ref up again
 to compute `%(ahead-behind)`, so beside a branch that has just moved it can
