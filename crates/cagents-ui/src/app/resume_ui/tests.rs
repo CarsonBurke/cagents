@@ -1171,11 +1171,15 @@ fn a_refused_preparation_says_so_in_the_pane_and_retry_asks_again() {
     let (card, attempt) = reopening(&app);
     // A refusal, such as the daemon not answering in time, is shown where
     // the pane is, as a sentence, and starts nothing.
-    let refusal = "the daemon did not answer within 5 s";
-    drop(app.update_resume(prepared_answer(card, attempt, Err(refusal.into()))));
+    let refusal = crate::control::ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(5),
+        error: crate::terminal_ipc::FrameError::Io(std::io::ErrorKind::TimedOut.into()),
+    }
+    .told();
+    drop(app.update_resume(prepared_answer(card, attempt, Err(refusal))));
     assert!(matches!(app.cards.get(&card),
         Some(CardRuntime::Failed(failure))
-            if failure.message() == "The daemon did not answer within 5 s."));
+            if failure.message() == "The background service did not answer within 5 s."));
     // Switching it to a terminal would reopen what was refused.
     assert!(app.chat_switch_blocker(card).unwrap().contains("Retry"));
     assert!(app.reopen_failed(card));
@@ -3014,6 +3018,12 @@ fn a_kept_chat_reopened_while_the_local_service_is_stopped_starts_it() {
         drop(app.update_resume(action));
         assert_eq!(started.try_recv().ok(), local.then_some(expected));
         assert!(app.reopen_failed(card));
+        if !local {
+            assert!(matches!(app.cards.get(&card),
+                Some(CardRuntime::Failed(failure))
+                    if failure.message()
+                        == "The background service isn't running, or isn't ready to answer yet."));
+        }
         assert!(!app.chat_start_began(card));
     }
 }

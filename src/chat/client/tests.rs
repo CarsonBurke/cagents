@@ -697,10 +697,13 @@ fn a_switch_that_failed_before_its_request_asked_nothing() {
     use ipc::{ProtocolError, ProtocolErrorCode};
 
     let unanswered = switch_unasked(HandshakeError::Unanswered(
-        "the daemon did not answer within 70 s".into(),
+        "the background service did not answer within 70 s".into(),
     ));
     assert_eq!(unanswered.recovery, Recovery::Unresponsive);
-    assert_eq!(unanswered.message, "the daemon did not answer within 70 s");
+    assert_eq!(
+        unanswered.message,
+        "the background service did not answer within 70 s"
+    );
     for unreached in [
         HandshakeError::Transport("Daemon disconnected".into()),
         HandshakeError::Transport(
@@ -737,7 +740,7 @@ fn a_switch_that_failed_before_its_request_asked_nothing() {
     // failures.
     assert_eq!(
         connect_failure(
-            HandshakeError::Unanswered("the daemon did not answer within 70 s".into()),
+            HandshakeError::Unanswered("the background service did not answer within 70 s".into()),
             false
         )
         .recovery,
@@ -1331,7 +1334,7 @@ fn a_move_whose_answer_was_lost_is_found_on_its_new_account() {
     );
     assert!(nowhere.is_none());
     let failure = |unanswered| MoveFailure {
-        failure: StartFailure::retry("the daemon did not answer within 70 s"),
+        failure: StartFailure::retry("the background service did not answer within 70 s"),
         unanswered,
     };
     // The window keeps the original, whose account isn't called removed.
@@ -1354,7 +1357,9 @@ fn unanswered_look() -> (
     let answer = Mutex::new(answer);
     let look = move || {
         let _ = answer.lock().unwrap().recv();
-        Err(StartFailure::retry("the daemon did not answer within 70 s"))
+        Err(StartFailure::retry(
+            "the background service did not answer within 70 s",
+        ))
     };
     (hung, look)
 }

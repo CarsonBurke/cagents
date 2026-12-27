@@ -12120,7 +12120,7 @@ fn a_refusal_after_a_known_exit_leaves_the_exit_as_the_reason() {
         (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
         // The switch closed the original, and its answer was lost.
         (
-            "the daemon did not answer within 70 s",
+            "the background service did not answer within 70 s",
             chat::Recovery::Unresponsive,
         ),
     ] {
@@ -12155,7 +12155,7 @@ fn an_unadmitted_switch_keeps_the_conversation_without_claiming_busy() {
     for (recovery, message, notice) in [
         (
             chat::Recovery::Unresponsive,
-            "could not verify the running cagents daemon: the daemon did not answer within 30 s",
+            "could not verify the running cagents daemon: the background service did not answer within 30 s",
             chat::failure::delivery::ACCOUNT_SWITCH_UNANSWERED,
         ),
         (

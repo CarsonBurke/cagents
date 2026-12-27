@@ -361,6 +361,27 @@ fn awaiting_approval_and_idle_blockers_use_counts_without_session_names_or_capab
     assert!(snapshot.explanation().contains("waits for your answer"));
 }
 
+/// The update that recorded it may be of another version than this window.
+#[test]
+fn an_update_whose_background_service_never_answered_says_so_in_either_versions_words() {
+    for (message, timed_out) in [
+        (
+            crate::control::unanswered(std::time::Duration::from_secs(30)),
+            true,
+        ),
+        ("the daemon did not answer within 30 s".into(), true),
+        ("daemon startup timed out".into(), true),
+        ("the disk is full".into(), false),
+    ] {
+        let (_root, executable, state) = installation();
+        let mut job = job(UpdatePhase::Failed);
+        job.message = message.clone();
+        write(&state, &job);
+        let snapshot = observe_installation(&executable, LockState::Free);
+        assert_eq!(snapshot.job.unwrap().daemon_timeout, timed_out, "{message}");
+    }
+}
+
 #[test]
 fn a_recorded_refusal_reads_as_not_installed_without_its_private_reasons() {
     let (_root, executable, state) = installation();

@@ -3996,7 +3996,7 @@ impl Cagents {
                                 return Ok((None, Ok(None)));
                             }
                         } else {
-                            return Err(crate::control::ControlError::Connect(error).to_string());
+                            return Err(crate::control::ControlError::Connect(error).told());
                         }
                     }
                     // A person asked for this chat, so a stopped service on
@@ -4011,7 +4011,7 @@ impl Cagents {
                     {
                         connect_local(&socket)?
                     }
-                    Err(error) => return Err(error.to_string()),
+                    Err(error) => return Err(error.told()),
                 };
                 let source_id = source.id;
                 let completed = if !source.native_continuity.retains_provider()
@@ -4030,7 +4030,7 @@ impl Cagents {
                             retryable: false,
                             ..
                         }) if source.proof.as_ref() != Some(client.proof()) => None,
-                        Err(error) => return Err(error.to_string()),
+                        Err(error) => return Err(error.told()),
                     }
                 } else {
                     None
@@ -4050,7 +4050,7 @@ impl Cagents {
                             .to_string()
                         }),
                     ),
-                    Err(error) => (None, Err(error.to_string())),
+                    Err(error) => (None, Err(error.told())),
                     }
                 };
                 let queued = queued.map(|queue| ReopeningQueue::Retained(Arc::new(queue)))

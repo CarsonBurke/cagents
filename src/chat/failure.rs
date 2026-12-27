@@ -1309,7 +1309,10 @@ pub fn connection_cause(provider: Provider, message: &str) -> Cow<'_, str> {
     ];
     let said = headline(message);
     let lower = said.to_ascii_lowercase();
-    if said.is_empty() || OURS.iter().any(|word| lower.contains(word)) {
+    if said.is_empty()
+        || crate::control::says_unanswered(&said)
+        || OURS.iter().any(|word| lower.contains(word))
+    {
         return format!("{program} couldn't be reached.").into();
     }
     said
@@ -2456,6 +2459,11 @@ mod tests {
             (
                 Provider::Claude,
                 "The daemon returned an invalid retired input queue",
+                "Claude Code couldn't be reached.",
+            ),
+            (
+                Provider::Claude,
+                "the background service did not answer within 70 s",
                 "Claude Code couldn't be reached.",
             ),
             (
