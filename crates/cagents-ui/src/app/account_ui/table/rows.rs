@@ -1632,7 +1632,7 @@ pub(super) fn chart_range<'a>(range: forecast::ChartRange) -> Element<'a, Messag
 /// check failed, or its reading is old or from before a reset.
 pub(super) fn stale(account: &AccountState, now: Millis) -> bool {
     account.usage().failure.is_some()
-        || figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
+        || figures(account).is_some_and(|snapshot| old_since(snapshot, now).is_some())
 }
 
 pub(super) fn actions<'a>(

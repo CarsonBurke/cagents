@@ -753,6 +753,14 @@ fn old_figures_are_dated_by_the_oldest_limit() {
         .insert("weekly".into(), old);
     assert_eq!(old_since(&usage, NOW), Some(old));
 
+    // Every limit renewed since the last full check is current.
+    let mut usage = snapshot(vec![window(0.3, None)], old);
+    usage
+        .codex_partial_observations
+        .windows
+        .insert("session".into(), NOW);
+    assert_eq!(old_since(&usage, NOW), None);
+
     let usage = snapshot(vec![], old);
     assert_eq!(
         old_since(&usage, NOW),

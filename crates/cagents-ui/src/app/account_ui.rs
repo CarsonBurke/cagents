@@ -2819,15 +2819,18 @@ fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) 
 }
 
 /// When the oldest figure of `snapshot` is from, once one is too old to
-/// pass for current. A report may have renewed only some of its windows.
+/// pass for current. Reports renew its windows one by one, so its own age
+/// counts only when it has none.
 fn old_since(snapshot: &UsageSnapshot, now: Millis) -> Option<Millis> {
+    if snapshot.windows.is_empty() {
+        return usage_is_old(snapshot, now).then_some(snapshot.observed_at);
+    }
     snapshot
         .windows
         .iter()
         .filter(|window| window_is_stale(snapshot, window, now))
         .map(|window| snapshot.window_observed_at(window))
         .min()
-        .or_else(|| usage_is_old(snapshot, now).then_some(snapshot.observed_at))
 }
 
 /// When the figure of `window` is from, once it is too old to pass for
