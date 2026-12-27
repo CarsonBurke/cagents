@@ -11295,7 +11295,7 @@ fn a_failed_first_folder_stays_an_error_beside_other_folders() {
     repository_load::finish_repository_load_failure(
         &mut model,
         ProjectId::new(),
-        "not a folder".into(),
+        "not a folder".to_owned(),
     );
 
     assert_eq!(
