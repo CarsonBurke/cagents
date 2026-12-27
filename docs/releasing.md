@@ -801,7 +801,9 @@ time. Never delete it, and leave GitHub's immutable releases off, or the file co
 not be replaced. The file is not signed, as GitHub's `latest` isn't either: whoever
 can write to the repository's releases can choose which signed release is offered,
 but nobody can make a computer run one that no release key signed. While the file
-is missing or can't be read, computers are offered what everybody is.
+is missing or can't be read, computers are offered what everybody is. A new file is
+uploaded as `cagents-nightly.uploading.json` and then takes the place of the old one.
+If that is cut off, run the same command again.
 
 If the nightly leads builds of an older [trust generation](#trust-generations) to a
 release that everybody isn't offered any more, `ship` says so, withholds the nightly
