@@ -523,7 +523,7 @@ fn quoted_lines(
         None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
     };
     // The chip shortens it, and the message says it in full.
-    let heading = design::caption(quote.heading().to_owned())
+    let heading = design::caption(quote.heading())
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .into();
     let mut lines = vec![heading, code];
