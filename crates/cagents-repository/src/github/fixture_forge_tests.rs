@@ -262,8 +262,9 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
             .unwrap()
     };
     assert_eq!(since(&authored.open), authored);
-    matrix[0]["statusCheckRollup"][170]["conclusion"] = "SUCCESS".into();
-    std::fs::write(&forge.seed, matrix.to_string()).unwrap();
+    let mut rerun = matrix.clone();
+    rerun[0]["statusCheckRollup"][170]["conclusion"] = "SUCCESS".into();
+    std::fs::write(&forge.seed, rerun.to_string()).unwrap();
     let moved = since(&authored.open);
     assert_eq!(moved.open[0].check_summaries().len(), 230);
     assert_eq!(moved.open[0].check_summaries()[170].state.0, "SUCCESS");
