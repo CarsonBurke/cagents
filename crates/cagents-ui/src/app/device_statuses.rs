@@ -23,7 +23,7 @@ const PART: usize = 16;
 const SILENT_PARTS: u32 = 2;
 
 /// How long a device that predates the request isn't asked again, unless
-/// someone refreshes a project.
+/// someone refreshes a project or the device's daemon restarts.
 const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
@@ -497,6 +497,8 @@ impl State {
         if before.is_none_or(|before| before == *run) {
             return;
         }
+        // An update restarts the daemon too, and may have taught it the request.
+        self.outdated = None;
         let waiting = self.owed.keys().chain(self.silent.keys()).copied();
         for project_id in waiting.collect::<HashSet<_>>() {
             self.reconnected(project_id);
@@ -2195,16 +2197,18 @@ mod tests {
         }
     }
 
+    /// The run of a device's daemon with this incarnation.
+    fn run(incarnation: &str) -> crate::model::DaemonRun {
+        crate::model::DaemonRun::from(crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("host"),
+            boot_id: crate::model::BootId::new("boot"),
+            host_incarnation: crate::model::HostIncarnation::new(incarnation),
+        })
+    }
+
     /// No listing fails when the device restarts between two of them.
     #[test]
     fn a_device_that_restarted_is_asked_at_once_for_what_waited() {
-        let run = |id: &str| {
-            crate::model::DaemonRun::from(crate::model::HostSessionProof {
-                host_session_id: crate::model::HostSessionId::new("host"),
-                boot_id: crate::model::BootId::new("boot"),
-                host_incarnation: crate::model::HostIncarnation::new(id),
-            })
-        };
         let (mut app, project_id, _) = waiting_app();
         let bind = |app: &mut Cagents, id| {
             drop(app.update_notifications(notification_ui::Action::HostDisconnected));
@@ -2323,5 +2327,22 @@ mod tests {
         state.wake(one);
         assert!(!state.finished(one, true, start + OUTDATED_FOR + Duration::from_secs(1)));
         assert!(!state.begins(one, false, start + OUTDATED_FOR + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_device_too_old_to_answer_is_asked_again_once_it_restarts() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        let soon = start + Duration::from_secs(60);
+        state.reached(&run("old"));
+        assert!(state.begins(project, false, start));
+        state.failed(project, &[]);
+        state.finished(project, true, start);
+        state.reached(&run("old"));
+        assert!(!state.begins(project, false, soon));
+        state.reached(&run("updated"));
+        assert_eq!(state.owing(soon), [project]);
+        assert!(state.begins(project, false, soon));
     }
 }
