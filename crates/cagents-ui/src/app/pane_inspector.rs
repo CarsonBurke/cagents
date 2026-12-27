@@ -1386,7 +1386,15 @@ impl Cagents {
         // from it, so typing never lands in content it hides. Closing a
         // docked inspector returns the keyboard to its pane when a control
         // inside it held focus.
-        if closing_layout == Some(InspectorLayout::Overlay)
+        let load_bot = if open
+            && let Some(bot_id) = self.card_bot_id(card)
+            && !self.bot_inspector.cache.contains_key(&bot_id)
+        {
+            self.ensure_bot_loaded(bot_id)
+        } else {
+            Task::none()
+        };
+        let focus = if closing_layout == Some(InspectorLayout::Overlay)
             || (open && self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay))
         {
             iced::widget::operation::focus(self.pane_inspector_toggle_id(card))
@@ -1395,7 +1403,8 @@ impl Cagents {
             self.return_focus_from_closing_inspectors([card])
         } else {
             Task::none()
-        }
+        };
+        Task::batch([focus, load_bot])
     }
 
     /// Closes the pane's inspector as dragging it shut does: one floating
@@ -1599,7 +1608,24 @@ impl Cagents {
         // Any closing inspector that held the keyboard returns it to its pane
         // (or, for a closing overlay on the focused pane, to its toggle)
         // before the panel unmounts, while leaving focus elsewhere alone.
-        self.return_focus_from_closing_inspectors(closing)
+        let load_bots: Vec<Task<Message>> = if open {
+            in_strip
+                .iter()
+                .filter_map(|card| self.card_bot_id(*card))
+                .filter(|bot_id| !self.bot_inspector.cache.contains_key(bot_id))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .map(|bot_id| self.ensure_bot_loaded(bot_id))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let focus = self.return_focus_from_closing_inspectors(closing);
+        if load_bots.is_empty() {
+            focus
+        } else {
+            Task::batch(std::iter::once(focus).chain(load_bots))
+        }
     }
 
     /// Whether any pane in the strip keeps its inspector open, for the window

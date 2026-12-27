@@ -1170,7 +1170,18 @@ impl Cagents {
                 // Explicit activation also cancels a pending entry on this same
                 // card, even if no view has observed its acknowledgment yet.
                 self.set_terminal_review_owner(None);
-                self.choose_workspace_card(id)
+                let chosen = self.choose_workspace_card(id);
+                if !self.sidebar_model.bots.is_empty() {
+                    self.sync_sidebar_bots();
+                }
+                if let Some(bot_id) = self.card_bot_id(id)
+                    && !self.bot_inspector.cache.contains_key(&bot_id)
+                {
+                    let load = self.ensure_bot_loaded(bot_id);
+                    Task::batch([chosen, load])
+                } else {
+                    chosen
+                }
             }
             Message::ShowBeside { card, list } => {
                 self.set_terminal_review_owner(None);
@@ -3234,10 +3245,7 @@ impl Cagents {
                 Task::batch([task, self.release_admitted_first_sends()])
             }
             Message::PullRequestUi(action) => self.handle_pull_request_ui(action),
-            Message::ChatActivity(read) => {
-                self.chat_activity_read(read);
-                Task::none()
-            }
+            Message::ChatActivity(read) => self.chat_activity_read(read),
             Message::PullRequestCheckoutReady {
                 card,
                 preparation,
@@ -3358,6 +3366,7 @@ impl Cagents {
                 self.update_resume(action)
             }
             Message::AutomationUi(action) => self.update_automation_ui(action),
+            Message::BotInspector(action) => self.handle_bot_inspector(action),
             Message::Commands(action) => self.update_commands(action),
             Message::PromptAnswering(action) => {
                 let task = self.update_prompt_answering(action);

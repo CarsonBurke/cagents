@@ -33,6 +33,8 @@ pub enum Section {
     /// and branch. It always heads the inspector, whose first header holds
     /// the menu and the toggle that closes it.
     Environment,
+    /// The bot identity, triggers, and controls for a Bot's chat/terminal pane.
+    Bot,
     /// The pull requests and worktrees the inspected conversation worked on.
     Work,
     /// The subagents the inspected conversation started.
@@ -112,8 +114,9 @@ impl Section {
     /// The workspace is a summary of two lines until it is unfolded and the
     /// lists of a chat's work have no limit, so it comes before them: the
     /// changes to commit are never beneath every pull request of a long chat.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Environment,
+        Self::Bot,
         Self::Workspace,
         Self::Work,
         Self::Agents,
@@ -126,8 +129,9 @@ impl Section {
 
     /// The order [`Self::ALL`] was while a worktree's changes sat beneath its
     /// row in Work. See [`Order::CHANGES_LEAD`].
-    const FORMER_DEFAULT: [Self; 9] = [
+    const FORMER_DEFAULT: [Self; 10] = [
         Self::Environment,
+        Self::Bot,
         Self::Work,
         Self::Agents,
         Self::Running,
@@ -142,6 +146,7 @@ impl Section {
     fn saved_name(self) -> &'static str {
         match self {
             Self::Environment => "Environment",
+            Self::Bot => "Bot",
             Self::Work => "Work",
             Self::Agents => "Agents",
             Self::Running => "Running",
@@ -282,6 +287,7 @@ pub struct Sections {
     /// Whether the Environment section lists the project, folder and
     /// branch beneath the device.
     environment: bool,
+    bot: bool,
     #[serde(alias = "pull_requests")]
     work: bool,
     agents: bool,
@@ -314,6 +320,7 @@ impl Default for Sections {
     fn default() -> Self {
         Self {
             environment: false,
+            bot: true,
             work: true,
             agents: true,
             running: true,
@@ -334,6 +341,7 @@ impl Sections {
     pub fn is_open(self, section: Section) -> bool {
         match section {
             Section::Environment => self.environment,
+            Section::Bot => self.bot,
             Section::Work => self.work,
             Section::Agents => self.agents,
             Section::Running => self.running,
@@ -363,6 +371,7 @@ impl Sections {
     pub fn set_open(&mut self, section: Section, open: bool) {
         *match section {
             Section::Environment => &mut self.environment,
+            Section::Bot => &mut self.bot,
             Section::Work => &mut self.work,
             Section::Agents => &mut self.agents,
             Section::Running => &mut self.running,
@@ -428,28 +437,28 @@ const SECTION_GAP: f32 = space::S;
 /// count it is.
 type Count = (String, crate::ui_controls::CountTone);
 
-struct Pane<'a> {
-    section: Section,
-    title: Cow<'a, str>,
+pub(super) struct Pane<'a> {
+    pub(super) section: Section,
+    pub(super) title: Cow<'a, str>,
     /// More about the title, on hover: the branch's upstream and path.
-    tip: Option<String>,
+    pub(super) tip: Option<String>,
     /// What the section is spoken as where its title names something else:
     /// the view a branch-titled workspace section shows, with its branch.
-    spoken: Option<String>,
-    count: Option<Count>,
+    pub(super) spoken: Option<String>,
+    pub(super) count: Option<Count>,
     /// What the section is about, after its title: the work whose changes
     /// or files it shows, and its glyph.
-    scope: Option<(widget::icon::Handle, String)>,
+    pub(super) scope: Option<(widget::icon::Handle, String)>,
     /// Spoken after the title, for what the count and its tone mean.
-    description: Option<String>,
-    controls: Vec<Element<'a, Message>>,
+    pub(super) description: Option<String>,
+    pub(super) controls: Vec<Element<'a, Message>>,
     /// A control shown before the grip while the pointer is on the header
     /// or focus is in it, such as Work's search.
-    revealed: Option<Element<'a, Message>>,
+    pub(super) revealed: Option<Element<'a, Message>>,
     /// Whether the controls take a line of their own beneath the title, as
     /// they do where the workspace section heads a card too narrow for both.
-    wraps: bool,
-    body: Option<Element<'a, Message>>,
+    pub(super) wraps: bool,
+    pub(super) body: Option<Element<'a, Message>>,
 }
 
 /// The control ID of `card`'s inspector's header for `section`, which a
@@ -957,8 +966,9 @@ impl Cagents {
     /// section heads the card, its header and Environment's being one; see
     /// [`Self::is_its_own_checkout`].
     fn context_panes(&self, card: CardId) -> (Vec<Pane<'_>>, bool) {
-        let mut panes = Vec::with_capacity(9);
+        let mut panes = Vec::with_capacity(10);
         panes.push(self.environment_pane(card));
+        panes.extend(self.bot_pane(card));
         let work = self.work_summary(card);
         let work_shown = self.work_shown(card, &work);
         let mentions_shown = self.mentions_shown(card, &work);
@@ -1586,8 +1596,11 @@ impl Cagents {
             )
         } else {
             let place = self.pane_place(card);
+            let label = self
+                .bot_environment_label(card, &place)
+                .unwrap_or(place.label);
             let tip = (!place.path.is_empty()).then_some(place.path);
-            (place.label.into(), tip)
+            (label.into(), tip)
         };
         let open = self.context_sections.is_open(Section::Environment);
         Pane {
@@ -1603,6 +1616,23 @@ impl Cagents {
             wraps: false,
             body: open.then(|| self.environment_section(card, elsewhere.is_some())),
         }
+    }
+
+    /// For a project-agnostic bot whose workspace folder is named by its UUID,
+    /// prefer the bot's display name over the raw UUID in the Environment header.
+    fn bot_environment_label(
+        &self,
+        card: CardId,
+        place: &inspector_place::Place,
+    ) -> Option<String> {
+        if place.branch.is_some() {
+            return None;
+        }
+        let bot_id = self.card_bot_id(card)?;
+        if place.label != bot_id.to_string() {
+            return None;
+        }
+        self.bot_display_name(card, bot_id)
     }
 
     /// The Environment section's details: the project and where its
@@ -1645,11 +1675,12 @@ impl Cagents {
                 .height(design::DENSE_ROW_HEIGHT);
             crate::interaction::tooltip(row, whole)
         };
-        match place.project {
+        match place.project.clone() {
             Some(project) => {
+                let display_project = self.bot_environment_label(card, &place).unwrap_or(project);
                 rows.push(detail(
                     Icon::Folder,
-                    project,
+                    display_project,
                     Some(if remote { "Remote" } else { "Local" }.to_owned()),
                 ));
                 let path = widget::container(
@@ -1763,7 +1794,7 @@ impl Cagents {
 
     /// The chat that `card` shows, whose subagents and schedule its
     /// inspector lists.
-    fn inspected_chat(&self, card: CardId) -> Option<&chat_ui::Runtime> {
+    pub(super) fn inspected_chat(&self, card: CardId) -> Option<&chat_ui::Runtime> {
         if self.is_retained_chat_copy(card) {
             return None;
         }
@@ -1840,6 +1871,15 @@ impl Cagents {
         let runtime = self.inspected_chat(card)?;
         let now = crate::chat::now_ms().unwrap_or_default();
         if !runtime.lists_schedule(now) {
+            return None;
+        }
+        // When Section::Bot already shows this pane's owning bot and its
+        // triggers, omit a redundant lone Scheduled entry for the same bot.
+        if let Some(bot_id) = self.card_bot_id(card)
+            && runtime.scheduled_count(now) == 0
+            && runtime.related_automations().len() == 1
+            && runtime.related_automations()[0].id == bot_id
+        {
             return None;
         }
         let open = self.context_sections.is_open(Section::Scheduled);
@@ -2486,7 +2526,8 @@ pub(super) mod tests {
         let mut order = Order::default();
         order.place(Section::Agents, Some(Section::Workspace), &Section::ALL);
         let saved = serde_json::to_value(order).unwrap();
-        assert_eq!(saved[1], "Agents");
+        assert_eq!(saved[1], "Bot");
+        assert_eq!(saved[2], "Agents");
         assert_eq!(serde_json::from_value::<Order>(saved).unwrap(), order);
         // A name this build doesn't know is skipped, and a section the save
         // lacks goes back after the section it follows by default.
@@ -2505,6 +2546,7 @@ pub(super) mod tests {
             order.0,
             [
                 Section::Environment,
+                Section::Bot,
                 Section::Workspace,
                 Section::Work,
                 Section::Agents,
@@ -2520,9 +2562,14 @@ pub(super) mod tests {
         let order: Order =
             serde_json::from_value(serde_json::json!(["Work", "Environment", "Agents"])).unwrap();
         assert_eq!(
-            order.0[..3],
-            [Section::Environment, Section::Work, Section::Workspace],
-            "and Workspace, which it lacks, follows where Environment was"
+            order.0[..4],
+            [
+                Section::Environment,
+                Section::Work,
+                Section::Bot,
+                Section::Workspace
+            ],
+            "and Bot + Workspace, which it lacks, follow where Environment was"
         );
         // A window saved before the order existed keeps the default.
         let sections: Sections =
@@ -2540,8 +2587,13 @@ pub(super) mod tests {
         let restored = read(former(Order(Section::FORMER_DEFAULT)).unwrap());
         assert_eq!(restored, Order::default());
         assert_eq!(
-            restored.0[..3],
-            [Section::Environment, Section::Workspace, Section::Work],
+            restored.0[..4],
+            [
+                Section::Environment,
+                Section::Bot,
+                Section::Workspace,
+                Section::Work
+            ],
             "the changes come before a list of any length"
         );
         // One the reader arranged stays as it was left.
@@ -2564,6 +2616,7 @@ pub(super) mod tests {
             order.0,
             [
                 Section::Environment,
+                Section::Bot,
                 Section::Work,
                 Section::Agents,
                 Section::Workspace,
@@ -2589,8 +2642,13 @@ pub(super) mod tests {
         assert_eq!(order, Order::default(), "Environment doesn't move");
         order.place(Section::Work, Some(Section::Environment), &shown);
         assert_eq!(
-            order.0[..3],
-            [Section::Environment, Section::Work, Section::Workspace],
+            order.0[..4],
+            [
+                Section::Environment,
+                Section::Work,
+                Section::Bot,
+                Section::Workspace
+            ],
             "a section put before Environment goes just after it"
         );
     }
@@ -2615,8 +2673,13 @@ pub(super) mod tests {
             before: Some(Section::Workspace),
         }));
         assert_eq!(
-            app.context_sections.order.0[..3],
-            [Section::Environment, Section::Work, Section::Workspace]
+            app.context_sections.order.0[..4],
+            [
+                Section::Environment,
+                Section::Bot,
+                Section::Work,
+                Section::Workspace
+            ]
         );
         assert_eq!(app.context_section_order(card), shown);
         // The order is kept with the window, and a restart restores it.

@@ -2212,6 +2212,7 @@ pub(super) mod tests {
             command: None,
             precheck: None,
             builtin: None,
+            bot: Default::default(),
         };
         crate::automations::Proposal {
             id: uuid::Uuid::new_v4(),

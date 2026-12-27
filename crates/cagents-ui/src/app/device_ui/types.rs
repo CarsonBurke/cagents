@@ -73,6 +73,14 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::WindowMenu
         | SidebarAction::OpenSettings
         | SidebarAction::OpenAutomations
+        | SidebarAction::EnterBotMode
+        | SidebarAction::ExitBotMode
+        | SidebarAction::ToggleBotsSection
+        | SidebarAction::BotSearchChanged(_)
+        | SidebarAction::OpenBot(_)
+        | SidebarAction::TogglePinBot { .. }
+        | SidebarAction::NewBot
+        | SidebarAction::AddBuiltinBot(_)
         | SidebarAction::OpenWork
         | SidebarAction::NextDecision
         | SidebarAction::NextFailed
