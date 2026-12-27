@@ -4,6 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
+use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
@@ -13,7 +14,7 @@ use crate::agent::claude::attribution::{
 };
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
-use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
+use crate::chat::activity::{ParentActivity, TurnBoundary, TurnStart};
 use crate::chat::{
     AgentAddress, Answer, Attachment, Capabilities, Choice, Command, CommandAction, DeliveryKind,
     Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
@@ -1761,7 +1762,7 @@ struct Claude {
     /// transcript is found by.
     transcripts: Option<(PathBuf, PathBuf)>,
     turn_carriers: stop_markers::Carriers,
-    execution: Option<crate::model::RunId>,
+    execution: RunSlot<()>,
     pending: HashMap<String, Value>,
     retired: VecDeque<String>,
     controls: HashMap<String, Value>,
@@ -2048,7 +2049,7 @@ struct Claude {
     /// A compaction boundary arrived, so the provider context that follows
     /// is the summary standing in for the turns before it.
     compaction_summary_due: bool,
-    tracked_compaction: Option<ManualCompaction>,
+    compaction: CompactionGate<ManualCompaction>,
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
@@ -3729,7 +3730,7 @@ impl Claude {
                 if state == "idle"
                     && (self.turn_start.needs_result()
                         || self.turn_prompt.is_some()
-                        || self.execution.is_some()
+                        || self.execution.is_active()
                         || self.awaiting_courier
                         || self.hand_over.is_some()
                         || !self.pending.is_empty())
@@ -4232,7 +4233,7 @@ impl Claude {
                     // Only the active, root manual command owns this
                     // ordered boundary, never an automatic compaction.
                     if frame["compact_metadata"]["trigger"] == "manual"
-                        && let Some(compaction) = &mut self.tracked_compaction
+                        && let Some(compaction) = self.compaction.requested_mut()
                         && frame["command_uuid"]
                             .as_str()
                             .is_none_or(|id| id == compaction.prompt)

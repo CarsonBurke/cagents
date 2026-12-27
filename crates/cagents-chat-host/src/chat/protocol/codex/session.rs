@@ -75,7 +75,7 @@ impl Codex {
     }
 
     pub(super) fn stop_active_items(&mut self, step: &mut Step) {
-        self.compaction_item = None;
+        self.compaction.clear_running();
         for mut item in std::mem::take(&mut self.active_items).into_values() {
             if let Some(status @ ToolStatus::Running) = item.content.status_mut() {
                 *status = ToolStatus::Stopped;
@@ -1131,7 +1131,7 @@ impl Codex {
         step: &mut Step,
         publish_content: bool,
     ) -> Result<(), String> {
-        let Some(execution) = self.execution.as_mut() else {
+        let Some(execution) = self.execution.meta_mut() else {
             return Ok(());
         };
         let id = string(turn, "id")?;
@@ -2344,7 +2344,7 @@ impl Codex {
         }
         self.stop_active_items(step);
         self.outage_unanswered(None, step);
-        self.compaction_starting = false;
+        self.compaction.reset();
         if scoped
             && self
                 .tracked_compaction

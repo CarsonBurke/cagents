@@ -716,9 +716,9 @@ impl Claude {
             return;
         };
         let outcome = crate::notifications::Kind::Succeeded;
-        let execution = self.execution.take();
+        let execution = self.execution.take().map(|active| active.run);
         if let Some(run) = execution {
-            RunActivity::Settled.publish(run, &mut step.events);
+            run_execution::publish_settled(run, &mut step.events);
         }
         TurnBoundary::Finished {
             key: Some(key),
@@ -726,7 +726,7 @@ impl Claude {
         }
         .publish(&mut step.events);
         if let Some(run) = execution {
-            RunActivity::Finished { outcome }.publish(run, &mut step.events);
+            run_execution::publish_finished(run, outcome, &mut step.events);
         }
         // A courier message held meanwhile starts the next turn instead.
         self.awaiting_courier = self.courier_held();
@@ -781,9 +781,9 @@ impl Claude {
     ) {
         use crate::notifications::Kind;
 
-        let run = self.execution.take();
+        let run = self.execution.take().map(|active| active.run);
         if let Some(run) = run {
-            RunActivity::Scope.publish(run, &mut step.events);
+            run_execution::publish_scope(run, &mut step.events);
             if !self.turn_start.is_confirmed() {
                 step.execution_without_usage = Some(run);
             }
@@ -798,7 +798,7 @@ impl Claude {
         if let Some(run) = run
             && outcome != Kind::Interrupted
         {
-            RunActivity::Settled.publish(run, &mut step.events);
+            run_execution::publish_settled(run, &mut step.events);
         }
         publish_turn_outcome(Some(format!("claude:{id}")), outcome, run, step);
         self.clear_between_turn_interrupts();
@@ -868,12 +868,12 @@ impl Claude {
         let handing_over = made_way && !self.queued.is_empty();
         self.set_send_now(handing_over.then_some(chat::SendNow::Stopped), &mut step);
         if self
-            .tracked_compaction
-            .as_ref()
+            .compaction
+            .requested()
             .is_some_and(|compact| compact.prompt == id)
         {
             use crate::agent_execution::CompactionOutcome::{Failed, Unconfirmed};
-            self.tracked_compaction = None;
+            self.compaction.reset();
             step.compaction = Some(if stopped || made_way {
                 Failed("Claude compaction was interrupted".into())
             } else {
@@ -1652,7 +1652,7 @@ impl Claude {
                 && (latest || ended.execution.is_some())
             {
                 if let Some(run) = ended.execution {
-                    RunActivity::Scope.publish(run, &mut step.events);
+                    run_execution::publish_scope(run, &mut step.events);
                 }
                 step.events.push(Event::Error {
                     message,

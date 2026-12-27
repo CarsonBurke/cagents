@@ -5672,7 +5672,7 @@ fn a_correlated_runs_turn_is_never_steered() {
         .unwrap();
     assert_eq!(steering(&ended), Some((true, true)));
     stage_queued_turn(&mut acp);
-    assert!(acp.turn.as_ref().is_some_and(|turn| turn.run.is_none()));
+    assert!(acp.turn.as_ref().is_some_and(|turn| turn.run.is_empty()));
 }
 
 /// A run the reader stops lets go of the conversation as one it answers

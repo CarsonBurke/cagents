@@ -474,7 +474,7 @@ impl Claude {
             }
         }
         step.writes.push(frame);
-        if mode == PromptMode::Steer && self.tracked_compaction.take().is_some() {
+        if mode == PromptMode::Steer && self.compaction.take_requested().is_some() {
             step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
                 "Claude accepted a steer before compaction could be confirmed".into(),
             ));

@@ -444,7 +444,7 @@ impl Claude {
         self.ready
             && !self.activity.is_busy()
             && !self.turn_start.is_started()
-            && self.execution.is_none()
+            && self.execution.is_empty()
             && self.pending.is_empty()
             && !self
                 .controls
@@ -458,7 +458,7 @@ impl Claude {
             && self.hand_over.is_none()
             && !self.courier.has_outcome()
             && self.deferred_attention.is_empty()
-            && self.tracked_compaction.is_none()
+            && !self.compaction.pending()
             && self.restart_holders() == 0
             && self.background_reported.is_none_or(|at| at <= now)
     }
@@ -795,7 +795,7 @@ impl Claude {
                 task_parents,
                 stranded_agents,
                 started_tasks,
-                tracked_compaction,
+                compaction,
                 compaction_failed,
                 trying_again,
                 compacted,
