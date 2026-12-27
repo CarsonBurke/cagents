@@ -96,6 +96,8 @@ const BUNDLED: &[&str] = &[
     "ff73cefa05d9dae53fac6e43b04a38977f70152f4b92e4d01e38fcda860ef848",
     // #11534: model discovery, catalog-backed model resolution, and portable permissions.
     "8d5358c03b297639f9b576e009b472d3a743b4ffb5c92907f95159f1351fc487",
+    // Agents set up the worktrees they make.
+    "ceeba458c8a05c6cd4a1aa7413d3143dc6fa41f57423c08f47cc30e1eb492ddd",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
