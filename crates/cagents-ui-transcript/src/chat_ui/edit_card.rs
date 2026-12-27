@@ -48,13 +48,11 @@ const CODE_SIZE: f32 = design::TEXT_BODY;
 const LINE_HEIGHT: f32 = 20.0;
 /// The column the `+` and `−` markers sit in.
 const MARKER_WIDTH: f32 = 16.0;
-/// Uniform path elision edge shared across every transcript tool row and
-/// edit card: keeps both the leading prefix (`~/`, `/`, `.worktrees/...`)
-/// and the trailing filename, eliding the middle at whole glyphs with `…`
-/// rather than fading a half-letter at the start.
-pub const PATH_FADE_EDGE: FadeEdge = FadeEdge::Middle;
+/// The edge every transcript tool row and edit card fades a path at: its
+/// start, keeping the file at its end, which is what tells it apart.
+pub const PATH_FADE_EDGE: FadeEdge = FadeEdge::Start;
 
-/// A path label styled with the transcript's uniform middle-elision rule.
+/// A path label that fades at [`PATH_FADE_EDGE`].
 pub fn path_label<'a>(
     path: impl Into<std::borrow::Cow<'a, str>> + 'a,
 ) -> ui_controls::FadeText<'a> {
@@ -638,7 +636,6 @@ impl File {
                 path,
                 widget::container(
                     ui_controls::fade_text(label)
-                        .edge(FadeEdge::Middle)
                         .size(design::TEXT_CAPTION)
                         .class(cosmic::theme::Text::Custom(design::muted_text)),
                 )

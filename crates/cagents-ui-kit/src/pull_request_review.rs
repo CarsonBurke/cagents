@@ -3998,9 +3998,7 @@ impl State {
         let mut rows = vec![
             title,
             crate::interaction::tooltip(
-                crate::ui_controls::FadeText::caption(detail.clone())
-                    .edge(crate::ui_controls::FadeEdge::Middle)
-                    .width(Length::Fill),
+                crate::ui_controls::FadeText::caption(detail.clone()).width(Length::Fill),
                 detail,
             ),
         ];

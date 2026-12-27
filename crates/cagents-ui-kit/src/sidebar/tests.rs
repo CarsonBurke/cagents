@@ -6274,9 +6274,9 @@ fn a_status_is_its_marks_and_a_failures_word() {
 }
 
 /// Fading the end off names that share a start leaves them reading the same,
-/// so those keep both ends; a name that is told apart sooner fades as usual.
+/// so those fade their start; a name that is told apart sooner fades as usual.
 #[test]
-fn only_names_a_narrow_list_would_show_alike_keep_both_ends() {
+fn only_names_a_narrow_list_would_show_alike_keep_their_end() {
     let named = |number, name: &str| {
         let mut project = project();
         project.id = project_id(number);

@@ -39,17 +39,13 @@ pub enum FadeEdge {
     #[default]
     End,
     /// The text ends at the trailing edge and fades at the leading one:
-    /// paths, which are told apart by their last components.
-    Start,
-    /// The text keeps both its ends and gives way in the middle, where an
-    /// ellipsis stands for what is left out: a line whose start and end each
-    /// say something the other cannot, such as `author · base ← head`, or a
-    /// file name whose tail and extension tell it from its siblings.
+    /// paths, which are told apart by their last components, and names
+    /// that share their start with a neighbour's.
     ///
-    /// Two halves fading into each other read as a smudge in the middle of
-    /// a word, so this edge is elided at whole glyphs instead. A line held
-    /// to a [`FadeText::limit`], or with marks, fades at its end.
-    Middle,
+    /// No edge gives way in the middle: two halves fading into each other
+    /// read as a smudge in a word, and an ellipsis there is a cut. What the
+    /// fade hides is in the line's tooltip or accessible name.
+    Start,
 }
 
 impl FadeEdge {
@@ -58,21 +54,19 @@ impl FadeEdge {
     ///
     /// A path, or a rename `old → new`, is told apart by its end, the file it
     /// names, so it gives way at its start. A bare name, as a tree draws under
-    /// its folder, is read from its start but told from its siblings by its
-    /// end: `report_v1.md` and `report_v2.md`, a timestamp, the extension. It
-    /// keeps both, eliding the middle.
+    /// its folder, is read from its start, as any name is, so it gives way at
+    /// its end; its icon already says what kind of file it is.
     pub fn for_file(label: &str) -> Self {
         if label.contains(['/', '\\', '\u{2192}']) {
             Self::Start
         } else {
-            Self::Middle
+            Self::End
         }
     }
 }
 
 /// One line of UI text that fades at its edge when it overflows, instead of
-/// being cut short with an ellipsis, except in the middle (see
-/// [`FadeEdge::Middle`]). Given [`FadeText::lines`], a few lines
+/// being cut short with an ellipsis. Given [`FadeText::lines`], a few lines
 /// that wrap, the last fading at its end where there is more.
 ///
 /// The fade is an alpha ramp on the glyphs themselves, not a gradient painted
@@ -224,7 +218,7 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
 
 /// A file or folder's name in a file list, as body text giving way at the
 /// edge [`FadeEdge::for_file`] picks for it as drawn: a tree's bare name keeps
-/// its start and its tail, a flat list's path keeps its end.
+/// its start, a flat list's path keeps its end.
 pub fn file_label<'a>(label: impl Into<Cow<'a, str>>) -> FadeText<'a> {
     let label = label.into();
     let edge = FadeEdge::for_file(&label);
@@ -240,7 +234,7 @@ pub fn file_name_room<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
             let name = label.rsplit(['/', '\\']).next().unwrap_or(label);
             (FADE, name)
         }
-        FadeEdge::Middle | FadeEdge::End => (0.0, label),
+        FadeEdge::End => (0.0, label),
     };
     cosmic::widget::container(file_label(name))
         .padding(cosmic::iced::Padding {
@@ -447,20 +441,11 @@ impl<'a> FadeText<'a> {
     }
 
     fn into_faded<Message: 'a>(self, cut: bool, name: AccessibleName) -> Element<'a, Message> {
-        use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         let wraps = self.lines > 1;
-        // The shaper elides the middle at whole glyphs and lays the line out
-        // as wide as what it keeps, so the line fits and is drawn whole.
-        let elides = !wraps && !cut && self.edge == FadeEdge::Middle;
         let wrapping = if wraps {
             Wrapping::WordOrGlyph
         } else {
             Wrapping::None
-        };
-        let ellipsize = if elides {
-            Ellipsize::Middle(EllipsizeHeightLimit::Lines(1))
-        } else {
-            Ellipsize::None
         };
         let line: Element<'a, Message> = if self.selectable {
             let (size, line_height, font) = self.role.format();
@@ -473,7 +458,6 @@ impl<'a> FadeText<'a> {
                     .line_height(self.line_height.unwrap_or(line_height))
                     .font(self.font.unwrap_or(font))
                     .wrapping(wrapping)
-                    .ellipsize(ellipsize)
                     .shaping(self.shaping)
                     .width(self.width)
                     // The colour is applied by the fade, step by step.
@@ -485,7 +469,6 @@ impl<'a> FadeText<'a> {
                 .role
                 .text(self.content)
                 .wrapping(wrapping)
-                .ellipsize(ellipsize)
                 .shaping(self.shaping)
                 .width(self.width)
                 // The colour is applied by the fade, step by step.
@@ -901,9 +884,7 @@ fn regions(bounds: Rectangle, edge: FadeEdge, natural: f32) -> Vec<Region> {
         }))
     };
     match edge {
-        // A middle that is faded rather than elided is a line cut to a
-        // budget or one with marks; it fades at its end, as a name does.
-        FadeEdge::End | FadeEdge::Middle => side(bounds, Side::End, 0.0).collect(),
+        FadeEdge::End => side(bounds, Side::End, 0.0).collect(),
         FadeEdge::Start => side(bounds, Side::Start, back).collect(),
     }
 }
@@ -1433,15 +1414,14 @@ mod tests {
 
     #[test]
     fn a_file_label_keeps_what_tells_it_apart() {
-        // A tree draws a bare name under its folder: its start is what is
-        // read, its tail what tells `run_v1.py` from `run_v2.py`.
+        // A tree draws a bare name under its folder, read from its start.
         for name in [
             "sepclip_stream_intentional_v1.py",
             "credit_assignment_1793598180.npz",
             "README.md",
             "Makefile",
         ] {
-            assert_eq!(FadeEdge::for_file(name), FadeEdge::Middle, "{name}");
+            assert_eq!(FadeEdge::for_file(name), FadeEdge::End, "{name}");
         }
         // A path and a rename are told apart by the file at their end.
         for label in [
@@ -1452,7 +1432,7 @@ mod tests {
         }
         // The label is drawn at that edge.
         let label = file_label("run_v1.py");
-        assert_eq!(label.edge, FadeEdge::Middle);
+        assert_eq!(label.edge, FadeEdge::End);
         assert_eq!(label.content, "run_v1.py");
     }
 
@@ -1525,7 +1505,7 @@ mod tests {
             height: 18.0,
         };
         let natural = 320.0;
-        for edge in [FadeEdge::End, FadeEdge::Start, FadeEdge::Middle] {
+        for edge in [FadeEdge::End, FadeEdge::Start] {
             let mut regions = regions(bounds, edge, natural);
             regions.sort_by(|a, b| a.clip.x.total_cmp(&b.clip.x));
             let mut at = bounds.x;
@@ -1543,16 +1523,11 @@ mod tests {
         };
         assert!(shifts(FadeEdge::End).iter().all(|shift| *shift == 0.0));
         assert!(shifts(FadeEdge::Start).iter().all(|shift| *shift == 120.0));
-        // Nothing fades in the middle of a line: a middle that is not
-        // elided fades at its end.
-        assert_eq!(
-            regions(bounds, FadeEdge::Middle, natural),
-            regions(bounds, FadeEdge::End, natural)
-        );
     }
 
-    /// What a single line shows in `room`, as shaped, with `…` where the
-    /// shaper set its ellipsis, and the width it was measured at.
+    /// What a single line shapes in `room`, with `…` for any glyph the
+    /// shaper added that is none of the line's own text, and the width it
+    /// was measured at.
     fn shown(line: FadeText<'_>, room: f32) -> (String, f32) {
         let mut line: Element<'_, ()> = line.into();
         let renderer = headless_renderer();
@@ -1573,7 +1548,6 @@ mod tests {
         let run = buffer.layout_runs().next().expect("one line");
         let mut text = String::new();
         for glyph in run.glyphs {
-            // The ellipsis covers none of the line's own text.
             if glyph.start == glyph.end {
                 text.push('\u{2026}');
             } else {
@@ -1584,22 +1558,20 @@ mod tests {
     }
 
     #[test]
-    fn a_long_file_name_keeps_its_start_and_its_tail_around_an_ellipsis() {
-        let name = "overnight_macro_plan_20261207.md";
-        let (whole, natural) = shown(file_label(name).width(Length::Fill), 2000.0);
-        assert_eq!(whole, name);
-        let room = (natural * 0.6).round();
-        let (elided, width) = shown(file_label(name).width(Length::Fill), room);
-        assert!(width <= room + 0.5, "measured {width} in {room}");
-        let (head, tail) = elided.split_once('\u{2026}').expect(&elided);
-        assert!(name.starts_with(head) && head.len() > 4, "{elided}");
-        assert!(name.ends_with(tail) && tail.ends_with("07.md"), "{elided}");
-        // A path still gives way at its start, by fading.
-        let (path, _) = shown(
-            file_label("notes/overnight_macro_plan_20261207.md").width(Length::Fill),
-            room,
-        );
-        assert!(!path.contains('\u{2026}'), "{path}");
+    fn a_long_file_name_is_shaped_whole_and_fades_rather_than_elided() {
+        for name in [
+            "overnight_macro_plan_20261207.md",
+            "notes/overnight_macro_plan_20261207.md",
+        ] {
+            let (whole, natural) = shown(file_label(name).width(Length::Fill), 2000.0);
+            assert_eq!(whole, name);
+            let room = (natural * 0.6).round();
+            let (cut, width) = shown(file_label(name).width(Length::Fill), room);
+            // The slot is held to the room while the line keeps every glyph,
+            // so what overflows is faded, and nothing stands in for it.
+            assert_eq!(cut, name, "in {room}");
+            assert!(width > room, "measured {width} in {room}");
+        }
     }
 
     /// The last line a wrapped text shows in `room`, held to `lines`.
@@ -1695,7 +1667,7 @@ mod tests {
             height: 20.0,
         };
         let natural = 120.0;
-        for edge in [FadeEdge::End, FadeEdge::Start, FadeEdge::Middle] {
+        for edge in [FadeEdge::End, FadeEdge::Start] {
             let regions = regions(bounds, edge, natural);
             let reach = regions
                 .iter()
