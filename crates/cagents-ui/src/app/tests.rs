@@ -3188,6 +3188,7 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
         Some(pane_inspector::Choices {
             opened: vec![card],
             closed: Vec::new(),
+            every: None,
         })
     );
 
