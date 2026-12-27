@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.22",
+    "date": "2026-12-26",
+    "headline": "A calmer window: every sidebar row ends in one mark, long names fade instead of being cut, and a diff's controls fit on one line.",
+    "new": [
+      "The inspector's button stays in sight and opens or closes it in every pane at once, or in one pane if you prefer that in Settings. The inspector now lists commands an agent left running, each with its own Stop, and the actions for the pane's folder.",
+      "The account picker says how long until each account's weekly limit resets, and each agent in the status bar opens its own accounts.",
+      "Claude Code can answer permission prompts for you in an automation, and can only read while it does. Run now has it answer the prompts already waiting.",
+      "Choose in Settings whether to get nightlies.",
+      "From your phone, put finished work in the steward queue to have it reviewed and polished."
+    ],
+    "fixed": [
+      "An Antigravity chat set to Always proceed no longer asks before it reads or changes the project's .env files, or what is in .git and .vscode.",
+      "A chat keeps what was said in its last half minute when the power goes.",
+      "A chat says who stopped a turn when it wasn't you.",
+      "Updates reach a linked computer under any name you saved it by."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.21",
     "date": "2026-12-26",
     "headline": "Messages wake idle chats again, and cagents resume opens the one you name.",
