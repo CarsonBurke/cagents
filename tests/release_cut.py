@@ -1807,6 +1807,14 @@ exec /usr/bin/git "$@"
         self.assertEqual(still.returncode, 1)
         self.assertIn("v0.2.5, which those who get nightlies are offered, still leads builds of an older trust generation to "
                       "v0.2.4. To stop that too: scripts/release withhold 0.2.5", still.stderr)
+        self.assertNotIn("not offered v0.2.4", still.stdout)
+        (self.root / "downloads-fail").touch()
+        unknown = self.release("withhold", "0.2.4")
+        self.assertEqual((unknown.returncode, unknown.stdout), (1, ""))
+        self.assertIn("cannot download the metadata of v0.2.5", unknown.stderr)
+        self.assertIn("not offered v0.2.4 itself any more, but v0.2.5, which may still lead builds of an older trust generation "
+                      "to it", unknown.stderr)
+        (self.root / "downloads-fail").unlink()
         self.leads("0.2.5", generation_1="0.2.3", generation_2="0.2.5")
         self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
         self.assertEqual(self.named_nightly(), "0.2.5")
@@ -1847,6 +1855,39 @@ exec /usr/bin/git "$@"
         self.assertIn("v0.2.4 was taken back, so nobody is offered it", result.stdout)
         self.assertNotIn("scripts/release offer", result.stdout)
         self.assertIsNone(self.named_nightly())
+
+    def test_ship_withholds_a_nightly_that_leads_older_builds_to_a_release_taken_back(self):
+        self.shippable()
+        self.github_releases(("0.2.2", "offered"), ("0.2.3", "offered"), latest="0.2.3")
+        self.leads("0.2.4", generation_1="0.2.3", generation_2="0.2.4")
+        digest = hashlib.sha256((self.root / "drafts/v0.2.4/release-metadata-2.json").read_bytes()).hexdigest()
+        # Its canaries do not finish, and v0.2.3 is taken back before they run again.
+        self.assertIn("did not finish", self.release("ship", "--yes").stderr)
+        self.github_releases(("0.2.2", "offered"), ("0.2.3", "taken back"), ("0.2.4", "nightly"), latest="0.2.2")
+        self.assertEqual(self.release("withhold", "0.2.3").returncode, 0)
+        run_id = json.loads((self.root / "canary-runs").read_text())[0]["databaseId"] + 1
+        self.canaries(digest, run_id, source="0.2.2")
+        named = self.root / "nightly/cagents-nightly.json"
+        # Not knowing where it leads, it offers nothing and starts nothing.
+        (self.root / "downloads-fail").touch()
+        failed = self.release("ship", "--yes")
+        self.assertIn("cannot download the metadata of v0.2.4", failed.stderr)
+        self.assertIn("v0.2.4 may not be offered to those who get nightlies yet; run scripts/release ship again", failed.stderr)
+        self.assertEqual(json.loads(named.read_text()), {"version": "0.2.2", "withheld": "0.2.3"})
+        self.assertFalse(any(line.startswith("pr create") for line in self.log("gh.log")))
+        (self.root / "downloads-fail").unlink()
+        # A ship from before can have offered it already, and main still goes on.
+        for before in ({"version": "0.2.2", "withheld": "0.2.3"}, {"version": "0.2.4"}):
+            with self.subTest(before=before):
+                named.write_text(json.dumps(before))
+                result = self.release("ship", "--yes")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Those who get nightlies are not offered v0.2.4. Computers that have it keep it.\nIt leads builds of "
+                              "an older trust generation to v0.2.3, which is not offered to everybody now.\n", result.stdout)
+                self.assertNotIn("are offered v0.2.4", result.stdout)
+                self.assertNotIn("scripts/release offer", result.stdout)
+                self.assertEqual(json.loads(named.read_text()), {"version": "0.2.2", "withheld": "0.2.4"})
+        self.assertTrue(any(line.startswith("pr create") for line in self.log("gh.log")))
 
     def test_a_version_given_up_is_not_offered_to_those_who_get_nightlies(self):
         self.prereleased()
@@ -1934,6 +1975,15 @@ exec /usr/bin/git "$@"
                 self.assertEqual((self.root / "releases.json").read_text(), before)
                 self.assertFalse(any(line.startswith("workflow run pages.yml") for line in self.log("gh.log")))
         self.assertIn("don't make v0.2.21 the latest instead", self.nightly_refusal(generation_2="0.2.20"))
+        # Where it is the latest already, those builds are led there now.
+        offered = json.loads(before)
+        for release in offered:
+            release["latest"] = release["tag_name"] == "v0.2.21"
+        (self.root / "releases.json").write_text(json.dumps(offered))
+        refused = self.nightly_refusal(generation_2="0.2.20")
+        self.assertIn("v0.2.21 is the latest release already, so older installs are being offered that now", refused)
+        self.assertNotIn("don't make v0.2.21 the latest", refused)
+        (self.root / "releases.json").write_text(before)
         # Without its metadata, nothing says where it leads.
         (self.root / "downloads-fail").touch()
         self.assertIn("cannot download the metadata of v0.2.21; run the same command again", self.nightly_refusal())

@@ -803,6 +803,10 @@ can write to the repository's releases can choose which signed release is offere
 but nobody can make a computer run one that no release key signed. While the file
 is missing or can't be read, computers are offered what everybody is.
 
+If the nightly leads builds of an older [trust generation](#trust-generations) to a
+release that everybody isn't offered any more, `ship` says so, withholds the nightly
+and still starts the next version.
+
 Each nightly has its own version number, and need not ever be offered to anybody.
 When one has proved itself, offer it to everybody:
 
@@ -825,6 +829,10 @@ mise run release -- withhold VERSION
 
 They are offered the stable release until the next nightly. Computers that have
 VERSION keep it. `ship` doesn't offer it to them again; `nightly VERSION` does.
+
+`withhold` fails if they are offered a newer nightly that leads builds of an older
+[trust generation](#trust-generations) to VERSION, and names that one: withhold it
+too.
 
 If a stable release turns out to need more time, make it a nightly again:
 

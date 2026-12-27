@@ -580,7 +580,30 @@ withhold_nightly() {
         withheld=$(printf '%s\n' "$VERSION" "$WITHHELD" | sort -V | tail -n1)
         [[ $NAMED == "$instead" && $WITHHELD == "$withheld" ]] || write_nightly "$instead" "$withheld" || return 1
     fi
+}
+
+print_withheld() {
     printf 'Those who get nightlies are not offered %s. Computers that have it keep it.\n' "$TAG"
+}
+
+# Has those who get nightlies offered the nightly that ship made. One that leads
+# builds of an older trust generation to a release that everybody isn't offered
+# any more is withheld instead, so that main can still go on to the next version.
+# NAMED is VERSION then only if they are offered it.
+offer_shipped() {
+    local releases astray leads
+    scratch_directory
+    releases=$(published_releases) || return 1
+    astray=$(leads_astray "$TAG" "$releases") || return 1
+    if [[ -z $astray ]]; then
+        offer_nightly
+        return
+    fi
+    withhold_nightly || return 1
+    NAMED=
+    read -r leads _ <<< "$astray"
+    print_withheld
+    printf 'It leads builds of an older trust generation to %s, which is not offered to everybody now.\n' "$leads"
 }
 
 withhold() {
@@ -592,16 +615,19 @@ withhold() {
     withhold_nightly || fail "$TAG may still be offered to those who get nightlies; run the same command again"
     # A newer one they are offered can lead builds of an older trust generation here.
     if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
-        named=$(leads_to "v$NAMED") || exit 1
+        named=$(leads_to "v$NAMED") \
+            || fail "those who get nightlies are not offered $TAG itself any more, but v$NAMED, which may still lead builds of an older trust generation to it"
         ! grep -q "^$TAG " <<< "$named" \
             || fail "v$NAMED, which those who get nightlies are offered, still leads builds of an older trust generation to $TAG. To stop that too: scripts/release withhold $NAMED"
     fi
+    print_withheld
 }
 
 # Gives up the shipped version for REASON: main starts the next one.
 give_up_shipped() {
     # An earlier ship can have offered it, before canaries that ran anew failed.
     withhold_nightly || fail "cannot stop offering $TAG to those who get nightlies; run $AGAIN again"
+    print_withheld
     ABANDON_REASON=$1
     start_next_version
     step "Gave up $TAG"
@@ -654,7 +680,7 @@ ship() {
             printf '%s was taken back, so nobody is offered it.\n' "$TAG"
             NAMED=
         else
-            offer_nightly || fail "$TAG may not be offered to those who get nightlies yet; run $AGAIN again"
+            offer_shipped || fail "$TAG may not be offered to those who get nightlies yet; run $AGAIN again"
         fi
     fi
     start_next_version
