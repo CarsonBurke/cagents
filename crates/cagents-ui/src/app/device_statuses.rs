@@ -26,7 +26,8 @@ pub(super) struct State {
     /// unanswered.
     owed: HashMap<ProjectId, HashMap<PathBuf, Option<Instant>>>,
     /// The checkouts whose files Git is still writing, which would look mostly
-    /// deleted. They are read once a listing says that it is done.
+    /// deleted. They are read once a listing says that it is done, or when
+    /// someone asks: a `git worktree add` that was cut short never is.
     unwritten: HashMap<ProjectId, HashSet<PathBuf>>,
     outdated: Option<Instant>,
 }
@@ -141,7 +142,7 @@ impl State {
         if outdated {
             return Vec::new();
         }
-        if let Some(unwritten) = self.unwritten.get(&project_id) {
+        if !asked && let Some(unwritten) = self.unwritten.get(&project_id) {
             shown.retain(|checkout| !unwritten.contains(checkout));
             hidden.retain(|checkout| !unwritten.contains(checkout));
         }
@@ -202,10 +203,14 @@ impl State {
     /// that no read has asked for yet. One that went unanswered waits for the
     /// project's next listing, so that a device out of reach isn't asked over
     /// and over.
-    fn owes_any(&self, project_id: ProjectId, checkouts: &HashSet<PathBuf>) -> bool {
+    fn owes_any<'a>(
+        &self,
+        project_id: ProjectId,
+        checkouts: impl IntoIterator<Item = &'a Path>,
+    ) -> bool {
         self.owed.get(&project_id).is_some_and(|owed| {
             checkouts
-                .iter()
+                .into_iter()
                 .any(|checkout| matches!(owed.get(checkout), Some(None)))
         })
     }
@@ -300,12 +305,15 @@ impl Cagents {
             return Task::none();
         }
         let worktree = project.primary_worktree().to_path_buf();
-        let showing = self.shown_device_checkouts(project);
+        let inspected = self.inspected_device_checkouts();
+        let showing = self
+            .shown_device_checkouts(project, &inspected)
+            .collect::<HashSet<_>>();
         let (shown, hidden) = project
             .worktrees
             .iter()
             .map(|row| row.path.clone())
-            .partition(|path| showing.contains(path));
+            .partition(move |path| showing.contains(path.as_path()));
         let checkouts =
             self.device_ui
                 .statuses
@@ -329,46 +337,53 @@ impl Cagents {
         })
     }
 
-    /// The checkouts of `project` whose changes and commits something on
-    /// screen shows: their rows, the inspectors beside panes, or a dialog that
-    /// says what stays behind.
-    fn shown_device_checkouts(&self, project: &SidebarProject) -> HashSet<PathBuf> {
-        if self.shows_worktrees_pane() {
-            return project
-                .worktrees
-                .iter()
-                .map(|row| row.path.clone())
-                .collect();
-        }
-        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
-        let rows = self.sidebar_state.drawn_worktrees(project, compact);
+    /// The checkouts the inspectors on screen show, and the active one.
+    fn inspected_device_checkouts(&self) -> Vec<ActiveWorktreeKey> {
         // A folded Changes section counts from the row, and reads nothing.
-        let inspected = self
-            .workspace
+        self.workspace
             .mounted_visibility()
             .filter(|(card, _)| self.pane_inspectors.is_visible(*card))
             .filter_map(|(card, _)| self.pane_worktree_key(card, &self.work_summary(card).scope))
             .chain(self.sidebar_state.active_worktree().cloned())
-            .filter(|key| key.project_id == project.id)
-            .map(|key| key.canonical_path);
+            .collect()
+    }
+
+    /// The checkouts of `project` whose changes and commits something on
+    /// screen shows, some more than once: their rows, those `inspected`, or a
+    /// dialog that says what stays behind.
+    fn shown_device_checkouts<'a>(
+        &'a self,
+        project: &'a SidebarProject,
+        inspected: &'a [ActiveWorktreeKey],
+    ) -> impl Iterator<Item = &'a Path> {
+        let rows: Vec<_> = if self.shows_worktrees_pane() {
+            project.worktrees.iter().collect()
+        } else {
+            let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
+            self.sidebar_state.drawn_worktrees(project, compact)
+        };
         let new_worktree = self
             .dialogs
             .worktree
             .as_ref()
             .filter(|dialog| dialog.project_id == project.id)
-            .map(|_| project.primary_worktree().to_path_buf());
+            .map(|_| project.primary_worktree());
         let pull_request = self
             .dialogs
             .pull_request
             .as_ref()
             .filter(|dialog| dialog.project_id == project.id)
-            .and_then(|dialog| dialog.worktree.clone());
+            .and_then(|dialog| dialog.worktree.as_deref());
         rows.into_iter()
-            .map(|row| row.path.clone())
-            .chain(inspected)
+            .map(|row| row.path.as_path())
+            .chain(
+                inspected
+                    .iter()
+                    .filter(move |key| key.project_id == project.id)
+                    .map(|key| key.canonical_path.as_path()),
+            )
             .chain(new_worktree)
             .chain(pull_request)
-            .collect()
     }
 
     /// Reads the checkouts that came into view in this update and were passed
@@ -379,11 +394,19 @@ impl Cagents {
             return None;
         }
         let mut due = statuses.owing(Instant::now());
+        if due.is_empty() {
+            return None;
+        }
+        // Found once: this runs in every update while anything is owed.
+        let inspected = self.inspected_device_checkouts();
         due.retain(|project_id| {
             self.sidebar_model
                 .project(*project_id)
                 .is_some_and(|project| {
-                    statuses.owes_any(*project_id, &self.shown_device_checkouts(project))
+                    statuses.owes_any(
+                        *project_id,
+                        self.shown_device_checkouts(project, &inspected),
+                    )
                 })
         });
         (!due.is_empty()).then(|| {
@@ -708,7 +731,7 @@ mod tests {
         );
         tell(&mut state, &["/a"]);
         state.finished(project, false, after(10));
-        assert!(!state.owes_any(project, &HashSet::from(["/a".into()])));
+        assert!(!state.owes_any(project, [Path::new("/a")]));
         // Nothing is read for one that changed out of view.
         state.owe(project, paths(&["/b"]));
         assert!(
@@ -719,7 +742,7 @@ mod tests {
 
         // The list is unfolded.
         assert_eq!(state.owing(after(12)), [project]);
-        assert!(state.owes_any(project, &HashSet::from(["/a".into(), "/c".into()])));
+        assert!(state.owes_any(project, [Path::new("/a"), Path::new("/c")]));
         let all = || paths(&["/a", "/b", "/c"]);
         assert_eq!(
             state.starts(project, all(), Vec::new(), false, after(12)),
@@ -768,15 +791,23 @@ mod tests {
         );
         state.told(project, Path::new("/a"));
         state.finished(project, false, start + Duration::from_secs(1));
-        // Nor does a read of them all, or one coming into view, ask for it.
+        assert!(state.owing(start).is_empty());
+        // Nor does a read of them all ask for it, unless someone did.
         let asked = start + Duration::from_secs(2);
+        state.wake(project);
         assert_eq!(
-            state.starts(project, all(), Vec::new(), true, asked).len(),
-            1
+            state.starts(project, all(), Vec::new(), false, asked),
+            [PathBuf::from("/a")]
         );
         state.told(project, Path::new("/a"));
+        state.finished(project, false, asked);
+        assert_eq!(
+            state.starts(project, all(), Vec::new(), true, asked).len(),
+            2
+        );
+        state.told(project, Path::new("/a"));
+        state.told(project, Path::new("/b"));
         state.finished(project, false, asked + Duration::from_secs(10));
-        assert!(state.owing(asked).is_empty());
 
         state.listed(project, Vec::new(), HashSet::new());
         let done = asked + Duration::from_secs(11);
@@ -803,7 +834,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(state.owing(later), [project]);
-        assert!(state.owes_any(project, &HashSet::from(["/a".into()])));
+        assert!(state.owes_any(project, [Path::new("/a")]));
         assert!(state.begins(project, false, later));
     }
 

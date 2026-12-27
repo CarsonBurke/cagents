@@ -3162,20 +3162,26 @@ pub(super) fn compact_project_identity(
             if selected { "Selected " } else { "" },
             worktree.label(),
         );
-        // A device is asked for the status of the checkouts on screen alone.
-        if worktree.dirty.is_some() {
-            let _ = write!(
-                description,
-                ": {}",
-                status_summary(
-                    worktree.detached,
-                    worktree.locked,
-                    worktree.dirty.as_ref(),
-                    worktree.untracked_omitted,
-                    worktree.ahead,
-                    worktree.behind
-                )
-            );
+        let status = if worktree.dirty.is_some() {
+            status_summary(
+                worktree.detached,
+                worktree.locked,
+                worktree.dirty.as_ref(),
+                worktree.untracked_omitted,
+                worktree.ahead,
+                worktree.behind,
+            )
+        } else {
+            // A device is asked for the changes of the checkouts on screen
+            // alone; the rest is known without asking.
+            [(worktree.detached, "detached"), (worktree.locked, "locked")]
+                .into_iter()
+                .filter_map(|(holds, name)| holds.then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !status.is_empty() {
+            let _ = write!(description, ": {status}");
         }
         let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
