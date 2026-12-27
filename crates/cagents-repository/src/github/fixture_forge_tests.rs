@@ -255,6 +255,18 @@ fn the_fixture_forge_answers_with_a_seeded_pull_request() {
     assert_eq!(checks.len(), 230);
     assert_eq!(checks[170].state.0, "FAILURE");
     assert_eq!(authored.open[0].status_check_count, Some(230));
+    // Compared with that, the board gets the same, and a check that moved.
+    let since = |known: &[PullRequest]| {
+        service
+            .authored_pull_requests_since(&key, 50, 100, known, &cancellation)
+            .unwrap()
+    };
+    assert_eq!(since(&authored.open), authored);
+    matrix[0]["statusCheckRollup"][170]["conclusion"] = "SUCCESS".into();
+    std::fs::write(&forge.seed, matrix.to_string()).unwrap();
+    let moved = since(&authored.open);
+    assert_eq!(moved.open[0].check_summaries().len(), 230);
+    assert_eq!(moved.open[0].check_summaries()[170].state.0, "SUCCESS");
     std::fs::write(&forge.seed, seeded_checks.to_string()).unwrap();
 
     // The board's probe is unchanged until a seed it covers changes.

@@ -451,29 +451,34 @@ pub enum PullRequestCheckRollup {
 }
 
 impl PullRequestCheckRollup {
+    /// What a finished run came to, or how far another has got.
+    fn state(&self) -> &RemoteValue {
+        match self {
+            Self::CheckRun {
+                status, conclusion, ..
+            } => conclusion
+                .as_ref()
+                .filter(|conclusion| status.0 == "COMPLETED" && !conclusion.0.is_empty())
+                .unwrap_or(status),
+            Self::StatusContext { state, .. } => state,
+        }
+    }
+
     /// It in the shape of `gh pr checks`, linking `otherwise` where GitHub
     /// gave no link of its own.
     fn summary(&self, otherwise: &Url) -> PullRequestCheck {
-        let (name, state, link, started_at, completed_at, workflow, event) = match self {
+        let state = self.state();
+        let (name, link, started_at, completed_at, workflow, event) = match self {
             PullRequestCheckRollup::CheckRun {
                 name,
-                status,
-                conclusion,
                 details_url,
                 started_at,
                 completed_at,
                 workflow_name,
                 event,
+                ..
             } => (
                 name,
-                if status.0 == "COMPLETED" {
-                    conclusion
-                        .as_ref()
-                        .filter(|value| !value.0.is_empty())
-                        .unwrap_or(status)
-                } else {
-                    status
-                },
                 details_url,
                 started_at.clone(),
                 completed_at.clone(),
@@ -482,12 +487,11 @@ impl PullRequestCheckRollup {
             ),
             PullRequestCheckRollup::StatusContext {
                 context,
-                state,
                 target_url,
                 created_at,
+                ..
             } => (
                 context,
-                state,
                 target_url,
                 created_at.clone(),
                 None,
