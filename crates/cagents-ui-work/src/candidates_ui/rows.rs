@@ -974,6 +974,7 @@ pub(super) mod tests {
         let rows = rows(&board, &candidates, &vec![None; candidates.len()]);
         let mut found: Vec<_> = rows
             .iter()
+            .filter(|row| !row.is_finished())
             .map(|row| (row.title.as_str(), row.item, row.filed))
             .collect();
         found.sort_unstable();
@@ -987,6 +988,10 @@ pub(super) mod tests {
                 ("Wanted after all", Some(3), Some(4)),
             ]
         );
+        // What was dismissed is no work any more, but a worktree to clear away.
+        let finished: Vec<_> = rows.iter().filter(|row| row.is_finished()).collect();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].title, "Not wanted");
     }
 
     #[test]

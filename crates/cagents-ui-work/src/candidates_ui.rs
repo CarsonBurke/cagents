@@ -2490,11 +2490,13 @@ impl State {
     }
 
     /// The selected branches whose worktrees can be asked about. A pull
-    /// request's is still needed until that is merged or closed.
+    /// request's is still needed until that is merged or closed, and that of
+    /// work filed for review until it is dismissed, which offers to delete it.
     fn clearable(&self) -> impl Iterator<Item = Clearable> + '_ {
         self.selected_rows()
             .into_iter()
             .filter(|row| !row.pull_request && !self.deletes_worktree(row))
+            .filter(|row| self.filed_page(row).is_none())
             .filter_map(|row| Some((row, self.item(row)?)))
             .filter(|(_, item)| rows::has_linked_worktree(item))
             .filter_map(|(row, item)| {
