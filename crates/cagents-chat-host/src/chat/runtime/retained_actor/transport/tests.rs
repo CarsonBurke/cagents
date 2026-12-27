@@ -7114,6 +7114,27 @@ fn a_stop_cause_reaches_the_helper_and_a_released_one_passes_over_it() {
     let Released::InterruptTurn { generation: 3 } = serde_json::from_slice(sent).unwrap() else {
         panic!("a released helper reads the turn it stops");
     };
+    // A cause a later daemon names still stops the turn, as no one's.
+    let InputPayload::Interrupt {
+        including_subagents: true,
+        by_owner: true,
+        by: None,
+        ..
+    } = serde_json::from_slice(
+        br#"{"Interrupt":{"run":null,"including_subagents":true,"by_owner":true,"by":"visitor"}}"#,
+    )
+    .unwrap()
+    else {
+        panic!("a later cause stops the turn");
+    };
+    let InputPayload::InterruptTurn {
+        generation: 4,
+        by: None,
+    } = serde_json::from_slice(br#"{"InterruptTurn":{"generation":4,"by":{"visitor":{}}}}"#)
+        .unwrap()
+    else {
+        panic!("a later cause stops the turn");
+    };
 
     // `close`: the cause follows what a helper reads by position, the scope
     // a macOS helper reads second included.

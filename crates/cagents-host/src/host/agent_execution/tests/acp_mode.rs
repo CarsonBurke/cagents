@@ -579,7 +579,7 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
             next.run.id,
             None,
             target,
-            chat::StopCause::Person
+            Some(chat::StopCause::Person)
         ),
         Err(Rejection::Refused(chat::runtime::ANOTHER_TURN.into())),
         "the turn that began meanwhile was not the one to stop"

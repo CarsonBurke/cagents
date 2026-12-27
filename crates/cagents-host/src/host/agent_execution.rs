@@ -1022,9 +1022,10 @@ pub(super) fn prompt(
     let (accepted, decision) = accept(host, authority, request, interrupt)?;
     let (start, target) = decision.map_err(|error| unstarted(host, &accepted, error))?;
     if let (Start::Queued { behind }, Some(target)) = (&start, target) {
-        let by = Answerer::of(host, authority).map_or(chat::StopCause::Cagents, |answerer| {
-            answerer.stop_cause(host)
-        });
+        // A sender cagents can't place now stops the turn as no one.
+        let by = Answerer::of(host, authority)
+            .ok()
+            .map(|answerer| answerer.stop_cause(host));
         interrupt_ahead(host, agent, accepted.run.id, *behind, target, by).map_err(|error| {
             let why = match error {
                 Rejection::Refused(error) => format!("Nothing was stopped: {error}"),
@@ -2069,14 +2070,15 @@ fn reopen_parked_pane(
 }
 
 /// Stops what the agent is doing so the prompt queued behind it goes next:
-/// the run ahead, or a turn no run started. `by` sent the prompt.
+/// the run ahead, or a turn no run started. `by` sent the prompt, where
+/// cagents knows who did.
 fn interrupt_ahead(
     host: &SharedHost,
     agent: AgentId,
     follow_up: RunId,
     behind: Option<RunId>,
     target: FollowUpInterrupt,
-    by: chat::StopCause,
+    by: Option<chat::StopCause>,
 ) -> Result<(), Rejection> {
     let gate = agent_gate(host, agent);
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());
@@ -2135,7 +2137,7 @@ fn interrupt_ahead(
             };
             let chat = record.session.as_ref().map(HostedSession::id);
             let interrupted = super::unfinished::stopping(host, chat, &handle, || {
-                handle.interrupt_run(run, Some(by.clone()))
+                handle.interrupt_run(run, by.clone())
             });
             match interrupted {
                 Err(Rejection::Refused(error) | Rejection::Unacknowledged(error))
@@ -4213,7 +4215,14 @@ impl Answerer {
     /// Who the turn the caller stops says stopped it: the person, or the
     /// session that asked, by the name its tab has.
     fn stop_cause(&self, host: &SharedHost) -> chat::StopCause {
-        stop_cause(host, &self.origin, self.person, self.linked, self.session)
+        stop_cause(
+            &self.origin,
+            self.person,
+            self.linked,
+            self.session,
+            |session| mailbox::session_name(host, session),
+            |lineage| super::device_trust::computer_of(host, lineage),
+        )
     }
 
     /// `said`, with what a session whose approvals are limited can do instead.
@@ -4229,23 +4238,24 @@ impl Answerer {
 
 /// Who a stop that `origin` asks for is by. `person` is the person, from
 /// outside cagents or in a shell they opened; otherwise it is the agent in
-/// `session`, or the `linked` computer's agent of the lineage `origin` names.
+/// `session`, by the name `session_name` reads, or the `linked` computer's
+/// agent of the lineage `origin` names, on the computer `computer` names.
 fn stop_cause(
-    host: &SharedHost,
     origin: &Origin,
     person: bool,
     linked: bool,
     session: Option<TerminalId>,
+    session_name: impl FnOnce(TerminalId) -> Option<String>,
+    computer: impl FnOnce(Lineage) -> String,
 ) -> chat::StopCause {
     if person {
         return chat::StopCause::Person;
     }
     let name = match (origin, session) {
-        (Origin::Child { parent }, None) if linked => Some(format!(
-            "An agent on {}",
-            super::device_trust::computer_of(host, *parent)
-        )),
-        (_, Some(session)) => mailbox::session_name(host, session),
+        (Origin::Child { parent }, None) if linked => {
+            Some(format!("An agent on {}", computer(*parent)))
+        }
+        (_, Some(session)) => session_name(session),
         (Origin::Child { .. }, None) => None,
         // A saved command the person ran in the browser.
         (Origin::User | Origin::Browser, None) => return chat::StopCause::Person,

@@ -1630,12 +1630,9 @@ impl LocalHandle {
     pub(super) fn interrupt_turn(
         &self,
         generation: u64,
-        by: crate::chat::StopCause,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
-        self.ownership_command(ActorCommand::InterruptTurn {
-            generation,
-            by: Some(by),
-        })
+        self.ownership_command(ActorCommand::InterruptTurn { generation, by })
     }
 
     pub(super) fn stop_task(&self, item: String) -> Result<(), Rejection> {

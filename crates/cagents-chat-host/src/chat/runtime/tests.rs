@@ -3580,6 +3580,9 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     struct Stops {
         kept: Kept,
         stops: usize,
+        /// The provider ends a stopped turn without saying so.
+        quiet: bool,
+        refreshes: usize,
     }
     fn working() -> Vec<Event> {
         vec![
@@ -3601,6 +3604,13 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
         }
         fn command(&mut self, command: Command) -> Result<Step, String> {
             let events = match command {
+                Command::Interrupt if self.quiet => {
+                    self.stops += 1;
+                    vec![Event::Status {
+                        busy: false,
+                        detail: "Ready".into(),
+                    }]
+                }
                 Command::Interrupt => {
                     self.stops += 1;
                     vec![
@@ -3613,11 +3623,20 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
                 }
                 // The first marker drawn again, as a reread does, and a stop
                 // made in the provider's own window.
+                // A stop made in the provider's own window, of the turn
+                // after the one stopped quietly.
+                Command::Refresh if self.quiet && self.refreshes == 1 => {
+                    self.refreshes += 1;
+                    vec![Event::Item(stopped_notice("theirs".into()))]
+                }
                 Command::Refresh if self.stops == 2 => vec![
                     Event::Item(stopped_notice("stop-1".into())),
                     Event::Item(stopped_notice("theirs".into())),
                 ],
-                Command::Refresh => working(),
+                Command::Refresh => {
+                    self.refreshes += 1;
+                    working()
+                }
                 other => panic!("{other:?}"),
             };
             Ok(Step {
@@ -3654,6 +3673,8 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     let mut adapter = Box::new(Stops {
         kept: kept.clone(),
         stops: 0,
+        quiet: false,
+        refreshes: 0,
     });
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec_here, &mut initial).unwrap();
@@ -3694,19 +3715,48 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
 
     // A close stops the turn under way as whoever closed the chat.
     let directory = tempfile::tempdir().unwrap();
+    let spec_closed = spec(&directory);
+    let kept = Kept::default();
+    let mut adapter = Box::new(Stops {
+        kept: kept.clone(),
+        stops: 0,
+        quiet: false,
+        refreshes: 0,
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec_closed, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec_closed, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.decide_close_cause(lead.clone());
+    handle.close().unwrap();
+    assert_eq!(*kept.lock().unwrap(), [("stop-1".into(), lead.clone())]);
+
+    // A stop whose turn ended without a marker names no one in a later
+    // turn's.
+    let directory = tempfile::tempdir().unwrap();
     let spec = spec(&directory);
     let kept = Kept::default();
     let mut adapter = Box::new(Stops {
         kept: kept.clone(),
         stops: 0,
+        quiet: true,
+        refreshes: 0,
     });
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
     until(&handle, |snapshot| snapshot.busy);
-    handle.decide_close_cause(lead.clone());
+    handle
+        .interrupt_owned(None, false, true, Some(lead.clone()))
+        .unwrap();
+    until(&handle, |snapshot| !snapshot.busy);
+    handle.command(Command::Refresh).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.command(Command::Refresh).unwrap();
+    let snapshot = until(&handle, |snapshot| says(snapshot, "theirs").is_some());
+    assert_eq!(says(&snapshot, "theirs"), Some(None));
+    assert!(kept.lock().unwrap().is_empty());
     handle.close().unwrap();
-    assert_eq!(*kept.lock().unwrap(), [("stop-1".into(), lead)]);
 }
 
 /// A provider can say how a turn ended after the conversation came to rest.

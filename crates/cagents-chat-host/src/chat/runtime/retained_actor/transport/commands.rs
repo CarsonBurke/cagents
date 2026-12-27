@@ -1372,12 +1372,9 @@ impl RemoteActor {
     pub fn interrupt_turn(
         &self,
         generation: u64,
-        by: crate::chat::StopCause,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
-        self.request_stop(InputPayload::InterruptTurn {
-            generation,
-            by: Some(by),
-        })
+        self.request_stop(InputPayload::InterruptTurn { generation, by })
     }
 
     /// Stops one task left running, for a helper that
@@ -1889,8 +1886,8 @@ impl RemoteActor {
     }
     /// A helper from before sparing ignores the decision and stops it all.
     /// The cause goes last, after the scope a macOS helper reads second, so
-    /// a helper from before close causes passes over it and its marker says
-    /// no one stopped the turn.
+    /// a helper from before close causes passes over it, and draws the marker
+    /// it always drew.
     pub fn close(&self) -> Result<(), String> {
         let spare = self.0.spare_detached.load(Ordering::Acquire);
         let mut args = self.close_args(json!([spare]), !spare);

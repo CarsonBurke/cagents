@@ -83,7 +83,8 @@ const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
 /// The key of the `close` argument that says who closed the chat, so the
 /// helper's actor can attribute the turn the close stops. A helper from a
-/// version without it reads only the arguments it knows and ignores this one.
+/// version without it reads only the arguments it knows, and still draws
+/// the marker that says the person stopped the turn.
 pub(super) const CLOSE_CAUSE: &str = "stopped_by";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a helper that hung up has to turn out dead. One killed closes its
@@ -166,6 +167,15 @@ pub(super) fn payload_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// A stop's cause, where it is one this version knows: a later daemon's
+/// still stops the turn, as no one's.
+fn known_stop_cause<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<chat::StopCause>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .and_then(|cause| serde_json::from_value(cause).ok()))
+}
+
 #[derive(Serialize, Deserialize)]
 enum InputPayload {
     /// `steer` asks the courier's prompt into the running turn instead; a
@@ -198,13 +208,18 @@ enum InputPayload {
     },
     /// `by_owner` says someone asked for it; a helper that predates it stops
     /// the turn and leaves the queue as it did. `by` says who; a helper that
-    /// predates it passes over it, and its marker says no one stopped the turn.
+    /// predates it passes over it and draws the marker it always drew, which
+    /// says the person stopped the turn. One a later version names is no one.
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_owner: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "known_stop_cause"
+        )]
         by: Option<chat::StopCause>,
     },
     /// Stops the parent turn with this [`CloseObservation::turn_generation`],
@@ -212,7 +227,11 @@ enum InputPayload {
     /// [`Resident::stops_one_turn`] is sent it.
     InterruptTurn {
         generation: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "known_stop_cause"
+        )]
         by: Option<chat::StopCause>,
     },
     /// Stops one task left running. Only a helper that publishes

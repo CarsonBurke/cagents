@@ -3452,14 +3452,8 @@ impl StopCause {
     /// The cause of a stop that `name`, an agent session, asked for. One
     /// with no name yet is another agent.
     pub fn agent(name: &str) -> Self {
-        let name = name.trim();
         Self::Agent {
-            name: if name.is_empty() {
-                "Another agent"
-            } else {
-                name
-            }
-            .into(),
+            name: agent_name(name).into(),
         }
     }
 
@@ -3467,9 +3461,22 @@ impl StopCause {
     fn notice(&self) -> (String, String) {
         match self {
             Self::Person => (String::new(), STOPPED_NOTICE.into()),
-            Self::Agent { name } => (name.clone(), format!("{name} {STOPPED_BY_AGENT}")),
+            // One that came without a name, as over the wire, is another
+            // agent's still.
+            Self::Agent { name } => {
+                let name = agent_name(name);
+                (name.into(), format!("{name} {STOPPED_BY_AGENT}"))
+            }
             Self::Cagents => (String::new(), STOPPED_BY_CAGENTS_NOTICE.into()),
         }
+    }
+}
+
+/// The name a stop gives the agent `name`.
+fn agent_name(name: &str) -> &str {
+    match name.trim() {
+        "" => "Another agent",
+        name => name,
     }
 }
 
@@ -3626,10 +3633,13 @@ pub fn stop_cause(content: &ItemContent) -> Option<StopCause> {
     if !is_stopped_notice(content) {
         return None;
     }
+    // An agent's name first: one may be called anything, "You" too.
+    if !from.is_empty() {
+        return Some(StopCause::Agent { name: from.clone() });
+    }
     match summary.as_str() {
         STOPPED_NOTICE => Some(StopCause::Person),
         STOPPED_BY_CAGENTS_NOTICE => Some(StopCause::Cagents),
-        _ if !from.is_empty() => Some(StopCause::Agent { name: from.clone() }),
         _ => None,
     }
 }

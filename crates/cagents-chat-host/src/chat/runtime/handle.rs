@@ -955,7 +955,7 @@ impl Handle {
     pub fn interrupt_interactive_turn(
         &self,
         turn: &InteractiveTurn,
-        by: crate::chat::StopCause,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
         if !self.same_actor(&turn.actor) {
             return Ok(());
@@ -2453,7 +2453,7 @@ mod tests {
         let other = Handle(Owner::Remote(RemoteActor::fixture()));
         assert!(!other.same_actor(&handle));
         other
-            .interrupt_interactive_turn(&turn, crate::chat::StopCause::Person)
+            .interrupt_interactive_turn(&turn, Some(crate::chat::StopCause::Person))
             .unwrap();
     }
 
