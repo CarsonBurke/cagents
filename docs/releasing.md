@@ -715,8 +715,9 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
 4. `mise run release -- offer VERSION` offers it to everybody, whenever you
    decide that. It asks you to type the version (`--yes` skips that) and reads
    what the canaries showed from their workflow on GitHub, which keeps it for a
-   few days. After that, or if they updated from another release than the one
-   everybody is offered now, they run again. `--canaries FILE` takes it from a file.
+   few days. After that, or if they updated from another release than the
+   newest one still offered to everybody, they run again. `--canaries FILE` takes
+   it from a file.
    Then it runs `scripts/publish-release --offer`, which downloads every asset
    again and repeats the checks of publication on them, except the smoke
    install. It refuses if the canaries' result is not about this version and the
@@ -816,7 +817,9 @@ Everybody is offered the stable release before it instead, except those who get
 nightlies, who are still offered this one. Computers that have
 VERSION keep it and are offered the next stable release that is newer. This works
 for the newest stable release only, from 0.2.20 on, so for two, do the newer one
-first. You can offer it again later. A release that does harm is [taken
+first. It is refused if VERSION or the release before it leads builds of an older
+[trust generation](#trust-generations) to one that is not offered to everybody
+now, such as one that was taken back. You can offer it again later. A release that does harm is [taken
 back](#taking-a-release-back) instead, for good.
 
 ### Canaries
@@ -827,10 +830,11 @@ once main has that workflow. It starts them with the tag, so they wait for the
 release instead of it for them, and reads their result, the artifact `canaries`
 with `canaries.json`. By hand, after `publish`, on each of the two:
 
-1. Update an installed copy of the release everybody is offered now to it by
-   naming it:
-   `cagents daemon upgrade --version VERSION`. Nobody is offered it before the
-   canaries passed.
+1. On an installed copy of the newest release that is still offered to
+   everybody, update to it by naming it:
+   `cagents daemon upgrade --version VERSION`. `publish` prints which release to
+   start from; after one was taken back, it can be newer than GitHub's latest.
+   Nobody is offered it before the canaries passed.
 2. Update it from there to a made-up next release, which shows that a computer
    can leave the release again: one whose own updater is broken can't be repaired
    from afar. This way on can be shown for the same commit before it is released
@@ -882,16 +886,21 @@ see [Trust generations](#trust-generations).
 This is for a release that does harm, and it is final. One that only needs more
 time becomes a [nightly](#nightlies) again instead.
 
-1. Make the last good release that leads nobody to the withdrawn one the latest
-   again, so that only those who get nightlies can still be offered it:
+1. Make the last good release that leads nobody to the withdrawn one, or to any
+   other that was taken back, the latest again, so that only those who get
+   nightlies can still be offered it:
    `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
 
-   Usually that is the one before it. But if builds of an older
-   [trust generation](#trust-generations) are led to the withdrawn release, the
-   good ones since then lead there too: then go back to the last good release of
-   an older generation. Newer builds are then offered nothing.
+   Usually that is the one before it. But if it leads builds of an older
+   [trust generation](#trust-generations) to a release that was taken back, now
+   or earlier, so do the good ones since that release: then go back to the last
+   good release of an older generation. Newer builds are then offered nothing.
+   The `version` in each `release-metadata*.json` of a release says where it leads:
+   `gh release download vPREVIOUS -R CarsonBurke/cagents -p 'release-metadata*.json' -D DIR`
 2. Those who get nightlies can still be offered it, so stop that too:
    `mise run release -- withhold VERSION`
+   If they are offered a newer nightly that leads builds of an older trust
+   generation to it, this says so: then withhold that one too.
 3. Then make the withdrawn one a prerelease, or later releases could still lead
    builds of an older trust generation to it:
    `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`

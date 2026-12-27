@@ -1035,6 +1035,20 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.offer("0.2.20", digest), "v0.2.20 was offered to everybody before and taken back")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
 
+    def test_a_release_made_a_nightly_again_is_offered_again(self):
+        _, digest = self.in_trial()
+        path = self.directory / "github/releases/v0.2.20/release.json"
+        nightly = json.loads(path.read_text())["body"]
+        self.assertOffered("0.2.20", digest)
+        # As scripts/release nightly leaves it, unlike one that is taken back: without what says it was offered.
+        self.take_back("0.2.20", latest="0.2.4")
+        release = json.loads(path.read_text())
+        self.assertIn("<!-- offered to everybody -->", release["body"].splitlines())
+        release["body"] = "\n".join(line for line in release["body"].split("\n") if line != "<!-- offered to everybody -->")
+        self.assertEqual(release["body"].strip(), nightly.strip())
+        path.write_text(json.dumps(release))
+        self.assertOffered("0.2.20", digest)
+
     def test_the_tagged_source_checks_the_file_lists_it_made(self):
         self.publish_draft_predecessors()
         self.release("0.2.20", ["old", "new"])

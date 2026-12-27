@@ -129,22 +129,27 @@ case "$1 $2" in
     "pr create") echo "https://github.com/fixture/repository/pull/77" ;;
     "pr list") cat "$FIXTURE/open-pr" 2>/dev/null ;;
     "release view")
+        # One that github_releases lists is as PATCH or an offer left it there.
+        listed=$(jq -c --arg tag "$3" '.[] | select(.tag_name == $tag)
+            | {isDraft: .draft, isPrerelease: .prerelease, body}' "$FIXTURE/releases.json" 2>/dev/null)
+        body=$(cat "$FIXTURE/release-body" 2>/dev/null)
         if [[ " $* " == *" tagName "* && -e $FIXTURE/releases.json ]]; then
             jq -r '.[] | select(.latest).tag_name' "$FIXTURE/releases.json"
         elif [[ " $* " == *" tagName "* ]]; then cat "$FIXTURE/published" 2>/dev/null || echo v0.2.3
         elif [[ -e $FIXTURE/view-fails ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1
-        elif [[ ! -e $FIXTURE/release-state ]]; then echo "release not found" >&2; exit 1
+        elif [[ ! -e $FIXTURE/release-state && -z $listed ]]; then echo "release not found" >&2; exit 1
         else
-            case $(<"$FIXTURE/release-state") in
+            case $(cat "$FIXTURE/release-state" 2>/dev/null) in
                 draft) json='{"isDraft": true, "isPrerelease": true}' ;;
                 prerelease) json='{"isDraft": false, "isPrerelease": true}' ;;
                 published) json='{"isDraft": false, "isPrerelease": false}' ;;
             esac
+            [[ -z $listed ]] || { json=$listed; body=$(jq -r .body <<< "$listed"); }
             # The files with GitHub's digests: the draft's, or a local cut's.
             files=$FIXTURE/drafts/$3
             [[ -d $files ]] || files=$FIXTURE/bundles/${3#v}
             assets=$(cd "$files" 2>/dev/null && sha256sum -- * | jq -R 'split("  ") | {name: .[1], digest: "sha256:\(.[0])"}' | jq -s .)
-            jq -r "${@: -1}" <<< "$(jq --argjson assets "${assets:-[]}" --arg body "$(cat "$FIXTURE/release-body" 2>/dev/null)" \
+            jq -r "${@: -1}" <<< "$(jq --argjson assets "${assets:-[]}" --arg body "$body" \
                 '.assets = $assets | .body = $body' <<< "$json")"
         fi ;;
     "run list")
@@ -195,6 +200,7 @@ case "$1 $2" in
         [[ -e $FIXTURE/canaries-$3.json ]] || { echo "no artifact matches any of the names or patterns provided" >&2; exit 1; }
         mkdir -p "${@: -1}" && cp "$FIXTURE/canaries-$3.json" "${@: -1}/canaries.json" ;;
     "release download")
+        [[ ! -e $FIXTURE/downloads-fail ]] || { echo 'HTTP 502: Bad Gateway' >&2; exit 1; }
         version=${3#v} patterns=()
         while (($#)); do [[ $1 == -D ]] && directory=$2; [[ $1 == -p ]] && patterns+=("$2"); shift; done
         cd "$directory"
@@ -337,6 +343,10 @@ status=$(cat "$FIXTURE/publish-status" 2>/dev/null || echo 0)
 if [[ " $* " == *" --offer "* ]]; then
     echo published > "$FIXTURE/release-state"
     echo "v$2" > "$FIXTURE/published"
+    if [[ -e $FIXTURE/releases.json ]]; then
+        jq --arg tag "v$2" 'map(.latest = (.tag_name == $tag) | if .latest then .prerelease = false else . end)' \
+            "$FIXTURE/releases.json" > "$FIXTURE/releases.json.next" && mv "$FIXTURE/releases.json.next" "$FIXTURE/releases.json"
+    fi
 else
     echo prerelease > "$FIXTURE/release-state"
 fi
@@ -1499,7 +1509,7 @@ exec /usr/bin/git "$@"
         passed = self.canaries(digest)
         self.assertIn("not offered", self.release("offer", "0.2.4", "--canaries", passed, stdin="0.2.3\n").stderr)
         (self.root / "published").write_text("v0.2.10\n")
-        self.assertIn("everybody is offered v0.2.10 already, which is newer than v0.2.4",
+        self.assertIn("everybody was offered v0.2.10 already, which is newer than v0.2.4",
                       self.release("offer", "0.2.4", "--canaries", passed, "--yes").stderr)
         (self.root / "published").unlink()
         (self.root / "release-body").write_text("Notes\n<!-- offered to everybody -->\n")
@@ -1681,8 +1691,14 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
         self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()),
                          {"version": "0.2.3", "withheld": "0.2.6"})
-        # A newer one is none of its business.
+        # A newer one is none of its business, unless it leads an older generation here.
         self.name_nightly("0.2.5")
+        self.leads("0.2.5", generation_1="0.2.4", generation_2="0.2.5")
+        still = self.release("withhold", "0.2.4")
+        self.assertEqual(still.returncode, 1)
+        self.assertIn("v0.2.5, which those who get nightlies are offered, still leads builds of an older trust generation to "
+                      "v0.2.4. To stop that too: scripts/release withhold 0.2.5", still.stderr)
+        self.leads("0.2.5", generation_1="0.2.3", generation_2="0.2.5")
         self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
         self.assertEqual(self.named_nightly(), "0.2.5")
 
@@ -1701,6 +1717,14 @@ exec /usr/bin/git "$@"
         self.assertEqual(self.release("nightly", "0.2.30").returncode, 0)
         self.assertEqual(self.named_nightly(), "0.2.3")
         self.assertEqual(self.release("withhold", "0.2.30").returncode, 0)
+        # Not while it leads an older generation to one that was taken back.
+        self.github_releases(("0.2.30", "nightly"), ("0.2.28", "taken back"), ("0.2.29", "offered"), latest="0.2.29")
+        self.leads("0.2.30", generation_1="0.2.28", generation_2="0.2.30")
+        refused = self.release("nightly", "0.2.30").stderr
+        self.assertIn("v0.2.30 would offer v0.2.28, which is not offered to everybody now", refused)
+        self.assertIn("so it stays withheld", refused)
+        self.assertEqual(self.named_nightly(), "0.2.3")
+        self.leads("0.2.30", generation_1="0.2.29", generation_2="0.2.30")
         result = self.release("nightly", "0.2.30")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()), {"version": "0.2.30"})
@@ -1730,6 +1754,15 @@ exec /usr/bin/git "$@"
         self.assertIn("everybody is offered v0.2.4", self.release("withhold", "0.2.4").stderr)
         self.assertEqual(self.named_nightly(), "0.2.4")
 
+    def leads(self, version, **generations):
+        """The metadata of VERSION on GitHub: the release that each generation's names."""
+        draft = self.root / f"drafts/v{version}"
+        draft.mkdir(parents=True, exist_ok=True)
+        for generation, named in generations.items():
+            number = generation.removeprefix("generation_")
+            name = "release-metadata.json" if number == "1" else f"release-metadata-{number}.json"
+            (draft / name).write_text(json.dumps({"version": named}) + "\n")
+
     def github_release(self, version):
         releases = json.loads((self.root / "releases.json").read_text())
         return next(release for release in releases if release["tag_name"] == f"v{version}")
@@ -1741,7 +1774,11 @@ exec /usr/bin/git "$@"
         self.assertIn("the latest release is v0.2.26, not v0.2.30", self.release("nightly", "0.2.30", "--yes").stderr)
         self.github_releases(("0.2.31", "nightly"), ("0.2.30", "offered"), ("0.2.28", "taken back"), ("0.2.29", "offered"),
                              latest="0.2.30")
-        self.assertIn("nothing changed", self.release("nightly", "0.2.30", stdin="0.2.29\n").stderr)
+        self.leads("0.2.29", generation_1="0.2.29", generation_2="0.2.29")
+        self.leads("0.2.30", generation_1="0.2.29", generation_2="0.2.30")
+        refused = self.release("nightly", "0.2.30", stdin="0.2.29\n")
+        self.assertIn("Everybody is offered v0.2.29 again instead of v0.2.30. Computers that have v0.2.30 keep it.", refused.stdout)
+        self.assertIn("nothing changed", refused.stderr)
         for version, reason in {"0.2.29": "only the newest", "0.2.28": "was taken back", "0.2.27": "is not published",
                                 "0.2.19": "it could never be offered again"}.items():
             self.assertIn(reason, self.release("nightly", version, "--yes").stderr)
@@ -1753,7 +1790,7 @@ exec /usr/bin/git "$@"
         self.assertFalse(any(line.startswith("workflow run pages.yml") for line in self.log("gh.log")))
         result = self.release("nightly", "0.2.30", stdin="0.2.30\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Everybody is offered v0.2.29 again instead of v0.2.30", result.stdout)
+        self.assertIn("Everybody is offered v0.2.29 already. Computers that have v0.2.30 keep it.", result.stdout)
         self.assertTrue(self.github_release("0.2.29")["latest"])
         self.assertEqual(self.named_nightly(), "0.2.30")
         nightly = self.github_release("0.2.30")
@@ -1763,6 +1800,95 @@ exec /usr/bin/git "$@"
         # Again, it only builds the site again; and the one left has none before it.
         self.assertIn("is a nightly already", self.release("nightly", "0.2.30").stdout)
         self.assertIn("no release before v0.2.29", self.release("nightly", "0.2.29", "--yes").stderr)
+
+    def nightly_refusal(self, **generations):
+        """Why v0.2.23 can't become a nightly while v0.2.21 leads GENERATIONS there."""
+        self.leads("0.2.21", **generations)
+        refused = self.release("nightly", "0.2.23", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        return refused.stderr
+
+    def test_a_nightly_leaves_no_generation_led_to_a_release_that_is_not_offered(self):
+        self.git("push", "-q", "origin", "main")
+        # v0.2.20 began generation 3 and was taken back, and v0.2.23 is the repair.
+        self.github_releases(("0.2.4", "offered"), ("0.2.20", "taken back"), ("0.2.21", "offered"), ("0.2.22", "nightly"),
+                             ("0.2.23", "offered"), latest="0.2.23")
+        self.leads("0.2.23", generation_2="0.2.23", generation_3="0.2.23")
+        self.name_nightly("0.2.22")
+        before = (self.root / "releases.json").read_text()
+        for named, reason in (("0.2.20", "v0.2.21 would offer v0.2.20, which is not offered to everybody now, to builds of an "
+                                         "older trust generation (release-metadata-2.json)"),
+                              ("0.2.22", "v0.2.21 would offer v0.2.22,"),
+                              ("", "cannot read which release v0.2.21 offers in release-metadata-2.json")):
+            with self.subTest(named=named):
+                self.assertIn(reason, self.nightly_refusal(generation_1="0.2.4", generation_2=named, generation_3="0.2.21"))
+                self.assertEqual((self.root / "releases.json").read_text(), before)
+                self.assertFalse(any(line.startswith("workflow run pages.yml") for line in self.log("gh.log")))
+        self.assertIn("don't make v0.2.21 the latest instead", self.nightly_refusal(generation_2="0.2.20"))
+        # Without its metadata, nothing says where it leads.
+        (self.root / "downloads-fail").touch()
+        self.assertIn("cannot download the metadata of v0.2.21; run the same command again", self.nightly_refusal())
+        (self.root / "downloads-fail").unlink()
+        # Nor can the new nightly lead there itself.
+        self.leads("0.2.23", generation_2="0.2.20")
+        refused = self.nightly_refusal(generation_2="0.2.4")
+        self.assertIn("v0.2.23 would offer v0.2.20,", refused)
+        self.assertIn("so it can't be a nightly, nor be offered again", refused)
+        self.assertEqual((self.root / "releases.json").read_text(), before)
+        self.assertEqual(self.named_nightly(), "0.2.22")
+        # Each names one that is offered.
+        self.leads("0.2.23", generation_2="0.2.23")
+        result = self.release("nightly", "0.2.23", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.github_release("0.2.21")["latest"])
+        self.assertEqual(self.named_nightly(), "0.2.23")
+
+    def test_a_release_made_a_nightly_again_is_offered_again(self):
+        self.set_version("0.2.31")
+        self.commit("chore(release): start 0.2.31 after v0.2.30")
+        self.git("tag", "-a", "v0.2.30", "-m", "v0.2.30", self.fix)
+        self.git("push", "-q", "origin", "main", "v0.2.30")
+        self.github_releases(("0.2.29", "offered"), ("0.2.30", "offered"), latest="0.2.30")
+        self.leads("0.2.29", generation_2="0.2.29")
+        self.leads("0.2.30", generation_2="0.2.30")
+        self.assertEqual(self.release("nightly", "0.2.30", "--yes").returncode, 0)
+        self.assertTrue(self.github_release("0.2.30")["prerelease"])
+        digest = hashlib.sha256((self.root / "drafts/v0.2.30/release-metadata-2.json").read_bytes()).hexdigest()
+        canaries = self.root / "canaries.json"
+        canaries.write_text(json.dumps({"version": "0.2.30", "metadata_sha256": digest, "canaries": [
+            {"platform": platform, "from_version": "0.2.29", "to_this": "passed", "from_this": "passed"}
+            for platform in (TARGET, "aarch64-apple-darwin")]}))
+        result = self.release("offer", "0.2.30", "--canaries", str(canaries), "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.publications(), [f"publish-release --version 0.2.30 --offer {digest} --canaries {canaries}"])
+        offered = self.github_release("0.2.30")
+        self.assertEqual((offered["prerelease"], offered["latest"]), (False, True))
+
+    def test_a_nightly_older_than_one_still_offered_is_refused_before_its_canaries(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        self.assertEqual(self.release("ship", "--yes").returncode, 0)
+        # Everybody went from v0.2.6, which was taken back, to v0.2.3, though v0.2.5 is still offered.
+        self.github_releases(("0.2.3", "offered"), ("0.2.4", "nightly"), ("0.2.5", "offered"), ("0.2.6", "taken back"), latest="0.2.3")
+        (self.root / "canaries-501.json").unlink()
+        asked = len(self.log("gh.log"))
+        refused = self.release("offer", "0.2.4", "--yes")
+        self.assertIn("everybody was offered v0.2.5 already, which is newer than v0.2.4", refused.stderr)
+        self.assertFalse(any(line.startswith("workflow run") for line in self.log("gh.log")[asked:]))
+
+    def test_the_canary_steps_name_the_newest_release_still_offered(self):
+        self.github_releases(("0.2.1", "offered"), ("0.2.2", "taken back"), ("0.2.3", "offered"), latest="0.2.1")
+        self.prereleased()  # Its steps say 0.2.3.
+
+    def test_canaries_that_do_not_say_whether_they_updated_on_are_not_finished(self):
+        digest = self.prereleased()
+        path = Path(self.canaries(digest))
+        document = json.loads(path.read_text())
+        del document["canaries"][0]["from_this"]
+        path.write_text(json.dumps(document))
+        refused = self.release("offer", "0.2.4", "--canaries", str(path), "--yes")
+        self.assertIn("does not say that both canaries updated from 0.2.3 to v0.2.4", refused.stderr)
+        self.assertEqual(sum("--offer" in line for line in self.log("calls.log")), 0)
 
     def test_offer_needs_no_bump_once_main_has_moved_on(self):
         self.bundle(self.fix)
@@ -1777,7 +1903,6 @@ exec /usr/bin/git "$@"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("needs no version bump", result.stdout)
         self.assertFalse(any(line.startswith("pr ") for line in self.log("gh.log")))
-
 
     def test_cut_with_a_mac_carries_the_macos_release_built_from_the_commit(self):
         # A commit from before the macOS packaging cannot build it.
