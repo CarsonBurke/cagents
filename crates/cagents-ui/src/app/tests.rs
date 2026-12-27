@@ -22702,7 +22702,7 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     );
     assert_eq!(app.durable.cards[1].id, review);
 
-    // A shortcut typed while hovering chooses nothing; typing does.
+    // A modifier held while hovering chooses nothing; typing does.
     viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[2]));
     type_key(
         &mut app,
@@ -22736,6 +22736,58 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     assert_eq!(app.placement_anchor(), Some(ids[1]));
     drop(app.update(Message::FocusCard(ids[3])));
     assert_eq!(app.placement_anchor(), Some(ids[3]));
+}
+
+/// A shortcut is pressed at the pane that has the focus, so the pane it
+/// opens goes beside that one, whether a click or only the pointer resting
+/// there focused it. So does one opened from the palette a shortcut opened.
+#[test]
+fn a_pane_opened_by_a_shortcut_goes_beside_the_hovered_pane() {
+    let new_chat = |app: &mut Cagents| {
+        app.settings.keyboard_shortcuts.new_native_thread = vec!["Ctrl+Shift+N".into()];
+        drop(
+            app.update(
+                KeyPress::character("n")
+                    .modified("N")
+                    .code(keyboard::key::Code::KeyN)
+                    .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+                    .message(false),
+            ),
+        );
+        app.workspace.focused().unwrap()
+    };
+    // The keyboard may still be in a field outside the panes.
+    for held_outside in [false, true] {
+        let (mut app, ids) = four_terminals();
+        app.settings.focus_follows_mouse = true;
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[3]));
+        if held_outside {
+            drop(app.update(Message::HoverKeyboardHeldOutside(ids[3])));
+        }
+        assert_eq!(app.placement_anchor(), Some(ids[0]));
+        let chat = new_chat(&mut app);
+        assert!(!ids.contains(&chat));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [ids[0], ids[1], ids[2], ids[3], chat]
+        );
+        assert_eq!(app.durable.cards.last().map(|card| card.id), Some(chat));
+    }
+
+    let (mut app, ids) = four_terminals();
+    app.settings.focus_follows_mouse = true;
+    app.settings.keyboard_shortcuts.command_palette = vec!["Ctrl+Alt+J".into()];
+    viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[2]));
+    drop(
+        app.update(
+            KeyPress::character("j")
+                .code(keyboard::key::Code::KeyJ)
+                .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+                .message(false),
+        ),
+    );
+    assert!(app.palette.is_open());
+    assert_eq!(app.placement_anchor(), Some(ids[2]));
 }
 
 /// Tab into a pane brings it into view and makes it the pane shortcuts act
