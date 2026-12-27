@@ -3132,6 +3132,100 @@ fn a_question_totals_only_a_list_too_long_to_show_whole() {
     );
 }
 
+/// Each of several worktrees says on its own row that a terminal closes with
+/// it, once, in the words of the question about it alone. Those come first,
+/// and the keyboard goes to Cancel.
+#[test]
+fn a_row_says_that_its_terminal_closes_with_it() {
+    use crate::worktree_deletion::SessionKind;
+    let closes = "This closes 1 terminal in this worktree.";
+    for (kind, line) in [
+        (SessionKind::Chat, None),
+        (SessionKind::Terminal, Some(closes)),
+    ] {
+        let (mut app, _directory, _, worktrees) = two_worktrees();
+        let mut asked = clearable(&worktrees);
+        asked[0].title = "Idle".into();
+        asked[1].title = "Running".into();
+        drop(app.ask_candidates_deletion(asked));
+        app.project_ui
+            .answer_deletion_check(worktrees[0].id, pushed());
+        app.project_ui
+            .answer_deletion_check(worktrees[1].id, hosting(kind));
+        let said = super::super::chat_ui::tests::texts(
+            app.candidates_selection_dialog().unwrap(),
+            iced::Size::new(1200.0, 800.0),
+        );
+        let at = |wanted: &str| said.iter().position(|text| text == wanted);
+        let told: Vec<_> = (said.iter())
+            .filter(|text| text.starts_with("This closes"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(told, Vec::from_iter(line), "{said:?}");
+        let focus = app.candidates_dismissal_focus();
+        if line.is_some() {
+            let order = [
+                "These take something with them",
+                "Running",
+                closes,
+                "These lose nothing",
+                "Idle",
+            ]
+            .map(at);
+            assert!(order.iter().all(Option::is_some), "{said:?}");
+            assert!(order.is_sorted(), "{said:?}");
+            assert_eq!(focus, Some(candidates_selection_ui::close_focus_id()));
+        } else {
+            assert_eq!(focus, Some(candidates_selection_ui::focus_id()));
+        }
+    }
+}
+
+/// A terminal this window shows in one of them is known before any review is
+/// in, so the question opens on Cancel. One elsewhere doesn't matter.
+#[test]
+fn deleting_worktrees_together_opens_on_cancel_where_a_terminal_is_open() {
+    for (directory, focus) in [
+        (
+            "/repo/.worktrees/second/src",
+            candidates_selection_ui::close_focus_id(),
+        ),
+        ("/repo", candidates_selection_ui::focus_id()),
+    ] {
+        let (mut app, _directory, _, worktrees) = two_worktrees();
+        let mut card = super::super::tests::terminal_card_state();
+        let CardKind::Terminal(session) = &mut card.kind else {
+            unreachable!()
+        };
+        session.launch.working_directory = directory.into();
+        Arc::make_mut(&mut app.durable).cards.push(card);
+        drop(app.ask_candidates_deletion(clearable(&worktrees)));
+        assert_eq!(app.candidates_dismissal_focus(), Some(focus), "{directory}");
+    }
+}
+
+/// A list too long to show whole says in total what closes, too.
+#[test]
+fn a_long_list_totals_the_terminals_that_close() {
+    use crate::worktree_deletion::SessionKind;
+    let (mut app, _directory, _, _) = two_worktrees();
+    let ids: Vec<_> = (0..=LISTED_WHOLE).map(|_| WorktreeId::new()).collect();
+    for id in &ids {
+        app.project_ui
+            .answer_deletion_check(*id, hosting(SessionKind::Terminal));
+    }
+    let listed: Vec<_> = ids
+        .iter()
+        .map(|id| (*id, Path::new("/elsewhere")))
+        .collect();
+    let rows = |listed: &[_]| {
+        app.listed_worktree_deletion_rows(listed, listed.len())
+            .len()
+    };
+    assert_eq!(rows(&listed[..LISTED_WHOLE]), 0);
+    assert_eq!(rows(&listed), 1);
+}
+
 /// What blocked a deletion can end while its dialog is open, which then asks
 /// for the review it never had rather than using an earlier one.
 #[test]
@@ -6399,6 +6493,20 @@ fn pushed() -> Answer {
     };
     let mut review = Arc::unwrap_or_clone(review);
     review.unpushed = Some(0);
+    Answer::Reviewed(Arc::new(review))
+}
+
+/// [`pushed`], with one session of `kind` at rest in it.
+pub(in crate::app) fn hosting(kind: crate::worktree_deletion::SessionKind) -> Answer {
+    let Answer::Reviewed(review) = pushed() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    review.sessions = vec![crate::worktree_deletion::Session {
+        id: crate::model::TerminalId::new(),
+        kind,
+        working: false,
+    }];
     Answer::Reviewed(Arc::new(review))
 }
 
