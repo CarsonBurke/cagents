@@ -9,60 +9,35 @@
     <!--site-header-->
 
     <main class="feature-page" id="main">
-      <section class="page-hero hub-hero" aria-labelledby="page-title">
+      <section class="page-hero" aria-labelledby="page-title">
         <div class="page-hero-copy">
           <nav class="breadcrumb" aria-label="Breadcrumb"><ol><li><a href="/">cagents</a></li></ol></nav>
-          <h1 id="page-title">Built for a lot of agents at once</h1>
+          <h1 id="page-title">Leave your RAM to your agents</h1>
           <p class="lede">
-            Keep chats going for days, watch several agents work side by side,
-            and leave them all open overnight. cagents is a native app written
-            in Rust and drawn on your GPU, not a web page in Electron.
+            cagents is a native Rust app, not a web page in Electron. The other
+            apps we tried used three to five times the memory.
           </p>
+          <div class="actions">
+            <!--install-buttons-->
+            <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md#memory-beside-other-apps">How we measured</a>
+          </div>
+        </div>
+        <div class="stage">
+        <!--memory-chart-->
         </div>
       </section>
 
-      <section class="section" aria-labelledby="memory-title">
+      <section class="section" aria-labelledby="speed-title">
         <header class="section-head">
-          <h2 id="memory-title">Less memory for the same work</h2>
-          <p class="section-lede">
-            We opened the same project and ten terminals in each app, and had
-            every terminal print 5,000 lines of build output.
-          </p>
+          <h2 id="speed-title">Quick to use, quiet when idle</h2>
         </header>
-        <table class="bars">
-          <caption>Memory in use, project and ten terminals open</caption>
-          <thead><tr><th scope="col">App</th><th scope="col">Memory</th></tr></thead>
-          <tbody>
-            <tr style="--share: 0.209"><th scope="row">cagents</th><td>222&nbsp;MiB</td></tr>
-            <tr style="--share: 0.691"><th scope="row">T3&nbsp;Code</th><td>735&nbsp;MiB</td></tr>
-            <tr style="--share: 0.798"><th scope="row">Orca</th><td>848&nbsp;MiB</td></tr>
-            <tr style="--share: 1.000"><th scope="row">VS&nbsp;Code</th><td>1,063&nbsp;MiB</td></tr>
-          </tbody>
-        </table>
-        <p class="fine">Median of three runs on a Linux laptop, each app freshly installed with its default settings: cagents 0.2.19, T3&nbsp;Code 0.1.18, Orca 1.4.323 and VS&nbsp;Code 1.151.1. This counts the app itself, not the shells in its terminals or its graphics memory, which was 160&nbsp;MiB for cagents and 103 to 177 for the others; with integrated graphics, that comes out of the same RAM. No agents were running: Claude Code and Codex need memory of their own in any app. <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md#memory-beside-other-apps">See every run and how to repeat it</a></p>
-      </section>
-
-      <section class="section" aria-labelledby="working-title">
-        <header class="section-head">
-          <h2 id="working-title">While your agents work</h2>
-        </header>
-        <ul class="points">
-          <li><h3>Terminals keep up with typing</h3><p>With three other terminals busy beside it, a terminal showed 95 of every 100 keys we typed within 40&nbsp;ms.</p></li>
-          <li><h3>Long chats and big diffs</h3><p>cagents lays out only the part near what's on screen, so a long one takes little more work to draw than a short one.</p></li>
-          <li><h3>Fast terminal search</h3><p>Searching 7,000 lines of a terminal's history takes about 4&nbsp;ms, before the results are drawn.</p></li>
+        <ul class="facts figures">
+          <li><!--fact-icon:keyboard--><strong>40&nbsp;ms</strong><p>for 95% of keys to show, beside three busy terminals</p></li>
+          <li><!--fact-icon:search--><strong>4&nbsp;ms</strong><p>to search 7,000 lines of terminal history</p></li>
+          <li><!--fact-icon:chat--><strong>4&nbsp;MiB</strong><p>for each waiting Claude chat, on top of Claude Code</p></li>
+          <li><!--fact-icon:processor--><strong>&lt;0.1%</strong><p>of a CPU core for the processes behind 45 waiting chats</p></li>
         </ul>
-      </section>
-
-      <section class="section" aria-labelledby="open-title">
-        <header class="section-head">
-          <h2 id="open-title">When you leave them open</h2>
-        </header>
-        <ul class="points">
-          <li><h3>Waiting agents cost little</h3><p>cagents runs a small process for each open Claude chat, which takes about 4&nbsp;MiB while a short chat waits. 45 of them used less than 0.1% of one CPU core between them. Claude Code and the rest of cagents come on top.</p></li>
-          <li><h3>Terminal history stays small</h3><p>Twenty terminals, each with 16,000 lines of output, settled at 128&nbsp;MiB in the background service that runs them.</p></li>
-          <li><h3>You can close the window</h3><p>Agents and terminals run in the background service, so they keep going and are there when you open cagents again.</p></li>
-        </ul>
-        <p class="fine">We measured typing and search on a Ryzen&nbsp;9 desktop with a release build, idle CPU and terminal history on a Ryzen&nbsp;7 laptop with development builds, and the memory of a waiting chat on that laptop with cagents 0.2.19. Your results will differ. <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md">See how to run the measurements</a></p>
+        <p class="fine">Measured on Linux. <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md">See the methods and builds</a></p>
       </section>
 
       <!--site-closing-->

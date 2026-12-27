@@ -1138,7 +1138,7 @@ T3 Code's and Orca's first runs were discarded and repeated: the driver typed
 before a terminal was ready, so fewer than ten ran the work. The script now
 waits for each terminal and fails a run that doesn't end with ten.
 
-The website's performance page quotes the memory with ten terminals.
+The website's memory chart is drawn from that file, with ten terminals open.
 
 What to know before comparing:
 
