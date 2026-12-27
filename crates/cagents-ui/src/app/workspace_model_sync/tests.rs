@@ -6252,7 +6252,8 @@ fn answering_a_run_leaves_it_and_typing_claims_it() {
     assert_eq!(app.chat_composer_text(pane.id).as_deref(), Some(draft));
 }
 
-/// Closing the tab of a run that waits is not ending its chat: the row stays.
+/// Closing the tab of a run that waits is not ending its chat: the row stays,
+/// and opening it again leaves the run with its automation.
 #[test]
 fn closing_a_waiting_runs_tab_keeps_its_row() {
     let (mut app, _, pane, destination) = mounted_automation_chat();
@@ -6282,6 +6283,12 @@ fn closing_a_waiting_runs_tab_keeps_its_row() {
         edit,
         ModelEdit::ChangeView { change, .. } if change.pane_id() == pane.id
     )));
+
+    // Going back to it is another look, not taking it over.
+    drop(app.update(Message::FocusCard(pane.id)));
+    assert!(app.workspace.shown().any(|shown| shown == pane.id));
+    keep_run(&mut app, pane.id);
+    assert!(!app.shared_views.automation_interaction.protects(pane.id));
 }
 
 #[test]
