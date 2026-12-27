@@ -128,12 +128,14 @@ mod tests {
         assert!(!trim.run_if_due());
     }
 
-    /// glibc starts at 128 KiB and would raise its limit past a freed 4 MiB
-    /// block, so a second one would come from the arena and stay there.
+    /// glibc starts at 128 KiB and would raise its limit past a freed 24 MiB
+    /// block, so a second one would come from the arena and stay there. The
+    /// size is more than an arena has free after other tests, and less than
+    /// the 32 MiB from which glibc always maps a block.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_large_block_keeps_its_own_mapping_after_another_was_freed() {
-        const SIZE: usize = 4 * 1024 * 1024;
+        const SIZE: usize = 24 * 1024 * 1024;
         return_large_blocks();
         for _ in 0..2 {
             // SAFETY: the block is only measured, then freed once.
