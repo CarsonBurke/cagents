@@ -182,8 +182,8 @@ use super::confirmed::built_in;
 use super::mode_switch::{NO_MODE, UNKNOWN_PROFILE};
 use super::{
     Codex, Event, Pending, SANDBOXES, Step, WORKSPACE_WRITE, beyond_limits, beyond_sandbox, chat,
-    permission_mode, permission_settings, rollout, sandbox_limit, session_notice, string,
-    thread_name,
+    on_failure, permission_mode, permission_settings, rollout, sandbox_limit, session_notice,
+    string, thread_name,
 };
 use crate::agent::Provider;
 use crate::chat::protocol::RecordedMode;
@@ -515,6 +515,15 @@ impl ResumeSettings {
         let approval = json!(self.approval.as_str().unwrap_or("on-request"));
         let (_, sandbox) = SANDBOXES[level(&self.sandbox)];
         permission_mode(&approval, &json!({"type":sandbox}))
+    }
+
+    /// Asks as [`on_failure`] tells where these have that policy, and gives the
+    /// mode they made with it.
+    pub(super) fn leave_on_failure(&mut self) -> Option<String> {
+        let mode = self.mode();
+        on_failure::leave(&mut self.approval)
+            .then_some(mode)
+            .flatten()
     }
 
     /// The settings of thread `id` that Codex recorded last, over all of its
@@ -4240,6 +4249,70 @@ mod tests {
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0]["params"]["threadId"], CHILD);
         }
+    }
+
+    /// What a Codex without the policy `on-failure` answers where a thread is
+    /// asked for with it.
+    const NO_ON_FAILURE: &str = "Invalid request: unknown variant `on-failure`, expected one of `untrusted`, `on-request`, `granular`, `never`";
+
+    #[test]
+    fn a_chat_saved_with_on_failure_is_resumed_with_on_request_where_codex_refuses_that() {
+        let mut chat = Chat::of(&[]);
+        chat.codex
+            .await_permission_mode("on-failure/workspace-write");
+        let first = chat.resumes(&no_profile());
+        let asked =
+            |approval: &str| json!([approval, "workspace-write", workspace(&[], false, true)]);
+        assert_eq!(named(&first), asked("on-failure"));
+
+        let refused = chat.refuse("thread/resume", -32600, NO_ON_FAILURE);
+        assert!(refused.events.is_empty());
+        assert_eq!(chat.sent("thread/resume").len(), 2);
+        let second = chat.last("thread/resume")["params"].clone();
+        assert_eq!(named(&second), asked("on-request"));
+        let opened = chat.opened("idle", told("on-request", json!({"type":"workspaceWrite"})));
+        assert!(says(&opened, "“Workspace write, ask on failure”"));
+        assert!(says(&opened, "“Workspace write” instead"));
+        assert!(!says(&opened, CHOOSE) && !says(&opened, DIFFERS));
+        assert_eq!(chat.shown.as_deref(), Some("workspaceWrite"));
+        chat.takes_input();
+    }
+
+    #[test]
+    fn a_chat_never_used_starts_with_on_request_where_codex_refuses_on_failure() {
+        let mut chat = Chat::of(&[]);
+        chat.codex.await_permission_mode("on-failure/read-only");
+        chat.resumes(&no_profile());
+        chat.refuse("thread/resume", -32600, NO_ON_FAILURE);
+        chat.has_nothing_saved();
+        assert_eq!(chat.shown.as_deref(), Some("readOnly"));
+
+        // The same where Codex refuses it only as the first message starts one.
+        let mut chat = Chat::of(&[]);
+        chat.codex.await_permission_mode("on-failure/read-only");
+        chat.resumes(&no_profile());
+        chat.has_nothing_saved();
+        assert_eq!(chat.shown.as_deref(), Some("on-failure/read-only"));
+        chat.starts_anew(&no_profile());
+        let refused = chat.refuse("thread/start", -32600, NO_ON_FAILURE);
+        assert!(refused.prompt_acknowledgement.is_none());
+        let start = chat.last("thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "on-request");
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        let mut settings = read_only();
+        settings["thread"] =
+            json!({"id":CHILD,"status":{"type":"idle"},"canAcceptDirectInput":true});
+        let step = chat.reply("thread/start", settings);
+        let opened = chat.set_up(step);
+        assert!(says(&opened, "“Read only, ask on failure”"));
+        // The message that waited goes out, and nothing asks for `on-failure`.
+        for update in chat.updates() {
+            assert_eq!(update["approvalPolicy"], "on-request");
+        }
+        chat.reply("thread/settings/update", json!({}));
+        let turns = chat.sent("turn/start");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["params"]["threadId"], CHILD);
     }
 
     #[test]

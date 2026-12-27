@@ -273,6 +273,13 @@ impl Codex {
                     self.attach(renamed.clone(), &mut step)?;
                     return Ok(step);
                 }
+                if let Pending::Attach { renamed, .. } = &pending
+                    && on_failure::is_refused(error)
+                    && self.leave_on_failure()
+                {
+                    self.attach(renamed.clone(), &mut step)?;
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::History { .. }) {
                     self.finish_history(&mut step)?;
                 }
