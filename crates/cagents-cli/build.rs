@@ -36,16 +36,16 @@
 // the checkout when Cargo shares path-package artifacts across worktrees.
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
+use cagents_build_meta::checkout_metadata::stamp_checkout_metadata;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
     println!("cargo:rerun-if-env-changed=CAGENTS_BUILD_METADATA_SUPPLIED");
     if std::env::var_os("CAGENTS_BUILD_METADATA_SUPPLIED").is_some_and(|value| value == "1") {
         return;
     }
-    let checkout = PathBuf::from(
+    let checkout = std::path::PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
     );
     stamp_checkout_metadata(&checkout.join("../.."));
 }
-
-include!("../../build/checkout_metadata.rs");

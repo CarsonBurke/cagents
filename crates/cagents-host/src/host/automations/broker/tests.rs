@@ -3079,7 +3079,8 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
         "a no-run event cannot invent AgentRun attention"
     );
 }
-include!("history_tests.rs");
+#[path = "history_tests.rs"]
+mod history_tests;
 
 /// One an earlier version kept out of the window has to be there to be
 /// answered.
