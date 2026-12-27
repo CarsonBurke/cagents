@@ -283,12 +283,15 @@ that draws nothing stays silent. The shell reports frames through
 Beneath the frame lines, `ui-trace   Present STAGE n=N ...` gives the same
 quantiles for presenting each frame: `total` wall time, the UI thread's `cpu`
 time over it, and its stages, `acquire` (waiting for a surface image),
-`prepare` (uploading layer data), `render` (recording the render pass, which
+`gather` (merging layers, on a full draw), `prepare` (uploading layer data),
+`render` (recording the render pass, which
 wgpu only queues), `trim` (releasing caches and atlas space the frame no
 longer uses, on a full draw), `finish` (wgpu validating and encoding the queued passes
 into a command buffer), `submit` (handing it to the GPU queue) and `swap`
 (handing the image back), and `Present layers` how many layers each frame
-drew something in. Where `cpu` falls short of `total`, the thread was
+drew something in. `cpu drawn` and `prepare drawn` count only the full
+draws, and `cpu again` only the frames that present prepared layers again, as
+when a spinner turns. Where `cpu` falls short of `total`, the thread was
 blocked, as on the GPU or the compositor, or preempted on a loaded host; see
 `vendor/iced-graphics/README.cagents.md`.
 `ui-trace latency key press queued MS` measures from winit delivering a key

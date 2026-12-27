@@ -1,7 +1,7 @@
-use super::gather;
+use super::{COMPARISONS, Comparisons, gather, gather_within};
 use crate::core::{
-    Background, Color, Point, Radians, Rectangle, Shadow, Size,
-    Transformation, Vector, border, gradient, image, renderer, svg,
+    Background, Color, Point, Radians, Rectangle, Shadow, Size, Transformation,
+    Vector, border, gradient, image, renderer, svg,
 };
 use crate::graphics::Viewport;
 use crate::layer::{Layer, Stack};
@@ -9,9 +9,12 @@ use crate::layer::{Layer, Stack};
 use std::cell::Cell;
 
 thread_local! {
-    /// Leaves every layer apart, to compare what gathering them draws.
-    pub static APART: Cell<bool> = const { Cell::new(false) };
+    /// What [`gather`] is limited to instead of [`COMPARISONS`].
+    pub(super) static LIMIT: Cell<Comparisons> = const { Cell::new(COMPARISONS) };
 }
+
+/// Leaves every layer apart, to compare what gathering them draws.
+const APART: Comparisons = Comparisons { frame: 0, layer: 0 };
 
 const WINDOW: Size<u32> = Size::new(96, 96);
 
@@ -153,22 +156,157 @@ fn what_a_clip_cuts_keeps_its_layer() {
         [rectangle(0.0, 0.0, 96.0, 96.0), clip]
     );
 
-    let quads: Vec<_> =
-        stack.iter().map(|layer| layer.quads.pixels(1.0).count()).collect();
+    let quads: Vec<_> = stack
+        .iter()
+        .map(|layer| layer.quads.pixels(1.0).count())
+        .collect();
     assert_eq!(quads, [3, 1, 0, 0]);
 }
 
 #[test]
-fn a_clip_that_rounds_through_its_contents_cuts_them() {
-    // At this scale the clip's left edge is at 10.5 pixels, where rounding it
-    // and covering pixel centers disagree.
-    let mut stack = stack();
+fn a_clip_cuts_nothing_off_a_quad_snapped_to_the_same_pixels() {
+    let everywhere = rectangle(0.0, 0.0, 96.0, 96.0);
+    let snapped = |stack: &mut Stack, bounds| quad(stack, bounds);
+    let antialiased = |stack: &mut Stack, bounds| {
+        stack.current_mut().0.draw_quad(
+            renderer::Quad {
+                bounds,
+                snap: false,
+                ..renderer::Quad::default()
+            },
+            Background::Color(Color::WHITE),
+            Transformation::IDENTITY,
+        );
+    };
+
+    let layers =
+        |scale, clip: Rectangle, draw: &dyn Fn(&mut Stack, Rectangle)| {
+            let mut stack = stack();
+
+            quad(&mut stack, everywhere);
+            clipped(&mut stack, clip, |stack| draw(stack, clip));
+            gathered(&mut stack, scale).len()
+        };
+
+    // These edges are halfway between two pixels at some of the scales.
+    for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+        for edge in 0..8 {
+            let clip = rectangle(edge as f32, 1.0, 10.0, 8.0);
+
+            assert_eq!(layers(scale, clip, &snapped), 1, "{edge} at {scale}");
+        }
+    }
+
+    // The clip's right edge is just short of halfway, where the shader rounds
+    // up but the scissor rounds down.
+    let clip = rectangle(6.0, 0.0, 10.9997, 8.0);
+    assert_eq!(layers(1.5, clip, &snapped), 2);
+
+    // The clip rounds away an antialiased edge.
     let clip = rectangle(7.0, 0.0, 10.0, 8.0);
+    assert_eq!(layers(1.5, clip, &antialiased), 2);
+}
+
+#[test]
+fn a_mesh_without_a_clip_covers_its_layer() {
+    let row = rectangle(8.0, 8.0, 32.0, 16.0);
+    let mut stack = stack();
 
     quad(&mut stack, rectangle(0.0, 0.0, 96.0, 96.0));
-    clipped(&mut stack, clip, |stack| quad(stack, clip));
+    clipped(&mut stack, row, |stack| mesh(stack, Rectangle::INFINITE));
+    // It would go beneath the mesh.
+    clipped(&mut stack, rectangle(8.0, 8.0, 8.0, 8.0), |stack| {
+        quad(stack, rectangle(8.0, 8.0, 8.0, 8.0));
+    });
 
-    assert_eq!(gathered(&mut stack, 1.5).len(), 2);
+    assert_eq!(gathered(&mut stack, 1.0).len(), 3);
+}
+
+/// Merges and gathers the layers of a window of this size. Returns how many
+/// still draw, and how many comparisons that took.
+fn dense(stack: &mut Stack, side: u32) -> (usize, usize) {
+    stack.merge();
+    let made = gather_within(
+        COMPARISONS,
+        stack.as_mut_slice(),
+        Size::new(side, side),
+        1.0,
+    );
+
+    (stack.iter().filter(|layer| !layer.is_empty()).count(), made)
+}
+
+#[test]
+fn dense_layers_beside_each_other_take_few_comparisons() {
+    let window = rectangle(0.0, 0.0, 2000.0, 2000.0);
+    let mut stack = Stack::new();
+    stack.reset(window);
+    quad(&mut stack, window);
+
+    // Three terminals of 100 rows of 60 background runs each.
+    for terminal in 0..3 {
+        let bounds = rectangle(650.0 * terminal as f32, 0.0, 600.0, 2000.0);
+
+        clipped(&mut stack, bounds, |stack| {
+            for run in 0..6_000 {
+                quad(
+                    stack,
+                    rectangle(
+                        bounds.x + (run % 60) as f32 * 10.0,
+                        (run / 60) as f32 * 20.0,
+                        10.0,
+                        20.0,
+                    ),
+                );
+            }
+        });
+    }
+
+    let (layers, made) = dense(&mut stack, 2000);
+
+    assert_eq!(layers, 1);
+    assert!(made < 150_000, "{made} comparisons");
+}
+
+#[test]
+fn layers_that_take_too_many_comparisons_stay_apart() {
+    let window = rectangle(0.0, 0.0, 2000.0, 2000.0);
+    let mut stack = Stack::new();
+    stack.reset(window);
+
+    // Scattered everywhere without ever sharing a pixel.
+    let scattered = |index: usize, column: f32| {
+        let cell = index * 7_919 % 10_000;
+
+        rectangle(
+            (cell % 100) as f32 * 20.0 + column,
+            (cell / 100) as f32 * 19.0,
+            4.0,
+            4.0,
+        )
+    };
+
+    clipped(&mut stack, window, |stack| {
+        for index in 0..6_000 {
+            mesh(stack, scattered(index, 0.0));
+        }
+    });
+    clipped(&mut stack, rectangle(0.0, 0.0, 2000.0, 1999.0), |stack| {
+        for index in 0..6_000 {
+            quad(stack, scattered(index, 10.0));
+        }
+    });
+
+    // The rows below them are gathered all the same.
+    for row in 0..20 {
+        let bounds = rectangle(row as f32 * 50.0, 1950.0, 40.0, 40.0);
+        clipped(&mut stack, bounds, |stack| quad(stack, bounds));
+    }
+
+    let (layers, made) = dense(&mut stack, 2000);
+
+    assert_eq!(layers, 2);
+    assert!(made <= COMPARISONS.frame, "{made} comparisons");
 }
 
 #[test]
@@ -199,12 +337,8 @@ fn an_image_that_turns_needs_room_for_every_angle() {
             Transformation::IDENTITY,
         );
         // A quad is drawn beneath an image of the same layer.
-        let cover = rectangle(
-            beside.x + 1.5,
-            beside.y,
-            beside.width,
-            beside.height,
-        );
+        let cover =
+            rectangle(beside.x + 1.5, beside.y, beside.width, beside.height);
         clipped(&mut stack, cover, |stack| {
             stack.current_mut().0.draw_quad(
                 renderer::Quad {
@@ -322,8 +456,7 @@ fn scene(random: &mut Random, bounds: Rectangle, depth: usize) -> Vec<Draw> {
                     } else {
                         at
                     };
-                    let rotation =
-                        if random.below(3) == 0 { 0.7 } else { 0.0 };
+                    let rotation = if random.below(3) == 0 { 0.7 } else { 0.0 };
 
                     Draw::Svg(at, clip, color, rotation)
                 }
@@ -454,36 +587,38 @@ fn smaller(scene: &[Draw]) -> Vec<Vec<Draw>> {
 fn compare(
     renderer: &mut crate::Renderer,
     scene: &[Draw],
+    window: Size<u32>,
     scale: f64,
+    limit: Comparisons,
 ) -> ([usize; 2], Option<String>) {
     use crate::core::Renderer as _;
 
-    let viewport = Viewport::with_physical_size(WINDOW, scale);
+    let viewport = Viewport::with_physical_size(window, scale);
     let mut layers = [0; 2];
-    let mut frame = |apart: bool| {
-        APART.set(apart);
+    let mut frame = |limit: Comparisons| {
+        LIMIT.set(limit);
         renderer.reset(Rectangle::with_size(viewport.logical_size()));
         draw(renderer, scene);
 
         let pixels = renderer.screenshot(&viewport, Color::BLACK);
-        layers[usize::from(!apart)] = renderer
+        layers[usize::from(limit != APART)] = renderer
             .layers
             .iter()
             .filter(|layer| !layer.is_empty())
             .count();
 
-        APART.set(false);
+        LIMIT.set(COMPARISONS);
         pixels
     };
 
-    let (apart, together) = (frame(true), frame(false));
+    let (apart, together) = (frame(APART), frame(limit));
     let difference = apart
         .chunks(4)
         .zip(together.chunks(4))
         .enumerate()
         .find(|(_, (apart, together))| apart != together)
         .map(|(pixel, (apart, together))| {
-            let width = WINDOW.width as usize;
+            let width = window.width as usize;
 
             format!(
                 "({}, {}) is {apart:?} apart and {together:?} gathered",
@@ -505,18 +640,46 @@ fn gathering_layers_changes_no_pixel() {
 
     let (mut apart, mut together) = (0, 0);
 
-    for seed in 1..=400_u64 {
-        let scale = [1.0, 1.25, 1.5, 2.0][seed as usize % 4];
+    for seed in 1..=440_u64 {
+        let scale = [1.0, 1.25, 1.5, 1.75, 2.0][seed as usize % 5];
+        // Coordinates lose precision far from the window's corner.
+        let size = if seed > 400 {
+            Size::new(4096, 48)
+        } else {
+            WINDOW
+        };
         let window = Rectangle::with_size(Size::new(
-            WINDOW.width as f32 / scale as f32,
-            WINDOW.height as f32 / scale as f32,
+            size.width as f32 / scale as f32,
+            size.height as f32 / scale as f32,
         ));
         // Neighbouring seeds would otherwise start alike.
         let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let mut drawn: Vec<_> =
             (0..4).flat_map(|_| scene(&mut random, window, 0)).collect();
 
-        let (layers, difference) = compare(&mut renderer, &drawn, scale);
+        // Layers of more than one block.
+        if seed % 8 == 0 {
+            for _ in 0..3 {
+                let bounds = random.within(window);
+                let inner = (0..25)
+                    .flat_map(|_| scene(&mut random, bounds, 3))
+                    .collect();
+
+                drawn.push(Draw::Layer(bounds, inner));
+            }
+        }
+
+        let limit = if seed % 7 == 0 {
+            Comparisons {
+                frame: random.below(400) as usize,
+                layer: 100,
+            }
+        } else {
+            COMPARISONS
+        };
+
+        let (layers, difference) =
+            compare(&mut renderer, &drawn, size, scale, limit);
         apart += layers[0];
         together += layers[1];
 
@@ -526,7 +689,8 @@ fn gathering_layers_changes_no_pixel() {
 
         while let Some((scene, found)) =
             smaller(&drawn).into_iter().find_map(|scene| {
-                let (_, difference) = compare(&mut renderer, &scene, scale);
+                let (_, difference) =
+                    compare(&mut renderer, &scene, size, scale, limit);
                 difference.map(|difference| (scene, difference))
             })
         {
@@ -566,9 +730,10 @@ fn renderer() -> Option<crate::Renderer> {
             .unwrap_or(wgpu::Backends::PRIMARY | wgpu::Backends::GL),
         ..Default::default()
     });
-    let adapter =
-        ready(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
-            .ok()?;
+    let adapter = ready(
+        instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+    )
+    .ok()?;
     let (device, queue) =
         ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
             .ok()?;

@@ -596,11 +596,19 @@ impl Recorder {
         if self.presents.is_empty() {
             return;
         }
-        let stages: [(&str, fn(&Timing) -> Option<Duration>); 9] = [
+        let stages: [(&str, fn(&Timing) -> Option<Duration>); 13] = [
             ("total", |timing| Some(timing.total)),
             ("cpu", |timing| timing.cpu),
+            // Where the renderer reports its layers, it gathers them unless
+            // it presents prepared ones again.
+            ("cpu drawn", |timing| timing.gather.and(timing.cpu)),
+            ("cpu again", |timing| {
+                timing.cpu.filter(|_| timing.layers.is_some() && timing.gather.is_none())
+            }),
             ("acquire", |timing| Some(timing.acquire)),
+            ("gather", |timing| timing.gather),
             ("prepare", |timing| Some(timing.prepare)),
+            ("prepare drawn", |timing| timing.gather.map(|_| timing.prepare)),
             ("render", |timing| Some(timing.render)),
             ("trim", |timing| Some(timing.trim)),
             ("finish", |timing| Some(timing.finish)),

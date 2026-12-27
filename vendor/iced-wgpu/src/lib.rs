@@ -221,6 +221,7 @@ impl Renderer {
             viewport.physical_size(),
             viewport.scale_factor() as f32,
         );
+        graphics::present::lap(graphics::present::Stage::Gather);
         self.prepare(&mut encoder, viewport, now);
         graphics::present::lap(graphics::present::Stage::Prepare);
         self.render(&mut encoder, target, clear_color, viewport);

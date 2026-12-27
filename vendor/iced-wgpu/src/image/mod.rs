@@ -61,7 +61,10 @@ pub fn pixels(image: &Image, scale: f32) -> Pixels {
 
     // An upright vector covers its raster, up to two pixels larger, but
     // every image ends at its clip bounds.
-    match (bounds * scale).expand(2.0).intersection(&(*clip_bounds * scale)) {
+    match (bounds * scale)
+        .expand(2.0)
+        .intersection(&(*clip_bounds * scale))
+    {
         Some(bounds) => Pixels::covered(bounds),
         None => Pixels::covered(Rectangle::with_size(crate::core::Size::ZERO)),
     }

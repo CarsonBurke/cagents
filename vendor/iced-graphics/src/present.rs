@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 pub enum Stage {
     /// Waiting for the surface to hand out an image to draw into.
     Acquire,
+    /// Merging the layers of a frame whose widgets were drawn. A frame that
+    /// presents prepared layers again has no such stage.
+    Gather,
     /// Uploading the frame's layers to the GPU.
     Prepare,
     /// Recording the render passes that draw the layers. A backend that
@@ -36,6 +39,8 @@ pub enum Stage {
 pub struct Timing {
     /// See [`Stage::Acquire`].
     pub acquire: Duration,
+    /// See [`Stage::Gather`].
+    pub gather: Option<Duration>,
     /// See [`Stage::Prepare`].
     pub prepare: Duration,
     /// See [`Stage::Render`].
@@ -102,6 +107,7 @@ pub fn lap(stage: Stage) {
     let timing = &mut presenting.timing;
     *match stage {
         Stage::Acquire => &mut timing.acquire,
+        Stage::Gather => timing.gather.get_or_insert_default(),
         Stage::Prepare => &mut timing.prepare,
         Stage::Render => &mut timing.render,
         Stage::Trim => &mut timing.trim,

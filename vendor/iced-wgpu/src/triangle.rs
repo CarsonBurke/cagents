@@ -29,8 +29,14 @@ pub enum Item {
 }
 
 impl Item {
-    /// Passes the physical pixels each mesh may change, those of its clip.
-    pub fn pixels(&self, scale: f32, mut found: impl FnMut(Pixels)) {
+    /// Passes the physical pixels each mesh may change in a layer of these
+    /// bounds. A mesh clipped to more than that also passes some outside them.
+    pub fn pixels(
+        &self,
+        layer: Rectangle,
+        scale: f32,
+        mut found: impl FnMut(Pixels),
+    ) {
         let (transformation, meshes) = match self {
             Self::Group {
                 transformation,
@@ -43,8 +49,15 @@ impl Item {
         };
         let transformation = Transformation::scale(scale) * transformation;
 
+        // A mesh without a clip has infinite bounds, which are no pixels.
+        let reach = (layer * scale).expand(2.0);
+
         for mesh in meshes {
-            found(Pixels::covered(mesh.clip_bounds() * transformation));
+            if let Some(clip) =
+                reach.intersection(&(mesh.clip_bounds() * transformation))
+            {
+                found(Pixels::rounded(clip));
+            }
         }
     }
 }

@@ -5,9 +5,9 @@ use gradient::Gradient;
 use solid::Solid;
 
 use crate::core::{Background, Rectangle, Transformation};
+use crate::gather::Pixels;
 use crate::graphics;
 use crate::graphics::color;
-use crate::gather::Pixels;
 
 use bytemuck::{Pod, Zeroable};
 
@@ -71,7 +71,7 @@ impl Quad {
 
             Pixels::touched(bounds.expand(1.0))
         } else if self.snap != 0 {
-            Pixels::covered(bounds * scale)
+            Pixels::snapped(bounds * scale)
         } else {
             // Antialiasing reaches the pixels an edge falls in.
             Pixels::touched(bounds * scale)
@@ -335,12 +335,12 @@ impl Batch {
         let solids = self.solids.iter().map(|solid| solid.quad);
         // The gradient pipeline reads `snap` from where the shadow's color
         // is, so expect antialiased edges, which reach at least as far.
-        let gradients =
-            self.gradients.iter().map(|gradient| Quad { snap: 0, ..gradient.quad });
+        let gradients = self.gradients.iter().map(|gradient| Quad {
+            snap: 0,
+            ..gradient.quad
+        });
 
-        solids
-            .chain(gradients)
-            .map(move |quad| quad.pixels(scale))
+        solids.chain(gradients).map(move |quad| quad.pixels(scale))
     }
 
     /// How many draws it takes, which other kinds of quads split.

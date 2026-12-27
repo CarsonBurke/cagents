@@ -1,11 +1,11 @@
 use crate::core::alignment;
 use crate::core::text::Alignment;
 use crate::core::{Rectangle, Size, Transformation};
+use crate::gather::Pixels;
 use crate::graphics::cache;
 use crate::graphics::color;
 use crate::graphics::text::cache::{self as text_cache, Cache as BufferCache};
 use crate::graphics::text::{Editor, Paragraph, font_system, to_color};
-use crate::gather::Pixels;
 
 use rustc_hash::FxHashMap;
 use std::collections::hash_map;
@@ -58,8 +58,8 @@ impl Item {
         let bounds = *bounds * scale;
 
         for text in text {
-            if let Some(clip) =
-                bounds.intersection(&(clip_bounds(text) * (scale * *transformation)))
+            if let Some(clip) = bounds
+                .intersection(&(clip_bounds(text) * (scale * *transformation)))
             {
                 found(Pixels::rounded(clip));
             }

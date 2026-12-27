@@ -114,12 +114,22 @@ that presents prepared layers again draws them as they were gathered.
 A gradient quad counts as antialiased whatever its `snap` says: its pipeline
 reads that attribute from the shadow's color, as upstream's does.
 
+Finding a layer's place compares what it draws with what the layers before it
+draw. Primitives are kept in blocks of up to 32 drawn in a row, and only blocks
+that share pixels are compared one by one, so dense layers beside each other,
+such as terminals with many colored runs, cost little. `COMPARISONS` limits
+what one layer and one frame may take; past that, layers stay apart.
+
+A snapped quad covers the pixels its shader rounds to, `round(edge + 0.001)`.
+At fractional scales an edge is often halfway between two pixels, where that
+agrees with the scissor, so a background that fills its clip can still move.
+
 `Batch::append` also counts quads of the same kind as one draw across the
 batches it joins.
 
 `gather::tests` covers the rules. `gathering_layers_changes_no_pixel` draws
-random scenes with their layers apart and gathered, and compares every pixel;
-it needs a wgpu adapter, and is skipped without one:
+random scenes with their layers apart and gathered, and compares every pixel,
+in a window up to 4096 pixels wide and with few comparisons left too; it needs a wgpu adapter, and is skipped without one:
 
 ```sh
 mise run test:contracts -- -- gather
