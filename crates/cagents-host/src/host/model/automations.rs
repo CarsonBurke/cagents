@@ -181,6 +181,9 @@ pub(super) fn close_project(
         .map_err(|e| e.to_string())?;
     for record in records {
         let mut automation: Automation = decode(&record)?;
+        if automation.definition.is_project_agnostic() {
+            continue;
+        }
         if another_open && answers_everywhere(&automation) {
             automation.channel = None;
             automation.updated_ms = now_ms;
@@ -585,14 +588,41 @@ fn ensure_automation_pane(
     {
         return Err("The finished automation terminal is no longer in the workspace".into());
     }
-    let title: String = tx
+    let (title, project_agnostic): (String, bool) = tx
         .query_row(
-            "SELECT json_extract(record,'$.definition.name') FROM automations WHERE id=?1",
+            "SELECT json_extract(record,'$.definition.name'),
+                    COALESCE(json_extract(record,'$.definition.project_agnostic'), 0)
+             FROM automations WHERE id=?1",
             [automation.to_string()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get::<_, i64>(1)? != 0)),
         )
         .map_err(|error| error.to_string())?;
     if super::views::publish_automation_pane(tx, agent, &title, Some(owned), &[])?.is_none() {
+        if project_agnostic {
+            // Project-agnostic bots live outside any open project's view_scopes
+            // row; synthesize their pane descriptor directly so the window can
+            // mount and focus them in the active workspace strip.
+            super::execution::set_workspace_agent_visible(tx, agent.id, true)?;
+            super::execution_deltas::record_agent(tx, agent.id)?;
+            let pane = crate::workspace_model::views::Pane {
+                id: crate::model::CardId::from_uuid(agent.id.as_uuid()),
+                title: workspace_title(&title),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                scope: Some(agent.spec.target.directory.clone()),
+                kind: match owned {
+                    crate::agent_execution::HostedSession::Chat(session) => {
+                        crate::model::CardKind::Chat(session.clone())
+                    }
+                    crate::agent_execution::HostedSession::Terminal(session) => {
+                        crate::model::CardKind::Terminal(session.clone())
+                    }
+                },
+            };
+            return Ok((pane, true));
+        }
         return Err("The automation agent's pane is no longer available".into());
     }
     // History can reopen a chat that was absent from the window inventory.
@@ -2157,6 +2187,7 @@ impl Registry {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         insert_firing(&tx, &firing, &key, None)?;
         if automation.definition.precheck.is_some() {
@@ -2247,8 +2278,8 @@ impl Registry {
                 next.local.replacen('T', " ", 1),
                 automation
                     .definition
-                    .when
-                    .schedule()
+                    .all_triggers()
+                    .find_map(|when| when.schedule())
                     .map_or("", |schedule| schedule.timezone.as_str())
             )),
             skipped_occurrences: None,
@@ -2257,6 +2288,7 @@ impl Registry {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         insert_firing(
             &tx,
@@ -2629,11 +2661,38 @@ impl Registry {
             .prepare_cached(
                 "SELECT id, record FROM automations
                  WHERE deleted_ms IS NULL
+                   AND COALESCE(json_extract(record, '$.definition.project_agnostic'), 0) = 0
                    AND COALESCE(json_extract(record, '$.definition.permission_prompt.scope'), json_extract(record, '$.definition.pull_request_merged.scope'), json_extract(record, '$.definition.steward_queue.scope')) = 'everywhere'
                    AND repository NOT IN (SELECT repository FROM projects)",
             )
             .map_err(|error| error.to_string())?;
         read_list("automations", &mut query, [])?.collect()
+    }
+
+    /// Enabled bots that declare at least one `When::ShellCommand` trigger,
+    /// along with their captured target identity. Includes bots with an active
+    /// firing so the broker preserves their poll timers across runs.
+    pub(crate) fn enabled_command_trigger_automations(
+        &self,
+    ) -> Result<Vec<(Automation, crate::host::automations::target::Identity)>, String> {
+        let mut query = self
+            .db
+            .prepare_cached(
+                "SELECT id, record FROM automations
+                 WHERE deleted_ms IS NULL
+                   AND enabled = 1",
+            )
+            .map_err(|error| error.to_string())?;
+        let mut rows = Vec::new();
+        for item in read_list::<Automation>("automations", &mut query, [])? {
+            let automation = item?;
+            if automation.blocked.is_none() && automation.definition.has_shell_command() {
+                let identity =
+                    read_target_identity(&self.db, automation.id, automation.execution_revision)?;
+                rows.push((automation, identity));
+            }
+        }
+        Ok(rows)
     }
 
     /// Moves an automation answering prompts in every project, whose own
@@ -3157,7 +3216,7 @@ pub(super) fn set_enabled_in(
     let mut automation = read_automation(tx, id)?;
     require_revision(&automation, expected_revision)?;
     if enabled {
-        if automation.definition.when.is_event() != next.is_none() {
+        if !automation.definition.has_schedule() != next.is_none() {
             return Err("Only a scheduled automation has a next occurrence".into());
         }
         require_open_project(tx, &automation.definition)?;
@@ -3487,7 +3546,26 @@ pub(super) fn require_project(tx: &Transaction<'_>, definition: &Definition) -> 
     Ok(())
 }
 
+pub(super) fn is_project_agnostic(tx: &Transaction<'_>, id: Uuid) -> Result<bool, String> {
+    let record: Option<String> = tx
+        .query_row(
+            "SELECT record FROM automations WHERE id=?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| error.to_string())?;
+    let Some(record) = record else {
+        return Ok(false);
+    };
+    let automation: Automation = decode(&record)?;
+    Ok(automation.definition.is_project_agnostic())
+}
+
 fn require_open_project(tx: &Transaction<'_>, definition: &Definition) -> Result<(), String> {
+    if definition.is_project_agnostic() {
+        return Ok(());
+    }
     let repository = super::repository_key(&definition.agent.target.repository)?;
     let exists: bool = tx
         .query_row(
@@ -3637,6 +3715,36 @@ impl Registry {
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<Claimed, String> {
+        self.claim_automation_triggered(
+            id,
+            expected_execution_revision,
+            expected_next,
+            trigger,
+            next,
+            confirmed_manual,
+            input,
+            None,
+            route,
+            now_ms,
+        )
+    }
+
+    /// Claims a firing with optional trigger `input` payload and human-readable
+    /// `trigger_source` label.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn claim_automation_triggered(
+        &mut self,
+        id: Uuid,
+        expected_execution_revision: u64,
+        expected_next: Option<&Occurrence>,
+        trigger: crate::automations::Trigger,
+        next: Option<Occurrence>,
+        confirmed_manual: bool,
+        input: Option<&str>,
+        trigger_source: Option<&str>,
+        route: &AccountRoute,
+        now_ms: u64,
+    ) -> Result<Claimed, String> {
         use crate::automations::{SkipReason, Trigger};
         let slots = self.concurrency();
         let tx = self
@@ -3741,7 +3849,8 @@ impl Registry {
         if automation.blocked.is_some() {
             return Err("Resolve the interrupted run before starting more work".into());
         }
-        let project_open = project_is_open(&tx, &automation.definition.agent.target.repository)?;
+        let project_open = automation.definition.is_project_agnostic()
+            || project_is_open(&tx, &automation.definition.agent.target.repository)?;
         // One answering in every project whose project just closed is moved
         // to an open one before it runs again; until then, nothing starts.
         if !project_open && answers_everywhere(&automation) {
@@ -3813,6 +3922,7 @@ impl Registry {
             stopped_by: None,
             command: None,
             agreed_command,
+            trigger_source: trigger_source.map(str::to_owned),
         };
         let definition = automation.definition.clone();
         let was_enabled = automation.enabled;
@@ -4437,7 +4547,7 @@ fn accept_firing(
             return Ok(None);
         }
     };
-    let keeps_channel = elsewhere.is_none();
+    let keeps_channel = elsewhere.is_none() && !definition.is_project_agnostic();
     let launch = open_launch(tx, automation, definition, elsewhere)?;
     let destination = if definition.session_mode == SessionMode::Reuse
         && let Some(agent) = automation.reuse_agent

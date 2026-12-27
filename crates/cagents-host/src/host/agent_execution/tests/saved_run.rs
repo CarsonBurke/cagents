@@ -136,6 +136,7 @@ fn a_run_that_ends_while_its_reader_is_far_up_is_saved_with_its_result() {
                         timezone: "UTC".into(),
                     }),
                     builtin: None,
+                    bot: Default::default(),
                     visibility: Some(Visibility::Headless),
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,

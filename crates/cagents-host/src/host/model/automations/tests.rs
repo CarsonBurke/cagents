@@ -47,6 +47,7 @@ fn fixture() -> (Registry, tempfile::TempDir, Definition) {
             timezone: "America/Vancouver".into(),
         }),
         builtin: None,
+        bot: Default::default(),
         visibility: Some(crate::automations::Visibility::Headless),
         session_mode: SessionMode::Reuse,
         reuse_minutes: None,
@@ -6064,4 +6065,103 @@ fn an_answer_is_not_given_to_another_question() {
         .unwrap();
     assert_eq!(answered.definition.prompt, "Delete old");
     assert!(!answered.enabled);
+}
+
+/// Project-agnostic bots survive closing projects (including the last open
+/// project), toggling `pinned` does not pause or bump `execution_revision`,
+/// external triggers carry input and source metadata, and shell command
+/// triggers are discoverable by the scheduler.
+#[test]
+fn project_agnostic_bot_survives_closing_projects_and_supports_arbitrary_triggers() {
+    let (mut registry, directory, mut definition) = fixture();
+    let project_repo = directory.path().to_owned();
+    let bot_dir = directory.path().join("bot-workspace");
+    std::fs::create_dir_all(&bot_dir).unwrap();
+    definition.name = "WhatsApp Bot".into();
+    definition.agent.target = Target {
+        repository: bot_dir.clone(),
+        directory: bot_dir.clone(),
+        placement: None,
+    };
+    definition.when = crate::automations::When::External {
+        label: Some("wacli-ai".into()),
+    };
+    definition.bot = crate::automations::BotOptions {
+        pinned: true,
+        project_agnostic: true,
+        extra_triggers: vec![crate::automations::When::ShellCommand {
+            command: "wacli-ai poll".into(),
+            interval_seconds: 30,
+            timeout_seconds: 15,
+        }],
+    };
+    let created = registry
+        .create_automation(definition.clone(), 100, test_identity())
+        .unwrap();
+    let enabled = registry
+        .set_event_automation_enabled(created.id, created.revision, true, true, 150)
+        .unwrap();
+    assert!(enabled.enabled);
+
+    // Closing the only open project must NOT pause or strand a project-agnostic bot.
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: project_repo,
+        })
+        .unwrap();
+    let after_close = registry.automation(enabled.id).unwrap();
+    assert!(
+        after_close.enabled,
+        "project-agnostic bot must stay enabled when all projects close"
+    );
+
+    // Toggling pinned is presentation-only: stays enabled and keeps execution_revision.
+    let mut unpinned_def = after_close.definition.clone();
+    unpinned_def.bot.pinned = false;
+    let unpinned = registry
+        .edit_automation(
+            after_close.id,
+            after_close.revision,
+            unpinned_def,
+            200,
+            test_identity(),
+        )
+        .unwrap();
+    assert!(unpinned.enabled);
+    assert_eq!(unpinned.execution_revision, after_close.execution_revision);
+    assert!(!unpinned.definition.bot.pinned);
+
+    // Shell command trigger discovery includes extra_triggers on enabled bots.
+    let cmd_bots = registry.enabled_command_trigger_automations().unwrap();
+    assert_eq!(cmd_bots.len(), 1);
+    assert_eq!(cmd_bots[0].0.id, unpinned.id);
+
+    // Triggering with external payload carries input & trigger_source into the firing.
+    let claim = registry
+        .claim_automation_triggered(
+            unpinned.id,
+            unpinned.execution_revision,
+            None,
+            crate::automations::Trigger::Manual {
+                request: Uuid::new_v4(),
+            },
+            None,
+            true,
+            Some("[Trigger: wacli-ai]\nHello from WhatsApp"),
+            Some("wacli-ai"),
+            &AccountRoute::Saved,
+            300,
+        )
+        .unwrap();
+    assert!(claim.accepted.is_some());
+    assert_eq!(claim.firing.trigger_source.as_deref(), Some("wacli-ai"));
+    let detail = registry.automation_run_detail(claim.firing.id).unwrap();
+    assert!(
+        detail
+            .prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("Hello from WhatsApp")),
+        "{:?}",
+        detail.prompt
+    );
 }

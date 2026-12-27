@@ -201,6 +201,7 @@ fn an_agent_token_reads_its_own_conversation_and_no_other() {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 session_mode: Default::default(),
                 reuse_minutes: None,
                 account_chosen: false,

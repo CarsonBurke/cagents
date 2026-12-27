@@ -337,10 +337,10 @@ fn dispatch(
             automations::with_visibility(host, client_id, stream, frame, proof)
         }
         Some(AutomationJson::CAPABILITY) => {
-            automations::json(host, client_id, stream, frame, proof)
+            automations::json(host, client_id, stream, frame, proof, request.negotiated)
         }
         Some(AutomationRunDetail::CAPABILITY) => {
-            automations::run_detail(host, client_id, stream, frame, proof)
+            automations::run_detail(host, client_id, stream, frame, proof, request.negotiated)
         }
         Some(AutomationOpenPane::CAPABILITY) => {
             automations::open_pane(host, client_id, frame, proof)
@@ -495,9 +495,10 @@ fn refuse_unknown_automation(
 fn carries_event_definition(response: &crate::automations::Response) -> bool {
     use crate::automations::Response;
     match response {
-        Response::Automation(automation) => automation.definition.when.is_event(),
+        Response::Automation(automation) => automation.definition.when.schedule().is_none(),
         Response::Proposal(proposal) => {
-            proposal.definition.when.is_event() || proposal.requested.when.is_event()
+            proposal.definition.when.schedule().is_none()
+                || proposal.requested.when.schedule().is_none()
         }
         _ => false,
     }

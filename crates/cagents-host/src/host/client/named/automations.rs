@@ -7,18 +7,24 @@
 use super::*;
 use crate::{
     automations::{Response, When},
-    terminal_ipc::{STEWARD_QUEUE, encoding_for},
+    terminal_ipc::{STEWARD_QUEUE, capabilities::Capability, encoding_for},
 };
 
-/// What a client of `protocol` can read of `response`: a list without what it
-/// doesn't know starts an automation, and nothing about such an automation
-/// alone.
-fn as_known_to(protocol: u16, mut response: Response) -> Result<Response, ProtocolError> {
-    let unknown = |when: &When| !known_to(protocol, when);
+/// What a client of `protocol` and `supports_bots` can read of `response`: a
+/// list without what it doesn't know starts an automation, and nothing about
+/// such an automation alone.
+fn as_known_to(
+    protocol: u16,
+    supports_bots: bool,
+    mut response: Response,
+) -> Result<Response, ProtocolError> {
+    let unknown = |when: &When| !known_to(protocol, supports_bots, when);
     let alone = match &mut response {
         Response::Listed(automations) => {
             for automation in automations {
-                automation.event.take_if(|when| !known_to(protocol, when));
+                automation
+                    .event
+                    .take_if(|when| !known_to(protocol, supports_bots, when));
             }
             false
         }
@@ -35,8 +41,12 @@ fn as_known_to(protocol: u16, mut response: Response) -> Result<Response, Protoc
     Ok(response)
 }
 
-fn known_to(protocol: u16, when: &When) -> bool {
-    protocol >= STEWARD_QUEUE || !matches!(when, When::StewardQueue { .. })
+fn known_to(protocol: u16, supports_bots: bool, when: &When) -> bool {
+    match when {
+        When::External { .. } | When::ShellCommand { .. } => supports_bots,
+        When::StewardQueue { .. } => protocol >= STEWARD_QUEUE,
+        _ => true,
+    }
 }
 
 /// Replies as the client's protocol names what started a run.
@@ -102,7 +112,7 @@ pub(super) fn with_visibility(
     if let Some(definition) = operation.definition_mut() {
         definition.visibility = visibility;
     }
-    refuse_unknown_automation(host, &operation, |when| !when.is_event())?;
+    refuse_unknown_automation(host, &operation, |when| when.schedule().is_some())?;
     crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     if carries_event_definition(&response) {
@@ -122,10 +132,11 @@ pub(super) fn json(
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    negotiated: Capabilities,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let AutomationJson {
         authority,
-        operation,
+        mut operation,
     } = frame.decode_payload().map_err(|_| {
         ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
@@ -133,9 +144,15 @@ pub(super) fn json(
             false,
         )
     })?;
-    refuse_unknown_automation(host, &operation, |when| known_to(frame.version, when))?;
+    let supports_bots = negotiated.contains(Capability::BotAutomations);
+    refuse_unknown_automation(host, &operation, |when| {
+        known_to(frame.version, supports_bots, when)
+    })?;
+    if !supports_bots {
+        crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
+    }
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    let response = as_known_to(frame.version, response)?;
+    let response = as_known_to(frame.version, supports_bots, response)?;
     automation_reply::<AutomationJson>(
         frame,
         proof,
@@ -150,6 +167,7 @@ pub(super) fn run_detail(
     stream: &UnixStream,
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
+    negotiated: Capabilities,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
     let AutomationRunDetail { authority, lookup } = payload(frame)?;
     let operation = match lookup {
@@ -157,7 +175,8 @@ pub(super) fn run_detail(
         AutomationRunLookup::Run(run) => crate::automations::Request::ShowRun { run },
     };
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    let Response::Detail(detail) = as_known_to(frame.version, response)? else {
+    let supports_bots = negotiated.contains(Capability::BotAutomations);
+    let Response::Detail(detail) = as_known_to(frame.version, supports_bots, response)? else {
         return Err(ProtocolError::new(
             ProtocolErrorCode::Internal,
             "automation run detail request returned an unexpected reply",
@@ -240,6 +259,12 @@ mod tests {
             event: Some(event),
             builtin: None,
             command: None,
+            pinned: false,
+            project_agnostic: false,
+            trigger_label: None,
+            trigger_count: 0,
+            channel: None,
+            reuse_agent: None,
         };
         let queue = When::StewardQueue {
             scope: PromptScope::Everywhere,
@@ -248,9 +273,23 @@ mod tests {
         let merged = When::PullRequestMerged {
             scope: PromptScope::Everywhere,
         };
-        let listed = Response::Listed(vec![summary(queue.clone()), summary(merged.clone())]);
-        let events = |protocol| {
-            let Ok(Response::Listed(listed)) = as_known_to(protocol, listed.clone()) else {
+        let external = When::External {
+            label: Some("wacli-ai".into()),
+        };
+        let shell = When::ShellCommand {
+            command: String::new(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        };
+        let listed = Response::Listed(vec![
+            summary(queue.clone()),
+            summary(merged.clone()),
+            summary(external.clone()),
+            summary(shell.clone()),
+        ]);
+        let events = |protocol, supports_bots| {
+            let Ok(Response::Listed(listed)) = as_known_to(protocol, supports_bots, listed.clone())
+            else {
                 panic!("a list is always answered");
             };
             listed
@@ -258,7 +297,17 @@ mod tests {
                 .map(|automation| automation.event)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(events(STEWARD_QUEUE - 1), [None, Some(merged.clone())]);
-        assert_eq!(events(STEWARD_QUEUE), [Some(queue), Some(merged)]);
+        assert_eq!(
+            events(STEWARD_QUEUE - 1, false),
+            [None, Some(merged.clone()), None, None]
+        );
+        assert_eq!(
+            events(STEWARD_QUEUE, false),
+            [Some(queue.clone()), Some(merged.clone()), None, None]
+        );
+        assert_eq!(
+            events(STEWARD_QUEUE, true),
+            [Some(queue), Some(merged), Some(external), Some(shell)]
+        );
     }
 }

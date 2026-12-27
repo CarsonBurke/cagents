@@ -253,16 +253,24 @@ fn process_user(
             request,
             confirmed,
             shown_command,
-        } => match super::prompts::answer_waiting(host, id, execution_revision, confirmed)? {
-            Some(status) => Response::PromptAnswering(status),
-            None => Response::Firing(Box::new(handle()?.run_now(
-                id,
-                execution_revision,
-                request,
-                confirmed,
-                shown_command,
-            )?)),
-        },
+            external,
+        } => {
+            if external.is_none()
+                && let Some(status) =
+                    super::prompts::answer_waiting(host, id, execution_revision, confirmed)?
+            {
+                Response::PromptAnswering(status)
+            } else {
+                Response::Firing(Box::new(handle()?.run_now(
+                    id,
+                    execution_revision,
+                    request,
+                    confirmed,
+                    shown_command,
+                    external,
+                )?))
+            }
+        }
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
             Response::CancellationRequested
@@ -367,7 +375,10 @@ fn process_hosted(
     };
     match request {
         Request::Propose { request, definition } => {
-            if definition.when.is_event() || definition.builtin.is_some() {
+            if definition.when.schedule().is_none()
+                || definition.builtin.is_some()
+                || !definition.bot.is_default()
+            {
                 return Err(Error::PermissionDenied(ANSWERING_IS_PERSONS.into()));
             }
             if definition.command.is_some() {
@@ -435,7 +446,22 @@ pub(in crate::host) fn create(
 }
 
 /// Creates it under `id`, or returns what `id` already made of `definition`.
-fn create_as(host: &SharedHost, id: Uuid, definition: Definition) -> Result<Automation, String> {
+fn create_as(
+    host: &SharedHost,
+    id: Uuid,
+    mut definition: Definition,
+) -> Result<Automation, String> {
+    if definition.is_project_agnostic() && definition.agent.target.directory.as_os_str().is_empty()
+    {
+        let dirs = crate::instance::project_dirs()
+            .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
+        let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+        std::fs::create_dir_all(&bot_dir)
+            .map_err(|error| format!("Cannot create bot workspace directory: {error}"))?;
+        definition.agent.target.directory = bot_dir.clone();
+        definition.agent.target.repository = bot_dir;
+        definition.agent.target.placement = None;
+    }
     let (definition, identity) = prepare(host, definition, None)?;
     agent_execution::registry(host)?
         .lock()
@@ -447,13 +473,29 @@ pub(super) fn edit(
     host: &SharedHost,
     id: Uuid,
     revision: u64,
-    definition: Definition,
+    mut definition: Definition,
 ) -> Result<Automation, String> {
     let registry = agent_execution::registry(host)?;
     let (previous, previous_target) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .automation_for_start(id)?;
+    if previous.revision != revision {
+        return Err(
+            "This automation changed while you were editing it; reload and try again".into(),
+        );
+    }
+    if definition.is_project_agnostic() && definition.agent.target.directory.as_os_str().is_empty()
+    {
+        let dirs = crate::instance::project_dirs()
+            .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
+        let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+        std::fs::create_dir_all(&bot_dir)
+            .map_err(|error| format!("Cannot create bot workspace directory: {error}"))?;
+        definition.agent.target.directory = bot_dir.clone();
+        definition.agent.target.repository = bot_dir;
+        definition.agent.target.placement = None;
+    }
     let (mut definition, identity) =
         prepare(host, definition, Some(&previous.definition.agent.target))?;
     let target_changed = !previous_target.matches(&identity);
@@ -560,6 +602,9 @@ pub(in crate::host) fn keep_what_older_peers_lack(
     {
         definition.command = saved.command;
     }
+    if definition.bot.is_default() && !saved.bot.is_default() {
+        definition.bot = saved.bot;
+    }
 }
 
 /// What [`retire_expired_reuse`] did.
@@ -648,7 +693,9 @@ pub(super) fn enabled(
     let next = if enabled {
         automation.definition.startable()?;
         validate_target(host, &automation.definition, &identity)?;
-        refuse_without_checkout(host, &automation.definition.agent.target)?;
+        if !automation.definition.is_project_agnostic() {
+            refuse_without_checkout(host, &automation.definition.agent.target)?;
+        }
         // Asked last, so that a request without it only looks at the folder.
         if !confirmed {
             return Err(crate::automations::CONFIRM_ENABLING.into());
@@ -656,11 +703,11 @@ pub(super) fn enabled(
         // Resolving an explicit saved account fails if that account was removed;
         // enabling never silently substitutes a project's new default account.
         agent_execution::selected_account(&automation.definition.agent)?;
-        next_after(&automation.definition.when, now)?
+        next_after_definition(&automation.definition, now)?
     } else {
         None
     };
-    if automation.definition.when.answers_prompts() {
+    if automation.definition.has_permission_prompt() && !automation.definition.has_schedule() {
         let waiting = super::prompts::waiting_prompts(host);
         let waiting = if waiting.is_empty() {
             Vec::new()
@@ -686,7 +733,7 @@ pub(super) fn enabled(
             registry.require_shown_command(id, shown_command)?;
         }
         registry.set_prompt_automation_enabled(id, revision, enabled, confirmed, &waiting, now)
-    } else if automation.definition.when.is_event() {
+    } else if !automation.definition.has_schedule() {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         if enabled {
             registry.require_shown_command(id, shown_command)?;
@@ -824,10 +871,30 @@ pub(super) fn next_after(
         .transpose()
 }
 
-/// Why an agent can't ask for an automation an event starts, such as one
-/// that answers permission prompts for the person, or for a built-in: the
-/// person sets them up.
-const ANSWERING_IS_PERSONS: &str = "Only you can set up an automation that answers permission prompts or runs when a pull request merges, or a built-in one";
+pub(super) fn next_after_definition(
+    definition: &Definition,
+    now_ms: u64,
+) -> Result<Option<crate::automations::Occurrence>, String> {
+    let mut earliest: Option<crate::automations::Occurrence> = None;
+    for trigger in definition.all_triggers() {
+        if let Some(schedule) = trigger.schedule() {
+            let next = Compiled::new(schedule)?.next_after(now_ms)?;
+            if earliest
+                .as_ref()
+                .is_none_or(|current| next.due_ms < current.due_ms)
+            {
+                earliest = Some(next);
+            }
+        }
+    }
+    Ok(earliest)
+}
+
+/// Why an agent can't ask for an automation an event or external/command
+/// trigger starts, a project-agnostic/pinned bot, or a built-in: only the
+/// person sets those up.
+const ANSWERING_IS_PERSONS: &str =
+    "Only you can set up bots, project-agnostic workspaces, built-ins, or non-scheduled triggers";
 /// Why an agent can't ask for an automation that runs a saved command: the
 /// request would show what it says now, not what it may say later.
 const COMMAND_IS_PERSONS: &str = "Only the person can have an automation run a saved command. Put the instructions in the request itself";
@@ -855,7 +922,40 @@ pub(super) fn prepare_builtin(
     saved: Option<&crate::agent_execution::Target>,
 ) -> Result<(Definition, target::Identity), String> {
     definition.validate()?;
-    next_after(&definition.when, now()?)?;
+    next_after_definition(&definition, now()?)?;
+    if definition.is_project_agnostic() {
+        if !definition.agent.target.directory.is_absolute() {
+            return Err("Bot workspace directory must be an absolute path".into());
+        }
+        if !definition.agent.target.directory.exists() {
+            let bots_root = crate::instance::project_dirs().map(|d| d.data_dir().join("bots"));
+            let under_bots_root = bots_root
+                .as_deref()
+                .is_some_and(|root| definition.agent.target.directory.starts_with(root));
+            if under_bots_root {
+                std::fs::create_dir_all(&definition.agent.target.directory)
+                    .map_err(|error| format!("Cannot create bot directory: {error}"))?;
+            } else {
+                return Err(format!(
+                    "Bot directory does not exist: {}",
+                    definition.agent.target.directory.display()
+                ));
+            }
+        }
+        let directory = std::fs::canonicalize(&definition.agent.target.directory)
+            .map_err(|error| format!("Cannot open the bot directory: {error}"))?;
+        if !directory.is_dir() {
+            return Err("Bot workspace path must be a directory".into());
+        }
+        definition.agent.target.directory = directory.clone();
+        definition.agent.target.repository = directory;
+        definition.agent.target.placement = None;
+        let directory =
+            target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
+        let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
+        validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;
+        return Ok((definition, identity));
+    }
     let model = agent_execution::registry(host)?
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -923,29 +1023,31 @@ fn validate_open_target(
     identity: &target::Identity,
 ) -> Result<(), target::Refusal> {
     let other = |error: String| (error, StartProblem::Other);
-    let projects = agent_execution::registry(host)
-        .map_err(other)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .projects()
-        .map_err(other)?;
     let place = &definition.agent.target;
-    agent_execution::working_directory::ensure_in_project(
-        &place.directory,
-        &place.repository,
-        &projects,
-    )
-    .map_err(|error| {
-        let open = projects
-            .iter()
-            .any(|project| project.repository == place.repository);
-        let problem = if open {
-            StartProblem::Folder
-        } else {
-            StartProblem::Other
-        };
-        (error, problem)
-    })?;
+    if !definition.is_project_agnostic() {
+        let projects = agent_execution::registry(host)
+            .map_err(other)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .projects()
+            .map_err(other)?;
+        agent_execution::working_directory::ensure_in_project(
+            &place.directory,
+            &place.repository,
+            &projects,
+        )
+        .map_err(|error| {
+            let open = projects
+                .iter()
+                .any(|project| project.repository == place.repository);
+            let problem = if open {
+                StartProblem::Folder
+            } else {
+                StartProblem::Other
+            };
+            (error, problem)
+        })?;
+    }
     // Detect replacement during discovery too; retain the original descriptor.
     target::reopen(&place.directory, identity.raw())?;
     // Prechecks run here directly; accepted work is refused again at launch.
@@ -1267,6 +1369,7 @@ mod tests {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
@@ -1464,6 +1567,7 @@ mod tests {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
@@ -1653,6 +1757,7 @@ mod tests {
                         timezone: "UTC".into(),
                     }),
                     builtin: None,
+                    bot: Default::default(),
                     visibility: None,
                     session_mode: SessionMode::Fresh,
                     reuse_minutes: None,

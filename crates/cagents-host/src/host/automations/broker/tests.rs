@@ -49,6 +49,8 @@ fn manual_precheck_fixture() -> (
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     (directory, host, handle, automation)
 }
@@ -296,6 +298,8 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             None,
             true,
             None,
+            None,
+            None,
             &AccountRoute::Saved,
             200,
         )
@@ -310,6 +314,8 @@ fn manual_precheck_claim_defers_only_its_own_recovery_until_worker_publication()
             request,
             None,
             true,
+            None,
+            None,
             None,
             &AccountRoute::Saved,
             201,
@@ -477,6 +483,8 @@ fn a_definition_that_can_no_longer_start_pauses_before_its_precheck() {
             Uuid::new_v4(),
             None,
             true,
+            None,
+            None,
             None,
             &AccountRoute::Saved,
             200,
@@ -734,6 +742,7 @@ fn a_deleted_folder_starts_nothing_and_is_told_the_same_by_hand_and_on_time() {
                 automation.execution_revision,
                 request,
                 true,
+                None,
                 None,
             )
             .unwrap_err()
@@ -1011,6 +1020,8 @@ fn failed_or_panicked_manual_launch_does_not_hide_missing_cleanup_forever() {
                     None,
                     true,
                     None,
+                    None,
+                    None,
                     &AccountRoute::Saved,
                     200,
                 )
@@ -1104,6 +1115,8 @@ fn a_first_command_that_never_started_fails_without_blocking_its_automation() {
                 None,
                 true,
                 None,
+                None,
+                None,
                 &AccountRoute::Saved,
                 200,
             )
@@ -1191,6 +1204,8 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     host.services().set_automations(Some(handle.clone()));
     let control = host.lock().unwrap().control_gate.clone();
@@ -1241,6 +1256,7 @@ fn proposal_inspection_does_not_wake_scheduler_but_a_new_decline_does() {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: SessionMode::Fresh,
             reuse_minutes: None,
@@ -1431,6 +1447,8 @@ fn idle_handle(
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }))
 }
 
@@ -1472,6 +1490,7 @@ fn an_automation_answering_prompts_stays_on_when_it_cannot_start() {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
@@ -1586,6 +1605,7 @@ fn a_retry_without_its_folder_pauses_only_an_automation_that_answers_no_prompts(
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Reuse,
                 reuse_minutes: None,
@@ -1690,6 +1710,7 @@ fn an_automation_answering_prompts_outlives_its_provider() {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,
@@ -1823,6 +1844,7 @@ impl OneChat {
                 account_chosen: false,
                 precheck: None,
                 command: None,
+                bot: Default::default(),
             },
         )
         .unwrap();
@@ -2348,6 +2370,8 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     // Exercise both retire-on-idle and retain-for-reuse policies. Each uses
     // a real offline native actor held busy beyond the cleanup grace.
@@ -2367,6 +2391,7 @@ fn busy_cleanup_preserves_schedule_and_never_reenables_explicit_pause() {
                         timezone: "UTC".into(),
                     }),
                     builtin: None,
+                    bot: Default::default(),
                     visibility: None,
                     session_mode: mode,
                     reuse_minutes: None,
@@ -2623,6 +2648,8 @@ fn scheduler_retries_a_panicked_tick_and_stops() {
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     let (reported, received) = std::sync::mpsc::channel();
     let thread = std::thread::spawn(move || {
@@ -2665,6 +2692,8 @@ fn empty_scheduler_waits_for_an_event_instead_of_a_fixed_tick() {
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     let wake = handle.clone();
     let (reported, received) = std::sync::mpsc::channel();
@@ -2725,6 +2754,8 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     assert_eq!(handle.tick(&host).unwrap(), None);
 }
@@ -2804,6 +2835,8 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     save_unconfirmed_owner(&handle.0.root, &claim.firing);
     let gate = host.lock().unwrap().control_gate.clone();
@@ -3034,6 +3067,8 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
     let control = host.lock().unwrap().control_gate.clone();
     let exclusive = control.exclusive();
@@ -3220,6 +3255,7 @@ fn crash_recovered_accepted_firing_retries_immediately_while_failed_firing_backs
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
@@ -3397,6 +3433,7 @@ fn unlaunched_precheck_claim_runs_once_after_restart_for_manual_scheduled_and_me
                 agent: spec.clone(),
                 when,
                 builtin: None,
+                bot: Default::default(),
                 visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
@@ -3633,6 +3670,7 @@ fn unlaunched_precheck_claim_honors_cancel_and_disable_without_running() {
         agent: spec.clone(),
         when,
         builtin: None,
+        bot: Default::default(),
         visibility: None,
         session_mode: SessionMode::Fresh,
         reuse_minutes: None,
@@ -3856,6 +3894,8 @@ fn unreadable_lease_stays_interrupted_and_blocks_updates() {
                 Uuid::new_v4(),
                 None,
                 true,
+                None,
+                None,
                 None,
                 &AccountRoute::Saved,
                 200,
@@ -4089,6 +4129,8 @@ fn already_stuck_unlaunched_precheck_comes_free_without_reboot() {
             slots: Mutex::default(),
             unsent: Mutex::default(),
             unretired: Mutex::default(),
+            command_triggers: Default::default(),
+            command_in_flight: Default::default(),
         }));
 
         // Same boot, no reboot: observation frees the stuck firing cleanly.
@@ -4248,6 +4290,8 @@ fn unlaunched_precheck_claim_with_deleted_target_fails_cleanly_without_looping()
         slots: Mutex::default(),
         unsent: Mutex::default(),
         unretired: Mutex::default(),
+        command_triggers: Default::default(),
+        command_in_flight: Default::default(),
     }));
 
     // Delete the target directory before restart recovery runs.

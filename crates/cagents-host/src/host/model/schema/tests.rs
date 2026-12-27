@@ -744,6 +744,7 @@ fn published_eighteen_adds_only_empty_attention_outbox_and_preserves_audit() {
                 timezone: "UTC".into(),
             }),
             builtin: None,
+            bot: Default::default(),
             visibility: None,
             session_mode: SessionMode::Reuse,
             reuse_minutes: None,

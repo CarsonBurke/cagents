@@ -52,6 +52,7 @@ fn definition(target: Target, when: When) -> Definition {
         },
         when,
         builtin: None,
+        bot: Default::default(),
         visibility: Some(Visibility::Headless),
         session_mode: SessionMode::Fresh,
         reuse_minutes: None,
