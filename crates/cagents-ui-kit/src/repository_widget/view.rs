@@ -977,9 +977,6 @@ pub(super) fn file_menu<'a, M: Clone + 'static>(
     rows
 }
 
-/// What a diff header's scope takes: its longest choice and the chevron.
-const DIFF_HEADER_SCOPE_WIDTH: f32 = 112.0;
-
 /// The comparison whose notes belong beside its controls. Without lines to
 /// show, the pane says it in their place.
 fn noted_diff(runtime: &RepositoryRuntime) -> Option<&DiffModel> {
@@ -3514,8 +3511,6 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
         crate::ui_controls::select::select(names, selected, move |index| actions[index].clone())
             .name("Compare")
             .placeholder("Compare")
-            // One width for every choice, so choosing moves nothing.
-            .width(DIFF_HEADER_SCOPE_WIDTH)
             .text_size(crate::design::TEXT_CAPTION)
             .quiet(),
         "What the file is compared against",
