@@ -10077,10 +10077,10 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
     }
 }
 
-/// The inspector's toggle ends the open header's action cluster, beside the
-/// control before it, with no gap that reads as a separate group.
+/// The open inspector's toggle ends the title's line, over the line of
+/// actions on the chat's folder.
 #[test]
-fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
+fn inspector_open_header_keeps_its_toggle_over_the_folders_actions() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     #[derive(Default)]
     struct HeaderBounds {
@@ -10132,21 +10132,26 @@ fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
     );
     let panel = bounds.panel.expect("mounted inspector");
     let toggle = bounds.toggle.expect("header toggle");
-    let adjacent = bounds
+    let (beside, beneath): (Vec<&iced::Rectangle>, Vec<&iced::Rectangle>) = bounds
         .controls
         .iter()
-        .filter(|control| {
-            control.x >= panel.x
-                && control.x < toggle.x
-                && control.y < toggle.y + toggle.height
-                && control.y + control.height > toggle.y
-        })
-        .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
-        .expect("an actual adjacent header control, not just its short label");
-    let gap = toggle.x - adjacent.x - adjacent.width;
+        .filter(|control| control.x >= panel.x && control.y + control.height > toggle.y)
+        .partition(|control| control.y < toggle.y + toggle.height);
+    assert!(!beside.is_empty(), "the title is a control of its own");
+    for control in beside {
+        assert!(
+            control.x + control.width <= toggle.x,
+            "{control:?} comes before the toggle {toggle:?}"
+        );
+    }
+    let next = beneath
+        .iter()
+        .map(|control| control.y - toggle.y - toggle.height)
+        .min_by(f32::total_cmp)
+        .expect("the folder's actions");
     assert!(
-        (0.0..step::GAP_S - 0.1).contains(&gap),
-        "control {adjacent:?} sits right before toggle {toggle:?}"
+        next < step::GAP_S,
+        "the actions follow right under the toggle {toggle:?}, not {next} on"
     );
 }
 
