@@ -81,7 +81,7 @@ pub enum AgentCommand {
         )]
         model: Option<String>,
         #[arg(long, value_name = "MODE")]
-        #[arg(help = "Permissions. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
+        #[arg(help = "Permissions. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
             value_parser = permission_mode)]
         permission_mode: Option<String>,
         /// The provider's effort name, such as low or high; omitted, it goes
