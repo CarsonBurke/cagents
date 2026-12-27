@@ -2105,7 +2105,7 @@ mod tests {
         );
         let mut composer = crate::chat_ui::quotes::Composer::default();
         assert!(composer.quote(&quote));
-        assert_eq!(composer.quotes()[0].place(), "a reported edit");
+        assert_eq!(composer.quotes()[0].place(), "an agent’s edit");
         assert_eq!(composer.quotes()[0].path(), "src/lib.rs");
     }
 

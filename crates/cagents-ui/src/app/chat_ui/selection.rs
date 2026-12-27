@@ -22,7 +22,7 @@ pub(super) use document::{Bookmark, Catalog, Source};
 
 // Ctrl+A and Ctrl+C go to whichever selection, this or a rendered Markdown
 // scope's, a press or focus last landed in.
-use crate::text_selection::keyboard_owner;
+use crate::text_selection::{document::edge_delta, keyboard_owner};
 
 #[cfg(test)]
 pub(super) fn transcript<'a>(
@@ -1730,16 +1730,6 @@ impl Operation for DragScroll {
                 content,
             );
         }
-    }
-}
-
-fn edge_delta(pointer: Point, viewport: Rectangle) -> f32 {
-    if pointer.y < viewport.y {
-        -((viewport.y - pointer.y) * 0.3).clamp(2.0, 30.0)
-    } else if pointer.y > viewport.y + viewport.height {
-        ((pointer.y - viewport.y - viewport.height) * 0.3).clamp(2.0, 30.0)
-    } else {
-        0.0
     }
 }
 
