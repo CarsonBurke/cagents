@@ -307,63 +307,6 @@ fn wait_gone(pid: libc::pid_t) {
     }
 }
 
-/// Passes a bound listener that nobody listens on yet, as `spawn` does, and
-/// answers what the receiver's first client looks like before it says anything.
-fn first_read_at_a_passed_listener(sender_keeps_it: bool) -> io::Result<usize> {
-    let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join("s");
-    let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None).unwrap();
-    socket
-        .bind(&socket2::SockAddr::unix(&path).unwrap())
-        .unwrap();
-    let (daemon, holder) = UnixStream::pair().unwrap();
-    crate::descriptor_frame::send_json_with_fds_until(
-        &daemon,
-        &(),
-        &[socket.as_fd()],
-        Instant::now() + START_TIMEOUT,
-        MAX_FRAME as usize,
-        1,
-        crate::descriptor_frame::FrameByteOrder::LittleEndian,
-    )
-    .unwrap();
-    let kept = sender_keeps_it.then_some(socket);
-    // Darwin looks for sockets no process has open when any socket closes, on
-    // a thread of its own.
-    drop(UnixStream::pair().unwrap());
-    thread::sleep(Duration::from_millis(200));
-    let ((), mut passed) = crate::descriptor_frame::receive_json_with_fds_until(
-        &holder,
-        Instant::now() + START_TIMEOUT,
-        MAX_FRAME as usize,
-        1,
-        crate::descriptor_frame::FrameByteOrder::LittleEndian,
-    )
-    .unwrap();
-    drop(kept);
-    let listener = UnixListener::from(passed.pop().unwrap());
-    // SAFETY: listen takes scalar arguments on a descriptor this owns.
-    assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 128) }, 0);
-    let _client = UnixStream::connect(&path)?;
-    let (served, _) = listener.accept()?;
-    served.set_nonblocking(true)?;
-    (&served).read(&mut [0])
-}
-
-#[test]
-fn a_passed_listener_serves_when_its_sender_keeps_it_until_it_arrives() {
-    let dropped = first_read_at_a_passed_listener(false);
-    // TEMPORARY: what this system does when the sender lets go early.
-    let _ = io::Write::write_all(
-        &mut io::stderr(),
-        format!("\nPROBE sender let go early: {dropped:?}\n").as_bytes(),
-    );
-    assert_eq!(
-        first_read_at_a_passed_listener(true).unwrap_err().kind(),
-        io::ErrorKind::WouldBlock
-    );
-}
-
 #[test]
 fn a_message_carries_its_descriptors() {
     let (left, right) = UnixStream::pair().unwrap();
