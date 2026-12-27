@@ -2239,27 +2239,26 @@ impl State {
             if !items.is_empty() {
                 items.push(design::horizontal_rule());
             }
+            items.push(
+                widget::container(
+                    design::caption("Pin to")
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .padding([space::XS, design::list::INSET])
+                .into(),
+            );
             for column in Column::ALL {
                 let current = item.pinned && item.column == column;
-                let description = if current {
-                    "Pinned here"
-                } else if column == item.derived {
-                    "Where its state puts it"
-                } else {
-                    "Pin here"
-                };
                 items.push(owned(
                     MenuTarget::Pin(Some(column)),
-                    popover_item(
-                        if current {
-                            Icon::Check.handle()
-                        } else {
-                            Icon::Board.handle()
-                        },
+                    popover_choice(
+                        Icon::Board.handle(),
                         column.label(),
-                        description,
+                        "",
+                        current,
                         Action::Pin(card.clone(), Some(column)),
                     )
+                    .name(format!("Pin to {}", column.label()))
                     .on_press_maybe((!current).then(|| Action::Pin(card.clone(), Some(column)))),
                 ));
             }
