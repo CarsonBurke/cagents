@@ -983,7 +983,11 @@ impl fmt::Display for RoutingRefusal {
             Self::UsageUnconfirmed { gap } => {
                 write!(f, "Model usage limit could not be verified because {gap}")
             }
-            Self::Limited { .. } => f.write_str("The provider is limiting usage"),
+            Self::Limited { reset_ms: Some(_) } => f.write_str("The provider is limiting usage"),
+            // The provider said no, and none of its figures says why.
+            Self::Limited { reset_ms: None } => {
+                f.write_str("The provider isn't taking work on this account right now")
+            }
             Self::PermissionDenied => f.write_str("Permission denied"),
             Self::AccountUnavailable => f.write_str("Account unavailable"),
             Self::LowAllowance {
