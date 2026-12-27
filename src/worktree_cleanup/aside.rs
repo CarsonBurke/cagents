@@ -36,6 +36,7 @@ use crate::{
     fs_safety::{self, Root},
     git_lock::GitFileLock,
     process::{CancellationToken, CommandSpec},
+    user_runtime::{OwnedLock, owned_file_lock},
 };
 
 /// Below a repository's common directory.
@@ -160,9 +161,9 @@ impl Lock {
                 .open(path)?;
             // Held until the name is gone. Whoever else clears abandoned locks
             // takes it too, so this never removes one that Git makes next.
-            if !try_lock(&file)? {
+            let Some(file) = try_lock(file)? else {
                 return Err(io::Error::other("something holds it"));
-            }
+            };
             if ours(&file.metadata()?) && ours(&fs::symlink_metadata(path)?) {
                 fs::remove_file(path)?;
             }
@@ -186,6 +187,9 @@ pub(super) struct Removal {
     /// Open and locked for as long as the removal runs, and any Git command
     /// that has its [`Hold`].
     file: Arc<File>,
+    /// Whether a Git command may have a [`Hold`], and so still need the lock
+    /// once the removal is dropped.
+    shared: bool,
     /// Where the record without its decision ends.
     undecided: u64,
     /// Whether the record ends in [`UNCHECKED`].
@@ -226,15 +230,12 @@ fn hidden(id: uuid::Uuid) -> OsString {
     format!("{HIDDEN}{}", id.simple()).into()
 }
 
-fn try_lock(file: &File) -> io::Result<bool> {
-    // SAFETY: the descriptor is open for the whole call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let error = io::Error::last_os_error();
-    match error.kind() {
-        io::ErrorKind::WouldBlock => Ok(false),
-        _ => Err(error),
+/// Locks `file`, unless something else has.
+fn try_lock(file: File) -> io::Result<Option<OwnedLock>> {
+    match owned_file_lock(file, libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -397,6 +398,7 @@ impl Removal {
             id,
             record,
             file: Arc::new(file),
+            shared: false,
             undecided,
             unchecked: decision == UNCHECKED,
             decided: false,
@@ -410,15 +412,15 @@ impl Removal {
     }
 
     fn write_record(path: &Path, line: &[u8], being_made: bool) -> io::Result<File> {
-        let mut file = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)?;
-        match try_lock(&file) {
-            Ok(true) => {}
-            Ok(false) => return Err(io::Error::other("its record is in use")),
+        let mut file = match try_lock(file) {
+            Ok(Some(file)) => file,
+            Ok(None) => return Err(io::Error::other("its record is in use")),
             // Another daemon would take a running one for one cut short.
             Err(error) if is_unsupported(&error) || error.raw_os_error() == Some(libc::ENOLCK) => {
                 return Err(io::Error::other(if being_made {
@@ -428,14 +430,15 @@ impl Removal {
                 }));
             }
             Err(error) => return Err(error),
-        }
-        file.write_all(line)?;
+        };
+        file.file_mut().write_all(line)?;
         synced(file.sync_all())?;
-        Ok(file)
+        Ok(file.into_file())
     }
 
     /// What a Git command needs to work on the worktree.
-    pub(super) fn to_share(&self) -> Hold {
+    pub(super) fn share(&mut self) -> Hold {
+        self.shared = true;
         Hold(Arc::clone(&self.file))
     }
 
@@ -814,12 +817,17 @@ fn whereabouts(at_place: Option<bool>, at_hidden: Option<bool>) -> Whereabouts {
 impl Drop for Removal {
     fn drop(&mut self) {
         // While the folder is elsewhere, only the record says so.
-        if self.keep {
-            return;
+        if !self.keep {
+            let path = records(&self.common).join(self.id.to_string());
+            if let Err(error) = fs::remove_file(&path) {
+                tracing::warn!(path = %path.display(), %error, "the record of a worktree removal was kept");
+            }
         }
-        let path = records(&self.common).join(self.id.to_string());
-        if let Err(error) = fs::remove_file(&path) {
-            tracing::warn!(path = %path.display(), %error, "the record of a worktree removal was kept");
+        // Closing it isn't enough: a process that another thread is starting
+        // has a copy until it runs its program, and whoever asks again
+        // meanwhile would take this for a removal still going on.
+        if !self.shared {
+            let _ = self.file.unlock();
         }
     }
 }
@@ -1113,7 +1121,7 @@ pub fn make_whole(
     // would leave some behind.
     removal.adopt().map_err(text)?;
     removal.keep = true;
-    let hold = removal.to_share();
+    let hold = removal.share();
     let taken = make(removal.reason().trim_end(), &hold)
         .and_then(|()| removal.adopt().map_err(text))
         .and_then(|()| removal.take_unused(path).map_err(text))
@@ -1190,15 +1198,14 @@ pub fn underway(project: &Path, path: &Path, reason: &str) -> Option<Progress> {
         Err(_) => return Some(unfinished),
     };
     // Shared, so that two who ask don't take each other for the removal.
-    // SAFETY: the descriptor is open for the whole call.
-    let free = unsafe { libc::flock(record.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0;
-    let running = !free && io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock;
-    if running {
+    if matches!(record.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
         return Some(Progress::Running);
     }
+    // Let go of with the answer, whatever process is being started meanwhile.
+    let record = OwnedLock::held(record);
     let mut text = Vec::new();
     let decided = !being_made
-        && (&record).take(RECORD_LIMIT).read_to_end(&mut text).is_ok()
+        && (&*record).take(RECORD_LIMIT).read_to_end(&mut text).is_ok()
         && text
             .strip_suffix(DECIDED)
             .is_some_and(|line| line.ends_with(b"\n"));
@@ -1251,14 +1258,14 @@ fn recover_those(project: &Path, due: impl Fn(uuid::Uuid) -> bool) {
 
 fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     let name = records(common).join(id.to_string());
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&name)?;
-    if !try_lock(&file)? {
+    let Some(mut file) = try_lock(file)? else {
         return Ok(());
-    }
+    };
     // Whoever held it may have finished just now.
     if !fs::symlink_metadata(&name).is_ok_and(|named| {
         file.metadata()
@@ -1267,7 +1274,7 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
         return Ok(());
     }
     let mut text = Vec::new();
-    (&mut file).take(RECORD_LIMIT).read_to_end(&mut text)?;
+    file.file_mut().take(RECORD_LIMIT).read_to_end(&mut text)?;
     let Some(end) = text.iter().position(|byte| *byte == b'\n') else {
         return Err(io::Error::other("it can't be read"));
     };
@@ -1281,7 +1288,8 @@ fn resume(common: &Path, id: uuid::Uuid) -> io::Result<()> {
     let removal = Removal {
         id,
         record,
-        file: Arc::new(file),
+        file: Arc::new(file.into_file()),
+        shared: false,
         undecided: end as u64 + 1,
         unchecked: decision == UNCHECKED,
         decided: !decision.is_empty() && decision != UNCHECKED,
@@ -1473,7 +1481,8 @@ impl Removal {
             }
             if is_free(path) {
                 let service = crate::repository::RepositoryService::system("git");
-                super::retire(&service, &self.common, path, &self.to_share(), None)
+                let hold = self.share();
+                super::retire(&service, &self.common, path, &hold, None)
                     .map_err(io::Error::other)?;
             } else if !self.is_back(path)?
                 // A later worktree's record can have the same inode.
