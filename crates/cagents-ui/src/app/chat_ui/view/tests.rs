@@ -14451,22 +14451,6 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     assert!(route(Named::ArrowLeft, none, &list(true)).is_none());
 }
 
-/// The hint says which named skills reach the agent as words, and why.
-#[test]
-fn the_unloaded_hint_names_the_skills_and_the_rule() {
-    assert_eq!(
-        unloaded_hint(&["/beta"], chat::SkillReach::Leading).as_deref(),
-        Some("/beta goes as plain text: only a skill that starts the message is loaded with it")
-    );
-    assert_eq!(
-        unloaded_hint(&["/skill:b", "/skill:c"], chat::SkillReach::First).as_deref(),
-        Some(
-            "/skill:b, /skill:c go as plain text: only the first skill a message names is loaded with it"
-        )
-    );
-    assert_eq!(unloaded_hint(&[], chat::SkillReach::Leading), None);
-}
-
 /// The composer is the product's primary input: the chords must reach the
 /// send controls, and nothing else may submit a half-written message.
 #[test]

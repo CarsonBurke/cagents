@@ -2643,22 +2643,6 @@ enum CompletionKey {
     Dismiss,
 }
 
-/// What the composer says of the skills a draft names that `reach` leaves
-/// unloaded, or `None` when it loads them all.
-fn unloaded_hint(unloaded: &[&str], reach: chat::SkillReach) -> Option<String> {
-    let rule = match reach {
-        _ if unloaded.is_empty() => return None,
-        chat::SkillReach::Leading => "only a skill that starts the message is loaded with it",
-        chat::SkillReach::First => "only the first skill a message names is loaded with it",
-        chat::SkillReach::Anywhere => return None,
-    };
-    let verb = if unloaded.len() == 1 { "goes" } else { "go" };
-    Some(format!(
-        "{} {verb} as plain text: {rule}",
-        unloaded.join(", ")
-    ))
-}
-
 /// The completion list as the keyboard sees it: the highlighted choice,
 /// and whether Enter chooses it.
 #[derive(Debug, Clone)]

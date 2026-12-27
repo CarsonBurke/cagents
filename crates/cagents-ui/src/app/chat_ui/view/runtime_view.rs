@@ -3583,21 +3583,6 @@ impl Runtime {
                     .into(),
             );
         }
-        // A skill the provider will not load reaches the agent as words; the
-        // draft says so rather than let the name pass for one that runs.
-        let reach = snapshot.capabilities.skill_reach;
-        let unloaded = if reach == chat::SkillReach::Anywhere || snapshot.skills.is_empty() {
-            Vec::new()
-        } else {
-            completion::unloaded(&self.composer.text(), &snapshot.skills, reach)
-        };
-        if let Some(hint) = unloaded_hint(&unloaded, reach) {
-            content.push(
-                design::caption(hint)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-        }
         let attachment_tray = self.attachment_tray(target, transitioning);
         let pictures = self.pictures_above(target, transitioning, pane_height);
         if let Some(transfer) = self.attachment_transfer_row(target) {
