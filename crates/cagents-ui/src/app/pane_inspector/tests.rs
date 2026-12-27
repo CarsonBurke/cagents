@@ -7,16 +7,22 @@ use super::*;
 fn the_inspector_toggle_stays_pressed_while_a_dialog_disables_it() {
     use iced_accessibility::accesskit::Toggled;
     let card = CardId::new();
-    for modal_open in [false, true] {
+    let mut settings = AppSettings::default();
+    for (every_pane, modal_open) in [(true, false), (true, true), (false, false), (false, true)] {
+        settings.inspector_toggle_every_pane = every_pane;
+        let name = if every_pane {
+            "Inspectors"
+        } else {
+            "Toggle inspector"
+        };
         for (open, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
             let nodes = super::super::tests::accessible_nodes(
                 &mut pane_inspector_toggle_view(
                     card,
                     widget::Id::new("inspector.toggle"),
                     open,
-                    None,
+                    &ToggleReach::of(&settings),
                     modal_open,
-                    None,
                 ),
                 &crate::ui_controls::accessibility_probe::headless_renderer(),
                 iced::Size::new(200.0, 200.0),
@@ -32,9 +38,7 @@ fn the_inspector_toggle_stays_pressed_while_a_dialog_disables_it() {
                 "open {open}, dialog {modal_open}"
             );
             assert!(
-                toggle
-                    .label()
-                    .is_some_and(|name| name.starts_with("Toggle inspector")),
+                toggle.label().is_some_and(|label| label.starts_with(name)),
                 "open {open}: {:?}",
                 toggle.label()
             );
@@ -509,7 +513,7 @@ fn a_window_saved_before_inspectors_opened_by_default_closes_none_by_choice() {
         restored.choices(|_| true),
         Choices {
             opened: vec![panes[2]],
-            closed: Vec::new(),
+            ..Choices::default()
         }
     );
     // As does a window saved with its one inspector closed.
@@ -819,6 +823,7 @@ fn every_inspector_opens_and_closes_at_once_as_each_panes_choice() {
     let mut restored = PaneInspectors::restore_choices(Choices {
         opened: vec![docked],
         closed: Vec::new(),
+        every: None,
     });
     assert!(restored.set_all_open([(docked, false)], false, None, now));
     restored.sync(
@@ -1236,6 +1241,7 @@ fn closing_a_docked_inspector_directly_returns_focus_to_its_pane() {
 #[test]
 fn the_strip_toggle_skips_pages_and_hides_where_no_pane_has_an_inspector() {
     let (mut app, terminal, page) = page_app(&CardKind::Settings);
+    app.settings.inspector_toggle_every_pane = false;
     assert_eq!(app.strip_inspectors_state(), Some(false));
     assert!(app.all_inspectors_control().is_some());
     let palette_label = |app: &Cagents| {
@@ -1287,10 +1293,88 @@ fn the_strip_toggle_skips_pages_and_hides_where_no_pane_has_an_inspector() {
 
     // With no pane that has an inspector, there is nothing to toggle.
     let mut empty = super::super::tests::context_inspector_test_app(false);
+    empty.settings.inspector_toggle_every_pane = false;
     assert_eq!(empty.strip_inspectors_state(), None);
     assert!(empty.all_inspectors_control().is_none());
     assert_eq!(palette_label(&empty), None);
     drop(empty.update(Message::ToggleAllInspectors));
+}
+
+/// A press on one pane's toggle leaves every pane's inspector as it leaves
+/// that one's, whatever each was: those of other channels and of panes opened
+/// later too. The window header then has no second button for the same.
+#[test]
+fn a_panes_toggle_answers_for_every_pane_unless_the_setting_makes_it_its_own() {
+    let (mut app, terminal) = split_app();
+    drop(app.clone_focused_pane());
+    let split = app.workspace.focused().unwrap();
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal) && !app.pane_inspectors.is_open(split));
+    assert!(app.all_inspectors_control().is_none());
+
+    // The closed one opens, and the open one stays open.
+    drop(app.update(Message::ToggleInspectorsFrom(split)));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal) && app.pane_inspectors.is_open(split));
+
+    // A pane that isn't on screen follows.
+    drop(app.workspace.hide_card(split));
+    drop(app.update(Message::ToggleInspectorsFrom(terminal)));
+    app.settle_pane_inspectors();
+    drop(app.workspace.show_card(split));
+    app.sync_pane_inspectors();
+    for card in [terminal, split] {
+        assert!(!app.pane_inspectors.is_open(card));
+        assert!(app.pane_shows_inspector_toggle(card));
+    }
+
+    // So does one opened afterwards, here or after a restart.
+    assert!(app.settings.inspector_open_by_default);
+    let choices = app.saved_inspector_choices();
+    assert_eq!(choices.every, Some(false));
+    let json = serde_json::to_string(&choices).unwrap();
+    let mut restored =
+        PaneInspectors::restore_choices(serde_json::from_str(&json).unwrap()).with_default(true);
+    let later = CardId::new();
+    for inspectors in [&mut app.pane_inspectors, &mut restored] {
+        assert!(!inspectors.starts_open_by_default(later));
+    }
+    // Until the setting for new panes changes.
+    app.set_inspectors_open_by_default(false);
+    app.set_inspectors_open_by_default(true);
+    assert!(app.pane_inspectors.starts_open_by_default(later));
+
+    app.settings.inspector_toggle_every_pane = false;
+    assert!(app.all_inspectors_control().is_some());
+    drop(app.update(Message::TogglePaneInspector(split)));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(split) && !app.pane_inspectors.is_open(terminal));
+}
+
+/// Pressed in a pane too narrow to dock its inspector, the toggle shows it
+/// there over the content, and leaves the others beside theirs.
+#[test]
+fn a_narrow_panes_toggle_shows_its_inspector_over_the_content() {
+    let (mut app, terminal) = split_app();
+    drop(app.clone_focused_pane());
+    let narrow = app.workspace.focused().unwrap();
+    app.workspace
+        .set_card_width(narrow, crate::workspace::CardWidth::Fraction(0.25))
+        .unwrap();
+    drop(app.update(Message::ToggleInspectorsFrom(terminal)));
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_open(terminal) && app.pane_too_narrow(narrow));
+
+    drop(app.update(Message::ToggleInspectorsFrom(narrow)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(narrow),
+        Some(InspectorLayout::Overlay)
+    );
+    assert_eq!(
+        app.pane_inspector_layout(terminal),
+        Some(InspectorLayout::Docked)
+    );
 }
 
 #[test]

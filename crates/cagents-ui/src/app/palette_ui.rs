@@ -2581,8 +2581,7 @@ impl Cagents {
                 let label = match descriptor.action {
                     Command::ToggleAllInspectors => match self.strip_inspectors_state() {
                         None => return None,
-                        Some(true) => "Hide all inspectors",
-                        Some(false) => "Show all inspectors",
+                        Some(open) => pane_inspector::all_inspectors_label(open),
                     },
                     Command::ToggleWorkspace if !self.slots_enabled() => return None,
                     Command::ToggleCheckouts if !self.sidebar_checkouts_enabled() => return None,

@@ -1,6 +1,6 @@
 //! Top-right pane corner actions that stay hidden at rest and fade in when the
 //! pointer enters the pane's top band or when one of the controls takes
-//! keyboard focus.
+//! keyboard focus. The last of them may show at rest instead; see [`Resting`].
 //!
 //! Nothing reserves room for these controls at rest and nothing shifts when
 //! they appear. The controls remain in the focus order and accessibility tree
@@ -128,9 +128,19 @@ impl<Message> Widget<Message, Theme, Renderer> for FadedIcon {
     }
 }
 
+/// What of the actions shows while the pointer and the keyboard are elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Resting {
+    /// None of them.
+    Hidden,
+    /// The last, in the corner itself: the actions are a row, whose last
+    /// child doesn't read the [`Fade`].
+    Last,
+}
+
 /// Overlays optional top-right `actions` on `content` without reserving space.
 ///
-/// The group stays invisible at rest and fades in over [`HOVER_DURATION`] when
+/// What `resting` leaves out stays invisible at rest and fades in over [`HOVER_DURATION`] when
 /// the pointer enters the top `band_height` logical pixels of the pane (or the
 /// group itself), or reveals immediately when a control inside `actions` holds
 /// keyboard focus. Passing `None` keeps the same widget tree shape around
@@ -138,6 +148,7 @@ impl<Message> Widget<Message, Theme, Renderer> for FadedIcon {
 pub fn corner_actions<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     actions: Option<Element<'a, Message>>,
+    resting: Resting,
     fade: Fade,
     band_height: f32,
     inset: Padding,
@@ -149,6 +160,7 @@ pub fn corner_actions<'a, Message: 'a>(
             actions.unwrap_or_else(|| widget::Space::new().into()),
         ],
         has_actions,
+        resting,
         fade,
         band_height: band_height.max(0.0),
         inset,
@@ -161,6 +173,7 @@ const ACTIONS: usize = 1;
 struct CornerActions<'a, Message> {
     children: [Element<'a, Message>; 2],
     has_actions: bool,
+    resting: Resting,
     fade: Fade,
     band_height: f32,
     inset: Padding,
@@ -205,6 +218,16 @@ impl<Message> CornerActions<'_, Message> {
             height: self.band_height.min(bounds.height),
             ..bounds
         }
+    }
+
+    /// Where the action that shows at rest is, of those laid out in `layout`.
+    fn resting_bounds(&self, layout: Layout<'_>) -> Option<Rectangle> {
+        if !self.has_actions || self.resting == Resting::Hidden {
+            return None;
+        }
+        let actions = nth(layout, ACTIONS);
+        let last = actions.children().next_back()?;
+        Some(last.with_virtual_offset(actions.virtual_offset()).bounds())
     }
 
     fn current_alpha(&self, state: &State, now: Instant) -> f32 {
@@ -370,6 +393,10 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
             && pill.width > 0.0
             && cursor.is_over(pill)
             && cursor.is_over(*viewport);
+        let over_resting = over_pill
+            && self
+                .resting_bounds(layout)
+                .is_some_and(|bounds| cursor.is_over(bounds));
 
         let (alpha, focused, live) = {
             let state = tree.state.downcast_mut::<State>();
@@ -407,13 +434,13 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
         self.fade.set(alpha);
 
         let visible = alpha > 0.0;
-        let pill_live = visible && live;
+        let on_actions = over_resting || (visible && live && over_pill);
         let pointer = matches!(event, Event::Mouse(_) | Event::Touch(_));
         let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)));
 
         let was_captured = shell.is_event_captured();
         if self.has_actions {
-            let actions_cursor = if (!pointer && !redraw) || (pill_live && over_pill) {
+            let actions_cursor = if (!pointer && !redraw) || on_actions {
                 cursor
             } else {
                 mouse::Cursor::Unavailable
@@ -432,7 +459,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
         let captured_by_actions = !was_captured && shell.is_event_captured();
 
         if !captured_by_actions {
-            let content_cursor = if pill_live && over_pill {
+            let content_cursor = if on_actions {
                 mouse::Cursor::Unavailable
             } else {
                 cursor
@@ -486,7 +513,10 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
             && pill.width > 0.0
             && cursor.is_over(pill)
             && cursor.is_over(*viewport);
-        if over_pill && (state.focused || self.fade.get() > 0.0) {
+        let over_resting = self
+            .resting_bounds(layout)
+            .is_some_and(|bounds| cursor.is_over(bounds) && cursor.is_over(*viewport));
+        if over_resting || (over_pill && (state.focused || self.fade.get() > 0.0)) {
             return self.children[ACTIONS].as_widget().mouse_interaction(
                 &tree.children[ACTIONS],
                 nth(layout, ACTIONS),
@@ -525,7 +555,10 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
             && pill.width > 0.0
             && cursor.is_over(pill)
             && cursor.is_over(*viewport);
-        let content_cursor = if visible && over_pill {
+        let resting = self.resting_bounds(layout);
+        let over_resting =
+            resting.is_some_and(|bounds| cursor.is_over(bounds) && cursor.is_over(*viewport));
+        let content_cursor = if over_resting || (visible && over_pill) {
             mouse::Cursor::Unavailable
         } else {
             cursor
@@ -541,29 +574,46 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
             viewport,
         );
 
-        if !self.has_actions || !visible {
-            state.shown_frame.set(false);
+        state.shown_frame.set(self.has_actions && visible);
+        // At rest, only the action that shows then is drawn, on a surface of
+        // its own that the others' grows from.
+        let (surface, clip) = if self.has_actions && visible {
+            (pill, *viewport)
+        } else if let Some(resting) = resting
+            && let Some(clip) = resting.intersection(viewport)
+        {
+            (resting, clip)
+        } else {
             return;
-        }
-        state.shown_frame.set(true);
+        };
 
-        renderer.with_layer(*viewport, |renderer| {
-            let mut bg: Color = theme.cosmic().bg_color().into();
-            bg.a *= alpha;
-            let border_color = design::muted_icon_color(theme).scale_alpha(0.30 * alpha);
-            renderer.fill_quad(
-                renderer::Quad {
-                    bounds: pill,
-                    border: Border {
-                        color: border_color,
-                        width: design::BORDER_WIDTH,
-                        radius: design::RADIUS_S.into(),
+        renderer.with_layer(clip, |renderer| {
+            let mut fill = |bounds: Rectangle, alpha: f32| {
+                let mut bg: Color = theme.cosmic().bg_color().into();
+                bg.a *= alpha;
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: Border {
+                            color: design::muted_icon_color(theme).scale_alpha(0.30 * alpha),
+                            width: design::BORDER_WIDTH,
+                            radius: design::RADIUS_S.into(),
+                        },
+                        ..Default::default()
                     },
-                    ..Default::default()
-                },
-                bg,
-            );
-            let actions_cursor = if over_pill && alpha >= 0.99 {
+                    bg,
+                );
+            };
+            match resting {
+                // Alone in the group, or alone in view.
+                Some(resting) if surface == resting => fill(resting, 1.0),
+                Some(resting) => {
+                    fill(resting, 1.0 - alpha);
+                    fill(surface, alpha);
+                }
+                None => fill(surface, alpha),
+            }
+            let actions_cursor = if over_resting || (over_pill && alpha >= 0.99) {
                 cursor
             } else {
                 mouse::Cursor::Unavailable
@@ -589,7 +639,8 @@ impl<Message> Widget<Message, Theme, Renderer> for CornerActions<'_, Message> {
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
         let state = tree.state.downcast_ref::<State>();
-        let revealed = self.has_actions && (state.focused || state.fade_anim.value());
+        let revealed = self.has_actions
+            && (self.resting == Resting::Last || state.focused || state.fade_anim.value());
         if revealed {
             overlay::from_children(
                 &mut self.children,
@@ -664,6 +715,7 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Msg {
         Content,
+        Hidden,
         Action,
     }
 
@@ -686,6 +738,7 @@ mod tests {
             corner_actions(
                 content,
                 Some(action.into()),
+                Resting::Hidden,
                 fade,
                 56.0,
                 Padding::ZERO.top(12.0).right(12.0),
@@ -830,5 +883,67 @@ mod tests {
             &mut messages,
         );
         assert_eq!(fade.get(), 1.0);
+    }
+
+    /// At rest the last action takes presses while the one before it, out of
+    /// sight, leaves them to the content.
+    #[test]
+    fn the_last_action_can_stay_at_rest() {
+        let fade = Fade::new();
+        let content = widget::button::custom(
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .on_press(Msg::Content);
+        let hidden = crate::ui_controls::icon_button(crate::ui_controls::Icon::Repeat, "Swap")
+            .fade(fade.clone())
+            .on_press(Msg::Hidden);
+        let resting =
+            crate::ui_controls::icon_button(crate::ui_controls::Icon::SplitPanel, "Toggle")
+                .on_press(Msg::Action);
+        let mut element: Element<'static, Msg> = corner_actions(
+            content,
+            Some(widget::row::with_children(vec![hidden.into(), resting.into()]).into()),
+            Resting::Last,
+            fade.clone(),
+            56.0,
+            Padding::ZERO.top(12.0).right(12.0),
+        );
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let size = Size::new(400.0, 300.0);
+        let mut tree = Tree::new(&element);
+        let node =
+            element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+        let layout = Layout::new(&node);
+        let actions = nth(layout, ACTIONS);
+        let mut centers = actions.children().map(|action| action.bounds().center());
+        let (hidden, resting) = (centers.next().unwrap(), centers.next().unwrap());
+        // The first press comes before the pointer was ever in the pane.
+        let mut press = |at: Point| {
+            let mut messages = Vec::new();
+            for event in [
+                mouse::Event::ButtonPressed(mouse::Button::Left),
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+            ] {
+                element.as_widget_mut().update(
+                    &mut tree,
+                    &Event::Mouse(event),
+                    layout,
+                    mouse::Cursor::Available(at),
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut messages),
+                    &Rectangle::with_size(size),
+                );
+            }
+            messages
+        };
+        assert_eq!(press(hidden), [Msg::Content]);
+        assert_eq!(press(resting), [Msg::Action]);
     }
 }

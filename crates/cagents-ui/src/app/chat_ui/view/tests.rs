@@ -9981,7 +9981,7 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
 }
 
 #[test]
-fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
+fn the_first_message_rests_clear_of_the_inspector_toggle_and_ends_with_the_composer() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     struct Bounds {
         toggle: widget::Id,
@@ -10063,9 +10063,10 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
         let reading = width.min(super::super::layout::READING_COLUMN);
         assert_eq!(composer.x, (width - reading) / 2.0 + step::GAP_M);
         assert_eq!(composer.width, reading - 2.0 * step::GAP_M);
-        // With the floating toggle hidden at rest, transcript rows use the
-        // full reading column right edge matching the composer instead of
-        // reserving a 50px gap beside user messages.
+        assert!(
+            row.x + row.width <= button.x || row.y >= button.y + button.height,
+            "{width}: the toggle {button:?} covers the first message {row:?}"
+        );
         assert!(
             (row.x + row.width - (composer.x + composer.width)).abs() <= 1.0,
             "{width}: row {row:?} should match composer right edge {composer:?}"
@@ -10180,11 +10181,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| {
-                node.node()
-                    .label()
-                    .is_some_and(|label| label.starts_with("Toggle inspector"))
-            })
+            .find(|node| node.node().label() == Some("Inspectors"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);

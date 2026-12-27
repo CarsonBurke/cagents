@@ -146,6 +146,7 @@ pub enum SettingsField {
     ShowMentionedPullRequests,
     PullRequestCopyFormat,
     InspectorOpenByDefault,
+    InspectorToggleEveryPane,
     InspectorShowWork,
     InspectorWidth,
     RelaunchAgentsOnUpgrade,
@@ -471,6 +472,7 @@ impl SettingsField {
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
             Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show it with each pane",
+            Self::InspectorToggleEveryPane => "Show or hide it in every pane at once",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Width",
             Self::NotifyMergedWorktrees => "Tell me when a merged worktree still has my files",
@@ -568,6 +570,7 @@ impl SettingsField {
             | Self::DictationModel
             | Self::DictationSends => SettingsCategory::NativeChat,
             Self::InspectorOpenByDefault
+            | Self::InspectorToggleEveryPane
             | Self::InspectorShowWork
             | Self::InspectorWidth
             | Self::ShowMentionedPullRequests
@@ -888,6 +891,7 @@ pub struct SettingsDraft {
     pub(crate) show_mentioned_pull_requests: bool,
     pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
+    pub(crate) inspector_toggle_every_pane: bool,
     pub(crate) inspector_show_work: bool,
     pub(crate) inspector_width: String,
     pub(crate) relaunch_agents_on_upgrade: bool,
@@ -1069,6 +1073,7 @@ impl SettingsDraft {
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
             pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
+            inspector_toggle_every_pane: settings.inspector_toggle_every_pane,
             inspector_show_work: settings.inspector_show_work,
             inspector_width: settings.inspector_width.to_string(),
             relaunch_agents_on_upgrade: settings.relaunch_agents_on_upgrade,
@@ -1189,6 +1194,9 @@ impl SettingsDraft {
             }
             SettingsField::InspectorOpenByDefault => {
                 self.inspector_open_by_default = value == "true"
+            }
+            SettingsField::InspectorToggleEveryPane => {
+                self.inspector_toggle_every_pane = value == "true"
             }
             SettingsField::InspectorShowWork => self.inspector_show_work = value == "true",
             SettingsField::InspectorWidth => self.inspector_width = value,
@@ -1692,6 +1700,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.inspector_open_by_default = enabled)
             .map_err(|_| "Choose whether inspectors open with each pane.".to_owned()),
+        SettingsField::InspectorToggleEveryPane => value
+            .parse::<bool>()
+            .map(|enabled| next.inspector_toggle_every_pane = enabled)
+            .map_err(|_| "Choose whether the inspector button is every pane's.".to_owned()),
         SettingsField::InspectorShowWork => value
             .parse::<bool>()
             .map(|enabled| next.inspector_show_work = enabled)
