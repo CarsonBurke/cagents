@@ -211,6 +211,138 @@ done
     daemon.join().unwrap();
 }
 
+/// Non-secret model catalog RPC (`models.catalog.v1`) works for both user and
+/// hosted-agent callers, refreshes via usage-free probes, and never exposes
+/// filesystem paths.
+#[test]
+fn model_catalog_is_readable_by_hosted_agents_without_exposing_paths() {
+    use crate::{
+        account::probe, agent::Provider, control::ControlClient, host::fixture_test,
+        process::CommandSpec, terminal_ipc::named::ModelCatalog,
+    };
+    use std::{
+        fs,
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        thread,
+    };
+
+    const ROOT: &str = "CAGENTS_TEST_MODEL_CATALOG_ROOT";
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        let directory = fixture_test::root("model-catalog-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::model_catalog_is_readable_by_hosted_agents_without_exposing_paths"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .env("CODEX_HOME", root.join("codex"))
+            .timeout(Duration::from_secs(20));
+        fixture_test::run(&command);
+        return;
+    };
+
+    let bin = root.join("bin");
+    let home = root.join("codex");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir(&home).unwrap();
+    let program = bin.join("codex");
+    fs::write(&program, r#"#!/bin/sh
+echo start >> "$CODEX_HOME/asked"
+while IFS= read -r line; do
+    case "$line" in
+        *'"method":"initialize"'*) printf '%s\n' '{"id":1,"result":{}}' ;;
+        *'"method":"model/list"'*) printf '%s\n' '{"id":4,"result":{"data":[{"model":"gpt-6.3-astra","displayName":"GPT-6.3-Astra","isDefault":true,"supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"high"}]}]}}' ;;
+        *'"method":"config/read"'*) printf '%s\n' '{"id":5,"result":{"config":{}}}' ;;
+        *'"method":"account/'*) echo usage >> "$CODEX_HOME/asked" ;;
+    esac
+done
+"#).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    probe::set_fixture_search_path(bin.into_os_string());
+
+    let host = fixture();
+    let store = crate::host::model::Registry::at(&root.join("workspace.sqlite3")).unwrap();
+    host.lock().unwrap().install_model(store);
+    let (_, agent_authority) = crate::host::candidates::tests::shell_in(&host, &root);
+
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+
+    // Refresh populates the cache via a hosted-agent authority without
+    // touching usage endpoints.
+    let report = client
+        .model_catalog(
+            ModelCatalog {
+                authority: agent_authority.clone(),
+                provider: Some(Provider::Codex),
+                account: None,
+                refresh: true,
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.providers.len(), 1);
+    let codex = &report.providers[0];
+    assert_eq!(codex.provider, Provider::Codex);
+    assert!(codex.installed);
+    assert_eq!(codex.default_model.as_deref(), Some("gpt-6.3-astra"));
+    assert_eq!(codex.models.len(), 1);
+    assert_eq!(codex.models[0].id, "gpt-6.3-astra");
+    assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "start\n");
+
+    // Subsequent cached read does not invoke the provider CLI again.
+    let cached = client
+        .model_catalog(
+            ModelCatalog {
+                authority: agent_authority.clone(),
+                provider: Some(Provider::Codex),
+                account: None,
+                refresh: false,
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.providers[0].models[0].id, "gpt-6.3-astra");
+    assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "start\n");
+
+    // Resolution on the returned report resolves `astra` -> `codex/gpt-6.3-astra`.
+    assert_eq!(
+        crate::model_catalog::resolve("astra", None, Some(Provider::Claude), &cached),
+        crate::model_catalog::Resolution::Resolved {
+            provider: Provider::Codex,
+            model: "gpt-6.3-astra".into(),
+            label: "GPT-6.3-Astra".into(),
+        }
+    );
+
+    // Non-secret invariant: no filesystem home paths appear in the serialized reply.
+    let serialized = serde_json::to_string(&cached).unwrap();
+    assert!(
+        !serialized.contains(&home.display().to_string()),
+        "filesystem home path leaked into ModelCatalog reply: {serialized}"
+    );
+
+    // Person-only `account_models` remains denied on an authenticated agent connection.
+    client.authenticate(agent_authority).unwrap();
+    assert!(matches!(
+        client.account_models(vec![crate::account::Account::system(Provider::Codex).id()]),
+        Err(crate::control::ControlError::Remote {
+            code: ProtocolErrorCode::PermissionDenied,
+            ..
+        })
+    ));
+
+    drop(client);
+    daemon.join().unwrap();
+}
+
 /// A sign-in finished in a window of another computer settles whose login
 /// the device's is, even when it named the same one before. Any other check
 /// from there leaves the disagreement standing.

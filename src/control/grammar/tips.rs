@@ -48,8 +48,11 @@ const ELSEWHERE: &[(&str, &[&str], &str)] = &[
     ),
     ("agent", &["resume", "reopen"], "resume"),
     ("agent", &["result", "output"], "agent status"),
+    ("agent", &["model", "models"], "models"),
     ("account", &["usage", "status"], "account info"),
     ("account", &["use", "switch"], "account default"),
+    ("account", &["model", "models"], "models"),
+    ("provider", &["model", "models"], "models"),
     ("automation", &["start", "trigger"], "automation run-now"),
     ("automation", &["log", "logs"], "automation history"),
     ("automation", &["reject"], "automation decline"),
@@ -237,6 +240,9 @@ mod tests {
             ),
             ("agent show", "`cagents agent status`"),
             ("agent logs", "`cagents transcript`"),
+            ("agent models", "`cagents models`"),
+            ("account models", "`cagents models`"),
+            ("provider models", "`cagents models`"),
             ("agents", "`cagents agent`"),
             ("providers", "`cagents provider`"),
             ("candidate", "`cagents candidates`"),
@@ -289,6 +295,8 @@ mod tests {
             ("channel create --title Side", "channel spawn --title Side"),
             ("terminal start", "terminal spawn"),
             ("terminal read 1a2b", "terminal snapshot 1a2b"),
+            ("model list", "models list"),
+            ("model neon", "models neon"),
         ] {
             let parsed = |arguments: &str| {
                 let words = ["cagents"].into_iter().chain(arguments.split(' '));

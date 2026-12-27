@@ -21,6 +21,99 @@ mod console;
 /// The providers an agent can be spawned with: those with native chat.
 const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp";
 
+/// Resolves `--model` on `agent spawn` against the daemon's cached model
+/// catalog, inferring the provider when unambiguous. Falls back cleanly when
+/// talking to an older daemon that predates `models.catalog.v1`.
+fn resolve_spawn_model(
+    session: &mut Session,
+    raw_model: &str,
+    explicit_provider: Option<cagents::agent::Provider>,
+    caller_provider: Option<cagents::agent::Provider>,
+) -> Result<(Option<cagents::agent::Provider>, Option<String>), AppError> {
+    let (prefix_provider, stripped) = cagents::model_catalog::split_provider_prefix(raw_model);
+    if let (Some(named), Some(expected)) = (prefix_provider, explicit_provider)
+        && named != expected
+    {
+        return Err(super::models::resolution_error(
+            cagents::model_catalog::Resolution::ProviderMismatch {
+                query: raw_model.to_owned(),
+                named,
+                expected,
+            },
+        ));
+    }
+    let scoped_provider = explicit_provider.or(prefix_provider);
+    let authority = session.context.authority.clone();
+    let report = match session.client() {
+        Ok(client) => super::models::fetch_report(client, authority, scoped_provider, None, false)?,
+        Err(_) => None,
+    };
+    let Some(report) = report else {
+        // Older daemon without `models.catalog.v1`: honor an explicit
+        // `<provider>/<id>` prefix and otherwise pass the raw model through.
+        return match scoped_provider {
+            Some(p) => Ok((Some(p), Some(stripped.to_owned()))),
+            None if caller_provider.is_some() => Ok((None, Some(raw_model.to_owned()))),
+            None => Err(AppError::new("agent_request", CHOOSE_PROVIDER)),
+        };
+    };
+    resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &report)
+}
+
+fn resolve_spawn_model_in_report(
+    raw_model: &str,
+    explicit_provider: Option<cagents::agent::Provider>,
+    caller_provider: Option<cagents::agent::Provider>,
+    report: &cagents::model_catalog::Report,
+) -> Result<(Option<cagents::agent::Provider>, Option<String>), AppError> {
+    use cagents::agent::Provider;
+    use cagents::model_catalog::{Resolution, resolve, split_provider_prefix};
+
+    let (prefix_provider, stripped) = split_provider_prefix(raw_model);
+    match resolve(raw_model, explicit_provider, caller_provider, report) {
+        Resolution::Resolved {
+            provider, model, ..
+        } => Ok((Some(provider), Some(model))),
+        err @ (Resolution::Ambiguous { .. } | Resolution::ProviderMismatch { .. }) => {
+            Err(super::models::resolution_error(err))
+        }
+        not_found @ Resolution::NotFound { .. } => {
+            // When the caller explicitly named a provider (via `--provider`,
+            // `--account`, or `<provider>/...`), keep passing unlisted IDs
+            // through so full/unlisted provider IDs (e.g. Claude/Codex) and
+            // uncached catalogs continue working as before.
+            if let Some(provider) = explicit_provider.or(prefix_provider) {
+                return Ok((Some(provider), Some(stripped.to_owned())));
+            }
+            // When `--provider` was omitted from an agent session whose own
+            // provider has no cached catalog yet (or for explicit Claude
+            // full IDs / aliases), preserve passthrough to the caller's
+            // provider. Otherwise surface the self-correcting error.
+            if let Some(cp) = caller_provider {
+                let caller_has_models = report
+                    .providers
+                    .iter()
+                    .find(|pm| pm.provider == cp)
+                    .is_some_and(|pm| !pm.models.is_empty());
+                let claude_unlisted = cp == Provider::Claude && {
+                    let bare = raw_model
+                        .split_once('[')
+                        .map_or(raw_model, |(bare, _)| bare);
+                    raw_model.contains("claude")
+                        || matches!(
+                            bare,
+                            "opus" | "sonnet" | "haiku" | "fable" | "best" | "opusplan"
+                        )
+                };
+                if !caller_has_models || claude_unlisted {
+                    return Ok((Some(cp), Some(raw_model.to_owned())));
+                }
+            }
+            Err(super::models::resolution_error(not_found))
+        }
+    }
+}
+
 /// The harness the person set for new chats, for an agent spawned from no
 /// agent's session, and what is said when another stands in for it. The
 /// provider has to be named where they set none, or `snapshot`, the daemon's
@@ -2264,40 +2357,109 @@ pub(super) fn execute_with_context(
                 || std::env::current_dir().map_err(|e| AppError::new("target", e)),
             )?;
             let caller_view = caller.as_ref().and_then(|caller| caller.view_scope.clone());
+            let caller_provider = caller.as_ref().and_then(|caller| caller.provider);
             // An agent's own mode bounds what it starts, whatever its person
             // set for their new chats.
-            let from_agent = caller
-                .as_ref()
-                .is_some_and(|caller| caller.provider.is_some());
+            let from_agent = caller_provider.is_some();
+
+            // Resolve `--account` early when `--provider` is omitted so an
+            // unambiguous account (such as `--account plan4` or
+            // `--account codex/carsonburke22`) can also infer the provider.
+            let (account_provider, resolved_account) = match (provider, account) {
+                (Some(explicit), Some(reference)) => (
+                    Some(explicit),
+                    Some(
+                        super::accounts::reference::resolve_optional(
+                            Some(reference),
+                            Some(explicit),
+                        )?
+                        .unwrap(),
+                    ),
+                ),
+                (None, Some(reference)) => {
+                    let resolved = super::accounts::reference::resolve(reference, None)?;
+                    let inferred = cagents::agent::Provider::ALL.into_iter().find(|p| {
+                        resolved
+                            .id
+                            .as_str()
+                            .strip_prefix(p.executable())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                    });
+                    (inferred, Some(resolved.id))
+                }
+                (_, None) => (None, None),
+            };
+            let explicit_provider = provider.or(account_provider);
+
+            // Resolve `--model` against the daemon's cached model catalog
+            // (supporting exact IDs, `<provider>/<id>`, and short family names
+            // like `neon` or `astra`, and inferring `--provider` when
+            // unambiguous).
+            let (model_provider, model) = match model {
+                Some(raw_model) => resolve_spawn_model(
+                    &mut session,
+                    &raw_model,
+                    explicit_provider,
+                    caller_provider,
+                )?,
+                None => (None, None),
+            };
+
             // The agent runs as a native conversation, so a provider cagents
             // has no native chat for, named or the caller's own, is refused.
-            let (provider, stand_in) = match provider.or(caller.and_then(|caller| caller.provider))
-            {
-                Some(provider) if provider.has_native_chat() => (provider, None),
-                Some(provider) => {
-                    return Err(AppError::new(
-                        "agent_request",
-                        format!("{} {CHOOSE_PROVIDER}", provider.native_chat_refusal()),
-                    ));
+            let portable_permission = permission_mode
+                .as_deref()
+                .and_then(cagents::agent_execution::permission::PortablePermission::parse);
+            let (provider, stand_in) =
+                match explicit_provider.or(model_provider).or(caller_provider) {
+                    Some(provider) if provider.has_native_chat() => (provider, None),
+                    Some(provider) => {
+                        return Err(AppError::new(
+                            "agent_request",
+                            format!("{} {CHOOSE_PROVIDER}", provider.native_chat_refusal()),
+                        ));
+                    }
+                    // A provider-specific permission mode without a provider asks
+                    // for no provider in particular; a portable level (`read-only`,
+                    // `ask`, `edit`, `full`) applies to the chosen default harness.
+                    None if permission_mode.is_some() && portable_permission.is_none() => {
+                        return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
+                    }
+                    None => chosen_harness(&session.accounts()?)?,
+                };
+
+            let permission_mode = match (permission_mode, portable_permission) {
+                (Some(_), Some(portable)) => Some(
+                    portable
+                        .resolve(provider)
+                        .map_err(|message| AppError::new("agent_request", message))?
+                        .to_owned(),
+                ),
+                (Some(mode), None) => {
+                    if let Err(message) = provider.check_permission_mode(&mode) {
+                        return Err(AppError::new(
+                            "agent_request",
+                            format!(
+                                "{message}, or a portable level: {}",
+                                cagents::agent_execution::permission::PortablePermission::NAMES
+                                    .join(", ")
+                            ),
+                        ));
+                    }
+                    Some(mode)
                 }
-                // An account, model or permission mode is one provider's, so
-                // naming one without it asks for no provider in particular.
-                None if account.is_some() || model.is_some() || permission_mode.is_some() => {
-                    return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
+                (None, _) => {
+                    // A daemon from before it started agents on the person's
+                    // defaults would start this one in the provider's own mode
+                    // unsaid.
+                    if !from_agent && !session.client()?.supports(Capability::StartAgent) {
+                        fixed_permission_mode(&session.accounts()?, provider)?
+                    } else {
+                        None
+                    }
                 }
-                None => chosen_harness(&session.accounts()?)?,
             };
-            // A daemon from before it started agents on the person's defaults
-            // would start this one in the provider's own mode unsaid.
-            let permission_mode = if permission_mode.is_none()
-                && !from_agent
-                && !session.client()?.supports(Capability::StartAgent)
-            {
-                fixed_permission_mode(&session.accounts()?, provider)?
-            } else {
-                permission_mode
-            };
-            let account = super::accounts::reference::resolve_optional(account, Some(provider))?;
+            let account = resolved_account;
             let request = Submit {
                 name,
                 destination: Destination::New(Spec {

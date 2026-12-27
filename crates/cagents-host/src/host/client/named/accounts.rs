@@ -225,6 +225,196 @@ pub(super) fn models(
     reply::<AccountModels>(frame, proof, encoded, Vec::new())
 }
 
+/// Non-secret model catalog across configured providers and accounts, admitted
+/// under the same baseline read permission as [`report`].
+pub(super) fn model_catalog(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        account::{
+            Account, UsageStatus, cache::Cache, home::Homes, info::Query, probe, registry::Store,
+        },
+        agent::Provider,
+        model_catalog::{AccountCatalogInput, Report, aggregate_provider},
+    };
+
+    let ModelCatalog {
+        authority,
+        provider: filter_provider,
+        account: filter_account,
+        refresh,
+    } = payload::<ModelCatalog>(frame)?;
+    let gate = control_gate(host);
+    let shared = gate.shared();
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::Agent {
+            authority: authority.clone(),
+            operation: crate::agent_execution::Operation::AccountInfo(Query {
+                provider: filter_provider,
+                account: filter_account.clone(),
+                refresh: false,
+            }),
+        },
+    )?;
+    let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
+    let registry = Store::installation()
+        .ok_or_else(|| invalid("Account registry is unavailable".into()))?
+        .load()
+        .map_err(|error| invalid(error.to_string()))?;
+    if registry.is_newer() {
+        return Err(invalid(
+            "Account registry needs a newer cagents version".into(),
+        ));
+    }
+    let homes = Homes::installation();
+    let configured = registry.accounts(homes.as_ref());
+    let selected_accounts: Vec<Account> = configured
+        .iter()
+        .filter(|account| {
+            filter_provider.is_none_or(|p| account.provider == p)
+                && filter_account.as_ref().is_none_or(|id| account.id() == *id)
+        })
+        .cloned()
+        .collect();
+    if filter_account.is_some() && selected_accounts.is_empty() {
+        return Err(invalid(
+            "No configured account matches --account and --provider".into(),
+        ));
+    }
+
+    let cache = Cache::installation();
+    if refresh {
+        let mut to_refresh: Vec<Account> = selected_accounts
+            .iter()
+            .filter(|account| {
+                !account.is_brokered()
+                    && crate::host::account_lifecycle::ensure_paths(host, account.resolved_home())
+                        .is_ok()
+            })
+            .cloned()
+            .collect();
+        if filter_account.is_none()
+            && filter_provider.is_none_or(|p| p == Provider::Omp)
+            && !to_refresh.iter().any(|a| a.provider == Provider::Omp)
+        {
+            let omp = Account::system(Provider::Omp);
+            if crate::host::account_lifecycle::ensure_paths(host, omp.resolved_home()).is_ok() {
+                to_refresh.push(omp);
+            }
+        }
+        // Release control admission while CLIs answer, as `models` does.
+        drop(shared);
+        let _ = crate::host::account_refresh::run_foreground(
+            host,
+            crate::host::account_refresh::list_models(to_refresh, cache.clone()),
+        )?;
+    }
+
+    let now = crate::chat::now_ms().unwrap_or_default();
+    let search_path = probe::current_search_path();
+    let installed = probe::provider_installations(search_path.as_deref());
+    let mut entries = cache
+        .as_ref()
+        .map(|cache| cache.load(now))
+        .unwrap_or_default();
+    host.reported_limits()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .apply_entries(&configured, &mut entries, now);
+    let provider_catalogs = cache
+        .as_ref()
+        .map(|cache| cache.catalog_observations(now))
+        .unwrap_or_default();
+    let account_catalogs = cache
+        .as_ref()
+        .map(|cache| cache.account_catalogs(now))
+        .unwrap_or_default();
+
+    let providers_to_list: Vec<Provider> = match filter_provider {
+        Some(provider) => vec![provider],
+        None if filter_account.is_some() => selected_accounts
+            .iter()
+            .map(|a| a.provider)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+        None => Provider::ALL.to_vec(),
+    };
+
+    let mut providers = Vec::with_capacity(providers_to_list.len());
+    for provider in providers_to_list {
+        let is_installed = installed.get(&provider).copied().unwrap_or(false);
+        let inputs: Vec<AccountCatalogInput<'_>> = selected_accounts
+            .iter()
+            .filter(|account| account.provider == provider)
+            .map(|account| {
+                let entry = account.cache_key().and_then(|key| entries.get(&key));
+                let registered = account.registry_key().and_then(|key| {
+                    registry
+                        .registered()
+                        .iter()
+                        .find(|registered| registered.key == key)
+                });
+                let observed_email = entry
+                    .and_then(|e| e.identity.as_ref())
+                    .and_then(|id| id.email.as_deref())
+                    .filter(|s| !s.is_empty());
+                let registered_email = registered
+                    .and_then(|r| r.identity().email)
+                    .filter(|s| !s.is_empty());
+                let name = registry
+                    .label(account)
+                    .map(str::to_owned)
+                    .or_else(|| observed_email.map(str::to_owned))
+                    .or(registered_email)
+                    .unwrap_or_else(|| {
+                        if account.is_system() {
+                            "system login".into()
+                        } else {
+                            account.id().to_string()
+                        }
+                    });
+                let available = entry.is_none_or(|e| {
+                    !matches!(
+                        e.snapshot.summary_status(now),
+                        UsageStatus::Limited | UsageStatus::NeedsLogin
+                    )
+                });
+                let own_catalog = account
+                    .models_key()
+                    .and_then(|key| account_catalogs.get(&key));
+                AccountCatalogInput {
+                    name,
+                    is_default: registry.is_default(account),
+                    available,
+                    catalog: own_catalog,
+                }
+            })
+            .collect();
+        let omp_system_catalog = (provider == Provider::Omp)
+            .then(|| {
+                Account::system(Provider::Omp)
+                    .models_key()
+                    .and_then(|key| account_catalogs.get(&key))
+            })
+            .flatten();
+        let fallback = omp_system_catalog.or_else(|| provider_catalogs.get(&provider));
+        providers.push(aggregate_provider(provider, is_installed, inputs, fallback));
+    }
+
+    let report = Report {
+        sampled_at: now,
+        providers,
+        diagnostics: Vec::new(),
+    };
+    reply::<ModelCatalog>(frame, proof, ModelCatalogReply(report), Vec::new())
+}
+
 pub(super) fn route_chat(
     host: &SharedHost,
     client_id: ClientId,

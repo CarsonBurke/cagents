@@ -70,6 +70,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         MergePullRequest,
         MobileSessions,
         MobileSessionsV2,
+        ModelCatalog,
         PhoneWatching,
         PrepareTerminalTranscript,
         PresentNotices,

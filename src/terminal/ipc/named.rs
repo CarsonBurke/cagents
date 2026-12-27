@@ -1524,6 +1524,32 @@ impl Operation for AccountReport {
     }
 }
 
+/// Reads the non-secret cached model catalogs across configured providers and
+/// accounts, admitted under the same baseline read permission as
+/// [`AccountReport`]. With `refresh`, asks installed CLIs for current model
+/// lists without spending usage requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalog {
+    pub authority: crate::agent_execution::Authority,
+    pub provider: Option<crate::agent::Provider>,
+    pub account: Option<crate::account::AccountId>,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogReply(
+    #[serde(with = "automation_reply_json")] pub crate::model_catalog::Report,
+);
+
+impl Operation for ModelCatalog {
+    const CAPABILITY: Capability = Capability::ModelCatalog;
+    type Reply = ModelCatalogReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// A root Antigravity hook reports whether the lead has a turn in progress.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct TerminalHookActivity {

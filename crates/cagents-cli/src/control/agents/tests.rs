@@ -36,20 +36,23 @@ fn spawn_help_names_each_provider_s_own_permission_modes() {
     for mode in ["on-request/read-only", "never/danger-full-access"] {
         assert_eq!(permission_mode(mode).as_deref(), Ok(mode));
     }
+    for portable in cagents::agent_execution::permission::PortablePermission::NAMES {
+        assert_eq!(permission_mode(portable).as_deref(), Ok(portable));
+    }
     for mode in ["Default", "", "yolo/read-only", "never/full", "never/"] {
         assert!(permission_mode(mode).is_err(), "{mode}");
     }
     let help = argument.get_help().unwrap().to_string();
-    for provider in Provider::ALL {
-        let named = format!(
-            "{}: {}",
-            provider.label(),
-            provider.permission_mode_choices()
-        );
-        assert!(
-            help.contains(&format!("{named}.")) || help.ends_with(&named),
-            "{help} lacks {named}"
-        );
+    for portable in cagents::agent_execution::permission::PortablePermission::NAMES {
+        assert!(help.contains(portable), "{help} lacks {portable}");
+    }
+    for example in [
+        "acceptEdits",
+        "on-request",
+        "always-ask",
+        "bypassPermissions",
+    ] {
+        assert!(help.contains(example), "{help} lacks {example}");
     }
 }
 
@@ -3799,6 +3802,143 @@ fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
         (Origin::Child { parent }, Surface::Chat, true),
     ] {
         assert_eq!(human(origin, surface, on), plain);
+    }
+}
+
+#[test]
+fn spawn_model_resolution_infers_provider_refuses_ambiguity_and_preserves_unlisted_passthrough() {
+    use cagents::agent::Provider;
+    use cagents::model_catalog::{ModelEntry, ProviderModels, Report};
+
+    let report = Report {
+        sampled_at: 1_000,
+        providers: vec![
+            ProviderModels {
+                provider: Provider::Antigravity,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("gemini-4-neon".into()),
+                models: vec![
+                    ModelEntry {
+                        id: "gemini-4-neon".into(),
+                        label: "Gemini Neon".into(),
+                        reasoning: vec!["low".into(), "high".into()],
+                        default: true,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                    ModelEntry {
+                        id: "gemini-pro-orchestrator-neon".into(),
+                        label: "Orchestrator (Neon)".into(),
+                        reasoning: vec![],
+                        default: false,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                    ModelEntry {
+                        id: "gemini-pro-orchestrator".into(),
+                        label: "Orchestrator (Carbon)".into(),
+                        reasoning: vec![],
+                        default: false,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                ],
+            },
+            ProviderModels {
+                provider: Provider::Codex,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("gpt-6.3-astra".into()),
+                models: vec![ModelEntry {
+                    id: "gpt-6.3-astra".into(),
+                    label: "GPT-6.3-Astra".into(),
+                    reasoning: vec!["low".into(), "high".into()],
+                    default: true,
+                    accounts: vec!["pro".into()],
+                    available_accounts: 1,
+                }],
+            },
+            ProviderModels {
+                provider: Provider::Claude,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("opus".into()),
+                models: vec![ModelEntry {
+                    id: "opus".into(),
+                    label: "Opus 5.6".into(),
+                    reasoning: vec!["low".into(), "high".into()],
+                    default: true,
+                    accounts: vec!["plan4".into()],
+                    available_accounts: 1,
+                }],
+            },
+        ],
+        diagnostics: Vec::new(),
+    };
+
+    // Infers Antigravity and Codex from short family names even when called from a Claude session.
+    assert_eq!(
+        resolve_spawn_model_in_report("neon", None, Some(Provider::Claude), &report).unwrap(),
+        (Some(Provider::Antigravity), Some("gemini-4-neon".into()))
+    );
+    assert_eq!(
+        resolve_spawn_model_in_report("astra", None, Some(Provider::Claude), &report).unwrap(),
+        (Some(Provider::Codex), Some("gpt-6.3-astra".into()))
+    );
+    // Ambiguous family name refuses with actionable retry command.
+    let err = resolve_spawn_model_in_report("orchestrator", None, None, &report).unwrap_err();
+    assert_eq!(err.kind, "ambiguous_model");
+    assert!(err.message.contains("agy/gemini-pro-orchestrator-neon"));
+    // Explicit `--provider` still passes unlisted full IDs through.
+    assert_eq!(
+        resolve_spawn_model_in_report("claude-fable-5-9", Some(Provider::Claude), None, &report)
+            .unwrap(),
+        (Some(Provider::Claude), Some("claude-fable-5-9".into()))
+    );
+    // Typo without `--provider` from a populated catalog is refused with a suggestion.
+    let typo =
+        resolve_spawn_model_in_report("noen", None, Some(Provider::Claude), &report).unwrap_err();
+    assert_eq!(typo.kind, "unknown_model");
+    assert!(
+        typo.message.contains("agy/gemini-4-neon"),
+        "{}",
+        typo.message
+    );
+}
+
+#[test]
+fn spawn_accepts_portable_permissions_flag_alias() {
+    let parsed = Cli::parse_arguments([
+        "cagents",
+        "agent",
+        "spawn",
+        "--model",
+        "astra",
+        "--permissions",
+        "full",
+        "Investigate",
+    ])
+    .unwrap();
+    match parsed.command {
+        TopCommand::Agent {
+            command:
+                AgentCommand::Spawn {
+                    model,
+                    permission_mode,
+                    ..
+                },
+        } => {
+            assert_eq!(model.as_deref(), Some("astra"));
+            assert_eq!(permission_mode.as_deref(), Some("full"));
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }
 
