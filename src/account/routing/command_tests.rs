@@ -351,6 +351,12 @@ fn keeps_weekly_evidence_when_the_session_window_has_reset() {
         candidate.outcome,
         Err(RoutingRefusal::Limited { reset_ms: None })
     );
+    // Codex refused with most of the week left, so no limit is blamed.
+    let (_, refusal) = decision.alternatives().next().unwrap();
+    assert_eq!(
+        refusal.to_string(),
+        "The provider isn't taking work on this account right now"
+    );
 }
 
 #[test]
@@ -513,6 +519,42 @@ fn a_model_is_bound_by_matching_windows_only() {
                 assert_eq!(score.remaining_basis_points, remaining, "{model:?}");
             }
             None => assert!(!score.safe(), "{model:?}: {score:?}"),
+        }
+    }
+}
+
+/// Claude can name Fable's allowance by a version behind the one in use. Once
+/// it is spent it refuses every Fable, and no other family.
+#[test]
+fn a_spent_fable_allowance_refuses_every_version_of_fable_alone() {
+    let id = Account::system(Provider::Claude).id();
+    let usage = claude::parse_usage(
+        &serde_json::json!({"rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": 24},
+            {"kind": "weekly_scoped", "percent": 100, "scope": {"model": {"display_name": "Fable 5.1"}}},
+        ]}}),
+        NOW,
+    );
+    let accounts = [account(&id, Provider::Claude, Some(&usage))];
+    for (model, refused) in [
+        (Some("claude-fable-5-1"), true),
+        (Some("claude-fable-5-2"), true),
+        (Some("claude-fable-5-2[1m]"), true),
+        (Some("fable"), true),
+        (Some("claude-opus-5-1"), false),
+        (Some("claude-sonnet-5-6"), false),
+        (Some("claude-haiku-5-5"), false),
+        (None, false),
+    ] {
+        let variants = [CommandVariant {
+            model,
+            ..variant(Provider::Claude)
+        }];
+        let decision = route(&variants, &accounts, None, NOW);
+        assert_eq!(decision.chosen().is_none(), refused, "{model:?}");
+        if refused {
+            let (_, reason) = decision.alternatives().next().unwrap();
+            assert_eq!(reason.to_string(), "0% left in Weekly · Fable 5.1");
         }
     }
 }

@@ -636,7 +636,7 @@ pub enum RefusalReason {
     AccountUnavailable,
     LowAllowance {
         window: ScoredWindow,
-        /// Remaining allowance after subtracting the in-flight debit.
+        /// Allowance the provider reported left: none.
         remaining_basis_points: u16,
         /// Unix milliseconds when all known low allowances have reset.
         reset_ms: Option<u64>,
