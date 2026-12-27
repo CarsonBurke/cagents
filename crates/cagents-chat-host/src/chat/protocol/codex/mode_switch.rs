@@ -1121,7 +1121,7 @@ impl Codex {
     pub(super) fn takes_work(&self, command: &Command) -> Result<(), String> {
         match command {
             Command::Prompt { text, .. } | Command::Slash { command: text }
-                if super::goal::arguments(text).is_some() =>
+                if chat::goal_arguments(text).is_some() =>
             {
                 if chat::rests_codex_goal(text) && !self.holds_a_goal() {
                     return Ok(());
