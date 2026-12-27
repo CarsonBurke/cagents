@@ -350,13 +350,16 @@ fn a_rescan_rereads_a_checkout_whose_settings_changed_during_its_read() {
     let checkout = Configured::new(CONFIGURED);
     let read = checkout.read(|| checkout.write("config", &shared));
     assert!(checkout.needs_rescan(&read));
-    // Git may have read the settings that have gone again.
-    checkout.write("config", CONFIGURED);
+    // Git may have read the settings that have gone again. Another branch's
+    // tell the file from the first one, which may have had the same inode.
+    let restored = with_another_branch(CONFIGURED);
+    checkout.write("config", &restored);
     assert!(checkout.needs_rescan(&read));
 
+    checkout.write("config", CONFIGURED);
     let read = checkout.read(|| {
         checkout.write("config", &shared);
-        checkout.write("config", CONFIGURED);
+        checkout.write("config", &restored);
     });
     assert!(checkout.needs_rescan(&read));
 }

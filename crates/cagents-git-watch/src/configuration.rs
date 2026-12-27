@@ -18,19 +18,52 @@ use cagents::model::ProjectId;
 
 use super::FileIdentity;
 
-/// How many parsed configurations to keep: one for each repository scanned at
-/// the same time, with a few to spare. One more only costs parsing again.
-const PARSED: usize = 8;
-
 /// What a repository's configuration held: a hash of each branch's settings,
 /// and one of everything else.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Settings {
     branches: BTreeMap<Vec<u8>, u64>,
     shared: u64,
-    /// Whether the file says all there is to know: Git would accept each line
-    /// of it, and it includes no other file.
+    /// Whether the file says all there is to know: each line has a form Git
+    /// accepts, no branch's settings count as shared, and it includes no other
+    /// file.
     complete: bool,
+}
+
+/// The versions of configuration files parsed last. All worktrees share the
+/// file, so each version is parsed once and not once for each of them.
+struct Parsed(Mutex<VecDeque<(FileIdentity, Arc<Settings>)>>);
+
+impl Parsed {
+    /// One for each repository scanned at the same time, with a few to spare.
+    /// One more only costs parsing again.
+    const KEPT: usize = 8;
+
+    const fn new() -> Self {
+        Self(Mutex::new(VecDeque::new()))
+    }
+
+    fn at(&self, path: &Path, identity: FileIdentity) -> Option<Arc<Settings>> {
+        let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let parsed = known()
+            .iter()
+            .find(|(version, _)| *version == identity)
+            .map(|(_, settings)| settings.clone());
+        let settings = match &parsed {
+            Some(settings) => settings.clone(),
+            None => Arc::new(Settings::parse(&std::fs::read(path).ok()?)),
+        };
+        // A write since `identity` was taken may be what was read.
+        if FileIdentity::of(path) != Some(identity) {
+            return None;
+        }
+        if parsed.is_none() {
+            let mut known = known();
+            known.truncate(Self::KEPT - 1);
+            known.push_front((identity, settings.clone()));
+        }
+        Some(settings)
+    }
 }
 
 /// The settings that can change what status says in a checkout of one branch:
@@ -57,30 +90,10 @@ impl Settings {
     }
 
     /// What the configuration at `path` holds, where it is still the version
-    /// `identity` names. All worktrees share the file, so each version is
-    /// parsed once and not once for each of them.
+    /// `identity` names.
     pub fn at(path: &Path, identity: FileIdentity) -> Option<Arc<Self>> {
-        static KNOWN: Mutex<VecDeque<(FileIdentity, Arc<Settings>)>> = Mutex::new(VecDeque::new());
-        let known = || KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-
-        let parsed = known()
-            .iter()
-            .find(|(version, _)| *version == identity)
-            .map(|(_, settings)| settings.clone());
-        let settings = match &parsed {
-            Some(settings) => settings.clone(),
-            None => Arc::new(Self::parse(&std::fs::read(path).ok()?)),
-        };
-        // A write since `identity` was taken may be what was read.
-        if FileIdentity::of(path) != Some(identity) {
-            return None;
-        }
-        if parsed.is_none() {
-            let mut known = known();
-            known.truncate(PARSED - 1);
-            known.push_front((identity, settings.clone()));
-        }
-        Some(settings)
+        static PARSED: Parsed = Parsed::new();
+        PARSED.at(path, identity)
     }
 
     /// Whether the file says all there is to know about the settings it holds.
@@ -171,6 +184,10 @@ impl Settings {
                 // comment ended in it, a section. Only its settings counting
                 // as shared is right for both.
                 section = (!continued).then(|| branch(line.trim_ascii())).flatten();
+                // The last section to name a setting decides its value. Which
+                // one that is can change with neither hash, where the settings
+                // of one branch are divided between them.
+                complete &= section.is_some() || !belongs_to_a_branch(line.trim_ascii());
             }
             match &section {
                 Some(branch) => match branches.get_mut(branch) {
@@ -220,6 +237,20 @@ fn includes_nothing(header: &[u8]) -> bool {
                     .strip_prefix(b"\"")
                     .and_then(|name| name.strip_suffix(b"\""))
                     .is_some_and(|name| unescape(name).is_some())
+        })
+}
+
+/// Whether `header` opens the section of a branch, in any of the ways to write
+/// one.
+fn belongs_to_a_branch(header: &[u8]) -> bool {
+    header
+        .strip_prefix(b"[")
+        .and_then(|header| header.split_at_checked(6))
+        .is_some_and(|(name, rest)| {
+            name.eq_ignore_ascii_case(b"branch")
+                && rest
+                    .first()
+                    .is_some_and(|byte| *byte == b'.' || byte.is_ascii_whitespace())
         })
 }
 
@@ -458,6 +489,7 @@ mod tests {
             CONFIG,
             "# note\n\n[core] \n\tbare\n\teditor = \"a;b\" ; \"note\n[a.b-c \"x \\\" y\"]\n\tk=\\\\\n",
             "[core]\r\n\tbare = false\r\n",
+            "[branch]\n\tautoSetupMerge = always\n[branches \"a\"]\n",
         ] {
             assert!(Settings::parse(text.as_bytes()).complete, "{text}");
         }
@@ -465,6 +497,10 @@ mod tests {
             "[include]\n\tpath = other\n",
             "[includeIf \"onbranch:a\"]\n\tpath = other\n",
             "[INCLUDE]\n\tpath = other\n",
+            // Settings of a branch that count as shared.
+            "[branch.a]\n\tremote = origin\n",
+            "[Branch \"a\"]\n\tremote = origin\n",
+            "[core]\n\t# note \\\n[branch \"a\"]\n\tremote = origin\n",
             // Cut short, or being written.
             "[core]\n\tbare = fal",
             "[core]\n\teditor = \"a\n",
@@ -491,16 +527,15 @@ mod tests {
         let config = root.path().join("config");
         std::fs::write(&config, CONFIG).unwrap();
         let first = FileIdentity::of(&config).unwrap();
-        let settings = Settings::at(&config, first).unwrap();
-        assert!(Arc::ptr_eq(
-            &settings,
-            &Settings::at(&config, first).unwrap()
-        ));
+        // Other tests share the one `Settings::at` uses.
+        let parsed = Parsed::new();
+        let settings = parsed.at(&config, first).unwrap();
+        assert!(Arc::ptr_eq(&settings, &parsed.at(&config, first).unwrap()));
         let lock = root.path().join("config.lock");
         std::fs::write(&lock, format!("{CONFIG}[core]\n\tbare = true\n")).unwrap();
         std::fs::rename(&lock, &config).unwrap();
-        assert!(Settings::at(&config, first).is_none());
+        assert!(parsed.at(&config, first).is_none());
         let second = FileIdentity::of(&config).unwrap();
-        assert_ne!(Settings::at(&config, second).unwrap(), settings);
+        assert_ne!(parsed.at(&config, second).unwrap(), settings);
     }
 }

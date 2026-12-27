@@ -736,7 +736,8 @@ pub struct Change {
     /// changed, the worktrees it is checked out in are named instead.
     pub configuration: bool,
     /// Metadata events may have been lost. Compare the index and the settings
-    /// that bear on each checkout with the last status read as well as the freshly listed branches and heads.
+    /// that bear on each checkout with the last status read, as well as the
+    /// freshly listed branches and heads.
     pub rescan: bool,
     pub topology: bool,
     pub membership: bool,
