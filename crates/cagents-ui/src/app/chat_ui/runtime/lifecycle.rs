@@ -134,7 +134,9 @@ impl Runtime {
         .then_some(self.target)
     }
 
-    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) -> bool {
+    /// What waits to be sent stays, for as long as the chat reconnects quietly;
+    /// see [`Cagents::give_up_put_off`].
+    pub(in crate::app) fn set_disconnected(&mut self, disconnected: bool) {
         let was_disconnected = self.disconnected;
         self.disconnected = disconnected;
         if disconnected {
@@ -143,13 +145,11 @@ impl Runtime {
             self.withdraw_send_answer();
             if !was_disconnected {
                 self.stop_on_return = None;
-                return self.abandon_waiting_commands();
             }
         } else {
             self.saved_view = None;
             self.connect = saved_view::Connect::default();
         }
-        false
     }
 
     /// The conversation's own transcript goes out of the reader's sight, with
@@ -297,12 +297,13 @@ impl Runtime {
     /// Whether something here acts on the chat's metadata while it is hidden.
     pub(in crate::app) fn sends_while_hidden(&self) -> bool {
         // A message asked back returns only on the provider's word, and what
-        // woke the chat goes once its provider is ready.
+        // woke the chat, or was put off, goes once its provider is ready.
         self.queued.is_some()
             || !self.followups.is_empty()
             || self.awaits_recall()
             || self.idle_resume.is_some()
             || self.stop_on_return.is_some()
+            || self.commands.awaits_chat()
             || self.send_under_way()
     }
 

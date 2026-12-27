@@ -82,6 +82,7 @@ use std::{
 mod automation;
 pub(in crate::host) mod network;
 mod waits;
+pub(in crate::host) use crate::chat::failure::SETTINGS_ON_THE_WAY;
 pub(in crate::host) use automation::{Routed, may_bill, route};
 use waits::{After, Begin, Followed};
 pub(super) use waits::{chats_out_of_usage, out_of_usage};
@@ -182,10 +183,6 @@ const STILL_STARTING: &str = "Not sent: this chat is still starting. Send again 
 /// How long a permission mode the person chose is watched for, so that what
 /// waits for it goes on once the process has it.
 const MODE_ARRIVES: Duration = Duration::from_secs(2 * 60);
-/// Why a conversation takes no settings while it is about to be given the ones
-/// it had.
-pub(in crate::host) const SETTINGS_ON_THE_WAY: &str =
-    "The conversation is starting again. Change its settings once it has.";
 /// Why a permission mode is refused that a later start wouldn't know of.
 const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";

@@ -1,7 +1,8 @@
 //! What becomes of the person's input when the daemon that hosts a terminal is
 //! replaced: the scripted one here takes some of it and says that it leaves.
 use cagents::terminal::{
-    KeyModifiers, MouseAction, MouseButton, SearchMatch, TerminalKey, ipc::WireTerminalEvent,
+    KeyModifiers, MouseAction, MouseButton, SearchMatch, TerminalKey,
+    ipc::{DAEMON_TAKING_OVER, WireTerminalEvent},
 };
 
 use super::{
