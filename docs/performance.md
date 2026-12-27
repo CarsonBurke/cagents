@@ -1114,10 +1114,12 @@ says what BENCH_DIR holds. A run takes about three minutes and a native
 session slot.
 
 Memory is the PSS of every process running from the app's own directory, plus
-its share of swap, so pages that processes share count once. Shells, the
-commands in terminals and the desktop are left out, and so is what the
-graphics driver holds, which has its own column. Each number is read once the
-app has been left alone for 20 s.
+its share of swap, so pages an app's processes share count once. A library that
+programs outside the app also use is divided among them all, so it depends a
+little on what else runs. Shells, the commands in terminals, helpers from
+elsewhere such as `git`, and the desktop are left out. What the graphics driver
+holds has its own column, which adds video memory and the system memory it
+uses. Each number is read once the app has been left alone for 20 s.
 
 Reference on fw16 (Ryzen 7 7840HS, 46 GiB, Fedora 44), three runs each, two apps
 at a time. Median and range, in MiB:
@@ -1130,7 +1132,11 @@ at a time. Median and range, in MiB:
 | VS Code 1.151.1 | 1,214 (1,147–1,315) | 1,063 (972–1,074) | 177 | 0.9% |
 
 Graphics memory and idle CPU, as a share of one core, are with ten terminals.
-Every run is in `fixtures/app-memory-reference.json`.
+Every run is in
+[`fixtures/app-memory-reference.json`](../fixtures/app-memory-reference.json).
+T3 Code's and Orca's first runs were discarded and repeated: the driver typed
+before a terminal was ready, so fewer than ten ran the work. The script now
+waits for each terminal and fails a run that doesn't end with ten.
 
 The website's performance page quotes the memory with ten terminals.
 
@@ -1139,8 +1145,8 @@ What to know before comparing:
 - Nothing is signed in and no agent runs, so this is what the apps cost by
   themselves. Claude Code and Codex use memory of their own in any of them.
 - Every app keeps its default settings, including how much terminal history it
-  keeps, except that VS Code doesn't ask whether to trust the project. VS Code opens its Copilot pane, and Orca two terminals of its own besides
-  the ten.
+  keeps, except that VS Code doesn't ask whether to trust the project. VS Code
+  opens its Copilot pane, and Orca two terminals of its own besides the ten.
 - cagents holds more graphics memory than T3 Code and Orca. On a computer whose
   graphics share the system's memory, that comes out of the same RAM.
 - cagents shows its last two terminals side by side; the others show one.

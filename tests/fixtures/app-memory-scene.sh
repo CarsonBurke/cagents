@@ -15,12 +15,13 @@
 # Nothing is signed in, and Claude Code and Codex are not on the app's PATH.
 # Run it on the build host, from a user shell. Two apps may run side by side;
 # don't run anything else from BENCH_DIR/apps meanwhile, since every process
-# started from there is counted.
+# started from there is counted. While an Electron app runs, any program on this
+# computer can drive it through its debugging port.
 set -euo pipefail
 
 here=$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 scene=$here/app-memory-scene
-[ $# -ge 3 ] || { sed -n '2,20p' "$0" >&2; exit 2; }
+[ $# -ge 3 ] || { sed -n '2,21p' "$0" >&2; exit 2; }
 bench=$(realpath "$1") app=$2 round=$3
 run=$bench/run/$app
 case $app in
@@ -61,15 +62,17 @@ fi
 # Some of these apps move their own processes to other scopes, so stopping the
 # session's scope doesn't end them all.
 stop() {
+    local ours
+    ours="^$(printf %s "$bench" | sed 's/[][\\.*^$+?(){}|]/\\&/g')/(apps|run)/$app/"
     systemctl --user stop "ams-$app.scope" 2>/dev/null || true
-    pkill -f "^$bench/(apps|run)/$app/" || true
+    pkill -f "$ours" || true
     sleep 1
-    pkill -KILL -f "^$bench/(apps|run)/$app/" || true
+    pkill -KILL -f "$ours" || true
     # The desktop's portals mount a filesystem in its runtime directory.
     local runtime mount
     runtime=$(cat "$run/runtime" 2>/dev/null) || return 0
     for mount in "$runtime"/{doc,gvfs}; do fusermount -uzq "$mount" 2>/dev/null || true; done
-    rm -rf --one-file-system -- "$runtime"
+    rm -rf --one-file-system -- "$runtime" || printf 'app-memory-scene: left %s behind\n' "$runtime" >&2
 }
 harness() {
     local desktop
@@ -80,11 +83,15 @@ harness() {
 measure() {
     sleep 20 # until what the last step started has finished
     /usr/bin/python3 -I "$scene/measure.py" "$bench" "$app" --seconds 30 --label "$1" --round "$round" |
-        tee -a "$bench/results.jsonl"
+        tee -a "$run/results.jsonl"
 }
 drive() { (cd "$bench" && timeout 120 node "$scene/drive.mjs" "$bench" "$app" "$port" "$scene/work.sh" "$1"); }
 
 stop
+if [ -n "$port" ] && (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+    printf 'app-memory-scene: port %s, which drives %s, is in use\n' "$port" "$app" >&2
+    exit 1
+fi
 rm -rf --one-file-system -- "$run"
 mkdir -p "$run"/{home,config/Code/User,data,cache,state,desktop,bin}
 # The system's programs, without the agents an app would start by itself.
@@ -126,3 +133,4 @@ for pid in $(pgrep -fx 'sleep 100000'); do
 done
 [ "$running" = 10 ] || { printf 'app-memory-scene: %s ran the work in %s terminals, not 10\n' "$app" "$running" >&2; exit 1; }
 measure terminals
+cat "$run/results.jsonl" >>"$bench/results.jsonl"

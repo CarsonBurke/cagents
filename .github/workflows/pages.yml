@@ -10,6 +10,8 @@ on:
       # The docs pages are the guides in docs/, and the download page shows
       # the installation guide's commands.
       - "docs/*.md"
+      # A test holds the memory comparison to its recorded runs.
+      - "fixtures/app-memory-reference.json"
       # The home page draws the app's window with the app's palettes and
       # icons, and the README's renders of it must keep up with them.
       - "src/terminal/theme.rs"
