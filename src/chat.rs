@@ -168,14 +168,10 @@ pub fn declines(action: &str) -> bool {
 /// Whether `text` is Codex's `/goal` command and leaves no goal to work on:
 /// one that pauses, clears or only shows it.
 pub fn rests_codex_goal(text: &str) -> bool {
-    text.trim().strip_prefix('/').is_some_and(|command| {
-        let (name, rest) = command
-            .split_once(char::is_whitespace)
-            .unwrap_or((command, ""));
-        name.eq_ignore_ascii_case("goal")
-            && ["", "pause", "clear"]
-                .iter()
-                .any(|rests| rest.trim().eq_ignore_ascii_case(rests))
+    goal_arguments(text).is_some_and(|arguments| {
+        ["", "pause", "clear"]
+            .iter()
+            .any(|rests| arguments.eq_ignore_ascii_case(rests))
     })
 }
 
@@ -2482,6 +2478,18 @@ pub struct TextCopySources {
     pub children: std::collections::BTreeMap<String, Vec<Option<TextCopySource>>>,
 }
 
+/// Codex's command for the goal it keeps working on.
+pub const GOAL_COMMAND: &str = "goal";
+
+/// What follows `/goal`, when `text` is that command.
+pub fn goal_arguments(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix('/')?;
+    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let (name, arguments) = rest.split_at(end);
+    name.eq_ignore_ascii_case(GOAL_COMMAND)
+        .then(|| arguments.trim_start())
+}
+
 impl Command {
     /// The pending request this answers, whichever way it does.
     pub fn answered_request(&self) -> Option<&str> {
@@ -2596,6 +2604,20 @@ impl Command {
                 } | Self::Slash { .. }
             )
         )
+    }
+
+    /// Whether `provider` only answers the command: no turn starts, and what
+    /// the conversation does next stays as it was. Codex tells its goal for a
+    /// bare `/goal`, and refuses `/goal edit`. Every other slash command that
+    /// reaches a provider starts a turn there or changes something.
+    pub fn only_asks(&self, provider: Provider) -> bool {
+        let (Self::Slash { command: text } | Self::Prompt { text, .. }) = self else {
+            return false;
+        };
+        provider == Provider::Codex
+            && goal_arguments(text).is_some_and(|arguments| {
+                arguments.is_empty() || arguments.eq_ignore_ascii_case("edit")
+            })
     }
 
     /// Whether the command gives the provider work: a turn, a reply to its
