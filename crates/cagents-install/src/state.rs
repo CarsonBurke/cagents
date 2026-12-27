@@ -563,16 +563,17 @@ mod tests {
             let change = |state: &mut State| state.withheld = withheld;
             let lock = fixture.lock();
             fixture.install.update_state(&lock, change).unwrap();
-            fs::read_to_string(&path).unwrap()
+            // The order of the keys depends on the features of the build.
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap()
         };
         assert_eq!(
             withhold(Some("0.2.21")),
-            "{\n  \"candidate\": \"0.2.22\",\n  \"status_number\": 3,\n  \"withheld\": \"0.2.21\"\n}\n"
+            serde_json::json!({"candidate": "0.2.22", "status_number": 3, "withheld": "0.2.21"})
         );
         assert_eq!(fixture.install.state().withheld.as_deref(), Some("0.2.21"));
         assert_eq!(
             withhold(None),
-            "{\n  \"candidate\": \"0.2.22\",\n  \"status_number\": 3\n}\n"
+            serde_json::json!({"candidate": "0.2.22", "status_number": 3})
         );
     }
 
