@@ -1237,15 +1237,15 @@ pub(super) fn diff_header<'a, M: Clone + 'a>(
         // its label fits, and the words about the file give way to it.
         let gap = crate::design::TOOLBAR_GROUP_SPACING;
         let room = size.width - diff_header_lead(runtime, position.is_some());
-        let labelled = one_row
-            || room >= position.map_or(0.0, diff_header_position) + gap + DIFF_HEADER_ACTION_WIDTH;
-        let position_room = if labelled {
-            f32::INFINITY
-        } else if has_action {
-            (room - gap - crate::design::DENSE_ROW_HEIGHT).max(0.0)
-        } else {
-            room.max(0.0)
-        };
+        let shortest = position.map_or(0.0, |_| crate::design::STEPPER_LABEL_WIDTH);
+        let labelled = one_row || room >= shortest + gap + DIFF_HEADER_ACTION_WIDTH;
+        let position_room = match (one_row, has_action, labelled) {
+            (true, ..) => f32::INFINITY,
+            (_, false, _) => room,
+            (_, _, true) => room - gap - DIFF_HEADER_ACTION_WIDTH,
+            _ => room - gap - crate::design::DENSE_ROW_HEIGHT,
+        }
+        .max(0.0);
         let stepper = review.stepper.clone().map(|stepper| {
             let width = diff_header_position(&stepper.position).min(position_room);
             let label = crate::interaction::tooltip(
