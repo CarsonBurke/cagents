@@ -14,6 +14,8 @@ use cagents::{
 /// compact by default).
 const SUMMARY_LIMIT_PER_PROVIDER: usize = 15;
 const SUMMARY_PREVIEW_ROWS: usize = 5;
+/// Most matches an ambiguity error lists; an aggregator can have hundreds.
+const AMBIGUOUS_LISTED: usize = 10;
 
 pub(super) fn execute(arguments: ModelsArgs) -> Result<CommandOutput, AppError> {
     let query = arguments.effective_query();
@@ -93,7 +95,7 @@ pub(super) fn resolution_error(resolution: Resolution) -> AppError {
         Resolution::Ambiguous { query, matches } => {
             let shown = super::format::visible(&query);
             let mut message = format!("Multiple models match \"{shown}\":");
-            for candidate in &matches {
+            for candidate in matches.iter().take(AMBIGUOUS_LISTED) {
                 let qualified = candidate.qualified();
                 if candidate.label != candidate.id && !candidate.label.is_empty() {
                     message.push_str(&format!(
@@ -104,9 +106,12 @@ pub(super) fn resolution_error(resolution: Resolution) -> AppError {
                     message.push_str(&format!("\n  {qualified}"));
                 }
             }
+            if let Some(more) = matches.len().checked_sub(AMBIGUOUS_LISTED + 1) {
+                message.push_str(&format!("\n  and {} more", more + 1));
+            }
             if let Some(first) = matches.first() {
                 message.push_str(&format!(
-                    "\n\nRetry with --model {}",
+                    "\n\nRetry with the one you mean, such as --model {}",
                     super::format::shell_word(&first.qualified())
                 ));
             }
@@ -139,6 +144,9 @@ pub(super) fn resolution_error(resolution: Resolution) -> AppError {
                 None => "cagents models".into(),
             };
             message.push_str(&format!("\n\nRun `{list_cmd}` to see available models."));
+            if provider.is_none() {
+                message.push_str(" To use one that isn't listed, name it as <provider>/<id>.");
+            }
             AppError {
                 kind: "unknown_model",
                 message,
@@ -316,9 +324,13 @@ fn render(
         ));
     }
 
+    for diagnostic in &report.diagnostics {
+        human.push_str(&format!("\n\n{}", super::format::plain(diagnostic)));
+    }
+
     if !visible.is_empty() {
         human.push_str(
-            "\n\nhint: `cagents agent spawn --model <MODEL> --permissions full \"…\"` resolves short names (e.g. `neon`, `astra`) and `<provider>/<id>`",
+            "\n\nhint: `cagents agent spawn --model <MODEL> \"…\"` resolves short names (e.g. `neon`, `astra`) and `<provider>/<id>`",
         );
     }
 
@@ -345,6 +357,7 @@ fn render(
         Detail::Sparse => json!({
             "models": json_rows,
             "sampled_at": report.sampled_at,
+            "diagnostics": report.diagnostics,
             "providers": report.providers.iter().map(|pm| json!({
                 "provider": pm.provider.executable(),
                 "installed": pm.installed,
@@ -483,8 +496,7 @@ mod tests {
             err.message
         );
         assert!(
-            err.message
-                .contains("Retry with --model agy/gemini-3.8-flash"),
+            err.message.contains("such as --model agy/gemini-3.8-flash"),
             "{}",
             err.message
         );

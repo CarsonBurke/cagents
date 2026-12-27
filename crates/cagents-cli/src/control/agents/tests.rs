@@ -3902,6 +3902,13 @@ fn spawn_model_resolution_infers_provider_refuses_ambiguity_and_preserves_unlist
             .unwrap(),
         (Some(Provider::Claude), Some("claude-fable-5-9".into()))
     );
+    // A Claude agent's own alias or full ID stays with Claude, listed or not.
+    for own in ["claude-fable-5-9", "opus", "claude-opus-5-6[1m]"] {
+        assert_eq!(
+            resolve_spawn_model_in_report(own, None, Some(Provider::Claude), &report).unwrap(),
+            (Some(Provider::Claude), Some(own.into()))
+        );
+    }
     // Typo without `--provider` from a populated catalog is refused with a suggestion.
     let typo =
         resolve_spawn_model_in_report("noen", None, Some(Provider::Claude), &report).unwrap_err();

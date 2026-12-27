@@ -288,6 +288,9 @@ pub(super) fn model_catalog(
     }
 
     let cache = Cache::installation();
+    let search_path = probe::current_search_path();
+    let installed = probe::provider_installations(search_path.as_deref());
+    let mut diagnostics = Vec::new();
     if refresh {
         let mut to_refresh: Vec<Account> = selected_accounts
             .iter()
@@ -309,15 +312,29 @@ pub(super) fn model_catalog(
         }
         // Release control admission while CLIs answer, as `models` does.
         drop(shared);
-        let _ = crate::host::account_refresh::run_foreground(
+        let asked: Vec<_> = to_refresh
+            .iter()
+            .filter(|account| installed.get(&account.provider).copied().unwrap_or(false))
+            .map(|account| (account.provider, account.id()))
+            .collect();
+        let listed = crate::host::account_refresh::run_foreground(
             host,
             crate::host::account_refresh::list_models(to_refresh, cache.clone()),
         )?;
+        diagnostics.extend(
+            asked
+                .into_iter()
+                .filter(|(_, id)| !listed.contains_key(id))
+                .map(|(provider, id)| {
+                    format!(
+                        "{} didn't list its models for {id}, so any shown are from an earlier read",
+                        provider.label()
+                    )
+                }),
+        );
     }
 
     let now = crate::chat::now_ms().unwrap_or_default();
-    let search_path = probe::current_search_path();
-    let installed = probe::provider_installations(search_path.as_deref());
     let mut entries = cache
         .as_ref()
         .map(|cache| cache.load(now))
@@ -410,7 +427,7 @@ pub(super) fn model_catalog(
     let report = Report {
         sampled_at: now,
         providers,
-        diagnostics: Vec::new(),
+        diagnostics,
     };
     reply::<ModelCatalog>(frame, proof, ModelCatalogReply(report), Vec::new())
 }

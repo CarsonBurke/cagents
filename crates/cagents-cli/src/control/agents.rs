@@ -29,6 +29,7 @@ fn resolve_spawn_model(
     raw_model: &str,
     explicit_provider: Option<cagents::agent::Provider>,
     caller_provider: Option<cagents::agent::Provider>,
+    account: Option<&cagents::account::AccountId>,
 ) -> Result<(Option<cagents::agent::Provider>, Option<String>), AppError> {
     let (prefix_provider, stripped) = cagents::model_catalog::split_provider_prefix(raw_model);
     if let (Some(named), Some(expected)) = (prefix_provider, explicit_provider)
@@ -44,6 +45,25 @@ fn resolve_spawn_model(
     }
     let scoped_provider = explicit_provider.or(prefix_provider);
     let authority = session.context.authority.clone();
+    // What the named account itself lists comes first. A short name only
+    // another account's list explains still becomes its full ID, which the
+    // daemon then warns that this account doesn't list.
+    if let Some(account) = account
+        && let Ok(client) = session.client()
+        && let Some(own) = super::models::fetch_report(
+            client,
+            authority.clone(),
+            scoped_provider,
+            Some(account.clone()),
+            false,
+        )?
+        && !matches!(
+            cagents::model_catalog::resolve(raw_model, scoped_provider, caller_provider, &own),
+            cagents::model_catalog::Resolution::NotFound { .. }
+        )
+    {
+        return resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &own);
+    }
     let report = match session.client() {
         Ok(client) => super::models::fetch_report(client, authority, scoped_provider, None, false)?,
         Err(_) => None,
@@ -70,6 +90,21 @@ fn resolve_spawn_model_in_report(
     use cagents::model_catalog::{Resolution, resolve, split_provider_prefix};
 
     let (prefix_provider, stripped) = split_provider_prefix(raw_model);
+    // Claude Code takes its aliases and full IDs whether or not it lists them,
+    // so a Claude agent naming one means its own provider, even where another
+    // provider is the only one to list it.
+    if explicit_provider.or(prefix_provider).is_none() && caller_provider == Some(Provider::Claude)
+    {
+        let bare = stripped.split_once('[').map_or(stripped, |(bare, _)| bare);
+        if bare.starts_with("claude-")
+            || matches!(
+                bare,
+                "opus" | "sonnet" | "haiku" | "fable" | "best" | "opusplan"
+            )
+        {
+            return Ok((caller_provider, Some(stripped.to_owned())));
+        }
+    }
     match resolve(raw_model, explicit_provider, caller_provider, report) {
         Resolution::Resolved {
             provider, model, ..
@@ -86,26 +121,15 @@ fn resolve_spawn_model_in_report(
                 return Ok((Some(provider), Some(stripped.to_owned())));
             }
             // When `--provider` was omitted from an agent session whose own
-            // provider has no cached catalog yet (or for explicit Claude
-            // full IDs / aliases), preserve passthrough to the caller's
-            // provider. Otherwise surface the self-correcting error.
+            // provider has no cached catalog yet, preserve passthrough to the
+            // caller's provider. Otherwise surface the self-correcting error.
             if let Some(cp) = caller_provider {
                 let caller_has_models = report
                     .providers
                     .iter()
                     .find(|pm| pm.provider == cp)
                     .is_some_and(|pm| !pm.models.is_empty());
-                let claude_unlisted = cp == Provider::Claude && {
-                    let bare = raw_model
-                        .split_once('[')
-                        .map_or(raw_model, |(bare, _)| bare);
-                    raw_model.contains("claude")
-                        || matches!(
-                            bare,
-                            "opus" | "sonnet" | "haiku" | "fable" | "best" | "opusplan"
-                        )
-                };
-                if !caller_has_models || claude_unlisted {
+                if !caller_has_models {
                     return Ok((Some(cp), Some(raw_model.to_owned())));
                 }
             }
@@ -2366,15 +2390,9 @@ pub(super) fn execute_with_context(
             // unambiguous account (such as `--account plan4` or
             // `--account codex/carsonburke22`) can also infer the provider.
             let (account_provider, resolved_account) = match (provider, account) {
-                (Some(explicit), Some(reference)) => (
+                (Some(explicit), reference @ Some(_)) => (
                     Some(explicit),
-                    Some(
-                        super::accounts::reference::resolve_optional(
-                            Some(reference),
-                            Some(explicit),
-                        )?
-                        .unwrap(),
-                    ),
+                    super::accounts::reference::resolve_optional(reference, Some(explicit))?,
                 ),
                 (None, Some(reference)) => {
                     let resolved = super::accounts::reference::resolve(reference, None)?;
@@ -2401,6 +2419,7 @@ pub(super) fn execute_with_context(
                     &raw_model,
                     explicit_provider,
                     caller_provider,
+                    resolved_account.as_ref(),
                 )?,
                 None => (None, None),
             };
@@ -2419,10 +2438,13 @@ pub(super) fn execute_with_context(
                             format!("{} {CHOOSE_PROVIDER}", provider.native_chat_refusal()),
                         ));
                     }
-                    // A provider-specific permission mode without a provider asks
-                    // for no provider in particular; a portable level (`read-only`,
-                    // `ask`, `edit`, `full`) applies to the chosen default harness.
-                    None if permission_mode.is_some() && portable_permission.is_none() => {
+                    // An account or a provider's own permission mode without a
+                    // provider asks for no provider in particular; a portable level
+                    // (`read-only`, `ask`, `edit`, `full`) applies to the chosen
+                    // default harness.
+                    None if resolved_account.is_some()
+                        || (permission_mode.is_some() && portable_permission.is_none()) =>
+                    {
                         return Err(AppError::new("agent_request", CHOOSE_PROVIDER));
                     }
                     None => chosen_harness(&session.accounts()?)?,

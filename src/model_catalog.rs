@@ -255,13 +255,15 @@ pub fn split_provider_prefix(input: &str) -> (Option<Provider>, &str) {
 ///
 /// Precedence:
 /// 1. Exact ID match (case-insensitive; preserves Claude `[1m]`-style context
-///    suffixes when the bare ID matches).
+///    suffixes when the bare ID matches). A full Claude ID whose model is
+///    listed by its alias counts, and stays as typed.
 /// 2. Exact normalized label or ID match.
 /// 3. Family name match (e.g. `neon` -> `gemini-4-neon`, `astra` ->
 ///    `gpt-6.3-astra`), collapsing versions of the same `(provider, family)` to
 ///    the default or newest version.
 /// 4. Token-subset / substring match (resolves if unique; returns `Ambiguous`
-///    when multiple distinct families or providers match).
+///    when multiple distinct families or providers match). A query that names a
+///    version only gets these as suggestions: `gpt-5` is not `gpt-5-mini`.
 ///
 /// When `explicit_provider` is `None` and multiple providers tie at the same
 /// tier, `caller_provider` breaks an exact-ID tie (preserving backwards
@@ -366,7 +368,18 @@ pub fn resolve_in_provider(
         })
         .collect();
 
-    resolve_items(trimmed, needle, Some(provider), Some(provider), &items)
+    let mut resolution = resolve_items(trimmed, needle, Some(provider), Some(provider), &items);
+    // A conversation takes only listed IDs, so a full Claude ID becomes the
+    // alias its model is listed by. One with a context size stays as typed:
+    // the alias alone would drop the size.
+    if let Resolution::Resolved { model, .. } = &mut resolution
+        && !model.contains('[')
+        && !models.iter().any(|listed| listed.id == *model)
+        && let Some(listed) = draft_model::listed(models, model)
+    {
+        model.clone_from(&listed.id);
+    }
+    resolution
 }
 
 /// Filters models across `report` for `cagents models [QUERY]`.
@@ -466,6 +479,15 @@ fn resolve_items(
             tier1.push((item, format!("{}[{suffix}", item.id)));
         }
     }
+    // Claude lists its newest models by alias, so another provider listing the
+    // full ID is not the only one to offer it.
+    if !tier1
+        .iter()
+        .any(|(item, _)| item.provider == Provider::Claude)
+        && let Some(item) = claude_listed_by_alias(needle, items)
+    {
+        tier1.push((item, needle.to_owned()));
+    }
     if !tier1.is_empty() {
         if tier1.len() == 1 {
             let (item, model) = tier1.into_iter().next().unwrap();
@@ -505,28 +527,10 @@ fn resolve_items(
         };
     }
 
-    // Tier 2: exact normalized label or ID match (plus Claude dated IDs via `draft_model::listed`).
+    // Tier 2: exact normalized label or ID match.
     let mut tier2: Vec<Item<'_>> = Vec::new();
     for &item in items {
         if tokens(item.label).join(" ") == query_norm || tokens(item.id).join(" ") == query_norm {
-            tier2.push(item);
-        }
-    }
-    if tier2.is_empty() && scoped_provider.is_none_or(|p| p == Provider::Claude) {
-        let claude_models: Vec<Model> = items
-            .iter()
-            .filter(|i| i.provider == Provider::Claude)
-            .map(|i| Model {
-                id: i.id.to_owned(),
-                label: i.label.to_owned(),
-                reasoning: Vec::new(),
-            })
-            .collect();
-        if let Some(listed) = draft_model::listed(&claude_models, needle)
-            && let Some(&item) = items
-                .iter()
-                .find(|i| i.provider == Provider::Claude && i.id == listed.id)
-        {
             tier2.push(item);
         }
     }
@@ -565,15 +569,44 @@ fn resolve_items(
             tier4.push(item);
         }
     }
-    if !tier4.is_empty() {
-        return finish_tier(raw_query, tier4, !query_has_digits);
+    if !tier4.is_empty() && !query_has_digits {
+        return finish_tier(raw_query, tier4, true);
     }
 
+    let suggestions = if tier4.is_empty() {
+        close_suggestions(needle, items)
+    } else {
+        tier4
+            .into_iter()
+            .take(MAX_SUGGESTIONS)
+            .map(Item::candidate)
+            .collect()
+    };
     Resolution::NotFound {
         query: raw_query.to_owned(),
         provider: scoped_provider,
-        suggestions: close_suggestions(needle, items),
+        suggestions,
     }
+}
+
+/// The Claude model that the full ID `needle` names, where it is listed by an
+/// alias such as `opus`.
+fn claude_listed_by_alias<'a>(needle: &str, items: &[Item<'a>]) -> Option<Item<'a>> {
+    let claude: Vec<Item<'a>> = items
+        .iter()
+        .copied()
+        .filter(|item| item.provider == Provider::Claude)
+        .collect();
+    let models: Vec<Model> = claude
+        .iter()
+        .map(|item| Model {
+            id: item.id.to_owned(),
+            label: item.label.to_owned(),
+            reasoning: Vec::new(),
+        })
+        .collect();
+    let listed = draft_model::listed(&models, needle)?;
+    claude.into_iter().find(|item| item.id == listed.id)
 }
 
 /// Finishes a match tier: optionally collapses multiple versions of the same
@@ -680,29 +713,24 @@ fn matches_with_version(item: Item<'_>, query_tokens: &[String]) -> bool {
     if direct.into_iter().any(|cand| cand == query_tokens) {
         return true;
     }
-    // Order-insensitive exact match for queries like `astra 6.2` against
-    // `gpt-6.2-astra` (ignoring leading brand prefix and 8-digit date suffix).
-    let stripped: Vec<&str> = strip_brand(&tail_toks)
-        .iter()
-        .filter(|t| !is_date_token(t))
-        .map(String::as_str)
-        .collect();
-    if stripped.len() == query_tokens.len()
-        && query_tokens
+    // Family and version in either order, as `astra 6.2` for `gpt-6.2-astra`,
+    // ignoring a leading brand and a date suffix. The version's own numbers
+    // keep their order: 5.6 is neither 6.5 nor 5.5.
+    let parts = |tokens: &[String]| {
+        let (version, mut family): (Vec<String>, Vec<String>) =
+            tokens.iter().cloned().partition(|t| is_version_token(t));
+        family.sort();
+        (version, family)
+    };
+    let query = parts(query_tokens);
+    [&tail_toks, &label_toks].into_iter().any(|toks| {
+        let undated: Vec<String> = strip_brand(toks)
             .iter()
-            .all(|qt| stripped.contains(&qt.as_str()))
-    {
-        return true;
-    }
-    let stripped_label: Vec<&str> = strip_brand(&label_toks)
-        .iter()
-        .filter(|t| !is_date_token(t))
-        .map(String::as_str)
-        .collect();
-    stripped_label.len() == query_tokens.len()
-        && query_tokens
-            .iter()
-            .all(|qt| stripped_label.contains(&qt.as_str()))
+            .filter(|t| !is_date_token(t))
+            .cloned()
+            .collect();
+        parts(&undated) == query
+    })
 }
 
 fn tokens(text: &str) -> Vec<String> {
@@ -759,7 +787,10 @@ fn version_key(item: Item<'_>) -> Vec<u64> {
     }
 }
 
-/// Returns up to 3 close edit-distance suggestions for typos like `noen` ->
+/// The most models a failed resolution suggests.
+const MAX_SUGGESTIONS: usize = 3;
+
+/// Returns up to [`MAX_SUGGESTIONS`] close edit-distance suggestions for typos like `noen` ->
 /// `gemini-4-neon`.
 fn close_suggestions(needle: &str, items: &[Item<'_>]) -> Vec<Candidate> {
     let needle_lower = needle.to_ascii_lowercase();
@@ -783,7 +814,7 @@ fn close_suggestions(needle: &str, items: &[Item<'_>]) -> Vec<Candidate> {
             .any(|s: &Candidate| s.provider == cand.provider && s.id == cand.id)
         {
             seen.push(cand);
-            if seen.len() == 3 {
+            if seen.len() == MAX_SUGGESTIONS {
                 break;
             }
         }
@@ -1200,6 +1231,84 @@ mod tests {
         assert!(matches!(
             resolve_in_provider(Provider::Antigravity, &models, None, "carbon"),
             Resolution::Resolved { ref model, .. } if model == "gemini-4-carbon"
+        ));
+    }
+
+    /// A version that isn't listed is never taken for one that is.
+    #[test]
+    fn an_unlisted_version_is_not_replaced_by_a_listed_one() {
+        let report = realistic_report();
+        for (query, explicit) in [
+            ("gpt-6.1", Some(Provider::Codex)),
+            ("claude-opus-5", Some(Provider::Claude)),
+            ("opus 5.4", Some(Provider::Claude)),
+            ("opus 6.5", Some(Provider::Claude)),
+            ("astra 6.6", None),
+            ("astra 3.6", None),
+            ("muse-spark-1", None),
+        ] {
+            let outcome = resolve(query, explicit, None, &report);
+            assert!(
+                matches!(outcome, Resolution::NotFound { .. }),
+                "{query}: {outcome:?}"
+            );
+        }
+        match resolve("gpt-6.1", Some(Provider::Codex), None, &report) {
+            Resolution::NotFound { suggestions, .. } => {
+                assert_eq!(suggestions[0].id, "gpt-6.1-terra");
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+    }
+
+    /// Claude lists its newest models by alias; the full ID stays pinned, with
+    /// its context size, and still counts against another provider's listing.
+    #[test]
+    fn a_full_claude_id_listed_by_alias_stays_as_typed() {
+        let mut report = realistic_report();
+        for typed in ["claude-opus-5-6", "claude-opus-5-6[1m]"] {
+            match resolve(typed, None, None, &report) {
+                Resolution::Resolved {
+                    provider, model, ..
+                } => assert_eq!((provider, model.as_str()), (Provider::Claude, typed)),
+                other => panic!("expected Resolved for {typed}, got {other:?}"),
+            }
+        }
+        let agy = report
+            .providers
+            .iter_mut()
+            .find(|p| p.provider == Provider::Antigravity)
+            .unwrap();
+        let mut listed = agy.models[0].clone();
+        listed.id = "claude-opus-5-6".into();
+        listed.label = "Claude Opus 5.6".into();
+        listed.default = false;
+        agy.models.push(listed);
+        assert!(matches!(
+            resolve("claude-opus-5-6", None, None, &report),
+            Resolution::Ambiguous { ref matches, .. } if matches.len() == 2
+        ));
+        assert!(matches!(
+            resolve("claude-opus-5-6", None, Some(Provider::Claude), &report),
+            Resolution::Resolved {
+                provider: Provider::Claude,
+                ..
+            }
+        ));
+
+        // A conversation's setting has to be an ID it lists.
+        let models = [Model {
+            id: "opus".into(),
+            label: "Opus 5.6".into(),
+            reasoning: Vec::new(),
+        }];
+        assert!(matches!(
+            resolve_in_provider(Provider::Claude, &models, None, "claude-opus-5-6"),
+            Resolution::Resolved { ref model, .. } if model == "opus"
+        ));
+        assert!(matches!(
+            resolve_in_provider(Provider::Claude, &models, None, "claude-opus-5-6[1m]"),
+            Resolution::Resolved { ref model, .. } if model == "claude-opus-5-6[1m]"
         ));
     }
 }
