@@ -2,18 +2,29 @@
 //! cleared, and how the window system ended a window that was already
 //! running.
 
+use crate::theme::{resolve_theme, shell_palette};
+use cagents::settings::AppTheme;
 use cosmic::app::cosmic::Cosmic;
 use cosmic::iced;
 
 /// What the shell of `window`, an application's only or first, starts from:
-/// the desktop's theme, so that not even its first frame shows the stock one.
+/// `app_theme`, so that not even its first frame shows another, and the
+/// desktop's theme to follow from there.
 ///
 /// Every cagents window opens through `iced::daemon` rather than libcosmic's
 /// `app::run`, which does this for the applications that use it.
-pub fn starting_core(window: iced::window::Id) -> cosmic::Core {
-    cosmic::theme::start_from_system();
+pub fn starting_core(window: iced::window::Id, app_theme: AppTheme) -> cosmic::Core {
+    // Stock where the desktop saved none, as outside COSMIC. It is still the
+    // system's, which the desktop portal can say more of.
+    let desktop = resolve_theme(AppTheme::System, &cosmic::theme::system_preference());
+    cosmic::theme::start_from(desktop);
     let mut core = cosmic::Core::default();
     core.set_main_window_id(Some(window));
+    // Only now, as the core keeps the desktop's theme as the desktop has it.
+    // From here each system theme takes the same attention tone and component
+    // states as the stock ones.
+    cosmic::theme::adjust_system_themes(shell_palette);
+    cosmic::theme::start_from(resolve_theme(app_theme, core.system_theme()));
     core
 }
 
@@ -144,6 +155,12 @@ pub fn popups_reposition() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cosmic::{
+        app::Action,
+        cosmic_config::CosmicConfigEntry,
+        cosmic_theme::{Theme, ThemeMode, palette::Srgba},
+        theme::ThemeType,
+    };
 
     fn event_loop_error(error: EventLoopError) -> iced::Error {
         iced::Error::EventLoop(Box::new(error))
@@ -226,43 +243,69 @@ mod tests {
 
     const THEME_TEST: &str = "CAGENTS_STARTING_THEME_TEST";
 
-    /// The active theme is the process's, and the desktop's is read from the
-    /// person's configuration, so this has both to itself.
+    /// Runs the test called `name` in a process of its own, and says whether
+    /// this is that process. The active theme is the process's, and the
+    /// desktop's is read from the person's configuration, here an empty one.
+    fn alone(name: &str) -> bool {
+        if std::env::var_os(THEME_TEST).is_some() {
+            return true;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("window_system::tests::{name}"),
+                "--nocapture",
+            ])
+            .env(THEME_TEST, "1")
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path())
+            .env("XDG_STATE_HOME", root.path())
+            .env("XDG_DATA_DIRS", root.path())
+            .env_remove("HOST_XDG_CONFIG_HOME")
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path={}/no-session-bus", root.path().display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    fn accent(theme: &cosmic::Theme) -> Srgba {
+        theme.cosmic().accent_color()
+    }
+
+    /// The accent of the desktop's `theme` as cagents shows it.
+    fn shown(theme: &Theme) -> Srgba {
+        shell_palette(theme.clone()).accent_color()
+    }
+
+    fn told_of(theme: &Theme) -> cosmic::Action<()> {
+        cosmic::Action::Cosmic(Action::SystemThemeChange(
+            vec!["accent"],
+            cosmic::Theme::system(std::sync::Arc::new(theme.clone())),
+        ))
+    }
+
+    fn follow_the_desktop(core: &cosmic::Core) -> cosmic::Action<()> {
+        cosmic::Action::Cosmic(Action::AppThemeChange(resolve_theme(
+            AppTheme::System,
+            core.system_theme(),
+        )))
+    }
+
     #[test]
     fn a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts() {
-        if std::env::var_os(THEME_TEST).is_none() {
-            let root = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "window_system::tests::a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts",
-                    "--nocapture",
-                ])
-                .env(THEME_TEST, "1")
-                .env("HOME", root.path())
-                .env("XDG_CONFIG_HOME", root.path())
-                .env("XDG_STATE_HOME", root.path())
-                .env_remove("HOST_XDG_CONFIG_HOME")
-                .env(
-                    "DBUS_SESSION_BUS_ADDRESS",
-                    format!("unix:path={}/no-session-bus", root.path().display()),
-                )
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+        if !alone("a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts") {
             return;
         }
-        use cosmic::{
-            app::Action,
-            cosmic_config::CosmicConfigEntry,
-            cosmic_theme::{Theme, ThemeMode, palette::Srgba},
-        };
-        let accent = |theme: &cosmic::Theme| theme.cosmic().accent_color();
         let mode = ThemeMode {
             is_dark: true,
             auto_switch: false,
@@ -277,27 +320,46 @@ mod tests {
         let desktop = Theme::get_entry(&config).unwrap();
         assert_ne!(desktop.accent_color(), accent(&cosmic::theme::active()));
 
-        let core = starting_core(iced::window::Id::unique());
-        assert_eq!(accent(&cosmic::theme::active()), desktop.accent_color());
+        let core = starting_core(iced::window::Id::unique(), AppTheme::System);
+        assert_eq!(accent(&cosmic::theme::active()), shown(&desktop));
         assert_eq!(accent(core.system_theme()), desktop.accent_color());
 
         // The application asks to follow the desktop, whose theme changes
         // before that is done. Nothing tells of the change again.
-        let follow = Action::AppThemeChange(crate::theme::resolve_theme(
-            cagents::settings::AppTheme::System,
-            core.system_theme(),
-        ));
+        let follow = follow_the_desktop(&core);
         let (mut shell, _) = Cosmic::<Shown>::init((core, ()));
         let changed = Theme::dark_default().with_accent(Srgba::new(0.2, 0.8, 0.4, 1.0));
-        for action in [
-            Action::SystemThemeChange(
-                vec!["accent"],
-                cosmic::Theme::system(std::sync::Arc::new(changed.clone())),
-            ),
-            follow,
-        ] {
-            let _ = shell.update(cosmic::Action::Cosmic(action));
+        let _ = shell.update(told_of(&changed));
+        let _ = shell.update(follow);
+        assert_eq!(accent(&cosmic::theme::active()), shown(&changed));
+    }
+
+    #[test]
+    fn a_window_follows_a_desktop_that_saved_no_theme() {
+        if !alone("a_window_follows_a_desktop_that_saved_no_theme") {
+            return;
         }
-        assert_eq!(accent(&cosmic::theme::active()), changed.accent_color());
+        let follows = || matches!(cosmic::theme::active_type(), ThemeType::System { .. });
+        let core = starting_core(iced::window::Id::unique(), AppTheme::System);
+        assert!(follows());
+
+        let follow = follow_the_desktop(&core);
+        let (mut shell, _) = Cosmic::<Shown>::init((core, ()));
+        let _ = shell.update(follow);
+        assert!(follows());
+
+        let changed = Theme::dark_default().with_accent(Srgba::new(0.2, 0.8, 0.4, 1.0));
+        let _ = shell.update(told_of(&changed));
+        assert_eq!(accent(&cosmic::theme::active()), shown(&changed));
+    }
+
+    #[test]
+    fn a_window_starts_in_the_theme_chosen_for_it() {
+        if !alone("a_window_starts_in_the_theme_chosen_for_it") {
+            return;
+        }
+        let core = starting_core(iced::window::Id::unique(), AppTheme::Light);
+        assert!(!cosmic::theme::is_dark());
+        assert!(core.system_theme().cosmic().is_dark);
     }
 }

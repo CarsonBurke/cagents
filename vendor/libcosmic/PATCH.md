@@ -451,12 +451,13 @@ disabled text input with rebuild diffs between steps.
 `app::run` makes the desktop's theme the active one before it makes a `Core`.
 An application that opens its own window can't reach that theme, so it started
 as stock COSMIC dark, and `Core::system_theme` said the same until the config
-watcher told it otherwise. `theme::start_from_system` does it for them.
+watcher told it otherwise. `theme::start_from` does it for them.
 
 The watcher tells of the theme only once. An `Action::AppThemeChange` asking
 for the system's theme carried a copy made when it was sent, so one still on
 its way when the watcher spoke put the earlier theme back for good. It now
 applies the theme `Core` last heard of.
 
-`a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts` in
-`crates/cagents-ui-kit/src/window_system.rs` covers both.
+`a_window_keeps_the_desktop_theme_it_is_told_of_while_it_starts` and
+`a_window_follows_a_desktop_that_saved_no_theme` in
+`crates/cagents-ui-kit/src/window_system.rs` cover both.

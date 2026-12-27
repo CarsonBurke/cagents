@@ -63,12 +63,12 @@ pub fn adjust_system_themes(adjust: fn(CosmicTheme) -> CosmicTheme) {
     let _ = SYSTEM_THEME_ADJUSTMENT.set(adjust);
 }
 
-/// Starts from the desktop's theme rather than the stock dark one, as `app::run`
-/// does. An application that opens its own window calls this before it makes
+/// Makes `theme` the active one before there is a window to send an
+/// `Action::AppThemeChange` to. `app::run` does this with the theme of its
+/// settings. An application that opens its own window calls it before it makes
 /// its `Core`, which takes the active theme for the system's.
 #[allow(clippy::missing_panics_doc)]
-pub fn start_from_system() {
-    let theme = system_preference();
+pub fn start_from(theme: Theme) {
     THEME.lock().unwrap().set_theme(theme.theme_type);
 }
 

@@ -189,7 +189,10 @@ fn run(
             };
             window_settings.platform_specific.application_id = APPLICATION_ID.to_owned();
             let (window, open) = iced::window::open(window_settings);
-            let core = cagents_ui_kit::window_system::starting_core(window);
+            let core = cagents_ui_kit::window_system::starting_core(
+                window,
+                cagents::settings::AppTheme::System,
+            );
             let (shell, initialize) = Shell::init((core, flags.clone()));
             (
                 shell,
