@@ -879,7 +879,7 @@ fn a_turn_that_compacts_and_goes_idle_without_a_result_frees_the_conversation() 
         idle(&mut adapter);
         let expired = expire(&mut adapter);
         let (ended, outcome) = if stop_pressed {
-            assert!(shows(&expired, chat::STOPPED_NOTICE));
+            assert!(shows(&expired, chat::STOPPED_UNATTRIBUTED_NOTICE));
             (expired, Kind::Cancelled)
         } else {
             assert_eq!(
