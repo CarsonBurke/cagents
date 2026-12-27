@@ -860,7 +860,8 @@ fn skipped_tracks_newest_permanent_failure_until_newer_offer_or_install() {
         Some("0.2.22")
     );
     assert_eq!(shown.here.skipped, None);
-    assert_eq!(shown.stands(), "0.2.22 is ready");
+    // Everybody is still offered 0.2.21.
+    assert_eq!(shown.stands(), "Nightly 0.2.22 is ready");
 
     // Installing/running a newer version also clears skipped.
     let mut world = world.goes_on_as(2);
