@@ -2593,7 +2593,8 @@ by default. This applies even to a run narrowed to one test, except that
 none of the selected tests as starting either program. Add a test's module there
 when it starts one: until then it fails when selected by itself, for want of the
 helper. `CAGENTS_TEST_HELPER=1` builds the helpers anyway, and `0` skips
-them for any command. A failed helper build stops the command before the tests
+them for a command that selects only library tests, with `--lib`; any other
+builds them whatever it is set to. A failed helper build stops the command before the tests
 run.
 
 The build host gives each offload slot a short, private `TMPDIR` such as

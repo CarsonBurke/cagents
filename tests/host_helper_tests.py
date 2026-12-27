@@ -34,7 +34,7 @@ class StartsDaemon(unittest.TestCase):
         missing = [path for path, module in self.modules.items()
                    # Where the constant is defined, for the modules that use it.
                    if path != "host::fixture_test::" and module.may_test and any(NAMES_DAEMON.search(file.read_text()) for file in module.files)
-                   and not test_lib.starts_daemon([path], [])]
+                   and not any(path.startswith(start) for start in test_lib.STARTS_DAEMON)]
         self.assertEqual(missing, [], "add these to STARTS_DAEMON in scripts/test-lib")
 
     def test_a_selection_builds_the_daemon_when_it_may_hold_a_test_that_starts_it(self):
