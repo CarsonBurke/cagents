@@ -276,9 +276,7 @@ impl State {
         let mut later = HashMap::new();
         if rests.is_some() {
             checkouts.retain(|checkout| match before.get(checkout) {
-                Some(&Due::After(due))
-                    if now < silent.map_or(due, |silent| silent.until.max(due)) =>
-                {
+                Some(&Due::After(due)) if now < silent.map_or(due, |silent| silent.until) => {
                     later.insert(checkout.clone(), Due::After(due));
                     false
                 }
@@ -455,20 +453,29 @@ impl State {
     /// Has the `shown` checkouts wait too, if the device told of none in so
     /// many parts that another likely would be in vain.
     fn wait_if_silent(&mut self, project_id: ProjectId, shown: &[PathBuf], now: Instant) {
-        let Some(silent) = self.silent.get(&project_id).filter(|silent| silent.waits()) else {
+        if !self.waits_for_answer(project_id) {
+            return;
+        }
+        let Some(owed) = self.owed.get_mut(&project_id) else {
             return;
         };
-        let left_out = self.left_out.get(&project_id);
-        let owed = self.owed.entry(project_id).or_default();
         for checkout in shown {
-            if left_out.is_some_and(|left_out| left_out.contains(checkout)) {
-                owed.entry(checkout.clone())
-                    .or_insert(Due::After(silent.until));
-            } else if let Some(due) = owed.get_mut(checkout)
+            if let Some(due) = owed.get_mut(checkout)
                 && *due == Due::AtOnce
             {
                 // Before those asked for in vain.
                 *due = Due::After(now);
+            }
+        }
+    }
+
+    /// Has what waited for the device read at once, as it was out of reach and
+    /// came back: a fault may have gone with it.
+    pub(super) fn reconnected(&mut self, project_id: ProjectId) {
+        self.silent.remove(&project_id);
+        if let Some(owed) = self.owed.get_mut(&project_id) {
+            for due in owed.values_mut() {
+                *due = Due::AtOnce;
             }
         }
     }
@@ -490,16 +497,13 @@ impl State {
         let before = self.silent.get(&project_id).copied();
         if answer != Answer::Nothing {
             self.silent.remove(&project_id);
-            let waited = before.is_some_and(Silent::waits);
             if let Some(owed) = self.owed.get_mut(&project_id) {
                 // It answers again, so those that waited for that go on. Those
                 // asked for in vain do once one of them was told about.
                 let left_out = self.left_out.get(&project_id);
                 for (checkout, due) in owed.iter_mut() {
                     let in_vain = left_out.is_some_and(|left_out| left_out.contains(checkout));
-                    if matches!(due, Due::After(_))
-                        && (answer == Answer::Unanswered || waited && !in_vain)
-                    {
+                    if matches!(due, Due::After(_)) && (answer == Answer::Unanswered || !in_vain) {
                         *due = Due::AtOnce;
                     }
                 }
@@ -571,11 +575,16 @@ impl State {
                     .owed
                     .get(&project_id)
                     .is_some_and(|owed| owed.values().any(|due| *due == Due::AtOnce)));
-        // One that changed and went unanswered is asked for again.
-        if !owed.is_empty() {
+        // One that changed and went unanswered is asked for again, as are all
+        // of a part that told of nothing: they may be read once a fault ends.
+        let unanswered = match answer {
+            Answer::Nothing if !reading.is_empty() => reading,
+            _ => owed.into_iter().collect(),
+        };
+        if !unanswered.is_empty() {
             let due = now + wait;
             let still = self.owed.entry(project_id).or_default();
-            for checkout in owed {
+            for checkout in unanswered {
                 still.entry(checkout).or_insert(Due::After(due));
             }
         }
@@ -964,6 +973,7 @@ mod tests {
             state.starts(project, all(), Vec::new(), false, start),
             all()
         );
+        tell(&mut state, project, &all());
         assert!(!state.finished(project, false, after(10)));
 
         // One that has since gone is not asked for.
@@ -1377,6 +1387,44 @@ mod tests {
     }
 
     #[test]
+    fn a_part_that_hangs_alone_is_read_soon_after() {
+        let shown = rows(1000);
+        let minute = Duration::from_secs(60);
+        for part in [0, 1, 30] {
+            let mut state = State::default();
+            let project = ProjectId::new();
+            let start = Instant::now();
+            let mut now = start;
+            let hung = &shown[PART * part..PART * (part + 1)];
+            state.listed(project, Vec::new(), HashSet::new());
+            let mut read = state.starts(project, shown.clone(), Vec::new(), false, now);
+            while !read.is_empty() {
+                if read == hung {
+                    now += minute;
+                } else {
+                    now += minute / 30;
+                    tell(&mut state, project, &read);
+                }
+                state.finished(project, false, now);
+                state.wait_if_silent(project, &shown, now);
+                read = if state.owes_any(project, shown.iter().map(PathBuf::as_path)) {
+                    state.starts(project, shown.clone(), Vec::new(), false, now)
+                } else {
+                    Vec::new()
+                };
+            }
+            // Two listings later at most, long before the project's rest ends.
+            for _ in 0..2 {
+                now += minute;
+                let took = minute / 30;
+                read_after_listing(&mut state, project, &shown, false, &mut now, took, |_| true);
+            }
+            let left = &state.left_out[&project];
+            assert!(left.is_empty(), "{part}: {}", left.len());
+        }
+    }
+
+    #[test]
     fn first_rows_that_cannot_be_read_do_not_hold_up_the_others() {
         let shown = rows(300);
         let minute = Duration::from_secs(60);
@@ -1469,10 +1517,11 @@ mod tests {
         );
         // The device answers, so the others not asked for yet are read. Those
         // asked for in vain wait for a listing: they may be at fault.
+        now += Duration::from_secs(1);
         state.told(project, last);
-        assert!(state.finished(project, false, now + took));
+        assert!(state.finished(project, false, now));
         assert_eq!(
-            state.starts(project, shown.clone(), Vec::new(), false, now + took),
+            state.starts(project, shown.clone(), Vec::new(), false, now),
             shown[PART * 2..shown.len() - 1]
         );
     }
@@ -2003,6 +2052,67 @@ mod tests {
                     .owes_any(project_id, [hidden.as_path()])
             );
         }
+    }
+
+    #[test]
+    fn a_device_that_reconnects_is_asked_at_once_for_what_waited() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        let (mut app, project_id) = remote_project_app();
+        let repository = PathBuf::from("/device/repo/.git");
+        app.sidebar_model.projects[0].repository = repository.clone();
+        let mut generation = 0;
+        let mut list = |app: &mut Cagents| {
+            generation += 1;
+            app.repository_load
+                .generations
+                .insert(project_id, generation);
+            let worktrees = (0..PART * 4)
+                .map(|index| match index {
+                    0 => ("repo".into(), "main".into()),
+                    _ => (format!("b{index}"), format!("b{index}")),
+                })
+                .map(|(name, branch): (String, String)| NavigationWorktree {
+                    path: PathBuf::from("/device").join(name),
+                    branch: Some(format!("refs/heads/{branch}")),
+                    ..Default::default()
+                })
+                .collect();
+            let navigation = Navigation {
+                repository: repository.clone(),
+                worktrees,
+            };
+            drop(app.device_project_loaded(project_id, generation, Ok(navigation)));
+        };
+        list(&mut app);
+        for _ in 0..SILENT_PARTS {
+            assert_eq!(asked_for(&app, project_id) as usize, PART);
+            // As one whose Git hangs.
+            if let Some(Read::Asked { at, .. }) =
+                app.device_ui.statuses.projects.get_mut(&project_id)
+            {
+                *at -= Duration::from_secs(60);
+            }
+            drop(app.device_statuses_read(project_id, Ok(Vec::new())));
+            drop(app.read_device_statuses_shown());
+        }
+        list(&mut app);
+        assert_eq!(asked_for(&app, project_id), 0, "it waits");
+        app.device_ui.disconnected.insert(project_id);
+        list(&mut app);
+        assert_eq!(asked_for(&app, project_id) as usize, PART);
+        let everything = app.sidebar_model.projects[0]
+            .worktrees
+            .iter()
+            .map(|row| row.path.clone())
+            .collect::<Vec<_>>();
+        let mut answers = 0;
+        while asked_for(&app, project_id) > 0 {
+            answers += 1;
+            assert!(answers <= 4, "each is asked for once");
+            answer(&mut app, project_id, &everything);
+            drop(app.read_device_statuses_shown());
+        }
+        assert_eq!(answers, 4);
     }
 
     #[test]
