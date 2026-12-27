@@ -928,7 +928,7 @@ pub fn push_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.push", key.worktree_id)
 }
 
-/// The header's Pull or Fetch.
+/// The header's Pull, or Fetch where it has no menu.
 pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.pull", key.worktree_id)
 }
