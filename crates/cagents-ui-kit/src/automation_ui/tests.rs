@@ -549,10 +549,8 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         // is open; its numeric selections must retain their original meaning.
         state.set_choices(Vec::new(), Vec::new(), Models::default());
         let draft = state.draft.as_ref().unwrap();
-        assert_eq!(
-            draft.definition(&Models::default(), &[]).unwrap(),
-            existing.definition
-        );
+        let unchanged = draft.definition(&Models::default(), &[]).unwrap();
+        assert!(unchanged.saved_as(&existing.definition));
         assert_eq!(draft.accounts[0].label, "Original account");
         assert_eq!(draft.targets[0].label, "Original target");
         assert!(state.accounts.is_empty());
@@ -4145,10 +4143,8 @@ fn a_saved_reasoning_effort_reopens_and_saves_unchanged() {
     let (state, existing) = editing(Some("luna"), Some("low"));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["low", "medium", "high"]);
-    assert_eq!(
-        draft.definition(&state.models, &[]).unwrap(),
-        existing.definition
-    );
+    let unchanged = draft.definition(&state.models, &[]).unwrap();
+    assert!(unchanged.saved_as(&existing.definition));
 }
 
 #[test]
@@ -8079,6 +8075,9 @@ fn a_save_whose_reply_was_lost_is_found_saved() {
             .definition(&models(), &[])
             .unwrap();
         now.definition.settle_account(Some(&existing.definition));
+        // The form leaves it out, and the daemon keeps what it had.
+        assert_eq!(now.definition.visibility, None);
+        now.definition.visibility = existing.definition.visibility;
         if read_failed_first {
             let lost = Err("Connection lost".to_owned());
             assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
@@ -8098,12 +8097,14 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
     let (mut state, mut now) = editing(None, None);
     state.update(Action::Field(Field::Name, "Renamed".into()));
     now.revision += 1;
+    let kept = now.definition.visibility;
     now.definition = state
         .draft
         .as_ref()
         .unwrap()
         .definition(&models(), &[])
         .unwrap();
+    now.definition.visibility = kept;
     let lost = Err("Connection lost".to_owned());
     assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
     state.update(Action::Field(Field::Name, "Renamed again".into()));

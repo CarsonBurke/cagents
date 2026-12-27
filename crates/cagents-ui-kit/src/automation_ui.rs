@@ -5886,7 +5886,7 @@ pub mod test_support {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
-                visibility: None,
+                visibility: Some(crate::automations::Visibility::Headfull),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,

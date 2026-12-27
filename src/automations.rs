@@ -1082,17 +1082,18 @@ impl Definition {
     }
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
-    /// a saved command is called and says.
+    /// a saved command is called and says, and a visibility left out.
     pub fn saved_as(&self, saved: &Self) -> bool {
-        let (Some(command), Some(kept)) = (&self.command, &saved.command) else {
-            return self == saved;
-        };
-        command.same_run_as(kept)
-            && Self {
-                command: saved.command.clone(),
-                prompt: saved.prompt.clone(),
-                ..self.clone()
-            } == *saved
+        let mut kept = self.clone();
+        kept.visibility = kept.visibility.or(saved.visibility);
+        if let (Some(command), Some(other)) = (&self.command, &saved.command) {
+            if !command.same_run_as(other) {
+                return false;
+            }
+            kept.command = saved.command.clone();
+            kept.prompt = saved.prompt.clone();
+        }
+        kept == *saved
     }
 
     /// A saved command's instructions are followed as they are when a run
@@ -2102,6 +2103,14 @@ mod tests {
         reworded.command.as_mut().unwrap().name = "Tidy".into();
         assert!(reworded.same_execution_as(&runs));
         assert!(reworded.saved_as(&runs) && !plain.saved_as(&runs));
+        // Left out, a visibility is filled in; another one is a change.
+        for definition in [&plain, &runs] {
+            let mut sent = definition.clone();
+            sent.visibility = None;
+            assert!(sent.saved_as(definition));
+            sent.visibility = Some(Visibility::Headless);
+            assert!(!sent.saved_as(definition));
+        }
         let saved = serde_json::to_value(&runs).unwrap();
         assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), runs);
 
