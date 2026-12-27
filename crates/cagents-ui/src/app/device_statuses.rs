@@ -40,8 +40,8 @@ pub(super) struct State {
     /// is `true` from then until it is told about, however long that takes.
     unwritten: HashMap<ProjectId, HashMap<PathBuf, bool>>,
     outdated: Option<Instant>,
-    /// Set while someone types a search. What it finds isn't read until the
-    /// typing pauses, but for the next part of a read already going on.
+    /// Set while someone types a search. What came into view isn't read until
+    /// the typing pauses. A listing meanwhile can still start a read.
     typing: Option<iced::task::Handle>,
     /// The rows last found to show nothing owed.
     looked: Option<Rows>,
@@ -81,6 +81,8 @@ enum Read {
         checkouts: u32,
         /// Those of them that were owed, until they are told about.
         owed: HashSet<PathBuf>,
+        /// All of them, to ask for again if the device fails to answer.
+        reading: Vec<PathBuf>,
         /// Set for a read of owed checkouts alone: the time the project rests
         /// until, which it leaves as it was unless it took long itself.
         rests: Option<Instant>,
@@ -234,6 +236,10 @@ impl State {
                     later.insert(checkout.clone(), Due::After(due));
                     false
                 }
+                Some(Due::Listed) => {
+                    later.insert(checkout.clone(), Due::Listed);
+                    false
+                }
                 Some(_) => true,
                 None => false,
             });
@@ -287,6 +293,7 @@ impl State {
                 stale: false,
                 checkouts: checkouts.len().try_into().unwrap_or(u32::MAX),
                 owed,
+                reading: checkouts.clone(),
                 rests,
                 part: more || continues,
                 more,
@@ -346,24 +353,35 @@ impl State {
         }
     }
 
-    /// Has the `shown` checkouts wait for the project's next listing, as a
-    /// read of it failed: its other parts would too.
+    /// Has what the read in flight asked for wait for the project's next
+    /// listing, as the read failed, and the `shown` checkouts that are owed
+    /// with it: another part would fail too.
     fn failed(&mut self, project_id: ProjectId, shown: &[PathBuf]) {
-        if let Some(owed) = self.owed.get_mut(&project_id) {
-            for checkout in shown {
-                if let Some(due) = owed.get_mut(checkout)
-                    && *due == Due::AtOnce
-                {
-                    *due = Due::Listed;
-                }
+        let Some(Read::Asked { reading, .. }) = self.projects.get_mut(&project_id) else {
+            return;
+        };
+        let owed = self.owed.entry(project_id).or_default();
+        for checkout in std::mem::take(reading) {
+            owed.entry(checkout).or_insert(Due::Listed);
+        }
+        for checkout in shown {
+            if let Some(due) = owed.get_mut(checkout)
+                && *due == Due::AtOnce
+            {
+                *due = Due::Listed;
             }
         }
     }
 
+    /// Whether the project was read and isn't to be read whole again yet.
+    fn rests(&self, project_id: ProjectId) -> bool {
+        matches!(self.projects.get(&project_id), Some(Read::Rests { .. }))
+    }
+
     /// Records the end of an in-flight read, once [`Self::told`] of what it
-    /// answered, and returns whether another read is owed immediately because
-    /// [`Self::wake`] or [`Self::owe`] arrived while it ran, or it was a part
-    /// that left others.
+    /// answered, and returns whether another read is owed because
+    /// [`Self::wake`] arrived while it ran, or once something shows a checkout
+    /// that is owed: see [`Self::rests`].
     fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
         self.outdated = outdated.then_some(now);
         let (at, stale, checkouts, owed, rests, part, more) =
@@ -376,6 +394,7 @@ impl State {
                     rests,
                     part,
                     more,
+                    reading: _,
                 }) => (at, stale, checkouts, owed, rests, part, more),
                 Some(resting @ Read::Rests { .. }) => {
                     self.projects.insert(project_id, resting);
@@ -661,11 +680,10 @@ impl Cagents {
                 }
             }
         }
-        let reread = self
-            .device_ui
-            .statuses
-            .finished(project_id, outdated, Instant::now());
-        if reread {
+        let statuses = &mut self.device_ui.statuses;
+        // While the project rests, `read_device_statuses_shown` reads what is
+        // owed at the end of this update, and only if something shows it.
+        if statuses.finished(project_id, outdated, Instant::now()) && !statuses.rests(project_id) {
             self.read_device_statuses(project_id, false)
         } else {
             Task::none()
@@ -1000,14 +1018,45 @@ mod tests {
         state.failed(project, &many());
         assert!(!state.finished(project, false, after(2)));
         assert!(state.owing(after(3)).is_empty());
-        // The project's next listing goes on with them, to the last.
+        // Nor by one that something else has read.
+        state.owe(project, [PathBuf::from("/20")]);
+        assert_eq!(
+            state.starts(project, many(), Vec::new(), false, after(3)),
+            [PathBuf::from("/20")]
+        );
+        state.told(project, Path::new("/20"));
+        assert!(!state.finished(project, false, after(4)));
+        state.owe(project, [PathBuf::from("/20")]);
+        // The project's next listing has them all read, from the first.
         state.listed(project, Vec::new(), HashSet::new());
-        for (part, ends) in [(1, 4), (2, 5)] {
+        for (part, ends) in [(0, 5), (1, 6), (2, 7)] {
             let read = state.starts(project, many(), Vec::new(), false, after(ends - 1));
             assert_eq!(read, many().chunks(PART).nth(part).unwrap());
             tell(&mut state, project, &read);
             assert_eq!(state.finished(project, false, after(ends)), part < 2);
         }
+    }
+
+    #[test]
+    fn the_first_rows_are_read_first_after_a_slow_failure() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let hidden = || vec![PathBuf::from("/hidden")];
+        // None of them was owed, as in any read after the first.
+        assert_eq!(
+            state.starts(project, many(), hidden(), false, start),
+            many()[..PART]
+        );
+        state.failed(project, &many());
+        state.finished(project, false, after(30));
+        assert!(!state.owes_any(project, many().iter().map(PathBuf::as_path)));
+        state.listed(project, Vec::new(), HashSet::new());
+        assert_eq!(
+            state.starts(project, many(), hidden(), false, after(60)),
+            many()[..PART]
+        );
     }
 
     #[test]
@@ -1503,6 +1552,65 @@ mod tests {
         app.device_statuses_search_settled();
         assert!(app.read_device_statuses_shown().is_some());
         assert_eq!(asked_for(&app, project_id), 1, "the one not read yet");
+    }
+
+    /// Moves everything a project waits for this much nearer.
+    fn pass(app: &mut Cagents, project_id: ProjectId, time: Duration) {
+        let statuses = &mut app.device_ui.statuses;
+        match statuses.projects.get_mut(&project_id) {
+            Some(Read::Asked { at, rests, .. }) => {
+                *at -= time;
+                if let Some(rests) = rests {
+                    *rests -= time;
+                }
+            }
+            Some(Read::Rests { until, .. }) => *until -= time,
+            None => {}
+        }
+        for due in statuses.owed.values_mut().flat_map(HashMap::values_mut) {
+            if let Due::After(due) = due {
+                *due -= time;
+            }
+        }
+    }
+
+    /// A device that can't be reached is asked once, and one that can read
+    /// none of the checkouts once for each, though others are hidden.
+    #[test]
+    fn a_failing_device_is_not_asked_over_and_over_for_hidden_checkouts() {
+        type Answer = Result<Vec<(PathBuf, StatusSnapshot)>, String>;
+        let failures: [(Answer, usize); 2] = [(Err("disconnected".into()), 1), (Ok(Vec::new()), 4)];
+        for (failure, requests) in failures {
+            let (mut app, project_id) = remote_project_app();
+            for index in 1..PART * 4 {
+                add_checkout(&mut app, &format!("/device/{index}"));
+            }
+            let hidden = ActiveWorktreeKey {
+                project_id,
+                worktree_id: crate::model::WorktreeId::new(),
+                canonical_path: "/device/hidden".into(),
+            };
+            let row = sidebar::test_support::panel_worktree(&hidden, "other");
+            app.sidebar_model.projects[0].worktrees.push(row);
+            drop(app.update_sidebar(SidebarAction::SearchChanged("main".into())));
+
+            drop(app.read_device_statuses(project_id, false));
+            let mut asked = 0;
+            while asked_for(&app, project_id) > 0 {
+                asked += 1;
+                assert!(asked <= requests, "{failure:?}");
+                pass(&mut app, project_id, Duration::from_secs(30));
+                drop(app.device_statuses_read(project_id, failure.clone()));
+                drop(app.read_device_statuses_shown());
+            }
+            assert_eq!(asked, requests, "{failure:?}");
+            let hidden = hidden.canonical_path;
+            assert!(
+                app.device_ui
+                    .statuses
+                    .owes_any(project_id, [hidden.as_path()])
+            );
+        }
     }
 
     #[test]
