@@ -7,6 +7,7 @@ use crate::graphics::Viewport;
 use crate::layer::{Layer, Stack};
 
 use std::cell::Cell;
+use std::sync::LazyLock;
 
 thread_local! {
     /// What [`gather`] is limited to instead of [`COMPARISONS`].
@@ -559,16 +560,9 @@ fn draw(renderer: &mut crate::Renderer, scene: &[Draw]) {
                 *clip,
             ),
             Draw::Image(at, filter, snap) => renderer.draw_image(
-                image::Image::new(image::Handle::from_rgba(
-                    2,
-                    2,
-                    vec![
-                        200, 30, 30, 160, 30, 200, 30, 160, 30, 30, 200, 160,
-                        200, 200, 30, 160,
-                    ],
-                ))
-                .filter_method(*filter)
-                .snap(*snap),
+                image::Image::new(PICTURE.clone())
+                    .filter_method(*filter)
+                    .snap(*snap),
                 *at,
                 *at,
             ),
@@ -595,6 +589,19 @@ fn draw(renderer: &mut crate::Renderer, scene: &[Draw]) {
         }
     }
 }
+
+/// Shared by every frame: a handle of its own would get another place in the
+/// atlas, and a sample halfway between two texels then rounds to either.
+static PICTURE: LazyLock<image::Handle> = LazyLock::new(|| {
+    image::Handle::from_rgba(
+        2,
+        2,
+        vec![
+            200, 30, 30, 160, 30, 200, 30, 160, 30, 30, 200, 160, 200, 200, 30,
+            160,
+        ],
+    )
+});
 
 const ICON: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="7"/><path d="M0 0h6v6H0z"/></svg>"#;
 
@@ -655,8 +662,8 @@ fn compare(
         pixels
     };
 
-    // Drawing new images may grow their atlas midway, which regroups the rest
-    // of the layer's images. That comes with a first frame, gathered or not.
+    // The first frame uploads the images to the atlas, where the next two
+    // then find them in the same place.
     let first = frame(APART);
     let (apart, together) = (frame(APART), frame(limit));
     let difference = apart
