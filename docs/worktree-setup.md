@@ -23,8 +23,17 @@ form without that section, gets the files but not the commands. Run them there
 with `cagents work setup run`.
 
 The Worktrees pane shows how it went on the worktree's row while that terminal is
-open: **Setting up**, **Setup finished** or **Setup failed**. Choose it to go to
-the terminal.
+open. Choose it to go to the terminal.
+
+- **Setting up**: the commands are running, or about to.
+- **Setup finished**: all of them succeeded.
+- **Setup failed**: one of them failed, and those after it didn't run.
+- **Setup didn't start**: the terminal couldn't start, so none of them ran.
+- **Setup was interrupted**: the terminal was lost before they finished, such as
+  when the computer restarted.
+
+To run them after any of the last three, open a terminal in the worktree and
+enter `cagents work setup run .`
 
 ## CLI commands
 
