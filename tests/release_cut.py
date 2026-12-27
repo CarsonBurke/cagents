@@ -1426,7 +1426,7 @@ exec /usr/bin/git "$@"
         self.assertIn("scripts/release offer 0.2.4\n", result.stdout)
         self.assertEqual(json.loads(result.stdout[result.stdout.index("{\n"):result.stdout.index("\n}\n") + 2]), {
             "version": "0.2.4", "metadata_sha256": digest,
-            "canaries": [{"platform": platform, "to_this": "not run", "from_this": "not run"}
+            "canaries": [{"platform": platform, "from_version": "0.2.3", "to_this": "not run", "from_this": "not run"}
                          for platform in (TARGET, "aarch64-apple-darwin")]})
         return digest
 
@@ -1508,18 +1508,44 @@ exec /usr/bin/git "$@"
         self.canaries(digest, 501)
         shipped = self.release("ship", "--yes")
         self.assertEqual(shipped.returncode, 0, shipped.stderr)
-        # The next version landed, and GitHub no longer has what the canaries showed.
+        # The next version landed, and another nightly has been offered since the canaries ran.
         self.git("push", "-q", "origin", "refs/remotes/origin/release/bump-0.2.5:refs/heads/main")
         self.git("fetch", "-q", "origin")
         self.git("checkout", "-q", "--detach", "origin/main")
-        (self.root / "canaries-501.json").unlink()
+        (self.root / "published").write_text("v0.2.3\n")
+        self.canaries(digest, 501, source="0.2.2")
         self.canaries(digest, 502)
+        # It was shipped from another computer, so its tag is not here.
+        self.git("tag", "-d", "v0.2.4")
         result = self.release("offer", "0.2.4", stdin="0.2.4\n")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(self.publications()[-1],
                          f"publish-release --version 0.2.4 --offer {digest} --canaries /.*/502-1/canaries.json")
         self.assertIn("Not shown: that v0.2.4 updates on to a next version on both platforms.", result.stdout)
         self.assertIn("needs no version bump", result.stdout)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), sha)
+
+    def test_canaries_that_github_no_longer_has_run_again_for_an_offer(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        self.assertEqual(self.release("ship", "--yes").returncode, 0)
+        (self.root / "canaries-501.json").unlink()
+        self.canaries(digest, 502, mac="failed")
+        failed = self.release("offer", "0.2.4", "--yes")
+        self.assertIn("v0.2.4 is not offered to everybody: a canary could not update to it", failed.stderr)
+        self.assertIn("gh workflow run release-canary.yml -R CarsonBurke/cagents --ref main -f version=0.2.4", failed.stderr)
+        self.canaries(digest, 502)
+        result = self.release("offer", "0.2.4", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_a_nightly_main_has_gone_on_from_needs_no_giving_up(self):
+        self.prereleased()
+        self.set_version("0.2.5")
+        self.commit("chore(release): start 0.2.5 after v0.2.4")
+        self.git("push", "-q", "origin", "main")
+        refused = self.release("abandon", "0.2.4", "--reason", "It is no good.")
+        self.assertIn("there is nothing to give up", refused.stderr)
+        self.assertNotIn("Type 0.2.4", refused.stdout)
 
     def test_a_version_main_gave_up_is_not_offered(self):
         self.prereleased()
@@ -1543,27 +1569,28 @@ exec /usr/bin/git "$@"
 
     def test_the_newest_offered_release_becomes_a_nightly_again(self):
         self.git("push", "-q", "origin", "main")
-        self.github_releases(("0.2.11", "nightly"), ("0.2.10", "offered"), ("0.2.8", "taken back"), ("0.2.9", "offered"))
-        self.assertIn("nothing changed", self.release("nightly", "0.2.10", stdin="0.2.9\n").stderr)
-        for version, reason in {"0.2.9": "only the newest", "0.2.8": "was taken back", "0.2.7": "is not published"}.items():
+        self.github_releases(("0.2.31", "nightly"), ("0.2.30", "offered"), ("0.2.28", "taken back"), ("0.2.29", "offered"))
+        self.assertIn("nothing changed", self.release("nightly", "0.2.30", stdin="0.2.29\n").stderr)
+        for version, reason in {"0.2.29": "only the newest", "0.2.28": "was taken back", "0.2.27": "is not published",
+                                "0.2.19": "it could never be offered again"}.items():
             self.assertIn(reason, self.release("nightly", version, "--yes").stderr)
         # Cut off between the two changes, it goes on when run again.
         (self.root / "patch-2-fails").touch()
-        self.assertIn("v0.2.9 is the latest release, but v0.2.10 is no nightly yet",
-                      self.release("nightly", "0.2.10", "--yes").stderr)
+        self.assertIn("v0.2.29 is the latest release, but v0.2.30 is no nightly yet",
+                      self.release("nightly", "0.2.30", "--yes").stderr)
         (self.root / "patch-2-fails").unlink()
         self.assertFalse(any(line.startswith("workflow run pages.yml") for line in self.log("gh.log")))
-        result = self.release("nightly", "0.2.10", stdin="0.2.10\n")
+        result = self.release("nightly", "0.2.30", stdin="0.2.30\n")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("Everybody is offered v0.2.9 again instead of v0.2.10", result.stdout)
-        self.assertTrue(self.github_release("0.2.9")["latest"])
-        nightly = self.github_release("0.2.10")
+        self.assertIn("Everybody is offered v0.2.29 again instead of v0.2.30", result.stdout)
+        self.assertTrue(self.github_release("0.2.29")["latest"])
+        nightly = self.github_release("0.2.30")
         self.assertEqual((nightly["prerelease"], nightly["latest"], nightly["name"], nightly["body"].strip()),
-                         (True, False, "cagents and ceditor v0.2.10 (nightly)", "Notes"))
+                         (True, False, "cagents and ceditor v0.2.30 (nightly)", "Notes"))
         self.assertIn("workflow run pages.yml -R CarsonBurke/cagents --ref main", self.log("gh.log"))
         # Again, it only builds the site again; and the one left has none before it.
-        self.assertIn("is a nightly already", self.release("nightly", "0.2.10").stdout)
-        self.assertIn("no release before v0.2.9", self.release("nightly", "0.2.9", "--yes").stderr)
+        self.assertIn("is a nightly already", self.release("nightly", "0.2.30").stdout)
+        self.assertIn("no release before v0.2.29", self.release("nightly", "0.2.29", "--yes").stderr)
 
     def test_offer_needs_no_bump_once_main_has_moved_on(self):
         self.bundle(self.fix)
@@ -2693,12 +2720,12 @@ exec /usr/bin/git "$@"
             if passed is not None:
                 self.verdict(sha, passed)
 
-    def canaries(self, digest, run_id=None, linux="passed", mac="passed"):
+    def canaries(self, digest, run_id=None, linux="passed", mac="passed", source="0.2.3"):
         """What the canaries showed: the result of the workflow's run `run_id`, or a file."""
         path = self.root / (f"canaries-{run_id}.json" if run_id else "canaries.json")
         path.write_text(json.dumps({"version": "0.2.4", "metadata_sha256": digest, "canaries": [
-            {"platform": TARGET, "to_this": linux, "from_this": "not run"},
-            {"platform": "aarch64-apple-darwin", "to_this": mac, "from_this": "not run"}]}))
+            {"platform": TARGET, "from_version": source, "to_this": linux, "from_this": "not run"},
+            {"platform": "aarch64-apple-darwin", "from_version": source if mac != "not run" else "", "to_this": mac, "from_this": "not run"}]}))
         return str(path)
 
     def publications(self):
@@ -2803,7 +2830,7 @@ exec /usr/bin/git "$@"
         (self.root / "early-run-download").write_text("HTTP 502\n")
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 1)
-        self.assertIn("v0.2.4 stays a prerelease that nobody is offered: a canary could not update to it "
+        self.assertIn("v0.2.4 stays a nightly that nobody is offered: a canary could not update to it "
                       "(https://github.com/CarsonBurke/cagents/actions/runs/501)", result.stderr)
         self.assertEqual([line.split()[3] for line in self.publications()], ["--promote"])
         create = next(line for line in self.log("gh.log") if line.startswith("pr create"))
@@ -2892,7 +2919,7 @@ exec /usr/bin/git "$@"
         self.canaries(digest, 501, mac="not run")
         refused = self.release("ship", "--yes")
         self.assertEqual(refused.returncode, 1)
-        self.assertIn("the canaries of v0.2.4 did not finish, so it stays a prerelease", refused.stderr)
+        self.assertIn("the canaries of v0.2.4 did not finish, so it stays a nightly", refused.stderr)
         self.assertEqual(sum(line.startswith("workflow run") for line in self.log("gh.log")), 2)
         self.assertFalse(any(line.startswith("land-pr") for line in self.log("calls.log")))
         # Another build's canaries don't count either.

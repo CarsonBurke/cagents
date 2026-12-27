@@ -316,22 +316,24 @@ if "$FILE_LISTS"; then command -v zstd >/dev/null 2>&1 || fail 'required command
 # Before a release is offered to everybody, one computer of each platform has
 # updated to it, by naming its version. Whoever ran that writes down what
 # happened, and whether the way on from it to a made-up next release failed: an
-# update that ends where nobody can update any more can't be taken back.
+# update that ends where nobody can update any more can't be taken back. They
+# must have come from the release that everybody has now, FROM: a nightly can
+# have been tried before that one was offered, or while a later one was.
 check_canaries() {
-    jq -es --arg version "$VERSION" --arg digest "$REHEARSED" \
+    local from=$1
+    jq -es --arg version "$VERSION" --arg digest "$REHEARSED" --arg from "$from" \
         --arg linux "$TARGET" --arg macos aarch64-apple-darwin '
         length == 1 and (.[0]
             | (keys == ["canaries", "metadata_sha256", "version"])
                 and .version == $version and .metadata_sha256 == $digest
                 and ([.canaries[].platform] | sort) == ([$linux, $macos] | sort)
-                and all(.canaries[]; keys == ["from_this", "platform", "to_this"]
-                    and .to_this == "passed" and (.from_this | IN("passed", "not run"))))
+                and all(.canaries[]; keys == ["from_this", "from_version", "platform", "to_this"]
+                    and .from_version == $from and .to_this == "passed" and (.from_this | IN("passed", "not run"))))
     ' "$CANARIES" >/dev/null 2>&1 \
-        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
+        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated from $from, which everybody is offered now, to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
 }
 if [[ $ON_GITHUB == offer ]]; then
     "$FILE_LISTS" || fail "$TAG has no file lists, which installed builds update from; the first release with them is v0.2.20"
-    check_canaries
 fi
 
 # Require both desktop sets from 0.2.5, including drafts created with older
@@ -935,6 +937,13 @@ if [[ -n $ON_GITHUB ]]; then
     # Taken back, it is a prerelease again, and its canaries once passed.
     jq -e --arg marker "$OFFERED_MARKER" '.body // "" | contains($marker) | not' <<< "$served_release" >/dev/null \
         || fail "$TAG was offered to everybody before and taken back, so it is not offered again; release the next version"
+    if [[ $ON_GITHUB == offer ]]; then
+        newest_offered=$(awk -F '\t' '$3 == "true" {newest = $1} END {print newest}' <<< "$candidates")
+        [[ -n $newest_offered ]] || fail "there is no release before $TAG for its canaries to update from"
+        version_after "$VERSION" "${newest_offered#v}" \
+            || fail "refusing to offer $TAG: everybody was offered ${newest_offered#v} already"
+        check_canaries "${newest_offered#v}"
+    fi
     RELEASE_ASSETS=$(served_assets "$served_release")
     served_names=$(jq -r '.assets[].name' <<< "$served_release")
     if [[ $ON_GITHUB == offer ]]; then

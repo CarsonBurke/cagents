@@ -469,7 +469,7 @@ class PublisherSignatures(unittest.TestCase):
 
     def canaries(self, version: str, digest: str) -> dict:
         return {"version": version, "metadata_sha256": digest,
-                "canaries": [{"platform": platform, "to_this": "passed", "from_this": "passed"}
+                "canaries": [{"platform": platform, "from_version": self.latest()[1:], "to_this": "passed", "from_this": "passed"}
                              for platform in (TARGET, "aarch64-apple-darwin")]}
 
     def state(self, version: str) -> str:
@@ -862,7 +862,8 @@ class PublisherSignatures(unittest.TestCase):
             "another platform too": passed | {"canaries": [linux, mac, linux | {"platform": "x86_64-apple-darwin"}]},
             "did not update to it": passed | {"canaries": [linux | {"to_this": "failed"}, mac]},
             "nobody updated on from it": passed | {"canaries": [linux, mac | {"from_this": "failed"}]},
-            "a step left out": passed | {"canaries": [linux, {"platform": mac["platform"], "to_this": "passed"}]},
+            "a step left out": passed | {"canaries": [linux, {key: value for key, value in mac.items() if key != "from_this"}]},
+            "not from what everybody has": passed | {"canaries": [linux, mac | {"from_version": "0.2.3"}]},
             "a field nobody knows": passed | {"note": "the rest failed"},
             "no canaries": {"version": "0.2.20", "metadata_sha256": digest},
             "a list": [passed],
@@ -923,9 +924,9 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.offer("0.2.21", following_digest), "v0.2.21 is still a draft")
         result = self.promote("0.2.21", following_digest)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRefused(self.offer("0.2.20", digest), "0.2.21 is published already")
         result = self.offer("0.2.21", following_digest)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRefused(self.offer("0.2.20", digest), "everybody was offered 0.2.21 already")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.21"))
 
     def trial(self, version: str, generation: int, signer: str) -> str:
@@ -970,7 +971,7 @@ class PublisherSignatures(unittest.TestCase):
         # From there on the new key is enough, and the failed one is nobody's way.
         self.assertOffered("0.2.22", self.trial("0.2.22", 3, "next"))
         self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.21", 3: "0.2.22"})
-        self.assertRefused(self.offer("0.2.20", failed), "refusing to offer v0.2.20: everybody was offered 0.2.2")
+        self.assertRefused(self.offer("0.2.20", failed), "refusing to offer v0.2.20: everybody was offered 0.2.22 already")
 
     def test_a_release_may_begin_several_generations_that_nobody_was_offered(self):
         self.publish_draft_predecessors()
@@ -1013,8 +1014,11 @@ class PublisherSignatures(unittest.TestCase):
     def test_a_nightly_is_offered_while_newer_nightlies_are_out(self):
         _, digest = self.in_trial()
         newer = self.trial("0.2.21", 2, "old")
+        from_stable = self.canaries("0.2.21", newer)
         self.assertOffered("0.2.20", digest)
         self.assertEqual((self.state("0.2.21"), self.latest()), ("prerelease", "v0.2.20"))
+        # Its canaries updated from what everybody was offered before that.
+        self.assertRefused(self.offer("0.2.21", newer, from_stable), "both updated from 0.2.20, which everybody is offered now")
         self.assertOffered("0.2.21", newer)
 
     def test_a_release_that_was_taken_back_is_not_offered_again(self):

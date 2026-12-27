@@ -233,7 +233,7 @@ def select_from_version(releases: list[dict], target_version: str, target_platfo
 
 
 def fetch_from_version(repository: str, target_version: str, target_platform: str) -> str:
-    url = f"https://api.github.com/repos/{repository}/releases?per_page=50"
+    url = f"https://api.github.com/repos/{repository}/releases?per_page=100"
     last_error = None
     for attempt in range(1, 4):
         try:
@@ -1335,8 +1335,14 @@ def merge_parts(version: str, parts: list[dict]) -> tuple[dict, list[str]]:
         from_this = combine_states([str(p.get("from_this", "not run")) for p in plat_parts])
         if digest_conflict and plat_parts:
             to_this = "failed"
+        # Everybody updates from the release that is the latest when this one is
+        # offered, which need not be the one these machines came from.
+        sources = {str(p.get("from_version") or "") for p in plat_parts if p.get("to_this") == to_this}
+        if len(sources) > 1:
+            warnings.append(f"{plat} runners updated from different versions: {sorted(sources)}")
         canaries.append({
             "platform": plat,
+            "from_version": sources.pop() if len(sources) == 1 else "",
             "to_this": to_this,
             "from_this": from_this,
         })

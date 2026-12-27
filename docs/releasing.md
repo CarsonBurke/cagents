@@ -525,11 +525,12 @@ release from a maintenance branch.
 For the local signing path, fw16 prebuilds and smoke-tests main's newest
 compiled commit in the background
 ([Prebuilding release bundles](development.md#prebuilding-release-bundles)).
-Main always declares the next version: offering a release to everybody opens and
-lands the pull request that starts the next patch version. A release goes out in
-four steps, each through `mise run release` (`scripts/release --help`). From 0.2.5
-on, GitHub Actions builds and signs it instead, and it is published once its
-draft is rehearsed, then offered to everybody the same way; see [Signing in GitHub Actions](#signing-in-github-actions).
+Main always declares the next version: once a nightly's canaries passed, `ship`
+opens and lands the pull request that starts the next patch version. A release
+goes out in four steps, each through `mise run release` (`scripts/release
+--help`). From 0.2.5 on, GitHub Actions builds and signs it instead, and
+publishing it takes a rehearsal of its draft; see
+[Signing in GitHub Actions](#signing-in-github-actions).
 
 Changes land on `main` before they are compiled or tried, so a release is where
 they are held to it. Cut one only from a commit whose lanes are all green, after
@@ -715,7 +716,8 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
 4. `mise run release -- offer VERSION` offers it to everybody, whenever you
    decide that. It asks you to type the version (`--yes` skips that) and reads
    what the canaries showed from their workflow on GitHub, which keeps it for a
-   few days; after that they run again. `--canaries FILE` takes it from a file.
+   few days. After that, or if they updated from another release than the one
+   everybody is offered now, they run again. `--canaries FILE` takes it from a file.
    Then it runs `scripts/publish-release --offer`, which downloads every asset
    again and repeats the checks of publication on them, except the smoke
    install. It refuses if the canaries' result is not about this version and the
@@ -779,7 +781,11 @@ mise run release -- offer VERSION
 
 It becomes the stable release, with the same files under the same number. Newer
 nightlies can be out by then and stay nightlies. It has to be newer than the
-stable release before it.
+stable release before it. If it is the first of a
+[trust generation](#trust-generations), the nightlies already out after it can't
+be offered any more, but later ones can.
+
+A nightly you don't want to offer needs nothing done about it.
 
 If a stable release turns out to need more time, make it a nightly again:
 
@@ -789,8 +795,8 @@ mise run release -- nightly VERSION
 
 Everybody is offered the stable release before it instead. Computers that have
 VERSION keep it and are offered the next stable release that is newer. This works
-for the newest stable release only, so for two, do the newer one first. You can
-offer it again later. A release that does harm is [taken
+for the newest stable release only, from 0.2.20 on, so for two, do the newer one
+first. You can offer it again later. A release that does harm is [taken
 back](#taking-a-release-back) instead, for good.
 
 ### Canaries
@@ -801,7 +807,8 @@ once main has that workflow. It starts them with the tag, so they wait for the
 release instead of it for them, and reads their result, the artifact `canaries`
 with `canaries.json`. By hand, after `publish`, on each of the two:
 
-1. Update an installed copy of an earlier release to it by naming it:
+1. Update an installed copy of the release everybody is offered now to it by
+   naming it:
    `cagents daemon upgrade --version VERSION`. Nothing offers a nightly by
    itself.
 2. Update it from there to a made-up next release, which shows that a computer
@@ -817,22 +824,23 @@ with `--canaries FILE`:
   "version": "0.2.20",
   "metadata_sha256": "THE DIGEST PUBLISH PRINTED",
   "canaries": [
-    {"platform": "x86_64-unknown-linux-gnu", "to_this": "passed", "from_this": "not run"},
-    {"platform": "aarch64-apple-darwin", "to_this": "passed", "from_this": "not run"}
+    {"platform": "x86_64-unknown-linux-gnu", "from_version": "0.2.19", "to_this": "passed", "from_this": "not run"},
+    {"platform": "aarch64-apple-darwin", "from_version": "0.2.19", "to_this": "passed", "from_this": "not run"}
   ]
 }
 ```
 
-`to_this` is the first step and `from_this` the second. Both platforms must be
-there once, each with `to_this` passed and `from_this` passed or not run, and
+`to_this` is the first step, from `from_version`, and `from_this` the second.
+Both platforms must be there once, each with `to_this` passed and `from_this` passed or not run, and
 nothing else may be in the file. `failed` is for an update that went wrong on a
 computer that worked; one that broke off for another reason is `not run`.
 
-A release whose canaries failed stays a prerelease, and its number is used up.
+A release whose canaries failed stays a nightly, and its number is used up.
 Don't delete it: the computers that took it still update from it, so every later
 release must be signed with a key it trusts and take over from the protocol it
 speaks, as for any published release. `ship` gives such a version up by itself.
-By hand, or for a tag whose workflow can't succeed:
+By hand, or for a tag whose workflow can't succeed, while main still declares its
+version:
 
 ```bash
 mise run release -- abandon VERSION --reason TEXT
@@ -1080,9 +1088,9 @@ because the workflow only admits commits in main's history.
    them, then publishes the draft as a prerelease and prints what the
    canaries have to do. With no passing rehearsal of that draft it refuses and
    says to rehearse it.
-5. `mise run release -- offer VERSION --canaries FILE` offers it to everybody
-   and lands the next version's bump, as [Publishing](#publishing) describes. It
-   takes the digest from GitHub.
+5. `mise run release -- ship` has the canaries update to it and lands the next
+   version's bump, and `mise run release -- offer VERSION` offers it to everybody
+   once you decide that, as [Publishing](#publishing) describes.
 
 The workflow's jobs, of which a tag runs only **admit**, **sign** and
 **publish** when a qualification run on main has made its commit's complete
@@ -1311,7 +1319,8 @@ A status replaces the one before it as a whole, so `make` never drops anything
 unsaid. A `--withdraw` for a version that is taken back already must cover the
 same platforms and keep its `--go-back`, or come with `--restore`. A release that
 everybody was offered and that is a prerelease now was taken back, so every
-status has to name it, and it can't be a candidate again.
+status has to name it, and it can't be a candidate again, unless
+`release nightly` made it a [nightly](#nightlies).
 
 Once everybody is offered a candidate, publish a status without it. Until then,
 computers with `early_updates` would keep to it even if it is taken off `latest`

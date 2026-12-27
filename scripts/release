@@ -68,7 +68,8 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    again later. For a release that must not come back, see
                    docs/releasing.md#taking-a-release-back.
   abandon VERSION --reason TEXT [--yes]
-                   Give up VERSION, tagged but never offered to everybody:
+                   Give up VERSION, which main still declares, tagged but
+                   never offered to everybody:
                    open and land the pull request that starts the next patch
                    version on main, lists the tag as abandoned for the reason
                    TEXT, which is public, and moves its summary on.
@@ -1176,7 +1177,7 @@ cut_release() {
 }
 
 # The pull request that starts the next patch version on main, as `release
-# offer` opens and lands it after each release. Running it again resumes:
+# ship` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
 # which also updates its open pull request, and sets BUMP_HEAD to the commit
@@ -1693,7 +1694,7 @@ publish_in_actions() {
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
     printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
-    printf 'Then rehearse its update, and publish it as a prerelease:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
+    printf 'Then rehearse its update, and publish it as a nightly:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
         "$VERSION" "$VERSION"
     return 1
 }
@@ -1749,15 +1750,17 @@ publish_draft() {
 
 # What the canaries of a nightly have to do, with the file that says so to fill in.
 print_canary_steps() {
-    local digest
+    local digest from
     digest=$(published_metadata) || exit 1
+    from=$(latest_release) || exit 1
+    from=${from#v}
     cat <<EOF
 $TAG is a nightly on GitHub. Only those who name its version get it.
 If main still declares $VERSION, this has a fresh Linux and a fresh Mac machine
 update to it, and then starts the next version:
   scripts/release ship
 
-Or update fw16 and a Mac to it by naming it (docs/releasing.md#canaries), and on
+Or update fw16 and a Mac from $from to it by naming it (docs/releasing.md#canaries), and on
 from it to a made-up next version unless that was shown before. Write down what
 happened, with "passed" or "failed" for each you did, in a file:
 
@@ -1765,8 +1768,8 @@ happened, with "passed" or "failed" for each you did, in a file:
   "version": "$VERSION",
   "metadata_sha256": "$digest",
   "canaries": [
-    {"platform": "x86_64-unknown-linux-gnu", "to_this": "not run", "from_this": "not run"},
-    {"platform": "aarch64-apple-darwin", "to_this": "not run", "from_this": "not run"}
+    {"platform": "x86_64-unknown-linux-gnu", "from_version": "$from", "to_this": "not run", "from_this": "not run"},
+    {"platform": "aarch64-apple-darwin", "from_version": "$from", "to_this": "not run", "from_this": "not run"}
   ]
 }
 
@@ -1814,6 +1817,8 @@ offer_release() {
             [[ $body != *"$OFFERED_MARKER"* ]] \
                 || fail "$TAG was taken back, which is for good; release the next version"
             read_origin
+            # The nightly can have been shipped from another computer.
+            repository_git fetch --quiet --no-tags origin '+refs/tags/v*:refs/tags/v*' || fail 'cannot fetch the release tags from origin'
             [[ $(repository_git show "$MAIN:scripts/release-metadata") != *"\"$TAG\","* ]] \
                 || fail "main gave $TAG up, so nobody is offered it: see ABANDONED_TAGS in scripts/release-metadata"
             # publish-release refuses this too, but only after the canaries ran.
@@ -1850,6 +1855,8 @@ offer_release() {
 # there when run again.
 make_nightly() {
     local releases state previous='' id answer
+    [[ $(printf '%s\n' 0.2.20 "$VERSION" | sort -V | head -n1) == 0.2.20 ]] \
+        || fail "$TAG has no file lists, which offer requires, so it could never be offered again; the first release with them is v0.2.20"
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
     releases=$(gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cse '
@@ -2007,6 +2014,11 @@ abandon() {
     [[ -n $(pushed_commit) ]] || fail "$TAG is not on origin, so its number is still free: fix main and ship it"
     state=$(release_state) || exit 1
     [[ $state != published ]] || fail "$TAG is offered to everybody; see docs/releasing.md#taking-a-release-back"
+    if [[ $state == prerelease ]]; then
+        read_origin
+        [[ $(version_at "$MAIN") == "$VERSION" || $(repository_git show "$MAIN:scripts/release-metadata") == *"\"$TAG\","* ]] \
+            || fail "main has gone on from $TAG, and nobody is offered it unless you do that, so there is nothing to give up"
+    fi
     if [[ $YES == false ]]; then
         printf 'Giving %s up uses its number: nobody is ever offered it, and main takes the next version.
 ' "$TAG"
