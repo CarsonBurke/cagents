@@ -9808,12 +9808,20 @@ fn a_mode_given_back_is_forgotten_while_another_conversation_moves() {
     if isolated("host::agent_execution::continuation::tests::a_mode_given_back_is_forgotten_while_another_conversation_moves").is_some() {
         return;
     }
-    let agent = LimitedAgent::new(|_, _| {});
+    let mut agent = LimitedAgent::new(|_, _| {});
     let chat = agent.chat.chat.id;
-    agent.chat.choose_mode(chat, "plan");
+    // Nothing is noted while somebody holds the mode. The courier can, and so
+    // does the thread that follows a mode a window chose, over and over.
+    agent.chat.courier = None;
+    let courier = Courier::paused_for_test(&agent.chat.host).unwrap();
     let handle = agent.chat.handle(chat);
+    eventually("the provider becoming ready", || handle.is_ready());
+    let mode = "plan".into();
+    handle.command(Command::SetPermissionMode { mode }).unwrap();
+    eventually("the mode changing", || {
+        handle.permission_mode().as_deref() == Some("plan")
+    });
     let owed = place(&agent.chat.host, chat).unwrap().name;
-    let courier = agent.chat.continuations();
     courier.continuations().state().moving = Some(moving_to(chat));
     owed_modes::owe(&agent.chat.host, &owed, Some("plan")).unwrap();
     let modes = agent.chat.host.services().owed_modes();
