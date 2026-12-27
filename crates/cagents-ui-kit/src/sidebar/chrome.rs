@@ -695,21 +695,9 @@ pub fn visible_selection_rows(
                     .map(|worktree| SelectionRow::Worktree(project.project.id, worktree.id)),
             );
             rows.extend(project.cards.iter().map(|card| SelectionRow::Card(card.id)));
-            if compact {
-                if searching {
-                    let ranks = navigation_search_ranks(project.project, &fold(nav.query.trim()));
-                    rows[first..]
-                        .sort_by_cached_key(|row| ranks.get(row).copied().unwrap_or(usize::MAX));
-                }
-                if nav.worktree_display(project.project.id)
-                    != crate::settings::SidebarWorktrees::Expanded
-                {
-                    let primary = primary_worktree_id(project.project);
-                    rows[first..].sort_by_key(|row| member_is_grouped(primary, *row));
-                }
-            } else {
-                ordered_members(&mut rows[first..], project.project, nav, |row| *row);
-            }
+            ordered_members(&mut rows[first..], project.project, nav, compact, |row| {
+                *row
+            });
         }
     }
     if nav.in_progress_open {
@@ -796,9 +784,10 @@ pub(super) fn filtered_projects<'a>(
                 Vec::new()
             };
             let shows_checkouts = nav.shows_checkouts(project.id);
-            let mut worktrees = worktrees_in_display_order(
+            let worktrees = listed_worktrees(
                 project,
-                nav.worktree_sort,
+                nav,
+                &query,
                 project
                     .worktrees
                     .iter()
@@ -813,8 +802,6 @@ pub(super) fn filtered_projects<'a>(
                 channels.sort_by_key(|channel| {
                     search_score(&channel.folded_title, &query).unwrap_or(usize::MAX)
                 });
-                worktrees
-                    .sort_by_key(|worktree| worktree.search_rank(&query).unwrap_or(usize::MAX));
                 cards.sort_by_key(|card| card.search_rank(project, &query).unwrap_or(usize::MAX));
             }
             let visible = match nav.filter {
@@ -880,6 +867,21 @@ pub(super) fn filtered_projects<'a>(
         });
     }
     filtered
+}
+
+/// Those of a project's worktrees a list draws, `rows`, in the order
+/// [`ordered_members`] takes them in: as sorted, a search's best matches first.
+pub(super) fn listed_worktrees<'a>(
+    project: &SidebarProject,
+    nav: &NavigationListState,
+    query: &str,
+    rows: impl IntoIterator<Item = &'a SidebarWorktree>,
+) -> Vec<&'a SidebarWorktree> {
+    let mut worktrees = worktrees_in_display_order(project, nav.worktree_sort, rows);
+    if !query.is_empty() {
+        worktrees.sort_by_key(|worktree| worktree.search_rank(query).unwrap_or(usize::MAX));
+    }
+    worktrees
 }
 
 /// The one place a project's worktree rows are ordered for display.
