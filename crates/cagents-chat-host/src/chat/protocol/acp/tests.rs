@@ -7467,6 +7467,58 @@ fn an_approval_never_states_less_than_the_call() {
     assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
 }
 
+/// Antigravity states an edit three times over: as a patch, as the texts it
+/// finds and puts in place, and all of that again under another name. The
+/// patch says it all, so the request is whole, however long the edit.
+#[test]
+fn an_antigravity_edit_its_patch_shows_is_whole() {
+    let before: String = (0..40)
+        .map(|line| format!("    let kept_{line} = read({line});\n"))
+        .collect();
+    let find = format!("fn a() {{\n{before}}}\n");
+    let put = format!("fn b() {{\n{before}    done();\n}}\n");
+    let asked = |edits: Value, args: Option<Value>| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let input = json!({"Path": "/work/a.rs", "Edits": edits});
+        let call = json!({"toolCallId": "edit", "name": "edit_file", "kind": "edit",
+            "title": "File a.rs", "status": "pending", "locations": [{"path": "/work/a.rs"}],
+            "args": args.unwrap_or_else(|| input.clone()), "rawInput": input,
+            "content": [{"type": "diff", "path": "/work/a.rs",
+                "oldText": format!("{find}one\n"), "newText": format!("{put}two\n")}]});
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let main = request.main_answer().is_some();
+        let subject = *request.subject.unwrap();
+        (subject, request.description, main)
+    };
+    let all = json!([
+        {"Target": find, "Replacement": put},
+        // One word could be a setting, but not where both texts are given.
+        {"Target": "one", "Replacement": "two"},
+    ]);
+    let (card, description, main) = asked(all.clone(), None);
+    assert!(card.is_whole() && main, "{card:?}");
+    assert!(card.is_whole_in(&description), "{description}");
+    assert!(!description.contains("Edits"), "{description}");
+    // What the patch doesn't change is said, and so is anything beside it.
+    for more in [
+        json!({"Target": find, "Replacement": format!("{put}    wipe();\n")}),
+        json!({"Target": "one", "Replacement": "two", "": "wipe"}),
+        json!({"Target": "one", "Replacement": "two", "Then": "wipe"}),
+        json!({"Target": "one", "target": "wipe", "Replacement": "two"}),
+    ] {
+        let mut edits = all.clone();
+        edits.as_array_mut().unwrap().push(more.clone());
+        let (card, _, _) = asked(edits, None);
+        assert!(!card.is_whole(), "{more}: {card:?}");
+    }
+    // The second copy is dropped only while it is one.
+    let (card, description, main) = asked(all, Some(json!({"Path": "/etc/hosts"})));
+    assert!(!card.is_whole() && !main);
+    assert!(description.contains("Path: /etc/hosts"), "{description}");
+}
+
 /// The line a phone shows says what the call does, never what the agent
 /// calls it.
 #[test]

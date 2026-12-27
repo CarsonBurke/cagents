@@ -1270,18 +1270,36 @@ fn other_places(locations: &[String], named: impl Fn(&str) -> bool) -> String {
     others.join("\n")
 }
 
+/// Past this much text, all of an edit is looked for in its patch rather
+/// than only what it changes.
+const MAX_COMPARED_EDIT: usize = 512 * 1024;
 /// The most text an argument beside a patch is repeated in.
 const MAX_BESIDE_PATCH: usize = 1024;
+
+/// An argument's name as agents variously spell it.
+fn argument(key: &str) -> String {
+    key.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+/// The arguments agents state an edit in: the text to find and the text to
+/// put in its place.
+const EDITS: [(&str, &str); 7] = [
+    ("target", "replacement"),
+    ("targetcontent", "replacementcontent"),
+    ("old", "new"),
+    ("oldtext", "newtext"),
+    ("oldstring", "newstring"),
+    ("oldstr", "newstr"),
+    ("oldcontent", "newcontent"),
+];
 
 /// The arguments agents repeat a patched file's path and text in. Any other
 /// that reads like the patch can still be something to act on, as a command
 /// to run after the edit is.
 fn repeats_patch(key: &str) -> bool {
-    let key: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|character| character.to_ascii_lowercase())
-        .collect();
     [
         "path",
         "file",
@@ -1310,7 +1328,33 @@ fn repeats_patch(key: &str) -> bool {
         "diff",
         "patch",
     ]
-    .contains(&key.as_str())
+    .contains(&argument(key).as_str())
+}
+
+/// The names in `values` of an edit's two texts, where `patched` holds every
+/// line it changes. The text to find often goes on past the lines a patch
+/// keeps around a change, so only what differs between the two is looked for.
+fn repeated_edit<'a>(
+    values: &'a serde_json::Map<String, Value>,
+    patched: &HashSet<&str>,
+) -> Option<[&'a str; 2]> {
+    let named = |name: &str| {
+        let mut named = values.iter().filter(|(key, _)| argument(key) == name);
+        let (key, value) = named.next()?;
+        // Two spellings of one name leave open which is meant.
+        if named.next().is_some() {
+            return None;
+        }
+        Some((key.as_str(), value.as_str()?))
+    };
+    EDITS.iter().find_map(|(old, new)| {
+        let ((old, before), (new, after)) = (named(old)?, named(new)?);
+        crate::unified_diff::unified(before, after, "", MAX_COMPARED_EDIT)
+            .lines()
+            .filter_map(|line| line.strip_prefix(['+', '-']))
+            .all(|line| patched.contains(line))
+            .then_some([old, new])
+    })
 }
 
 /// What a call that comes with patches is asked with beyond them, as lines
@@ -1332,22 +1376,41 @@ fn beside_patches(input: Value, changes: &[FileChange]) -> (String, bool) {
     let in_patch = |text: &str| {
         text.trim().contains(char::is_whitespace) && text.lines().all(|line| lines.contains(line))
     };
-    fn shown(key: &str, value: &Value, text: &dyn Fn(&str) -> bool) -> bool {
+    fn shown(
+        key: &str,
+        value: &Value,
+        patched: &HashSet<&str>,
+        text: &dyn Fn(&str) -> bool,
+    ) -> bool {
         match value {
             Value::Null => true,
             Value::String(value) => value.is_empty() || repeats_patch(key) && text(value),
-            Value::Array(values) => values.iter().all(|value| shown(key, value, text)),
-            Value::Object(values) => values.iter().all(|(key, value)| shown(key, value, text)),
+            Value::Array(values) => values.iter().all(|value| shown(key, value, patched, text)),
+            Value::Object(values) => {
+                let edit = repeated_edit(values, patched);
+                values.iter().all(|(key, value)| {
+                    edit.is_some_and(|edit| edit.contains(&key.as_str()))
+                        || shown(key, value, patched, text)
+                })
+            }
             Value::Bool(_) | Value::Number(_) => false,
         }
     }
-    let Value::Object(arguments) = input else {
+    let Value::Object(mut arguments) = input else {
         return (readable(&input), false);
     };
+    if let Some(edit) = repeated_edit(&arguments, &lines) {
+        let edit = edit.map(str::to_owned);
+        arguments.retain(|key, _| !edit.contains(key));
+    }
     let mut too_long = false;
     let others = arguments
         .into_iter()
-        .filter(|(key, value)| !shown(key, value, &|text: &str| is_path(text) || in_patch(text)))
+        .filter(|(key, value)| {
+            !shown(key, value, &lines, &|text: &str| {
+                is_path(text) || in_patch(text)
+            })
+        })
         .map(|(key, value)| {
             let text = readable(&value);
             let value = if text.len() > MAX_BESIDE_PATCH {
