@@ -750,6 +750,10 @@ impl Codex {
                     self.running_model = self.effective_model.clone();
                     self.running_reasoning = self.effective_reasoning.clone();
                     self.observe_scalar_busy(thread["status"]["type"] == "active");
+                    // Its turn began before this connection joined it.
+                    if thread["status"]["type"] == "active" {
+                        self.opening_warnings = false;
+                    }
                     let mode = asked
                         .as_ref()
                         .and_then(|asked| self.check_settings(asked, result, &mut step));
@@ -1451,6 +1455,9 @@ impl Codex {
                         }
                         self.read_child_name(&id, &result["thread"], &mut step);
                         self.check_child(&id, result, &mut step);
+                        if let Some(child) = self.children.get_mut(&id) {
+                            child.joined_turn_under_way(result);
+                        }
                         let looser = self.looser_than_limits(result, true);
                         if !self.chose_permissions && !looser.is_empty() {
                             self.hold_to_limits(&id, looser, &mut step)?;
@@ -1908,6 +1915,7 @@ impl Codex {
                 // While another turn is current it can't take over.
                 let no_current = self.turn_boundary.current().is_none();
                 if method == "turn/started" {
+                    self.opening_warnings = false;
                     self.live_turns.insert(turn_id.to_owned());
                     self.idle_retirement.refresh_goal();
                     let same_model_turn = self.model_turn.as_deref() == Some(turn_id);
@@ -2564,6 +2572,9 @@ impl Codex {
                     // every thread start and resume; the conversation shows
                     // it once.
                     "configWarning" => step.events.push(settings_notice(message)),
+                    "warning" if self.opening_warnings => {
+                        step.events.push(settings_notice(message));
+                    }
                     _ => step.events.push(
                         self.explain_reroute(&message)
                             .unwrap_or_else(|| session_notice(message)),
@@ -2750,6 +2761,7 @@ impl Codex {
         if only_reads {
             params["sandbox"] = SANDBOXES[0].0.into();
         }
+        self.opening_warnings = true;
         let pending = Pending::Attach {
             renamed,
             source_order: self.next_id.saturating_add(1),
