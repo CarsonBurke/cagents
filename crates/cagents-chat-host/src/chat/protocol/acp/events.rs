@@ -330,6 +330,9 @@ impl Acp {
         if background {
             step.events.extend(self.subagents.reopen_request(&call_id));
         }
+        if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
+            self.observe_prompt_work(&mut step.events);
+        }
         let from_child = subagents::child_of(&call_id).is_some();
         let calls = if from_child {
             // One heard of late may be an earlier turn's.
@@ -350,7 +353,7 @@ impl Acp {
             && calls.is_some_and(|calls| {
                 let folder = Path::new(&self.cwd);
                 if tools::guarded(params) {
-                    calls.stays_in(&call_id, call, folder)
+                    calls.only_guarded_in(&call_id, call, folder)
                 } else {
                     // Antigravity decides what the conversation itself asks.
                     from_child && calls.only_edits_in(&call_id, call, folder)
@@ -363,9 +366,6 @@ impl Acp {
                 json!({"outcome": {"outcome": "selected", "optionId": once}}),
             ));
             return;
-        }
-        if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
-            self.observe_prompt_work(&mut step.events);
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);

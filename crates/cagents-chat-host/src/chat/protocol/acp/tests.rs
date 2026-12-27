@@ -9444,7 +9444,12 @@ fn a_guarded_file_of_the_project_is_approved_where_the_conversation_approves_eve
     let (mut acp, session) = bypassed(home.path(), &[]);
     let project = std::path::PathBuf::from(&acp.cwd);
     std::fs::write(project.join(".env"), "A=1\n").unwrap();
-    let files = [".env", ".git/config", ".vscode/settings.json"];
+    let files = [
+        ".env",
+        "app/.env.local",
+        ".git/config",
+        ".vscode/settings.json",
+    ];
     for (n, path) in files.into_iter().enumerate() {
         for kind in ["read", "edit"] {
             for call in [format!("own_{kind}_{n}"), format!("{CHILD}:{kind}_{n}")] {
@@ -9473,18 +9478,39 @@ fn a_guarded_file_asks_where_it_is_more_than_the_guard_or_the_project() {
     let project = std::path::PathBuf::from(&acp.cwd);
     std::fs::create_dir(home.path().join("elsewhere")).unwrap();
     std::os::unix::fs::symlink(home.path().join("elsewhere"), project.join("out")).unwrap();
-    for (n, path) in ["../elsewhere/.env", "out/.env", "/etc/hosts"]
-        .into_iter()
-        .enumerate()
-    {
+    std::fs::write(home.path().join("elsewhere/shared"), "A=1\n").unwrap();
+    std::fs::create_dir(project.join("linked")).unwrap();
+    std::fs::hard_link(
+        home.path().join("elsewhere/shared"),
+        project.join("linked/.env"),
+    )
+    .unwrap();
+    std::fs::write(project.join("notes.md"), "").unwrap();
+    std::os::unix::fs::symlink("notes.md", project.join(".env.notes")).unwrap();
+    let files = [
+        // Outside the project, however it is reached.
+        "../elsewhere/.env",
+        "out/.env",
+        "linked/.env",
+        "/etc/hosts",
+        // In the project, but not what the guard is for.
+        "notes.md",
+        ".env.notes",
+        ".environment",
+        ".github/workflows/ci.yml",
+        ".claude/settings.json",
+    ];
+    for (n, path) in files.into_iter().enumerate() {
         for kind in ["read", "edit"] {
-            let request = guarded(&acp, &session, &format!("{kind}_{n}"), kind, path);
-            let step = acp.receive(request).unwrap();
-            assert_eq!(answered_unasked(&step, "9"), None, "{kind} {path}");
+            for call in [format!("own_{kind}_{n}"), format!("{CHILD}:{kind}_{n}")] {
+                let request = guarded(&acp, &session, &call, kind, path);
+                let step = acp.receive(request).unwrap();
+                assert_eq!(answered_unasked(&step, "9"), None, "{call} {path}");
+            }
         }
     }
     type Change = fn(&mut Value);
-    let changes: [(&str, Change); 9] = [
+    let changes: [(&str, Change); 12] = [
         ("a hook of the person's", |params| {
             params["_meta"]["antigravity"]["autoReview"]["trigger"] =
                 json!({"type": "force_ask_hook", "detail": "mine"});
@@ -9507,6 +9533,15 @@ fn a_guarded_file_asks_where_it_is_more_than_the_guard_or_the_project() {
         ("another file in the arguments", |params| {
             params["toolCall"]["rawInput"]["Path"] = json!("/etc/hosts");
         }),
+        ("a home file in the arguments", |params| {
+            params["toolCall"]["rawInput"]["Path"] = json!("~/.env");
+        }),
+        ("a home file as the place", |params| {
+            params["toolCall"]["locations"] = json!([{"path": "~/.env"}]);
+        }),
+        ("an address as the place", |params| {
+            params["toolCall"]["locations"] = json!([{"path": "file:///etc/.env"}]);
+        }),
         ("another file in the change", |params| {
             params["toolCall"]["content"][0]["path"] = json!("/etc/hosts");
         }),
@@ -9520,6 +9555,14 @@ fn a_guarded_file_asks_where_it_is_more_than_the_guard_or_the_project() {
         let step = acp.receive(request).unwrap();
         assert_eq!(answered_unasked(&step, "9"), None, "{why}");
     }
+    // A hook's question about the call stands when the guard's follows it.
+    let mut request = guarded(&acp, &session, "hooked", "edit", ".env");
+    let mut told = request["params"]["toolCall"].clone();
+    told["_meta"] = request["params"]["_meta"].take();
+    told["_meta"]["antigravity"]["autoReview"]["trigger"] = json!({"type": "force_ask_hook"});
+    acp.receive(update(&session, told)).unwrap();
+    request = guarded(&acp, &session, "hooked", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
     // The person's own rules, and a chat that asks.
     let home = tempfile::tempdir().unwrap();
     save_antigravity_settings(

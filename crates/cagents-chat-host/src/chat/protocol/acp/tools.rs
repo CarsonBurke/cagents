@@ -224,9 +224,9 @@ impl Calls {
     }
 
     /// Whether the request `asked` about the call `id` itself reads or edits
-    /// files in `folder`, with links followed, and nothing told of the call,
-    /// then or before, runs a command or names a file anywhere else.
-    pub fn stays_in(&self, id: &str, asked: &Value, folder: &Path) -> bool {
+    /// nothing but [guarded files](is_guarded_file) of `folder`, and what is
+    /// known of the call runs no command and names no other file.
+    pub fn only_guarded_in(&self, id: &str, asked: &Value, folder: &Path) -> bool {
         let Some(known) = self
             .calls
             .get(id)
@@ -238,7 +238,7 @@ impl Calls {
         let Ok(real) = std::fs::canonicalize(folder) else {
             return false;
         };
-        let within = |path: &str| leads_into(&folder.join(path), &real).is_some();
+        let guarded = |path: &str| is_guarded_file(Path::new(path), &real);
         let input = known.input_value();
         let content = match &asked["content"] {
             Value::Null => &[][..],
@@ -251,14 +251,14 @@ impl Calls {
                 !locations.is_empty()
                     && locations
                         .iter()
-                        .all(|location| location["path"].as_str().is_some_and(within))
+                        .all(|location| location["path"].as_str().is_some_and(guarded))
             })
             && left_out == 0
-            && changes.iter().all(|change| within(&change.path))
+            && changes.iter().all(|change| guarded(&change.path))
             && known.locations_left_out == 0
-            && known.locations.iter().all(|path| within(path))
+            && known.locations.iter().all(|path| guarded(path))
             && !may_run(&input)
-            && names_only(&input, false, &within)
+            && names_only(&input, false, &guarded)
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -1057,8 +1057,9 @@ pub(super) fn reviewed(told: &Value) -> bool {
 /// Whether what `told` is about was held only by the guard Antigravity keeps
 /// on files such as `.env` and those in `.git` and `.vscode`. On some accounts
 /// 1.6.4 applies it despite the bypass switch, while a command may do the same
-/// to the same files unasked. What a person or an organisation has it ask
-/// about comes with a `trigger` that says so; the guard names none.
+/// to the same files unasked. A question that a hook forces comes with a
+/// `trigger` that says so; the guard names none. Other things may be held in
+/// the same words, so the files must be [guarded ones](is_guarded_file) too.
 pub(super) fn guarded(told: &Value) -> bool {
     told["_meta"]["antigravity"]["autoReview"]
         == serde_json::json!({
@@ -1150,6 +1151,26 @@ fn is_own_file(path: &Path, folder: &Path) -> bool {
             !SETUP
                 .iter()
                 .any(|setup| part.as_os_str().eq_ignore_ascii_case(setup))
+        })
+    })
+}
+
+/// Whether the absolute `path` leads, through whatever links are on the way,
+/// to an environment file in the real `folder` or to what is in its `.git` or
+/// `.vscode`, which are the files Antigravity's guard was seen to hold. One
+/// with another name, which may be outside the folder, is not.
+fn is_guarded_file(path: &Path, folder: &Path) -> bool {
+    if std::fs::metadata(path).is_ok_and(|file| !file.is_dir() && file.nlink() != 1) {
+        return false;
+    }
+    leads_into(path, folder).is_some_and(|within| {
+        let named = |part: &std::ffi::OsStr, name: &str| part.eq_ignore_ascii_case(name);
+        within.components().any(|part| {
+            [".git", ".vscode"]
+                .iter()
+                .any(|name| named(part.as_os_str(), name))
+        }) || within.file_name().is_some_and(|file| {
+            named(file, ".env") || file.as_encoded_bytes().starts_with(b".env.")
         })
     })
 }
