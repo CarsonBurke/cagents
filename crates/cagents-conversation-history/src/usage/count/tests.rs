@@ -15,11 +15,13 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
+        // It is reached through a link on macOS.
+        let path = folder.path().canonicalize().unwrap();
         let roots = ["a", "b"]
             .map(|name| Root {
                 provider: Provider::Claude,
                 account: format!("claude:{name}").into(),
-                path: folder.path().join(name),
+                path: path.join(name),
             })
             .to_vec();
         for root in &roots {
@@ -435,6 +437,26 @@ fn a_running_chat_is_counted_when_its_turn_ends() {
     // Once it no longer runs, what it used is counted as it is.
     fixture.sweep(&mut counter, &[], LATER);
     assert_eq!(responses(&mut counter), 3);
+}
+
+#[test]
+fn a_turn_is_read_when_it_ends_also_through_a_link() {
+    for folder in [None, Some("projects")] {
+        let fixture = Fixture::new();
+        let mut linked = fixture.roots[0].path.clone();
+        linked.extend(folder);
+        let kept = fixture.folder.path().join("kept");
+        std::fs::rename(&linked, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &linked).unwrap();
+
+        fixture.respond(0, &format!("{CHAT}.jsonl"), "one", 1);
+        let mut counter = fixture.counter();
+        fixture.sweep(&mut counter, &[(CHAT, START)], LATER);
+        assert_eq!(responses(&mut counter), 0);
+        fixture.settle(&mut counter, 0);
+        read(&mut counter, LATER);
+        assert_eq!(responses(&mut counter), 1, "{folder:?}");
+    }
 }
 
 #[test]
