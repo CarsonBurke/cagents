@@ -659,6 +659,37 @@ mod tests {
     }
 
     #[test]
+    fn a_server_is_known_whichever_version_of_cagents_asks() {
+        let said = |user_agent: &str| super::super::protocol::ServerIdentity {
+            user_agent: user_agent.into(),
+            ..server_identity()
+        };
+        let held = said("cagents/0.179.0 (Linux 6.1; x86_64) unknown (cagents; 0.2.21)");
+        for same in [
+            "cagents/0.179.0 (Linux 6.1; x86_64) unknown (cagents; 0.2.22)",
+            "cagents/0.179.0 (Linux 6.2; x86_64) unknown (cagents; 0.2.21)",
+            "cagents/0.179.0",
+        ] {
+            assert!(said(same).is_same_server(&held), "{same}");
+        }
+        for other in [
+            "cagents/0.180.0 (Linux 6.1; x86_64) unknown (cagents; 0.2.21)",
+            "cagents/0.179.0-alpha.1 (Linux 6.1; x86_64) unknown (cagents; 0.2.21)",
+            "another/0.179.0 (Linux 6.1; x86_64) unknown (cagents; 0.2.21)",
+            "",
+        ] {
+            assert!(!said(other).is_same_server(&held), "{other}");
+        }
+        assert!(!said("").is_same_server(&said("")));
+        let mut elsewhere = held.clone();
+        elsewhere.canonical_home = "/var/tmp/another-codex-home".into();
+        assert!(!elsewhere.is_same_server(&held));
+        let mut renamed = held.clone();
+        renamed.reported_home = "/var/tmp/another-codex-home".into();
+        assert!(!renamed.is_same_server(&held));
+    }
+
+    #[test]
     fn a_holder_whose_server_version_is_no_version_is_refused() {
         let mut held = recovery();
         let boot = held.source.proof.as_ref().unwrap().boot_id.clone();
