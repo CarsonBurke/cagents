@@ -20,7 +20,7 @@ export const DIGESTS = "public/og/digests.json";
 export const PREVIEWS = {
   home: { name: HOME_HEADLINE, summary: HOME_SUMMARY, image: HERO_RENDERS.dark, style: "h1 { font-size: 54px; }" },
   ...features,
-  performance: { name: "Performance", summary: "Long chats, busy terminals and dozens of idle agents, in a native app.", image: HERO_RENDERS.dark },
+  performance: { name: "Performance", summary: "A native app that leaves your RAM to your agents.", image: HERO_RENDERS.dark },
   download: { name: "Download cagents", summary: "For x86_64 Linux and Apple Silicon Macs, with install commands and checksums.", image: HERO_RENDERS.dark },
 };
 

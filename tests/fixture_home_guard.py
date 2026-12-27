@@ -122,6 +122,9 @@ SCENES = (
 )
 
 NOT_APPLICABLE = {
+    "app-memory-scene.sh": "runs published apps, each with HOME and XDG directories it creates under BENCH_DIR/run",
+    "app-memory-scene/measure.py": "read-only census of /proc; writes no files",
+    "app-memory-scene/work.sh": "prints lines and waits; reads and writes no files",
     "agent-browser-scene.sh": "all writes go through native-evidence env, behind the shared guard",
     "agent-browser-pages.py": "loopback page server; writes only in the directory the guarded scene gives it",
     "agent-browser-drive.py": "CDP client an agent runs; writes only the output path the guarded scene gives it",

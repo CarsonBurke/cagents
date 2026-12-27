@@ -1906,6 +1906,25 @@ main > .section:has(+ .closing) {
   font-size: 0.975rem;
 }
 
+/* Facts that are each a number, two or four across. */
+.figures strong {
+  font-size: clamp(2rem, 3vw, 2.5rem);
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+}
+
+@media (min-width: 30rem) {
+  .facts.figures {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 64rem) {
+  .facts.figures {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
 .fact-cli pre {
   justify-self: stretch;
   margin-top: 0.6rem;
@@ -2054,6 +2073,119 @@ pre {
 
 .section > .points + .fine {
   margin-top: 2.5rem;
+}
+
+/*
+ * Memory beside other apps: a bar each, its value at the tip. It is a table,
+ * so the numbers read without the bars. A row's --share is its part of the
+ * longest bar's length.
+ */
+.memory-chart {
+  width: 100%;
+  margin: 0;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.memory-chart table {
+  display: block;
+}
+
+.memory-chart caption {
+  display: block;
+  margin-bottom: 1.5rem;
+  font-weight: 600;
+  text-align: left;
+}
+
+/* The caption already names both columns to anyone looking at them. */
+.memory-chart thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+.memory-chart tbody {
+  display: grid;
+  gap: 1rem;
+}
+
+.memory-chart tr {
+  display: grid;
+  gap: 0.375rem 1rem;
+  align-items: center;
+}
+
+.memory-chart tbody th {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0;
+  font-weight: 400;
+  text-align: left;
+}
+
+/* The cell keeps room past the longest bar for its value. */
+.memory-chart td {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.memory-chart td::before {
+  content: "";
+  flex: none;
+  width: calc((100% - 6rem) * var(--share));
+  height: 1.5rem;
+  border-radius: 0 4px 4px 0;
+  background: color-mix(in srgb, var(--muted) 65%, transparent);
+}
+
+.memory-chart .ours :is(th, td) {
+  font-weight: 700;
+}
+
+.memory-chart .ours td::before {
+  background: var(--coral);
+}
+
+.memory-chart figcaption {
+  text-wrap: balance;
+  margin-top: 1.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+@media (min-width: 30rem) {
+  .memory-chart tr {
+    grid-template-columns: 6.25rem minmax(0, 1fr);
+  }
+}
+
+@media (min-width: 960px) {
+  .split.memory {
+    align-items: center;
+  }
+
+  .split.memory .section-head {
+    position: static;
+  }
+}
+
+@media (forced-colors: active) {
+  .memory-chart td::before,
+  .memory-chart .ours td::before {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
 }
 
 /* Running text, at a readable measure. */
