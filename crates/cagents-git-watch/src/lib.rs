@@ -1700,7 +1700,7 @@ impl Monitor {
                                 // file with what each status read found. So a
                                 // write is either in the record and caught by
                                 // that, or reported as an event.
-                                Settings::record(&project.common_dir, pending.settings.entry(id));
+                                Settings::record(&project.common_dir, &mut pending.settings, id);
                             }
                         }
                         if metadata_covered {
