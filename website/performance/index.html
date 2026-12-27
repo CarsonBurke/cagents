@@ -26,9 +26,9 @@
           <h2 id="working-title">While your agents work</h2>
         </header>
         <ul class="points">
-          <li><h3>Typing keeps up</h3><p>With three other terminals busy beside it, a terminal showed 95 of every 100 keys we typed within 40&nbsp;ms.</p></li>
-          <li><h3>Long chats and big diffs stay smooth</h3><p>cagents lays out only the part near what's on screen, however long the rest is.</p></li>
-          <li><h3>Search is instant</h3><p>Looking through 7,000 lines of a terminal's history takes about 4&nbsp;ms.</p></li>
+          <li><h3>Terminals keep up with typing</h3><p>With three other terminals busy beside it, a terminal showed 95 of every 100 keys we typed within 40&nbsp;ms.</p></li>
+          <li><h3>Long chats and big diffs</h3><p>cagents lays out only the part near what's on screen, so a long one takes little more work to draw than a short one.</p></li>
+          <li><h3>Fast terminal search</h3><p>Searching 7,000 lines of a terminal's history takes about 4&nbsp;ms, before the results are drawn.</p></li>
         </ul>
       </section>
 
@@ -37,11 +37,11 @@
           <h2 id="open-title">When you leave them open</h2>
         </header>
         <ul class="points">
-          <li><h3>Waiting agents cost little CPU</h3><p>To keep 45 idle Claude chats open, cagents used less than 0.1% of one CPU core. Claude Code's own processes aren't counted in that.</p></li>
-          <li><h3>Terminal history stays small</h3><p>Twenty terminals, each with 16,000 lines of output, took 128&nbsp;MiB in the background service that runs them.</p></li>
-          <li><h3>You can close the window</h3><p>Agents and terminals run outside it, so they carry on without it and are there when you open it again.</p></li>
+          <li><h3>Waiting agents cost little CPU</h3><p>cagents runs a small process for each open Claude chat. 45 idle ones used less than 0.1% of one CPU core between them, not counting Claude Code itself or the rest of cagents.</p></li>
+          <li><h3>Terminal history stays small</h3><p>Twenty terminals, each with 16,000 lines of output, settled at 128&nbsp;MiB in the background service that runs them.</p></li>
+          <li><h3>You can close the window</h3><p>Agents and terminals run in the background service, so they keep going and are there when you open cagents again.</p></li>
         </ul>
-        <p class="fine">We measured typing and search on a Ryzen&nbsp;9 desktop with a release build, and idle CPU and memory on a Ryzen&nbsp;7 laptop with development builds. Yours will differ. <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md">See how to run the measurements</a></p>
+        <p class="fine">We measured typing and search on a Ryzen&nbsp;9 desktop with a release build, and idle CPU and memory on a Ryzen&nbsp;7 laptop with development builds. Your results will differ. <a class="arrow-link" href="https://github.com/CarsonBurke/cagents/blob/main/docs/performance.md">See how to run the measurements</a></p>
       </section>
 
       <!--site-closing-->

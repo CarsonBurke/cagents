@@ -2056,7 +2056,7 @@ pre {
   margin-top: 2.5rem;
 }
 
-/* Running text in a section, at a readable measure. */
+/* Running text, at a readable measure. */
 .prose {
   display: grid;
   /* One column no wider than the text's box, so a long line of code
