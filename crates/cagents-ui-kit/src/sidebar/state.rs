@@ -2603,6 +2603,20 @@ impl SidebarState {
         }
     }
 
+    pub fn bot_mode(&self) -> bool {
+        self.nav.bot_mode
+    }
+
+    pub fn set_bot_mode(&mut self, active: bool) {
+        if self.nav.bot_mode != active {
+            let nav = &mut *self.nav;
+            nav.bot_mode = active;
+            if !active {
+                nav.bot_query.clear();
+            }
+        }
+    }
+
     pub fn project_expanded(&self, project: ProjectId) -> bool {
         self.nav.project_expanded(project)
     }
@@ -2639,6 +2653,28 @@ impl SidebarState {
                 } else {
                     self.in_progress_fold_pending = true;
                     self.fold_in_progress();
+                }
+            }
+            SidebarAction::EnterBotMode => {
+                self.release_rows();
+                if !self.nav.bot_mode {
+                    self.nav.bot_mode = true;
+                }
+            }
+            SidebarAction::ExitBotMode => {
+                self.release_rows();
+                if self.nav.bot_mode || !self.nav.bot_query.is_empty() {
+                    let nav = &mut *self.nav;
+                    nav.bot_mode = false;
+                    nav.bot_query.clear();
+                }
+            }
+            SidebarAction::ToggleBotsSection => {
+                self.nav.bots_collapsed = !self.nav.bots_collapsed;
+            }
+            SidebarAction::BotSearchChanged(query) => {
+                if self.nav.bot_query != *query {
+                    self.nav.bot_query.clone_from(query);
                 }
             }
             SidebarAction::ToggleControls => {
@@ -3035,7 +3071,11 @@ impl SidebarState {
             | SidebarAction::MarkDone(_)
             | SidebarAction::DeleteRow(_)
             | SidebarAction::DeleteSelectedRows
-            | SidebarAction::ClearRowSelection => {}
+            | SidebarAction::ClearRowSelection
+            | SidebarAction::OpenBot(_)
+            | SidebarAction::TogglePinBot { .. }
+            | SidebarAction::NewBot
+            | SidebarAction::AddBuiltinBot(_) => {}
         }
     }
 }

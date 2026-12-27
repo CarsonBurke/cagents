@@ -10532,7 +10532,7 @@ impl Sidebar {
 
 /// A worktree row under the pointer whether the list is scrolled or not.
 /// The short window slices its menu to the available vertical space.
-const MENU_ROW: cosmic::iced::Point = cosmic::iced::Point::new(56.0, 136.0);
+const MENU_ROW: cosmic::iced::Point = cosmic::iced::Point::new(56.0, 180.0);
 /// How far the wheel moves the list in the scrolled half of each case.
 const MENU_SCROLL: f32 = -80.0;
 
@@ -12216,6 +12216,7 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                 let model = SidebarModel {
                     mode,
                     data_state: data_state.clone(),
+                    bots: SharedRevisioned::default(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
                     project_ranks: SharedRevisioned::default(),
@@ -23462,7 +23463,7 @@ fn a_review_steps_through_its_group_in_panel_order_after_a_file_leaves_it() {
     );
 }
 
-/// Automations counts the automations that stopped, wait or skipped a run,
+/// Bots counts the bots that stopped, wait or skipped a run,
 /// which no channel row can show, in its badge and its name, in either sidebar
 /// mode, and says nothing at zero.
 #[test]
@@ -23477,12 +23478,12 @@ fn automations_counts_the_automations_that_need_a_look() {
             )
         };
         let plain = names(&state);
-        assert!(plain.contains(&"Automations".to_owned()), "{mode:?}");
+        assert!(plain.contains(&"Bots".to_owned()), "{mode:?}: {plain:?}");
         assert!(state.set_automation_attention(2));
         assert!(!state.set_automation_attention(2), "unchanged");
         let named = names(&state);
         assert!(
-            named.contains(&"Automations, 2 need a look".to_owned()),
+            named.contains(&"Bots, 2 need a look".to_owned()),
             "{mode:?}: {named:?}"
         );
         // The pill only repeats the name's count, so it adds no node of its
@@ -23490,8 +23491,8 @@ fn automations_counts_the_automations_that_need_a_look() {
         let renamed: Vec<_> = named
             .iter()
             .map(|name| {
-                if name == "Automations, 2 need a look" {
-                    "Automations".to_owned()
+                if name == "Bots, 2 need a look" {
+                    "Bots".to_owned()
                 } else {
                     name.clone()
                 }
@@ -24677,4 +24678,112 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
             "modal_open Escape should propagate: {messages:?}"
         );
     }
+}
+
+#[test]
+fn bots_section_renders_pinned_bots_and_switches_into_bot_mode() {
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let pinned_id = uuid::Uuid::from_u128(10);
+    let unpinned_id = uuid::Uuid::from_u128(11);
+    model.set_bots(vec![
+        SidebarBot {
+            id: pinned_id,
+            revision: 1,
+            name: "WhatsApp Bot".into(),
+            pinned: true,
+            enabled: true,
+            working: false,
+            attention: false,
+            unread: 0,
+            warning: None,
+            trigger_summary: "Trigger: wacli-ai".into(),
+            trigger_count: 1,
+            builtin_key: None,
+            selected: false,
+        },
+        SidebarBot {
+            id: unpinned_id,
+            revision: 1,
+            name: "Nightly Triage".into(),
+            pinned: false,
+            enabled: true,
+            working: false,
+            attention: true,
+            unread: 1,
+            warning: None,
+            trigger_summary: "Daily at 09:00".into(),
+            trigger_count: 1,
+            builtin_key: None,
+            selected: false,
+        },
+    ]);
+    let mut state = SidebarState::default();
+
+    let texts_of = |state: &SidebarState| -> Vec<String> {
+        drawn_texts(
+            view(
+                &model,
+                state,
+                SidebarMode::Expanded,
+                DEFAULT_EXPANDED_WIDTH,
+                false,
+            ),
+            DEFAULT_EXPANDED_WIDTH,
+        )
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect()
+    };
+
+    let normal_text = texts_of(&state);
+    assert!(normal_text.iter().any(|t| t == "Bots"), "{normal_text:?}");
+    assert!(
+        normal_text.iter().any(|t| t == "WhatsApp Bot"),
+        "pinned bot must appear in normal sidebar: {normal_text:?}"
+    );
+    assert!(
+        normal_text.iter().any(|t| t == "1 more bot"),
+        "unpinned bot count row should show: {normal_text:?}"
+    );
+    assert!(
+        !normal_text.iter().any(|t| t == "Nightly Triage"),
+        "unpinned bot stays out of normal sidebar until Bot Mode or Attention: {normal_text:?}"
+    );
+
+    // Switching to Bot Mode replaces Projects with the full Pinned + More bots view.
+    state.apply(&SidebarAction::EnterBotMode);
+    assert!(state.bot_mode());
+    let bot_mode_text = texts_of(&state);
+    assert!(
+        bot_mode_text.iter().any(|t| t == "WhatsApp Bot")
+            && bot_mode_text.iter().any(|t| t == "Nightly Triage"),
+        "Bot Mode must show both pinned and unpinned bots: {bot_mode_text:?}"
+    );
+    assert!(
+        bot_mode_text.iter().any(|t| t == "Pinned")
+            && bot_mode_text.iter().any(|t| t == "More bots"),
+        "{bot_mode_text:?}"
+    );
+
+    // Filtering in Bot Mode narrows by bot name and trigger summary.
+    state.apply(&SidebarAction::BotSearchChanged("wacli".into()));
+    let filtered_text = texts_of(&state);
+    assert!(
+        filtered_text.iter().any(|t| t == "WhatsApp Bot")
+            && !filtered_text.iter().any(|t| t == "Nightly Triage"),
+        "{filtered_text:?}"
+    );
+
+    // Exiting Bot Mode restores Projects and clears the bot query.
+    state.apply(&SidebarAction::ExitBotMode);
+    assert!(!state.bot_mode());
+    assert!(state.nav.bot_query.is_empty());
+
+    // Attention filter in normal sidebar surfaces unpinned bots that need attention.
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let attention_text = texts_of(&state);
+    assert!(
+        attention_text.iter().any(|t| t == "Nightly Triage"),
+        "unpinned bot needing attention must surface in Attention filter: {attention_text:?}"
+    );
 }

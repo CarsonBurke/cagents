@@ -89,20 +89,26 @@ const SCHEDULES: [&str; 5] = [
     "Every week",
     "Custom (cron)",
 ];
-/// What can start an automation's runs, as the editor offers it.
-const TRIGGERS: [&str; 4] = [
+/// What can start a bot's runs, as the editor offers it.
+const TRIGGERS: [&str; 6] = [
     "On a schedule",
     "When an agent asks for permission",
     "When a pull request merges",
+    "When triggered externally (CLI)",
+    "When a command trigger succeeds",
     "When the steward queue has items",
 ];
 /// The editor's index of a run started by a permission prompt.
 const PERMISSION_PROMPT: usize = 1;
 /// The editor's index of a run started by a worktree's pull request merging.
 const PULL_REQUEST_MERGED: usize = 2;
+/// The editor's index of an external / CLI push trigger.
+const EXTERNAL_TRIGGER: usize = 3;
+/// The editor's index of an arbitrary shell command trigger.
+const SHELL_COMMAND_TRIGGER: usize = 4;
 /// The editor's index of a run started by an item of the steward queue: the
 /// last one, which only a daemon that has the queue is offered.
-const STEWARD_QUEUE: usize = 3;
+const STEWARD_QUEUE: usize = 5;
 const SCOPES: [PromptScope; 2] = [PromptScope::Everywhere, PromptScope::Project];
 /// The reuse times the editor offers, in minutes; `None` keeps the agent for
 /// as long as it stays open. A saved time not among them is offered too.
@@ -165,6 +171,10 @@ pub enum Field {
     Minute,
     Cron,
     Timeout,
+    TriggerLabel,
+    TriggerCommand,
+    TriggerInterval,
+    TriggerTimeout,
 }
 
 #[derive(Debug, Clone)]
@@ -213,6 +223,8 @@ pub enum Action {
     Weekday(usize),
     ShowAgent(bool),
     Reuse(bool),
+    ProjectAgnostic(bool),
+    Pinned(bool),
     /// Chooses how long its agent stays for the next run, from
     /// [`Draft::reuse_times`].
     ReuseTime(usize),
@@ -643,10 +655,16 @@ struct DraftValues {
     minute: String,
     cron: String,
     timeout: String,
+    trigger_label: String,
+    trigger_command: String,
+    trigger_interval: String,
+    trigger_timeout: String,
     provider: usize,
     account: DraftAccount,
     account_chosen: bool,
     target: Option<usize>,
+    project_agnostic: bool,
+    pinned: bool,
     trigger: usize,
     scope: PromptScope,
     at_once: u32,
@@ -693,6 +711,10 @@ pub struct Draft {
     minute: String,
     cron: String,
     timeout: String,
+    trigger_label: String,
+    trigger_command: String,
+    trigger_interval: String,
+    trigger_timeout: String,
     provider: usize,
     account: DraftAccount,
     /// The one meant by [`DraftAccount::Gone`] where it isn't the saved one:
@@ -702,6 +724,9 @@ pub struct Draft {
     /// with it; see [`Definition::account_chosen`].
     account_chosen: bool,
     target: Option<usize>,
+    project_agnostic: bool,
+    pinned: bool,
+    extra_triggers: Vec<When>,
     /// What starts its runs: an index into [`TRIGGERS`].
     trigger: usize,
     /// Where the event that starts it may happen, when one does: whose
@@ -766,11 +791,18 @@ impl Draft {
             minute: "0".into(),
             cron: "0 9 * * 1-5".into(),
             timeout: "30".into(),
+            trigger_label: String::new(),
+            trigger_command: String::new(),
+            trigger_interval: "60".into(),
+            trigger_timeout: "30".into(),
             provider: 0,
             account: DraftAccount::Auto,
             unlisted_account: None,
             account_chosen: false,
             target: (!targets.is_empty()).then_some(0),
+            project_agnostic: targets.is_empty(),
+            pinned: false,
+            extra_triggers: Vec::new(),
             trigger: 0,
             scope: PromptScope::default(),
             at_once: 1,
@@ -823,13 +855,16 @@ impl Draft {
                 .map_or(DraftAccount::Gone, DraftAccount::Listed),
         };
         self.account_chosen = definition.account_chosen;
+        self.project_agnostic = definition.bot.project_agnostic;
+        self.pinned = definition.bot.pinned;
+        self.extra_triggers = definition.bot.extra_triggers.clone();
         self.target = self
             .targets
             .iter()
             .position(|entry| entry.target == definition.agent.target);
         // A removed worktree remains visible as the old choice, but its
         // next save/enable is revalidated by the daemon and can fail.
-        if self.target.is_none() {
+        if self.target.is_none() && !self.project_agnostic {
             self.target = Some(self.targets.len());
             // A project's directories all start work on its own accounts.
             let (project, defaults, may_leave) = self
@@ -926,6 +961,22 @@ impl Draft {
                 self.scope = *scope;
                 return;
             }
+            When::External { label } => {
+                self.trigger = EXTERNAL_TRIGGER;
+                self.trigger_label = label.clone().unwrap_or_default();
+                return;
+            }
+            When::ShellCommand {
+                command,
+                interval_seconds,
+                timeout_seconds,
+            } => {
+                self.trigger = SHELL_COMMAND_TRIGGER;
+                self.trigger_command = command.clone();
+                self.trigger_interval = interval_seconds.to_string();
+                self.trigger_timeout = timeout_seconds.to_string();
+                return;
+            }
             When::StewardQueue { scope, at_once } => {
                 self.trigger = STEWARD_QUEUE;
                 self.scope = *scope;
@@ -1009,10 +1060,16 @@ impl Draft {
             minute: self.minute.clone(),
             cron: self.cron.clone(),
             timeout: self.timeout.clone(),
+            trigger_label: self.trigger_label.clone(),
+            trigger_command: self.trigger_command.clone(),
+            trigger_interval: self.trigger_interval.clone(),
+            trigger_timeout: self.trigger_timeout.clone(),
             provider: self.provider,
             account: self.account,
             account_chosen: self.account_chosen,
             target: self.target,
+            project_agnostic: self.project_agnostic,
+            pinned: self.pinned,
             trigger: self.trigger,
             scope: self.scope,
             at_once: self.at_once,
@@ -1093,11 +1150,20 @@ impl Draft {
         self.trigger == STEWARD_QUEUE
     }
 
-    /// Whether its runs may follow a saved command. What answers a permission
-    /// prompt or takes an item off the steward queue needs instructions
-    /// written for that.
+    /// Whether an external / CLI push trigger starts its runs.
+    fn is_external(&self) -> bool {
+        self.trigger == EXTERNAL_TRIGGER
+    }
+
+    /// Whether an arbitrary shell command trigger starts its runs.
+    fn is_shell_command(&self) -> bool {
+        self.trigger == SHELL_COMMAND_TRIGGER
+    }
+
+    /// Whether its runs may follow a saved command. Only scheduled and
+    /// PR-merged automations accept a saved command.
     fn takes_command(&self) -> bool {
-        !self.answers_prompts() && !self.stewards()
+        self.trigger == 0 || self.runs_on_merges()
     }
 
     /// The saved command its runs follow, if they follow one.
@@ -1347,7 +1413,7 @@ impl Draft {
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
         self.launch.check(self.models(models)).is_err()
             || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
-                && self.target.is_some()
+                && (self.project_agnostic || self.target.is_some())
                 && (self.trigger != 0 || self.schedule().is_ok()))
     }
 
@@ -1426,6 +1492,26 @@ impl Draft {
         let when = match self.trigger {
             PERMISSION_PROMPT => When::PermissionPrompt { scope: self.scope },
             PULL_REQUEST_MERGED => When::PullRequestMerged { scope: self.scope },
+            EXTERNAL_TRIGGER => When::External {
+                label: optional(&self.trigger_label),
+            },
+            SHELL_COMMAND_TRIGGER => {
+                let interval_seconds = self
+                    .trigger_interval
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "Enter how many seconds between checks (at least 10)")?;
+                let timeout_seconds = self
+                    .trigger_timeout
+                    .trim()
+                    .parse::<u32>()
+                    .map_err(|_| "Enter the trigger command timeout in seconds (1 to 300)")?;
+                When::ShellCommand {
+                    command: self.trigger_command.clone(),
+                    interval_seconds,
+                    timeout_seconds,
+                }
+            }
             STEWARD_QUEUE => When::StewardQueue {
                 scope: self.scope,
                 at_once: self.at_once,
@@ -1442,10 +1528,24 @@ impl Draft {
                 );
             }
         };
-        let target = self
-            .target
-            .and_then(|index| self.targets.get(index))
-            .ok_or("Choose the project it works in")?;
+        let target = if self.project_agnostic {
+            if let Some(saved) = self.saved.as_ref().filter(|saved| {
+                saved.bot.project_agnostic && !saved.agent.target.directory.as_os_str().is_empty()
+            }) {
+                saved.agent.target.clone()
+            } else {
+                Target {
+                    repository: std::path::PathBuf::new(),
+                    directory: std::path::PathBuf::new(),
+                    placement: None,
+                }
+            }
+        } else {
+            self.target
+                .and_then(|index| self.targets.get(index))
+                .map(|choice| choice.target.clone())
+                .ok_or("Choose the project it works in")?
+        };
         let command = self
             .runs_command()
             .map(|id| self.command_choice(id, commands))
@@ -1463,7 +1563,7 @@ impl Draft {
             agent: Spec {
                 provider: provider(self.provider),
                 account: account.cloned(),
-                target: target.target.clone(),
+                target,
                 surface: self.surface,
                 model: self.launch.model(),
                 // One that answers prompts runs in the provider's read-only
@@ -1498,6 +1598,11 @@ impl Draft {
                 None
             },
             builtin: self.builtin.clone(),
+            bot: crate::automations::BotOptions {
+                pinned: self.pinned,
+                project_agnostic: self.project_agnostic,
+                extra_triggers: self.extra_triggers.clone(),
+            },
         };
         value.validate()?;
         Ok(value)
@@ -2036,6 +2141,55 @@ impl State {
 
     /// Background passes that failed in a row since the last that read
     /// everything it asked for.
+    pub fn summaries(&self) -> &[Summary] {
+        &self.rows
+    }
+    pub fn unseen_pauses(&self) -> &BTreeSet<Uuid> {
+        &self.unseen_pauses
+    }
+    pub fn selected_automation(&self) -> Option<&Automation> {
+        self.selected.as_ref()
+    }
+    pub fn list_loaded(&self) -> bool {
+        matches!(self.list_status, ListStatus::Loaded)
+    }
+    /// Whether an unsaved create/edit form is currently open.
+    pub fn has_unsaved_draft(&self) -> bool {
+        self.draft.is_some()
+    }
+    /// Selects `automation` and opens its edit form immediately without racing
+    /// an asynchronous `Show` request. Returns `false` (leaving the existing
+    /// draft untouched) if an unsaved draft is already open.
+    pub fn edit_automation(&mut self, automation: Automation) -> bool {
+        if self.draft.is_some() {
+            return false;
+        }
+        self.leave_commands();
+        let draft = self.draft_of(&automation);
+        self.selected = Some(automation);
+        self.open_draft(draft);
+        self.notice = None;
+        true
+    }
+    /// Opens a draft preconfigured as a persistent, pinned, project-agnostic bot.
+    pub fn start_new_bot_draft(&mut self) {
+        self.notice = None;
+        let mut draft = Draft::new(&self.targets, &self.accounts, None);
+        draft.project_agnostic = true;
+        draft.pinned = true;
+        draft.reuse = true;
+        if let Some(index) = AUTOMATION_PROVIDERS
+            .iter()
+            .position(|provider| !self.turned_off.contains(provider))
+            && index != draft.provider
+        {
+            draft.start_on(index, &self.models);
+        } else {
+            draft.baseline = Some(draft.values());
+        }
+        self.open_draft(draft);
+        self.run = None;
+    }
     pub fn read_failures(&self) -> u32 {
         self.read_failures
     }
@@ -4330,6 +4484,10 @@ impl State {
                         Field::Minute => &mut draft.minute,
                         Field::Cron => &mut draft.cron,
                         Field::Timeout => &mut draft.timeout,
+                        Field::TriggerLabel => &mut draft.trigger_label,
+                        Field::TriggerCommand => &mut draft.trigger_command,
+                        Field::TriggerInterval => &mut draft.trigger_interval,
+                        Field::TriggerTimeout => &mut draft.trigger_timeout,
                     } = value;
                     if matches!(field, Field::Model) {
                         // It stays typed while it is cleared for another.
@@ -4458,6 +4616,19 @@ impl State {
                     draft.reuse = value;
                 }
             }
+            Action::ProjectAgnostic(value) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.project_agnostic = value;
+                    if !value && draft.target.is_none() && !draft.targets.is_empty() {
+                        draft.target = Some(0);
+                    }
+                }
+            }
+            Action::Pinned(value) => {
+                if let Some(draft) = &mut self.draft {
+                    draft.pinned = value;
+                }
+            }
             Action::ReuseTime(index) => {
                 if let Some(draft) = &mut self.draft
                     && let Some(time) = draft.reuse_times().get(index).copied()
@@ -4553,6 +4724,7 @@ impl State {
                     request: Uuid::new_v4(),
                     confirmed: true,
                     shown_command: shown_command(automation),
+                    external: None,
                 };
                 self.notice = None;
                 return self.request(Pending::Mutate, request);
@@ -4589,6 +4761,7 @@ impl State {
                                     .unwrap_or_else(Uuid::new_v4),
                                 confirmed: true,
                                 shown_command,
+                                external: None,
                             },
                             Question::RunAutomationNow,
                         ),
@@ -5413,7 +5586,7 @@ impl State {
                                 ),
                                 blocked.or(paused),
                             ));
-                        } else if !selected.definition.when.is_event() {
+                        } else if selected.definition.can_run_manually() {
                             // What started any other event's run is what the
                             // run is about, so nothing starts one by hand.
                             actions.push(explained(
@@ -5545,6 +5718,12 @@ impl State {
                                         }
                                         Some(When::StewardQueue { .. }) => {
                                             "While it's enabled, it takes the work you mark with Steward, in Candidates or a worktree's menu."
+                                        }
+                                        Some(When::External { .. }) => {
+                                            "While it's enabled, it runs when triggered with `cagents bot trigger`, or when you choose Run now."
+                                        }
+                                        Some(When::ShellCommand { .. }) => {
+                                            "While it's enabled, it runs whenever its trigger command exits 0, or when you choose Run now."
                                         }
                                         Some(When::Schedule(_)) | None => {
                                             "It runs on its schedule while it's enabled, or when you choose Run now."
@@ -5904,6 +6083,7 @@ pub mod test_support {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
+                bot: Default::default(),
                 visibility: Some(Visibility::Headless),
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,

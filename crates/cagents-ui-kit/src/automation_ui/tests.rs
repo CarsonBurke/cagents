@@ -610,6 +610,7 @@ fn history_firing(created_ms: u64, state: crate::automations::FiringState) -> Fi
         stopped_by: None,
         command: None,
         agreed_command: None,
+        trigger_source: None,
     }
 }
 
@@ -3843,7 +3844,7 @@ fn the_form_asks_what_then_when_then_where() {
     for width in [560.0, 1200.0] {
         let outline = Outline::of(&state, width, 2400.0);
         let [what, when, place] =
-            ["What the agent should do", "Starts", "Project"].map(|title| outline.text(title));
+            ["What the agent should do", "Trigger", "Project"].map(|title| outline.text(title));
         assert!(what.y < when.y && when.y < place.y, "{width}");
         assert!(what.x == when.x && when.x == place.x, "{width}");
     }

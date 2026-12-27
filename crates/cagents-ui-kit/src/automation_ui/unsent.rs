@@ -70,6 +70,13 @@ impl Draft {
             precheck: self.precheck,
             shell: self.shell.text(),
             timeout: self.timeout.clone(),
+            pinned: self.pinned,
+            project_agnostic: self.project_agnostic,
+            extra_triggers: self.extra_triggers.clone(),
+            trigger_label: self.trigger_label.clone(),
+            trigger_command: self.trigger_command.clone(),
+            trigger_interval: self.trigger_interval.clone(),
+            trigger_timeout: self.trigger_timeout.clone(),
         }
     }
 
@@ -156,6 +163,13 @@ impl Draft {
         self.precheck = unsent.precheck;
         self.shell = text_editor::Content::with_text(&unsent.shell);
         self.timeout = unsent.timeout;
+        self.pinned = unsent.pinned;
+        self.project_agnostic = unsent.project_agnostic;
+        self.extra_triggers = unsent.extra_triggers;
+        self.trigger_label = unsent.trigger_label;
+        self.trigger_command = unsent.trigger_command;
+        self.trigger_interval = unsent.trigger_interval;
+        self.trigger_timeout = unsent.trigger_timeout;
         self.reveal_hidden_settings();
         // A new one's name is there too.
         self.advanced |= self.base.is_none() && !self.name.is_empty();
