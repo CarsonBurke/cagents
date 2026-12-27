@@ -1,5 +1,5 @@
 //! Adds up what was recorded into a [`Report`].
-use super::locate::{self, Locator};
+use super::locate::Locator;
 use super::split::{self, Fit};
 use super::store::{Recorded, Row, SLOT_MS};
 use crate::account::history::{UsageHistory, WindowHistory};
@@ -140,7 +140,7 @@ pub fn report(
     for row in &watched_rows {
         locator.locate(row.directory);
     }
-    let names = Names(locate::names(locator.projects_found()));
+    let names = Names(cagents::folder_names::told_apart(locator.projects_found()));
 
     let weeks = |key: &str| {
         week(

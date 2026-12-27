@@ -126,49 +126,6 @@ fn checkout(directory: &Path) -> Option<Located> {
     })
 }
 
-/// A name for each project: its folder's, with as many of the folders it is
-/// in as it takes to tell it from the others.
-pub fn names<'a>(projects: impl IntoIterator<Item = &'a Path>) -> HashMap<&'a Path, String> {
-    let mut left: Vec<&Path> = projects.into_iter().collect();
-    left.sort_unstable();
-    left.dedup();
-    let mut names = HashMap::with_capacity(left.len());
-    let mut depth = 1;
-    while !left.is_empty() {
-        let mut same: HashMap<String, Vec<&Path>> = HashMap::new();
-        for project in left.drain(..) {
-            let parts: Vec<_> = project
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .collect();
-            let name: PathBuf = parts[parts.len().saturating_sub(depth)..].iter().collect();
-            let name = if name.as_os_str().is_empty() {
-                project.display().to_string()
-            } else {
-                name.display().to_string()
-            };
-            same.entry(name).or_default().push(project);
-        }
-        for (name, projects) in same {
-            match projects[..] {
-                [project] => {
-                    names.insert(project, name);
-                }
-                _ => left.extend(projects),
-            }
-        }
-        depth += 1;
-        // Paths that read alike only differ in bytes that aren't text.
-        if depth > 64 {
-            names.extend(
-                left.drain(..)
-                    .map(|project| (project, project.display().to_string())),
-            );
-        }
-    }
-    names
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,15 +197,5 @@ mod tests {
                 Path::new(project)
             );
         }
-    }
-
-    #[test]
-    fn projects_of_one_name_are_told_apart_by_their_folders() {
-        let projects = ["/a/work/shop", "/a/home/shop", "/a/work/site", "/"].map(Path::new);
-        let names = names(projects);
-        assert_eq!(
-            projects.map(|project| names[project].as_str()),
-            ["work/shop", "home/shop", "site", "/"]
-        );
     }
 }
