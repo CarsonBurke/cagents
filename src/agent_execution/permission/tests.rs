@@ -2283,6 +2283,68 @@ fn an_unconfirmed_conversation_keeps_a_strict_launch() {
     );
 }
 
+/// Newer versions of Codex have no `on-failure`, so a conversation launched
+/// with it confirms `on-request`, with the person as who answers. Its child
+/// gets `on-failure` too, under which nobody else ever answers.
+#[cfg(feature = "host")]
+#[test]
+fn a_child_of_a_conversation_launched_with_on_failure_gets_that_too() {
+    let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "codex".into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let child = |confirmed, arguments: &[&str]| {
+        Ceiling::conversation(Provider::Codex, Some(confirmed), &recipe(arguments))
+            .child(Provider::Codex, None)
+            .unwrap()
+    };
+    let launched = ["--ask-for-approval", "on-failure", "-s", "workspace-write"];
+    // In the sandbox it has now, whatever it was launched with.
+    for (confirmed, given) in [
+        ("workspaceWrite", "on-failure/workspace-write"),
+        ("readOnly", "on-failure/read-only"),
+        (
+            "on-request/danger-full-access",
+            "on-failure/danger-full-access",
+        ),
+        // Another policy was chosen since.
+        ("untrusted/read-only", "untrusted/read-only"),
+        ("never/workspace-write", "never/workspace-write"),
+    ] {
+        assert_eq!(child(confirmed, &launched), given, "{confirmed}");
+    }
+    assert_eq!(
+        child("readOnly", &["-a", "on-failure"]),
+        "on-failure/read-only"
+    );
+    // The last one named counts.
+    for launched in [
+        &["-a", "on-failure", "-a", "on-request"][..],
+        &["-a", "on-request", "-s", "read-only"],
+        &[],
+    ] {
+        assert_eq!(
+            child("workspaceWrite", launched),
+            "on-request/workspace-write"
+        );
+    }
+    // It admits what `on-request` does.
+    let ceiling =
+        Ceiling::conversation(Provider::Codex, Some("workspaceWrite"), &recipe(&launched));
+    for (mode, admitted) in [
+        ("on-request/workspace-write", true),
+        ("untrusted/read-only", true),
+        ("never/workspace-write", false),
+        ("on-request/danger-full-access", false),
+    ] {
+        let given = ceiling.child(Provider::Codex, Some(mode));
+        assert_eq!(given.is_ok(), admitted, "{mode}");
+    }
+}
+
 /// A native Muse conversation that withholds writes or the shell starts
 /// no child above asking, whatever mode Muse confirms.
 #[cfg(feature = "host")]

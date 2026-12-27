@@ -1526,6 +1526,11 @@ impl Codex {
         });
         // The branch has the modes of its source, as a resumed one has.
         self.settle_project(&mut params, false);
+        // Codex before 0.149 gives it the account's reviewer instead, which can
+        // be Codex itself where the person answers here.
+        if let Some(reviewer) = self.confirmed_policy.reviewer() {
+            params["approvalsReviewer"] = reviewer.clone();
+        }
         if let Some(effort) = &self.reasoning {
             params["config"][REASONING_EFFORT_KEY] = json!(effort);
         }
