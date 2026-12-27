@@ -52,10 +52,7 @@ pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
 };
-pub use digest::{
-    ChangesDigest, ChatShare, NextStep, SummaryActions, changes_digest, changes_digest_for,
-    changes_summary, conflicts_label,
-};
+pub use digest::{ChangesDigest, NextStep, changes_digest, changes_digest_for, conflicts_label};
 
 mod attention_inputs;
 
@@ -116,10 +113,9 @@ pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
-    focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
-    git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
-    git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
+    focus_review_row, git_confirmation_cancel_id, git_confirmation_confirm_id,
+    git_confirmation_dialog, git_inspector_panel, git_inspector_panel_for, git_panel,
+    new_entry_control_id, offers_commit, resolve_group_command, worktree_sidebar,
     worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 use worktree_panel::{

@@ -1102,7 +1102,6 @@ fn panel_parts<'a>(
     menus: FileMenus<'a>,
     modal_open: bool,
     view: PanelView,
-    rows: bool,
     scope: PanelScope,
 ) -> PanelParts<'a> {
     let chrome = &source.chrome;
@@ -1141,9 +1140,7 @@ fn panel_parts<'a>(
         // are about to be. The panel stays blank under its header; the
         // header's own busy spinner is what says a read is running.
         (SidebarDataState::Loading | SidebarDataState::Error(_), _) => PanelContent::None,
-        // Rows that won't be shown aren't built.
         (SidebarDataState::Ready, PanelView::PullRequests) => PanelContent::None,
-        (SidebarDataState::Ready, _) if !rows => PanelContent::None,
         (SidebarDataState::Ready, PanelView::Files) => {
             PanelContent::Files(files_section_parts(state, source, modal_open, menus, scope))
         }
@@ -1219,7 +1216,6 @@ fn source_control_panel<'a>(
         menus,
         modal_open,
         view,
-        true,
         PanelScope::Standalone,
     );
     let notices = parts.notices.into();
@@ -1285,8 +1281,7 @@ pub struct InspectorPanel<'a> {
     /// worktree, searching files, loading commits, a mutation in progress -
     /// for the app to show as a spinner; `None` at rest.
     pub busy: Option<&'static str>,
-    /// Push or publish, which leads the header's controls unless a summary
-    /// beside them offers the branch's next step itself.
+    /// Push or publish.
     pub upload: Option<Element<'a, SidebarAction>>,
     /// Pull, or Fetch when nothing is known to pull, which comes before it.
     pub download: Option<Element<'a, SidebarAction>>,
@@ -1340,63 +1335,6 @@ pub fn git_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Changes,
-        Rows::Listed,
-    )
-}
-
-/// [`git_inspector_panel_for`] beneath a [`changes_summary`](super::changes_summary),
-/// which already counts the uncommitted files, so their pill doesn't.
-pub fn summarized_git_inspector_panel_for<'a>(
-    model: &'a SidebarModel,
-    state: &'a SidebarState,
-    source: Option<&'a SourceControlModel>,
-    scope: PanelScope,
-    modal_open: bool,
-) -> InspectorPanel<'a> {
-    inspector_panel(
-        model,
-        state,
-        source,
-        scope,
-        modal_open,
-        WorktreePanel::Changes,
-        Rows::Summarized,
-    )
-}
-
-/// The Git section as [`git_inspector_panel`] gives it while a summary folds
-/// its rows away: the header's parts and the notices, with an empty body, so
-/// a frame doesn't lay out every changed file only to hide it.
-pub fn folded_git_inspector_panel<'a>(
-    model: &'a SidebarModel,
-    state: &'a SidebarState,
-    modal_open: bool,
-) -> InspectorPanel<'a> {
-    folded_git_inspector_panel_for(
-        model,
-        state,
-        bound_source_control(model, state),
-        PanelScope::Standalone,
-        modal_open,
-    )
-}
-
-/// [`folded_git_inspector_panel`] for an explicit `source` and pane `scope`.
-pub fn folded_git_inspector_panel_for<'a>(
-    model: &'a SidebarModel,
-    state: &'a SidebarState,
-    source: Option<&'a SourceControlModel>,
-    scope: PanelScope,
-    modal_open: bool,
-) -> InspectorPanel<'a> {
-    inspector_panel(
-        model,
-        state,
-        source,
-        scope,
-        modal_open,
-        WorktreePanel::Changes,
-        Rows::Folded,
     )
 }
 
@@ -1431,18 +1369,7 @@ pub fn files_inspector_panel_for<'a>(
         scope,
         modal_open,
         WorktreePanel::Files,
-        Rows::Listed,
     )
-}
-
-/// How an inspector section shows its rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Rows {
-    /// Not at all: they aren't even built.
-    Folded,
-    Listed,
-    /// Listed under a summary that counts the uncommitted ones.
-    Summarized,
 }
 
 fn inspector_panel<'a>(
@@ -1452,7 +1379,6 @@ fn inspector_panel<'a>(
     scope: PanelScope,
     modal_open: bool,
     panel: WorktreePanel,
-    rows: Rows,
 ) -> InspectorPanel<'a> {
     let Some(source) = source else {
         let loading = state.active_worktree().is_some();
@@ -1480,36 +1406,14 @@ fn inspector_panel<'a>(
     let view = PanelView::new(panel, PanelNavigation::GitViews, state).shown(source);
     let header =
         source_control_header_parts_scoped(state, source, worktree, modal_open, view, true, scope);
-    let parts = panel_parts(
-        state,
-        source,
-        FileMenus::of(model),
-        modal_open,
-        view,
-        rows != Rows::Folded,
-        scope,
-    );
-    // The notices stand apart from the body, so a summary that folds the
-    // body away still shows a failed push or a refused read.
+    let parts = panel_parts(state, source, FileMenus::of(model), modal_open, view, scope);
     let notices = parts.has_notices.then(|| {
         widget::container(parts.notices)
             .padding([0.0, 0.0, space::XS, 0.0])
             .width(Length::Fill)
             .into()
     });
-    let body = if rows == Rows::Folded {
-        widget::Space::new().into()
-    } else {
-        inspector_body(
-            source,
-            parts.content,
-            parts.footer,
-            modal_open,
-            view,
-            scope,
-            rows == Rows::Summarized,
-        )
-    };
+    let body = inspector_body(source, parts.content, parts.footer, modal_open, view, scope);
     InspectorPanel {
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
         busy: header.activity,
@@ -1530,12 +1434,11 @@ fn inspector_body<'a>(
     modal_open: bool,
     view: PanelView,
     scope: PanelScope,
-    summarized: bool,
 ) -> Element<'a, SidebarAction> {
     let mut body = widget::column::with_capacity(3);
     if let PanelView::Git(_) = view {
         body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
-            source, modal_open, view, scope, summarized,
+            source, modal_open, view, scope,
         )));
     }
     // The commit box heads what it commits, so a long list of changes never
@@ -1559,14 +1462,12 @@ fn inspector_body<'a>(
 }
 
 /// The Git panel's Uncommitted, Branch and History views as tabs, each
-/// counting the files it lists. While they are `summarized` just above, the
-/// uncommitted count is only in that tab's description.
+/// counting the files it lists.
 fn git_view_tabs<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
     view: PanelView,
     scope: PanelScope,
-    summarized: bool,
 ) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
     ChangesTab::ALL
         .into_iter()
@@ -1575,14 +1476,8 @@ fn git_view_tabs<'a>(
         })
         .map(|tab| crate::ui_controls::ViewTab {
             label: Cow::Borrowed(tab.label()),
-            description: match source.change_count_label.as_deref() {
-                Some(count) if summarized && tab == ChangesTab::Changes => {
-                    format!("{}: {count}", tab.description()).into()
-                }
-                _ => Cow::Borrowed(tab.description()),
-            },
+            description: Cow::Borrowed(tab.description()),
             count: match tab {
-                ChangesTab::Changes if summarized => None,
                 ChangesTab::Changes => source
                     .change_count_label
                     .as_deref()
@@ -1646,7 +1541,7 @@ fn panel_navigation<'a>(
     let tabs = match navigation {
         PanelNavigation::None => return None,
         PanelNavigation::GitViews => {
-            git_view_tabs(source, modal_open, view, PanelScope::Standalone, false)
+            git_view_tabs(source, modal_open, view, PanelScope::Standalone)
         }
         // The host said this is a Git worktree; see `worktree_sidebar`.
         PanelNavigation::Panels => {
