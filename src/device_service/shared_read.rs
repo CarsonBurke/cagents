@@ -22,9 +22,7 @@ impl<Question: Eq, Answer: Clone> SharedReads<Question, Answer> {
     pub fn ask(&self, question: Question, read: impl FnOnce() -> Answer) -> Answer {
         let answer = {
             let mut asked = self.asked();
-            // The latest, where someone asked afresh.
-            let same = asked.iter().rev().find(|(other, _)| *other == question);
-            match same {
+            match asked.iter().find(|(other, _)| *other == question) {
                 Some((_, answer)) => Arc::clone(answer),
                 None => begin(&mut asked, question),
             }
@@ -33,9 +31,14 @@ impl<Question: Eq, Answer: Clone> SharedReads<Question, Answer> {
     }
 
     /// What `read` answers now, whoever is still waiting for an answer to the
-    /// same. Those who [`Self::ask`] from here on wait for this one.
+    /// same. Nobody who asks from here on gets that older answer.
     pub fn ask_afresh(&self, question: Question, read: impl FnOnce() -> Answer) -> Answer {
-        let answer = begin(&mut self.asked(), question);
+        let answer = {
+            let mut asked = self.asked();
+            // Those already waiting for it hold it themselves.
+            asked.retain(|(other, _)| *other != question);
+            begin(&mut asked, question)
+        };
         self.wait(&answer, read)
     }
 
@@ -48,6 +51,7 @@ impl<Question: Eq, Answer: Clone> SharedReads<Question, Answer> {
             .get_or_init(|| {
                 let read = read();
                 // Whoever asks from here on is told what the device says then.
+                // The question may be another read's by now, which stays.
                 self.asked()
                     .retain(|(_, other)| !Arc::ptr_eq(other, answer));
                 read
@@ -114,31 +118,41 @@ mod tests {
         assert_eq!(reads.ask("skills", || 3), 3);
     }
 
+    type Reads = SharedReads<&'static str, u8>;
+    type Ask = fn(&Reads, &dyn Fn() -> u8) -> u8;
+
+    /// Asks through `ask` for a read that says when it began, and answers
+    /// `value` once told to.
+    fn held(
+        reads: &Reads,
+        ask: Ask,
+        value: u8,
+    ) -> (
+        impl FnOnce() -> u8 + Send + '_,
+        mpsc::Receiver<()>,
+        mpsc::Sender<()>,
+    ) {
+        let (reading, started) = mpsc::channel();
+        let (finish, finished) = mpsc::channel::<()>();
+        let asking = move || {
+            ask(reads, &|| {
+                reading.send(()).unwrap();
+                finished.recv().unwrap();
+                value
+            })
+        };
+        (asking, started, finish)
+    }
+
     #[test]
     fn asking_afresh_joins_nobody_and_is_joined_by_those_after_it() {
-        let reads = &SharedReads::new();
-        // Asks through `ask`, and returns once it reads. It answers when told.
-        type Ask = fn(&SharedReads<&'static str, u8>, &dyn Fn() -> u8) -> u8;
-        let held = |ask: Ask, value: u8| {
-            let (reading, started) = mpsc::channel();
-            let (finish, finished) = mpsc::channel::<()>();
-            (
-                move || {
-                    ask(reads, &|| {
-                        reading.send(()).unwrap();
-                        finished.recv().unwrap();
-                        value
-                    })
-                },
-                started,
-                finish,
-            )
-        };
+        let reads = &Reads::new();
         std::thread::scope(|scope| {
-            let (ask, started, finish_old) = held(|reads, read| reads.ask("mode", read), 1);
+            let (ask, started, finish_old) = held(reads, |reads, read| reads.ask("mode", read), 1);
             let old = scope.spawn(ask);
             started.recv().unwrap();
-            let (ask, started, finish_new) = held(|reads, read| reads.ask_afresh("mode", read), 2);
+            let (ask, started, finish_new) =
+                held(reads, |reads, read| reads.ask_afresh("mode", read), 2);
             let new = scope.spawn(ask);
             started.recv().unwrap();
             // The earlier read's end leaves the later one to be joined.
@@ -151,6 +165,28 @@ mod tests {
             finish_new.send(()).unwrap();
             assert_eq!(new.join().unwrap(), 2);
             assert_eq!(joined.join().unwrap(), 2);
+        });
+        assert!(reads.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nobody_joins_a_read_older_than_one_asked_afresh_that_has_ended() {
+        let reads = &Reads::new();
+        std::thread::scope(|scope| {
+            let (ask, started, finish_old) = held(reads, |reads, read| reads.ask("mode", read), 1);
+            let old = scope.spawn(ask);
+            started.recv().unwrap();
+            assert_eq!(reads.ask_afresh("mode", || 2), 2);
+            assert!(reads.0.lock().unwrap().is_empty());
+            let (ask, started, finish_next) = held(reads, |reads, read| reads.ask("mode", read), 3);
+            let next = scope.spawn(ask);
+            started.recv().unwrap();
+            // The old read's end leaves the next one's place alone.
+            finish_old.send(()).unwrap();
+            assert_eq!(old.join().unwrap(), 1);
+            assert_eq!(reads.0.lock().unwrap().len(), 1);
+            finish_next.send(()).unwrap();
+            assert_eq!(next.join().unwrap(), 3);
         });
         assert!(reads.0.lock().unwrap().is_empty());
     }

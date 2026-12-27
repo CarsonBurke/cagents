@@ -29690,6 +29690,44 @@ fn an_antigravity_first_send_pins_the_rendered_permission_through_settings_edits
     );
 }
 
+#[test]
+fn a_refresh_replaces_a_drafts_first_permission_read_and_not_another_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    open_session(&mut app, home.path());
+    let provider = Provider::Antigravity;
+    let card = draft_chat_in(&mut app, provider, home.path());
+    let runtime = chat_runtime_mut(&mut app, card);
+    let target = runtime.target;
+    runtime.session.launch.recipe = antigravity_recipe(home.path(), &[]);
+    let source = runtime.session.clone();
+    app.replace_chat_conversation(card, source);
+    let pending = |app: &Cagents| chat_runtime(app, card).draft_permission.pending;
+
+    // What the first read is told may be older than the refresh.
+    let _first = app.load_draft_permission(target);
+    let first = pending(&app).unwrap();
+    assert!(app.read_draft_permission(target, true).units() > 0);
+    let refresh = pending(&app).unwrap();
+    assert_ne!(refresh, first);
+    assert_eq!(app.read_draft_permission(target, true).units(), 0);
+    assert_eq!(pending(&app), Some(refresh));
+
+    let bypass = || Some(chat::ANTIGRAVITY_BYPASS.to_owned()).into();
+    drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, first, bypass())));
+    assert_eq!(pending(&app), Some(refresh));
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some(ANTIGRAVITY_ASK)
+    );
+    drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, refresh, bypass())));
+    assert_eq!(pending(&app), None);
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some(chat::ANTIGRAVITY_BYPASS)
+    );
+}
+
 /// A device window uses the device request for its own account preview. The
 /// local reader remains safe even if the two computers have the same path.
 #[test]
