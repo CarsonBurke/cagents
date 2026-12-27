@@ -491,6 +491,7 @@ impl Cagents {
         if runtime.commands.iter().any(PendingCommand::forks) {
             runtime.fork_seen = runtime.snapshot.forked.clone();
             runtime.fork_requested = true;
+            runtime.copy_is_asked(false);
         }
         runtime.commands.line_up_again();
         let _ = runtime.present();
@@ -536,7 +537,7 @@ impl Cagents {
                 // The chat names the fork, which opens or already has.
                 LetGo::Untold(Command::Branch { .. })
                     if snapshot.forked.is_some()
-                        && !(runtime.fork_requested && snapshot.forked == runtime.fork_seen) => {}
+                        && (!runtime.fork_requested || runtime.names_new_fork()) => {}
                 LetGo::Untold(command) => {
                     runtime.fork_requested = false;
                     runtime.going_back = None;

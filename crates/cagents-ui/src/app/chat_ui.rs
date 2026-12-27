@@ -4887,8 +4887,10 @@ pub(super) struct Runtime {
     /// The provider's draft with its hidden characters written out, when it
     /// holds any.
     revealed_draft: Option<String>,
-    /// When a chat that takes an edited message was last asked for.
-    copy_asked: Option<Instant>,
+    copy_asked: Option<edit_in_new_chat::CopyAsked>,
+    /// The copy that took an edited message last. The conversation can name it
+    /// only later, when it isn't to be taken for a fork asked for since.
+    edited_into: Option<String>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,

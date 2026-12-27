@@ -1904,6 +1904,8 @@ mod tests {
             ] {
                 assert_eq!(self.command(command).err().unwrap(), NO_MODE);
             }
+            let edited = self.codex.branch_before("one/message/input/0", "Edited");
+            assert_eq!(edited.err().unwrap(), NO_MODE);
             let run = crate::model::RunId::new();
             let refused = self.codex.command_for_run(run, prompt("Go on"));
             assert_eq!(refused.err().unwrap(), NO_MODE);

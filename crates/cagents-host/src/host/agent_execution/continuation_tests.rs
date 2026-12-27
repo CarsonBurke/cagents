@@ -12329,6 +12329,65 @@ fn a_copy_opens_only_in_the_mode_its_chat_has_once_it_is_made() {
     assert!(reason.ends_with("is under Resume chat."));
 }
 
+/// A Codex chat is held to the same check, whichever message is edited.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_new_chat_starts_from_one_whose_mode_codex_refuses() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_starts_from_one_whose_mode_codex_refuses").is_some() {
+        return;
+    }
+    let mut chat = Limited::codex();
+    chat.courier = None;
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex taking messages", || handle.takes_courier());
+    assert_eq!(
+        chat.copied(id, BranchAsk::First),
+        chat::BranchedBefore::New("workspaceWrite".into())
+    );
+
+    let conversation = chat.named(id);
+    let home = chat.accounts.default.resolved_home().unwrap();
+    std::fs::write(home.join("fixture-mode-updates"), "refused").unwrap();
+    owed_modes::owe(&chat.host, &conversation, Some("readOnly")).unwrap();
+    for outcome in chat.copies(id) {
+        let chat::BranchedBefore::Refused(reason) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert!(
+            reason.starts_with("This chat's permission mode should be"),
+            "{reason}"
+        );
+    }
+    assert_eq!(handle.permission_mode().as_deref(), Some("workspaceWrite"));
+}
+
+/// The mode shown says nothing of what a permission profile of the person's own
+/// denies, and a new chat launched in that mode would allow it.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_new_chat_begins_without_the_codex_profile_of_the_one_it_is_from() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_begins_without_the_codex_profile_of_the_one_it_is_from").is_some() {
+        return;
+    }
+    let mut chat = Limited::codex_launched(
+        &[],
+        r#"{"approvalPolicy":"on-request","sandbox":{"type":"workspaceWrite"},
+            "activePermissionProfile":{"id":"mine","extends":":workspace"}}"#,
+    );
+    chat.courier = None;
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    eventually("Codex taking messages", || handle.takes_courier());
+    let chat::BranchedBefore::Refused(reason) = chat.copied(id, BranchAsk::First) else {
+        panic!("a new chat starts");
+    };
+    assert!(
+        reason.starts_with("This chat may have a Codex permission profile"),
+        "{reason}"
+    );
+}
+
 /// Its client hears that it wasn't sent, before this daemon goes. A run waits on
 /// as it did, since the next daemon takes that up by itself.
 #[test]

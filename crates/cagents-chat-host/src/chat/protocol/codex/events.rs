@@ -230,6 +230,10 @@ impl Codex {
                     );
                     return Ok(step);
                 }
+                if let Pending::BranchBefore(stage) = pending {
+                    self.branch_refused(stage, error, &mut step);
+                    return Ok(step);
+                }
                 if matches!(pending, Pending::Compact) {
                     self.compaction.clear_requested();
                     if matches!(self.held_stop_target, Some(HeldStopTarget::Compact { .. })) {
@@ -1467,6 +1471,7 @@ impl Codex {
                     self.fork_freed(&id, frees, None, &mut step);
                 }
                 Pending::Unarchive(asked) => self.open_unarchived(*asked, &mut step)?,
+                Pending::BranchBefore(stage) => self.branch_answered(stage, result, &mut step),
                 Pending::ChildList { generation, .. } if generation != self.listing_generation => {}
                 Pending::ChildList {
                     listed, deferred, ..

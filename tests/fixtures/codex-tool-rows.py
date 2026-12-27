@@ -1228,6 +1228,8 @@ class Scenario:
                 chosen = json.loads(permissions.read_text())
                 result["approvalPolicy"] = chosen["approvalPolicy"]
                 result["sandbox"] = chosen["sandbox"]
+                if "activePermissionProfile" in chosen:
+                    result["activePermissionProfile"] = chosen["activePermissionProfile"]
             else:
                 chosen = {}
             result.update(copy.deepcopy(self.permissions))

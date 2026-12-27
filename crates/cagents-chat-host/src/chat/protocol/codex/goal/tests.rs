@@ -1376,6 +1376,30 @@ fn a_stop_is_not_given_up_while_its_own_turn_runs() {
     assert!(codex.outcome_deadline().is_some());
 }
 
+/// Neither wait hides the other's end.
+#[test]
+fn a_stop_and_an_edited_copy_are_each_given_up_in_their_own_time() {
+    let mut codex = adapter();
+    codex.receive(updated("Fix the build", "active")).unwrap();
+    codex
+        .branch_before("one/message/input/0", "Edited")
+        .unwrap();
+    let copy = codex.outcome_deadline().unwrap();
+    codex
+        .receive(turn("turn/started", "two", "inProgress"))
+        .unwrap();
+    codex.interrupt_by_reader().unwrap();
+    codex
+        .receive(turn("turn/completed", "two", "interrupted"))
+        .unwrap();
+    let stop = codex.outcome_deadline().unwrap();
+    assert!(stop < copy);
+    assert!(codex.expire_outcome(stop).unwrap().branched.is_none());
+    assert_eq!(codex.outcome_deadline(), Some(copy));
+    let given_up = codex.expire_outcome(copy).unwrap();
+    assert!(matches!(given_up.branched, Some(Err(_))));
+}
+
 /// The stop names its turn once, whichever way it does.
 #[test]
 fn a_stop_held_for_its_turn_interrupts_it_once() {

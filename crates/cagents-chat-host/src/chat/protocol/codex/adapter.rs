@@ -45,6 +45,10 @@ impl Adapter for Codex {
         super::super::ProviderMetadata::Codex { idle_policy }
     }
 
+    fn mode_tells_all(&self) -> bool {
+        self.confirmed_policy.has_no_own_profile()
+    }
+
     fn thread_loaded(&self) -> bool {
         !self.unloaded
     }
@@ -379,6 +383,7 @@ impl Adapter for Codex {
             .into_iter()
             .chain(self.quiet_deadline())
             .chain(self.fork_deadline())
+            .chain(self.edit_due())
             .chain(self.left_goal_deadline())
             .chain(stop)
             .min()
@@ -389,7 +394,8 @@ impl Adapter for Codex {
             .give_up_goal_stop(now)
             .or_else(|| self.give_up_left_goal(now))
             .or_else(|| self.quiet_enough(now))
-            .or_else(|| self.fork_overdue(now));
+            .or_else(|| self.fork_overdue(now))
+            .or_else(|| self.edit_overdue(now));
         let mut step = if let Some(mut step) = settled {
             self.set_goal_going(&mut step);
             self.keep_back(&mut step);
@@ -568,6 +574,9 @@ impl Adapter for Codex {
     }
     fn initialization_pending(&self) -> bool {
         self.initializing
+    }
+    fn branch_before(&mut self, item: &str, name: &str) -> Result<Step, String> {
+        self.edit_before(item, name)
     }
     fn stop_task(&mut self, item: &str) -> Result<Step, String> {
         self.stop_terminal(item)
@@ -757,6 +766,7 @@ impl Adapter for Codex {
             Command::ListBranches => self.history(&mut step, None)?,
             Command::Branch { id } => {
                 if self.activity.is_busy() || !self.direct_input { return Err("Fork requires an idle writable Codex conversation".into()); }
+                if self.edit_under_way() { return Err(chat::BRANCH_UNDER_WAY.into()); }
                 if id.as_ref().is_some_and(|id| !self.branch_points.iter().any(|point| &point.id == id)) { return Err("Choose a completed turn from this conversation".into()); }
                 let mut params = self.fork_params();
                 params["lastTurnId"] = json!(id);
