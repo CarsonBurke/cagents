@@ -154,9 +154,11 @@ pub(in crate::app::chat_ui) struct Closing {
 impl Runtime {
     /// The commands the closing line lists one by one: each that still runs,
     /// where the agent can stop one alone, and each the reader stopped.
-    /// Empty where there is nothing to stop, and the line names them itself.
+    /// Empty where there is nothing to stop, and the line names them itself,
+    /// and during a turn, whose own line says what the agent does: one stopped
+    /// from the inspector meanwhile says so there.
     pub(in crate::app::chat_ui) fn task_lines(&self) -> Vec<TaskLine> {
-        if self.disconnected || self.closed_elsewhere {
+        if self.disconnected || self.closed_elsewhere || self.snapshot.busy {
             return Vec::new();
         }
         let mut lines = Vec::new();
@@ -818,6 +820,14 @@ mod tests {
         });
         assert!(chat_runtime(&app, card).task_lines().is_empty());
         stops_in(chat_runtime(&app, card).running_view(), 240.0, &names);
+        // Stopped from there, the turn's own line stays as it was.
+        drop(app.handle_chat_ui(Action::StopTask(target, "server".into())));
+        assert!(chat_runtime(&app, card).task_lines().is_empty());
+        stops_in(
+            chat_runtime(&app, card).running_view(),
+            240.0,
+            &["Stop tail -f log"],
+        );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.left_running = Tasks::default();
         });

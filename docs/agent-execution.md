@@ -1182,7 +1182,7 @@ exits 0; `cagents automation run FIRING_ID`, with `data.firing.id`, shows how it
 ended. For an automation that answers permission prompts there is no firing to
 name yet: it takes the prompts waiting now, and `data.answering` says, as for
 `automation session`, what each session's prompts are waiting for. It fails while
-the automation is paused or no prompt waits.
+the automation is paused or no prompt it can answer waits.
 
 A proposal's defaults are resolved when the request is prepared, and approval
 verifies the account, where one is named, the directory and the channel again.
