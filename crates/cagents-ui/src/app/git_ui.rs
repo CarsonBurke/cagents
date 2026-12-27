@@ -1095,20 +1095,11 @@ impl Cagents {
                     Task::none()
                 }
                 MutationRefresh::WorktreeOnly | MutationRefresh::References => {
-                    // What reached or came from a remote is compared with
-                    // every branch that follows it.
-                    if matches!(
-                        kind,
-                        MutationKind::Push | MutationKind::Fetch | MutationKind::Pull
-                    ) {
-                        self.device_ui.statuses.wake(key.project_id);
-                    } else {
-                        self.owe_device_status(key);
-                    }
+                    self.owe_device_statuses_after(key, kind);
                     self.read_device_statuses(key.project_id, false)
                 }
                 MutationRefresh::BranchAndReferences => {
-                    self.owe_device_status(key);
+                    self.owe_device_statuses_after(key, kind);
                     self.device_project_load_task(
                         repository,
                         key.project_id,

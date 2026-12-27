@@ -1476,18 +1476,26 @@ impl Cagents {
             .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
-        // One that appeared or changed branch is read while the others rest.
+        // One that appeared or changed branch is read while the others rest,
+        // but not before Git has written its files: `git worktree add` locks
+        // it for that long, and until then most of them look deleted.
         let mut unread = Vec::new();
+        let being_written = |record: &WorktreeRecord| {
+            record.lock.locked && record.lock.reason.as_deref() == Some("initializing")
+        };
         project.worktrees = records
             .iter()
             .map(|record| {
                 let Some(mut row) = shown.remove(&record.id) else {
-                    unread.push(record.path.clone());
+                    if !being_written(record) {
+                        unread.push(record.path.clone());
+                    }
                     return SidebarWorktree::from_repository(record, None);
                 };
-                let was_on = row.branch.clone();
+                let (was_on, was_locked) = (row.branch.clone(), row.locked);
                 row.apply_repository(record, None, None);
-                if row.branch != was_on {
+                let unlocked = was_locked && !row.locked;
+                if (row.branch != was_on || unlocked) && !being_written(record) {
                     unread.push(record.path.clone());
                 }
                 row

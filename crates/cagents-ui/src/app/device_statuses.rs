@@ -19,9 +19,10 @@ pub(super) struct State {
     /// next begins with them, so no checkout of a large project is always
     /// left out.
     left_out: HashMap<ProjectId, HashSet<PathBuf>>,
-    /// The checkouts known to have changed since they were last asked for,
-    /// which are read while the rest of their project rests.
-    owed: HashMap<ProjectId, HashSet<PathBuf>>,
+    /// The checkouts known to have changed since they were last told about,
+    /// which are read while the rest of their project rests: at once, or not
+    /// before a time where a read of them went unanswered.
+    owed: HashMap<ProjectId, HashMap<PathBuf, Option<Instant>>>,
     outdated: Option<Instant>,
 }
 
@@ -32,17 +33,16 @@ enum Read {
     Asked {
         at: Instant,
         stale: bool,
-        partial: Option<Partial>,
+        /// How many checkouts it asked for.
+        checkouts: u32,
+        /// Those of them that were owed, until they are told about.
+        owed: HashSet<PathBuf>,
+        /// Set for a read of owed checkouts alone: the time the project rests
+        /// until, which it leaves as it was.
+        rests: Option<Instant>,
     },
     /// Not asked for again before this time, but for the checkouts owed.
     Rests(Instant),
-}
-
-/// A read of owed checkouts alone.
-struct Partial {
-    checkouts: Vec<PathBuf>,
-    /// The time the project rests until, which this read leaves as it was.
-    rests: Instant,
 }
 
 impl State {
@@ -79,7 +79,10 @@ impl State {
     ) {
         let mut checkouts = checkouts.into_iter().peekable();
         if checkouts.peek().is_some() {
-            self.owed.entry(project_id).or_default().extend(checkouts);
+            self.owed
+                .entry(project_id)
+                .or_default()
+                .extend(checkouts.map(|checkout| (checkout, None)));
         }
     }
 
@@ -97,18 +100,32 @@ impl State {
             && self
                 .outdated
                 .is_some_and(|at| now.saturating_duration_since(at) < OUTDATED_FOR);
-        let rests = match self.projects.get(&project_id) {
-            Some(Read::Asked { .. }) => return Vec::new(),
-            Some(&Read::Rests(until)) if !asked && now < until => Some(until),
+        let rests = match self.projects.get_mut(&project_id) {
+            Some(Read::Asked { stale, rests, .. }) => {
+                // One of owed checkouts alone isn't the read asked for.
+                *stale |= asked && rests.is_some();
+                return Vec::new();
+            }
+            Some(&mut Read::Rests(until)) if !asked && now < until => Some(until),
             Some(Read::Rests(_)) | None => None,
         };
         if outdated {
             return Vec::new();
         }
-        // A read of them all pays what is owed too.
-        let owed = self.owed.remove(&project_id).unwrap_or_default();
+        // Those that have since gone are owed no longer.
+        let mut owed = self.owed.remove(&project_id).unwrap_or_default();
+        if !owed.is_empty() {
+            let present = checkouts.iter().collect::<HashSet<_>>();
+            owed.retain(|checkout, _| present.contains(checkout));
+        }
         if rests.is_some() {
-            checkouts.retain(|checkout| owed.contains(checkout));
+            let later = owed
+                .extract_if(|_, due| due.is_some_and(|due| now < due))
+                .collect::<HashMap<_, _>>();
+            if !later.is_empty() {
+                self.owed.insert(project_id, later);
+            }
+            checkouts.retain(|checkout| owed.contains_key(checkout));
         }
         if checkouts.is_empty() {
             return checkouts;
@@ -124,10 +141,9 @@ impl State {
             Read::Asked {
                 at: now,
                 stale: false,
-                partial: rests.map(|rests| Partial {
-                    checkouts: checkouts.clone(),
-                    rests,
-                }),
+                checkouts: checkouts.len().try_into().unwrap_or(u32::MAX),
+                owed: owed.into_keys().collect(),
+                rests,
             },
         );
         checkouts
@@ -138,27 +154,26 @@ impl State {
         if let Some(left_out) = self.left_out.get_mut(&project_id) {
             left_out.remove(checkout);
         }
+        if let Some(Read::Asked { owed, .. }) = self.projects.get_mut(&project_id) {
+            owed.remove(checkout);
+        }
     }
 
-    /// Records the end of an in-flight read and returns whether another read
-    /// is owed immediately because [`Self::wake`] or [`Self::owe`] arrived
-    /// while it ran.
+    /// Records the end of an in-flight read, once [`Self::told`] of what it
+    /// answered, and returns whether another read is owed immediately because
+    /// [`Self::wake`] or [`Self::owe`] arrived while it ran.
     fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
-        self.ended(project_id, false, outdated, now)
-    }
-
-    /// [`Self::finished`] for a read that got no answer. The checkouts it
-    /// was owed still are, but wait for the project's next read.
-    fn failed(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
-        self.ended(project_id, true, outdated, now)
-    }
-
-    fn ended(&mut self, project_id: ProjectId, failed: bool, outdated: bool, now: Instant) -> bool {
         self.outdated = outdated.then_some(now);
-        let (at, stale, partial) = match self.projects.remove(&project_id) {
-            Some(Read::Asked { at, stale, partial }) => (at, stale, partial),
-            Some(rests @ Read::Rests(_)) => {
-                self.projects.insert(project_id, rests);
+        let (at, stale, checkouts, owed, rests) = match self.projects.remove(&project_id) {
+            Some(Read::Asked {
+                at,
+                stale,
+                checkouts,
+                owed,
+                rests,
+            }) => (at, stale, checkouts, owed, rests),
+            Some(resting @ Read::Rests(_)) => {
+                self.projects.insert(project_id, resting);
                 return false;
             }
             None => return false,
@@ -166,17 +181,25 @@ impl State {
         if stale {
             return !outdated;
         }
-        let again = !outdated && self.owed.contains_key(&project_id);
-        let until = match partial {
-            Some(partial) => {
-                if failed {
-                    self.owe(project_id, partial.checkouts);
-                }
-                partial.rests
+        let took = now.saturating_duration_since(at);
+        self.projects.insert(
+            project_id,
+            Read::Rests(rests.unwrap_or_else(|| now + took * REST)),
+        );
+        let again = !outdated
+            && self
+                .owed
+                .get(&project_id)
+                .is_some_and(|owed| owed.values().any(Option::is_none));
+        // One that changed and went unanswered is asked for again, resting as
+        // long after its share of the read as a project does after its own.
+        if !owed.is_empty() {
+            let due = now + took * REST / checkouts.max(1);
+            let still = self.owed.entry(project_id).or_default();
+            for checkout in owed {
+                still.entry(checkout).or_insert(Some(due));
             }
-            None => now + now.saturating_duration_since(at) * REST,
-        };
-        self.projects.insert(project_id, Read::Rests(until));
+        }
         again
     }
 }
@@ -227,8 +250,22 @@ impl Cagents {
         })
     }
 
-    /// Has the checkout `key` names read while the others of its project rest.
-    pub(super) fn owe_device_status(&mut self, key: &ActiveWorktreeKey) {
+    /// Has the checkouts read that a change made from this window, in the one
+    /// `key` names, can have changed. A transfer changes every one: what
+    /// reached or came from a remote is compared with each branch that
+    /// follows it.
+    pub(super) fn owe_device_statuses_after(
+        &mut self,
+        key: &ActiveWorktreeKey,
+        kind: MutationKind,
+    ) {
+        if matches!(
+            kind,
+            MutationKind::Push | MutationKind::Fetch | MutationKind::Pull
+        ) {
+            self.device_ui.statuses.wake(key.project_id);
+            return;
+        }
         let checkout = self
             .sidebar_model
             .project(key.project_id)
@@ -252,19 +289,16 @@ impl Cagents {
     ) -> Task<Message> {
         let outdated =
             matches!(&result, Err(error) if cagents_source_control::predates_request(error));
-        let reads = &mut self.device_ui.statuses;
-        let now = Instant::now();
-        let reread = match result {
-            Ok(statuses) => {
-                let reread = reads.finished(project_id, outdated, now);
-                self.apply_device_statuses(project_id, statuses);
-                reread
-            }
+        match result {
+            Ok(statuses) => self.apply_device_statuses(project_id, statuses),
             Err(error) => {
                 tracing::debug!(%error, "a device's checkouts weren't read");
-                reads.failed(project_id, outdated, now)
             }
-        };
+        }
+        let reread = self
+            .device_ui
+            .statuses
+            .finished(project_id, outdated, Instant::now());
         if reread {
             self.read_device_statuses(project_id, false)
         } else {
@@ -375,6 +409,7 @@ mod tests {
             state.starts(project, all(), false, after(11)),
             paths(&["/b"])
         );
+        state.told(project, Path::new("/b"));
         // Another changes meanwhile, and is read next.
         state.owe(project, paths(&["/c"]));
         assert!(state.starts(project, all(), false, after(12)).is_empty());
@@ -383,6 +418,7 @@ mod tests {
             state.starts(project, all(), false, after(13)),
             paths(&["/c"])
         );
+        state.told(project, Path::new("/c"));
         assert!(!state.finished(project, false, after(14)));
 
         // The project rests as long as its own read asked for.
@@ -391,19 +427,64 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_checkout_whose_read_failed_is_read_with_the_next() {
+    fn a_changed_checkout_that_went_unanswered_is_asked_for_again_later() {
         let mut state = State::default();
         let project = ProjectId::new();
         let start = Instant::now();
         let after = |seconds| start + Duration::from_secs(seconds);
-        assert!(state.begins(project, false, start));
-        assert!(!state.finished(project, false, after(10)));
-        state.owe(project, [PathBuf::from("/a")]);
-        assert!(state.begins(project, false, after(11)));
-        assert!(!state.failed(project, false, after(12)), "not at once");
-        assert!(state.begins(project, false, after(13)));
-        assert!(!state.finished(project, false, after(14)));
-        assert!(!state.begins(project, false, after(15)));
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let all = || paths(&["/a", "/b", "/c", "/d"]);
+
+        // A read of them all fails, or leaves out one that had changed.
+        state.owe(project, paths(&["/b", "/c"]));
+        assert_eq!(state.starts(project, all(), false, start).len(), 4);
+        state.told(project, Path::new("/c"));
+        assert!(!state.finished(project, false, after(4)), "not at once");
+        // Its share of the read is a second, so it waits twenty.
+        assert!(state.starts(project, all(), false, after(23)).is_empty());
+        assert_eq!(
+            state.starts(project, all(), false, after(24)),
+            paths(&["/b"])
+        );
+        // A read of it alone is no different.
+        assert!(!state.finished(project, false, after(25)));
+        assert!(state.starts(project, all(), false, after(44)).is_empty());
+        assert_eq!(
+            state.starts(project, all(), false, after(45)),
+            paths(&["/b"])
+        );
+        // One that changes again doesn't wait.
+        assert!(!state.finished(project, false, after(46)));
+        state.owe(project, paths(&["/b"]));
+        assert_eq!(
+            state.starts(project, all(), false, after(47)),
+            paths(&["/b"])
+        );
+        state.told(project, Path::new("/b"));
+        assert!(!state.finished(project, false, after(48)));
+        assert!(state.starts(project, all(), false, after(83)).is_empty());
+    }
+
+    #[test]
+    fn all_checkouts_are_read_after_a_read_of_some_if_someone_asked_or_any_changed() {
+        for asked in [true, false] {
+            let mut state = State::default();
+            let project = ProjectId::new();
+            let start = Instant::now();
+            let after = |seconds| start + Duration::from_secs(seconds);
+            let all = || ["/a", "/b"].map(PathBuf::from).to_vec();
+            assert_eq!(state.starts(project, all(), false, start).len(), 2);
+            assert!(!state.finished(project, false, after(10)));
+            state.owe(project, [PathBuf::from("/b")]);
+            assert_eq!(state.starts(project, all(), false, after(11)).len(), 1);
+            if asked {
+                assert!(state.starts(project, all(), true, after(12)).is_empty());
+            } else {
+                state.wake(project);
+            }
+            assert!(state.finished(project, false, after(13)));
+            assert_eq!(state.starts(project, all(), false, after(13)).len(), 2);
+        }
     }
 
     #[test]
@@ -413,6 +494,7 @@ mod tests {
         let start = Instant::now();
         state.owe(project, [PathBuf::from("/a")]);
         assert!(state.begins(project, false, start));
+        state.told(project, Path::new("/a"));
         assert!(!state.finished(project, false, start + Duration::from_secs(1)));
         assert!(!state.begins(project, false, start + Duration::from_secs(2)));
     }
@@ -537,6 +619,128 @@ mod tests {
             app.read_device_statuses(project_id, true).units() > 0,
             "an explicit refresh still bypasses outdated backoff"
         );
+    }
+
+    /// What the next read of the project asks the device for.
+    fn next_read(app: &mut Cagents, project_id: ProjectId) -> Vec<PathBuf> {
+        let project = app.sidebar_model.project(project_id).unwrap();
+        let checkouts = project
+            .worktrees
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        (app.device_ui.statuses).starts(project_id, checkouts, false, Instant::now())
+    }
+
+    /// Answers for every checkout, slowly enough that the project rests.
+    fn answer(app: &mut Cagents, project_id: ProjectId, checkouts: &[PathBuf]) {
+        if let Some(Read::Asked { at, .. }) = app.device_ui.statuses.projects.get_mut(&project_id) {
+            *at -= Duration::from_secs(60);
+        }
+        let statuses = checkouts
+            .iter()
+            .map(|path| (path.clone(), StatusSnapshot::default()))
+            .collect();
+        drop(app.device_statuses_read(project_id, Ok(statuses)));
+    }
+
+    #[test]
+    fn a_listing_has_only_the_checkouts_it_changed_read() {
+        use crate::device_service::{Navigation, NavigationWorktree};
+        let repository = PathBuf::from("/device/repo/.git");
+        let row = |name: &str, branch: &str, reason: Option<&str>| NavigationWorktree {
+            path: PathBuf::from("/device").join(name),
+            branch: Some(format!("refs/heads/{branch}")),
+            locked: reason.is_some(),
+            lock_reason: reason.map(Into::into),
+            ..Default::default()
+        };
+        let (mut app, project_id) = remote_project_app();
+        app.sidebar_model.projects[0].repository = repository.clone();
+        let mut generation = 0;
+        let mut list = |app: &mut Cagents, worktrees: Vec<NavigationWorktree>| {
+            generation += 1;
+            app.repository_load
+                .generations
+                .insert(project_id, generation);
+            drop(app.device_project_loaded(
+                project_id,
+                generation,
+                Ok(Navigation {
+                    repository: repository.clone(),
+                    worktrees,
+                }),
+            ));
+        };
+        let reading = |app: &Cagents| match app.device_ui.statuses.projects.get(&project_id) {
+            Some(Read::Asked { owed, rests, .. }) => {
+                assert!(rests.is_some(), "only the changed ones");
+                let mut owed = owed.iter().cloned().collect::<Vec<_>>();
+                owed.sort();
+                owed
+            }
+            _ => Vec::new(),
+        };
+        let paths = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| PathBuf::from("/device").join(name))
+                .collect::<Vec<_>>()
+        };
+
+        let main = || row("repo", "main", None);
+        list(&mut app, vec![main(), row("b", "b", None)]);
+        answer(&mut app, project_id, &paths(&["repo", "b"]));
+        list(&mut app, vec![main(), row("b", "b", None)]);
+        assert!(reading(&app).is_empty(), "nothing changed");
+
+        // Git is still writing the files of the one that appeared.
+        let written = Some("initializing");
+        list(
+            &mut app,
+            vec![main(), row("b", "b", None), row("c", "c", written)],
+        );
+        assert!(reading(&app).is_empty());
+        list(
+            &mut app,
+            vec![main(), row("b", "b2", None), row("c", "c", None)],
+        );
+        assert_eq!(reading(&app), paths(&["b", "c"]));
+        answer(&mut app, project_id, &paths(&["b", "c"]));
+        list(
+            &mut app,
+            vec![main(), row("b", "b2", None), row("c", "c", None)],
+        );
+        assert!(reading(&app).is_empty());
+    }
+
+    #[test]
+    fn a_transfer_has_every_checkout_read_and_a_commit_only_its_own() {
+        for (kind, read) in [
+            (MutationKind::Commit, 1),
+            (MutationKind::Stage, 1),
+            (MutationKind::Push, 2),
+            (MutationKind::Fetch, 2),
+            (MutationKind::Pull, 2),
+        ] {
+            let (mut app, project_id) = remote_project_app();
+            let mut other = app.sidebar_model.projects[0].worktrees[0].clone();
+            other.id = WorktreeId::new();
+            other.path = "/device/other".into();
+            app.sidebar_model.projects[0].worktrees.push(other.clone());
+            let all = next_read(&mut app, project_id);
+            assert_eq!(all.len(), 2);
+            answer(&mut app, project_id, &all);
+            assert!(next_read(&mut app, project_id).is_empty(), "resting");
+
+            let key = ActiveWorktreeKey {
+                project_id,
+                worktree_id: other.id,
+                canonical_path: other.path.clone(),
+            };
+            app.owe_device_statuses_after(&key, kind);
+            assert_eq!(next_read(&mut app, project_id).len(), read, "{kind:?}");
+        }
     }
 
     #[test]
