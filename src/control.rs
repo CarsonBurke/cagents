@@ -48,6 +48,8 @@ mod named_client;
 mod takeover;
 #[cfg(feature = "ui")]
 pub(crate) use takeover::daemon_is_coming;
+#[cfg(feature = "ui")]
+pub(crate) use takeover::device_reads;
 pub use takeover::{Pauses, Redial, TAKEOVER, daemon_returns, takeover_time};
 pub mod transcript_output;
 mod typing;

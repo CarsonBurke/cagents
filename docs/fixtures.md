@@ -573,6 +573,14 @@ that amount in each direction, in order. For example, `150` adds at least
 300 ms to a round trip. The relay bounds its queues, so a slow receiver still
 applies backpressure. The delay and bandwidth settings can be used together.
 
+To see what a window and the device say to each other, create the directory
+`devices/fixture-device/link-recordings`: each new connection writes what it
+carries there. `scripts/device-traffic DIRECTORY` names the messages and says
+how many there were, how many of them were distinct and how large they are;
+`--timeline` lists them with the time each answer took, and `--from` and
+`--for` pick out a step. A recording holds everything both sides sent, so
+make one only of a fixture.
+
 The status bar shows a fixed processor, memory and disk load, so a machine's
 own doesn't make the two sides' pictures differ: `cpu=18,memory=42,disk=57`,
 or what `$CAGENTS_EVIDENCE_FIXTURE/device-stats` holds in that form (each a

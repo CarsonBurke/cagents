@@ -343,7 +343,7 @@ fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
         crate::control::ControlClient::connect_unless(&socket, &cancel).unwrap();
     client.authenticate(Authority::default()).unwrap();
     let connection = ReadConnection {
-        client,
+        reader: super::reader::Reader::once(client),
         deadline: None,
     };
     let cache = directory.path().join("cache");
@@ -1632,4 +1632,235 @@ fn request_for_reader_typed_preserves_transport_drops_and_remote_answers() {
         matches!(dropped, ReaderError::TransportDrop(_)),
         "{dropped:?}"
     );
+}
+
+/// Reads on the connections that earlier reads left.
+#[cfg(feature = "ui")]
+mod kept_connections {
+    use super::super::reader::{Kept, Reader};
+    use super::*;
+    use crate::control::{ControlClient, ControlError};
+    use std::sync::mpsc;
+
+    /// What the device does with an authenticated connection's next request.
+    #[derive(Clone, Copy)]
+    enum Then {
+        Answer,
+        /// It answers that the read failed.
+        Refuse,
+        /// It reads the request, and the connection is lost.
+        Lose,
+        /// The connection is lost before another request.
+        Close,
+    }
+
+    struct Fixture {
+        _directory: tempfile::TempDir,
+        socket: PathBuf,
+        kept: &'static Kept,
+        /// Each operation the device read, with the connection it came on.
+        read: mpsc::Receiver<(usize, Operation)>,
+        /// Each connection the device closed by itself.
+        closed: mpsc::Receiver<usize>,
+    }
+
+    /// Serves one connection for each of `connections`, then no more. One
+    /// that has done all it says stays open.
+    fn device(connections: Vec<Vec<Then>>) -> Fixture {
+        let directory = tempfile::Builder::new().prefix("dv-").tempdir().unwrap();
+        let socket = directory.path().join("daemon.sock");
+        let listener = crate::descriptor::bind(&socket).unwrap();
+        let (note, read) = mpsc::channel();
+        let (note_closed, closed) = mpsc::channel();
+        thread::spawn(move || {
+            for (number, script) in connections.into_iter().enumerate() {
+                let Ok((mut peer, _)) = crate::descriptor::accept(&listener) else {
+                    return;
+                };
+                let (note, note_closed) = (note.clone(), note_closed.clone());
+                thread::spawn(move || {
+                    let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+                    reply(
+                        &mut peer,
+                        &hello,
+                        ServerMessage::Response {
+                            response: ServerResponse::Connected {
+                                proof: proof(),
+                                resumed: vec![],
+                            },
+                        },
+                    );
+                    let auth = authenticate(&mut peer, &Authority::default());
+                    accepted(&mut peer, &auth);
+                    for then in script {
+                        if matches!(then, Then::Close) {
+                            break;
+                        }
+                        let Ok(Some(request)) = read_frame::<ClientEnvelope>(&mut peer) else {
+                            return;
+                        };
+                        let ClientRequest::DeviceOperation { operation } = &request.request else {
+                            panic!("only device operations are asked here");
+                        };
+                        note.send((number, operation.clone())).unwrap();
+                        let message = match then {
+                            Then::Answer => ServerMessage::Response {
+                                response: ServerResponse::DeviceOperation { reply: home() },
+                            },
+                            Then::Refuse => ServerMessage::Error(ProtocolError::new(
+                                ProtocolErrorCode::InvalidRequest,
+                                "not there",
+                                false,
+                            )),
+                            Then::Lose | Then::Close => break,
+                        };
+                        reply(&mut peer, &request, message);
+                    }
+                    drop(peer);
+                    let _ = note_closed.send(number);
+                });
+            }
+        });
+        Fixture {
+            _directory: directory,
+            socket,
+            kept: Box::leak(Box::new(Kept::new())),
+            read,
+            closed,
+        }
+    }
+
+    impl Fixture {
+        fn reader(&self) -> Reader {
+            Reader::open_kept(self.kept, self.socket.clone(), || {
+                let mut client = ControlClient::connect(&self.socket)?;
+                client.authenticate(Authority::default())?;
+                Ok::<_, ControlError>(client)
+            })
+            .unwrap()
+        }
+
+        fn ask(&self, operation: Operation) -> Result<Reply, ControlError> {
+            self.reader()
+                .operation(operation, ControlClient::device_operation)
+        }
+
+        /// The connections the operations so far came on.
+        fn connections(&self) -> Vec<usize> {
+            self.read.try_iter().map(|(number, _)| number).collect()
+        }
+    }
+
+    fn write() -> Operation {
+        Operation::Write {
+            root: "/device".into(),
+            path: "file".into(),
+            expected: String::new(),
+            content: String::new(),
+        }
+    }
+
+    /// Long enough for every read in a test, which then waits to be asked.
+    const ON: [Then; 4] = [Then::Answer; 4];
+
+    #[test]
+    fn a_read_goes_on_with_the_connection_the_last_one_left() {
+        let device = device(vec![vec![Then::Answer, Then::Refuse, Then::Answer]]);
+        assert_eq!(device.ask(Operation::Home).unwrap(), home());
+        assert!(matches!(
+            device.ask(Operation::Home),
+            Err(ControlError::Remote { .. })
+        ));
+        assert_eq!(device.ask(Operation::Home).unwrap(), home());
+        assert_eq!(device.connections(), [0, 0, 0]);
+    }
+
+    #[test]
+    fn reads_at_once_each_have_a_connection_and_leave_only_a_few() {
+        let device = device(vec![ON.to_vec(); 6]);
+        let mut readers: Vec<_> = (0..6).map(|_| device.reader()).collect();
+        for reader in &mut readers {
+            reader
+                .operation(Operation::Home, ControlClient::device_operation)
+                .unwrap();
+        }
+        let mut connections = device.connections();
+        connections.sort_unstable();
+        assert_eq!(connections, [0, 1, 2, 3, 4, 5]);
+        drop(readers);
+        assert_eq!(device.kept.len(), 4);
+    }
+
+    #[test]
+    fn a_connection_that_ended_while_kept_is_not_asked() {
+        let device = device(vec![vec![Then::Answer, Then::Close], ON.to_vec()]);
+        device.ask(Operation::Home).unwrap();
+        assert_eq!(
+            device.closed.recv_timeout(Duration::from_secs(3)).unwrap(),
+            0
+        );
+        device.ask(Operation::Home).unwrap();
+        assert_eq!(device.connections(), [0, 1]);
+    }
+
+    #[test]
+    fn a_read_lost_with_a_kept_connection_is_asked_once_more() {
+        let device = device(vec![
+            vec![Then::Answer, Then::Lose],
+            vec![Then::Answer, Then::Lose],
+            vec![Then::Lose],
+        ]);
+        device.ask(Operation::Home).unwrap();
+        assert_eq!(device.ask(Operation::Home).unwrap(), home());
+        assert_eq!(device.connections(), [0, 0, 1]);
+        // The new connection's own loss is the reader's to hear of.
+        let error = device.ask(Operation::Home).unwrap_err();
+        assert!(error.is_connection_closed(), "{error}");
+        assert_eq!(device.connections(), [1, 2]);
+    }
+
+    #[test]
+    fn a_change_is_asked_once_on_a_connection_of_its_own() {
+        let device = device(vec![ON.to_vec(), vec![Then::Lose], ON.to_vec()]);
+        device.ask(Operation::Home).unwrap();
+        let error = device.ask(write()).unwrap_err();
+        assert!(error.is_connection_closed(), "{error}");
+        assert_eq!(device.connections(), [0, 1]);
+        device.ask(Operation::Home).unwrap();
+        assert_eq!(device.connections(), [2]);
+    }
+
+    #[test]
+    fn only_what_reads_goes_on_a_kept_connection() {
+        use super::super::reader::repeats;
+        use crate::repository::RepositoryRequest;
+        let repository = |request| Operation::Repository(serde_json::to_string(&request).unwrap());
+        let worktree = PathBuf::from("/device");
+        assert!(repeats(&Operation::AccountsRead));
+        assert!(repeats(&repository(RepositoryRequest::Stashes {
+            worktree: worktree.clone()
+        })));
+        assert!(!repeats(&write()));
+        assert!(!repeats(&repository(RepositoryRequest::Fetch {
+            worktree: worktree.clone(),
+            remote: "origin".into(),
+        })));
+        assert!(!repeats(&repository(
+            RepositoryRequest::CreatePullRequest {
+                worktree,
+                request: serde_json::from_value(serde_json::json!({
+                    "repository": { "host": "github.com", "owner": "o", "name": "n" },
+                    "base": "main",
+                    "head": "work",
+                    "title": "t",
+                    "body": "",
+                    "draft": false,
+                    "labels": [],
+                    "reviewers": [],
+                }))
+                .unwrap(),
+            }
+        )));
+        assert!(!repeats(&Operation::Repository("a newer request".into())));
+    }
 }

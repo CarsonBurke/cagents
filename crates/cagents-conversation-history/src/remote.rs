@@ -4,7 +4,9 @@ use crate::account::{
     Account,
     probe::conversations::{Listed, Unlisted},
 };
-use crate::device_service::{Operation, ReadConnection, ReadFailure, Reply as DeviceReply};
+use crate::device_service::{
+    Operation, ReadConnection, ReadFailure, Reply as DeviceReply, shared_read::SharedReads,
+};
 use crate::wire::{Reply, Request};
 use std::{
     path::PathBuf,
@@ -75,17 +77,34 @@ fn ask(connection: &mut ReadConnection, request: &Request) -> Result<Reply, Stri
     ask_device(connection, request).map_err(failure)
 }
 
+/// The answer to a `request` made for each of the window's drafts at once,
+/// asked once for all those that ask the same.
+fn ask_for_draft(request: &Request) -> Result<Reply, String> {
+    static ASKED: SharedReads<String, Result<Reply, String>> = SharedReads::new();
+    let request = written(request).map_err(failure)?;
+    ASKED.ask(request.clone(), || {
+        ask_written(&mut connect()?, request).map_err(failure)
+    })
+}
+
 fn ask_device(connection: &mut ReadConnection, request: &Request) -> Result<Reply, ReadFailure> {
-    // The window's own launch settings; only a setting that isn't UTF-8
-    // fails, which no device would read the same either.
-    let request = serde_json::to_string(request).map_err(|error| {
+    ask_written(connection, written(request)?)
+}
+
+/// The window's own launch settings; only a setting that isn't UTF-8 fails,
+/// which no device would read the same either.
+fn written(request: &Request) -> Result<String, ReadFailure> {
+    serde_json::to_string(request).map_err(|error| {
         tracing::warn!(%error, "a conversation history request could not be written");
         ReadFailure::Failed(
             "A launch setting couldn't be sent to the device. Check the account's settings, then \
          open Resume again."
                 .to_owned(),
         )
-    })?;
+    })
+}
+
+fn ask_written(connection: &mut ReadConnection, request: String) -> Result<Reply, ReadFailure> {
     match connection.request(Operation::ConversationHistory(request))? {
         DeviceReply::ConversationHistory(reply) => serde_json::from_str(&reply).map_err(|error| {
             tracing::warn!(%error, "the device's conversation reply could not be read");
@@ -270,13 +289,10 @@ fn read_advanced_batches(
 /// the device's provider configuration as
 /// [`crate::chat::draft_permission::draft`] reads this computer's.
 pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(
-        &mut connect()?,
-        &Request::DraftPermission {
-            launch,
-            remembered: None,
-        },
-    )? {
+    match ask_for_draft(&Request::DraftPermission {
+        launch,
+        remembered: None,
+    })? {
         Reply::DraftPermission(mode) => Ok(mode),
         _ => Err(unexpected()),
     }
@@ -287,7 +303,7 @@ pub fn draft_permission(launch: crate::chat::Launch) -> Result<Option<String>, S
 /// [`crate::chat::draft_model::configured`] reads this computer's. A device
 /// from before this request answers with an error.
 pub fn draft_model(launch: crate::chat::Launch) -> Result<Option<String>, String> {
-    match ask(&mut connect()?, &Request::DraftModel { launch })? {
+    match ask_for_draft(&Request::DraftModel { launch })? {
         Reply::DraftModel(model) => Ok(model),
         _ => Err(unexpected()),
     }
@@ -335,13 +351,10 @@ pub fn remembered_draft_permission(
     remembered: String,
 ) -> Result<crate::wire::DraftPermissionResolution, String> {
     let provider = launch.provider;
-    let reply = ask(
-        &mut connect()?,
-        &Request::DraftPermission {
-            launch,
-            remembered: Some(remembered.clone()),
-        },
-    )?;
+    let reply = ask_for_draft(&Request::DraftPermission {
+        launch,
+        remembered: Some(remembered.clone()),
+    })?;
     checked_draft_permission(reply, provider, &remembered)
 }
 

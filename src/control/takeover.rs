@@ -461,7 +461,7 @@ fn agent_reads(operation: &Agent) -> bool {
     }
 }
 
-fn device_reads(operation: &Device) -> bool {
+pub(crate) fn device_reads(operation: &Device) -> bool {
     use crate::device_service::GitOperation as Git;
     match operation {
         Device::Home

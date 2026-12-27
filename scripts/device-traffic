@@ -19,7 +19,8 @@ import zlib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 FORMATS = ROOT / "tests/fixtures/wire-formats"
 PIECE = struct.Struct(">dBI")
-HELLO, OPEN, OPENED, REFUSED, DATA, CREDIT, EOF, CLOSE = range(1, 9)
+HELLO, DATA = 1, 5
+CONTROL = {2: "stream open", 3: "stream opened", 4: "stream refused", 7: "stream eof", 8: "stream close"}
 GREETING = b"cagents-multiplex"
 
 
@@ -110,7 +111,7 @@ class Formats:
         self.baseline = json.loads(newest.read_text())
 
     def message(self, side, payload):
-        """What a message is called and the request it belongs to."""
+        """What a message is called, the request it belongs to and its body."""
         reader = Reader(payload, self.baseline["containers"])
         if payload[:1] == b"\0":
             reader.at = 1
@@ -118,21 +119,24 @@ class Formats:
             request = reader.varint()
             for _ in range(3):
                 reader.take(reader.varint())
-            return reader.take(reader.varint()).decode(), request
+            body = reader.at
+            return reader.take(reader.varint()).decode(), request, payload[body:]
         reader.varint()
         envelope = self.baseline["containers"][self.baseline[side]["Container"]]["Struct"]
-        request = body = None
+        request = title = None
+        body = 0
         for name, form in envelope[1:]:
             if name == "request_id":
                 request = reader.read(form)
             elif name in ("request", "message"):
+                body = reader.at
                 try:
-                    body = named(reader.read(form), 6)
+                    title = named(reader.read(form), 6)
                 except (IndexError, KeyError, ValueError, struct.error, TypeError):
-                    body = "undecoded"
+                    title = "undecoded"
             else:
                 reader.read(form)
-        return body, request
+        return title, request, payload[body:]
 
 
 class Stream:
@@ -168,7 +172,7 @@ def pieces(path):
 
 def messages(path, formats, wire):
     """Every message of one recorded link, in order, as (began, ended,
-    direction, stream, name, request, bytes, digest)."""
+    direction, stream, name, request, size, digest of its body)."""
     halves = (bytearray(), bytearray())
     multiplexed = None
     streams = {}
@@ -192,20 +196,11 @@ def messages(path, formats, wire):
             del half[: 9 + length]
             if kind == DATA:
                 for began, ended, message in streams.setdefault(stream, Stream()).feed(direction, payload, when):
-                    name, request = formats.message("server" if direction else "client", message)
-                    yield (
-                        began,
-                        ended,
-                        direction,
-                        stream,
-                        name,
-                        request,
-                        len(message) + 4,
-                        zlib.crc32(message[message.find(b"\0") :] if direction else message),
-                        message,
-                    )
-            elif kind in (OPEN, OPENED, REFUSED, EOF, CLOSE):
-                yield when, when, direction, stream, f"stream {('open', 'opened', 'refused', '', '', 'eof', 'close')[kind - 2]}", None, 9 + length, 0, b""
+                    side = "server" if direction else "client"
+                    name, request, body = formats.message(side, message)
+                    yield began, ended, direction, stream, name, request, len(message) + 4, zlib.crc32(body)
+            elif kind in CONTROL:
+                yield when, when, direction, stream, CONTROL[kind], None, 9 + length, 0
 
 
 def main():
@@ -225,8 +220,8 @@ def main():
     last = first + arguments.length
     found = sorted((message for message in found if first <= message[1] < last), key=lambda message: message[1])
     asked = {}
-    totals = collections.defaultdict(lambda: [0, 0, 0])
-    for began, ended, direction, stream, name, request, size, _, _, link in found:
+    totals = collections.defaultdict(lambda: [0, 0, 0, set()])
+    for began, ended, direction, stream, name, request, size, digest, link in found:
         if arguments.timeline:
             asked_at = asked.get((link, stream, request)) if direction else None
             took = f"  {(ended - asked_at) * 1000:.0f} ms" if asked_at and request is not None else ""
@@ -237,15 +232,16 @@ def main():
         total[0] += 1
         total[1] += size
         total[2] = max(total[2], size)
+        total[3].add(digest)
     if arguments.timeline:
         return
     seconds = min(last, max(when for when, _, _ in wire)) - first
     for direction, label in enumerate(("to the device", "from the device")):
         raw = b"".join(data for when, way, data in wire if way == direction and first <= when < last)
         print(f"{label}: {len(raw):,} bytes, {len(zlib.compress(raw, 6)):,} compressed, in {seconds:.0f} s")
-        rows = [(size, count, largest, name) for (way, name), (count, size, largest) in totals.items() if way == direction]
-        for size, count, largest, name in sorted(rows, reverse=True):
-            print(f"  {size:>11,} bytes {count:>6} x {name} (largest {largest:,})")
+        rows = [(size, count, largest, len(distinct), name) for (way, name), (count, size, largest, distinct) in totals.items() if way == direction]
+        for size, count, largest, distinct, name in sorted(rows, reverse=True):
+            print(f"  {size:>11,} bytes {count:>6} x {name} (largest {largest:,}, {distinct} distinct)")
 
 
 if __name__ == "__main__":

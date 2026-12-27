@@ -1,6 +1,7 @@
 use super::*;
 use crate::account::routing::Reach;
 use crate::chat::compose::{names_skill, same_skills};
+use crate::device_service::shared_read::SharedReads;
 use std::collections::BTreeMap;
 
 /// A draft that names skills, and the launch each account it could start on
@@ -31,17 +32,21 @@ fn discover_draft_skills(launch: chat::Launch) -> Option<Vec<chat::Skill>> {
     if !crate::device::is_remote() {
         return Some(chat::skills::discover(&launch));
     }
-    match crate::device_service::request(crate::device_service::Operation::Skills { launch }) {
-        Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
-        Ok(_) => {
-            tracing::warn!("a device answered a skills request with something else");
-            None
+    // Every draft asks as the window opens, most of them the same.
+    static ASKED: SharedReads<chat::Launch, Option<Vec<chat::Skill>>> = SharedReads::new();
+    ASKED.ask(launch.clone(), || {
+        match crate::device_service::request(crate::device_service::Operation::Skills { launch }) {
+            Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
+            Ok(_) => {
+                tracing::warn!("a device answered a skills request with something else");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(%error, "the device's skills could not be read");
+                None
+            }
         }
-        Err(error) => {
-            tracing::warn!(%error, "the device's skills could not be read");
-            None
-        }
-    }
+    })
 }
 
 /// The model and effort `defaults` start `provider` on, unless a launch in
