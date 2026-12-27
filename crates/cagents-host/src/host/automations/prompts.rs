@@ -1425,8 +1425,14 @@ impl Handle {
             if taken_over {
                 return Err(TAKEN_OVER.to_owned());
             }
-            agent_execution::close_owned(host, &Origin::Automation { id: owner }, agent, None)
-                .map(drop)
+            agent_execution::close_owned(
+                host,
+                &Origin::Automation { id: owner },
+                agent,
+                None,
+                crate::chat::StopCause::Cagents,
+            )
+            .map(drop)
         };
         // One that failed partway, as on a busy store, is finished by the
         // next.

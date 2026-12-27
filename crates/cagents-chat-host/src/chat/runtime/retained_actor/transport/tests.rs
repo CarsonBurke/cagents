@@ -1044,7 +1044,7 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
             ),
             Err(Rejection::Refused(_))
         ));
-        assert!(close.0.interrupt(None, true, true).is_err());
+        assert!(close.0.interrupt(None, true, true, None).is_err());
         assert!(close.0.preserve().is_err());
         assert!(close.0.commit_installation().is_err());
         assert!(
@@ -6311,7 +6311,11 @@ fn an_older_helper_is_not_taken_to_stop_only_one_turn() {
             .stops_one_turn
     );
     assert_eq!(
-        serde_json::to_value(InputPayload::InterruptTurn { generation: 3 }).unwrap(),
+        serde_json::to_value(InputPayload::InterruptTurn {
+            generation: 3,
+            by: None
+        })
+        .unwrap(),
         json!({"InterruptTurn": {"generation": 3}})
     );
 }
@@ -7046,4 +7050,83 @@ while IFS= read -r _; do :; done
         "socket and discovery record must be removed before the retire reply arrives"
     );
     worker.join().unwrap().unwrap();
+}
+
+/// Who stopped a turn crosses from the daemon to the helper beside what a
+/// released helper reads, which passes over it: v0.2.21 knows `by_owner` and
+/// the `close` arguments by position, and nothing of the cause.
+#[test]
+fn a_stop_cause_reaches_the_helper_and_a_released_one_passes_over_it() {
+    use crate::chat::StopCause;
+    #[derive(Deserialize)]
+    enum Released {
+        Interrupt {
+            #[allow(dead_code)]
+            run: Option<crate::model::RunId>,
+            including_subagents: bool,
+            #[serde(default)]
+            by_owner: bool,
+        },
+        InterruptTurn {
+            generation: u64,
+        },
+    }
+    let sent = br#"{"Interrupt":{"run":null,"including_subagents":true,"by_owner":true,"by":{"agent":{"name":"lead"}}}}"#;
+    assert_eq!(
+        serde_json::to_vec(&InputPayload::Interrupt {
+            run: None,
+            including_subagents: true,
+            by_owner: true,
+            by: Some(StopCause::agent("lead")),
+        })
+        .unwrap(),
+        sent
+    );
+    let Released::Interrupt {
+        including_subagents: true,
+        by_owner: true,
+        ..
+    } = serde_json::from_slice(sent).unwrap()
+    else {
+        panic!("a released helper reads the stop it always did");
+    };
+    let InputPayload::Interrupt { by, .. } = serde_json::from_slice(sent).unwrap() else {
+        panic!("an interrupt");
+    };
+    assert_eq!(by, Some(StopCause::agent("lead")));
+    // What a released daemon sends says no one.
+    let InputPayload::Interrupt { by: None, .. } = serde_json::from_slice(
+        br#"{"Interrupt":{"run":null,"including_subagents":false,"by_owner":true}}"#,
+    )
+    .unwrap() else {
+        panic!("a released daemon's stop names no one");
+    };
+
+    let sent = br#"{"InterruptTurn":{"generation":3,"by":"person"}}"#;
+    assert_eq!(
+        serde_json::to_vec(&InputPayload::InterruptTurn {
+            generation: 3,
+            by: Some(StopCause::Person),
+        })
+        .unwrap(),
+        sent
+    );
+    let Released::InterruptTurn { generation: 3 } = serde_json::from_slice(sent).unwrap() else {
+        panic!("a released helper reads the turn it stops");
+    };
+
+    // `close`: the cause follows what a helper reads by position, the scope
+    // a macOS helper reads second included.
+    let close_cause = super::server::close_cause;
+    assert_eq!(
+        close_cause(&json!([true, "retained-close-scope-1", {"stopped_by": "person"}])),
+        Some(StopCause::Person)
+    );
+    assert_eq!(
+        close_cause(&json!([false, {"stopped_by": {"agent": {"name": "lead"}}}])),
+        Some(StopCause::agent("lead"))
+    );
+    assert_eq!(close_cause(&json!([true])), None);
+    // A cause of a later version is no cause.
+    assert_eq!(close_cause(&json!([true, {"stopped_by": "visitor"}])), None);
 }

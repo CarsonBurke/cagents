@@ -358,6 +358,16 @@ impl Actor {
                 if busy && !courier_only && unstopped && self.pending.is_empty() {
                     match self.adapter.interrupt_for_close() {
                         Ok(step) => {
+                            // Whoever closed the chat stopped its turn. A
+                            // close no one was named for says no one did.
+                            if let Some(by) = self
+                                .close_cause
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .take()
+                            {
+                                self.pending_stop = Some(by);
+                            }
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
                             // as it drains.
@@ -1281,6 +1291,15 @@ impl Actor {
                 ActorCommand::Interrupt { run, .. } => *run,
                 _ => None,
             };
+            // Who the stop this asks for is by. The person's Stop in the
+            // window reaches the conversation as the reader's own command.
+            let stop_by = match &command {
+                ActorCommand::Interrupt { by, .. } | ActorCommand::InterruptTurn { by, .. } => {
+                    by.clone()
+                }
+                _ if reader_interrupt => Some(crate::chat::StopCause::Person),
+                _ => None,
+            };
             let owner_interrupt = match command {
                 ActorCommand::Interrupt {
                     by_owner: true,
@@ -1594,6 +1613,7 @@ impl Actor {
                             run,
                             including_subagents,
                             by_owner: _,
+                            by: _,
                         } => {
                             if run.is_some_and(|run| self.execution.active() != Some(run)) {
                                 let _ = refuse(RUN_NO_LONGER_ACTIVE.into());
@@ -1601,7 +1621,7 @@ impl Actor {
                             }
                             including_subagents
                         }
-                        ActorCommand::InterruptTurn { generation } => {
+                        ActorCommand::InterruptTurn { generation, by: _ } => {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                             let turn = active_parent_turn(&state);
                             if turn != Some(generation) || self.execution.active().is_some() {
@@ -1840,6 +1860,13 @@ impl Actor {
                     // A message only given to the provider's queue has
                     // started nothing that would end again.
                     let starts_turn = starts_turn && !step.prompt_queued;
+                    if stop_by.is_some() {
+                        self.pending_stop = stop_by;
+                    } else if starts_turn {
+                        // A stop asked for a turn that ended on its own
+                        // isn't this one's.
+                        self.pending_stop = None;
+                    }
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -2647,6 +2674,28 @@ impl Actor {
         self.receipt_retries.observe_lookup(lookup, Instant::now());
     }
 
+    /// Says who stopped the turn on the stop marker the provider draws, which
+    /// knows only that it stopped: the one who asked for the stop under way,
+    /// or the one already found for a marker drawn again. The adapter keeps
+    /// it with the conversation, so reading the conversation back says it
+    /// too. A stop no one here asked for, such as one in the provider's own
+    /// window, stays no one's.
+    pub(super) fn attribute_stops(&mut self, events: &mut [Event]) {
+        for event in events {
+            let Event::Item(item) = event else { continue };
+            if !crate::chat::is_unattributed_stop(item) {
+                continue;
+            }
+            if let Some(cause) = self.stop_causes.get(&item.id) {
+                crate::chat::attribute_stop(item, cause);
+            } else if let Some(cause) = self.pending_stop.take() {
+                crate::chat::attribute_stop(item, &cause);
+                self.adapter.remember_stop(&item.id, &cause);
+                self.stop_causes.insert(item.id.clone(), cause);
+            }
+        }
+    }
+
     pub(super) fn settle_execution(
         &mut self,
         run: crate::model::RunId,
@@ -2676,6 +2725,7 @@ impl Actor {
         // transcript shows it: a prompt cagents or another agent sent is
         // theirs, never the person's words.
         self.recognize_live_items(&mut step.events);
+        self.attribute_stops(&mut step.events);
         if let Some(outcome) = step.compaction {
             self.settle_compaction(outcome);
         }

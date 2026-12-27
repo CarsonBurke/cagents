@@ -4,10 +4,10 @@
 //! sessions after 90 days. Reopening renews that window. The budget counts
 //! both allocated and apparent file size, and collection skips hosted chats.
 use super::{
-    ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, STOPPED_COMMANDS,
-    Source, data_root, fs_safety, io_error, is_session_id, legacy_temp_name, lock, lock_name,
-    locks, private_file, publish, publish_accessed, read_bytes, read_source, require_owned, root,
-    same_inode, system_relative,
+    ACCESSED, BLOCKED_CALLS, CLAUDE_STOP_CAUSES, CODEX_STOP_CAUSES, Metadata, QUESTIONS, Root,
+    SOURCE, STOP_MARKERS, STOPPED_COMMANDS, Source, data_root, fs_safety, io_error, is_session_id,
+    legacy_temp_name, lock, lock_name, locks, private_file, publish, publish_accessed, read_bytes,
+    read_source, require_owned, root, same_inode, system_relative,
 };
 use crate::{
     agent::claude::TranscriptPresence,
@@ -798,6 +798,8 @@ fn prune<G>(
         (STOP_MARKERS, Provider::Claude),
         (QUESTIONS, Provider::Antigravity),
         (STOPPED_COMMANDS, Provider::Codex),
+        (CLAUDE_STOP_CAUSES, Provider::Claude),
+        (CODEX_STOP_CAUSES, Provider::Codex),
     ] {
         let Ok(kind) = open_kind(&root, kind_name) else {
             continue;

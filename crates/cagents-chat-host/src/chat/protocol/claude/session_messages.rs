@@ -306,8 +306,56 @@ impl Claude {
                     .map(|id| Event::Item(chat::stopped_notice(id.clone()))),
             );
         }
+        // Claude Code records any stop as the person's; who made it is kept
+        // by the marker the live stop left, which these share.
+        let causes = self.stop_causes();
+        super::super::stop_causes::attribute(
+            causes,
+            step.events.iter_mut().filter_map(|event| match event {
+                Event::Item(item) => Some(item),
+                _ => None,
+            }),
+        );
         let marked = marked.unwrap_or(step.events.len());
         Ok((step, marked))
+    }
+
+    /// Who stopped the conversation's turns, as cagents kept it.
+    pub(super) fn stop_causes(&mut self) -> &super::super::stop_causes::Causes {
+        let session = self.session_id.as_deref().unwrap_or_default();
+        if self
+            .stop_causes
+            .as_ref()
+            .is_none_or(|(read, _)| read != session)
+        {
+            let causes =
+                super::super::stop_causes::load_claude(self.saved_root.as_deref(), Some(session));
+            self.stop_causes = Some((session.to_owned(), causes));
+        }
+        &self.stop_causes.get_or_insert_default().1
+    }
+
+    /// See [`crate::chat::protocol::Adapter::remember_stop`].
+    pub(super) fn keep_stop_cause(&mut self, marker: &str, by: &chat::StopCause) {
+        let Some(session) = self.session_id.clone() else {
+            return;
+        };
+        if let Some(root) = self.saved_root.as_deref()
+            && let Err(error) = super::super::stop_causes::save_claude(
+                root,
+                &session,
+                marker,
+                by,
+                self.saved_source.as_ref(),
+            )
+        {
+            tracing::warn!(%error, "Cannot keep who stopped a Claude turn");
+        }
+        if let Some((read, causes)) = &mut self.stop_causes
+            && *read == session
+        {
+            causes.insert(marker.to_owned(), by.clone());
+        }
     }
     pub(super) fn message_with_tools(
         &mut self,

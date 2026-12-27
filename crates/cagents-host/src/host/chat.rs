@@ -3894,6 +3894,12 @@ pub(super) struct CloseTarget {
 }
 
 impl CloseTarget {
+    /// Who closes the chat, which a turn the close stops says; see
+    /// [`Handle::decide_close_cause`].
+    pub(super) fn decide_close_cause(&self, by: chat::StopCause) {
+        self.handle.decide_close_cause(by);
+    }
+
     fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
         if state.shutting_down() || state.chat_handoffs.contains_key(&record.session().id) {
             return Err(unavailable(

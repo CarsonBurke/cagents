@@ -1407,6 +1407,14 @@ pub(in crate::host) fn session_title(
         .filter(|title| !title.is_empty())
 }
 
+/// [`session_title`] of `session`, read afresh.
+pub(super) fn session_name(host: &SharedHost, session: TerminalId) -> Option<String> {
+    let live = directory::live_sessions(host);
+    let registry = registry(host).ok()?;
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    session_title(&live, &registry, session)
+}
+
 /// The prompt of a run that `session`, of `lineage`, gave an agent it
 /// started, with `body`: sealed in a frame that names the session, as a
 /// message's run is, so that the agent and every window know the session

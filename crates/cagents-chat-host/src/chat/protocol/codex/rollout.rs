@@ -152,6 +152,8 @@ struct Stops {
     updated_turns: HashSet<String>,
     /// The commands the person stopped, which read as failed.
     commands: HashSet<String>,
+    /// Who stopped the thread's turns, by the marker a live stop leaves.
+    causes: crate::chat::protocol::stop_causes::Causes,
 }
 
 impl Stops {
@@ -169,6 +171,7 @@ impl Stops {
         Self {
             updated_turns: crate::chat::protocol::turns_stopped_by_updates(),
             commands: stopped_commands::load(root, thread),
+            causes: crate::chat::protocol::stop_causes::load_codex(root, thread),
         }
     }
 }
@@ -1643,8 +1646,8 @@ fn parse_rows(
                 }
             }
             RecordKind::PatchApplied => {}
-            // The person stopped the turn: the same quiet marker a live stop
-            // leaves, unless it was an update that did. Any other reason is
+            // The turn was stopped: the same quiet marker a live stop leaves,
+            // saying who stopped it where cagents knows. Any other reason is
             // news, and names itself.
             // Either ends the turn, as a live stop does.
             RecordKind::Aborted if payload["reason"].as_str() == Some("interrupted") => {
@@ -1653,11 +1656,17 @@ fn parse_rows(
                     at: at(),
                     ..crate::chat::stopped_notice(line_id())
                 };
-                if payload["turn_id"]
-                    .as_str()
-                    .is_some_and(|turn| stops.updated_turns.contains(turn))
-                {
-                    crate::chat::explain_stop(&mut marker, crate::chat::STOPPED_BY_UPDATE_NOTICE);
+                // The marker keeps the rollout's line as its ID, so that it
+                // stays in place; who stopped it was kept by the live one's.
+                if let Some(turn) = payload["turn_id"].as_str() {
+                    if stops.updated_turns.contains(turn) {
+                        crate::chat::explain_stop(
+                            &mut marker,
+                            crate::chat::STOPPED_BY_UPDATE_NOTICE,
+                        );
+                    } else if let Some(cause) = stops.causes.get(&super::stopped_id(turn)) {
+                        crate::chat::attribute_stop(&mut marker, cause);
+                    }
                 }
                 items.push(marker);
             }
@@ -3603,6 +3612,38 @@ mod tests {
         assert_eq!(items, expected);
     }
 
+    /// An agent closed the conversation it had started while its turn ran.
+    /// Codex records that as it records the person's Stop, so the rollout
+    /// says who did only as cagents kept it.
+    #[test]
+    fn a_turn_an_agent_stopped_is_read_back_as_its_stop() {
+        let rollout = concat!(
+            r#"{"timestamp":"2026-12-26T23:21:16.169Z","ordinal":65,"type":"event_msg","payload":{"type":"turn_aborted","root_turn_id":"01a2b4a7-baad-7f32-8c09-1fa5391ca575","turn_id":"01a2b4a7-baad-7f32-8c09-1fa5391ca575","reason":"interrupted","started_at":1798327220,"completed_at":1798327276,"duration_ms":55258}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-26T23:22:16.169Z","type":"event_msg","payload":{"type":"turn_aborted","turn_id":"unknown","reason":"interrupted"}}"#,
+            "\n",
+        );
+        let agent = crate::chat::StopCause::agent("astra-coordinator");
+        let stops = Stops {
+            causes: [(
+                super::super::stopped_id("01a2b4a7-baad-7f32-8c09-1fa5391ca575"),
+                agent.clone(),
+            )]
+            .into(),
+            ..Stops::default()
+        };
+        let items = parse_from(rollout.as_bytes(), 0, false, &stops);
+        assert_eq!(items.len(), 2);
+        assert_eq!(crate::chat::stop_cause(&items[0].content), Some(agent));
+        assert!(matches!(
+            &items[0].content,
+            ItemContent::Delivery { summary, .. } if summary == "astra-coordinator stopped this turn"
+        ));
+        // A stop nobody kept an account of is no one's, not the person's.
+        assert!(crate::chat::is_unattributed_stop(&items[1]));
+        assert_eq!(crate::chat::stop_cause(&items[1].content), None);
+    }
+
     #[test]
     fn a_command_stopped_here_is_not_read_back_as_failed() {
         const THREAD: &str = "019b4f6e-0c1a-7d32-9a51-3f0c6f1e2a01";
@@ -3756,7 +3797,7 @@ mod tests {
                 "Replayed request",
                 "tool replayed",
                 "tool replayed again",
-                crate::chat::STOPPED_NOTICE,
+                crate::chat::STOPPED_UNATTRIBUTED_NOTICE,
                 "Run the old checks",
                 "tool older",
                 "Old checks pass.",

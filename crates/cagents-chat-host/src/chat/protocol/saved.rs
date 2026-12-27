@@ -24,6 +24,8 @@ pub(super) const BLOCKED_CALLS: &str = "claude-blocked-calls";
 pub(super) const STOP_MARKERS: &str = "claude-stop-markers";
 pub(super) const QUESTIONS: &str = "antigravity-question-records";
 pub(super) const STOPPED_COMMANDS: &str = "codex-stopped-commands";
+pub(super) const CLAUDE_STOP_CAUSES: &str = "claude-stop-causes";
+pub(super) const CODEX_STOP_CAUSES: &str = "codex-stop-causes";
 
 const SOURCE: &str = ".provider";
 const ACCESSED: &str = ".accessed";
@@ -486,7 +488,7 @@ fn directory_mount(directory: &Root) -> io::Result<Option<u64>> {
 /// Refresh the source after successful Claude history loading, including when
 /// an existing UUID was reopened from a different provider account.
 pub(super) fn remember_claude(root: &Path, session: &str, source: &Source) {
-    for kind in [BLOCKED_CALLS, STOP_MARKERS] {
+    for kind in [BLOCKED_CALLS, STOP_MARKERS, CLAUDE_STOP_CAUSES] {
         if let Ok(scope) = Scope::open(root, kind, session, false, libc::LOCK_EX) {
             remember(&scope.directory, source);
         }
@@ -517,7 +519,12 @@ fn renew_loaded<T: Fact>(scope: &Scope) {
     if scope.lock.is_none()
         || !matches!(
             T::KIND,
-            BLOCKED_CALLS | STOP_MARKERS | QUESTIONS | STOPPED_COMMANDS
+            BLOCKED_CALLS
+                | STOP_MARKERS
+                | QUESTIONS
+                | STOPPED_COMMANDS
+                | CLAUDE_STOP_CAUSES
+                | CODEX_STOP_CAUSES
         )
     {
         return;

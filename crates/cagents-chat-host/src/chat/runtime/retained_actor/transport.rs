@@ -81,6 +81,10 @@ const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
+/// The key of the `close` argument that says who closed the chat, so the
+/// helper's actor can attribute the turn the close stops. A helper from a
+/// version without it reads only the arguments it knows and ignores this one.
+pub(super) const CLOSE_CAUSE: &str = "stopped_by";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a helper that hung up has to turn out dead. One killed closes its
 /// sockets moments before it exits; one still running gave this attachment up.
@@ -193,18 +197,23 @@ enum InputPayload {
         steer: bool,
     },
     /// `by_owner` says someone asked for it; a helper that predates it stops
-    /// the turn and leaves the queue as it did.
+    /// the turn and leaves the queue as it did. `by` says who; a helper that
+    /// predates it passes over it, and its marker says no one stopped the turn.
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_owner: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<chat::StopCause>,
     },
     /// Stops the parent turn with this [`CloseObservation::turn_generation`],
     /// and nothing once another began. Only a helper that publishes
     /// [`Resident::stops_one_turn`] is sent it.
     InterruptTurn {
         generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by: Option<chat::StopCause>,
     },
     /// Stops one task left running. Only a helper that publishes
     /// [`Resident::stops_one_task`] is sent it.
@@ -848,6 +857,9 @@ struct Remote {
     /// Whether `close` asks the helper to spare the work the provider
     /// already detached. See [`DetachedWork`].
     spare_detached: AtomicBool,
+    /// Who closes the chat, once the daemon has decided. See
+    /// [`crate::chat::runtime::Handle::decide_close_cause`].
+    close_cause: Mutex<Option<chat::StopCause>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     startup: Mutex<Option<StartupConnection>>,
     /// When the reader is next asked to read the conversation again, after a
@@ -1265,6 +1277,7 @@ impl RemoteActor {
             installed: AtomicBool::new(true),
             preserved: AtomicBool::new(false),
             spare_detached: AtomicBool::new(false),
+            close_cause: Mutex::new(None),
 
             worker: Mutex::new(None),
             startup: Mutex::new(None),
@@ -2307,6 +2320,7 @@ impl RemoteActor {
             installed: AtomicBool::new(false),
             preserved: AtomicBool::new(false),
             spare_detached: AtomicBool::new(false),
+            close_cause: Mutex::new(None),
 
             worker: Mutex::new(None),
             startup: Mutex::new(startup),

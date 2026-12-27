@@ -377,6 +377,7 @@ impl Claude {
             ],
             // The rest is the discarded conversation's.
             forget: [
+                stop_causes,
                 session_id,
                 history,
                 history_rest,

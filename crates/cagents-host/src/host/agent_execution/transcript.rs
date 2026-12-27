@@ -2265,7 +2265,7 @@ mod tests {
                     _ => None,
                 })
         };
-        assert_eq!(summary("theirs"), Some(chat::STOPPED_NOTICE));
+        assert_eq!(summary("theirs"), Some(chat::STOPPED_UNATTRIBUTED_NOTICE));
         assert_eq!(summary("updated"), Some(chat::STOPPED_BY_UPDATE_NOTICE));
     }
 

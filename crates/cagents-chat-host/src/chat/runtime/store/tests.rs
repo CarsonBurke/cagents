@@ -1279,13 +1279,13 @@ fn the_prompt_cagents_sent_is_kept_as_its_note() {
     }
 }
 
-/// The provider's marker reads as the person's stop until the prompt that
+/// The provider's marker says no one stopped the turn until the prompt that
 /// carries the turn on shows cagents stopped it, whichever arrives first.
 #[test]
 fn a_turn_an_update_stopped_says_cagents_stopped_it() {
     use crate::chat::{
         CONTINUE_AFTER_CUT, CONTINUE_AFTER_UPDATE, CUT_OFF_NOTICE, STOPPED_BY_UPDATE_NOTICE,
-        STOPPED_NOTICE, stopped_notice,
+        STOPPED_UNATTRIBUTED_NOTICE, stopped_notice,
     };
     let says = |store: &mut Store, id: &str| {
         let items = store.window().unwrap().items;
@@ -1321,10 +1321,10 @@ fn a_turn_an_update_stopped_says_cagents_stopped_it() {
             true,
         ))
         .unwrap();
-    assert_eq!(says(&mut store, "theirs"), STOPPED_NOTICE);
+    assert_eq!(says(&mut store, "theirs"), STOPPED_UNATTRIBUTED_NOTICE);
     assert_eq!(says(&mut store, "updated"), STOPPED_BY_UPDATE_NOTICE);
     assert_eq!(says(&mut store, "cut"), CUT_OFF_NOTICE);
-    assert_eq!(says(&mut store, "last"), STOPPED_NOTICE);
+    assert_eq!(says(&mut store, "last"), STOPPED_UNATTRIBUTED_NOTICE);
 
     // Carried on live, after a notice of the provider's own.
     store

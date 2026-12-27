@@ -383,8 +383,8 @@ fn a_reply_that_made_way_says_so_unless_the_person_pressed_stop() {
         // The messages left the queue, or the turn failed, before its result.
         ("messages gone", chat::CUT_SHORT_NOTICE),
         ("turn failed", chat::CUT_SHORT_NOTICE),
-        ("Stop before", chat::STOPPED_NOTICE),
-        ("Stop after", chat::STOPPED_NOTICE),
+        ("Stop before", chat::STOPPED_UNATTRIBUTED_NOTICE),
+        ("Stop after", chat::STOPPED_UNATTRIBUTED_NOTICE),
     ] {
         let saved = tempfile::tempdir().unwrap();
         let root = saved.path().join("stop-markers");
@@ -520,7 +520,7 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
             .map(|receipt| (receipt.id, receipt.made_way))
             .collect();
         if stop_pressed {
-            assert_eq!(stop_words(&events), [chat::STOPPED_NOTICE]);
+            assert_eq!(stop_words(&events), [chat::STOPPED_UNATTRIBUTED_NOTICE]);
             assert!(noted.is_empty(), "{noted:?}");
             assert!(run_ended(&ended, Kind::Cancelled));
             assert!(adapter.ended_interrupted && adapter.hand_over.is_none());

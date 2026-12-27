@@ -2811,7 +2811,7 @@ impl Runtime {
         notice: Option<&literal_content::NoticeData>,
     ) -> String {
         if let Some(caption) = self.stopped_turn_caption(item) {
-            return caption.to_owned();
+            return caption.into_owned();
         }
         match (&item.content, notice) {
             (_, Some(notice)) => notice.summary.plain().to_string(),

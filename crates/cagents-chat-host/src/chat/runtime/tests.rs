@@ -2660,6 +2660,7 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
                 run: None,
                 including_subagents: false,
                 by_owner: true,
+                by: None,
             },
             CommandReply::plain(reply),
         ))
@@ -2704,7 +2705,8 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         handle.check_update_readiness().unwrap(),
         UpdateReadiness::Busy
     );
-    let Rejection::Refused(refused) = handle.interrupt_owned(None, false, true).unwrap_err() else {
+    let Rejection::Refused(refused) = handle.interrupt_owned(None, false, true, None).unwrap_err()
+    else {
         panic!("nothing was stopped");
     };
     assert!(
@@ -2713,10 +2715,10 @@ fn queued_interrupt_rechecks_background_tasks_at_provider_dispatch() {
         "{refused}"
     );
     assert_eq!(interrupts.load(Ordering::Relaxed), 0);
-    handle.interrupt_owned(None, true, true).unwrap();
+    handle.interrupt_owned(None, true, true, None).unwrap();
     assert_eq!(interrupts.load(Ordering::Relaxed), 1);
     assert!(handle.background_subagents().is_empty());
-    handle.interrupt_owned(None, false, true).unwrap();
+    handle.interrupt_owned(None, false, true, None).unwrap();
     assert_eq!(
         interrupts.load(Ordering::Relaxed),
         2,
@@ -3565,6 +3567,146 @@ fn a_delayed_reader_stop_is_attributed_to_the_turn_it_ends() {
     });
     assert_eq!(stopped.turn_generation, first.turn_generation + 1);
     assert!(stopped.unknown_turn_stopped_by_reader);
+}
+
+/// A provider's stop marker knows only that the turn stopped. The actor says
+/// who asked for the stop, has the adapter keep it, and says it again where
+/// the provider draws that marker anew; a stop no one here asked for stays
+/// no one's.
+#[test]
+fn a_stop_marker_says_who_asked_for_the_stop() {
+    use crate::chat::{StopCause, stopped_notice};
+    type Kept = Arc<Mutex<Vec<(String, StopCause)>>>;
+    struct Stops {
+        kept: Kept,
+        stops: usize,
+    }
+    fn working() -> Vec<Event> {
+        vec![
+            Event::TurnStarted,
+            Event::Status {
+                busy: true,
+                detail: "Working".into(),
+            },
+        ]
+    }
+    impl Adapter for Stops {
+        fn initialize(&mut self) -> Result<Step, String> {
+            let mut events = vec![Event::Ready(true)];
+            events.extend(working());
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let events = match command {
+                Command::Interrupt => {
+                    self.stops += 1;
+                    vec![
+                        Event::Item(stopped_notice(format!("stop-{}", self.stops))),
+                        Event::Status {
+                            busy: false,
+                            detail: "Ready".into(),
+                        },
+                    ]
+                }
+                // The first marker drawn again, as a reread does, and a stop
+                // made in the provider's own window.
+                Command::Refresh if self.stops == 2 => vec![
+                    Event::Item(stopped_notice("stop-1".into())),
+                    Event::Item(stopped_notice("theirs".into())),
+                ],
+                Command::Refresh => working(),
+                other => panic!("{other:?}"),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+        fn remember_stop(&mut self, marker: &str, by: &StopCause) {
+            self.kept
+                .lock()
+                .unwrap()
+                .push((marker.to_owned(), by.clone()));
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let spec = |directory: &tempfile::TempDir| ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: Vec::new(),
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let spec_here = spec(&directory);
+    let kept = Kept::default();
+    let mut adapter = Box::new(Stops {
+        kept: kept.clone(),
+        stops: 0,
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec_here, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec_here, adapter, initial, store, None, |_| {}).unwrap();
+    let says = |snapshot: &Snapshot, id: &str| {
+        snapshot
+            .items
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| crate::chat::stop_cause(&item.content))
+    };
+    let lead = StopCause::agent("lead");
+
+    until(&handle, |snapshot| snapshot.busy);
+    handle
+        .interrupt_owned(None, false, true, Some(lead.clone()))
+        .unwrap();
+    until(&handle, |snapshot| says(snapshot, "stop-1").is_some());
+
+    handle.command(Command::Refresh).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.command(Command::Interrupt).unwrap();
+    until(&handle, |snapshot| says(snapshot, "stop-2").is_some());
+
+    handle.command(Command::Refresh).unwrap();
+    let snapshot = until(&handle, |snapshot| says(snapshot, "theirs").is_some());
+    assert_eq!(says(&snapshot, "stop-1"), Some(Some(lead.clone())));
+    assert_eq!(says(&snapshot, "stop-2"), Some(Some(StopCause::Person)));
+    assert_eq!(says(&snapshot, "theirs"), Some(None));
+    assert_eq!(
+        *kept.lock().unwrap(),
+        [
+            ("stop-1".into(), lead.clone()),
+            ("stop-2".into(), StopCause::Person)
+        ]
+    );
+    handle.close().unwrap();
+
+    // A close stops the turn under way as whoever closed the chat.
+    let directory = tempfile::tempdir().unwrap();
+    let spec = spec(&directory);
+    let kept = Kept::default();
+    let mut adapter = Box::new(Stops {
+        kept: kept.clone(),
+        stops: 0,
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.decide_close_cause(lead.clone());
+    handle.close().unwrap();
+    assert_eq!(*kept.lock().unwrap(), [("stop-1".into(), lead)]);
 }
 
 /// A provider can say how a turn ended after the conversation came to rest.
@@ -12315,11 +12457,13 @@ fn an_active_runs_stop_keeps_its_identity_at_adapter_dispatch() {
         .unwrap();
     assert_eq!(
         handle
-            .interrupt_owned(Some(RunId::new()), false, true)
+            .interrupt_owned(Some(RunId::new()), false, true, None)
             .unwrap_err(),
         Rejection::Refused(RUN_NO_LONGER_ACTIVE.into())
     );
-    handle.interrupt_owned(Some(run), false, true).unwrap();
+    handle
+        .interrupt_owned(Some(run), false, true, None)
+        .unwrap();
     assert_eq!(received.try_recv().unwrap(), run);
     handle.close().unwrap();
 }

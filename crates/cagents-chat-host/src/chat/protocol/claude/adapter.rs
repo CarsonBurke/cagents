@@ -626,6 +626,10 @@ impl Adapter for Claude {
         }
         Ok(step)
     }
+    fn remember_stop(&mut self, marker: &str, by: &crate::chat::StopCause) {
+        self.keep_stop_cause(marker, by);
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         if self.history_only {
             self.command(Command::Interrupt)

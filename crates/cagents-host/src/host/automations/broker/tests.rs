@@ -2269,7 +2269,14 @@ fn an_automation_stops_when_its_provider_crashes_in_two_runs_in_a_row() {
         .unwrap()
         .agent(second.agent)
         .unwrap();
-    agent_execution::close_owned(&fixture.host, &agent.origin, agent.id, None).unwrap();
+    agent_execution::close_owned(
+        &fixture.host,
+        &agent.origin,
+        agent.id,
+        None,
+        crate::chat::StopCause::Cagents,
+    )
+    .unwrap();
     let now = service::now().unwrap();
     fixture
         .handle

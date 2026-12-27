@@ -829,6 +829,7 @@ fn create_inner(
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
             stopped_by_updates: super::turns_stopped_by_updates(),
+            stop_causes: None,
             noted_deprecations: HashSet::new(),
             next_id: 0,
             pending: BTreeMap::new(),
@@ -1823,6 +1824,9 @@ struct Codex {
     expected_home: PathBuf,
     /// The turns updates interrupted, in any conversation.
     stopped_by_updates: HashSet<String>,
+    /// Who stopped the thread's turns, as cagents kept it, with the thread
+    /// they were read for; see [`Codex::stop_causes`].
+    stop_causes: Option<(String, super::stop_causes::Causes)>,
     /// The deprecation notices already logged, which Codex repeats at every
     /// thread it starts or resumes.
     noted_deprecations: HashSet<String>,
@@ -2430,13 +2434,49 @@ fn status_detail(status: &Value) -> String {
     }
 }
 
-/// Where the person stopped turn `turn`: one marker, whether the turn is
-/// seen ending or read back from history.
+/// Where turn `turn` was stopped: one marker, whether the turn is seen
+/// ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
     crate::chat::stopped_notice(stopped_id(turn))
 }
 
-fn stopped_id(turn: &str) -> String {
+impl Codex {
+    /// Who stopped the turns of the thread, as cagents kept it.
+    fn stop_causes(&mut self) -> &super::stop_causes::Causes {
+        let thread = self.thread.as_deref().unwrap_or_default();
+        if self
+            .stop_causes
+            .as_ref()
+            .is_none_or(|(read, _)| read != thread)
+        {
+            let causes =
+                super::stop_causes::load_codex(self.terminals.saved_root.as_deref(), Some(thread));
+            self.stop_causes = Some((thread.to_owned(), causes));
+        }
+        &self.stop_causes.get_or_insert_default().1
+    }
+
+    /// See [`super::Adapter::remember_stop`].
+    fn keep_stop_cause(&mut self, marker: &str, by: &crate::chat::StopCause) {
+        let Some(thread) = self.thread.clone() else {
+            return;
+        };
+        if let Some(root) = self.terminals.saved_root.as_deref()
+            && let Err(error) =
+                super::stop_causes::save_codex(root, &thread, marker, by, &self.expected_home)
+        {
+            tracing::warn!(%error, "Cannot keep who stopped a Codex turn");
+        }
+        if let Some((read, causes)) = &mut self.stop_causes
+            && *read == thread
+        {
+            causes.insert(marker.to_owned(), by.clone());
+        }
+    }
+}
+
+/// The ID of the marker [`stopped_marker`] leaves for turn `turn`.
+pub(super) fn stopped_id(turn: &str) -> String {
     format!("codex-stopped:{turn}")
 }
 

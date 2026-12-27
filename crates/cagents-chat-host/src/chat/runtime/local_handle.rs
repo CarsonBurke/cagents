@@ -342,6 +342,7 @@ impl LocalHandle {
         let provider_parked = Arc::new(AtomicBool::new(false));
         let provider_stopped = Arc::new(AtomicBool::new(false));
         let detached_work = Arc::new(DetachedDecision::default());
+        let close_cause = Arc::new(Mutex::new(None));
         let codex_parked_launch = captured_scope
             .as_ref()
             .ok()
@@ -411,6 +412,7 @@ impl LocalHandle {
             provider_parked: provider_parked.clone(),
             provider_stopped: provider_stopped.clone(),
             detached_work: detached_work.clone(),
+            close_cause: close_cause.clone(),
             #[cfg(target_os = "macos")]
             completed_descendants: completed_descendants.clone(),
             #[cfg(target_os = "macos")]
@@ -480,6 +482,9 @@ impl LocalHandle {
                     stop,
                     release_native: release_native.clone(),
                     detached_work: detached_work.clone(),
+                    close_cause,
+                    pending_stop: None,
+                    stop_causes: Default::default(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
                     provider_parked,
                     incoming,
@@ -1612,16 +1617,25 @@ impl LocalHandle {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         by_owner: bool,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
         self.ownership_command(ActorCommand::Interrupt {
             run,
             including_subagents,
             by_owner,
+            by,
         })
     }
 
-    pub(super) fn interrupt_turn(&self, generation: u64) -> Result<(), Rejection> {
-        self.ownership_command(ActorCommand::InterruptTurn { generation })
+    pub(super) fn interrupt_turn(
+        &self,
+        generation: u64,
+        by: crate::chat::StopCause,
+    ) -> Result<(), Rejection> {
+        self.ownership_command(ActorCommand::InterruptTurn {
+            generation,
+            by: Some(by),
+        })
     }
 
     pub(super) fn stop_task(&self, item: String) -> Result<(), Rejection> {
@@ -2932,6 +2946,11 @@ impl LocalHandle {
     /// provider had already detached from itself. See [`DetachedWork`].
     pub(crate) fn decide_detached_work(&self, detached: DetachedWork) {
         self.0.detached_work.decide(detached);
+    }
+
+    /// See [`super::Handle::decide_close_cause`].
+    pub(crate) fn decide_close_cause(&self, by: crate::chat::StopCause) {
+        *self.0.close_cause.lock().unwrap_or_else(|p| p.into_inner()) = Some(by);
     }
 
     /// Whether teardown found the provider killed by something outside

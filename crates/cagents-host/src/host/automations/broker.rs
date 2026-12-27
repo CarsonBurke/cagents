@@ -1717,8 +1717,14 @@ impl Handle {
             if taken_over {
                 Ok(agent_execution::Reconciliation::UserOwned)
             } else {
-                agent_execution::close_owned(host, &agent.origin, agent.id, None)
-                    .map(|_| agent_execution::Reconciliation::Closed)
+                agent_execution::close_owned(
+                    host,
+                    &agent.origin,
+                    agent.id,
+                    None,
+                    crate::chat::StopCause::Cagents,
+                )
+                .map(|_| agent_execution::Reconciliation::Closed)
             }
         } else {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)
