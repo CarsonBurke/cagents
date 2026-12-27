@@ -530,6 +530,7 @@ test("the memory chart shows the recorded runs, and its page's claim about them 
     assert.deepEqual(shown.map(([, , value]) => Number(value.replace(",", ""))), medians);
     assert.deepEqual(shown.map(([, share]) => share), medians.map((value) => (value / Math.max(...medians)).toFixed(3)));
   }
+  assert.match(page, /Graphics memory is extra: 160&nbsp;MiB for cagents, 103–177 for the others\./);
   assert.match(performance.replace(/\s+/g, " "), /three to five times the memory/);
   const [ours, ...others] = medians;
   assert.deepEqual([Math.round(Math.min(...others) / ours), Math.round(Math.max(...others) / ours)], [3, 5]);
