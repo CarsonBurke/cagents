@@ -198,6 +198,32 @@ fn empty_maintenance_lock_with_large_backlog_packs_without_pruning_first() {
     );
 }
 
+/// Git prunes at once where there are many packs, though hardly any object is
+/// loose.
+#[test]
+fn a_dead_maintenance_lock_waits_for_a_pack_where_there_are_many_packs() {
+    let fixture = Fixture::new();
+    git(&fixture.root, &["repack", "-q", "-a", "-d"]);
+    let maintenance = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let mut computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    computer.pack_threshold = 1;
+    let step = clear_step(&computer, &fixture.root);
+    assert_eq!(step.outcome, NOTHING);
+    assert!(step.maintenance.is_some());
+    assert!(maintenance.exists());
+
+    // Git counts no pack that is marked to be kept.
+    for entry in fs::read_dir(fixture.common.join("objects/pack")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension() == Some(OsStr::new("pack")) {
+            fs::write(path.with_extension("keep"), "").unwrap();
+        }
+    }
+    let step = clear_step(&computer, &fixture.root);
+    assert_eq!(step.outcome, Outcome::Removed(vec![maintenance]));
+    assert!(step.maintenance.is_none());
+}
+
 #[test]
 fn maintenance_lock_stays_while_packing_and_if_pack_fails_or_lock_changes() {
     let fixture = Fixture::new();

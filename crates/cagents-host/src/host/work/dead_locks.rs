@@ -54,6 +54,11 @@ const MAINTENANCE_LOCK: &str = "objects/maintenance.lock";
 /// automatic maintenance from triggering a pruning pass right after unlock.
 const LARGE_LOOSE_OBJECT_BACKLOG: usize = 2_000;
 
+/// Packs at or above which the same is done. Every larger fetch adds one while
+/// maintenance is off, and Git prunes as soon as there are more than 50
+/// (`gc.autoPackLimit`), however few loose objects there are.
+const MANY_PACKS: usize = 40;
+
 /// Locks on files that every worktree of a repository shares.
 const SHARED: &[&str] = &[
     "config.lock",
@@ -81,6 +86,7 @@ struct Computer<'a> {
     processes: &'a Path,
     local_disk: fn(&fs::File) -> io::Result<bool>,
     backlog_threshold: usize,
+    pack_threshold: usize,
     #[cfg(test)]
     before_verify: Option<&'a dyn Fn(&Path)>,
 }
@@ -92,6 +98,7 @@ impl<'a> Computer<'a> {
             processes,
             local_disk: on_local_disk,
             backlog_threshold: LARGE_LOOSE_OBJECT_BACKLOG,
+            pack_threshold: MANY_PACKS,
             #[cfg(test)]
             before_verify: None,
         }
@@ -351,7 +358,8 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
     let mut pending_maintenance = None;
     for candidate in dead {
         if candidate.maintenance
-            && has_large_loose_object_backlog(&common, computer.backlog_threshold)
+            && (has_large_loose_object_backlog(&common, computer.backlog_threshold)
+                || has_many_packs(&common, computer.pack_threshold))
         {
             match verify_candidate(computer, &candidate) {
                 Ok(_) => {
@@ -535,6 +543,22 @@ fn has_large_loose_object_backlog(common: &Path, threshold: usize) -> bool {
     false
 }
 
+/// Whether `common` holds at least `threshold` packs that Git counts, which
+/// leaves out those marked to be kept.
+fn has_many_packs(common: &Path, threshold: usize) -> bool {
+    let Ok(entries) = fs::read_dir(common.join("objects/pack")) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension() == Some(OsStr::new("pack")))
+        .filter(|path| !path.with_extension("keep").exists())
+        .take(threshold)
+        .count()
+        >= threshold
+}
+
 impl Computer<'_> {
     /// Whether nothing running can have made this lock. Its change time says
     /// so too, which no program can set.
@@ -543,20 +567,15 @@ impl Computer<'_> {
             return false;
         };
         let before = |seconds: i64, nanos: i64| {
-            if seconds <= 0 {
-                return false;
-            }
             let Ok(seconds) = u64::try_from(seconds) else {
                 return false;
             };
             let Ok(nanos) = u32::try_from(nanos) else {
                 return false;
             };
-            if nanos >= 1_000_000_000 {
-                return false;
-            }
-            SystemTime::UNIX_EPOCH
-                .checked_add(Duration::new(seconds, nanos))
+            Duration::from_secs(seconds)
+                .checked_add(Duration::from_nanos(nanos.into()))
+                .and_then(|since| SystemTime::UNIX_EPOCH.checked_add(since))
                 .is_some_and(|at| at < limit)
         };
         metadata.is_file()
@@ -691,15 +710,18 @@ fn holder(processes: &Path, common: &Path, locks: &[Candidate]) -> io::Result<Op
                 Err(_) => return Ok(Some(pid)),
             };
             let path = descriptor.path();
-            let same_inode = fs::metadata(&path).ok().is_some_and(|metadata| {
-                let id = (metadata.dev(), metadata.ino());
-                locks.iter().any(|lock| lock.identity == id)
+            let Ok(target) = fs::read_link(&path) else {
+                continue;
+            };
+            // Only a file of a lock's name is looked at itself: asking about
+            // one on a disk that doesn't answer never returns.
+            let holds = locks.iter().any(|lock| {
+                lock.path == target
+                    || lock.path.file_name() == target.file_name()
+                        && fs::metadata(&path)
+                            .is_ok_and(|metadata| lock.identity == (metadata.dev(), metadata.ino()))
             });
-            if same_inode
-                || fs::read_link(&path)
-                    .ok()
-                    .is_some_and(|target| locks.iter().any(|lock| lock.path == target))
-            {
+            if holds {
                 return Ok(Some(pid));
             }
         }
