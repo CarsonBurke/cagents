@@ -3390,19 +3390,23 @@ impl Actor {
                         self.dirty = true;
                     }
                 }
-                if let Some(evidence) = evidence {
+                if let Some(mut evidence) = evidence {
+                    let content = outcome.map(|outcome| {
+                        if outcome.out_of_usage {
+                            evidence.mark_out_of_usage();
+                        }
+                        outcome.content
+                    });
                     (self.notify)(Update::AttentionContext { evidence, content });
                 }
                 return;
             }
-            if let Some(mut evidence) = self.attention.apply(&event) {
-                let content = outcome.map(|outcome| {
-                    if outcome.out_of_usage {
-                        evidence.mark_out_of_usage();
-                    }
-                    outcome.content
+            if let Some(evidence) = self.attention.apply(&event) {
+                // Only a finished turn has an outcome to tell about.
+                (self.notify)(Update::AttentionContext {
+                    evidence,
+                    content: None,
                 });
-                (self.notify)(Update::AttentionContext { evidence, content });
             }
         }
         if reset {

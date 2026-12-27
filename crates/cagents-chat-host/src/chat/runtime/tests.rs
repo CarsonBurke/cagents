@@ -6347,6 +6347,80 @@ fn notification_names_a_turn_another_agent_or_cagents_began_as_the_transcript_do
 }
 
 #[test]
+fn a_turn_a_usage_limit_ended_is_told_as_out_of_usage() {
+    struct Fails(Vec<&'static str>);
+    impl Adapter for Fails {
+        fn provider(&self) -> Option<crate::agent::Provider> {
+            Some(crate::agent::Provider::Claude)
+        }
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Default::default()
+            })
+        }
+        fn command(&mut self, _: Command) -> Result<Step, String> {
+            let code = self.0.remove(0);
+            Ok(Step {
+                events: vec![
+                    Event::TurnStarted,
+                    Event::Error {
+                        message: crate::chat::failure::claude_error_report(code, "Slow down"),
+                        fatal: false,
+                    },
+                    Event::TurnFinished {
+                        key: Some(code.into()),
+                        outcome: crate::notifications::Kind::Failed,
+                    },
+                ],
+                ..Default::default()
+            })
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let spec = ProcessSpec {
+        stdout_noise: None,
+        followed: false,
+        execution: None,
+        messages: None,
+        unset_environment: Default::default(),
+        transport: TransportSpec::JsonLines,
+        program: "/bin/cat".into(),
+        arguments: vec![],
+        working_directory: directory.path().into(),
+        environment: BTreeMap::new(),
+    };
+    let mut adapter: Box<dyn Adapter> = Box::new(Fails(vec!["rate_limit", "server_error"]));
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let (updates, receiver) = crossbeam_channel::unbounded();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, move |update| {
+        let _ = updates.send(update);
+    })
+    .unwrap();
+    until(&handle, |snapshot| snapshot.ready);
+    for out_of_usage in [true, false] {
+        handle.command(Command::Refresh).unwrap();
+        let told = receiver
+            .try_iter()
+            .filter_map(|update| match update {
+                Update::AttentionContext {
+                    evidence,
+                    content: Some(content),
+                } => Some((evidence.out_of_usage(), content.preview)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(told, [(out_of_usage, "Slow down".to_owned())]);
+    }
+    handle.close().unwrap();
+}
+
+#[test]
 fn notification_preview_uses_live_store_events_without_paging_or_tool_output() {
     struct NotificationFixture(usize);
     impl Adapter for NotificationFixture {
