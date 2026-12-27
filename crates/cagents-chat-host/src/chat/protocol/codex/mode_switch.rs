@@ -162,6 +162,11 @@ impl Switch {
         &self.mode
     }
 
+    /// Takes `mode` in place of one that Codex wasn't asked for yet.
+    pub(super) fn goes_to(&mut self, mode: String) {
+        self.mode = mode;
+    }
+
     pub(super) fn a_turn_begins(&mut self) {
         self.turn_began = true;
         if self.went_ahead() && self.begun_without == Begun::No {

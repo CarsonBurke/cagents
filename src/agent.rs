@@ -711,6 +711,9 @@ impl Provider {
         if self == Self::Antigravity {
             modes.push(crate::chat::ANTIGRAVITY_BYPASS);
         }
+        // Newer versions of Codex refuse it, so nobody is to pick it. One that
+        // was saved is still taken, and its chat goes on with another there.
+        modes.retain(|mode| (self, *mode) != (Self::Codex, "on-failure"));
         let mut choices = list(&modes);
         if let sandboxes @ [_, ..] = self.permission_sandboxes() {
             let sandboxes: Vec<_> = sandboxes

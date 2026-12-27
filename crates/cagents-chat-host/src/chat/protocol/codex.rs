@@ -38,6 +38,7 @@ mod images;
 mod left_to_do;
 mod mode_in_force;
 mod mode_switch;
+mod on_failure;
 mod outage;
 mod paused_goal;
 mod recorded_agents;

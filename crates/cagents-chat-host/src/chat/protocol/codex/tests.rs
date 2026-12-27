@@ -4240,6 +4240,31 @@ fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
     }
 }
 
+/// Codex before 0.149 gives a fork the account's reviewer, which can be Codex
+/// itself.
+#[test]
+fn a_fork_keeps_who_answers_an_approval() {
+    let mut adapter = adapter();
+    let mut reviewer_of_fork = |reviewer: Value| {
+        adapter.confirmed_policy.attached(&json!({
+            "approvalPolicy": "on-request",
+            "sandbox": {"type":"workspaceWrite"},
+            "approvalsReviewer": reviewer,
+        }));
+        let fork = adapter.command(Command::Branch { id: None }).unwrap();
+        adapter
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::Fork));
+        assert_eq!(fork.writes[0]["method"], "thread/fork");
+        fork.writes[0]["params"].get("approvalsReviewer").cloned()
+    };
+    for reviewer in ["user", "auto_review"] {
+        assert_eq!(reviewer_of_fork(json!(reviewer)), Some(json!(reviewer)));
+    }
+    // One too old to say so isn't told either.
+    assert_eq!(reviewer_of_fork(Value::Null), None);
+}
+
 #[test]
 fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     let mut adapter = adapter();

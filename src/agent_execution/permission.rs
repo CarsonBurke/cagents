@@ -257,6 +257,29 @@ impl Mode {
         }
     }
 
+    /// This mode, which Codex confirmed for a conversation launched with
+    /// `options`: `on-failure` in the place of `on-request` where they name
+    /// that. Newer versions of Codex have no `on-failure`, so the conversation
+    /// asks with `on-request` and names the person as who answers, which this
+    /// mode can't say. A child given `on-request` alone could be answered by
+    /// Codex's own reviewer, and one given `on-failure` never is.
+    #[cfg(feature = "host")]
+    fn as_launched(self, options: Option<Options<'_>>) -> Self {
+        let on_failure = || {
+            options
+                .into_iter()
+                .flatten()
+                .rfind(|(flag, _)| matches!(*flag, "-a" | "--ask-for-approval"))
+                .is_some_and(|(_, value)| *value == Some(Approval::OnFailure.name()))
+        };
+        match self {
+            Self::Codex(Approval::OnRequest, sandbox) if on_failure() => {
+                Self::Codex(Approval::OnFailure, sandbox)
+            }
+            mode => mode,
+        }
+    }
+
     /// Whether an agent in this mode asks a person before going beyond it,
     /// rather than never asking or never needing to.
     fn asks(self) -> bool {
@@ -682,6 +705,10 @@ impl Ceiling {
     /// policy, so a child started strictly keeps its launch's ceiling until
     /// its thread confirms one. A mode cagents can't rank never borrows a
     /// looser launched or earlier mode: it may be stricter than either.
+    ///
+    /// One launched with Codex's `on-failure` keeps that where a Codex without
+    /// it confirms `on-request`, so that a child gets it too
+    /// ([`Mode::as_launched`]).
     #[cfg(feature = "host")]
     pub fn conversation(
         provider: Provider,
@@ -695,8 +722,11 @@ impl Ceiling {
             provider_sandbox: muse_sandboxed.is_some(),
             ..Self::confirmed(provider, confirmed)
         };
-        let mut ceiling = if confirmed.mode.is_some() {
-            confirmed
+        let mut ceiling = if let Some(mode) = confirmed.mode {
+            Self {
+                mode: Some(mode.as_launched(options.as_deref())),
+                ..confirmed
+            }
         } else {
             let launched = Self {
                 provider: Some(provider),

@@ -1817,6 +1817,16 @@ mod tests {
             request(Provider::Antigravity, "never").validate(),
             Err("Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, plan or bypassPermissions".into())
         );
+        // Codex's `on-failure` is still taken where it was saved, but no longer
+        // named, as newer versions of Codex refuse it (#10147).
+        assert_eq!(
+            request(Provider::Codex, "on-failure/read-only").validate(),
+            Ok(())
+        );
+        assert_eq!(
+            request(Provider::Codex, "plan").validate(),
+            Err("Codex has no permission mode \"plan\"; choose untrusted, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access".into())
+        );
         // Muse's "Deny unmatched actions" has no terminal option, but is a
         // mode of its native conversation.
         assert_eq!(request(Provider::Muse, "dontAsk").validate(), Ok(()));
