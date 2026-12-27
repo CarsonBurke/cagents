@@ -6153,7 +6153,7 @@ fn close_project_panes_closes_onstrip_and_offstrip_panes_without_removing_projec
         .push(make_repo_card(offstrip, second.path.clone()));
     let index = app.workspace.order().count();
     let _ = app.workspace.add_card(
-        WorkspaceCard::new(mounted, "Editor".into(), CardWidth::Fraction(0.5)).unwrap(),
+        WorkspaceCard::new(mounted, "Editor", CardWidth::Fraction(0.5)).unwrap(),
         index,
         false,
     );
@@ -6255,7 +6255,7 @@ fn close_project_panes_prompts_for_dirty_editors_and_leaves_panes_open_on_cancel
     );
     let index = app.workspace.order().count();
     let _ = app.workspace.add_card(
-        WorkspaceCard::new(dirty_card, "notes.txt".into(), CardWidth::Fraction(0.5)).unwrap(),
+        WorkspaceCard::new(dirty_card, "notes.txt", CardWidth::Fraction(0.5)).unwrap(),
         index,
         false,
     );

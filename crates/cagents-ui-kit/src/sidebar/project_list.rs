@@ -2224,7 +2224,7 @@ fn unreachable_project<'a>(
             reloading: project.reloading,
             retry: project_heading_action(project, nav.listed_under(project)),
             show_close_panes,
-            close_panes: show_close_panes.then(|| SidebarAction::CloseProjectPanes {
+            close_panes: show_close_panes.then_some(SidebarAction::CloseProjectPanes {
                 project_id: project.id,
             }),
             close_panes_id: Some(chrome.close_panes_id.clone()),
@@ -3062,7 +3062,7 @@ pub(super) fn project_view<'a>(
         // this is the state of the project itself.
         let show_close_panes = nav.project_has_open_panes(entity);
         let close_panes = show_close_panes
-            .then(|| SidebarAction::CloseProjectPanes {
+            .then_some(SidebarAction::CloseProjectPanes {
                 project_id: entity.id,
             })
             .and_then(|action| gated(action, modal_open));
@@ -3195,7 +3195,7 @@ fn project_menu(
     if entity.read_failure().is_some() {
         let close_panes = nav
             .project_has_open_panes(entity)
-            .then(|| SidebarAction::CloseProjectPanes {
+            .then_some(SidebarAction::CloseProjectPanes {
                 project_id: entity.id,
             })
             .and_then(|action| gated(action, modal_open));
