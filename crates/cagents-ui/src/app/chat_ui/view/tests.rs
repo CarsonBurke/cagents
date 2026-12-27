@@ -10132,7 +10132,7 @@ fn inspector_open_header_keeps_its_toggle_over_the_folders_actions() {
     );
     let panel = bounds.panel.expect("mounted inspector");
     let toggle = bounds.toggle.expect("header toggle");
-    let (beside, beneath): (Vec<_>, Vec<_>) = bounds
+    let (beside, beneath): (Vec<&iced::Rectangle>, Vec<&iced::Rectangle>) = bounds
         .controls
         .iter()
         .filter(|control| control.x >= panel.x && control.y + control.height > toggle.y)
