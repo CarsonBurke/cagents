@@ -3199,11 +3199,12 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. Click its row there to
-bring the tab back; when you closed several tabs of one channel, each click
-brings back one, first a chat that waits for you. From wherever you are,
-**Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
-notification or search. A chat that is done and that you have seen closes with
+the sidebar and carries on, and nothing of it is deleted. The tab stays closed
+until the chat asks you something or has something you haven't seen; then
+clicking its channel brings it back, as it does when the channel has no other
+tab. **Reopen closed tabs**, in the channel's right-click menu, brings back all
+of them. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
+going to the chat from a notification or search. A chat that is done and that you have seen closes with
 its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
 you didn't send, a notice says the message is kept, and **Reopen** on it brings
 the chat back. Later, find it in **Resume chat**. Opened from a project, it

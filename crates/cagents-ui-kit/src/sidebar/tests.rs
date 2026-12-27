@@ -3385,7 +3385,7 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
             true,
             Some(1),
             "",
-            false,
+            ChannelOffers::default(),
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -3431,7 +3431,7 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             compact,
             Some(1),
             "",
-            false,
+            ChannelOffers::default(),
         );
         let mut tree = Tree::new(&element);
         let width = if compact { rail::CELL_WIDTH } else { 240.0 };
@@ -3665,7 +3665,7 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         false,
         Some(1),
         "",
-        false,
+        ChannelOffers::default(),
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
@@ -4040,11 +4040,12 @@ fn a_channels_tooltip_and_name_say_what_it_left_unfinished() {
     );
 }
 
-/// Only a row that speaks for unfinished work offers to settle it, and only
-/// a worktree's with news to read it.
+/// Only a row that speaks for unfinished work offers to settle it, only a
+/// worktree's with news to read it, and only a channel's with closed tabs to
+/// reopen them.
 #[test]
 fn a_row_offers_to_settle_and_read_what_it_shows() {
-    use super::project_list::{MARK_DONE_LABEL, MARK_READ_LABEL};
+    use super::project_list::{MARK_DONE_LABEL, MARK_READ_LABEL, REOPEN_TABS_LABEL};
     let row = |unfinished: bool| {
         let channel = channel_with("Release prep", &[], 1);
         let channel = if unfinished {
@@ -4061,7 +4062,7 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             false,
             Some(1),
             "",
-            false,
+            ChannelOffers::default(),
         );
         (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
     };
@@ -4070,6 +4071,31 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
     assert_eq!(
         sent.expect("the menu offers it").last(),
         Some(&SidebarAction::MarkDone(SelectionRow::Channel(channel)))
+    );
+
+    let reopen = |closed_tabs| {
+        let channel = channel_with("Release prep", &[], 1);
+        let element = channel_view(
+            &project(),
+            &channel,
+            Listing::Live,
+            channel.attention,
+            false,
+            false,
+            Some(1),
+            "",
+            ChannelOffers {
+                closed_tabs,
+                ..Default::default()
+            },
+        );
+        (channel.id, chosen_in_menu(element, REOPEN_TABS_LABEL))
+    };
+    assert_eq!(reopen(false).1, None);
+    let (channel, sent) = reopen(true);
+    assert_eq!(
+        sent.expect("the menu offers it").last(),
+        Some(&SidebarAction::ReopenTabs(channel))
     );
 
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
@@ -4210,7 +4236,7 @@ fn a_channels_tooltip_and_name_list_every_member() {
             false,
             Some(1),
             "",
-            false,
+            ChannelOffers::default(),
         ),
     );
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
@@ -4398,7 +4424,7 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             false,
             Some(1),
             "",
-            false,
+            ChannelOffers::default(),
         ),
         Size::new(width, WORKTREE_ROW_HEIGHT),
         hover,
@@ -5954,7 +5980,7 @@ fn idle_rows_keep_full_strength_names() {
             false,
             None,
             "",
-            false,
+            ChannelOffers::default(),
         )
     };
     // How much ink the name lays down: its pixels' departure from the
@@ -6142,7 +6168,7 @@ fn row_indicators_end_the_label_without_moving_it() {
             false,
             Some(1),
             "",
-            false,
+            ChannelOffers::default(),
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -14328,7 +14354,10 @@ fn a_rows_description_repeats_nothing_its_name_says() {
         false,
         None,
         "",
-        true,
+        ChannelOffers {
+            new_slot: true,
+            ..Default::default()
+        },
     );
     assert_eq!(of(row, "Open channel "), [""]);
 

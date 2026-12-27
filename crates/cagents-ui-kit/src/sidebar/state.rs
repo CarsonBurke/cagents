@@ -1340,6 +1340,20 @@ impl SidebarState {
         }
     }
 
+    /// Notes the channels some of whose chats go on without a tab, whose
+    /// menus offer to reopen them. Cheap and idempotent, as
+    /// [`Self::follow_card`] is.
+    pub fn show_closed_tabs(&mut self, channels: BTreeSet<ChannelId>) {
+        if self.nav.closed_tabs != channels {
+            self.nav.closed_tabs = channels;
+        }
+    }
+
+    /// Whether the menu of `channel`'s row offers to reopen closed tabs.
+    pub fn offers_closed_tabs(&self, channel: ChannelId) -> bool {
+        self.nav.channel_offers(channel).closed_tabs
+    }
+
     /// Whether `row` can be opened in a new slot now: a channel or pane,
     /// each of which names the pane the slot would show, while the
     /// workspace shows.
@@ -3030,6 +3044,7 @@ impl SidebarState {
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::ReopenTabs(_)
             | SidebarAction::MarkWorktreeRead(..)
             | SidebarAction::MarkAllRead
             | SidebarAction::MarkDone(_)

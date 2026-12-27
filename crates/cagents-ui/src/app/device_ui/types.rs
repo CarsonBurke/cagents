@@ -80,6 +80,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NewChannel { .. }
         | SidebarAction::RenameChannel(_)
         | SidebarAction::MarkChannelRead(_)
+        | SidebarAction::ReopenTabs(_)
         | SidebarAction::MarkWorktreeRead(..)
         | SidebarAction::MarkAllRead
         | SidebarAction::MarkDone(_)

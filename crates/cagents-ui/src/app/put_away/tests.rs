@@ -59,6 +59,14 @@ fn press_row(app: &mut Cagents, id: ChannelId) {
     })));
 }
 
+/// Has the chat `card` ask the person something.
+fn ask(app: &mut Cagents, card: CardId) {
+    app.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(crate::agent::Provider::Claude, ActivityState::Question),
+    );
+}
+
 fn press(app: &mut Cagents, command: Command) {
     drop(app.update(Message::RunCommand(command)));
 }
@@ -372,11 +380,20 @@ fn back_in_turn(app: &mut Cagents, channel: ChannelId, presses: usize) -> Vec<Ca
         .collect()
 }
 
+/// Presses the row of `channel`, which brings no tab back.
+fn press_changes_nothing(app: &mut Cagents, channel: ChannelId) {
+    let before: Vec<_> = app.workspace.shown().collect();
+    press_row(app, channel);
+    assert_eq!(app.durable.active_channel, Some(channel));
+    assert_eq!(app.workspace.shown().collect::<Vec<_>>(), before);
+}
+
 /// A channel is one row, however many of its chats lost their tab. With other
-/// tabs there, each press brings back one: a chat that waits for the person,
-/// then one with news, then the one closed last.
+/// tabs there, each press brings back one that calls for the person: first
+/// one that waits for them, then one with news. Those only at work stay
+/// closed, until the row's menu brings them all back.
 #[test]
-fn each_press_on_the_row_brings_back_one_more_chat() {
+fn a_press_on_the_row_brings_back_only_chats_that_call_for_the_person() {
     let mut app = context_inspector_test_app(false);
     let [first, last] = ["first", "last"].map(|name| working_chat(&mut app, name));
     let failed = live_chat(&mut app, Some("failed"));
@@ -392,22 +409,65 @@ fn each_press_on_the_row_brings_back_one_more_chat() {
         assert!(is_open(&app, card) && !has_tab(&app, card));
     }
     assert_eq!(app.durable.active_channel, Some(tokens));
-    app.sidebar_state.set_card_activity(
-        asking,
-        crate::agent::Activity::new(crate::agent::Provider::Claude, ActivityState::Question),
-    );
-    assert_eq!(
-        back_in_turn(&mut app, tokens, 4),
-        [asking, failed, last, first]
-    );
+    ask(&mut app, asking);
+    assert_eq!(back_in_turn(&mut app, tokens, 2), [asking, failed]);
+    press_changes_nothing(&mut app, tokens);
+    assert!(app.is_put_away(first) && app.is_put_away(last));
+
+    assert!(app.sidebar_state.offers_closed_tabs(tokens));
+    drop(app.update(Message::Sidebar(SidebarAction::ReopenTabs(tokens))));
+    assert!(has_tab(&app, first) && has_tab(&app, last));
+    assert_eq!(app.workspace.focused(), Some(last), "it closed last");
     assert!(app.put_away.cards.is_empty());
-    // With every tab back, the row only stays where the person is.
-    press_row(&mut app, tokens);
-    assert_eq!(app.workspace.focused(), Some(first));
+    assert!(!app.sidebar_state.offers_closed_tabs(tokens));
 }
 
-/// The row is the way back from another channel too. Alt+Tab, which returns to
-/// the pane last in front, leaves closed tabs closed.
+/// A chat waiting for usage goes on by itself, asking nothing, so its tab
+/// stays closed as the person comes and goes.
+#[test]
+fn a_chat_waiting_for_usage_stays_closed() {
+    use crate::app::chat_ui::limit_wait::SaidOut;
+    let mut app = context_inspector_test_app(false);
+    let limited = live_chat(&mut app, Some("limited"));
+    let kept = live_chat(&mut app, Some("kept"));
+    let beside = live_chat(&mut app, Some("beside"));
+    let [tokens, orders] = in_channels(&mut app, &[limited, kept], &[beside]);
+    chat_runtime_mut(&mut app, limited).wait_for_usage_for_test(SaidOut::Own);
+    drop(app.focus_workspace_card(limited));
+    drop(app.update(Message::CloseCard(limited)));
+    assert!(app.is_put_away(limited));
+
+    press_changes_nothing(&mut app, tokens);
+    press_row(&mut app, orders);
+    press_row(&mut app, tokens);
+    assert!(!has_tab(&app, limited));
+    assert_eq!(app.workspace.focused(), Some(kept));
+}
+
+/// The menu of a channel elsewhere goes there with every tab back.
+#[test]
+fn reopening_closed_tabs_goes_to_their_channel() {
+    let mut app = context_inspector_test_app(false);
+    let [first, last] = ["first", "last"].map(|name| working_chat(&mut app, name));
+    let kept = live_chat(&mut app, Some("kept"));
+    let beside = live_chat(&mut app, Some("beside"));
+    let [tokens, orders] = in_channels(&mut app, &[first, last, kept], &[beside]);
+    for card in [first, last] {
+        drop(app.focus_workspace_card(card));
+        drop(app.update(Message::CloseCard(card)));
+    }
+    press_row(&mut app, orders);
+    assert!(app.sidebar_state.offers_closed_tabs(tokens));
+    assert!(!app.sidebar_state.offers_closed_tabs(orders));
+
+    drop(app.update(Message::Sidebar(SidebarAction::ReopenTabs(tokens))));
+    assert_eq!(app.durable.active_channel, Some(tokens));
+    assert!(has_tab(&app, first) && has_tab(&app, last) && has_tab(&app, kept));
+    assert_eq!(app.workspace.focused(), Some(last));
+}
+
+/// The row leads to a chat that asks from another channel too. Alt+Tab, which
+/// returns to the pane last in front, leaves closed tabs closed.
 #[test]
 fn the_row_brings_a_chat_back_from_another_channel_and_alt_tab_does_not() {
     let mut app = context_inspector_test_app(false);
@@ -419,6 +479,7 @@ fn the_row_brings_a_chat_back_from_another_channel_and_alt_tab_does_not() {
     drop(app.update(Message::CloseCard(working)));
     press_row(&mut app, orders);
     assert_eq!(app.durable.active_channel, Some(orders));
+    ask(&mut app, working);
 
     app.cycle_right();
     drop(app.commit_workspace_preview());
@@ -453,6 +514,7 @@ fn the_row_brings_a_chat_back_past_a_shell_in_front() {
     drop(app.update(Message::CloseCard(working)));
     drop(app.choose_workspace_card(shell));
     assert_eq!(app.workspace.focused(), Some(shell));
+    ask(&mut app, working);
     assert_eq!(back_in_turn(&mut app, tokens, 1), [working]);
 }
 
@@ -466,6 +528,7 @@ fn a_chat_with_unsent_text_comes_back_with_it() {
     write(&mut app, working, "and then the tests");
     drop(app.update(Message::CloseCard(working)));
     assert!(!has_tab(&app, working));
+    ask(&mut app, working);
     assert_eq!(back_in_turn(&mut app, tokens, 1), [working]);
     let runtime = chat_runtime_mut(&mut app, working);
     assert_eq!(runtime.unsent_text().trim_end(), "and then the tests");
@@ -481,6 +544,8 @@ fn a_chat_in_no_channel_comes_back_from_the_sidebar() {
     assert_eq!(app.durable.active_channel, None);
     drop(app.update(Message::CloseCard(working)));
     assert!(is_open(&app, working) && !has_tab(&app, working));
+    assert_eq!(app.put_away_behind_row(), None, "it only works");
+    ask(&mut app, working);
     assert_eq!(app.put_away_behind_row(), Some(working));
     drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: working })));
     assert!(has_tab(&app, working));
@@ -549,6 +614,7 @@ fn a_window_remembers_which_chats_have_no_tab() {
 
     app.put_away = State::default();
     app.put_away.restore(view.put_away);
+    ask(&mut app, second);
     assert_eq!(back_in_turn(&mut app, tokens, 1), [second]);
     press(&mut app, Command::ReopenPane);
     assert!(has_tab(&app, working));

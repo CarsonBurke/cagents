@@ -33,6 +33,8 @@ impl Cagents {
         // Rows offer opening in a new slot while the workspace shows.
         self.sidebar_state
             .show_workspace_slots(self.slots_ui.installed);
+        let closed_tabs = self.channels_with_closed_tabs();
+        self.sidebar_state.show_closed_tabs(closed_tabs);
         // Work that started under a resting pointer keeps the slot it
         // joined Working at.
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
