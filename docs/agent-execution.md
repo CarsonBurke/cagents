@@ -107,6 +107,16 @@ again when it is next due. If its run waits and hasn't started, use
 `cagents automation cancel`. A chat no agent record is of has no runs: its
 `status` is its line in `cagents ls` and what it waits on.
 
+An agent with Full approvals can answer so that an agent it didn't start may do
+more from then on: with an answer that lasts, or by approving a plan into a wider
+mode. If the owner couldn't have given that answer itself, the agent takes no more
+prompts, saved commands or answers from it. The refusal says so: the owner starts
+another agent, or asks you to choose this one's permission mode in its pane, after
+which it takes the owner's prompts again. Prompts it had waiting still run, and yours and those of an owner
+with Full approvals always do. The owner's approvals are read each time it asks. It
+can still interrupt and close the agent, and send it a message with `cagents send`,
+as it can any session.
+
 An agent that asked to save a command or to schedule an automation waits for
 your approval until you decide, even once its turn is over: it is listed as
 `waiting`. `agent requests` names what it asked, as `saved_request` with

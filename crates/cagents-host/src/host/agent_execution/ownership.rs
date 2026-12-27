@@ -3,7 +3,7 @@
 //! whose approvals are limited relies on a person to give that answer.
 use super::*;
 use crate::chat::failure::delivery;
-use crate::host::{chat::Availability, state::DeliberateClose};
+use crate::host::{chat::Availability, model::Widening, state::DeliberateClose};
 use crate::terminal_ipc::{ProtocolError, ProtocolErrorCode};
 use crate::upgrade::handoff::CloseReason;
 
@@ -23,6 +23,131 @@ pub(in crate::host) enum Reconciliation {
     /// The provider exited in the middle of this run and of the one before it,
     /// in a chat that the next run would go on in. The chat is left as it is.
     ExitedAgain,
+}
+
+/// Why an agent that another agent gave more than its owner could have takes
+/// nothing from that owner. The owner also reads it where its own approvals
+/// can't be told, so it doesn't say which of the two are wider.
+pub(super) const WIDENED: &str = "An agent with Full approvals gave this agent approvals that yours aren't known to cover, so it takes no more prompts or answers from you. Start another with `cagents agent spawn`, or ask the person to choose this one's permission mode in its pane, after which it takes your prompts again";
+
+/// Whether another agent gave the agent `id` more than one under `ceiling`
+/// could have. The caller doesn't hold the registry's lock.
+pub(super) fn widened_past(
+    host: &SharedHost,
+    id: AgentId,
+    provider: crate::agent::Provider,
+    ceiling: &crate::agent_execution::permission::Ceiling,
+) -> Result<bool, String> {
+    let widening = registry(host)?
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_widening(id)?;
+    Ok(widening.is_some_and(|widening| !widening.within(provider, ceiling)))
+}
+
+/// Refuses a caller under `ceiling` a prompt to the agent `id` where another
+/// agent gave that one more than the caller could now. Nothing limits the
+/// person, and what the agent has waiting stays as it is. Read under the lock
+/// that accepts the prompt, so that nothing is given in between.
+pub(in crate::host) fn refuse_widened(
+    registry: &Registry,
+    ceiling: Option<&crate::agent_execution::permission::Ceiling>,
+    id: AgentId,
+) -> Result<(), String> {
+    let Some(ceiling) = ceiling else {
+        return Ok(());
+    };
+    let Some(widening) = registry.agent_widening(id)? else {
+        return Ok(());
+    };
+    if widening.within(registry.agent(id)?.spec.provider, ceiling) {
+        return Ok(());
+    }
+    Err(WIDENED.into())
+}
+
+/// What answering `request` with `choice` and `answers` lets an agent of
+/// `provider` do past that request. A refusal gives nothing, however long it
+/// lasts. An ACP agent words its own, so one of its that lasts isn't told from
+/// a yes and counts as one.
+pub(super) fn widening(
+    provider: crate::agent::Provider,
+    request: &chat::Request,
+    choice: &chat::Choice,
+    answers: &[chat::Answer],
+) -> Option<Widening> {
+    let refuses = request.declined_by(choice) == Some(true)
+        || (provider == crate::agent::Provider::Codex
+            && choice.label.starts_with(chat::DENY_AND_REMEMBER));
+    if refuses || !answer_grants(provider, request.kind) {
+        return None;
+    }
+    if request.kind == chat::RequestKind::Plan {
+        return chat::plan_approval_mode(&choice.id).map(|mode| Widening::Mode(mode.to_owned()));
+    }
+    let lasts = answer_lasts(request, choice)
+        || crate::automations::prompts::lasting_choice(request, answers).is_some();
+    lasts.then_some(Widening::Lasting)
+}
+
+/// Runs `answer`, by which an agent that doesn't own `agent` gives it `given`.
+/// That is kept first, so that no prompt of the owner's comes between, and
+/// taken back if the answer surely wasn't given. The caller holds the agent's
+/// gate, and neither the host's nor the registry's lock.
+pub(super) fn widen(
+    host: &SharedHost,
+    agent: &Agent,
+    given: Widening,
+    answer: impl FnOnce() -> Result<(), Rejection>,
+) -> Result<(), Rejection> {
+    if !matches!(agent.origin, Origin::Child { .. }) {
+        return answer();
+    }
+    let registry = registry(host).map_err(Rejection::Refused)?;
+    let keep = |widening: Option<&Widening>| {
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_agent_widening(agent.id, widening)
+    };
+    let before = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .agent_widening(agent.id)
+        .map_err(Rejection::Refused)?;
+    // Until the answer is known to have been given, the agent may have either
+    // of two modes, so only an owner that may give any goes on.
+    let meanwhile = match &before {
+        Some(before) if *before != given => Widening::Lasting,
+        _ => given.clone(),
+    };
+    keep(Some(&meanwhile)).map_err(Rejection::Refused)?;
+    let answered = answer();
+    let settled = match &answered {
+        // Another mode takes away nothing that lasts.
+        Ok(()) if before == Some(Widening::Lasting) => before,
+        Ok(()) => Some(given),
+        Err(Rejection::Refused(reason)) if reason != chat::runtime::ALREADY_TAKEN => before,
+        Err(_) => return answered,
+    };
+    if settled.as_ref() != Some(&meanwhile)
+        && let Err(error) = keep(settled.as_ref())
+    {
+        tracing::warn!(agent = %agent.id, %error, "an agent keeps more than it was given on record");
+    }
+    answered
+}
+
+/// The person chose the permission mode of the agent `id`, which settles what
+/// its owner may direct. Where that can't be kept, the owner stays refused.
+pub(super) fn person_chose_mode(registry: &SharedRegistry, id: AgentId) {
+    let cleared = registry
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .set_agent_widening(id, None);
+    if let Err(error) = cleared {
+        tracing::warn!(agent = %id, %error, "cannot give an agent back to its owner");
+    }
 }
 
 #[cfg(test)]
@@ -199,6 +324,20 @@ pub(in crate::host) fn interactive_unless<R: From<ServerResponse>>(
             super::continuation::interrupted(host, id);
             withdraw_undelivered(host, &mut dispatch, None).map_err(unavailable)?;
             return Ok(ServerResponse::Accepted.into());
+        }
+        if matches!(
+            &request,
+            ClientRequest::ChatCommand {
+                command: Command::SetPermissionMode { .. },
+                ..
+            } | ClientRequest::ChatDeliver {
+                command: Command::SetPermissionMode { .. },
+                ..
+            }
+        ) {
+            let applied = apply(request)?;
+            person_chose_mode(&registry, agent.id);
+            return Ok(applied);
         }
     }
     apply(request)

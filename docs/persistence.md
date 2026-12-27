@@ -819,6 +819,12 @@ stores, so an old copy can never feed a later upgrade or seed.
     an agent marked itself either, but one that already runs goes on.
   - `last_opened` names the build that opened the store last, so that one that
     finds another there can look again at what may have changed since.
+  - `agent_widenings` keeps what an agent was given by one that isn't its owner:
+    in `mode`, the permission mode a plan was approved into, or `NULL` for an
+    answer that lasts. No row means nothing is known of. A daemon that doesn't
+    know the table takes the owner's prompts as before and adds no row. It
+    doesn't clear one when the person chooses the agent's mode either, so after
+    the next update they choose it again.
   - `schema/published.txt` records every definition. A test refuses one that
     changed or went, since the release before needs it.
 - Raise the number only for a step that changes, drops or rewrites what earlier

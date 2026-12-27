@@ -12,7 +12,8 @@ use crate::{
 
 /// `launch` is what a new agent starts with, on the account chosen and
 /// reserved for it; `request` keeps what was asked for. `led` is what the
-/// caller settles of it by what starts it.
+/// caller settles of it by what starts it, and `ceiling` what the caller may
+/// let an agent do.
 pub(in crate::host) fn submit_command(
     host: &SharedHost,
     origin: &Origin,
@@ -20,6 +21,7 @@ pub(in crate::host) fn submit_command(
     command: &Prepared<'_>,
     launch: Option<(Spec, account_selection::ReservationGuard)>,
     led: Led,
+    ceiling: Option<&crate::agent_execution::permission::Ceiling>,
 ) -> Result<RunOutcome, RunError> {
     request
         .validate_client()
@@ -81,10 +83,14 @@ pub(in crate::host) fn submit_command(
             mailbox::hand_earlier(host, &registry, origin, agent)
                 .map_err(|error| RunError::Unavailable(error.to_string()))?;
         }
-        let result = registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .submit_command_agent(
+        let result = {
+            let mut store = registry
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(agent) = agent {
+                refuse_widened(&store, ceiling, agent).map_err(RunError::PermissionDenied)?;
+            }
+            store.submit_command_agent(
                 origin,
                 &request,
                 selected.as_ref(),
@@ -92,7 +98,8 @@ pub(in crate::host) fn submit_command(
                 led,
                 command,
                 now(),
-            );
+            )
+        };
         match result {
             Err(SubmissionError::Execution(crate::agent_execution::AcceptanceError::Invalid(
                 message,

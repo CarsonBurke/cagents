@@ -42,6 +42,12 @@ const ADDITIONS: &[&str] = &[
          build TEXT NOT NULL,
          opened_ms INTEGER NOT NULL
      ) STRICT",
+    // What an agent was given by one that isn't its owner: the mode a plan was
+    // approved into, or NULL for an answer that lasts.
+    "CREATE TABLE IF NOT EXISTS agent_widenings(
+         agent TEXT PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+         mode TEXT
+     ) STRICT",
 ];
 
 fn statements() -> impl Iterator<Item = &'static str> {

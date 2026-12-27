@@ -889,3 +889,223 @@ fn a_full_agent_answers_a_persons_chat_and_closes_any_session_and_channel() {
     )
     .unwrap();
 }
+
+/// An agent another one let do more than its owner could takes no more prompts,
+/// saved commands or answers from that owner, until the person chooses its
+/// mode. An answer the owner could have given takes nothing from it, what it
+/// had waiting still goes, and an owner with Full approvals goes on.
+#[test]
+fn a_limited_owner_directs_no_agent_that_another_agent_let_do_more() {
+    use crate::commands::{
+        Accepts, Accounts, Definition, Request, Response, RunError, RunRequest, Session, Variant,
+    };
+    if isolated("host::agent_execution::tests::full_access::a_limited_owner_directs_no_agent_that_another_agent_let_do_more").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    host.lock().unwrap().register_client(USER);
+    let person = Authority::default();
+    let start = |authority: &Authority, key: &str, mode: &str, prompt: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.permission_mode = Some(mode.into());
+        request.prompt = prompt.into();
+        request.idempotency_key = key.into();
+        submit(&host, authority, request).unwrap()
+    };
+    let session = |key: &str, mode: &str| {
+        let accepted = start(&person, key, mode, key);
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        agent_authority(&host, accepted.agent.id)
+    };
+    let lead = session("lead", "bypassPermissions");
+    let limited = session("limited", "default");
+    let full = session("full", "bypassPermissions");
+    // It starts what waits once a run ends.
+    let courier = mailbox::Courier::start(&host).unwrap();
+    let follow_up = |authority: &Authority, agent, prompt: &str| {
+        let request = Submit {
+            name: None,
+            destination: Destination::Existing(agent),
+            prompt: prompt.into(),
+            idempotency_key: uuid::Uuid::new_v4().to_string(),
+        };
+        submit(&host, authority, request).map_err(|error| error.to_string())
+    };
+    let answer = |authority: &Authority, agent, action: &str| {
+        let asked = pending(&host, &person, agent).remove(0);
+        let command = Control::Answer {
+            request_id: asked.id,
+            action: action.into(),
+            answers: Vec::new(),
+        };
+        process(
+            &host,
+            authority.clone(),
+            Operation::Control { agent, command },
+        )
+    };
+    let succeeds = |run| {
+        let run = settled(&host, run);
+        assert_eq!(run.state, State::Succeeded, "{run:?}");
+    };
+    let withheld = |error: &str| {
+        assert!(error.contains("no more prompts or answers"), "{error}");
+        assert!(error.contains("`cagents agent spawn`"), "{error}");
+    };
+
+    let command = uuid::Uuid::new_v4();
+    let saved = |authority: &Authority, operation| {
+        let request = ClientRequest::Command {
+            authority: authority.clone(),
+            operation,
+        };
+        let ServerResponse::Command(response) = process_request(&host, USER, request).unwrap().0
+        else {
+            panic!("expected a saved command reply");
+        };
+        response
+    };
+    let definition = Definition {
+        name: "Go on".into(),
+        description: String::new(),
+        accepts: Accepts::Nothing,
+        prompt: "Go on".into(),
+        input_label: None,
+        variants: vec![Variant {
+            provider: Provider::Claude,
+            model: None,
+            reasoning_effort: None,
+            permission_mode: None,
+        }],
+        accounts: Accounts::Auto,
+        session: Session::Background,
+    };
+    let created = saved(
+        &person,
+        Request::Create {
+            request: command,
+            definition,
+        },
+    );
+    assert!(matches!(created, Response::Command(_)), "{created:?}");
+    let run_saved = |agent| {
+        saved(
+            &limited,
+            Request::Run(RunRequest {
+                command,
+                revision: 1,
+                subject: None,
+                input: None,
+                project: None,
+                agent: Some(agent),
+                idempotency_key: uuid::Uuid::new_v4(),
+                account: None,
+            }),
+        )
+    };
+
+    for (asks, action, more) in [
+        ("ASK_PERMISSION", "allow", false),
+        ("ASK_LASTING", "deny", false),
+        ("ASK_LASTING", "allow_session", true),
+        ("ASK_PLAN", "approve:manual", false),
+        ("ASK_PLAN", "approve:acceptEdits", true),
+    ] {
+        let child = start(&limited, &format!("{asks} {action}"), "default", asks);
+        let agent = child.agent.id;
+        pending(&host, &limited, agent);
+        let waiting = follow_up(&limited, agent, "ASK_PERMISSION next").unwrap();
+        answer(&lead, agent, action).unwrap();
+        succeeds(child.run.id);
+        if more {
+            withheld(&follow_up(&limited, agent, "Go on").unwrap_err());
+        }
+
+        let asked = pending(&host, &limited, agent).remove(0);
+        assert_eq!(asked.actions.is_empty(), more, "{action}: {asked:?}");
+        if !more {
+            answer(&limited, agent, "deny").unwrap();
+            succeeds(waiting.run.id);
+            succeeds(follow_up(&limited, agent, "Go on").unwrap().run.id);
+            let response = run_saved(agent);
+            assert!(matches!(response, Response::Run(_)), "{response:?}");
+            continue;
+        }
+        withheld(&asked.description);
+        withheld(&answer(&limited, agent, "deny").unwrap_err());
+        let response = run_saved(agent);
+        let Response::Refused(RunError::PermissionDenied(why)) = response else {
+            panic!("the agent takes no saved command of its owner's: {response:?}");
+        };
+        withheld(&why);
+        answer(&person, agent, "deny").unwrap();
+        succeeds(waiting.run.id);
+
+        // The person's choice settles it.
+        let (current, _) = status(&host, &limited, agent).unwrap();
+        let Some(HostedSession::Chat(session)) = current.session else {
+            panic!("expected the agent's chat");
+        };
+        let chat_id = session.id;
+        crate::host::chat::process(&host, USER, ClientRequest::ChatAttach { session }).unwrap();
+        crate::host::agent_execution::interactive(
+            &host,
+            USER,
+            ClientRequest::ChatCommand {
+                chat_id,
+                command: Command::SetPermissionMode {
+                    mode: "default".into(),
+                },
+            },
+            |_| Ok(ServerResponse::Accepted),
+        )
+        .unwrap();
+        succeeds(follow_up(&limited, agent, "Go on").unwrap().run.id);
+    }
+
+    let child = start(&full, "kept", "default", "ASK_LASTING");
+    let agent = child.agent.id;
+    answer(&lead, agent, "allow_session").unwrap();
+    succeeds(child.run.id);
+    succeeds(follow_up(&full, agent, "Go on").unwrap().run.id);
+    drop(courier);
+}
+
+/// An answer that surely wasn't given leaves an agent as its owner had it. One
+/// that may have been counts, and so does what it would have taken away.
+#[test]
+fn an_answer_that_may_have_been_given_counts_as_given() {
+    use crate::host::model::Widening::{Lasting, Mode};
+    if isolated("host::agent_execution::tests::full_access::an_answer_that_may_have_been_given_counts_as_given").is_some() {
+        return;
+    }
+    let (host, request, _path) = fixture();
+    let owner = submit(&host, &Authority::default(), request.clone()).unwrap();
+    assert_eq!(settled(&host, owner.run.id).state, State::Succeeded);
+    let mut request = request;
+    request.idempotency_key = "child".into();
+    let owner = agent_authority(&host, owner.agent.id);
+    let child = submit(&host, &owner, request).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let refused = || Err(Rejection::Refused("refused".into()));
+    let unknown = || Err(Rejection::Unacknowledged("no answer".into()));
+    let (edits, asks) = (|| Mode("acceptEdits".into()), || Mode("manual".into()));
+    for (given, answer, kept) in [
+        (edits(), refused(), None),
+        (edits(), unknown(), Some(edits())),
+        (asks(), refused(), Some(edits())),
+        (asks(), Ok(()), Some(asks())),
+        (edits(), unknown(), Some(Lasting)),
+        (asks(), Ok(()), Some(Lasting)),
+    ] {
+        let expected = answer.is_ok();
+        let answered = ownership::widen(&host, &child.agent, given.clone(), || answer);
+        assert_eq!(answered.is_ok(), expected);
+        let registry = registry(&host).unwrap();
+        let recorded = registry.lock().unwrap().agent_widening(child.agent.id);
+        assert_eq!(recorded.unwrap(), kept, "{given:?}");
+    }
+}

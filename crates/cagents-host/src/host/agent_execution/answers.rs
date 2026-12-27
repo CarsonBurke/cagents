@@ -3,7 +3,7 @@
 //! what would be accepted from it.
 use super::{
     Answerer, Authority, Run, SharedHost, State, Target, answer_grants, answer_lasts,
-    caller_ceiling, chat, registry, terminals, withheld_from_agent,
+    caller_ceiling, chat, ownership, registry, terminals, withheld_from_agent,
 };
 use crate::{agent::Provider, agent_execution::permission::Ceiling};
 
@@ -87,6 +87,9 @@ pub(super) struct Answers {
     /// The caller isn't the person or a full agent, and a person has taken
     /// the agent over.
     taken_over: bool,
+    /// Another agent gave the agent more than the caller could have. Not even
+    /// a refusal goes to it then, since that too says what to do next.
+    widened: bool,
     /// The caller isn't the person or a full agent, and the agent's run has
     /// ended.
     ended: Option<Ended>,
@@ -113,6 +116,12 @@ impl Answers {
                 .agent_is_interactive(agent.id)?,
             _ => false,
         };
+        let widened = match (target, &ceiling) {
+            (Target::Agent(agent, _), Some(ceiling)) if !reaches_any => {
+                ownership::widened_past(host, agent.id, agent.spec.provider, ceiling)?
+            }
+            _ => false,
+        };
         let ended = match target {
             Target::Agent(_, run) if run.state.is_terminal() && !reaches_any => {
                 Some(Ended::of(run))
@@ -123,6 +132,7 @@ impl Answers {
         Ok(Self {
             provider: target.provider(),
             taken_over,
+            widened,
             ended,
             ceiling,
             agent,
@@ -138,6 +148,7 @@ impl Answers {
         Self {
             provider,
             taken_over: false,
+            widened: false,
             ended: Some(Ended::Unknown),
             ceiling: Some(Ceiling::unknown()),
             agent: true,
@@ -171,6 +182,9 @@ impl Answers {
     ) -> Allowed {
         if self.taken_over {
             return Allowed::No(super::settings::TAKEN_OVER.into());
+        }
+        if self.widened {
+            return Allowed::No(ownership::WIDENED.into());
         }
         let limited = self.is_limited();
         // The conversation checks most of this as well; here the agent is
@@ -246,6 +260,7 @@ impl Answers {
             .iter()
             .filter(|choice| {
                 let lasting = !self.taken_over
+                    && !self.widened
                     && !request.is_marked_for_a_person()
                     && !(self.is_limited() && request.only_a_person_answers())
                     && (crate::automations::prompts::outlasts_chat(choice)
@@ -309,6 +324,7 @@ mod tests {
         Answers {
             provider,
             taken_over: false,
+            widened: false,
             ended: None,
             ceiling: None,
             agent: false,
@@ -322,6 +338,7 @@ mod tests {
         Answers {
             provider,
             taken_over: false,
+            widened: false,
             ended: None,
             ceiling: Some(Ceiling::confirmed(
                 Provider::Claude,
@@ -338,6 +355,7 @@ mod tests {
         Answers {
             provider,
             taken_over: false,
+            widened: false,
             ended: ended.map(|state| Ended::of(&run_in(state))),
             ceiling: Some(Ceiling::confirmed(
                 Provider::Claude,
@@ -382,6 +400,67 @@ mod tests {
         answers.offer(&mut request);
         let ids = request.actions.into_iter().map(|choice| choice.id);
         (ids.collect(), request.description)
+    }
+
+    /// Only what lets an agent do more past the request counts against its
+    /// owner. A rule that keeps refusing doesn't, where it can be told.
+    #[test]
+    fn only_an_answer_that_gives_more_counts_as_widening() {
+        use crate::host::model::Widening::{self, Lasting};
+        let (approval, plan) = (RequestKind::Approval, RequestKind::Plan);
+        let mode = |mode: &str| Some(Widening::Mode(mode.into()));
+        for (provider, kind, action, given) in [
+            (
+                Provider::Claude,
+                approval,
+                ("allow", "Allow once", ""),
+                None,
+            ),
+            (Provider::Claude, approval, ("deny", "Deny", ""), None),
+            (
+                Provider::Claude,
+                approval,
+                ("allow_session", "Allow in this chat", "Allows Bash."),
+                Some(Lasting),
+            ),
+            (Provider::Claude, plan, ("deny", "Keep planning", ""), None),
+            (
+                Provider::Claude,
+                plan,
+                ("approve:acceptEdits", "Approve", ""),
+                mode("acceptEdits"),
+            ),
+            (
+                Provider::Codex,
+                approval,
+                ("decision-1", "Always allow example.com", "Remembers it."),
+                Some(Lasting),
+            ),
+            (
+                Provider::Codex,
+                approval,
+                ("decision-1", "Always deny example.com", "Remembers it."),
+                None,
+            ),
+            // Its own words, which may say otherwise than what it does.
+            (
+                Provider::Antigravity,
+                approval,
+                (
+                    "forever",
+                    chat::DENY_AND_REMEMBER,
+                    chat::ACP_LASTING_DESCRIPTION,
+                ),
+                Some(Lasting),
+            ),
+        ] {
+            let request = asks(kind, &[action]);
+            assert_eq!(
+                ownership::widening(provider, &request, &request.actions[0], &[]),
+                given,
+                "{provider:?} {action:?}"
+            );
+        }
     }
 
     #[test]
