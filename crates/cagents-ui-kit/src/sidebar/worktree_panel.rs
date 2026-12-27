@@ -431,11 +431,40 @@ pub(super) struct HeaderParts<'a> {
     pub(super) tooltip: &'a str,
     /// Push or publish, which leads the controls where the header draws it.
     pub(super) upload: Option<Element<'a, SidebarAction>>,
-    /// Pull, or Fetch when nothing is known to pull.
+    /// Pull, or Fetch when nothing is known to pull. A dense header keeps
+    /// Fetch in `commands`.
     pub(super) download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
     pub(super) copy_branch: Option<Element<'a, SidebarAction>>,
     pub(super) controls: Vec<Element<'a, SidebarAction>>,
+    /// What a dense header leaves to its menu.
+    pub(super) commands: Vec<PanelCommand>,
+}
+
+/// Something the panel does now and then: an icon in a header with room for
+/// it, an item of the inspector's menu.
+pub struct PanelCommand {
+    pub icon: Icon,
+    pub label: Cow<'static, str>,
+    /// What it runs, or why it can't run now. `Ok(None)` waits for a dialog
+    /// or the operation under way, which says so itself.
+    pub press: Result<Option<SidebarAction>, Cow<'static, str>>,
+    id: Id,
+}
+
+impl PanelCommand {
+    /// The command as an icon in a header, `dense` in an inspector's.
+    pub fn into_button<'a>(self, dense: bool) -> Element<'a, SidebarAction> {
+        let mut button = crate::ui_controls::icon_button(self.icon, self.label).id(self.id);
+        if dense {
+            button = button.dense();
+        }
+        match self.press {
+            Ok(action) => button.on_press_maybe(action),
+            Err(reason) => button.disabled_reason(reason),
+        }
+        .into()
+    }
 }
 
 /// The worktree's identity, then the options of the view on screen - the
@@ -478,8 +507,8 @@ pub(super) const fn files_filter_toggle_look(open: bool) -> (Icon, &'static str)
 }
 
 /// `dense` sizes the controls for the inspector's dense header row (`28x28`,
-/// `14px` glyphs) and keeps push as a quiet icon button without divergence
-/// counts beside it.
+/// `14px` glyphs), keeps push as a quiet icon button without divergence
+/// counts beside it, and leaves what is wanted now and then to a menu.
 fn source_control_header_parts_scoped<'a>(
     state: &'a SidebarState,
     source: &'a SourceControlModel,
@@ -516,6 +545,7 @@ fn source_control_header_parts_scoped<'a>(
         if dense { button.dense() } else { button }
     };
     let mut controls = Vec::with_capacity(1);
+    let mut commands = Vec::new();
     // Pushing belongs to the branch the header names, not to the commit box:
     // committed work is pushed from whichever Git view is open, and the
     // commit box is gone while there is nothing to commit. Files and Pull
@@ -525,9 +555,16 @@ fn source_control_header_parts_scoped<'a>(
     let upload = remote
         .then(|| upload_control_scoped(source, modal_open, dense, scope))
         .flatten();
-    let download = remote
-        .then(|| download_control(state, source, modal_open, dense, scope))
-        .flatten();
+    let mut download = None;
+    if remote {
+        // What there is to pull is worth a control; asking whether there is
+        // anything isn't, beside the rest of an inspector's header.
+        if dense && !offers_pull(source) {
+            commands.extend(fetch_command(source, modal_open, scope));
+        } else {
+            download = download_control(state, source, modal_open, dense, scope);
+        }
+    }
     let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
@@ -569,6 +606,32 @@ fn source_control_header_parts_scoped<'a>(
         // offers the tree/flat switch: the flat list exists for reading
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
+            // The commit box offers Amend beside a message; this is the way
+            // to it without one, to add these changes to the last commit.
+            let draft = state.commit_draft_for(key);
+            if tab == ChangesTab::Changes
+                && source.head_oid.is_some()
+                && source.operation.is_none()
+                && !draft.amend
+                && draft.message.trim().is_empty()
+            {
+                commands.push(PanelCommand {
+                    icon: Icon::Commit,
+                    label: "Amend last commit".into(),
+                    press: if source.busy() {
+                        Err("Git operation in progress".into())
+                    } else {
+                        Ok(gated(
+                            SidebarAction::AmendChanged {
+                                key: key.clone(),
+                                amend: true,
+                            },
+                            modal_open,
+                        ))
+                    },
+                    id: scope.entity("panel.amend", key.worktree_id),
+                });
+            }
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
                 let refusal = source.stash_refusal().or_else(|| {
                     // It would take files along that nobody was shown.
@@ -583,32 +646,28 @@ fn source_control_header_parts_scoped<'a>(
                         None
                     }
                 });
-                let stash = scale(crate::ui_controls::icon_button(
-                    Icon::Inbox,
-                    "Stash changes",
-                ))
-                .id(scope.entity("panel.stash", key.worktree_id));
-                controls.push(
-                    match refusal {
-                        Some(reason) => stash.disabled_reason(reason),
-                        None => stash.on_press_maybe(gated(
-                            SidebarAction::Stash { key: key.clone() },
-                            modal_open,
-                        )),
-                    }
-                    .into(),
-                );
+                commands.push(PanelCommand {
+                    icon: Icon::Inbox,
+                    label: "Stash changes".into(),
+                    press: match refusal {
+                        Some(reason) => Err(reason),
+                        None => Ok(gated(SidebarAction::Stash { key: key.clone() }, modal_open)),
+                    },
+                    id: scope.entity("panel.stash", key.worktree_id),
+                });
             }
-            controls.push(list_mode_toggle(
+            commands.push(list_mode_command(
                 key,
                 chrome,
                 state.change_list_mode(),
                 modal_open,
-                dense,
                 scope,
             ));
         }
         PanelView::Git(_) | PanelView::PullRequests => {}
+    }
+    if !dense {
+        controls.extend(commands.drain(..).map(|command| command.into_button(false)));
     }
     // A folder is named by its own chrome: a worktree row an application
     // keeps for it knows no branch, and its tooltip would call that a
@@ -626,6 +685,7 @@ fn source_control_header_parts_scoped<'a>(
         download,
         copy_branch,
         controls,
+        commands,
     }
 }
 
@@ -1288,20 +1348,24 @@ pub struct InspectorPanel<'a> {
     /// Push or publish, which leads the header's controls unless a summary
     /// beside them offers the branch's next step itself.
     pub upload: Option<Element<'a, SidebarAction>>,
-    /// Pull, or Fetch when nothing is known to pull, which comes before it.
+    /// Pull, while there is something to pull, which comes before it.
     pub download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
     pub copy_branch: Option<Element<'a, SidebarAction>>,
-    /// The controls that arrange the body, which end the header's row: the
-    /// files filter or the tree/flat switch. Compact icon buttons, sized for
-    /// a dense header row.
+    /// The controls that arrange the body: the files filter. Compact icon
+    /// buttons, sized for a dense header row.
     pub controls: Vec<Element<'a, SidebarAction>>,
+    /// What the inspector's menu offers for the view: Fetch, Stash changes
+    /// and how the changes are listed.
+    pub commands: Vec<PanelCommand>,
+    /// Git's Changes, Branch and History views, for the app to draw above the
+    /// notices and the body beside its own; empty for a folder.
+    pub tabs: Vec<crate::ui_controls::ViewTab<'a, SidebarAction>>,
     /// What went wrong or needs an answer, such as a failed push, for the
     /// app to draw above the body; `None` while there is nothing to say.
     pub notices: Option<Element<'a, SidebarAction>>,
-    /// For Git the Uncommitted / Branch / History pills, the
-    /// commit box while the Uncommitted view has something to commit, and the
-    /// view's rows (and the publish form when open); for Files the filter,
+    /// For Git the commit box while the Changes view has something to commit
+    /// and the view's rows (and the publish form when open); for Files the filter,
     /// the file rows and their pager. Arrow keys move between its rows; a
     /// row moved to is revealed only by a scrollable inside the
     /// [`keyboard_list`](crate::interaction::keyboard_list) that moves it,
@@ -1467,6 +1531,8 @@ fn inspector_panel<'a>(
             download: None,
             copy_branch: None,
             controls: Vec::new(),
+            commands: Vec::new(),
+            tabs: Vec::new(),
             notices: None,
             // The spinner says a read is running; a caption would flash.
             body: if loading {
@@ -1500,15 +1566,12 @@ fn inspector_panel<'a>(
     let body = if rows == Rows::Folded {
         widget::Space::new().into()
     } else {
-        inspector_body(
-            source,
-            parts.content,
-            parts.footer,
-            modal_open,
-            view,
-            scope,
-            rows == Rows::Summarized,
-        )
+        inspector_body(source, parts.content, parts.footer, modal_open, scope)
+    };
+    let tabs = if source.folder {
+        Vec::new()
+    } else {
+        git_view_tabs(source, modal_open, view, scope, rows == Rows::Summarized)
     };
     InspectorPanel {
         title: Some((header.title.to_owned(), header.tooltip.to_owned())),
@@ -1517,27 +1580,22 @@ fn inspector_panel<'a>(
         download: header.download,
         copy_branch: header.copy_branch,
         controls: header.controls,
+        commands: header.commands,
+        tabs,
         notices,
         body,
     }
 }
 
-/// The inspector panel's tabs, commit box and rows.
+/// The inspector panel's commit box and rows.
 fn inspector_body<'a>(
     source: &'a SourceControlModel,
     content: PanelContent<'a>,
     footer: Option<Element<'a, SidebarAction>>,
     modal_open: bool,
-    view: PanelView,
     scope: PanelScope,
-    summarized: bool,
 ) -> Element<'a, SidebarAction> {
-    let mut body = widget::column::with_capacity(3);
-    if let PanelView::Git(_) = view {
-        body = body.push(crate::ui_controls::pill_tabs(git_view_tabs(
-            source, modal_open, view, scope, summarized,
-        )));
-    }
+    let mut body = widget::column::with_capacity(2);
     // The commit box heads what it commits, so a long list of changes never
     // puts it out of reach, and it goes wherever that list goes.
     body = body.push(slot(footer.map(|commit| {
@@ -1558,9 +1616,24 @@ fn inspector_body<'a>(
     crate::interaction::keyboard_list(body.width(Length::Fill), !modal_open)
 }
 
-/// The Git panel's Uncommitted, Branch and History views as tabs, each
-/// counting the files it lists. While they are `summarized` just above, the
-/// uncommitted count is only in that tab's description.
+/// [`InspectorPanel::tabs`] while the section shows none of them, as while it
+/// searches the files.
+pub fn inspector_git_tabs<'a>(
+    source: &'a SourceControlModel,
+    scope: PanelScope,
+    modal_open: bool,
+) -> Vec<crate::ui_controls::ViewTab<'a, SidebarAction>> {
+    if source.folder {
+        return Vec::new();
+    }
+    git_view_tabs(source, modal_open, PanelView::Files, scope, false)
+}
+
+/// The Git panel's Changes, Branch and History views as tabs. Changes counts
+/// the files it lists, which wait for someone to commit them; how many a
+/// branch changed asks nothing of anyone, so Branch says it only by name.
+/// While the changes are `summarized` just above, their count is only in that
+/// tab's description.
 fn git_view_tabs<'a>(
     source: &'a SourceControlModel,
     modal_open: bool,
@@ -1575,26 +1648,24 @@ fn git_view_tabs<'a>(
         })
         .map(|tab| crate::ui_controls::ViewTab {
             label: Cow::Borrowed(tab.label()),
-            description: match source.change_count_label.as_deref() {
-                Some(count) if summarized && tab == ChangesTab::Changes => {
-                    format!("{}: {count}", tab.description()).into()
+            description: match (tab, &source.branch_changes) {
+                (ChangesTab::Changes, _) if summarized => {
+                    match source.change_count_label.as_deref() {
+                        Some(count) => format!("{}: {count}", tab.description()).into(),
+                        None => Cow::Borrowed(tab.description()),
+                    }
+                }
+                (ChangesTab::Branch, BranchChanges::Ready(branch)) if !branch.rows.is_empty() => {
+                    format!("{}: {}", tab.description(), branch.count_label).into()
                 }
                 _ => Cow::Borrowed(tab.description()),
             },
             count: match tab {
-                ChangesTab::Changes if summarized => None,
-                ChangesTab::Changes => source
+                ChangesTab::Changes if !summarized => source
                     .change_count_label
                     .as_deref()
                     .map(|count| (Cow::Borrowed(count), crate::ui_controls::CountTone::Neutral)),
-                ChangesTab::Branch => match &source.branch_changes {
-                    BranchChanges::Ready(branch) if !branch.rows.is_empty() => Some((
-                        Cow::Borrowed(&*branch.count_label),
-                        crate::ui_controls::CountTone::Neutral,
-                    )),
-                    _ => None,
-                },
-                ChangesTab::History => None,
+                ChangesTab::Changes | ChangesTab::Branch | ChangesTab::History => None,
             },
             selected: view == PanelView::Git(tab),
             id: Some(scope.id(
@@ -2563,32 +2634,29 @@ fn change_pager<'a>(
 /// The tree/flat switch for a list of changed files, as one action that
 /// names the arrangement it switches to. Two segments for a two-state choice
 /// drew a second selector beside the panel's navigation.
-fn list_mode_toggle<'a>(
+fn list_mode_command(
     key: &ActiveWorktreeKey,
     chrome: &SourceControlChrome,
     current: FileListMode,
     modal_open: bool,
-    dense: bool,
     scope: PanelScope,
-) -> Element<'a, SidebarAction> {
+) -> PanelCommand {
     let (label, icon, mode) = match current {
         FileListMode::Tree => ("View as list", Icon::List, FileListMode::Flat),
         FileListMode::Flat => ("View as tree", Icon::Tree, FileListMode::Tree),
     };
-    let mut button = crate::ui_controls::icon_button(icon, label);
-    if dense {
-        button = button.dense();
-    }
-    button
-        .on_press_maybe(gated(
+    PanelCommand {
+        icon,
+        label: label.into(),
+        press: Ok(gated(
             SidebarAction::SetChangeListMode {
                 key: key.clone(),
                 mode,
             },
             modal_open,
-        ))
-        .id(scope.id(&chrome.list_mode_id, "panel.list-mode", key.worktree_id))
-        .into()
+        )),
+        id: scope.id(&chrome.list_mode_id, "panel.list-mode", key.worktree_id),
+    }
 }
 
 /// The merge, rebase, cherry-pick or revert the worktree stopped in: what it
@@ -4337,6 +4405,40 @@ fn upload_control_scoped<'a>(
     }
 }
 
+/// Whether the last fetch found commits to pull. Those the branch replaced
+/// are not for pulling.
+fn offers_pull(source: &SourceControlModel) -> bool {
+    matches!(source.tracking, TrackingState::Compared { behind, .. } if behind > 0)
+        && source.upstream_replaced == 0
+}
+
+/// Fetch, for a branch with an upstream to ask, in the inspector's menu.
+fn fetch_command(
+    source: &SourceControlModel,
+    modal_open: bool,
+    scope: PanelScope,
+) -> Option<PanelCommand> {
+    source.branch.as_ref().filter(|_| !source.detached)?;
+    let remote = source.upstream.as_ref()?.remote();
+    let key = &source.key;
+    Some(PanelCommand {
+        icon: Icon::Fetch,
+        label: format!("Fetch from {remote}").into(),
+        press: if source.busy() {
+            Err("Git operation in progress".into())
+        } else {
+            Ok(gated(
+                SidebarAction::Fetch {
+                    key: key.clone(),
+                    remote: remote.to_owned(),
+                },
+                modal_open,
+            ))
+        },
+        id: pull_focus_id(scope, key),
+    })
+}
+
 /// Pull when the last fetch found commits to pull, else Fetch, which finds
 /// them. Commits the branch replaced are not for pulling. `None` for a branch with no upstream to pull from.
 fn download_control<'a>(
@@ -4796,6 +4898,11 @@ fn changes_footer<'a>(
         .spacing(space::S)
         .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
+    // An empty message commits nothing, so until one is begun the box is the
+    // line it is written on, and what to do with it comes with it.
+    if draft.message.trim().is_empty() && !amending && !continuing {
+        return column.into();
+    }
 
     let description_selected = draft.composer.0.selection_span().selection.is_some();
     let mut commit_input =

@@ -58,6 +58,17 @@ pub enum Action {
     /// Shows or hides the pane's project, folder and branch beneath the
     /// inspector's header.
     ToggleDetails(CardId),
+    /// Shows one of the checkout's Git views, whichever `action` picks, in
+    /// place of its files or a search of them.
+    GitView {
+        card: CardId,
+        action: sidebar::SidebarAction,
+    },
+    /// Something the view of the checkout has in the menu, such as Fetch.
+    Command {
+        card: CardId,
+        action: sidebar::SidebarAction,
+    },
     /// Opens the pane's menu, or closes it.
     Menu(CardId),
     CloseMenu,
@@ -90,6 +101,15 @@ const NO_REMOTE_EDITOR: &str =
 const NOT_LISTED: &str = "This folder isn't in Projects.";
 const NOT_GIT: &str = "This folder isn't a Git repository.";
 
+/// What the checkout's view adds to the bar where one header serves both.
+#[derive(Default)]
+pub(super) struct Extras<'a> {
+    /// Icons after the folder's own actions. Those that come and go are last.
+    pub(super) controls: Vec<Element<'a, Message>>,
+    /// Items that lead the menu.
+    pub(super) commands: Vec<sidebar::PanelCommand>,
+}
+
 /// One action on the pane's folder.
 pub(super) struct Entry {
     pub(super) kind: Kind,
@@ -110,18 +130,21 @@ impl Cagents {
     /// inspector, and at its end the menu while it holds anything: the other
     /// editors found, Copy branch, and, while `details` is given, whether
     /// the pane's project, folder and branch show beneath the header, where
-    /// the header itself doesn't open them.
-    pub(super) fn inspector_bar(
-        &self,
+    /// the header itself doesn't open them. `extras` are the shown view's own.
+    pub(super) fn inspector_bar<'a>(
+        &'a self,
         card: CardId,
         details: Option<bool>,
-    ) -> Element<'_, Message> {
+        extras: Extras<'a>,
+    ) -> Element<'a, Message> {
         let modal = self.modal_is_open();
         let entries = self.inspector_toolbar_entries(card, crate::device::is_remote());
         let menu = details.is_some()
+            || !extras.commands.is_empty()
             || self.pane_place(card).branch.is_some()
             || entries.iter().any(holds_other_editors);
-        let mut bar: Vec<Element<'_, Message>> = Vec::with_capacity(entries.len() + 2);
+        let mut bar: Vec<Element<'_, Message>> =
+            Vec::with_capacity(entries.len() + extras.controls.len() + 2);
         for entry in entries {
             let button = if entry.busy {
                 crate::ui_controls::activity_button(design::activity_color, entry.title)
@@ -140,9 +163,10 @@ impl Cagents {
                 .into(),
             );
         }
+        bar.extend(extras.controls);
         if menu {
             bar.push(iced::widget::Space::new().width(Length::Fill).into());
-            bar.push(self.inspector_menu(card, details));
+            bar.push(self.inspector_menu(card, details, extras.commands));
         }
         // The title above ends in the same inset, so the menu stands in the
         // toggle's column.
@@ -163,7 +187,12 @@ impl Cagents {
 
     /// The button at the end of the bar that opens `card`'s inspector's
     /// menu, and the menu.
-    fn inspector_menu(&self, card: CardId, details: Option<bool>) -> Element<'_, Message> {
+    fn inspector_menu(
+        &self,
+        card: CardId,
+        details: Option<bool>,
+        commands: Vec<sidebar::PanelCommand>,
+    ) -> Element<'_, Message> {
         let modal = self.modal_is_open();
         let open = !modal && self.pane_inspectors.menu() == Some(card);
         let button = crate::ui_controls::icon_button(Icon::More, "More actions")
@@ -173,7 +202,7 @@ impl Cagents {
             .on_press_maybe((!modal).then_some(Message::InspectorToolbar(Action::Menu(card))));
         crate::ui_controls::popover(
             button,
-            open.then(|| self.inspector_menu_items(card, details)),
+            open.then(|| self.inspector_menu_items(card, details, commands)),
             widget::popover::Position::Bottom,
             crate::ui_controls::Close::new(
                 Message::InspectorToolbar(Action::CloseMenu),
@@ -183,9 +212,15 @@ impl Cagents {
         )
     }
 
-    /// The menu's items: each editor found by name but the one the bar's
-    /// icon opens, then Copy branch and the folder's details.
-    fn inspector_menu_items(&self, card: CardId, details: Option<bool>) -> Element<'_, Message> {
+    /// The menu's items: the shown view's `commands`, each editor found by
+    /// name but the one the bar's icon opens, then Copy branch and the
+    /// folder's details.
+    fn inspector_menu_items(
+        &self,
+        card: CardId,
+        details: Option<bool>,
+        commands: Vec<sidebar::PanelCommand>,
+    ) -> Element<'_, Message> {
         let item = |icon: widget::icon::Handle, title: String, action: Action| {
             crate::interaction::keyboard_list_row(crate::ui_controls::popover_item(
                 icon,
@@ -194,7 +229,27 @@ impl Cagents {
                 Message::InspectorToolbar(action),
             ))
         };
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        // A dialog closes the menu, so a command is off here only for a
+        // reason of its own.
+        let mut items: Vec<Element<'_, Message>> = commands
+            .into_iter()
+            .filter_map(|command| match command.press {
+                Ok(action) => action.map(|action| {
+                    item(
+                        command.icon.handle(),
+                        command.label.into_owned(),
+                        Action::Command { card, action },
+                    )
+                }),
+                Err(reason) => Some(crate::interaction::keyboard_list_row(
+                    crate::ui_controls::popover_item_unavailable(
+                        command.icon.handle(),
+                        command.label,
+                        reason,
+                    ),
+                )),
+            })
+            .collect();
         let entries = self.inspector_toolbar_entries(card, crate::device::is_remote());
         if entries.iter().any(holds_other_editors) {
             items.extend(
@@ -436,6 +491,20 @@ impl Cagents {
                 } else {
                     open
                 }
+            }
+            Action::GitView { card, action } => {
+                let show = self.handle_context_section(context_sections::Action::ShowIn {
+                    card,
+                    view: context_sections::WorkspaceView::SourceControl,
+                });
+                Task::batch([show, self.dispatch(Message::InspectorSidebar(card, action))])
+            }
+            Action::Command { card, action } => {
+                let focus = self.leave_inspector_menu(card);
+                Task::batch([
+                    focus,
+                    self.dispatch(Message::InspectorSidebar(card, action)),
+                ])
             }
             Action::CopyBranch(card) => {
                 let focus = self.leave_inspector_menu(card);

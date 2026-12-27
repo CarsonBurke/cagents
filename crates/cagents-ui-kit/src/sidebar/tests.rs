@@ -20769,6 +20769,40 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 }
 
+/// Until a message is begun, the box is the line it is written on. Amending
+/// needs none, so it is offered apart.
+#[test]
+fn an_empty_commit_box_is_one_line() {
+    let renderer = headless_renderer();
+    let mut staged = snapshot();
+    staged
+        .status
+        .entries
+        .retain(|entry| entry.area == ChangeArea::Staged);
+    let (model, mut state) = operation_panel(&staged);
+    let shown = |state: &SidebarState| {
+        let panel = git_inspector_panel(&model, state, false);
+        let commands: Vec<_> = panel
+            .commands
+            .iter()
+            .map(|command| command.label.to_string())
+            .collect();
+        let names = accessible_names(&renderer, panel.body);
+        let has = |wanted: &str| names.iter().any(|name| name == wanted);
+        (
+            has("Commit subject"),
+            has("Commit") || has("Amend"),
+            commands.iter().any(|label| label == "Amend last commit"),
+        )
+    };
+    assert_eq!(shown(&state), (true, false, true));
+    state.apply(&SidebarAction::CommitMessageChanged {
+        key: main_key(),
+        message: "Say something".into(),
+    });
+    assert_eq!(shown(&state), (true, true, false));
+}
+
 /// A Commit that can't be pressed says what it waits for.
 #[test]
 fn a_disabled_commit_says_why() {
@@ -20793,7 +20827,11 @@ fn a_disabled_commit_says_why() {
     let mut clean = snapshot();
     clean.status.entries.clear();
 
-    assert_eq!(described(&staged, ""), "Enter a commit subject");
+    // A description alone is a message begun.
+    assert_eq!(
+        described(&staged, "\nWhy it changed"),
+        "Enter a commit subject"
+    );
     assert_eq!(
         described(&conflicted, "Subject"),
         "Resolve conflicts to commit"
@@ -22790,11 +22828,22 @@ fn inspector_panels_split_out_their_title_and_controls() {
             .map(String::as_str),
         Some("Push 2 commits to origin/main")
     );
-    let names = accessible_names(&renderer, widget::row::with_children(git.controls).into());
+    // What is wanted now and then waits in the inspector's menu.
+    assert!(git.controls.is_empty());
+    let names: Vec<_> = git
+        .commands
+        .iter()
+        .map(|command| command.label.to_string())
+        .collect();
     assert!(
         !names.iter().any(|name| name.starts_with("Push")),
         "{names:?}"
     );
+    assert!(
+        names.iter().any(|name| name == "Fetch from origin"),
+        "{names:?}"
+    );
+    assert!(git.download.is_none(), "there is nothing to pull");
     // Copy branch belongs to the branch the title names, so it stays in
     // the header whether or not the list is shown.
     let copy_branch = git.copy_branch.expect("a branch can be copied");
@@ -22882,6 +22931,12 @@ fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
             .into_iter()
             .chain(panel.copy_branch)
             .chain(panel.controls)
+            .chain(
+                panel
+                    .commands
+                    .into_iter()
+                    .map(|command| command.into_button(true)),
+            )
             .collect::<Vec<_>>();
         (
             accessible_names(&renderer, widget::row::with_children(header).into()),
@@ -22982,18 +23037,10 @@ fn the_inspector_offers_no_branch_view_on_the_base_branch() {
     model.source_control.as_mut().unwrap().branch_changes = BranchChanges::OnBase;
     let mut state = panel_state(&model);
     state.worktree_view.changes_tab = ChangesTab::Branch;
-    let body = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
-    assert!(
-        !body
-            .iter()
-            .any(|name| name.starts_with(ChangesTab::Branch.description())),
-        "{body:?}"
-    );
-    assert!(
-        body.iter()
-            .any(|name| name.starts_with(ChangesTab::History.description())),
-        "{body:?}"
-    );
+    let panel = git_inspector_panel(&model, &state, false);
+    let tabs: Vec<_> = panel.tabs.iter().map(|tab| &*tab.label).collect();
+    assert_eq!(tabs, ["Changes", "History"]);
+    let body = accessible_names(&renderer, panel.body);
     assert!(body.iter().any(|name| name == "Commit subject"), "{body:?}");
 
     let mut clean = snapshot();
@@ -23035,65 +23082,72 @@ fn the_push_control_counts_commits_to_a_named_branch() {
     assert_eq!(grouped_count(1_000_000), "1,000,000");
 }
 
-/// The Git views are pills named for what they hold, the working tree's
-/// among them as Uncommitted with its count; the one on screen raises
-/// nothing, the others switch to themselves.
+/// The Git views are tabs named for what they hold, and only the working
+/// tree's, which waits to be committed, shows its count. The one on screen
+/// raises nothing, the others switch to themselves; none is on screen beside
+/// the files or a search of them.
 #[test]
-fn the_inspector_git_views_are_named_pills() {
-    let renderer = headless_renderer();
+fn the_inspector_git_views_are_named_tabs() {
     let model = panel_model();
     let mut state = panel_state(&model);
     state.worktree_view.changes_tab = ChangesTab::Changes;
-    assert_eq!(ChangesTab::Changes.label(), "Uncommitted");
-    let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
-    assert!(
-        names
-            .iter()
-            .any(|name| name == "Uncommitted changes in this worktree: 4"),
-        "{names:?}"
+    let panel = git_inspector_panel(&model, &state, false);
+    let shown: Vec<_> = panel
+        .tabs
+        .iter()
+        .map(|tab| (&*tab.label, tab.count.as_ref().map(|(count, _)| &**count)))
+        .collect();
+    assert_eq!(
+        shown,
+        [("Changes", Some("4")), ("Branch", None), ("History", None)]
     );
-    for tab in [ChangesTab::Branch, ChangesTab::History] {
-        assert!(
-            names.iter().any(|name| name.starts_with(tab.description())),
-            "{tab:?} is missing from {names:?}"
-        );
-    }
-    let tabs: Vec<ChangesTab> =
-        frame_enter_presses(&renderer, git_inspector_panel(&model, &state, false).body)
-            .into_iter()
-            .filter_map(|action| match action {
-                SidebarAction::SetChangesTab { tab, .. } => Some(tab),
-                _ => None,
-            })
-            .collect();
-    assert_eq!(tabs, vec![ChangesTab::Branch, ChangesTab::History]);
+    let switches = |tabs: Vec<crate::ui_controls::ViewTab<'_, SidebarAction>>| {
+        let selected: Vec<_> = tabs.iter().map(|tab| tab.selected).collect();
+        let renderer = headless_renderer();
+        let raised: Vec<ChangesTab> =
+            frame_enter_presses(&renderer, crate::ui_controls::pill_tabs(tabs))
+                .into_iter()
+                .filter_map(|action| match action {
+                    SidebarAction::SetChangesTab { tab, .. } => Some(tab),
+                    _ => None,
+                })
+                .collect();
+        (selected, raised)
+    };
+    assert_eq!(
+        switches(panel.tabs),
+        (
+            vec![true, false, false],
+            vec![ChangesTab::Branch, ChangesTab::History]
+        )
+    );
+    let beside_files = (vec![false; 3], ChangesTab::ALL.to_vec());
+    assert_eq!(
+        switches(files_inspector_panel(&model, &state, false).tabs),
+        beside_files
+    );
+    let source = model.source_control.as_ref().unwrap();
+    assert_eq!(
+        switches(inspector_git_tabs(source, PanelScope::Standalone, false)),
+        beside_files
+    );
 }
 
 /// Under a summary that counts them, the uncommitted files aren't counted
-/// again on their pill, whose name still says how many there are.
+/// again on their tab, whose name still says how many there are.
 #[test]
-fn a_summary_and_the_pill_beneath_it_count_the_changes_once() {
+fn a_summary_and_the_tab_beneath_it_count_the_changes_once() {
     let model = panel_model();
     let mut state = panel_state(&model);
     state.worktree_view.changes_tab = ChangesTab::Changes;
     let source = model.source_control.as_ref();
-    let count = source.unwrap().change_count_label.clone().unwrap();
-    let counts = |panel: InspectorPanel<'_>| {
-        laid_out_texts(panel.body, Size::new(400.0, 2000.0))
-            .iter()
-            .filter(|(text, _)| text.as_str() == &*count)
-            .count()
-    };
-    let scope = PanelScope::Standalone;
-    let alone = git_inspector_panel_for(&model, &state, source, scope, false);
-    let beneath = || summarized_git_inspector_panel_for(&model, &state, source, scope, false);
-    assert_eq!(counts(alone), counts(beneath()) + 1);
-    let names = accessible_names(&headless_renderer(), beneath().body);
-    assert!(
-        names
-            .iter()
-            .any(|name| name == "Uncommitted changes in this worktree: 4"),
-        "{names:?}"
+    let panel =
+        summarized_git_inspector_panel_for(&model, &state, source, PanelScope::Standalone, false);
+    let changes = &panel.tabs[0];
+    assert!(changes.count.is_none());
+    assert_eq!(
+        changes.description,
+        "Uncommitted changes in this worktree: 4"
     );
 }
 

@@ -113,14 +113,14 @@ pub use project_list::{
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
-    InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
+    InspectorPanel, PanelCommand, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
-    git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
-    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+    git_inspector_panel, git_inspector_panel_for, git_panel, inspector_git_tabs,
+    new_entry_control_id, offers_commit, resolve_group_command, summarized_git_inspector_panel_for,
+    worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 use worktree_panel::{
     PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
@@ -3157,7 +3157,7 @@ impl ChangesTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Changes => "Uncommitted",
+            Self::Changes => "Changes",
             Self::Branch => "Branch",
             Self::History => "History",
         }
