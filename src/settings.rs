@@ -1162,7 +1162,8 @@ pub struct AppSettings {
     /// Interface body font size in logical pixels (`10..=16`).
     #[serde(default = "default_interface_font_size")]
     pub interface_font_size: f32,
-    /// Chat and Markdown prose font family. `None` follows `interface_font_family`.
+    /// Chat and Markdown prose font family. `None` or empty follows
+    /// `interface_font_family`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chat_font_family: Option<String>,
     /// Chat and Markdown prose font size in logical pixels (`8..=40`). `None`
@@ -2987,6 +2988,7 @@ impl AppSettings {
     pub fn chat_font_family(&self) -> &str {
         self.chat_font_family
             .as_deref()
+            .filter(|family| !family.is_empty())
             .unwrap_or(&self.interface_font_family)
     }
 
@@ -3140,7 +3142,7 @@ impl AppSettings {
         if self
             .chat_font_family
             .as_ref()
-            .is_some_and(|family| family.trim().is_empty())
+            .is_some_and(|family| !family.is_empty() && family.trim().is_empty())
         {
             return Err(SettingsError::Invalid(
                 "chat_font_family must be a family name or empty",

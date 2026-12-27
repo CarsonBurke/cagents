@@ -3126,7 +3126,7 @@ impl Runtime {
                         selectable_prose::logical_text(
                             vec![iced::widget::text::Span::new(text.to_owned())].into(),
                             design::text_caption().into(),
-                            iced::Font::default(),
+                            design::chat_font(),
                             self.target,
                             self.find.as_deref(),
                             selectable_prose::Logical::new(

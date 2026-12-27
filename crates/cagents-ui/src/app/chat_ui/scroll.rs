@@ -3919,7 +3919,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                         bounds: bounds.size(),
                         size: design::text_caption().into(),
                         line_height: text::LineHeight::Absolute(design::line_caption().into()),
-                        font: renderer.default_font(),
+                        font: design::interface_font(),
                         align_x: text::Alignment::Center,
                         align_y: iced::alignment::Vertical::Center,
                         shaping: text::Shaping::Advanced,

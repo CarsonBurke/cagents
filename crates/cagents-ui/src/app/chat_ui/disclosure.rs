@@ -437,6 +437,7 @@ struct ElapsedLabel {
 struct ElapsedLabelState {
     a11y_id: iced_accessibility::Id,
     font_version: Option<iced::advanced::graphics::text::Version>,
+    typography: u64,
     font: cosmic::iced::Font,
     shown_secs: Option<u64>,
     text: String,
@@ -450,6 +451,7 @@ impl Default for ElapsedLabelState {
         Self {
             a11y_id: iced_accessibility::Id::unique(),
             font_version: None,
+            typography: design::typography_epoch(),
             font: cosmic::font::default(),
             shown_secs: None,
             text: String::new(),
@@ -467,8 +469,11 @@ impl ElapsedLabelState {
         let elapsed_ms = source.elapsed_ms(now).unwrap_or(0);
         let next_secs = (elapsed_ms >= 1_000).then_some(elapsed_ms / 1_000);
         let font_version = font_system_version();
+        let typography = design::typography_epoch();
         let font = cosmic::font::default();
-        let font_changed = self.font_version != Some(font_version) || self.font != font;
+        let font_changed = self.font_version != Some(font_version)
+            || self.typography != typography
+            || self.font != font;
 
         if self.shown_secs != next_secs
             || font_changed
@@ -476,6 +481,7 @@ impl ElapsedLabelState {
         {
             self.shown_secs = next_secs;
             self.font_version = Some(font_version);
+            self.typography = typography;
             self.font = font;
             match next_secs {
                 Some(secs) => {

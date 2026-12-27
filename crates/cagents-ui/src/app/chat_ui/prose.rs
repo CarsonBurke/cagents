@@ -629,7 +629,7 @@ impl Renderer {
                 markdown::Settings {
                     text_size: design::text_caption().into(),
                     style: markdown::Style {
-                        font: iced::Font::default(),
+                        font: design::chat_font(),
                         ..settings.style
                     },
                     ..settings

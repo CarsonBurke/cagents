@@ -3814,8 +3814,6 @@ mod keyboard_table_tests {
         settings_group("Trust", "", trust.settings(&draft))
     }
 
-    /// A device's answers are switches only once it gave them, and one that
-    /// waits for the device can't be turned over again.
     #[test]
     fn a_text_font_that_is_not_installed_says_so() {
         let installed = vec!["Inter".to_owned(), "Source Serif 4".to_owned()];
@@ -3860,6 +3858,8 @@ mod keyboard_table_tests {
         }
     }
 
+    /// A device's answers are switches only once it gave them, and one that
+    /// waits for the device can't be turned over again.
     #[test]
     fn a_devices_trust_switches_show_what_it_answered() {
         let known = |saving, automatic_error, projects_error| {

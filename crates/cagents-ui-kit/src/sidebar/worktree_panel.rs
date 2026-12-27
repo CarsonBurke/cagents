@@ -4762,7 +4762,6 @@ fn changes_footer<'a>(
                 "panel.commit.message",
                 key.worktree_id,
             ))
-            .font(cosmic::iced::Font::DEFAULT)
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .height(Length::Fixed(design::text_body() * 1.3 + 16.0))
             .size(design::text_body())
@@ -4813,7 +4812,6 @@ fn changes_footer<'a>(
                 (draft.composer.0.line_count().clamp(2, 4) as f32) * design::text_body() * 1.3
                     + 16.0,
             ))
-            .font(cosmic::iced::Font::DEFAULT)
             .style(commit_description_style)
             .size(design::text_body())
             .padding([space::XS, space::S])

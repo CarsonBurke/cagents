@@ -1530,7 +1530,7 @@ fn literal_image_worker_native_fields_keep_catalog_and_shared_remote_uri() {
         panic!("prepared Image description")
     };
     let mut source_style = settings.style;
-    source_style.font = iced::Font::default();
+    source_style.font = design::chat_font();
     let entry = cached.flow_cache.markdown_entry(
         selection::logical_identity(&source.id, &[8, 0]),
         text.clone(),

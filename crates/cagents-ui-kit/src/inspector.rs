@@ -1048,6 +1048,7 @@ fn runs_view(runs: &[Run]) -> Element<'static, InspectorAction> {
         })
         .collect();
     cosmic::iced::widget::rich_text(spans)
+        .font(design::interface_font())
         .size(size)
         .line_height(cosmic::iced::widget::text::LineHeight::Absolute(
             design::line_caption().into(),

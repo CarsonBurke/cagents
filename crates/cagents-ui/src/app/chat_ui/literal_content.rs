@@ -290,7 +290,7 @@ fn field(
     mut settings: markdown::Settings,
     find: Option<&str>,
 ) -> Element<'static, Message> {
-    settings.style.font = iced::Font::default();
+    settings.style.font = design::chat_font();
     prose::paragraph(
         settings,
         text,
@@ -354,7 +354,7 @@ pub(super) fn search_view(
                     continue;
                 };
                 let mut settings = settings;
-                settings.style.font = iced::Font::default();
+                settings.style.font = design::chat_font();
                 if part == 1 {
                     settings.text_size = design::text_caption().into();
                 }

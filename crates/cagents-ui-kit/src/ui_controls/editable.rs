@@ -47,6 +47,8 @@ struct State {
     name: String,
     run_id: Id,
     last_focused: Cell<bool>,
+    /// The typography the native input last shaped its value in.
+    typography: u64,
 }
 impl State {
     fn new(id: Option<Id>, name: &str) -> Self {
@@ -56,6 +58,7 @@ impl State {
             name: name.into(),
             run_id: Id::unique(),
             last_focused: Cell::new(false),
+            typography: crate::design::typography_epoch(),
         }
     }
     fn bind(&mut self, id: Option<Id>, name: &str) {
@@ -83,7 +86,9 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
         let name = name.into();
         let value = value.into();
         Self {
-            inner: widget::text_input(name.clone(), value.clone()),
+            // The renderer's own default stays the one the window opened with.
+            inner: widget::text_input(name.clone(), value.clone())
+                .font(crate::design::interface_font()),
             value,
             name,
             id: None,
@@ -297,6 +302,17 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
         } else {
             // The old input may still be waiting for a clipboard reply.
             tree.children = self.children();
+        }
+        let typography = crate::design::typography_epoch();
+        let state = tree.state.downcast_mut::<State>();
+        if state.typography != typography {
+            state.typography = typography;
+            // It shapes its value again only as the words change, and places
+            // the caret by what it shaped.
+            tree.children[0]
+                .state
+                .downcast_mut::<widget::text_input::State>()
+                .dirty = true;
         }
         if !tree.children[0]
             .state

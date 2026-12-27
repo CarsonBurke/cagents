@@ -5528,3 +5528,24 @@ fn interface_and_chat_font_settings_inherit_validate_and_round_trip() {
         assert!(bad.validate().is_err());
     }
 }
+
+#[test]
+fn an_empty_chat_font_family_in_the_file_follows_the_interface() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    save(&path, &AppSettings::default()).unwrap();
+    let written = fs::read_to_string(&path).unwrap();
+    assert!(!written.contains("chat_font"), "{written}");
+    // Before the file's first table, so they are keys of its own.
+    fs::write(
+        &path,
+        format!("chat_font_family = \"\"\nchat_font_size = 14.0\n{written}"),
+    )
+    .unwrap();
+
+    let mut loaded = load(&path).unwrap();
+    assert_eq!(loaded.chat_font_family(), "");
+    assert_eq!(loaded.chat_font_size(), 14.0);
+    loaded.interface_font_family = "Inter".into();
+    assert_eq!(loaded.validate().unwrap().chat_font_family(), "Inter");
+}

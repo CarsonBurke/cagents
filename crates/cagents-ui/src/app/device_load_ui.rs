@@ -630,6 +630,7 @@ struct TextCache {
 
 struct CaptionMetrics {
     font_version: iced::advanced::graphics::text::Version,
+    typography: u64,
     font: cosmic::iced::Font,
     labels: [CaptionParagraph; 3],
     label_widths: [f32; 3],
@@ -642,6 +643,7 @@ struct CaptionMetrics {
 impl CaptionMetrics {
     fn measure(
         font_version: iced::advanced::graphics::text::Version,
+        typography: u64,
         font: cosmic::iced::Font,
     ) -> Self {
         use iced::advanced::text::Paragraph as _;
@@ -659,6 +661,7 @@ impl CaptionMetrics {
         let full_width = full.min_bounds().width.ceil();
         Self {
             font_version,
+            typography,
             font,
             labels,
             label_widths,
@@ -673,13 +676,15 @@ impl CaptionMetrics {
 impl TextCache {
     fn ensure_metrics(&mut self) -> &CaptionMetrics {
         let font_version = font_system_version();
+        let typography = design::typography_epoch();
         let font = cosmic::font::default();
-        let stale = self
-            .metrics
-            .as_ref()
-            .is_none_or(|cached| cached.font_version != font_version || cached.font != font);
+        let stale = self.metrics.as_ref().is_none_or(|cached| {
+            cached.font_version != font_version
+                || cached.typography != typography
+                || cached.font != font
+        });
         if stale {
-            self.metrics = Some(CaptionMetrics::measure(font_version, font));
+            self.metrics = Some(CaptionMetrics::measure(font_version, typography, font));
             #[cfg(test)]
             {
                 self.metrics_builds += 1;
@@ -1730,6 +1735,23 @@ pub(super) mod tests {
                 .metrics_builds,
             1
         );
+    }
+
+    #[test]
+    fn the_captions_are_measured_again_after_a_typography_change() {
+        let mut text = TextCache::default();
+        text.ensure_metrics();
+        text.ensure_metrics();
+        assert_eq!(text.metrics_builds, 1);
+
+        // As measured before the last change, which may have been of the size
+        // alone.
+        let metrics = text.metrics.as_mut().unwrap();
+        metrics.typography = metrics.typography.wrapping_sub(1);
+        text.drawn_generation = Some(3);
+        text.ensure_metrics();
+        assert_eq!(text.metrics_builds, 2);
+        assert_eq!(text.drawn_generation, None, "the figures are shaped again");
     }
 
     #[test]

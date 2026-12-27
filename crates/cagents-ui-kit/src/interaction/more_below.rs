@@ -64,11 +64,11 @@ struct Reach {
 }
 
 /// The widget's state: its content's reach, and the notice it last drew
-/// with that notice's width, measured once as its words change.
+/// with that notice's width, measured once as its words or the typography change.
 #[derive(Default)]
 struct State {
     reach: Reach,
-    notice: std::cell::RefCell<Option<(String, f32)>>,
+    notice: std::cell::RefCell<Option<(String, u64, f32)>>,
 }
 
 #[derive(Default)]
@@ -286,16 +286,17 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             }
         }
         let words = (self.notice)(below);
+        let typography = design::typography_epoch();
         let natural = {
             let mut measured = state.notice.borrow_mut();
             match measured.as_ref() {
-                Some((said, width)) if *said == words => *width,
+                Some((said, set_in, width)) if *said == words && *set_in == typography => *width,
                 _ => {
                     use text::Paragraph as _;
                     let width =
                         <Renderer as text::Renderer>::Paragraph::with_text(notice(words.as_str()))
                             .min_width();
-                    *measured = Some((words.clone(), width));
+                    *measured = Some((words.clone(), typography, width));
                     width
                 }
             }
