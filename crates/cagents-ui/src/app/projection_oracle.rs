@@ -447,6 +447,10 @@ impl Cagents {
                             | palette_ui::Action::Query(_)
                             | palette_ui::Action::QueryEntered
                             | palette_ui::Action::Scrolled { .. }
+                            | palette_ui::Action::SavedCommand(
+                                palette_ui::command_run::Action::WaitDue(_)
+                                    | palette_ui::command_run::Action::WaitRead { .. }
+                            )
                     )
                     | Message::RunCommand(
                         workspace_widget::GlobalShortcut::CommandPalette
