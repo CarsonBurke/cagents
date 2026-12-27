@@ -3,12 +3,12 @@
 //!
 //! Both sides travel as JSON in a named operation, so a field added here
 //! needs a default.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CheckOutcome, Column, PullRequestState, Review, Scope,
+    Board, CheckOutcome, Column, PullRequestState, Review, Scope,
     holders::{Contributor, Standing},
 };
 use crate::{
@@ -145,6 +145,50 @@ pub struct PullRequest {
     pub checks: Option<CheckOutcome>,
     #[serde(default)]
     pub review: Option<Review>,
+    /// Whether it merges, as the board of its project has it while it is open.
+    /// Daemons up to 0.2.22 leave this out: there the board says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merges: Option<Merges>,
+}
+
+/// Whether an open pull request merges into its base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Merges {
+    Cleanly,
+    WithConflicts,
+    /// GitHub hasn't said, or the board doesn't have it as open.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Merges {
+    /// What `board` has of open pull request `number` of `project`.
+    pub fn on(board: &Board, project: &Path, number: u64) -> Self {
+        board
+            .items
+            .iter()
+            .filter(|item| item.project == project)
+            .filter_map(|item| item.pull_request.as_ref())
+            .filter(|pull| pull.number == number && pull.state == PullRequestState::Open)
+            .find_map(|pull| pull.mergeable)
+            .map_or(Self::Unknown, |cleanly| {
+                if cleanly {
+                    Self::Cleanly
+                } else {
+                    Self::WithConflicts
+                }
+            })
+    }
+
+    /// Whether it merges without conflicts, where that is known.
+    pub fn cleanly(self) -> Option<bool> {
+        match self {
+            Self::Cleanly => Some(true),
+            Self::WithConflicts => Some(false),
+            Self::Unknown => None,
+        }
+    }
 }
 
 impl PullRequest {
@@ -158,6 +202,7 @@ impl PullRequest {
             draft: false,
             checks: None,
             review: None,
+            merges: None,
         }
     }
 }
@@ -172,6 +217,7 @@ impl From<&super::PullRequest> for PullRequest {
             draft: known.draft,
             checks: known.checks.and_then(|checks| checks.outcome()),
             review: known.review,
+            merges: None,
         }
     }
 }

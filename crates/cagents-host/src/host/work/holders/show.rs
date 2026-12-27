@@ -13,7 +13,7 @@ use crate::{
     repository::ProcessExecutor,
     work::{
         Board, Forge, Item, ItemKey, Scope,
-        show::{Asked, Occupant, Place, PullRequest, Shown, Subject},
+        show::{Asked, Merges, Occupant, Place, PullRequest, Shown, Subject},
     },
 };
 use std::{
@@ -232,6 +232,9 @@ impl Handle {
         )?;
         if let Some(item) = item {
             shown.present = present(host, item, &shown)?;
+        }
+        if let Some(pull_request) = &mut shown.pull_request {
+            pull_request.merges = Some(Merges::on(board, project, pull_request.number));
         }
         match (wanted, &known.snapshot) {
             (Wanted::PullRequest(number), _) if known.forge == Forge::NotGitHub => Err(format!(

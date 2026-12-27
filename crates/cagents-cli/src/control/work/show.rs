@@ -14,9 +14,9 @@ use super::{
 use cagents::{
     agent::Provider,
     work::{
-        Board, PullRequestState, Request, Response, Scope,
+        PullRequestState, Request, Response, Scope,
         holders::{Contributor, Standing},
-        show::{Asked, Occupant, Shown, Subject},
+        show::{Asked, Merges, Occupant, Shown, Subject},
     },
 };
 use cagents_work_client::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
@@ -80,15 +80,18 @@ fn show_all_command(program: &str, subject: &str, project: Option<&Path>) -> Str
     command
 }
 
-/// Whether the shown open pull request merges cleanly, read from the project's
-/// cached Work board without rescanning. Returns `None` for closed or merged
-/// pull requests, pull requests off the board, or if the board could not be
-/// read.
+/// Whether the shown open pull request merges cleanly, as the project's cached
+/// Work board has it. Returns `None` for closed or merged pull requests, pull
+/// requests off the board, or if the board could not be read. An older daemon
+/// doesn't say, and then its whole board is read for it.
 fn read_mergeable(daemon: &mut Daemon, shown: &Shown) -> Option<bool> {
     let place = shown.project.as_ref()?;
     let pull = shown.pull_request.as_ref()?;
     if pull.state != Some(PullRequestState::Open) {
         return None;
+    }
+    if let Some(merges) = pull.merges {
+        return merges.cleanly();
     }
     let Response::Board(board) = daemon
         .send(
@@ -102,20 +105,7 @@ fn read_mergeable(daemon: &mut Daemon, shown: &Shown) -> Option<bool> {
     else {
         return None;
     };
-    board_mergeable(&board, &place.repository, pull.number)
-}
-
-fn board_mergeable(board: &Board, project: &Path, number: u64) -> Option<bool> {
-    board.items.iter().find_map(|item| {
-        let pull = item.pull_request.as_ref()?;
-        if item.project.as_path() != project
-            || pull.number != number
-            || pull.state != PullRequestState::Open
-        {
-            return None;
-        }
-        pull.mergeable
-    })
+    Merges::on(&board, &place.repository, pull.number).cleanly()
 }
 
 /// What the daemon says of `subject`, in the project a command covers.
