@@ -148,6 +148,10 @@ resumes a thread runs what is still queued: that is moved to
 CODEX_HOME/fixture-queue-ran.json.
 A thread/settings/update of the model and effort alone is taken for the turns
 after the running one, and reported when it changes them; null keeps what is set.
+With CODEX_HOME/fixture-deprecated-settings present, each thread/start and
+thread/resume is followed by the deprecation notice Codex 0.177 gives where
+config.toml still sets `[features].multi_agent`, and by a configWarning, as
+Codex repeats both at every thread it starts or resumes.
 """
 
 import sys
@@ -489,6 +493,22 @@ def workspace_sandbox(allowed):
             "networkAccess": allowed.get("network_access", False),
             "excludeTmpdirEnvVar": allowed.get("exclude_tmpdir_env_var", False),
             "excludeSlashTmp": allowed.get("exclude_slash_tmp", False)}
+
+
+def deprecated_settings_notices(codex_home):
+    """What Codex says of settings in config.toml at each thread it starts or
+    resumes: a deprecated feature it still honours, and one it ignored."""
+    return [
+        {"method": "deprecationNotice", "params": {
+            "summary": "`[features].multi_agent` is deprecated. It still controls the V1 fallback. "
+                       "`[agents].enabled = false` disables subagent tools even when the model selects "
+                       "a subagent version, unless `[features].multi_agent_v2` is enabled.",
+            "details": None}},
+        {"method": "configWarning", "params": {
+            "summary": "Ignored unknown value for model_reasoning_effort",
+            "details": "Expected one of: minimal, low, medium, high",
+            "path": str(Path(codex_home) / "config.toml"), "range": None}},
+    ]
 
 
 def resumed_sandbox(params, configured):
@@ -1223,6 +1243,8 @@ class Scenario:
                     output.write("[]")
             if method == "thread/start" and (Path(codex_home) / "fixture-rollouts").is_file():
                 write_rollout(codex_home, self.thread, params.get("cwd"))
+            if (Path(codex_home) / "fixture-deprecated-settings").is_file():
+                after.extend(deprecated_settings_notices(codex_home))
             if method == "thread/resume" and thread == self.thread \
                     and (Path(codex_home) / "fixture-goals").is_file():
                 self.unresumed = False
