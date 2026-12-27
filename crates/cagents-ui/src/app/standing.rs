@@ -15,7 +15,7 @@ pub(super) fn terminal_occupied(session: &TerminalSession) -> bool {
 /// Whether the turn the agent works on was asked to stop. Only a chat on
 /// screen has a current snapshot: another's may tell of a stop that is long
 /// over.
-fn stopping(runtime: &CardRuntime) -> bool {
+pub(super) fn stopping(runtime: &CardRuntime) -> bool {
     matches!(runtime, CardRuntime::Chat(runtime)
         if runtime.is_hydrated_live() && runtime.stopping_turn())
 }
