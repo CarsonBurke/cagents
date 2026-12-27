@@ -243,12 +243,13 @@ impl Cagents {
         }
     }
 
-    /// Whether the sidebar or an open Bot Inspector is showing pinned bots,
-    /// Bot Mode, or a focused bot pane, so changes refresh in the background
-    /// without waking when unused.
+    /// Whether the sidebar's Bots section or an open Bot Inspector is visible,
+    /// so daemon-reported changes refresh in the background even when zero bots
+    /// are pinned (`automation_subscription()` is already gated by `read_owed()`,
+    /// so this never polls while idle).
     fn sidebar_bots_visible(&self) -> bool {
-        self.sidebar_state.bot_mode()
-            || self.sidebar_model.bots.iter().any(|bot| bot.pinned)
+        self.notification_ui.has_bound_host()
+            || self.sidebar_state.bot_mode()
             || self.focused_bot_id().is_some()
     }
 
@@ -281,6 +282,9 @@ impl Cagents {
         if self.automation_ui.list_loaded() {
             self.bot_inspector
                 .cache
+                .retain(|id, _| live_ids.contains(id));
+            self.bot_inspector
+                .errors
                 .retain(|id, _| live_ids.contains(id));
         }
         let bots = self
@@ -331,11 +335,38 @@ impl Cagents {
         self.sidebar_model.set_bots(bots);
     }
 
-    /// Opens or focuses a Bot from the sidebar: if the bot already has a live
-    /// chat/terminal pane, focuses it directly (navigating to its channel or
-    /// mounting it in the active strip for project-agnostic bots); otherwise
-    /// opens the Bots view directly on that bot.
+    /// Opens or focuses a Bot from the sidebar: if the bot already has an open
+    /// or live chat/terminal pane, focuses or reopens it directly (navigating
+    /// to its channel or mounting it in the active strip for project-agnostic
+    /// bots); otherwise opens the Bots view directly on that bot without
+    /// leaving a stale error toast.
     pub(super) fn open_bot(&mut self, id: uuid::Uuid) -> Task<Message> {
+        if self.workspace.pending_close().is_some() {
+            return Task::none();
+        }
+        let load_inspector = self.ensure_bot_loaded(id);
+
+        // 1. Focus an already-visible pane matching this bot (even if its
+        //    live agent has already departed from the workspace model).
+        let existing = self
+            .workspace
+            .order()
+            .find(|&card| self.card_bot_id(card) == Some(id));
+        if let Some(card) = existing {
+            let focus = self.dispatch(Message::FocusCard(card));
+            self.sync_sidebar_bots();
+            return Task::batch([focus, load_inspector]);
+        }
+
+        // 2. Reveal an already-open pane in another loaded channel/worktree,
+        //    or rehome an open project-agnostic bot pane into the active strip.
+        if let Some(open) = self.reveal_open_bot_card(id) {
+            self.sync_sidebar_bots();
+            return Task::batch([open, load_inspector]);
+        }
+
+        // 3. Reopen or adopt a live bot agent directly (never routing through
+        //    `reopen_closed_chat(..., allow_automation = false)`).
         let preferred_agent_id = self
             .automation_ui
             .summaries()
@@ -360,22 +391,155 @@ impl Cagents {
             })
             .cloned();
 
-        let load_inspector = self.ensure_bot_loaded(id);
-        if let Some(agent) = live_agent {
-            let card = CardId::from_uuid(agent.id.as_uuid());
-            if self.workspace.order().any(|shown| shown == card) {
-                let focus = self.dispatch(Message::FocusCard(card));
-                self.sync_sidebar_bots();
-                return Task::batch([focus, load_inspector]);
-            }
-            if let Some(open) = self.open_agent_pane(&agent, "") {
-                self.sync_sidebar_bots();
-                return Task::batch([open, load_inspector]);
-            }
+        if let Some(agent) = live_agent
+            && let Some(open) = self.open_live_bot_agent(id, &agent)
+        {
+            self.sync_sidebar_bots();
+            return Task::batch([open, load_inspector]);
         }
+
         let open = self.open_automation(id);
         self.sync_sidebar_bots();
         Task::batch([open, load_inspector])
+    }
+
+    /// Reveals an already-open card for `id` that is currently off-strip.
+    fn reveal_open_bot_card(&mut self, id: uuid::Uuid) -> Option<Task<Message>> {
+        let card_id = self
+            .durable
+            .cards
+            .iter()
+            .find(|card| {
+                card.existence.is_open()
+                    && !self.returned_close_is_hidden(card.id)
+                    && self.card_bot_id(card.id) == Some(id)
+            })
+            .map(|card| card.id)?;
+
+        if let Some(channel_id) = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.cards.contains(&card_id))
+            .filter(|channel| self.sidebar_model.project(channel.project_id).is_some())
+            .map(|channel| channel.id)
+        {
+            let selected = self.navigate_to_channel(channel_id);
+            let focus = self.dispatch(Message::FocusCard(card_id));
+            return Some(Task::batch([selected, focus]));
+        }
+
+        if self.is_project_agnostic_bot(id) {
+            self.retain_local_pane(card_id);
+            let rehome = self.rehome_utility_card(card_id);
+            let focus = self.dispatch(Message::FocusCard(card_id));
+            return Some(Task::batch([rehome, focus]));
+        }
+
+        if let Some(scope) = self.durable.card_scopes.get(&card_id).cloned()
+            && !self.project_ui.deleting_directory(&scope)
+            && self.worktree_view_scope(&scope).is_some()
+        {
+            let selected = self.navigate_to_worktree(scope, false);
+            let focus = self.dispatch(Message::FocusCard(card_id));
+            return Some(Task::batch([selected, focus]));
+        }
+
+        None
+    }
+
+    /// Reopens or mounts a live persistent bot's agent pane directly when
+    /// explicitly chosen from the sidebar. Clears any local close tombstone
+    /// instead of rejecting automation panes, and returns `None` silently when
+    /// a project-scoped bot's project/worktree is closed so `open_bot` can
+    /// fall back to `open_automation(id)` without a stale red error toast.
+    fn open_live_bot_agent(
+        &mut self,
+        id: uuid::Uuid,
+        agent: &crate::agent_execution::Agent,
+    ) -> Option<Task<Message>> {
+        use crate::agent_execution::{HostedSession, Placement, Surface};
+
+        if self.workspace.pending_close().is_some() {
+            return None;
+        }
+        if self.is_project_agnostic_bot(id) {
+            return self.open_project_agnostic_bot_pane(agent);
+        }
+
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        let placement = self.workspace_model.agent_view_scope(agent).cloned()?;
+        match &placement {
+            Placement::Channel(channel_id) => {
+                let channel = self
+                    .durable
+                    .channels
+                    .iter()
+                    .find(|channel| channel.id == *channel_id)?;
+                self.sidebar_model.project(channel.project_id)?;
+            }
+            Placement::Worktree { path, .. } => {
+                if self.project_ui.deleting_directory(path)
+                    || self.worktree_view_scope(path).as_ref() != Some(&placement)
+                {
+                    return None;
+                }
+            }
+        }
+
+        let shown = self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+            && !self.returned_close_is_hidden(card);
+        if !shown {
+            let has_complete_session = match agent.spec.surface {
+                Surface::Chat => agent
+                    .session
+                    .as_ref()
+                    .is_some_and(HostedSession::has_complete_proof),
+                Surface::Terminal => agent
+                    .console
+                    .as_ref()
+                    .map(|console| HostedSession::Terminal(console.clone()))
+                    .is_some_and(|session| session.has_complete_proof()),
+            };
+            if !has_complete_session || self.refuse_workspace_write() {
+                return None;
+            }
+            if self.closed_pane(card).is_some() || self.shared_views.closed.contains(&card) {
+                self.shared_views.closed.remove(&card);
+                self.recently_closed.retain(|(closed, _)| closed.id != card);
+                let returning_as_chat = matches!(agent.session, Some(HostedSession::Chat(_)))
+                    && agent.console.is_none();
+                if returning_as_chat {
+                    self.let_closed_card_return(card);
+                } else {
+                    let durable = Arc::make_mut(&mut self.durable);
+                    for channel in &mut durable.channels {
+                        channel.cards.retain(|member| *member != card);
+                        if channel.focused == Some(card) {
+                            channel.focused = channel.cards.first().copied();
+                        }
+                    }
+                    if let Some(pos) = durable
+                        .cards
+                        .iter()
+                        .position(|existing| existing.id == card)
+                    {
+                        durable.cards.remove(pos);
+                    }
+                    durable.card_scopes.remove(&card);
+                }
+            }
+        }
+
+        let selected = match &placement {
+            Placement::Channel(channel_id) => self.navigate_to_channel(*channel_id),
+            Placement::Worktree { path, .. } => self.navigate_to_worktree(path.clone(), false),
+        };
+        let adopted = self.adopt_execution_agent(agent).unwrap_or_else(Task::none);
+        let focus = self.dispatch(Message::FocusCard(card));
+        Some(Task::batch([adopted, selected, focus]))
     }
 
     /// Opens the Bots pane with a new draft preconfigured as a persistent,
@@ -700,6 +864,13 @@ impl Cagents {
         let wrote_placeholder = matches!(action, Action::Placeholder(_));
         let starts_new = matches!(action, Action::New);
         let received_automation = matches!(action, Action::Received { .. });
+        let received_selected_id = match &action {
+            Action::Received { result, .. } => match result.as_ref() {
+                Ok(crate::automations::Response::Automation(automation)) => Some(automation.id),
+                _ => None,
+            },
+            _ => None,
+        };
         let effect = self.automation_ui.update(action);
         if let Some(selected) = self.automation_ui.selected_automation() {
             self.bot_inspector
@@ -708,7 +879,7 @@ impl Cagents {
         }
         self.sync_sidebar_bots();
         let refresh_inspector = if received_automation {
-            self.refresh_focused_bot_inspector()
+            self.refresh_bot_inspectors_after_receive(received_selected_id)
         } else {
             Task::none()
         };
@@ -957,6 +1128,9 @@ impl Cagents {
     ) -> Option<Task<Message>> {
         use crate::agent_execution::{HostedSession, Origin, Surface};
 
+        if self.workspace.pending_close().is_some() {
+            return None;
+        }
         let card_id = CardId::from_uuid(agent.id.as_uuid());
         let session = match agent.spec.surface {
             Surface::Chat => agent.session.clone(),
@@ -967,17 +1141,30 @@ impl Cagents {
         if self
             .card_state(card_id)
             .is_some_and(|card| card.existence.is_open())
+            && !self.returned_close_is_hidden(card_id)
         {
             self.retain_local_pane(card_id);
             if self.workspace.order().any(|shown| shown == card_id) {
                 return Some(self.dispatch(Message::FocusCard(card_id)));
             }
             let rehome = self.rehome_utility_card(card_id);
-            Arc::make_mut(&mut self.durable)
-                .card_scopes
-                .insert(card_id, agent.spec.target.directory.clone());
             let focus = self.dispatch(Message::FocusCard(card_id));
             return Some(Task::batch([rehome, focus]));
+        }
+
+        if self.refuse_workspace_write() {
+            return None;
+        }
+        if self.closed_pane(card_id).is_some() || self.shared_views.closed.contains(&card_id) {
+            self.shared_views.closed.remove(&card_id);
+            self.recently_closed
+                .retain(|(closed, _)| closed.id != card_id);
+            if self
+                .card_state(card_id)
+                .is_some_and(|card| !card.existence.is_open())
+            {
+                self.let_closed_card_return(card_id);
+            }
         }
 
         let bot_name = match agent.origin {
@@ -1025,9 +1212,10 @@ impl Cagents {
         } else {
             durable.cards.insert(durable_index, card);
         }
-        durable
-            .card_scopes
-            .insert(card_id, agent.spec.target.directory.clone());
+        // Leave `card_scopes` unset so `register_channel_card` files the pane
+        // in the active channel or worktree (and `restore_home` keeps it when
+        // opened from Workspace home).
+        durable.card_scopes.remove(&card_id);
         durable.focused = Some(card_id);
         self.register_channel_card(card_id);
         self.retain_local_pane(card_id);

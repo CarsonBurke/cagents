@@ -827,11 +827,21 @@ impl Cagents {
                 };
                 Task::batch([refresh, focus])
             }
-            SidebarAction::ExitBotMode
-            | SidebarAction::ToggleBotsSection
+            SidebarAction::ExitBotMode => {
+                if !self.modal_is_open() {
+                    let target = match self.projects_sidebar_mode() {
+                        sidebar::SidebarMode::Expanded => sidebar::bots_heading_focus_id(),
+                        sidebar::SidebarMode::Compact => sidebar::bots_more_focus_id(),
+                    };
+                    iced::widget::operation::focus(target).map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                }
+            }
+            SidebarAction::ToggleBotsSection
             | SidebarAction::BotSearchChanged(_) => Task::none(),
             SidebarAction::OpenBot(id) => self.open_bot(id),
-            SidebarAction::TogglePinBot { id, pinned, .. } => {
+            SidebarAction::TogglePinBot { id, pinned } => {
                 self.handle_bot_inspector(bot_inspector::Action::TogglePin { id, pinned })
             }
             SidebarAction::NewBot => self.open_new_bot(),

@@ -24,10 +24,25 @@ pub(super) fn bots_heading_label(attention: usize) -> String {
     }
 }
 
+/// Computes two-letter initials for a bot's circular avatar from the first
+/// alphanumeric character of its first two words (e.g. `WhatsApp Bot` -> `WB`,
+/// `Merged worktree check` -> `MW`), falling back to `project_identity(name).0`
+/// for single-word or non-word names.
+pub(super) fn bot_initials(name: &str) -> String {
+    let mut word_initials = name
+        .split_whitespace()
+        .filter_map(|word| word.chars().find(|ch| ch.is_alphanumeric()));
+    match (word_initials.next(), word_initials.next()) {
+        (Some(first), Some(second)) => format!("{first}{second}").to_uppercase(),
+        _ => project_identity(name).0,
+    }
+}
+
 /// Circular identity chip for a bot: initials on a deterministic dark color,
 /// contrasting with projects' rounded-square chips.
-pub fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<'a, Message> {
-    let (initials, color) = project_identity(name);
+fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<'a, Message> {
+    let (_, color) = project_identity(name);
+    let initials = bot_initials(name);
     let opacity = if muted { 0.5 } else { 1.0 };
     let text_size = if size >= 20.0 {
         design::TEXT_CAPTION
@@ -130,11 +145,7 @@ fn bot_tooltip(bot: &SidebarBot) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BotMenuAction {
     Open(uuid::Uuid),
-    TogglePin {
-        id: uuid::Uuid,
-        revision: u64,
-        pinned: bool,
-    },
+    TogglePin { id: uuid::Uuid, pinned: bool },
     EnterBotMode,
 }
 
@@ -144,15 +155,7 @@ impl widget::menu::Action for BotMenuAction {
     fn message(&self) -> SidebarAction {
         match *self {
             Self::Open(id) => SidebarAction::OpenBot(id),
-            Self::TogglePin {
-                id,
-                revision,
-                pinned,
-            } => SidebarAction::TogglePinBot {
-                id,
-                revision,
-                pinned,
-            },
+            Self::TogglePin { id, pinned } => SidebarAction::TogglePinBot { id, pinned },
             Self::EnterBotMode => SidebarAction::EnterBotMode,
         }
     }
@@ -168,7 +171,6 @@ fn with_bot_context_menu(
         return content;
     }
     let id = bot.id;
-    let revision = bot.revision;
     let pinned = bot.pinned;
     crate::interaction::context_menu_lazy(content, move || {
         let mut entries = vec![
@@ -190,7 +192,6 @@ fn with_bot_context_menu(
                 }),
                 BotMenuAction::TogglePin {
                     id,
-                    revision,
                     pinned: !pinned,
                 },
             ),
@@ -269,7 +270,6 @@ fn bot_row(
         .on_press_maybe(gated(
             SidebarAction::TogglePinBot {
                 id: bot.id,
-                revision: bot.revision,
                 pinned: !bot.pinned,
             },
             modal_open,
@@ -289,6 +289,16 @@ fn bot_row(
     with_bot_context_menu(mounted, bot, modal_open, in_bot_mode)
 }
 
+/// Focus ID for the expanded Bots section heading.
+pub fn bots_heading_focus_id() -> Id {
+    stable_id("bots.heading")
+}
+
+/// Focus ID for the compact rail "More bots" control.
+pub fn bots_more_focus_id() -> Id {
+    stable_id("bots.more")
+}
+
 /// The Bots section rendered above Projects in the normal sidebar (expanded or
 /// compact rail).
 pub(super) fn section(
@@ -299,11 +309,19 @@ pub(super) fn section(
     modal_open: bool,
 ) -> Option<Element<'static, SidebarAction>> {
     let attention_mode = nav.filter == SidebarFilter::Attention;
+    let searching = !compact && nav.controls_expanded && !nav.query.trim().is_empty();
+    let search_query = if searching {
+        fold(nav.query.trim())
+    } else {
+        Box::from("")
+    };
 
     let listed: Vec<&SidebarBot> = bots
         .iter()
         .filter(|bot| {
-            if attention_mode {
+            if searching {
+                bot_matches(bot, &search_query) && (!attention_mode || bot.needs_attention())
+            } else if attention_mode {
                 bot.needs_attention()
             } else {
                 bot.pinned
@@ -322,8 +340,9 @@ pub(super) fn section(
             .count(),
     );
 
-    // In Attention mode with no bots needing attention, don't occupy empty space.
-    if attention_mode && listed.is_empty() {
+    // When filtering by Attention or searching with no matching bots, don't
+    // occupy empty space above Projects.
+    if (attention_mode || searching) && listed.is_empty() {
         return None;
     }
 
@@ -358,7 +377,7 @@ pub(super) fn section(
                     grid.rail(Icon::More.handle().icon().size(rail::CHILD_GLYPH), badges),
                     false,
                 )
-                .id(stable_id("bots.more"))
+                .id(bots_more_focus_id())
                 .name(label.clone())
                 .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
             cells.push(grid.mount(crate::interaction::tooltip(more, label)));
@@ -372,7 +391,7 @@ pub(super) fn section(
         ));
     }
 
-    let collapsed = nav.bots_collapsed && !attention_mode;
+    let collapsed = nav.bots_collapsed && !attention_mode && !searching;
     let heading_name = bots_heading_label(total_attention);
     let mut heading_parts: Vec<Element<'static, SidebarAction>> =
         vec![design::heading("Bots").into()];
@@ -396,7 +415,7 @@ pub(super) fn section(
     .class(row_button_style::<false, false, SIDEBAR_FILL>(false))
     .padding([2.0, space::XS])
     .name(heading_name.clone())
-    .id(stable_id("bots.heading"))
+    .id(bots_heading_focus_id())
     .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
 
     let mut header_row: Vec<Element<'static, SidebarAction>> = vec![
@@ -412,7 +431,7 @@ pub(super) fn section(
             gated(SidebarAction::NewBot, modal_open),
             stable_id("bots.new"),
         ));
-        if !bots.is_empty() {
+        if !bots.is_empty() && !searching {
             header_row.push(icon_action(
                 if collapsed {
                     Icon::ChevronRight
@@ -438,12 +457,13 @@ pub(super) fn section(
             .width(Length::Fill),
     );
 
+    let highlight_query = if searching { nav.query.as_str() } else { "" };
     if !collapsed {
         if listed.len() > 6 {
             let rows = widget::column::with_children(
                 listed
                     .into_iter()
-                    .map(|bot| bot_row(bot, "", false, modal_open, false))
+                    .map(|bot| bot_row(bot, highlight_query, false, modal_open, false))
                     .collect::<Vec<_>>(),
             )
             .width(Length::Fill);
@@ -452,6 +472,7 @@ pub(super) fn section(
                     widget::scrollable(rows)
                         .id(stable_id("bots.pinned.scroll"))
                         .direction(sidebar_scroll_direction())
+                        .class(cosmic::style::iced::Scrollable::Minimal)
                         .width(Length::Fill),
                 )
                 .max_height(220.0)
@@ -459,10 +480,10 @@ pub(super) fn section(
             );
         } else {
             for bot in listed {
-                col = col.push(bot_row(bot, "", false, modal_open, false));
+                col = col.push(bot_row(bot, highlight_query, false, modal_open, false));
             }
         }
-        if !attention_mode && !bots.is_empty() {
+        if !attention_mode && !searching && !bots.is_empty() {
             let label_text = if unpinned_count > 0 {
                 format!(
                     "{unpinned_count} more {}",
@@ -518,7 +539,7 @@ pub(super) fn section(
                 );
             let more = grid
                 .control(content, false)
-                .id(stable_id("bots.more"))
+                .id(bots_more_focus_id())
                 .name(format!("{label_text}, switch sidebar to Bots"))
                 .on_press_maybe(gated(SidebarAction::EnterBotMode, modal_open));
             col = col.push(grid.mount(more));
@@ -548,6 +569,12 @@ pub(super) fn bot_mode_header<'a>(
                     "New bot",
                     gated(SidebarAction::NewBot, modal_open),
                     stable_id("bots.new"),
+                ),
+                icon_action(
+                    Icon::History,
+                    "Run history & commands",
+                    gated(SidebarAction::OpenAutomations, modal_open),
+                    stable_id("bots.manage"),
                 ),
             ])
             .align_x(Alignment::Center)
@@ -606,6 +633,7 @@ pub fn bot_search_focus_id() -> Id {
 
 /// Filter input for Bot Mode (expanded sidebar only).
 pub(super) fn bot_mode_search<'a>(
+    bots: &'a [SidebarBot],
     state: &'a SidebarState,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
@@ -614,6 +642,32 @@ pub(super) fn bot_mode_search<'a>(
         .width(Length::Fill);
     if !modal_open {
         input = input.on_input(SidebarAction::BotSearchChanged);
+        let query = fold(state.nav.bot_query.trim());
+        let first_action = bots
+            .iter()
+            .filter(|b| b.pinned && bot_matches(b, &query))
+            .chain(bots.iter().filter(|b| !b.pinned && bot_matches(b, &query)))
+            .next()
+            .map(|bot| SidebarAction::OpenBot(bot.id))
+            .or_else(|| {
+                let existing_builtins: HashSet<&str> = bots
+                    .iter()
+                    .filter_map(|bot| bot.builtin_key.as_deref())
+                    .collect();
+                builtin::KEYS
+                    .iter()
+                    .copied()
+                    .filter(|key| !existing_builtins.contains(*key))
+                    .find(|key| {
+                        query.is_empty()
+                            || builtin::name(key)
+                                .is_some_and(|name| search_score(&fold(name), &query).is_some())
+                    })
+                    .map(SidebarAction::AddBuiltinBot)
+            });
+        if let Some(action) = first_action {
+            input = input.on_submit(move |_| action.clone());
+        }
         if !state.nav.bot_query.is_empty() {
             input = input.trailing_icon(crate::ui_controls::field::clear(
                 SidebarAction::BotSearchChanged(String::new()),
@@ -713,9 +767,16 @@ pub(super) fn bot_mode_list(
             let name = builtin::name(key).unwrap_or(key);
             let desc = builtin::description(key).unwrap_or("");
             let grid = RowGrid::child(false);
+            let label = search_label(
+                name,
+                &nav.bot_query,
+                CHILD_ROW_TEXT_SIZE,
+                RowInk::Idle.text_class(),
+                TitleWeight::Row,
+            );
             let content = grid.content(
                 Icon::Plus.handle().icon().size(CHILD_ROW_ICON_SIZE),
-                Some(design::body(name).into()),
+                Some(label),
                 None,
             );
             let control = grid

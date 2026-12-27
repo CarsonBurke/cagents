@@ -1399,14 +1399,67 @@ impl Draft {
             || self.reuse;
     }
 
+    /// Validates the shell-command trigger fields as entered.
+    fn shell_command_when(&self) -> Result<When, String> {
+        let command = self.trigger_command.clone();
+        if command.trim().is_empty()
+            || command.len() > crate::automations::MAX_PRECHECK_BYTES
+            || command.contains('\0')
+        {
+            return Err(format!(
+                "A command trigger must contain 1–{} bytes without NUL characters",
+                crate::automations::MAX_PRECHECK_BYTES
+            ));
+        }
+        let interval_seconds = self
+            .trigger_interval
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|s| {
+                (crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS
+                    ..=crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS)
+                    .contains(s)
+            })
+            .ok_or_else(|| {
+                format!(
+                    "Command trigger interval must be between {} and {} seconds",
+                    crate::automations::MIN_COMMAND_TRIGGER_INTERVAL_SECONDS,
+                    crate::automations::MAX_COMMAND_TRIGGER_INTERVAL_SECONDS
+                )
+            })?;
+        let timeout_seconds = self
+            .trigger_timeout
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|s| (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(s))
+            .ok_or_else(|| {
+                format!(
+                    "Command trigger timeout must be between 1 and {} seconds",
+                    crate::automations::MAX_PRECHECK_SECONDS
+                )
+            })?;
+        Ok(When::ShellCommand {
+            command,
+            interval_seconds,
+            timeout_seconds,
+        })
+    }
+
     /// Whether a refusal to save is about something under "Show more
     /// settings": a model's effort, or anything once what, when and where are
     /// filled in.
     fn refused_for_hidden_setting(&self, models: &Models) -> bool {
+        let visible_trigger_valid = match self.trigger {
+            0 => self.schedule().is_ok(),
+            SHELL_COMMAND_TRIGGER => self.shell_command_when().is_ok(),
+            _ => true,
+        };
         self.launch.check(self.models(models)).is_err()
             || ((self.runs_command().is_some() || !self.prompt.text().trim().is_empty())
                 && (self.project_agnostic || self.target.is_some())
-                && (self.trigger != 0 || self.schedule().is_ok()))
+                && visible_trigger_valid)
     }
 
     #[cfg(test)]
@@ -1487,23 +1540,7 @@ impl Draft {
             EXTERNAL_TRIGGER => When::External {
                 label: optional(&self.trigger_label),
             },
-            SHELL_COMMAND_TRIGGER => {
-                let interval_seconds = self
-                    .trigger_interval
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| "Enter how many seconds between checks (at least 10)")?;
-                let timeout_seconds = self
-                    .trigger_timeout
-                    .trim()
-                    .parse::<u32>()
-                    .map_err(|_| "Enter the trigger command timeout in seconds (1 to 300)")?;
-                When::ShellCommand {
-                    command: self.trigger_command.clone(),
-                    interval_seconds,
-                    timeout_seconds,
-                }
-            }
+            SHELL_COMMAND_TRIGGER => self.shell_command_when()?,
             STEWARD_QUEUE => When::StewardQueue {
                 scope: self.scope,
                 at_once: self.at_once,
@@ -1593,7 +1630,11 @@ impl Draft {
             bot: crate::automations::BotOptions {
                 pinned: self.pinned,
                 project_agnostic: self.project_agnostic,
-                extra_triggers: self.extra_triggers.clone(),
+                extra_triggers: if self.answers_prompts() || self.stewards() {
+                    Vec::new()
+                } else {
+                    self.extra_triggers.clone()
+                },
             },
         };
         value.validate()?;
@@ -5442,36 +5483,34 @@ impl State {
                                 .icon(crate::ui_controls::Icon::Alarm.handle()),
                         )
                     } else {
-                        // The built-in ones arrive with the first project, so
-                        // without one the list isn't known to be empty.
-                        let placeholder = crate::ui_controls::placeholder(if self.has_targets {
-                            "No automations yet"
-                        } else {
-                            "Open a project to use automations"
-                        })
+                        // Project-agnostic bots work without an open project,
+                        // while built-ins and project-scoped automations need one.
+                        let placeholder = crate::ui_controls::placeholder("No automations yet")
                             .icon(crate::ui_controls::Icon::Alarm.handle())
                             .detail(if self.has_targets {
                                 "Run an agent on a schedule, or when an agent asks for permission, in an open project. Automations keep running while this window is closed."
                             } else {
-                                "Run an agent on a schedule, or when an agent asks for permission. Open a project folder first: automations run in one."
+                                "Create a project-agnostic bot now, or open a project folder to run project-scoped automations and built-ins. Bots keep running while this window is closed."
                             });
-                        Some(match removed_builtins.first() {
-                            Some(key) => {
-                                let add = crate::ui_controls::button::secondary(format!(
-                                    "Add {}",
-                                    builtin::name(key).unwrap_or(key)
-                                ))
-                                .on_press_maybe(
-                                    (!busy && self.has_targets && !self.list_settling())
-                                        .then_some(Action::AddBuiltin(key)),
-                                );
-                                placeholder.action(if self.has_targets {
-                                    add
-                                } else {
-                                    add.disabled_reason(NEEDS_PROJECT)
-                                })
+                        Some(if self.has_targets {
+                            match removed_builtins.first() {
+                                Some(key) => placeholder.action(
+                                    crate::ui_controls::button::secondary(format!(
+                                        "Add {}",
+                                        builtin::name(key).unwrap_or(key)
+                                    ))
+                                    .on_press_maybe(
+                                        (!busy && !self.list_settling())
+                                            .then_some(Action::AddBuiltin(key)),
+                                    ),
+                                ),
+                                None => placeholder,
                             }
-                            None => placeholder,
+                        } else {
+                            placeholder.action(
+                                crate::ui_controls::button::secondary("New bot")
+                                    .on_press_maybe((!busy).then_some(Action::New)),
+                            )
                         })
                     };
                     if let Some(empty) = empty {

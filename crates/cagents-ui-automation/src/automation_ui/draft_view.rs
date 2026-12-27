@@ -160,6 +160,11 @@ impl Draft {
                     .name("At once"),
                 ))
                 .push(self.placeholders());
+            if !self.extra_triggers.is_empty() {
+                schedule = schedule.push(crate::design::caption(
+                    "Saving with this trigger will remove the existing additional triggers.",
+                ));
+            }
         } else if self.answers_prompts() {
             schedule = schedule
                 .push(form_row(
@@ -174,6 +179,11 @@ impl Draft {
                 .push(crate::design::caption(
                     "Each run is given the permission requests that are waiting. It answers each as you would, or leaves it for you, and you can always answer first. An automation for one project goes before one for every project.",
                 ));
+            if !self.extra_triggers.is_empty() {
+                schedule = schedule.push(crate::design::caption(
+                    "Saving with this trigger will remove the existing additional triggers.",
+                ));
+            }
         } else if self.is_external() {
             schedule = schedule
                 .push(row_input(
@@ -506,6 +516,12 @@ impl Draft {
         if self.project_agnostic {
             column = column.push(crate::design::caption(
                 "Runs in its own persistent bot workspace and keeps running even when no project folders are open.",
+            ));
+            return column.into();
+        }
+        if self.targets.is_empty() {
+            column = column.push(crate::design::caption(
+                "No project folders are open. Open a project folder to run this bot in a project, or keep “Project-agnostic bot” checked.",
             ));
             return column.into();
         }

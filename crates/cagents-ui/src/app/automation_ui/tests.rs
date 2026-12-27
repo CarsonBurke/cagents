@@ -580,9 +580,11 @@ fn opening_shows_the_list_read_ahead_without_waiting() {
         Ok(Response::Listed(vec![automation().summary(None)])),
     );
 
-    // Out of sight, a later change waits for the pane.
+    // With the sidebar Bots section always shown while the window is unoccluded,
+    // daemon changes refresh the sidebar even when no bots are pinned and the
+    // Automations pane is closed.
     drop(app.update_notifications(NotificationAction::AutomationsChanged));
-    assert_eq!(app.automation_subscription().units(), 0);
+    assert_ne!(app.automation_subscription().units(), 0);
 
     drop(app.open_automations());
     assert!(app.automation_ui.has_read());

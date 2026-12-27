@@ -159,6 +159,7 @@ impl<T> std::ops::Deref for FastEq<T> {
 pub(super) struct SidebarProjectsProps {
     compact: bool,
     modal_open: bool,
+    bots_needing_attention: bool,
     drawn_followed_card: Option<CardId>,
     device: Option<String>,
     beside_start_page: bool,
@@ -184,6 +185,7 @@ impl SidebarProjectsProps {
         Self {
             compact,
             modal_open,
+            bots_needing_attention: model.bots.iter().any(SidebarBot::needs_attention),
             drawn_followed_card: state.drawn_followed_card(),
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
@@ -300,7 +302,6 @@ pub(super) fn view_inner<'a>(
                 compact,
                 width,
                 modal_open,
-                state.automation_attention,
                 shortcuts,
                 corner
                     .controls
@@ -319,7 +320,7 @@ pub(super) fn view_inner<'a>(
         );
         if !compact {
             content = content.push(
-                widget::container(bots::bot_mode_search(state, modal_open))
+                widget::container(bots::bot_mode_search(&model.bots, state, modal_open))
                     .class(theme::Container::Primary)
                     .padding(design::with_vertical_rail(Padding::from([
                         space::S,
@@ -1023,7 +1024,6 @@ pub(super) fn utilities<'a>(
     compact: bool,
     width: f32,
     modal_open: bool,
-    automation_attention: usize,
     shortcuts: &crate::settings::KeyboardShortcuts,
     controls: Option<WindowControls>,
 ) -> Element<'a, SidebarAction> {
@@ -1098,7 +1098,6 @@ pub(super) fn utilities<'a>(
             .width(inset(controls.width, 2.0 * space::XS + space::XXS))
             .into()
     });
-    let _ = automation_attention;
     window_gestures(row(leading
         .into_iter()
         .chain([settings, work, fill(), toggle])
@@ -1260,13 +1259,25 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     } else {
                         // Nothing needs the user, though agents are still at work.
                         widget::column::with_children(vec![
-                            empty(nav, compact, modal_open, props.beside_start_page),
+                            empty(
+                                nav,
+                                compact,
+                                modal_open,
+                                props.beside_start_page,
+                                props.bots_needing_attention,
+                            ),
                             in_progress,
                         ])
                         .into()
                     }
                 }
-                None => empty(nav, compact, modal_open, props.beside_start_page),
+                None => empty(
+                    nav,
+                    compact,
+                    modal_open,
+                    props.beside_start_page,
+                    props.bots_needing_attention,
+                ),
             },
             nav.filter,
             sticky_viewport,
@@ -1511,6 +1522,7 @@ pub(super) fn empty(
     compact: bool,
     modal_open: bool,
     beside_start_page: bool,
+    bots_needing_attention: bool,
 ) -> Element<'static, SidebarAction> {
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let (icon_name, title, detail, action_label, action) = if searching {
@@ -1529,6 +1541,13 @@ pub(super) fn empty(
                 "",
                 "Open folder",
                 SidebarAction::OpenRepositoryPicker,
+            ),
+            SidebarFilter::Attention if bots_needing_attention => (
+                Icon::Check,
+                "No projects need attention",
+                "Bots needing attention are listed above.",
+                "Show all",
+                SidebarAction::SetFilter(SidebarFilter::All),
             ),
             SidebarFilter::Attention => (
                 Icon::Check,

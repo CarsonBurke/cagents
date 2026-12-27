@@ -233,6 +233,16 @@ impl Cagents {
         }
         if focus_changed {
             tasks.push(self.acknowledge_active_pane());
+            if !self.sidebar_model.bots.is_empty() {
+                self.sync_sidebar_bots();
+            }
+            if let Some(card) = focused
+                && self.pane_inspectors.is_visible(card)
+                && let Some(bot_id) = self.card_bot_id(card)
+                && !self.bot_inspector.cache.contains_key(&bot_id)
+            {
+                tasks.push(self.ensure_bot_loaded(bot_id));
+            }
         }
         if self.chrome_ui.tabs_focus != focused {
             self.chrome_ui.tabs_focus = focused;

@@ -60,7 +60,9 @@ pub use digest::{
 mod attention_inputs;
 
 mod bots;
-pub use bots::{bot_chip, bot_search_focus_id};
+#[cfg(test)]
+use bots::bot_initials;
+pub use bots::{bot_search_focus_id, bots_heading_focus_id, bots_more_focus_id};
 
 mod members;
 pub use members::{
@@ -4674,7 +4676,6 @@ pub enum SidebarAction {
     /// Pins or unpins a bot from the main sidebar's Bots section.
     TogglePinBot {
         id: uuid::Uuid,
-        revision: u64,
         pinned: bool,
     },
     /// Switches the main sidebar in place into Bot Mode.
