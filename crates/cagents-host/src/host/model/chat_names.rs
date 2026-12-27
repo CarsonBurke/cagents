@@ -98,7 +98,19 @@ impl Registry {
                 if source == Some(crate::model::ChannelTitleSource::Manual as i64) {
                     names.channel = title;
                 } else if gave && source != Some(crate::model::ChannelTitleSource::Agent as i64) {
-                    names.learned = title.filter(|title| title != UNNAMED_CONVERSATION);
+                    names.learned =
+                        title
+                            .filter(|title| title != UNNAMED_CONVERSATION)
+                            .map(|mut title| {
+                                // As the channel's own title is read.
+                                if source == Some(crate::model::ChannelTitleSource::Prompt as i64) {
+                                    crate::workspace_model::drop_cut_mark(
+                                        &mut title,
+                                        crate::model::ChannelTitleSource::Prompt,
+                                    );
+                                }
+                                title
+                            });
                 }
             }
         }
