@@ -135,6 +135,8 @@ pub enum Capability {
     DaemonShutdownWaiting,
     WorktreeRemovalBlocker,
     ModelCatalog,
+    CommandJson,
+    AgentSlots,
 }
 
 impl Capability {
@@ -240,6 +242,8 @@ impl Capability {
         Self::DaemonShutdownWaiting,
         Self::WorktreeRemovalBlocker,
         Self::ModelCatalog,
+        Self::CommandJson,
+        Self::AgentSlots,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -349,6 +353,8 @@ impl Capability {
             Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
             Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
             Self::ModelCatalog => "models.catalog.v1",
+            Self::CommandJson => "command.json.v1",
+            Self::AgentSlots => "agent.slots.v1",
         }
     }
 

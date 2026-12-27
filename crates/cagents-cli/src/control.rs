@@ -3480,6 +3480,7 @@ fn limit_reached(
             "running": refusal.running,
             "limit": refusal.limit,
             "yours": refusal.yours,
+            "interrupted": refusal.interrupted,
             "holders": refusal.holders,
         })),
     }

@@ -414,7 +414,8 @@ impl Cagents {
             }
             Message::Palette(action) => {
                 // Opening, closing, dismissing, switching modes, recording,
-                // typing a query, or scrolling updates only `self.palette`
+                // typing a query, scrolling, or following a run that waits to
+                // start updates only `self.palette`
                 // (and closes any chrome popup) and refreshes the palette
                 // directly without touching other projected workspace state.
                 if matches!(
@@ -432,6 +433,10 @@ impl Cagents {
                         | palette_ui::Action::Query(_)
                         | palette_ui::Action::QueryEntered
                         | palette_ui::Action::Scrolled { .. }
+                        | palette_ui::Action::SavedCommand(
+                            palette_ui::command_run::Action::WaitDue(_)
+                                | palette_ui::command_run::Action::WaitRead { .. }
+                        )
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
