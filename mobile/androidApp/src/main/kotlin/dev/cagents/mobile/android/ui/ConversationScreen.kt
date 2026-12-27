@@ -85,6 +85,7 @@ import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.conversationTimeline
 import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
+import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.sendNowCaption
 import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.client.transcriptRows
@@ -679,26 +680,21 @@ internal fun answering(vm: MainViewModel, conversation: Conversation, directory:
     }
 
 /**
- * What waits for the running turn to end. Where the provider can, each
- * message can be taken back, and the whole queue handed to the turn now.
+ * Messages the agent hasn't read: those it already has, and those waiting
+ * for the turn to end, or for the person if none runs. Where the provider
+ * can, a waiting one can be taken back, and all the waiting ones sent now.
  */
 @Composable
 private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    // Sent into the turn already: the agent reads them at its next step.
+    // Already with the agent, so they can't be taken back: it reads them at its next step.
     val withAgent = state.queued.count { it.withAgent }
     val waiting = state.queued.size - withAgent
     Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
             Text(
-                when {
-                    waiting == 0 && withAgent == 1 -> "Sent, read at the agent's next step"
-                    waiting == 0 -> "$withAgent sent, read at the agent's next step"
-                    !state.busy -> "${state.queued.size} queued, waiting for you"
-                    waiting == 1 -> "Queued for after this turn"
-                    else -> "$waiting queued for after this turn"
-                },
+                queueTitle(waiting, withAgent, state.busy),
                 style = MaterialTheme.typography.labelMedium,
                 color = muted,
                 modifier = Modifier.weight(1f),
@@ -706,7 +702,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             // The computer says when Send now can be asked for: into the turn, or a queue held after a stop.
             if (controls?.sendQueuedNow == true) {
                 TextButton(onClick = { vm.sendQueuedNow(session) }, enabled = connected) {
-                    Text(sendQueueNowLabel(waiting))
+                    Text(sendQueueNowLabel(waiting, withAgent))
                 }
             }
         }
@@ -717,7 +713,8 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
             val said = (listOf(queued.text) + queued.files).filter(String::isNotBlank).joinToString(" · ")
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
                 if (queued.withAgent) {
-                    Icon(Icons.AutoMirrored.Outlined.Send, "With the agent", Modifier.size(14.dp), tint = muted)
+                    val taken = "With the agent, which reads it at its next step; it can't be taken back"
+                    Icon(Icons.AutoMirrored.Outlined.Send, taken, Modifier.size(14.dp), tint = muted)
                 } else {
                     Icon(Icons.Outlined.Schedule, null, Modifier.size(14.dp), tint = muted)
                 }
