@@ -2913,3 +2913,39 @@ fn a_seed_closes_only_the_terminal_that_closed_here() {
         assert_eq!(closed, expected, "replaced {replaced}");
     }
 }
+
+/// Settings, Accounts, Automations and the work board belong to the window, so
+/// no view lists them. Restored in a shared channel, they close like any other
+/// time.
+#[test]
+fn a_utility_pane_restored_in_a_shared_channel_closes() {
+    for kind in [
+        CardKind::Settings,
+        CardKind::Accounts,
+        CardKind::Automations,
+        CardKind::Work,
+    ] {
+        let (mut app, _, _, shared) = channel_move_fixture();
+        drop(app.add_utility_card(kind.clone()));
+        let pane = app.utility_card(&kind).unwrap();
+        let durable = Arc::make_mut(&mut app.durable);
+        let channel = durable
+            .channels
+            .iter_mut()
+            .find(|channel| channel.cards.contains(&pane))
+            .expect("the pane opens in the channel on screen");
+        channel.shared = true;
+        channel.cards.push(shared.id);
+        app.shared_views = State::for_workspace(&app.durable);
+        assert!(
+            app.shared_views.attached.contains(&shared.id),
+            "the channel's shared panes still wait for their view"
+        );
+
+        drop(app.update(Message::CloseCard(pane)));
+        drop(app.update(Message::CommitClose(pane)));
+
+        assert!(!app.notice_stands(NoticeKey::CloseKept(pane)), "{kind:?}");
+        assert_eq!(app.utility_card(&kind), None, "{kind:?}");
+    }
+}
