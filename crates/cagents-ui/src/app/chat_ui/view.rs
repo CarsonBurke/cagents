@@ -454,12 +454,8 @@ fn quote_chip_face<'a>(
     open: bool,
     trailing: f32,
 ) -> widget::Container<'a, Message, cosmic::Theme> {
-    // A long path keeps its end, which names the file.
-    let path = quote.path();
-    let path = match path.char_indices().rev().nth(ATTACHMENT_NAME_LIMIT - 1) {
-        Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
-        _ => path.to_owned(),
-    };
+    // A long path keeps its end, which names the file, and fades in.
+    let path = quote.path().to_owned();
     let icon = match quote.subject() {
         Quoted::Lines => Icon::Diff,
         Quoted::Discussion => Icon::Comment,
@@ -473,10 +469,11 @@ fn quote_chip_face<'a>(
     widget::container(
         widget::row::with_children(vec![
             crate::ui_controls::passive_icon(icon, design::ROW_ICON_SIZE),
-            design::caption(path)
+            crate::ui_controls::FadeText::caption(path)
                 .font(design::transcript_name_font())
                 .class(cosmic::theme::Text::Default)
-                .wrapping(iced::widget::text::Wrapping::None)
+                .edge(crate::ui_controls::FadeEdge::Start)
+                .limit(ATTACHMENT_NAME_LIMIT)
                 .into(),
             crate::ui_controls::FadeText::caption(quote.place())
                 .limit(ATTACHMENT_NAME_LIMIT)
@@ -4358,18 +4355,19 @@ struct Place {
     fitted: bool,
 }
 
-/// How much of a command an agent waits on its caption names. The caption
-/// shares its row with the agent's name, which comes first.
+/// How much of a command an agent waits on its row shows before the rest
+/// fades. The caption shares its row with the agent's name, which comes
+/// first.
 const BACKGROUND_WORK_CHARS: usize = 24;
 
 /// How a caption naming one command an agent waits on starts.
 const WAITING_ON: &str = "Waiting on ";
 
-/// The longest an agent's caption runs: one naming the command it waits on,
-/// with the ellipsis a cut command ends with. A row holds its status to
-/// this, so it says what the agent's tab says. `WAITING_ON` is ASCII, so its
-/// length in bytes is its length in characters.
-pub(super) const AGENT_CAPTION_CHARS: usize = WAITING_ON.len() + BACKGROUND_WORK_CHARS + 1;
+/// The most of an agent's caption its row shows: one naming the command it
+/// waits on, as far as [`BACKGROUND_WORK_CHARS`] of it, beyond which the
+/// caption fades. `WAITING_ON` is ASCII, so its length in bytes is its
+/// length in characters.
+pub(super) const AGENT_CAPTION_CHARS: usize = WAITING_ON.len() + BACKGROUND_WORK_CHARS;
 const _: () = assert!(WAITING_ON.is_ascii());
 
 /// Whether a delivery draws its message actions: while its detail shows,
@@ -4466,11 +4464,9 @@ fn delivery_message_line(
     }
     let preview = preview?;
     let kept = match title.strip_prefix(kind.verb()).map(str::trim_start) {
-        Some(name) if !name.is_empty() => format!(
-            "{} {}",
-            kind.verb(),
-            Runtime::short_description(name, super::coordination::LABEL_CHARS)
-        ),
+        Some(name) if !name.is_empty() => {
+            format!("{} {}", kind.verb(), super::coordination::kept_name(name))
+        }
         _ => title.to_owned(),
     };
     Some(disclosure::Headline::Line {

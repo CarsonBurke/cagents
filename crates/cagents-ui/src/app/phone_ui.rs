@@ -2152,7 +2152,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                     .into()
             }
             None if lacks => muted(cannot(allowed.as_ref())),
-            None => muted(short_fingerprint(&fingerprint)),
+            None => short_fingerprint(fingerprint.clone()),
         };
         let allow = (lacks && phone.missing_executable.is_none()).then(|| {
             crate::ui_controls::button::secondary("Allow…")
@@ -2246,13 +2246,12 @@ fn key_to_check(fingerprint: &str) -> Element<'static, Message> {
     .into()
 }
 
-/// The start of a fingerprint, enough to tell two keys apart.
-fn short_fingerprint(fingerprint: &str) -> String {
-    let mut short: String = fingerprint.chars().take(7 + 12).collect();
-    if short.len() < fingerprint.len() {
-        short.push('…');
-    }
-    short
+/// The start of a fingerprint, enough to tell two keys apart, fading out
+/// where it goes on. It is still read out whole.
+fn short_fingerprint(fingerprint: String) -> Element<'static, Message> {
+    crate::ui_controls::FadeText::caption(fingerprint)
+        .limit(7 + 12)
+        .into()
 }
 
 /// The addresses, server and key a phone uses, as a compact list of facts.
@@ -2344,7 +2343,7 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
         rows.push(fact(
             "Host key",
             widget::row::with_children(vec![
-                widget::container(value(short_fingerprint(host_key)))
+                widget::container(short_fingerprint(host_key.clone()))
                     .width(Length::Fill)
                     .into(),
                 crate::ui_controls::icon_button(Icon::Copy, "Copy host key fingerprint")

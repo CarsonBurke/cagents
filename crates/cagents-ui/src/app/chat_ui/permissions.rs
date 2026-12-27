@@ -49,14 +49,36 @@ pub(super) fn retry_draft(denial: &chat::PermissionDenial) -> Option<String> {
 
 /// What the agent was blocked from, for the footer. A permission it asks for
 /// is not: its request stands above the composer.
-pub(super) fn notice(snapshot: &Snapshot) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Notice {
+    /// The one tool blocked, named as the timeline names it.
+    One(String),
+    /// How many blocks there are.
+    Many(usize),
+}
+
+impl Notice {
+    /// The characters of a tool's name the footer has room for; the rest
+    /// fades, and "blocked" stays beside it.
+    pub(super) const TOOL_CHARS: usize = 24;
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::One(tool) => write!(f, "{tool} blocked"),
+            Self::Many(count) => write!(f, "{count} permission blocks"),
+        }
+    }
+}
+
+pub(super) fn notice(snapshot: &Snapshot) -> Option<Notice> {
     match snapshot.permission_denials.as_slice() {
         [] => None,
-        [denial] => Some(format!(
-            "{} blocked",
-            Runtime::short_description(&tool_title::Title::unread(&denial.tool_name).label, 24)
+        [denial] => Some(Notice::One(
+            tool_title::Title::unread(&denial.tool_name).label,
         )),
-        denials => Some(format!("{} permission blocks", denials.len())),
+        denials => Some(Notice::Many(denials.len())),
     }
 }
 
@@ -947,9 +969,19 @@ mod tests {
             permission_denials: vec![denial()],
             ..Snapshot::default()
         };
-        assert_eq!(notice(&snapshot).as_deref(), Some("Bash blocked"));
+        assert_eq!(
+            notice(&snapshot)
+                .map(|notice| notice.to_string())
+                .as_deref(),
+            Some("Bash blocked")
+        );
         snapshot.busy = true;
-        assert_eq!(notice(&snapshot).as_deref(), Some("Bash blocked"));
+        assert_eq!(
+            notice(&snapshot)
+                .map(|notice| notice.to_string())
+                .as_deref(),
+            Some("Bash blocked")
+        );
         snapshot.requests.push(chat::Request {
             kind: crate::chat::RequestKind::Approval,
             id: "approval".into(),
@@ -959,7 +991,12 @@ mod tests {
             actions: vec![],
             subject: None,
         });
-        assert_eq!(notice(&snapshot).as_deref(), Some("Bash blocked"));
+        assert_eq!(
+            notice(&snapshot)
+                .map(|notice| notice.to_string())
+                .as_deref(),
+            Some("Bash blocked")
+        );
         snapshot.permission_denials.clear();
         for kind in [chat::RequestKind::Question, chat::RequestKind::Consent] {
             snapshot.requests[0].kind = kind;
@@ -991,9 +1028,29 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(
-            notice(&snapshot).as_deref(),
+            notice(&snapshot)
+                .map(|notice| notice.to_string())
+                .as_deref(),
             Some("Linear: get issue blocked")
         );
+    }
+
+    /// A long tool name reaches the footer whole, to fade there beside
+    /// "blocked" rather than be cut short of it.
+    #[test]
+    fn a_long_blocked_tool_is_named_whole() {
+        let mut blocked = denial();
+        blocked.tool_name = "mcp__an_integration_with_a_long_name__fetch_every_record".into();
+        let snapshot = Snapshot {
+            permission_denials: vec![blocked.clone()],
+            ..Snapshot::default()
+        };
+        let Some(Notice::One(tool)) = notice(&snapshot) else {
+            panic!("one block names its tool");
+        };
+        assert_eq!(tool, tool_title::Title::unread(&blocked.tool_name).label);
+        assert!(tool.chars().count() > Notice::TOOL_CHARS);
+        assert!(!tool.contains('…'));
     }
 
     /// All six Claude Code permission modes, the mode/rules/auto-context tabs,

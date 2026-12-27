@@ -349,6 +349,8 @@ pub(super) fn launch(owner: Owner) -> Launch {
 /// its tooltip carries, and the hand-over its button offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Indicator {
+    /// The agent's whole name, which the chip fades past [`INDICATOR_NAME`]
+    /// characters.
     pub chip: String,
     pub tip: String,
     pub action: Option<HandOver>,
@@ -365,7 +367,7 @@ pub(super) struct HandOver {
     pub control: BrowserControl,
 }
 
-/// The longest agent name the chip shows whole.
+/// The longest agent name the chip shows whole; a longer one fades out.
 const INDICATOR_NAME: usize = 16;
 
 /// Whether this window runs agents' pages.
@@ -386,10 +388,7 @@ pub(super) fn indicator(
     pages: AgentPages,
     connected: bool,
 ) -> Indicator {
-    let mut chip: String = name.chars().take(INDICATOR_NAME).collect();
-    if name.chars().nth(INDICATOR_NAME).is_some() {
-        chip.push('…');
-    }
+    let chip = name.to_owned();
     match control {
         // Nothing runs the page here, so neither of them can use it and
         // there is nothing to hand over.
@@ -1938,8 +1937,8 @@ impl Cagents {
         };
         let mut parts = vec![
             icon,
-            design::caption(chip)
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            crate::ui_controls::FadeText::caption(chip)
+                .limit(INDICATOR_NAME)
                 .class(cosmic::theme::Text::Default)
                 .into(),
         ];

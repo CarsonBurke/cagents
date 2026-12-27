@@ -676,11 +676,13 @@ impl<'a> RequestCard<'a> {
             }
         }
         for (label, uri) in artifacts::links(self.request) {
+            let label = format!("Open artifact: {label}");
             rows.push(crate::interaction::tooltip(
-                widget::button::link(format!(
-                    "Open artifact: {}",
-                    Runtime::short_description(&label, 80)
-                ))
+                crate::ui_controls::button::link(
+                    crate::ui_controls::fade_text(label.clone())
+                        .limit("Open artifact: ".len() + 80),
+                )
+                .name(label)
                 .on_press(action(Action::OpenDocument(self.target, uri.clone()))),
                 uri,
             ));

@@ -863,20 +863,18 @@ impl Runtime {
                 }
                 for point in &snapshot.branch_points {
                     choices.push(crate::interaction::tooltip(
-                        crate::ui_controls::button::secondary(Self::short_description(
-                            &point.label,
-                            36,
-                        ))
-                        .name(point.label.as_str())
-                        .width(Length::Fill)
-                        .on_press_maybe(enabled.then(|| {
-                            action(Action::Command(
-                                target,
-                                Command::Branch {
-                                    id: Some(point.id.clone()),
-                                },
-                            ))
-                        })),
+                        crate::ui_controls::button::secondary(point.label.as_str())
+                            .limit(36)
+                            .name(point.label.as_str())
+                            .width(Length::Fill)
+                            .on_press_maybe(enabled.then(|| {
+                                action(Action::Command(
+                                    target,
+                                    Command::Branch {
+                                        id: Some(point.id.clone()),
+                                    },
+                                ))
+                            })),
                         point.label.as_str(),
                     ));
                 }

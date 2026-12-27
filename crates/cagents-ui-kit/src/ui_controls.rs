@@ -26,6 +26,7 @@ pub use fade_text::{
 pub mod field;
 mod find_options;
 mod first_fit;
+pub(crate) use fade_text::fill_faded;
 pub use first_fit::first_fit;
 pub mod gallery;
 pub mod search_toggle;

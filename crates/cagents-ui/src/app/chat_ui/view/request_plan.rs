@@ -11,8 +11,8 @@ pub(super) const PLAN_MARKER: f32 = design::LEADING_ICON_SIZE as f32;
 pub(super) const PENDING_RING: f32 = 10.0;
 const PENDING_STROKE: f32 = 1.5;
 
-/// A step of a plan reads in at most this many lines; past them it ends in
-/// an ellipsis, so one long step does not push the rest out of the card.
+/// A step of a plan reads in at most this many lines; past them its last
+/// fades out, so one long step does not push the rest out of the card.
 pub(super) const PLAN_STEP_LINES: usize = 2;
 
 /// What stands before a plan step's text.
@@ -209,35 +209,17 @@ pub(super) fn plan_card_in<'a>(
     if !collapsed {
         let steps = plan.iter().map(|entry| -> Element<'a, Message> {
             let marker = step_marker(entry.status);
-            let lines = iced::advanced::text::EllipsizeHeightLimit::Lines(PLAN_STEP_LINES);
+            let text = crate::ui_controls::fade_text(entry.text.as_str())
+                .lines(PLAN_STEP_LINES)
+                .width(Length::Fill);
             let text: Element<'a, Message> = if entry.status == chat::PlanState::Done {
-                let struck: [iced::widget::text::Span<'a, ()>; 1] =
-                    [iced::widget::span(entry.text.as_str()).strikethrough(true)];
                 // What is finished is context for what is left: muted, and
                 // struck through so it reads as done without its check.
-                widget::container(
-                    iced::widget::rich_text(struck)
-                        .size(design::TEXT_BODY)
-                        .line_height(iced::widget::text::LineHeight::Absolute(
-                            design::LINE_BODY.into(),
-                        ))
-                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                        .ellipsize(iced::advanced::text::Ellipsize::End(lines))
-                        .class(cosmic::theme::Text::Custom(design::muted_text))
-                        .width(Length::Fill),
-                )
-                // Rich text keeps its whole paragraph's height under a line
-                // limit, so the room is limited to the lines it shows.
-                .max_height(design::LINE_BODY * PLAN_STEP_LINES as f32)
-                .clip(true)
-                .width(Length::Fill)
-                .into()
-            } else {
-                design::body(entry.text.as_str())
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .ellipsize(iced::advanced::text::Ellipsize::End(lines))
-                    .width(Length::Fill)
+                text.struck()
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .into()
+            } else {
+                text.into()
             };
             let text = if entry.text.chars().count() > 48 || entry.text.contains('\n') {
                 crate::interaction::tooltip(text, entry.text.as_str())

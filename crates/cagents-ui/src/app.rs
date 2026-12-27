@@ -283,10 +283,7 @@ use cosmic::{
     Application, Element,
     app::{ApplicationExt, Core, Task},
     dialog::file_chooser,
-    iced::{
-        self, Alignment, Length, Padding, Subscription, advanced::text::EllipsizeHeightLimit,
-        event, keyboard, window,
-    },
+    iced::{self, Alignment, Length, Padding, Subscription, event, keyboard, window},
     widget,
 };
 use url::Url;

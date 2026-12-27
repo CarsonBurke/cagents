@@ -257,11 +257,10 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
         let Some(clip) = line.intersection(viewport) else {
             return;
         };
-        text::Renderer::fill_text(
-            renderer,
+        fn notice<C>(content: C) -> Text<C> {
             Text {
-                content: (self.notice)(below),
-                bounds: Size::new(line.width, design::LINE_CAPTION),
+                content,
+                bounds: Size::new(f32::INFINITY, design::LINE_CAPTION),
                 size: Pixels(design::TEXT_CAPTION),
                 line_height: text::LineHeight::Absolute(Pixels(design::LINE_CAPTION)),
                 font: cosmic::font::default(),
@@ -269,11 +268,23 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
                 align_y: alignment::Vertical::Bottom,
                 shaping: text::Shaping::Advanced,
                 wrapping: text::Wrapping::None,
-                ellipsize: text::Ellipsize::End(text::EllipsizeHeightLimit::Lines(1)),
-            },
+                ellipsize: text::Ellipsize::None,
+            }
+        }
+        let words = (self.notice)(below);
+        // A few words, measured as they are drawn; the renderer's cache
+        // keeps the copies the fade draws.
+        let natural = {
+            use text::Paragraph as _;
+            <Renderer as text::Renderer>::Paragraph::with_text(notice(words.as_str())).min_width()
+        };
+        crate::ui_controls::fill_faded(
+            renderer,
+            notice(words),
             Point::new(line.x, line.y + line.height),
             design::muted_color(theme),
             clip,
+            natural,
         );
     }
     fn overlay<'a>(

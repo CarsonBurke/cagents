@@ -99,13 +99,8 @@ pub(super) fn view<'a>(
     std::iter::once(shown).chain(control).collect()
 }
 
-fn shaped(
-    content: &str,
-    width: f32,
-    size: f32,
-    line_height: text::LineHeight,
-    ellipsize: text::Ellipsize,
-) -> iced::Size {
+/// `content` shaped as it wraps at `width`.
+fn paragraph(content: &str, width: f32, size: f32, line_height: text::LineHeight) -> Paragraph {
     Paragraph::with_text(text::Text {
         content,
         bounds: iced::Size::new(width, f32::INFINITY),
@@ -116,9 +111,12 @@ fn shaped(
         align_y: iced::alignment::Vertical::Top,
         shaping: text::Shaping::default(),
         wrapping: text::Wrapping::WordOrGlyph,
-        ellipsize,
+        ellipsize: text::Ellipsize::None,
     })
-    .min_bounds()
+}
+
+fn shaped(content: &str, width: f32, size: f32, line_height: text::LineHeight) -> iced::Size {
+    paragraph(content, width, size, line_height).min_bounds()
 }
 
 /// How wide Notices draws a notice's details in `room`.
@@ -139,27 +137,25 @@ fn details_width(room: Room) -> f32 {
                 f32::INFINITY,
                 14.0,
                 text::LineHeight::Absolute(iced::Pixels(20.0)),
-                text::Ellipsize::None,
             );
             body - space::S - label.width - 2.0 * f32::from(cosmic::theme::spacing().space_s)
         }
     }
 }
 
-/// Whether `notice_surface_details` leaves any of `text` out at `width`. It
-/// cuts each paragraph by itself, so no count of lines alone says so.
+/// Whether `notice_surface_details` leaves any of `text` out at `width`: it
+/// wraps over more lines than those are held to.
 fn is_cut(text: &str, width: f32) -> bool {
-    let height = |ellipsize| {
-        shaped(
-            text,
-            width,
-            design::TEXT_CAPTION,
-            text::LineHeight::default(),
-            ellipsize,
-        )
-        .height
-    };
-    height(text::Ellipsize::None) > height(NOTICE_DETAIL_CUT) + 0.5
+    paragraph(
+        text,
+        width,
+        design::TEXT_CAPTION,
+        text::LineHeight::default(),
+    )
+    .buffer()
+    .layout_runs()
+    .nth(NOTICE_DETAIL_LINES)
+    .is_some()
 }
 
 impl Cagents {
@@ -364,7 +360,6 @@ mod tests {
                     size.width,
                     design::TEXT_CAPTION,
                     text::LineHeight::default(),
-                    text::Ellipsize::None,
                 );
                 let missing = whole.height > size.height + 0.5;
                 assert_eq!(control, missing, "{room:?}: {text}");

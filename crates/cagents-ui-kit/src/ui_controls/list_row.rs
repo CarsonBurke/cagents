@@ -40,7 +40,7 @@ pub struct ListRow<'a, Message> {
 }
 
 /// A row with an optional icon in the icon column and a one-line label that
-/// is cut short with an ellipsis when the row is too narrow for it.
+/// fades at its end when the row is too narrow for it.
 pub fn list_row<'a, Message: Clone + 'a>(
     icon: Option<Icon>,
     label: impl Into<Cow<'a, str>>,

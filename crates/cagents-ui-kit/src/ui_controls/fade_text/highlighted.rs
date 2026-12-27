@@ -16,7 +16,7 @@ use cosmic::iced::widget::text::{Catalog as _, LineHeight, Wrapping};
 use cosmic::iced::{Color, Font, Length, Pixels, Point, Rectangle, Size, mouse};
 use cosmic::{Element, Renderer, Theme};
 
-use super::{Drawn, Face, FadeText, Mark, Region, regions, within};
+use super::{Drawn, Face, FadeEdge, FadeText, Mark, Region, regions, within};
 
 type Paragraph = <Renderer as core_text::Renderer>::Paragraph;
 
@@ -40,9 +40,10 @@ pub(super) fn element<'a, Message: 'a>(text: FadeText<'a>) -> Element<'a, Messag
         content if content.contains(['\n', '\r']) => content.replace(['\n', '\r'], " ").into(),
         content => content,
     };
-    // What a budget cuts from the drawing is still read out.
+    // What a budget cuts from the drawing is still read out. The marks are
+    // byte ranges from the start, so the budget keeps the start.
     let name = text.limit.map(|_| content.clone().into_owned());
-    let (content, cut) = within(content, text.limit);
+    let (content, cut) = within(content, text.limit, FadeEdge::End);
     let content = content.into_owned();
     let (size, line_height, font) = text.role.format();
     let font = text.font.unwrap_or(font);
@@ -100,7 +101,7 @@ pub(super) fn element<'a, Message: 'a>(text: FadeText<'a>) -> Element<'a, Messag
         width: text.width,
         edge: text.edge,
         name: name.filter(|_| cut),
-        cut,
+        cut: cut || text.continues,
         whole: text.whole,
         id: Id::unique(),
     })
