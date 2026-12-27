@@ -697,9 +697,16 @@ impl Cagents {
         let front = self
             .agent_in_front()
             .and_then(|card| self.agent_account(card));
+        // The agent whose popup is open keeps its preview, which the popup
+        // hangs from, even once it has nothing to show there.
+        let held = match self.accounts_popup_scope() {
+            Some(PopupScope::Provider(provider)) => Some(provider),
+            _ => None,
+        };
         let mut previews: Vec<&AccountState> = Vec::new();
         for provider in Account::REPORTED {
-            if !self.account_ui.uses(provider) || !self.preview_enabled(provider) {
+            let holds = held == Some(provider);
+            if !self.account_ui.uses(provider) || !(holds || self.preview_enabled(provider)) {
                 continue;
             }
             let account = match front {
@@ -709,7 +716,7 @@ impl Cagents {
                     None => continue,
                 },
             };
-            if self.has_bar_figures(account, now) {
+            if holds || self.has_bar_figures(account, now) {
                 previews.push(account);
             }
         }

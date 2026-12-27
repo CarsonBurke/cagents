@@ -1941,7 +1941,7 @@ impl PopupScope {
             Self::Provider(provider) => {
                 widget::Id::new(format!("{BAR_CONTROL_ID}.{}", provider.executable()))
             }
-            Self::RunningLow => widget::Id::new("account.bar.low"),
+            Self::RunningLow => widget::Id::new(format!("{BAR_CONTROL_ID}.low")),
         }
     }
 }

@@ -1741,6 +1741,32 @@ fn a_preview_toggles_its_popup_and_escape_returns_to_it() {
     assert_eq!(keyboard.focused(), Some(control));
 }
 
+/// An agent's popup keeps the preview it hangs from while it is open, even
+/// once that preview is turned off in it, which then goes when it closes.
+#[test]
+fn an_open_popup_keeps_its_preview_until_it_closes() {
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    weekly_account(&mut app, Provider::Claude, 1, 0.40, 0.10);
+    weekly_account(&mut app, Provider::Codex, 2, 0.20, 0.10);
+    let codex = PopupScope::Provider(Provider::Codex);
+    let has_codex = |app: &Cagents| {
+        controls(app.status_bar_accounts(), 1_400.0)
+            .iter()
+            .any(|label| label.starts_with(Provider::Codex.label()))
+    };
+    drop(app.update(Message::AccountUi(Action::AccountList(codex))));
+    app.settings
+        .usage_preview_rows
+        .insert(Provider::Codex.executable().to_owned(), Vec::new());
+    app.reconcile_account_popover();
+    assert_eq!(open_scope(&app), Some(codex));
+    assert!(has_codex(&app), "the open popup's preview stays");
+    drop(app.update(Message::AccountUi(Action::Dismiss(codex.opener()))));
+    assert_eq!(open_scope(&app), None);
+    assert!(!has_codex(&app), "turned off, it goes once closed");
+}
+
 /// An account opened from elsewhere, such as a chat's shortcut, opens beside
 /// its agent's preview; one no control in the bar speaks for opens beside the
 /// icon; and the account running low after the previews opens on those
