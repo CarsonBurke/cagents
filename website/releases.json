@@ -1,7 +1,7 @@
 [
   {
     "tag": "v0.2.22",
-    "date": "2026-12-26",
+    "date": "2026-12-27",
     "headline": "A calmer window: every sidebar row ends in one mark, long names fade instead of being cut, and a diff's controls fit on one line.",
     "new": [
       "The inspector's button stays in sight and opens or closes it in every pane at once, or in one pane if you prefer that in Settings. The inspector now lists commands an agent left running, each with its own Stop, and the actions for the pane's folder.",
