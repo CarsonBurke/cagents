@@ -6694,6 +6694,37 @@ fn transcript_output_reaches_disk_without_an_orderly_finish() {
     writer.finish();
 }
 
+/// An agent redraws its status line ten times a second for as long as it works.
+#[test]
+fn a_terminal_that_keeps_printing_is_recorded_once_an_interval() {
+    let root = tempdir().unwrap();
+    let path = root.path().join("transcripts/terminal.log");
+    let writer = TranscriptWriter::start(path.clone(), TerminalId::new(), 1 << 20).unwrap();
+    let recorded = |expected: &[u8]| {
+        crate::test_timing::eventually("recorded output", || {
+            fs::read(&path).is_ok_and(|recorded| recorded == expected)
+        });
+    };
+    let started = Instant::now();
+    writer.send(b"first".to_vec()).unwrap();
+    recorded(b"first");
+    let mut expected = b"first".to_vec();
+    for frame in 0..20 {
+        let frame = format!("\rframe {frame}").into_bytes();
+        expected.extend_from_slice(&frame);
+        writer.send(frame).unwrap();
+        thread::sleep(Duration::from_millis(5));
+    }
+    let meanwhile = fs::read(&path).unwrap();
+    if started.elapsed() < transcript::INTERVAL {
+        assert_eq!(meanwhile, b"first");
+    }
+    // Without anything else being printed, or the terminal letting go.
+    recorded(&expected);
+    writer.finish();
+    assert_eq!(fs::read(&path).unwrap(), expected);
+}
+
 /// Small pieces come faster than a busy disk writes them, and count for what
 /// they hold rather than for how many they are.
 #[test]
