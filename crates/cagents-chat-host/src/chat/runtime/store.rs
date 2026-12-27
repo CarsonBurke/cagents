@@ -2515,7 +2515,7 @@ impl Store {
                         id,
                         kind: AppendKind::Text { role, thinking },
                         body: delta,
-                        at: None,
+                        at: observed_at(),
                     })?
                     .map(nonfatal),
                 );
@@ -2701,9 +2701,7 @@ impl Store {
         };
         let written = match &pending {
             Pending::Append(append) => self.write_append(append),
-            Pending::Row(row) => self
-                .put_at(row.item.clone(), ItemOrigin::Live { at: row.at }, None)
-                .map(|(warning, _)| warning),
+            Pending::Row(row) => self.write_row(row),
         };
         match written {
             Ok(warning) => {
@@ -2719,10 +2717,17 @@ impl Store {
         }
     }
 
+    fn write_row(&mut self, row: &PendingRow) -> Result<Option<String>, StoreError> {
+        let origin = ItemOrigin::Live { at: row.at };
+        let (warning, _) = self.put_at(row.item.clone(), origin, None)?;
+        self.trim_wal();
+        Ok(warning)
+    }
+
     fn write_append(&mut self, append: &PendingAppend) -> Result<Option<String>, StoreError> {
         match append.kind {
             AppendKind::Text { role, thinking } => {
-                self.append_text(&append.id, role, thinking, &append.body)
+                self.append_text(&append.id, role, thinking, &append.body, append.at)
             }
             AppendKind::ToolInput { offset } => {
                 self.append_tool_input(&append.id, offset, &append.body, append.at)?;
@@ -2794,6 +2799,7 @@ impl Store {
         role: Role,
         thinking: bool,
         delta: &str,
+        at: Option<u64>,
     ) -> Result<Option<String>, StoreError> {
         let mut warning = None;
         if !self.exists(id)? {
@@ -2804,7 +2810,7 @@ impl Store {
                 );
                 return Ok(None);
             }
-            warning = self.put_inner(
+            let (notice, _) = self.put_at(
                 Item {
                     id: id.into(),
                     role,
@@ -2819,8 +2825,10 @@ impl Store {
                     started_at: None,
                     at: None,
                 },
-                false,
+                ItemOrigin::Live { at },
+                None,
             )?;
+            warning = notice;
             self.copy_remove(&[id.to_owned()])?;
             if !self.exists(id)? {
                 // The item could not be cached. Removing its copy source can
@@ -2841,7 +2849,6 @@ impl Store {
         if !delta.is_empty() {
             // A streaming item is restamped by every delta, so the stamp a
             // finished item carries is the moment its last delta arrived.
-            let at = observed_at();
             item.started_at = item.started_at.or(item.at).or(at);
             item.at = at;
             let stamped = postcard::to_stdvec(&item)?;

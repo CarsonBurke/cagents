@@ -451,44 +451,46 @@ fn a_finished_turn_empties_the_wal_and_the_page_cache() {
 }
 
 #[test]
-fn large_commit_wal_held_by_a_reader_is_trimmed_when_buffered_text_flushes() {
-    let root = tempfile::tempdir().unwrap();
-    let mut store = Store::at(root.path().to_owned()).unwrap();
-    let large = "large 🦀\n".repeat(1024 * 1024);
-    store
-        .apply(Event::Item(history_item("large", &large)))
-        .unwrap();
-    assert!(wal_bytes(&store) <= WAL_LIMIT);
-    // A reader snapshot keeps the checkpoint from resetting the WAL.
-    let reader = Connection::open(&store.reader.path).unwrap();
-    reader.execute_batch("BEGIN").unwrap();
-    reader
-        .query_row("SELECT count(*) FROM chunks", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap();
-    let mut pinned = "p".repeat(2 * 1024 * 1024);
-    store
-        .apply(Event::Item(history_item("pinned", &pinned)))
-        .unwrap();
-    let held = wal_bytes(&store);
-    assert!(held > WAL_LIMIT);
-    drop(reader);
-    store
-        .apply(Event::TextDelta {
-            id: "pinned".into(),
-            role: Role::Assistant,
-            thinking: false,
-            delta: " more".into(),
-        })
-        .unwrap();
-    assert_eq!(wal_bytes(&store), held);
-    store.flush_pending().unwrap();
-    assert!(store.pending_warning.is_none());
-    assert!(wal_bytes(&store) <= WAL_LIMIT);
-    pinned.push_str(" more");
-    assert_copy(&store, "large", &large);
-    assert_copy(&store, "pinned", &pinned);
+fn large_commit_wal_held_by_a_reader_is_trimmed_when_a_pending_write_flushes() {
+    let more = Event::TextDelta {
+        id: "pinned".into(),
+        role: Role::Assistant,
+        thinking: false,
+        delta: " more".into(),
+    };
+    for (pending, added) in [(more, " more"), (running_command("call", "ls -l"), "")] {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::at(root.path().to_owned()).unwrap();
+        store.apply(running_command("call", "ls")).unwrap();
+        let large = "large 🦀\n".repeat(1024 * 1024);
+        store
+            .apply(Event::Item(history_item("large", &large)))
+            .unwrap();
+        assert!(wal_bytes(&store) <= WAL_LIMIT);
+        // A reader snapshot keeps the checkpoint from resetting the WAL.
+        let reader = Connection::open(&store.reader.path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
+        reader
+            .query_row("SELECT count(*) FROM chunks", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let mut pinned = "p".repeat(2 * 1024 * 1024);
+        store
+            .apply(Event::Item(history_item("pinned", &pinned)))
+            .unwrap();
+        let held = wal_bytes(&store);
+        assert!(held > WAL_LIMIT);
+        drop(reader);
+        store.apply(pending).unwrap();
+        assert_eq!(wal_bytes(&store), held);
+        store.flush_pending().unwrap();
+        assert!(store.pending_warning.is_none());
+        assert!(wal_bytes(&store) <= WAL_LIMIT);
+        pinned.push_str(added);
+        assert_copy(&store, "large", &large);
+        assert_copy(&store, "pinned", &pinned);
+    }
 }
 
 #[test]
@@ -1101,32 +1103,33 @@ fn a_streamed_row_is_written_when_it_is_read_rather_than_for_each_fragment() {
     assert_eq!(row_writes(&json!({"type":"text","text":""}), &text), 1);
 }
 
+fn running_command(id: &str, command: &str) -> Event {
+    Event::Item(Item {
+        id: id.into(),
+        role: Role::Assistant,
+        started_at: None,
+        at: None,
+        content: ItemContent::Command {
+            label: command.into(),
+            command: command.into(),
+            working_directory: String::new(),
+            output: String::new(),
+            status: ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            action: CommandAction::Run,
+        },
+    })
+}
+
 #[test]
 fn a_pending_row_keeps_its_place_and_when_it_was_seen() {
-    let command = |id: &str, command: &str| {
-        Event::Item(Item {
-            id: id.into(),
-            role: Role::Assistant,
-            started_at: None,
-            at: None,
-            content: ItemContent::Command {
-                label: command.into(),
-                command: command.into(),
-                working_directory: String::new(),
-                output: String::new(),
-                status: ToolStatus::Running,
-                exit_code: None,
-                duration_ms: None,
-                action: CommandAction::Run,
-            },
-        })
-    };
     let mut store = Store::new().unwrap();
-    store.apply(command("first", "ls")).unwrap();
-    store.apply(command("first", "ls -l")).unwrap();
+    store.apply(running_command("first", "ls")).unwrap();
+    store.apply(running_command("first", "ls -l")).unwrap();
     let seen = observed_at();
     std::thread::sleep(std::time::Duration::from_millis(5));
-    store.apply(command("second", "pwd")).unwrap();
+    store.apply(running_command("second", "pwd")).unwrap();
     store
         .apply(Event::Item(history_item("reply", "done")))
         .unwrap();
@@ -1138,6 +1141,22 @@ fn a_pending_row_keeps_its_place_and_when_it_was_seen() {
         ItemContent::Command { command, .. } if command == "ls -l"
     ));
     assert!(items[0].at <= seen);
+
+    store
+        .apply(Event::TextDelta {
+            id: "streamed".into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: "a few words".into(),
+        })
+        .unwrap();
+    let seen = observed_at();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let items = store.window().unwrap().items;
+    let streamed = items.last().unwrap();
+    assert_eq!(streamed.id, "streamed");
+    assert!(streamed.at.is_some() && streamed.at <= seen);
+    assert!(streamed.started_at.is_some() && streamed.started_at <= seen);
 }
 
 #[test]
