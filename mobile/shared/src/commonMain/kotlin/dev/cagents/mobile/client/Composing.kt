@@ -116,5 +116,21 @@ fun sendNowCaption(state: SendNow?): String? = when (state) {
     SendNow.Unknown, null -> null
 }
 
+/**
+ * What the queue is, and when it goes: [waiting] messages after this turn, and [withAgent] ones at the agent's next
+ * step, which it has already and so can't be taken back.
+ */
+fun queueTitle(waiting: Int, withAgent: Int, busy: Boolean): String {
+    val all = waiting + withAgent
+    return when {
+        waiting == 0 && withAgent == 1 -> "Queued for the agent's next step"
+        waiting == 0 -> "$withAgent queued for the agent's next step"
+        !busy -> "$all queued, waiting for you"
+        withAgent > 0 -> "$all queued, $withAgent for the agent's next step"
+        waiting == 1 -> "Queued for after this turn"
+        else -> "$waiting queued for after this turn"
+    }
+}
+
 /** The label of the control that hands every queued message to the running turn. */
 fun sendQueueNowLabel(queued: Int): String = if (queued == 1) "Send now" else "Send all $queued now"
