@@ -528,7 +528,6 @@ fn shell_toolbar_actions_stay_in_the_header_when_find_is_open() {
         ),
         &crate::shortcut_hints::EditorChords::default(),
         TabFocus::default(),
-        [false; 2],
         |_| ShellMessage::Repository,
     )
     .unwrap();
@@ -3406,17 +3405,18 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         "the lowest diff row leaves {bottom} below it, not {rail}"
     );
 
-    // All toolbar targets share the full header's center, including when
-    // the action lane overflows. A bottom-only rail used to lift these
-    // targets above the filename and the shell's trailing Find button.
+    // All toolbar targets share the center of the line they are on. A
+    // bottom-only rail used to lift these targets above the filename and the
+    // shell's trailing Find button.
     fn check_targets(node: &layout::Node, parent_y: f32, count: &mut usize) {
         let bounds = node.bounds();
         let y = parent_y + bounds.y;
         let target = crate::design::PRIMARY_CONTROL_SIZE;
         if (bounds.width - target).abs() < 0.1 && (bounds.height - target).abs() < 0.1 {
+            let line = crate::design::HEADER_CONTENT_HEIGHT;
             assert!(
-                (y + bounds.height / 2.0 - crate::design::HEADER_CONTENT_HEIGHT / 2.0).abs() < 0.1,
-                "toolbar target must share the header baseline"
+                ((y + bounds.height / 2.0) % line - line / 2.0).abs() < 0.1,
+                "toolbar target must share its line's center"
             );
             *count += 1;
         }
@@ -3428,7 +3428,7 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         let toolbar = laid_out(
             selected_file_toolbar(card, &runtime).unwrap(),
             &renderer,
-            iced::Size::new(width, crate::design::HEADER_HEIGHT),
+            iced::Size::new(width, 400.0),
         );
         let mut targets = 0;
         check_targets(&toolbar, 0.0, &mut targets);
@@ -17321,11 +17321,11 @@ fn a_fold_says_how_many_whitespace_changes_it_hides() {
     }
 }
 
-/// Pressing the note takes it away. The keyboard then goes to the choice in
-/// the header, or to the button whose menu holds it where there is none.
+/// Pressing the note takes it away. The keyboard then goes to the button whose
+/// menu holds the choice.
 #[test]
 fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
-    use super::view::{whitespace_note_id, whitespace_toggle_id};
+    use super::view::whitespace_note_id;
     let card = CardId::new();
     let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nc\n");
     ignore_whitespace(&mut runtime, card);
@@ -17333,36 +17333,16 @@ fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
     collect_focusable_ids(selected_file_toolbar(card, &runtime).unwrap(), &mut ids);
     assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
     assert!(ids.contains(&toolbar_overflow_id(card)), "{ids:?}");
-
-    let header = selected_file_chrome_mapped_with(
-        card,
-        &runtime,
-        None,
-        &crate::shortcut_hints::EditorChords::default(),
-        TabFocus::default(),
-        Some(DiffReview {
-            stepper: None,
-            action: None,
-            files: [false; 2],
-        }),
-        std::convert::identity,
-    );
-    ids.clear();
-    collect_focusable_ids(header.unwrap(), &mut ids);
-    assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
-    assert!(ids.contains(&whitespace_toggle_id(card)), "{ids:?}");
 }
 
-/// A pane whose diff has no header keeps its controls in the toolbar's
-/// overflow. That whitespace is ignored is said outside it, and undone there.
+/// Changes a diff leaves out are said outside the menu that hides them, and
+/// shown again there. A diff that leaves none out has nothing to say.
 #[test]
-fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
+fn a_diff_says_which_changes_it_hides_with_its_menu_closed() {
     use crate::ui_controls::accessibility_probe::control_bounds;
     let card = CardId::new();
-    for (after, note) in [
-        ("a\nc\n", "Ignoring whitespace"),
-        ("  a\nc\n", "1 whitespace change hidden"),
-    ] {
+    let note = "1 whitespace change hidden";
+    for (after, hides) in [("a\nc\n", false), ("  a\nc\n", true)] {
         let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", after);
         let shown = |runtime: &RepositoryRuntime, width| {
             control_bounds(selected_file_toolbar(card, runtime).unwrap(), width)
@@ -17374,11 +17354,14 @@ fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
         ignore_whitespace(&mut runtime, card);
         assert!(!runtime.toolbar_overflow_open);
         for width in [320.0_f32, 600.0, 1200.0] {
-            let bounds = shown(&runtime, width).expect(note);
-            assert!(
-                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
-                "{note} at {bounds:?} leaves a toolbar {width} wide"
-            );
+            let bounds = shown(&runtime, width);
+            assert_eq!(bounds.is_some(), hides, "{width}");
+            if let Some(bounds) = bounds {
+                assert!(
+                    bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                    "{note} at {bounds:?} leaves a toolbar {width} wide"
+                );
+            }
         }
         runtime.source_surface = SourceSurface::Editor;
         assert!(shown(&runtime, 320.0).is_none());
@@ -18037,133 +18020,92 @@ pub(super) fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<
         .collect()
 }
 
-/// The narrowest pane is narrower than a diff header's controls in one
-/// line. They wrap rather than run past the pane's edge.
-#[test]
-fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    use iced_accessibility::accesskit::Role;
-    let card = CardId::new();
-    let mut plain = RepositoryRuntime::shown_diff_fixture(card);
-    plain.source_surface = SourceSurface::Diff;
-    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
-    noted.set_diff_ignore_whitespace(true);
-    noted.set_diff_state(
-        DiffBasis::IndexToWorktree,
-        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
-    );
-    let note = "1 whitespace change hidden";
-    let renderer = headless_renderer();
-    let mut cases = Vec::new();
-    for runtime in [&plain, &noted] {
-        for position in ["1024/2048", "Not on this branch \u{b7} 3 left"] {
-            let one_line = super::view::diff_header_one_line(runtime, Some(position), true);
-            for width in [320.0_f32, 400.0, 520.0, one_line - 1.0, one_line, 1400.0] {
-                cases.push((runtime, position, width, width >= one_line));
-            }
-        }
-    }
-    for (runtime, position, width, one_line) in cases {
-        let review = DiffReview {
-            stepper: Some(FileStepper {
-                position: position.into(),
-                description: "File 2 of 5 unstaged".into(),
-                previous: Some(RepositoryAction::RetryDiff { card }),
-                next: Some(RepositoryAction::RetryDiff { card }),
-                previous_chord: None,
-                next_chord: None,
-            }),
-            action: Some(ReviewAction {
-                label: "Stage file",
-                labels: &[
-                    "Stage file",
-                    "Save and stage",
-                    "Mark resolved",
-                    "Unstage file",
-                ],
-                message: Some(RepositoryAction::RetryDiff { card }),
-                disabled_reason: None,
-                chord: None,
-            }),
-            files: [false; 2],
-        };
-        let mut header = diff_header(
-            card,
-            runtime,
-            review,
-            &crate::shortcut_hints::EditorChords::default(),
-            std::convert::identity,
-        );
-        let mut tree = Tree::new(header.as_widget());
-        let node = header.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
-        );
-        assert_eq!(
-            node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
-            one_line,
-            "{width}"
-        );
-        let nodes =
-            header
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let mut names = Vec::new();
-        for control in nodes.root().iter().chain(nodes.children()) {
-            let (Some(name), Some(bounds)) = (control.node().label(), control.node().bounds())
-            else {
-                continue;
-            };
-            assert!(
-                bounds.x0 >= 0.0
-                    && bounds.x1 <= f64::from(width)
-                    && bounds.y1 <= f64::from(node.bounds().height),
-                "{name} at {bounds:?} leaves a header {width} wide"
-            );
-            // Its label is a node of its own, of the same name.
-            if name == "Stage file" && control.node().role() == Role::Button {
-                let shown = bounds.x1 - bounds.x0;
-                assert!(
-                    shown >= f64::from(crate::design::DENSE_ROW_HEIGHT),
-                    "{shown}"
-                );
-                // It says what it does as soon as its own line has the room.
-                if width >= 520.0 {
-                    assert!(shown > 80.0, "{position} at {width}: {shown}");
-                }
-            }
-            names.push(name.to_owned());
-        }
-        for expected in [
-            "Previous changed file",
-            "Next changed file",
-            "Stage file",
-            "Compare",
-            "Side by side",
-            "Wrap long lines",
-            "Ignore whitespace",
-            "Next change",
-        ] {
-            assert!(names.iter().any(|name| name == expected), "{names:?}");
-        }
-        assert_eq!(
-            names.iter().any(|name| name == note),
-            std::ptr::eq(runtime, &noted),
-            "{names:?}"
-        );
+/// A file's header over its diff, as a shell that reviews changes draws it.
+fn diff_chrome<'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: DiffReview<RepositoryAction>,
+) -> Element<'a, RepositoryAction> {
+    selected_file_chrome_mapped_with(
+        card,
+        runtime,
+        None,
+        &crate::shortcut_hints::EditorChords::default(),
+        TabFocus::default(),
+        Some(review),
+        std::convert::identity,
+    )
+    .expect("a selected file has a header")
+}
+
+/// A review with a file before and after this one, and staging it.
+fn staging_review(card: CardId) -> DiffReview<RepositoryAction> {
+    DiffReview {
+        stepper: Some(FileStepper {
+            position: "2/5".into(),
+            description: "File 2 of 5 unstaged".into(),
+            previous: Some(RepositoryAction::RetryDiff { card }),
+            next: Some(RepositoryAction::RetryDiff { card }),
+            previous_chord: None,
+            next_chord: None,
+        }),
+        action: Some(ReviewAction {
+            label: "Stage file",
+            short: "Stage",
+            message: Some(RepositoryAction::RetryDiff { card }),
+            disabled_reason: None,
+            chord: None,
+        }),
+        ..DiffReview::default()
     }
 }
 
-/// What is said of a comparison comes and goes without moving the controls
-/// around it, on one line or two.
+/// A file's changes have one line where a pane has the room, and a second one
+/// where it hasn't. Nothing runs past the pane's edge on either.
 #[test]
-fn the_diff_header_keeps_its_controls_in_place_as_its_notes_change() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
     let card = CardId::new();
-    let renderer = headless_renderer();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    let line = crate::design::HEADER_CONTENT_HEIGHT;
+    for (width, lines) in [(320.0_f32, 2), (400.0, 2), (720.0, 1), (1400.0, 1)] {
+        let controls = control_bounds(diff_chrome(card, &runtime, staging_review(card)), width);
+        for (name, bounds) in &controls {
+            assert!(
+                bounds.x >= 0.0
+                    && bounds.x + bounds.width <= width
+                    && bounds.y + bounds.height <= line * lines as f32 + 0.5,
+                "{name} at {bounds:?} leaves a header {width} wide"
+            );
+        }
+        let at = |name: &str| {
+            controls
+                .iter()
+                .find(|(control, _)| control == name)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("no {name} at {width}: {controls:?}"))
+        };
+        // The ways to look at the file stay by its name, at the far end.
+        for name in ["View diff", "More file actions"] {
+            assert!(at(name).y < line, "{name} at {width}");
+        }
+        let more = at("More file actions");
+        assert!(more.x + more.width >= width - crate::design::TOOLBAR_INSET - 0.5);
+        for name in ["Compare", "Previous change", "Next change", "Stage file"] {
+            assert_eq!(at(name).y >= line, lines == 2, "{name} at {width}");
+        }
+    }
+}
+
+/// The controls keep their places while a comparison is read, and as a file
+/// has edits to save.
+#[test]
+fn the_diff_header_keeps_its_controls_in_place() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    let mut ready = RepositoryRuntime::shown_diff_fixture(card);
+    ready.source_surface = SourceSurface::Diff;
     let mut loading = RepositoryRuntime::shown_diff_fixture(card);
     loading.source_surface = SourceSurface::Diff;
     loading.set_diff_state(
@@ -18173,206 +18115,143 @@ fn the_diff_header_keeps_its_controls_in_place_as_its_notes_change() {
             cancellation: CancellationToken::new(),
         },
     );
-    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
-    noted.source_surface = SourceSurface::Diff;
-    noted.set_diff_ignore_whitespace(true);
-    noted.set_diff_state(
-        DiffBasis::IndexToWorktree,
-        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
-    );
+    let mut refreshing = RepositoryRuntime::shown_diff_fixture(card);
+    refreshing.source_surface = SourceSurface::Diff;
+    refreshing.mutation_refresh_pending = true;
     for width in [440.0, 1400.0] {
-        let placed = [&loading, &noted].map(|runtime| {
-            let mut header = diff_header(
-                card,
-                runtime,
-                DiffReview {
-                    stepper: None,
-                    action: None,
-                    files: [false; 2],
-                },
-                &crate::shortcut_hints::EditorChords::default(),
-                std::convert::identity,
-            );
-            let mut tree = Tree::new(header.as_widget());
-            let node = header.as_widget_mut().layout(
-                &mut tree,
-                &renderer,
-                &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
-            );
-            let nodes = header.as_widget().a11y_nodes(
-                Layout::new(&node),
-                &tree,
-                mouse::Cursor::Unavailable,
-            );
-            [
-                "Compare",
-                "Previous change",
-                "Next change",
-                "Side by side",
-                "Ignore whitespace",
-            ]
-            .map(|name| {
-                let bounds = nodes
-                    .root()
-                    .iter()
-                    .chain(nodes.children())
-                    .find(|node| node.node().label() == Some(name))
-                    .and_then(|node| node.node().bounds())
-                    .unwrap_or_else(|| panic!("no {name}"));
-                (name, bounds.x0, bounds.x1)
-            })
+        let [ready, loading, refreshing] = [&ready, &loading, &refreshing].map(|runtime| {
+            control_bounds(diff_chrome(card, runtime, staging_review(card)), width)
+                .into_iter()
+                .filter(|(name, _)| {
+                    [
+                        "Compare",
+                        "Previous change",
+                        "Next change",
+                        "Stage file",
+                        "View diff",
+                        "More file actions",
+                    ]
+                    .contains(&name.as_str())
+                })
+                .map(|(name, bounds)| (name, bounds.x, bounds.y, bounds.width))
+                .collect::<Vec<_>>()
         });
-        assert_eq!(placed[0], placed[1], "{width}");
+        assert!(ready.len() >= 6, "{ready:?}");
+        assert_eq!(ready, loading, "{width}");
+        assert_eq!(ready, refreshing, "{width}");
     }
 }
 
-/// The diff header is one line of icons at normal widths, with words only for
-/// what the file is compared against. Its toggles report their state, and a
-/// pull request's diff, which has one comparison, offers no other.
+/// How a diff is drawn is in the menu, by name and with its state, and so is
+/// the way to the other changed files.
 #[test]
-fn the_diff_header_is_one_line_of_icons_and_offers_a_pull_request_no_comparison() {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Operation, widget::Tree};
-    use cosmic::iced::{Rectangle, Size};
-    use iced_accessibility::accesskit::{Role, Toggled};
-
-    struct CollectText(Vec<String>);
-    impl Operation for CollectText {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
-        }
-        fn text(&mut self, _id: Option<&widget::Id>, _bounds: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
-        }
-    }
-
+fn the_file_menu_names_how_a_diff_is_drawn_and_the_other_files() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Toggled;
     let card = CardId::new();
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
     runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_ignore_whitespace(true);
-    let renderer = headless_renderer();
+    let bar = element_labels(diff_chrome(card, &runtime, staging_review(card)));
+    for name in ["Side by side", "Wrap long lines", "Ignore whitespace"] {
+        assert!(!bar.iter().any(|label| label == name), "{bar:?}");
+    }
 
-    let mut header = diff_header(
-        card,
-        &runtime,
-        DiffReview {
-            stepper: None,
-            action: None,
-            files: [false; 2],
-        },
-        &crate::shortcut_hints::EditorChords::default(),
-        std::convert::identity,
-    );
-    let mut tree = Tree::new(header.as_widget());
-    let node = header.as_widget_mut().layout(
+    let identity = std::convert::identity;
+    let review = staging_review(card);
+    let rows = super::view::file_menu(card, &runtime, Some(&review), false, &identity);
+    let mut menu: Element<'_, RepositoryAction> = widget::column::with_children(rows).into();
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(menu.as_widget());
+    let node = menu.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(900.0, 400.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(260.0, 800.0)),
     );
-    let mut visitor = CollectText(Vec::new());
-    header
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut visitor);
-    let texts = visitor.0;
-    assert!(node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT);
-    for icon in ["Staged", "Unified", "Split", "Wrap", "Prev", "Next"] {
-        assert!(!texts.iter().any(|text| text == icon), "{texts:?}");
+    let nodes = menu
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let find = |label: &str| {
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|node| node.node().label() == Some(label))
+            .collect::<Vec<_>>()
+    };
+    for (label, on) in [
+        ("Side by side", Toggled::False),
+        ("Wrap long lines", Toggled::False),
+        ("Ignore whitespace", Toggled::True),
+    ] {
+        assert!(
+            find(label)
+                .iter()
+                .any(|node| node.node().toggled() == Some(on)),
+            "{label}"
+        );
     }
-    let nodes =
-        header
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let toggled = |label: &str| {
-        nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
-            .and_then(|node| node.node().toggled())
-    };
-    assert_eq!(toggled("Ignore whitespace"), Some(Toggled::True));
-    assert_eq!(toggled("Wrap long lines"), Some(Toggled::False));
-    assert_eq!(toggled("Side by side"), Some(Toggled::False));
-    let compared = |nodes: &iced_accessibility::A11yTree| {
-        nodes
-            .root()
-            .iter()
-            .chain(nodes.children())
-            .find(|node| node.node().label() == Some("Compare"))
-            .and_then(|node| node.node().value().map(str::to_owned))
-    };
-    assert_eq!(compared(&nodes).as_deref(), Some("Unstaged"));
+    for label in ["Previous changed file", "Next changed file"] {
+        assert!(!find(label).is_empty(), "{label}");
+    }
+}
 
-    // Pull-request review diffs omit the comparison and fit on one line at
-    // desktop widths while keeping Next change enabled across files.
-    let mut pr_runtime = RepositoryRuntime::shown_diff_fixture(card);
-    pr_runtime.source_surface = SourceSurface::Diff;
-    pr_runtime.diff_basis = DiffBasis::PullRequest {
+/// A pull request's diff has one comparison, so its header offers no other,
+/// and Next change goes on to the next file.
+#[test]
+fn a_pull_requests_diff_header_offers_no_comparison() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.diff_basis = DiffBasis::PullRequest {
         number: 7,
         base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
         head: fixture_oid(2),
         merge_base: fixture_oid(1),
     };
-    pr_runtime.set_diff_state(
-        pr_runtime.diff_basis.clone(),
+    runtime.set_diff_state(
+        runtime.diff_basis.clone(),
         DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
             "old\n", "new\n",
         ))),
     );
-    assert!(pr_runtime.reviews_pull_request());
-    let one_line = super::view::diff_header_one_line(&pr_runtime, None, false);
-    assert!(
-        one_line <= 480.0,
-        "PR diff header should fit on one line at desktop width, got {one_line}"
-    );
-    let mut pr_header = diff_header(
-        card,
-        &pr_runtime,
-        DiffReview {
-            stepper: None,
-            action: None,
-            files: [false, true],
-        },
-        &crate::shortcut_hints::EditorChords::default(),
-        std::convert::identity,
-    );
-    let mut pr_tree = Tree::new(pr_header.as_widget());
-    let pr_node = pr_header.as_widget_mut().layout(
-        &mut pr_tree,
+    assert!(runtime.reviews_pull_request());
+    let review = DiffReview {
+        files: [false, true],
+        ..DiffReview::default()
+    };
+    let renderer = headless_renderer();
+    let mut header = diff_chrome(card, &runtime, review);
+    let mut tree = Tree::new(header.as_widget());
+    let node = header.as_widget_mut().layout(
+        &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(one_line, 400.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0)),
     );
-    assert!(
-        pr_node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
-        "PR diff header should fit on one line at {one_line}px, got {}",
-        pr_node.bounds().height
-    );
-    let mut pr_visitor = CollectText(Vec::new());
-    pr_header.as_widget_mut().operate(
-        &mut pr_tree,
-        Layout::new(&pr_node),
-        &renderer,
-        &mut pr_visitor,
-    );
-    let pr_texts = pr_visitor.0;
-    for icon in ["Unified", "Split", "Wrap", "Prev", "Next"] {
-        assert!(!pr_texts.iter().any(|text| text == icon), "{pr_texts:?}");
-    }
-    let pr_nodes = pr_header.as_widget().a11y_nodes(
-        Layout::new(&pr_node),
-        &pr_tree,
-        mouse::Cursor::Unavailable,
-    );
-    assert_eq!(compared(&pr_nodes), None);
-    let pr_disabled = |label: &str| {
-        pr_nodes
+    assert!(node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT);
+    let nodes =
+        header
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let disabled = |name: &str| {
+        nodes
             .root()
             .iter()
-            .chain(pr_nodes.children())
-            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .chain(nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(name))
             .map(|node| node.node().is_disabled())
     };
-    assert_eq!(pr_disabled("Previous change"), Some(true));
-    assert_eq!(pr_disabled("Next change"), Some(false));
+    let names = || {
+        let nodes = nodes.root().iter().chain(nodes.children());
+        nodes.filter_map(|node| node.node().label())
+    };
+    assert!(!names().any(|name| name == "Compare" || name == "Stage file"));
+    assert_eq!(disabled("Previous change"), Some(true));
+    assert_eq!(disabled("Next change"), Some(false));
 }
 
 /// Runs a measurement as the pane does, without a runtime to run its task.
@@ -20222,14 +20101,13 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
     );
 }
 
-/// The diff header reserves a 14×14 spinner slot so controls beside it never
-/// jump, and must not show a "Refreshing diff" tooltip over that blank space
-/// while the diff is idle.
+/// The icon before a diff's file turns into a spinner while its comparison is
+/// read again, and says so. At rest there is nothing of the kind to say.
 #[test]
-fn idle_diff_header_has_no_refreshing_diff_tooltip() {
+fn a_diffs_file_says_when_its_comparison_is_read_again() {
     use cosmic::iced::advanced::widget::Tree;
     use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
-    use cosmic::iced::{Event, Rectangle, Size, mouse, window};
+    use cosmic::iced::{Event, Point, Rectangle, Size, mouse, window};
     use std::time::{Duration, Instant};
 
     let open_on_hover = |refreshing: bool| {
@@ -20237,22 +20115,19 @@ fn idle_diff_header_has_no_refreshing_diff_tooltip() {
         let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
         runtime.source_surface = SourceSurface::Diff;
         runtime.mutation_refresh_pending = refreshing;
-        let mut slot = view::diff_review_controls(
-            card,
-            &runtime,
-            &crate::shortcut_hints::EditorChords::default(),
-            [false; 2],
-        )
-        .spinner;
+        let mut slot = diff_chrome(card, &runtime, DiffReview::default());
         let renderer = headless_renderer();
         let mut tree = Tree::new(&slot);
-        let viewport = Rectangle::with_size(Size::new(32.0, 32.0));
+        let viewport = Rectangle::with_size(Size::new(900.0, 200.0));
         let node = slot.as_widget_mut().layout(
             &mut tree,
             &renderer,
             &layout::Limits::new(Size::ZERO, viewport.size()),
         );
-        let at = node.bounds().center();
+        let at = Point::new(
+            crate::design::TOOLBAR_INSET + 4.0,
+            crate::design::HEADER_CONTENT_HEIGHT / 2.0,
+        );
         let now = Instant::now();
         for event in [
             Event::Mouse(mouse::Event::CursorMoved { position: at }),

@@ -110,13 +110,10 @@ pub(super) fn whitespace_note_id(card: CardId) -> widget::Id {
     widget::Id::new(format!("repository.{card}.whitespace-note"))
 }
 
-/// The diff header's choice to ignore whitespace.
-pub(super) fn whitespace_toggle_id(card: CardId) -> widget::Id {
-    widget::Id::new(format!("repository.{card}.ignore-whitespace"))
+/// Save, which goes once there is nothing to save.
+pub(super) fn save_id(card: CardId) -> widget::Id {
+    widget::Id::new(format!("repository.{card}.save"))
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ExternalEditorCommand<'a>(CardId, &'a str);
 
 /// An entry in the editor's context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,23 +290,6 @@ pub(super) fn editor_context_menu(
     widget::menu::items(&key_binds, items)
 }
 
-impl widget::menu::Action for ExternalEditorCommand<'_> {
-    type Message = RepositoryAction;
-
-    fn message(&self) -> RepositoryAction {
-        RepositoryAction::OpenExternal {
-            card: self.0,
-            editor_id: self.1.to_owned(),
-        }
-    }
-}
-
-fn toolbar_group<'a>(
-    controls: Vec<Element<'a, RepositoryAction>>,
-) -> Element<'a, RepositoryAction> {
-    crate::ui_controls::toolbar_actions(controls)
-}
-
 /// Dedicated content toolbar, mounted separately from tabs and the scroll viewport.
 pub fn selected_file_toolbar(
     card: CardId,
@@ -333,27 +313,41 @@ pub fn selected_file_toolbar_with<'a>(
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(
-        card,
-        runtime,
-        trailing,
-        chords,
-        tab,
-        [false; 2],
-        std::convert::identity,
-    )
+    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, tab, std::convert::identity)
 }
 
-/// What a shell adds to the header of a pane's diff: the way through the
-/// files the comparison belongs to, and the action that finishes with one.
+/// What a shell adds to a pane's diff: the way through the files the
+/// comparison belongs to, what to say of the comparison, and the action that
+/// finishes with a file.
 #[derive(Debug, Clone)]
 pub struct DiffReview<M> {
     pub stepper: Option<FileStepper<M>>,
     pub action: Option<ReviewAction<M>>,
+    /// What to say of a comparison that isn't of what the list beside it
+    /// holds.
+    pub note: Option<ComparisonNote>,
     /// Whether stepping past the first or last change moves to another file
     /// when `stepper` is absent (for example in pull-request reviews and the
     /// standalone editor).
     pub files: [bool; 2],
+}
+
+impl<M> Default for DiffReview<M> {
+    fn default() -> Self {
+        Self {
+            stepper: None,
+            action: None,
+            note: None,
+            files: [false; 2],
+        }
+    }
+}
+
+/// What to say of a comparison, briefly and in full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComparisonNote {
+    pub label: &'static str,
+    pub description: &'static str,
 }
 
 /// Previous and next among the files a pane's comparison steps through.
@@ -361,7 +355,7 @@ pub struct DiffReview<M> {
 pub struct FileStepper<M> {
     /// Where the file is, such as "2/5".
     pub position: String,
-    /// The same said in full, for the tooltip and assistive technology.
+    /// The same said in full.
     pub description: String,
     pub previous: Option<M>,
     pub next: Option<M>,
@@ -372,10 +366,10 @@ pub struct FileStepper<M> {
 /// The diff's primary action, such as staging the file.
 #[derive(Debug, Clone)]
 pub struct ReviewAction<M> {
+    /// What it does, in full.
     pub label: &'static str,
-    /// Every label this slot can show, whose room it keeps so the header
-    /// doesn't move as the label changes.
-    pub labels: &'static [&'static str],
+    /// What its button says, beside the file it is about.
+    pub short: &'static str,
     pub message: Option<M>,
     /// What the tooltip says while the action can't be taken.
     pub disabled_reason: Option<String>,
@@ -384,55 +378,41 @@ pub struct ReviewAction<M> {
 
 /// Compose shell actions into the file header while retaining the find strip
 /// as a separate row. The shell owns its message type and its extra controls,
-/// and says which chords it binds to the header's commands, and whether a step
-/// past the file's first change and past its last goes on to another file.
-pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'a>(
+/// and says which chords it binds to the header's commands.
+pub fn selected_file_toolbar_mapped_with<'a, M: Clone + 'static>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
-    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
-    file_chrome(card, runtime, trailing, chords, tab, None, files, map)
+    selected_file_chrome_mapped_with(card, runtime, trailing, chords, tab, None, map)
 }
 
-/// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes:
-/// while the pane shows a diff, a header under the toolbar holds the diff's
-/// controls with `review`'s stepper and action, rather than the toolbar's
-/// overflow.
-pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'a>(
+/// The least room a pane's file keeps for its name on its header's line,
+/// before the controls about its changes go beneath.
+const FILE_TITLE_MIN_WIDTH: f32 = 120.0;
+
+/// [`selected_file_toolbar_mapped_with`] for a shell that reviews changes.
+///
+/// A pane's file has one line, whatever it shows: its name, and at the far
+/// end the ways to look at it and the menu of what is done to it now and
+/// then. While that is its changes, what they are compared with, the way
+/// through them and `review`'s action stand between the two, and go beneath
+/// in a pane too narrow for them all.
+pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
     chords: &crate::shortcut_hints::EditorChords,
     tab: TabFocus<'_>,
     review: Option<DiffReview<M>>,
-    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
-) -> Option<Element<'a, M>> {
-    file_chrome(
-        card, runtime, trailing, chords, tab, review, [false; 2], map,
-    )
-}
-
-/// [`selected_file_chrome_mapped_with`], or without a `review` the toolbar
-/// alone, whose own steps past the first change and past the last go on to
-/// another file where `files` says so.
-fn file_chrome<'a, M: Clone + 'a>(
-    card: CardId,
-    runtime: &'a RepositoryRuntime,
-    trailing: Option<Element<'a, M>>,
-    chords: &crate::shortcut_hints::EditorChords,
-    tab: TabFocus<'_>,
-    review: Option<DiffReview<M>>,
-    files: [bool; 2],
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
-    // The diff's own controls move from the overflow to its header.
-    let review = review.filter(|_| runtime.source_surface == SourceSurface::Diff);
-    let in_header = review.is_some();
+    let review = (runtime.source_surface == SourceSurface::Diff)
+        .then(|| with_standalone_staging(card, runtime, review.unwrap_or_default(), &map));
     let editing = runtime.source_surface == SourceSurface::Editor
         && runtime.markdown_mode == MarkdownMode::Edit;
     // A Reload keeps its buffer on screen, and the controls around it.
@@ -448,19 +428,32 @@ fn file_chrome<'a, M: Clone + 'a>(
     // reader clicked is not the file their keystrokes land in, and the file
     // list will report the save against the other name.
     let linked = runtime.linked_source();
-    let title = (!runtime.standalone || linked.is_some()).then(|| {
-        let file_name = |path: &Path| {
-            path.file_name()
-                .unwrap_or(path.as_os_str())
-                .to_string_lossy()
-                .into_owned()
-        };
-        // A path is told apart by its end, so it gives way at its start.
-        let one_line = |text: crate::ui_controls::FadeText<'static>| {
-            text.edge(crate::ui_controls::FadeEdge::Start)
-        };
-        let mut label: Vec<Element<'_, RepositoryAction>> = Vec::new();
-        let caption = linked.map(|source| {
+    let titled = !runtime.standalone || linked.is_some();
+    let file_name = |path: &Path| {
+        path.file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned()
+    };
+    // A path is told apart by its end, so it gives way at its start.
+    let one_line = |text: crate::ui_controls::FadeText<'static>| {
+        text.edge(crate::ui_controls::FadeEdge::Start)
+    };
+    let refreshing = runtime.source_surface == SourceSurface::Diff && refreshes_diff(runtime);
+    let mark: Option<Element<'a, RepositoryAction>> = if refreshing {
+        Some(crate::interaction::tooltip(
+            crate::ui_controls::activity_spinner(
+                f32::from(crate::design::ROW_ICON_SIZE),
+                crate::design::muted_icon_color,
+            ),
+            "Refreshing diff",
+        ))
+    } else {
+        (!runtime.standalone).then(|| crate::file_icon::icon(&selected.path).into())
+    };
+    let mut label: Vec<Element<'a, RepositoryAction>> = Vec::new();
+    let caption = linked
+        .map(|source| {
             if runtime.standalone {
                 format!(
                     "{} \u{2192} {}",
@@ -470,36 +463,65 @@ fn file_chrome<'a, M: Clone + 'a>(
             } else {
                 format!("\u{2192} {}", file_name(source))
             }
+        })
+        .map(|caption| one_line(crate::ui_controls::FadeText::caption(caption)));
+    if runtime.standalone {
+        label.extend(caption.map(Element::from));
+    } else {
+        let path = one_line(crate::ui_controls::fade_text(
+            selected.path.to_string_lossy().into_owned(),
+        ));
+        // The path gives way to the caption when there is one; on its
+        // own it fills the slot as it always has.
+        label.push(match caption {
+            Some(caption) => crate::ui_controls::trailing(path, caption, space::S),
+            None => path.width(Length::Fill).into(),
         });
-        let caption =
-            caption.map(|caption| one_line(crate::ui_controls::FadeText::caption(caption)));
-        if runtime.standalone {
-            label.extend(caption.map(Element::from));
+    }
+    let label = widget::row::with_children(label)
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    let label: Element<'a, RepositoryAction> = if titled {
+        crate::interaction::tooltip(
+            label,
+            match linked {
+                Some(source) => {
+                    format!("{} \u{2192} {}", selected.path.display(), source.display())
+                }
+                None => selected.path.to_string_lossy().into_owned(),
+            },
+        )
+    } else {
+        label.into()
+    };
+    let label = widget::row::with_children(mark.into_iter().chain([label]).collect())
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    // How much changed goes first where the name needs the room.
+    let name_room = widget::container(crate::ui_controls::fade_text(if titled {
+        file_name(&selected.path)
+    } else {
+        String::new()
+    }))
+    .padding(iced::Padding {
+        // Clear of the icon and of the fade the folders go under.
+        left: if titled {
+            f32::from(crate::design::ROW_ICON_SIZE) + space::S + space::XL
         } else {
-            label.push(crate::file_icon::icon(&selected.path).into());
-            let path = one_line(crate::ui_controls::fade_text(
-                selected.path.to_string_lossy().into_owned(),
-            ));
-            // The path gives way to the caption when there is one; on its
-            // own it fills the slot as it always has.
-            label.push(match caption {
-                Some(caption) => crate::ui_controls::trailing(path, caption, space::S),
-                None => path.width(Length::Fill).into(),
-            });
-        }
-        let tooltip = match linked {
-            Some(source) => format!("{} \u{2192} {}", selected.path.display(), source.display()),
-            None => selected.path.to_string_lossy().into_owned(),
-        };
-        widget::container(crate::interaction::tooltip(
-            widget::row::with_children(label)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .width(Length::Fill),
-            tooltip,
-        ))
-        .width(Length::Fill)
+            0.0
+        },
+        ..iced::Padding::ZERO
     });
+    let counts = review.is_some().then(|| diff_counts(runtime)).flatten();
+    let title = crate::ui_controls::yielding(
+        label,
+        name_room,
+        counts.unwrap_or_else(|| iced::widget::Space::new().into()),
+        None,
+        space::S,
+    );
     // Noneditable and failed files
     // still expose file information, so inspecting a binary diff is reversible.
     // Committed and pull-request diffs hold no document (`DocumentState::None`),
@@ -513,7 +535,7 @@ fn file_chrome<'a, M: Clone + 'a>(
         DocumentState::Loading { predecessor: None }
     );
     let has_editor_surface = !matches!(runtime.document, DocumentState::None);
-    let mut controls: Vec<Element<'_, RepositoryAction>> = if has_editor_surface {
+    let modes: Option<Element<'a, RepositoryAction>> = has_editor_surface.then(|| {
         let file_information = matches!(
             runtime.document,
             DocumentState::ReadOnly { .. }
@@ -577,210 +599,65 @@ fn file_chrome<'a, M: Clone + 'a>(
                     .selected(
                         runtime.source_surface == SourceSurface::Diff && runtime.can_show_diff(),
                     )
-                    .on_press_maybe(
-                        runtime
-                            .can_show_diff()
-                            .then(|| RepositoryAction::ApplySourceSurface { card, diff: true }),
-                    )
+                    .on_press_maybe(show_diff(card, runtime))
                     .into(),
             );
         }
-        vec![crate::ui_controls::segmented_controls(modes)]
-    } else {
-        Vec::new()
-    };
-    // File actions stay mounted whether or not they can run: an inactive
-    // icon renders muted but keeps its tooltip, so the toolbar never jumps
-    // around as edits, saves, and staging change what is available. What a
-    // pane can never do, such as staging in a folder without Git, is absent.
-    let mut document_actions = Vec::new();
-    let mut note_save_as = None;
-    // A file on its way keeps Discard and Save in place, inactive, so the
-    // controls after them don't shift left and back as each file opens.
-    if editable || matches!(runtime.document, DocumentState::Loading { .. }) {
-        document_actions.push(
-            icon_button(
-                Icon::RevertFile,
-                crate::interaction::RichTip::new("Discard unsaved edits").row(
-                    crate::interaction::TipRow::shortcut(
-                        "Undo restores them",
-                        format!("{}+Z", cagents::settings::ModifierNames::CURRENT.primary),
-                    ),
-                ),
-            )
-            .on_press_maybe(
-                runtime
-                    .can_discard_edits()
-                    .then(|| RepositoryAction::DiscardEdits { card }),
-            )
-            .into(),
-        );
-        // A note is saved from its buffer, so a write of it under way does
-        // not hold Save as back.
-        let save_as = (runtime.note && matches!(runtime.document, DocumentState::Editable(_)))
-            .then_some(RepositoryAction::Save {
-                card,
-                overwrite: false,
-            });
-        controls.push(if runtime.note {
-            icon_button(Icon::Save, "Save as…")
-                .chord(chords.save.clone())
-                .on_press_maybe(save_as.clone())
-                .into()
-        } else {
+        crate::ui_controls::segmented_controls(modes)
+    });
+    // Saving shows while there is something to save. It takes its room from
+    // the name, so it moves none of the controls as it comes and goes.
+    let saves = runtime.note && matches!(runtime.document, DocumentState::Editable(_));
+    let save = (saves || runtime.is_saving() || runtime.is_dirty() || runtime.can_save()).then(
+        || -> Element<'a, RepositoryAction> {
             icon_button(
                 Icon::Save,
-                if runtime.is_saving() {
+                if runtime.note {
+                    "Save as…"
+                } else if runtime.is_saving() {
                     "Saving file…"
-                } else if runtime.is_dirty() {
-                    "Save unsaved changes"
                 } else {
-                    "Save file"
+                    "Save changes"
                 },
             )
+            .id(save_id(card))
             .chord(chords.save.clone())
-            .selected(runtime.is_dirty())
-            .on_press_maybe(runtime.can_save().then(|| RepositoryAction::Save {
-                card,
-                overwrite: false,
-            }))
-            .into()
-        });
-        // A note's only way to a file of its own is also listed by name
-        // among the file actions, where a menu of them would put it.
-        if runtime.note {
-            note_save_as = Some(
-                widget::button::text("Save as…")
-                    .leading_icon(Icon::Save)
-                    .on_press_maybe(save_as)
-                    .into(),
-            );
-        }
-    }
-    // Stage and unstage follow the file the buffer is. On a symbolic link
-    // that is the target's row, or nothing when that row has no changes.
-    let subject = runtime.subject_file();
-    let staged = subject.as_ref().is_some_and(|file| file.staged);
-    let unstaged = subject.as_ref().is_some_and(|file| file.unstaged);
-    let staging = if in_header {
-        &[]
-    } else {
-        staging_choices(runtime)
-    };
-    for &(stage, icon, label) in staging {
-        let has_changes = if stage { unstaged } else { staged };
-        document_actions.push(
-            icon_button(icon, label)
-                .on_press_maybe(
-                    (has_changes
-                        && !runtime.mutation_refresh_pending
-                        && !runtime.blocks_navigation())
-                    .then(|| RepositoryAction::StageSelected { card, stage }),
-                )
-                .into(),
-        );
-    }
-    if !document_actions.is_empty() {
-        controls.push(toolbar_group(document_actions));
-    }
-    // Diff navigation follows the file it compares: view modes, file
-    // actions, then diff scope.
-    if !in_header {
-        if !runtime.directory_only && !runtime.reviews_pull_request() {
-            controls.push(diff_basis_controls(card, runtime));
-        }
-        if runtime.source_surface == SourceSurface::Diff {
-            controls.push(
-                widget::row::with_children(
-                    diff_review_controls(card, runtime, chords, files).into_vec(),
-                )
-                .spacing(crate::design::TOOLBAR_GROUP_SPACING)
-                .align_y(Alignment::Center)
-                .into(),
-            );
-        }
-    }
-    if editing && runtime.lsp_document.is_some() {
-        let errors = runtime
-            .language
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == crate::lsp::LspSeverity::Error)
-            .count();
-        let warnings = runtime
-            .language
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == crate::lsp::LspSeverity::Warning)
-            .count();
-        controls.push(crate::interaction::tooltip(
-            widget::button::custom(crate::design::caption(format!(
-                "{errors} errors · {warnings} warnings"
-            )))
-            .name(format!(
-                "Show problems: {errors} errors, {warnings} warnings"
+            // A note is saved from its buffer, so a write of it under way does
+            // not hold Save as back.
+            .on_press_maybe((saves || (!runtime.note && runtime.can_save())).then_some(
+                RepositoryAction::Save {
+                    card,
+                    overwrite: false,
+                },
             ))
-            .class(crate::ui_controls::control_style(false, None))
-            .on_press(RepositoryAction::Language {
-                card,
-                action: EditorLspAction::Diagnostics,
-            }),
-            "Show problems",
-        ));
-    }
-    let mut secondary = Vec::new();
-    if !runtime.standalone
-        && let Some(editor) = runtime.external_editors.first()
-    {
-        let icon = |editor: &crate::sidebar::SidebarEditor| {
-            if Path::new(&editor.icon).is_absolute() {
-                widget::icon::from_path(PathBuf::from(&editor.icon))
-            } else {
-                widget::icon::from_name(editor.icon.clone()).handle()
-            }
-        };
-        let button = icon_button(
-            icon(editor),
-            format!("Open in {} · right-click for other editors", editor.name),
-        )
-        .on_press_maybe(runtime.can_open_external().then(|| {
-            RepositoryAction::OpenExternal {
-                card,
-                editor_id: editor.id.clone(),
-            }
-        }));
-        if runtime.is_saving() {
-            secondary.push(button.into());
-        } else {
-            let entries = runtime
-                .external_editors
-                .iter()
-                .map(|editor| {
-                    widget::menu::Item::Button(
-                        editor.name.clone(),
-                        Some(icon(editor)),
-                        ExternalEditorCommand(card, editor.id.as_str()),
-                    )
-                })
-                .collect();
-            secondary.push(crate::interaction::context_menu(
-                button,
-                widget::menu::items(&HashMap::new(), entries),
-            ));
+            .into()
+        },
+    );
+    let saving = save.is_some();
+    let title = widget::row::with_children([Some(title), save].into_iter().flatten().collect())
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    let mapped = |element: Element<'a, RepositoryAction>| element.map(map.clone());
+    let mut toolbar = crate::ui_controls::field_toolbar(
+        mapped(title.into()),
+        if titled { FILE_TITLE_MIN_WIDTH } else { 0.0 },
+    )
+    .spacing(space::S)
+    .line_height(crate::design::HEADER_CONTENT_HEIGHT);
+    if let Some(review) = &review {
+        if !runtime.directory_only && !runtime.reviews_pull_request() {
+            toolbar = toolbar.push(mapped(diff_scope(card, runtime)));
+        }
+        toolbar = toolbar.push(mapped(change_steps(card, runtime, review, chords)));
+        if let Some(action) = &review.action {
+            toolbar = toolbar.push(finish_button(action.clone()));
         }
     }
-    // The common commands stay visible. File, comparison, review and external
-    // editor commands use a popover rather than clipping an icon rail.
-    let primary_count = usize::from(has_editor_surface) + usize::from(editable);
-    let mut overflow: Vec<_> = note_save_as.into_iter().collect();
-    overflow.extend(controls.drain(primary_count.min(controls.len())..));
-    overflow.extend(secondary);
-    overflow.extend(language_choice(card, runtime));
     // Tab doing something other than indenting is a mode the reader turned
-    // on, so it stays in sight while it lasts, out of the overflow, and
-    // pressing it turns it off.
+    // on, so it stays in sight while it lasts, and pressing it turns it off.
     if editing && editable && tab.moves {
-        controls.push(crate::interaction::tooltip(
+        toolbar = toolbar.push(mapped(crate::interaction::tooltip(
             widget::button::custom(crate::design::caption("Tab moves focus"))
                 .name("Tab moves focus")
                 .description("Press to make Tab indent again")
@@ -790,90 +667,310 @@ fn file_chrome<'a, M: Clone + 'a>(
                 tab.toggle
                     .map(|chord| crate::interaction::KeyChord::new(chord.to_owned())),
             ),
-        ));
+        )));
     }
     // A More that opens onto nothing would only look broken.
-    if !overflow.is_empty() {
+    let menu = file_menu(card, runtime, review.as_ref(), editing, &map);
+    let more = (!menu.is_empty()).then(|| {
         let more = icon_button(Icon::More, "More file actions")
             .id(toolbar_overflow_id(card))
             .selected(runtime.toolbar_overflow_open)
-            .on_press(RepositoryAction::ToggleToolbarOverflow { card });
-        controls.push(crate::ui_controls::popover(
+            .on_press(map(RepositoryAction::ToggleToolbarOverflow { card }));
+        let dismiss = map.clone();
+        crate::ui_controls::popover(
             more,
             runtime.toolbar_overflow_open.then(|| {
-                widget::container(
-                    widget::column::with_children(overflow)
-                        .spacing(crate::design::TOOLBAR_GROUP_SPACING),
-                )
+                widget::container(crate::ui_controls::pointer_moves_focus(
+                    crate::interaction::keyboard_list(
+                        widget::column::with_children(menu).width(Length::Fill),
+                        true,
+                    ),
+                ))
                 .id(toolbar_overflow_content_id(card))
-                .padding(crate::design::TOOLBAR_INSET)
+                .width(FILE_MENU_WIDTH)
                 .into()
             }),
             widget::popover::Position::Bottom,
             crate::ui_controls::Close::new(
-                RepositoryAction::CloseToolbarOverflow { card },
+                map(RepositoryAction::CloseToolbarOverflow { card }),
                 toolbar_overflow_id(card),
-                move |opener| RepositoryAction::DismissToolbarOverflow { card, opener },
+                move |opener| dismiss(RepositoryAction::DismissToolbarOverflow { card, opener }),
             ),
-        ));
-    }
-    let actions = widget::row::with_children(controls)
-        .spacing(crate::design::TOOLBAR_GROUP_SPACING)
-        .align_y(Alignment::Center)
-        .height(crate::design::HEADER_CONTENT_HEIGHT);
-    let mut header = Vec::with_capacity(3);
-    if let Some(title) = title {
-        let title: Element<'a, RepositoryAction> = title.into();
-        header.push(title.map(map.clone()));
-    } else {
-        header.push(iced::widget::Space::new().width(Length::Fill).into());
-    }
-    let actions: Element<'a, RepositoryAction> = actions.into();
-    header.push(actions.map(map.clone()));
-    header.extend(trailing);
-    let toolbar = widget::container(
-        widget::row::with_children(header)
-            .spacing(crate::design::TOOLBAR_GROUP_SPACING)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-    )
-    .padding([0.0, crate::design::TOOLBAR_INSET])
-    .height(crate::design::HEADER_CONTENT_HEIGHT)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
+        )
+    });
+    let toolbar = toolbar.keep(
+        widget::row::with_children(
+            [modes.map(mapped), more, trailing]
+                .into_iter()
+                .flatten()
+                .collect(),
+        )
+        .spacing(space::XS)
+        .align_y(Alignment::Center),
+    );
+    let toolbar = widget::container(toolbar)
+        .padding([0.0, crate::design::TOOLBAR_INSET])
+        .width(Length::Fill);
     // The strip is mounted here rather than beside the buffer because it is
     // a subordinate row of this editor's chrome, not a surface of its own:
     // it must sit under the toolbar and directly above the text it searches.
     let mut rows = vec![toolbar.into()];
-    if let Some(review) = review {
-        rows.push(crate::design::horizontal_rule());
-        rows.push(diff_header(card, runtime, review, chords, map.clone()));
-    } else if let Some(notes) = diff_notes_strip(card, runtime) {
-        rows.push(notes.map(map.clone()));
-    }
-    rows.extend(conflict_strip(card, runtime).map(|strip| strip.map(map.clone())));
-    rows.extend(find_strip(card, runtime).map(|find| find.map(map)));
-    // Pressing the note takes it away, and the keyboard with it.
-    let noted = runtime.source_surface == SourceSurface::Diff
-        && whitespace_note_label(runtime, in_header).is_some();
-    let note = noted.then(|| whitespace_note_id(card));
-    let choice = if in_header {
-        whitespace_toggle_id(card)
-    } else {
-        toolbar_overflow_id(card)
-    };
+    rows.extend(
+        review
+            .as_ref()
+            .and_then(|review| diff_notes_strip(card, runtime, review.note))
+            .map(mapped),
+    );
+    rows.extend(conflict_strip(card, runtime).map(mapped));
+    rows.extend(find_strip(card, runtime).map(mapped));
+    // Pressing the note takes it away, and saving takes Save, and the
+    // keyboard with it.
+    let noted = review.is_some() && hidden_whitespace_note(runtime).is_some();
     Some(crate::interaction::focus_fallbacks(
         widget::column::with_children(rows).width(Length::Fill),
-        vec![(note, choice)],
+        vec![
+            (
+                noted.then(|| whitespace_note_id(card)),
+                toolbar_overflow_id(card),
+            ),
+            (saving.then(|| save_id(card)), toolbar_overflow_id(card)),
+        ],
     ))
+}
+
+/// What shows the file's changes: the comparison the pane has, or, where the
+/// file has nothing to show in it, the one of those in the worktree in which
+/// it has.
+fn show_diff(card: CardId, runtime: &RepositoryRuntime) -> Option<RepositoryAction> {
+    if runtime.can_show_diff() {
+        return Some(RepositoryAction::ApplySourceSurface { card, diff: true });
+    }
+    [DiffBasis::IndexToWorktree, DiffBasis::HeadToIndex]
+        .into_iter()
+        .filter(|_| !runtime.reviews_pull_request())
+        .find(|basis| runtime.can_select_diff_basis(basis))
+        .map(|basis| RepositoryAction::ApplyDiffBasis { card, basis })
+}
+
+/// How wide the menu of a pane's file is.
+const FILE_MENU_WIDTH: f32 = 260.0;
+
+/// The menu of a pane's file: how its changes are drawn and the way to the
+/// other changed files, what is done to it now and then, and where else it
+/// opens. What can't be done now is left out, but for the view's own choices.
+pub(super) fn file_menu<'a, M: Clone + 'static>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: Option<&DiffReview<M>>,
+    editing: bool,
+    map: &(impl Fn(RepositoryAction) -> M + Clone + 'a),
+) -> Vec<Element<'a, M>> {
+    let icon = |handle: widget::icon::Handle| -> Element<'a, M> {
+        widget::icon(handle)
+            .size(crate::design::ROW_ICON_SIZE)
+            .into()
+    };
+    let row = |glyph: Element<'a, M>, label: String, press: Option<M>| {
+        crate::ui_controls::list_row(None, label)
+            .icon_element(glyph)
+            .menu()
+            .on_press_maybe(press)
+    };
+    let mut groups: Vec<Vec<Element<'a, M>>> = Vec::new();
+    if let Some(review) = review {
+        let can_layout = runtime.can_change_diff_layout();
+        let split = runtime.diff_mode == DiffMode::Split;
+        let ignores = runtime.diff_ignore_whitespace;
+        let toggle = |glyph: Icon, label: &str, on: bool, action: RepositoryAction| {
+            crate::interaction::keyboard_list_row(crate::interaction::pressed(
+                row(
+                    icon(glyph.handle()),
+                    label.to_owned(),
+                    can_layout.then(|| map(action)),
+                )
+                .trailing(crate::ui_controls::choice_mark(on)),
+                on,
+            ))
+        };
+        groups.push(vec![
+            toggle(
+                Icon::Diff,
+                "Side by side",
+                split,
+                RepositoryAction::ApplyDiffMode {
+                    card,
+                    split: !split,
+                },
+            ),
+            toggle(
+                Icon::Wrap,
+                "Wrap long lines",
+                runtime.wraps_diff(),
+                RepositoryAction::ToggleDiffWrap { card },
+            ),
+            toggle(
+                Icon::Whitespace,
+                "Ignore whitespace",
+                ignores,
+                RepositoryAction::SetDiffIgnoreWhitespace {
+                    card,
+                    ignore: !ignores,
+                },
+            ),
+        ]);
+        if let Some(files) = &review.stepper {
+            let step = |glyph: Icon, label: &str, press: &Option<M>, chord: &Option<String>| {
+                let mut row = row(icon(glyph.handle()), label.to_owned(), press.clone());
+                if let Some(chord) = chord {
+                    row = row.trailing(crate::design::caption(chord.clone()));
+                }
+                crate::interaction::keyboard_list_row(row)
+            };
+            groups.push(vec![
+                step(
+                    Icon::ChevronLeft,
+                    "Previous changed file",
+                    &files.previous,
+                    &files.previous_chord,
+                ),
+                step(
+                    Icon::ChevronRight,
+                    "Next changed file",
+                    &files.next,
+                    &files.next_chord,
+                ),
+            ]);
+        }
+    }
+    let command = |glyph: widget::icon::Handle, label: String, action: RepositoryAction| {
+        crate::interaction::keyboard_list_row(row(icon(glyph), label, Some(map(action))))
+    };
+    let mut changes = Vec::new();
+    if review.is_none() {
+        // Stage and unstage follow the file the buffer is. On a symbolic
+        // link that is the target's row, or nothing when that row has no
+        // changes.
+        let subject = runtime.subject_file();
+        let settled = !runtime.mutation_refresh_pending && !runtime.blocks_navigation();
+        for &(stage, glyph, label) in staging_choices(runtime) {
+            let has_changes = subject
+                .as_ref()
+                .is_some_and(|file| if stage { file.unstaged } else { file.staged });
+            if has_changes && settled {
+                changes.push(command(
+                    glyph.handle(),
+                    label.to_owned(),
+                    RepositoryAction::StageSelected { card, stage },
+                ));
+            }
+        }
+        if !runtime.directory_only && !runtime.reviews_pull_request() {
+            for (choice, glyph, label) in [
+                (
+                    CommittedChoice::Branch,
+                    Icon::Branch,
+                    "Show changes on this branch",
+                ),
+                (
+                    CommittedChoice::LastCommit,
+                    Icon::Commit,
+                    "Show changes in the last commit",
+                ),
+            ] {
+                if runtime.can_select_committed_basis(choice) {
+                    changes.push(command(
+                        glyph.handle(),
+                        label.to_owned(),
+                        RepositoryAction::SelectCommittedBasis { card, choice },
+                    ));
+                }
+            }
+        }
+    }
+    if runtime.can_discard_edits() {
+        changes.push(command(
+            Icon::RevertFile.handle(),
+            "Discard unsaved edits".to_owned(),
+            RepositoryAction::DiscardEdits { card },
+        ));
+    }
+    groups.push(changes);
+    if editing && runtime.lsp_document.is_some() {
+        let count = |severity| {
+            runtime
+                .language
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.severity == severity)
+                .count()
+        };
+        let errors = count(crate::lsp::LspSeverity::Error);
+        let warnings = count(crate::lsp::LspSeverity::Warning);
+        groups.push(vec![crate::interaction::keyboard_list_row(
+            row(
+                icon(Icon::Warning.handle()),
+                "Problems".to_owned(),
+                Some(map(RepositoryAction::Language {
+                    card,
+                    action: EditorLspAction::Diagnostics,
+                })),
+            )
+            .name(format!(
+                "Show problems: {errors} errors, {warnings} warnings"
+            ))
+            .trailing(crate::design::caption(format!(
+                "{errors} errors, {warnings} warnings"
+            ))),
+        )]);
+    }
+    if runtime.can_open_external() {
+        groups.push(
+            runtime
+                .external_editors
+                .iter()
+                .map(|editor| {
+                    command(
+                        if Path::new(&editor.icon).is_absolute() {
+                            widget::icon::from_path(PathBuf::from(&editor.icon))
+                        } else {
+                            widget::icon::from_name(editor.icon.clone()).handle()
+                        },
+                        format!("Open in {}", editor.name),
+                        RepositoryAction::OpenExternal {
+                            card,
+                            editor_id: editor.id.clone(),
+                        },
+                    )
+                })
+                .collect(),
+        );
+    }
+    groups.push(
+        language_choice(card, runtime)
+            .map(|choice| {
+                widget::container(choice.map(map.clone()))
+                    .padding([space::XS, space::S])
+                    .into()
+            })
+            .into_iter()
+            .collect(),
+    );
+    let mut rows: Vec<Element<'a, M>> = Vec::new();
+    for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        if !rows.is_empty() {
+            rows.push(
+                widget::container(crate::design::horizontal_rule())
+                    .padding([space::XS, 0.0])
+                    .into(),
+            );
+        }
+        rows.extend(group);
+    }
+    rows
 }
 
 /// What a diff header's scope takes: its longest choice and the chevron.
 const DIFF_HEADER_SCOPE_WIDTH: f32 = 112.0;
-/// The most the counts of a comparison's lines take.
-const DIFF_HEADER_COUNTS_WIDTH: f32 = 88.0;
-/// What the header's action takes with its label beside its icon.
-const DIFF_HEADER_ACTION_WIDTH: f32 = 140.0;
 
 /// The comparison whose notes belong beside its controls. Without lines to
 /// show, the pane says it in their place.
@@ -895,14 +992,6 @@ pub(super) fn hidden_whitespace_note(runtime: &RepositoryRuntime) -> Option<Stri
 /// The change of a file's mode, which none of its lines show.
 pub(super) fn mode_note(runtime: &RepositoryRuntime) -> Option<&'static str> {
     noted_diff(runtime).and_then(mode_change)
-}
-
-/// What the [`whitespace_note`] of a diff says, if it has one. One without a
-/// header says that whitespace is ignored even where that hides nothing.
-fn whitespace_note_label(runtime: &RepositoryRuntime, in_header: bool) -> Option<String> {
-    hidden_whitespace_note(runtime).or_else(|| {
-        (runtime.diff_ignore_whitespace && !in_header).then(|| "Ignoring whitespace".to_owned())
-    })
 }
 
 /// The room beside a [`whitespace_note`]'s words.
@@ -931,22 +1020,21 @@ fn whitespace_note<'a>(
     )
 }
 
-/// What a diff without a header of its own says under the toolbar, whose
-/// overflow holds the diff's controls. Ignoring whitespace is a mode the
-/// reader turned on, perhaps in another pane, so it stays in sight while it
-/// lasts.
+/// What needs saying of a comparison, beneath its file's line: that it isn't
+/// what the list beside it holds, that it leaves changes out, or a change
+/// none of its lines show. Most have nothing to say, and no strip.
 fn diff_notes_strip<'a>(
     card: CardId,
     runtime: &RepositoryRuntime,
+    note: Option<ComparisonNote>,
 ) -> Option<Element<'a, RepositoryAction>> {
-    if runtime.source_surface != SourceSurface::Diff {
-        return None;
-    }
     let mut notes: Vec<Element<'a, RepositoryAction>> = Vec::new();
-    notes.extend(
-        whitespace_note_label(runtime, false).map(|label| whitespace_note(card, runtime, label)),
-    );
+    notes.extend(note.map(|note| {
+        crate::interaction::tooltip(crate::design::caption(note.label), note.description)
+    }));
     notes.extend(mode_note(runtime).map(|note| crate::design::caption(note).into()));
+    notes
+        .extend(hidden_whitespace_note(runtime).map(|label| whitespace_note(card, runtime, label)));
     if notes.is_empty() {
         return None;
     }
@@ -1087,7 +1175,7 @@ pub(super) fn conflict_strip<'a>(
             mark_resolved(true, mark_resolved_action)
         });
     } else {
-        row.push(toolbar_group(vec![
+        row.push(crate::ui_controls::toolbar_actions(vec![
             icon_button(Icon::ChevronUp, "Previous conflict")
                 .on_press(RepositoryAction::PreviousChange { card })
                 .into(),
@@ -1125,81 +1213,6 @@ fn header_has_standalone_staging(runtime: &RepositoryRuntime) -> bool {
         && !staging_choices(runtime).is_empty()
 }
 
-/// The room a group of a diff header's controls takes, `width` wide itself,
-/// with the gap after it.
-fn diff_header_group(width: f32) -> f32 {
-    width + 2.0 * space::XXS + crate::design::TOOLBAR_GROUP_SPACING
-}
-
-/// What a diff header's first line takes in a narrow pane, but for the words
-/// beside the way through the files and what finishes with one: the scope,
-/// that way, and the spinner's slot between a gap at either side.
-fn diff_header_lead(runtime: &RepositoryRuntime, steps_files: bool) -> f32 {
-    use crate::design::{
-        DENSE_ROW_HEIGHT as BUTTON, ROW_ICON_SIZE, TOOLBAR_GROUP_SPACING, TOOLBAR_INSET,
-    };
-    let scoped = !runtime.directory_only && !runtime.reviews_pull_request();
-    let mut width = 2.0 * TOOLBAR_INSET + f32::from(ROW_ICON_SIZE) + 2.0 * TOOLBAR_GROUP_SPACING;
-    if scoped {
-        width += DIFF_HEADER_SCOPE_WIDTH + TOOLBAR_GROUP_SPACING;
-    }
-    if steps_files {
-        width += diff_header_group(2.0 * BUTTON);
-    }
-    width
-}
-
-/// The room for where the file is among those the header steps through. A
-/// short one keeps the counter's, so stepping seldom moves what follows.
-fn diff_header_position(position: &str) -> f32 {
-    crate::design::caption_width_bound(position).max(crate::design::STEPPER_LABEL_WIDTH)
-}
-
-/// The width from which the diff header is one line, with its notes and its
-/// action's label.
-pub(super) fn diff_header_one_line(
-    runtime: &RepositoryRuntime,
-    stepper: Option<&str>,
-    has_action: bool,
-) -> f32 {
-    use crate::design::{
-        DENSE_ROW_HEIGHT as BUTTON, STEPPER_LABEL_WIDTH, TOOLBAR_GROUP_SPACING, caption_width_bound,
-    };
-    diff_header_lead(runtime, stepper.is_some())
-        + stepper.map_or(0.0, diff_header_position)
-        // The way through the changes, what is said of them, and the view's
-        // options.
-        + diff_header_group(2.0 * BUTTON + STEPPER_LABEL_WIDTH)
-        + DIFF_HEADER_COUNTS_WIDTH
-        + TOOLBAR_GROUP_SPACING
-        + diff_header_group(3.0 * BUTTON)
-        + if runtime.can_retry_diff() {
-            diff_header_group(BUTTON)
-        } else {
-            0.0
-        }
-        + if has_action {
-            DIFF_HEADER_ACTION_WIDTH + TOOLBAR_GROUP_SPACING
-        } else {
-            0.0
-        }
-        + hidden_whitespace_note(runtime).map_or(0.0, |note| {
-            TOOLBAR_GROUP_SPACING + caption_width_bound(&note) + 2.0 * NOTE_PADDING
-        })
-        + mode_note(runtime).map_or(0.0, |note| {
-            TOOLBAR_GROUP_SPACING + caption_width_bound(note)
-        })
-}
-
-/// The glyph of what finishes with a diff's file.
-fn review_action_icon(label: &str) -> Icon {
-    match label {
-        "Unstage file" => Icon::Minus,
-        "Mark resolved" => Icon::Check,
-        _ => Icon::Plus,
-    }
-}
-
 /// What happened to a file that can now be run, or no longer can.
 fn mode_change(model: &DiffModel) -> Option<&'static str> {
     match (model.absent, model.executable) {
@@ -1209,223 +1222,58 @@ fn mode_change(model: &DiffModel) -> Option<&'static str> {
     }
 }
 
-/// The header of a pane's diff, one line where the pane has room: what the
-/// file is compared against and the way to the other changed files, then the
-/// way through its own changes and their size, and at the trailing edge how
-/// the comparison is drawn and what finishes with the file. In a narrow pane
-/// the way through the changes and all about how they are drawn take a
-/// second line.
-pub(super) fn diff_header<'a, M: Clone + 'a>(
+/// `review`, with staging its file in the editor of its own, whose shell
+/// brings no action.
+fn with_standalone_staging<M>(
     card: CardId,
-    runtime: &'a RepositoryRuntime,
-    review: DiffReview<M>,
-    chords: &crate::shortcut_hints::EditorChords,
-    map: impl Fn(RepositoryAction) -> M + Clone + 'a,
-) -> Element<'a, M> {
-    let chords = chords.clone();
-    crate::ui_controls::responsive(move |size| {
-        let has_action = review.action.is_some() || header_has_standalone_staging(runtime);
-        let position = review.stepper.as_ref().map(|files| files.position.as_str());
-        let one_row = size.width >= diff_header_one_line(runtime, position, has_action);
-        // On a line of its own the action still says what it does wherever
-        // its label fits, and the words about the file give way to it.
-        let gap = crate::design::TOOLBAR_GROUP_SPACING;
-        let room = size.width - diff_header_lead(runtime, position.is_some());
-        let shortest = position.map_or(0.0, |_| crate::design::STEPPER_LABEL_WIDTH);
-        let labelled = one_row || room >= shortest + gap + DIFF_HEADER_ACTION_WIDTH;
-        let position_room = match (one_row, has_action, labelled) {
-            (true, ..) => f32::INFINITY,
-            (_, false, _) => room,
-            (_, _, true) => room - gap - DIFF_HEADER_ACTION_WIDTH,
-            _ => room - gap - crate::design::DENSE_ROW_HEIGHT,
-        }
-        .max(0.0);
-        let stepper = review.stepper.clone().map(|stepper| {
-            let width = diff_header_position(&stepper.position).min(position_room);
-            let label = crate::interaction::tooltip(
-                widget::container(crate::ui_controls::FadeText::caption(
-                    stepper.position.clone(),
-                ))
-                .width(width),
-                stepper.description.clone(),
-            );
-            crate::ui_controls::toolbar_actions(vec![
-                icon_button(Icon::ChevronLeft, "Previous changed file")
-                    .dense()
-                    .chord(stepper.previous_chord.clone())
-                    .on_press_maybe(stepper.previous.clone())
-                    .into(),
-                icon_button(Icon::ChevronRight, "Next changed file")
-                    .dense()
-                    .chord(stepper.next_chord.clone())
-                    .on_press_maybe(stepper.next.clone())
-                    .into(),
-                // After the buttons, which its length would otherwise move.
-                label,
-            ])
-        });
-        let action = review
-            .action
-            .clone()
-            .map(|action| diff_header_action(action, labelled))
-            .or_else(|| {
-                header_has_standalone_staging(runtime).then(|| {
-                    let action = standalone_staging(card, runtime);
-                    diff_header_action(action, labelled).map(map.clone())
-                })
-            });
-        // Past the file's last change is the next file.
-        let files = (review.stepper.as_ref()).map_or(review.files, |files| {
-            [files.previous.is_some(), files.next.is_some()]
-        });
-        let DiffControls {
-            spinner,
-            changes,
-            counts,
-            retry,
-            view,
-        } = diff_review_controls(card, runtime, &chords, files);
-        let mapped = |element: Element<'a, RepositoryAction>| element.map(map.clone());
-        let mut lead: Vec<Element<'a, M>> = Vec::new();
-        if !runtime.directory_only && !runtime.reviews_pull_request() {
-            lead.push(mapped(diff_scope(card, runtime)));
-        }
-        lead.extend(stepper);
-        // What comes and goes as the comparison does. It follows the controls
-        // that stay, or shares one place among them, so that none of those
-        // moves or loses the keyboard.
-        let about = counts
-            .into_iter()
-            .chain(retry)
-            .chain(
-                whitespace_note_label(runtime, true)
-                    .map(|note| whitespace_note(card, runtime, note)),
-            )
-            .chain(mode_note(runtime).map(|note| crate::design::caption(note).into()))
-            .map(mapped)
-            .collect::<Vec<_>>();
-        let line = |children: Vec<Element<'a, M>>| -> Element<'a, M> {
-            widget::container(
-                widget::row::with_children(children)
-                    .spacing(gap)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding([0.0, crate::design::TOOLBAR_INSET])
-            .height(crate::design::HEADER_CONTENT_HEIGHT)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into()
+    runtime: &RepositoryRuntime,
+    mut review: DiffReview<M>,
+    map: &impl Fn(RepositoryAction) -> M,
+) -> DiffReview<M> {
+    if review.action.is_none() && header_has_standalone_staging(runtime) {
+        let stage = runtime.diff_basis == DiffBasis::IndexToWorktree;
+        let disabled_reason = if runtime.mutation_refresh_pending {
+            Some("Waiting for Git to finish the last change")
+        } else if runtime.blocks_navigation() {
+            Some("Save or discard your edits first")
+        } else if runtime.subject_has_changes(!stage) {
+            None
+        } else if stage {
+            Some("This file has no unstaged changes")
+        } else {
+            Some("This file has no staged changes")
         };
-        let spacer = iced::widget::Space::new().width(Length::Fill).into();
-        if one_row {
-            lead.push(mapped(changes));
-            lead.push(
-                widget::row::with_children(about)
-                    .spacing(gap)
-                    .align_y(Alignment::Center)
-                    .into(),
-            );
-            lead.push(spacer);
-            lead.push(mapped(spinner));
-            lead.push(mapped(view));
-            lead.extend(action);
-            return line(lead);
-        }
-        lead.push(spacer);
-        lead.push(mapped(spinner));
-        lead.extend(action);
-        // The narrowest pane has no room for a note beside these, so a group
-        // that does not fit goes to the next line whole.
-        let mut second = vec![mapped(changes), mapped(view)];
-        second.extend(about);
-        let second = widget::row::with_children(second)
-            .spacing(gap)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(space::S);
-        let second = widget::container(second)
-            .padding(iced::Padding {
-                top: 0.0,
-                right: crate::design::TOOLBAR_INSET,
-                bottom: space::S,
-                left: crate::design::TOOLBAR_INSET,
-            })
-            .width(Length::Fill);
-        widget::column::with_children([line(lead), second.into()])
-            .width(Length::Fill)
-            .into()
-    })
-    .height(Length::Shrink)
-    .into()
+        review.action = Some(ReviewAction {
+            label: if stage { "Stage file" } else { "Unstage file" },
+            short: if stage { "Stage" } else { "Unstage" },
+            message: disabled_reason
+                .is_none()
+                .then(|| map(RepositoryAction::StageSelected { card, stage })),
+            disabled_reason: disabled_reason.map(str::to_owned),
+            chord: None,
+        });
+    }
+    review
 }
 
-/// What finishes with a diff's file, an icon alone where there is no room
-/// for its label.
-fn diff_header_action<'a, M: Clone + 'a>(
-    action: ReviewAction<M>,
-    labelled: bool,
-) -> Element<'a, M> {
-    let icon = review_action_icon(action.label);
-    if !labelled {
-        let button = icon_button(icon, action.label)
-            .dense()
-            .chord(action.chord)
-            // As the labelled one is.
-            .focus_stop()
-            .on_press_maybe(action.message);
-        return match action.disabled_reason {
-            Some(reason) => button.disabled_reason(reason),
-            None => button,
-        }
-        .into();
-    }
+/// What finishes with a diff's file.
+fn finish_button<'a, M: Clone + 'a>(action: ReviewAction<M>) -> Element<'a, M> {
     let enabled = action.message.is_some();
-    let button = crate::ui_controls::button::primary(action.label)
-        .icon(icon.handle())
-        .keep_room_for(action.labels.iter().copied())
+    let button = crate::ui_controls::button::primary(action.short)
+        .name(action.label)
+        // Staging turns into unstaging where it is pressed.
+        .keep_room_for(["Stage", "Unstage"])
         .compact()
         // It is back as soon as Git is done, and the keyboard with it.
         .focus_stop(true)
         .on_press_maybe(action.message);
-    let button = match action.disabled_reason {
-        Some(reason) => button.disabled_reason(reason),
-        None => button,
-    };
-    match action.chord {
-        Some(chord) if enabled => crate::interaction::tooltip(
+    match action.disabled_reason {
+        Some(reason) => button.disabled_reason(reason).into(),
+        None if enabled => crate::interaction::tooltip(
             button,
-            crate::interaction::RichTip::new(action.label).shortcut(chord),
+            crate::interaction::RichTip::new(action.label).shortcut_maybe(action.chord),
         ),
-        _ => button.into(),
-    }
-}
-
-/// Staging in the editor of its own, whose shell brings no action.
-fn standalone_staging(card: CardId, runtime: &RepositoryRuntime) -> ReviewAction<RepositoryAction> {
-    let stage = runtime.diff_basis == DiffBasis::IndexToWorktree;
-    let has_changes = runtime
-        .subject_file()
-        .is_some_and(|file| if stage { file.unstaged } else { file.staged });
-    let disabled_reason = if runtime.mutation_refresh_pending {
-        Some("Waiting for Git to finish the last change")
-    } else if runtime.blocks_navigation() {
-        Some("Save or discard your edits first")
-    } else if has_changes {
-        None
-    } else if stage {
-        Some("This file has no unstaged changes")
-    } else {
-        Some("This file has no staged changes")
-    };
-    ReviewAction {
-        label: if stage { "Stage file" } else { "Unstage file" },
-        labels: &["Stage file", "Unstage file"],
-        message: disabled_reason
-            .is_none()
-            .then_some(RepositoryAction::StageSelected { card, stage }),
-        disabled_reason: disabled_reason.map(str::to_owned),
-        chord: None,
+        None => button.into(),
     }
 }
 
@@ -3597,53 +3445,6 @@ fn chosen_basis(runtime: &RepositoryRuntime) -> Option<BasisChoice> {
     }
 }
 
-fn diff_basis_controls(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
-    let selected = chosen_basis(runtime);
-    let unstaged = runtime.can_select_diff_basis(&DiffBasis::IndexToWorktree);
-    let staged = runtime.can_select_diff_basis(&DiffBasis::HeadToIndex);
-    let branch = runtime.can_select_committed_basis(CommittedChoice::Branch);
-    let last_commit = runtime.can_select_committed_basis(CommittedChoice::LastCommit);
-    crate::ui_controls::segmented_compact(vec![
-        crate::ui_controls::Segment::new(
-            "Unstaged",
-            unstaged && selected == Some(BasisChoice::Unstaged),
-        )
-        .name("Unstaged changes")
-        .tooltip("Unstaged changes")
-        .on_press_maybe(unstaged.then(|| RepositoryAction::ApplyDiffBasis {
-            card,
-            basis: DiffBasis::IndexToWorktree,
-        })),
-        crate::ui_controls::Segment::new("Staged", staged && selected == Some(BasisChoice::Staged))
-            .name("Staged changes")
-            .tooltip("Staged changes")
-            .on_press_maybe(staged.then(|| RepositoryAction::ApplyDiffBasis {
-                card,
-                basis: DiffBasis::HeadToIndex,
-            })),
-        crate::ui_controls::Segment::new(
-            "Branch",
-            branch && selected == Some(BasisChoice::Committed(CommittedChoice::Branch)),
-        )
-        .name("Compare branch with base")
-        .tooltip("Compare branch with base")
-        .on_press_maybe(branch.then(|| RepositoryAction::SelectCommittedBasis {
-            card,
-            choice: CommittedChoice::Branch,
-        })),
-        crate::ui_controls::Segment::new(
-            "Commit",
-            last_commit && selected == Some(BasisChoice::Committed(CommittedChoice::LastCommit)),
-        )
-        .name("Last commit changes")
-        .tooltip("Last commit changes")
-        .on_press_maybe(last_commit.then(|| RepositoryAction::SelectCommittedBasis {
-            card,
-            choice: CommittedChoice::LastCommit,
-        })),
-    ])
-}
-
 /// What a diff compares its file against, as the header's own choice. It
 /// lists what can be chosen now; the choice on screen stays listed while it
 /// can't be, as during a save.
@@ -3707,177 +3508,110 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
             .placeholder("Compare")
             // One width for every choice, so choosing moves nothing.
             .width(DIFF_HEADER_SCOPE_WIDTH)
-            .text_size(crate::design::TEXT_CAPTION),
+            .text_size(crate::design::TEXT_CAPTION)
+            .quiet(),
         "What the file is compared against",
     )
 }
 
-/// A diff's controls, in groups for its header to place.
-pub(super) struct DiffControls<'a> {
-    /// The slot a spinner shows in while the comparison is read again.
-    pub(super) spinner: Element<'a, RepositoryAction>,
-    /// The way through the file's changes.
-    changes: Element<'a, RepositoryAction>,
-    /// How many lines the comparison adds and removes.
-    counts: Option<Element<'a, RepositoryAction>>,
-    retry: Option<Element<'a, RepositoryAction>>,
-    /// How the comparison is drawn.
-    view: Element<'a, RepositoryAction>,
+/// The way through a file's changes, and past its first and last to the
+/// files beside it.
+fn change_steps<'a, M>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: &DiffReview<M>,
+    chords: &crate::shortcut_hints::EditorChords,
+) -> Element<'a, RepositoryAction> {
+    let files = (review.stepper.as_ref()).map_or(review.files, |files| {
+        [files.previous.is_some(), files.next.is_some()]
+    });
+    let changes =
+        shown_text_diff(runtime).map_or(0, |model| model.change_starts(runtime.diff_mode).len());
+    let place = (changes != 0).then(|| format!("Change {} of {changes}", runtime.diff_change + 1));
+    let file = (review.stepper.as_ref())
+        .map(|files| files.description.clone())
+        .filter(|description| !description.is_empty());
+    let step = |icon: Icon,
+                title: &'static str,
+                forward: bool,
+                chord: &Option<String>|
+     -> Element<'a, RepositoryAction> {
+        let mut tip = crate::interaction::RichTip::new(title).shortcut_maybe(chord.clone());
+        for note in [&place, &file].into_iter().flatten() {
+            tip = tip.note(note.clone());
+        }
+        let steps = (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
+            || (files[usize::from(forward)] && runtime.ends_changes(forward));
+        icon_button(icon, tip)
+            .dense()
+            .on_press_maybe(steps.then(|| {
+                if forward {
+                    RepositoryAction::NextChange { card }
+                } else {
+                    RepositoryAction::PreviousChange { card }
+                }
+            }))
+            .into()
+    };
+    widget::row::with_children(vec![
+        step(
+            Icon::ChevronUp,
+            "Previous change",
+            false,
+            &chords.previous_change,
+        ),
+        step(Icon::ChevronDown, "Next change", true, &chords.next_change),
+    ])
+    .align_y(Alignment::Center)
+    .into()
 }
 
-impl<'a> DiffControls<'a> {
-    fn into_vec(self) -> Vec<Element<'a, RepositoryAction>> {
-        let mut controls = vec![self.spinner, self.changes];
-        controls.extend(self.counts);
-        controls.extend(self.retry);
-        controls.push(self.view);
-        controls
+/// The comparison of text on screen.
+fn shown_text_diff(runtime: &RepositoryRuntime) -> Option<&DiffModel> {
+    match runtime.displayed_diff_state() {
+        Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
+        _ => None,
     }
 }
 
-pub(super) fn diff_review_controls<'a>(
-    card: CardId,
-    runtime: &'a RepositoryRuntime,
-    chords: &crate::shortcut_hints::EditorChords,
-    [previous_file, next_file]: [bool; 2],
-) -> DiffControls<'a> {
-    let steps = |forward: bool, file: bool| {
-        (runtime.can_navigate_diff() && runtime.change_target(forward).is_some())
-            || (file && runtime.ends_changes(forward))
-    };
-    let model = match runtime.displayed_diff_state() {
-        Some(DiffState::Ready(RenderedDiff::Text { model, .. }, _)) => Some(model),
-        _ => None,
-    };
-    let change_count = model.map_or(0, |model| model.change_starts(runtime.diff_mode).len());
-    let can_layout = runtime.can_change_diff_layout();
-    let split = runtime.diff_mode == DiffMode::Split;
-    let view = toolbar_group(vec![
-        icon_button(Icon::Diff, "Side by side")
-            .dense()
-            .pressed(split)
-            .on_press_maybe(can_layout.then_some(RepositoryAction::ApplyDiffMode {
-                card,
-                split: !split,
-            }))
-            .into(),
-        icon_button(Icon::Wrap, "Wrap long lines")
-            .dense()
-            .pressed(runtime.wraps_diff())
-            .on_press_maybe(can_layout.then_some(RepositoryAction::ToggleDiffWrap { card }))
-            .into(),
-        icon_button(Icon::Whitespace, "Ignore whitespace")
-            .dense()
-            .id(whitespace_toggle_id(card))
-            .pressed(runtime.diff_ignore_whitespace)
-            .on_press_maybe(
-                can_layout.then_some(RepositoryAction::SetDiffIgnoreWhitespace {
-                    card,
-                    ignore: !runtime.diff_ignore_whitespace,
-                }),
-            )
-            .into(),
-    ]);
-    let previous_action =
-        steps(false, previous_file).then(|| RepositoryAction::PreviousChange { card });
-    let next_action = steps(true, next_file).then(|| RepositoryAction::NextChange { card });
-    let counter = crate::interaction::tooltip(
-        // A fixed width, because this label sits between the two
-        // controls a reader presses repeatedly and "1/4" and "12/128"
-        // are different widths. The text fills that width so the
-        // label, not its box, is what is centred.
-        widget::container(
-            crate::design::caption(if change_count == 0 {
-                "—".into()
-            } else {
-                format!("{}/{change_count}", runtime.diff_change + 1)
-            })
-            .width(Length::Fill)
-            .center(),
-        )
-        .width(Length::Fixed(crate::design::STEPPER_LABEL_WIDTH)),
-        if change_count == 0 {
-            "No changes".to_owned()
-        } else {
-            format!("Change {} of {change_count}", runtime.diff_change + 1)
-        },
-    );
-    let changes = toolbar_group(vec![
-        icon_button(Icon::ChevronUp, "Previous change")
-            .dense()
-            .chord(chords.previous_change.clone())
-            .on_press_maybe(previous_action)
-            .into(),
-        counter,
-        icon_button(Icon::ChevronDown, "Next change")
-            .dense()
-            .chord(chords.next_change.clone())
-            .on_press_maybe(next_action)
-            .into(),
-    ]);
-    let refreshing = runtime.mutation_refresh_pending
+/// Whether the comparison on screen is being read again.
+pub(super) fn refreshes_diff(runtime: &RepositoryRuntime) -> bool {
+    runtime.mutation_refresh_pending
         || runtime.finds_change()
         || (runtime.stale_diff.is_some()
             && matches!(
                 runtime.diff_state(&runtime.diff_basis),
                 Some(DiffState::Loading { .. })
-            ));
-    let spinner_slot = widget::container(if refreshing {
-        crate::ui_controls::activity_spinner(
-            f32::from(crate::design::ROW_ICON_SIZE),
-            crate::design::muted_icon_color,
-        )
-    } else {
-        iced::widget::Space::new().into()
-    })
-    .width(crate::design::ROW_ICON_SIZE)
-    .height(crate::design::ROW_ICON_SIZE);
-    let spinner = if refreshing {
-        crate::interaction::tooltip(spinner_slot, "Refreshing diff")
-    } else {
-        crate::interaction::tipless_tooltip(spinner_slot)
-    };
-    let retry = runtime.can_retry_diff().then(|| {
-        toolbar_group(vec![
-            icon_button(Icon::Refresh, "Retry diff")
-                .dense()
-                .on_press(RepositoryAction::RetryDiff { card })
-                .into(),
-        ])
-    });
-    let counts = model.and_then(|model| {
-        let counts = crate::repository::line_change_counts(
-            Some(u64::from(model.additions)),
-            Some(u64::from(model.deletions)),
-        );
-        if counts.is_empty() {
-            return None;
-        }
-        Some(crate::interaction::tooltip(
-            crate::ui_controls::change_counts(&counts),
-            match runtime.diff_state(&runtime.diff_basis) {
-                Some(DiffState::Ready(
-                    RenderedDiff::Text {
-                        old_label,
-                        new_label,
-                        ..
-                    },
-                    _,
-                )) => format!(
-                    "{}: {old_label} → {new_label}",
-                    basis_label(&runtime.diff_basis)
-                ),
-                _ => basis_label(&runtime.diff_basis),
-            },
-        ))
-    });
-    DiffControls {
-        spinner,
-        changes,
-        counts,
-        retry,
-        view,
+            ))
+}
+
+/// How many lines the comparison on screen adds and removes.
+fn diff_counts(runtime: &RepositoryRuntime) -> Option<Element<'_, RepositoryAction>> {
+    let model = shown_text_diff(runtime)?;
+    let counts = crate::repository::line_change_counts(
+        Some(u64::from(model.additions)),
+        Some(u64::from(model.deletions)),
+    );
+    if counts.is_empty() {
+        return None;
     }
+    Some(crate::interaction::tooltip(
+        crate::ui_controls::change_counts(&counts),
+        match runtime.diff_state(&runtime.diff_basis) {
+            Some(DiffState::Ready(
+                RenderedDiff::Text {
+                    old_label,
+                    new_label,
+                    ..
+                },
+                _,
+            )) => format!(
+                "{}: {old_label} → {new_label}",
+                basis_label(&runtime.diff_basis)
+            ),
+            _ => basis_label(&runtime.diff_basis),
+        },
+    ))
 }
 
 pub(super) fn diff_surface<'a>(

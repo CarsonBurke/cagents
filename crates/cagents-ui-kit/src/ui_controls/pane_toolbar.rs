@@ -31,6 +31,7 @@ pub fn pane_toolbar<'a, Message: 'a>(
     PaneToolbar {
         children: vec![title.into()],
         flexible: vec![None],
+        kept: false,
         spacing: 0.0,
         line_spacing: 0.0,
         line_height: 0.0,
@@ -55,6 +56,8 @@ pub struct PaneToolbar<'a, Message> {
     children: Vec<Element<'a, Message>>,
     /// For each child, the narrowest a flexible one may become.
     flexible: Vec<Option<f32>>,
+    /// Whether the last child keeps the end of the first line.
+    kept: bool,
     spacing: f32,
     line_spacing: f32,
     line_height: f32,
@@ -79,6 +82,16 @@ impl<'a, Message> PaneToolbar<'a, Message> {
     ) -> Self {
         self.children.push(control.into());
         self.flexible.push(Some(min_width));
+        self
+    }
+
+    /// Controls that keep the end of the first line whatever wraps beneath
+    /// it, such as the ones that open and close what is beside the pane. Add
+    /// them last.
+    pub fn keep(mut self, control: impl Into<Element<'a, Message>>) -> Self {
+        debug_assert!(!self.kept, "one control keeps the first line's end");
+        self = self.push(control);
+        self.kept = true;
         self
     }
 
@@ -153,13 +166,22 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
             })
             .collect();
 
+        // The first line ends where the controls that keep its end start.
+        let placed = widths.len() - usize::from(self.kept);
+        let first_width = if self.kept {
+            (width - widths[placed] - spacing).max(0.0)
+        } else {
+            width
+        };
+
         // Fill each line in order; the title or field always starts the first.
         let mut lines = vec![0..1];
         let mut used = widths[0];
-        for (index, child_width) in widths.iter().enumerate().skip(1) {
+        for (index, child_width) in widths[..placed].iter().enumerate().skip(1) {
+            let room = if lines.len() == 1 { first_width } else { width };
             // Every line holds at least the child that started it.
             let line = lines.last_mut().expect("the title's line");
-            if used + spacing + child_width > width {
+            if used + spacing + child_width > room {
                 lines.push(index..index + 1);
                 used = *child_width;
             } else {
@@ -172,6 +194,7 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
         let titled = self.flexible[0].is_none();
         let mut y = 0.0;
         for line in &lines {
+            let room = if line.start == 0 { first_width } else { width };
             let first = titled && line.start == 0;
             let controls = line.start + usize::from(first)..line.end;
             let natural = widths[line.clone()].iter().sum::<f32>()
@@ -184,11 +207,16 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
             let share = if flexible == 0 || !width.is_finite() {
                 0.0
             } else {
-                (width - natural).max(0.0) / flexible as f32
+                (room - natural).max(0.0) / flexible as f32
             };
             for index in controls.clone() {
                 if nodes[index].is_none() {
-                    let fixed = widths[index] + share;
+                    // Alone on its line, even its minimum may be too much.
+                    let fixed = if line.len() == 1 {
+                        (widths[index] + share).min(room)
+                    } else {
+                        widths[index] + share
+                    };
                     nodes[index] = Some(self.children[index].as_widget_mut().layout(
                         &mut tree.children[index],
                         renderer,
@@ -197,8 +225,10 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 }
             }
             let laid = |index: usize| nodes[index].as_ref().expect("laid out").size();
+            let kept = (self.kept && line.start == 0).then_some(placed);
             let line_height = line
                 .clone()
+                .chain(kept)
                 .map(laid)
                 .map(|size| size.height)
                 .fold(self.line_height, f32::max);
@@ -218,7 +248,7 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 .map(|size| size.width)
                 .sum::<f32>()
                 + spacing * controls.len().saturating_sub(1) as f32;
-            let mut x = (width - controls_width).max(0.0);
+            let mut x = (room - controls_width).max(0.0);
             if first {
                 let size = laid(0);
                 nodes[0]
@@ -232,6 +262,12 @@ impl<Message> Widget<Message, Theme, Renderer> for PaneToolbar<'_, Message> {
                 let size = node.size();
                 node.move_to_mut(Point::new(x, y + offset(size.height)));
                 x += size.width + spacing;
+            }
+            if let Some(index) = kept {
+                let node = nodes[index].as_mut().expect("laid out");
+                let size = node.size();
+                let x = (width - size.width).max(0.0);
+                node.move_to_mut(Point::new(x, y + offset(size.height)));
             }
             y += line_height + self.line_spacing;
         }
@@ -534,5 +570,38 @@ mod tests {
         assert_eq!(small.y, 2.0, "{bounds:?}");
         assert_eq!(button.y, 0.0, "{bounds:?}");
         assert_eq!(node.size().height, 46.0);
+    }
+
+    /// What keeps the first line's end is there however many of the controls
+    /// before it wrap, and the field gives way to it where nothing else can.
+    #[test]
+    fn kept_controls_stay_at_the_end_of_the_first_line() {
+        let field = || {
+            widget::Space::new()
+                .width(Length::Fill)
+                .height(Length::Fixed(20.0))
+        };
+        let toolbar = || {
+            field_toolbar(field(), 50.0)
+                .push(control(40.0))
+                .push(control(30.0))
+                .keep(control(20.0))
+        };
+        // Wide enough: the field fills, then the controls, then what is kept.
+        let wide = lay_out_after(toolbar(), &[], 200.0);
+        assert_eq!((wide[0].x, wide[0].width), (0.0, 98.0));
+        assert_eq!((wide[1].x, wide[2].x, wide[3].x), (102.0, 146.0, 180.0));
+        assert!(wide.iter().all(|bounds| bounds.y == 0.0));
+        // The last control wraps beneath, to the end of its own line.
+        let narrow = lay_out_after(toolbar(), &[], 120.0);
+        assert_eq!((narrow[0].width, narrow[1].x), (52.0, 56.0));
+        assert_eq!((narrow[2].x, narrow[2].y), (90.0, 26.0));
+        assert_eq!((narrow[3].x, narrow[3].y), (100.0, 0.0));
+        // Both do, and the field is narrower than it asked to be.
+        let least = lay_out_after(toolbar(), &[], 74.0);
+        assert_eq!((least[0].width, least[3].x), (50.0, 54.0));
+        assert_eq!((least[1].x, least[2].x), (0.0, 44.0));
+        assert_eq!((least[1].y, least[2].y), (26.0, 26.0));
+        assert_eq!(lay_out_after(toolbar(), &[], 60.0)[0].width, 36.0);
     }
 }

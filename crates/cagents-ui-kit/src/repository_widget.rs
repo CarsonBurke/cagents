@@ -44,21 +44,21 @@ pub use refactor::{FilesRead, RefactorAction, RefactorPurpose, TakenFix};
 pub use runtime::ClosingSave;
 pub use trail::Travel;
 pub use typing::LineEdit;
+pub use view::{
+    ComparisonNote, DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id,
+    find_focus_id, focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
+    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
+    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
+    view_with_review,
+};
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
-    completion_row, diff_fold_row, diff_header, diff_model_view, diff_surface,
-    disk_comparison_view, editable_document_view, editor_surface, find_strip, inline_diff_row,
+    completion_row, diff_fold_row, diff_model_view, diff_surface, disk_comparison_view,
+    editable_document_view, editor_surface, find_strip, inline_diff_row,
     inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
     split_diff_row_with_review, staging_choices,
-};
-pub use view::{
-    DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id, find_focus_id,
-    focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
-    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
-    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
-    view_with_review,
 };
 use view::{
     DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
