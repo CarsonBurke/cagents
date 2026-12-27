@@ -232,20 +232,13 @@ impl State {
             }
             None => return false,
         };
-        if stale {
-            return !outdated;
-        }
         let took = now.saturating_duration_since(at);
-        self.projects.insert(
-            project_id,
-            // Many can be owed at once, when a list of them is unfolded.
-            Read::Rests(rests.unwrap_or(now).max(now + took * REST)),
-        );
         let again = !outdated
-            && self
-                .owed
-                .get(&project_id)
-                .is_some_and(|owed| owed.values().any(Option::is_none));
+            && (stale
+                || self
+                    .owed
+                    .get(&project_id)
+                    .is_some_and(|owed| owed.values().any(Option::is_none)));
         // One that changed and went unanswered is asked for again, resting as
         // long after its share of the read as a project does after its own.
         if !owed.is_empty() {
@@ -254,6 +247,11 @@ impl State {
             for checkout in owed {
                 still.entry(checkout).or_insert(Some(due));
             }
+        }
+        if !stale {
+            // Many can be owed at once, when a list of them is unfolded.
+            let until = rests.unwrap_or(now).max(now + took * REST);
+            self.projects.insert(project_id, Read::Rests(until));
         }
         again
     }
@@ -644,6 +642,13 @@ mod tests {
                     .starts(project, all(), Vec::new(), false, after(13))
                     .len(),
                 2
+            );
+            // The changed one went unanswered twice, and is still owed.
+            state.told(project, Path::new("/a"));
+            assert!(!state.finished(project, false, after(15)));
+            assert_eq!(
+                state.starts(project, all(), Vec::new(), false, after(35)),
+                [PathBuf::from("/b")]
             );
         }
     }

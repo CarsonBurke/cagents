@@ -1481,7 +1481,7 @@ impl Cagents {
         // it for that long, and until then most of them look deleted.
         let mut unread = Vec::new();
         let being_written = |record: &WorktreeRecord| {
-            record.lock.locked && record.lock.reason.as_deref() == Some("initializing")
+            record.lock.locked && record.lock.reason.as_deref() == Some(GIT_INITIALIZING)
         };
         project.worktrees = records
             .iter()
