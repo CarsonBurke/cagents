@@ -4,7 +4,6 @@ use super::*;
 use crate::chat::quotation::Quoted;
 use iced_accessibility::accesskit::Live;
 
-mod composer_surface;
 mod composer_view;
 mod default_footer;
 mod find_bar;

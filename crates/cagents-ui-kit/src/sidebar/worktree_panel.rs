@@ -4174,13 +4174,14 @@ pub(super) fn compose_commit_message(subject: &str, description: &str) -> String
 }
 
 fn commit_input_border(theme: &cosmic::Theme, focused: bool) -> cosmic::iced::Border {
+    let rest = design::hairline(theme);
     cosmic::iced::Border {
         radius: design::RADIUS_S.into(),
         width: design::BORDER_WIDTH,
         color: if focused {
-            design::field_edge_focused(theme)
+            design::focused_edge(theme, rest)
         } else {
-            design::hairline(theme)
+            rest
         },
     }
 }
