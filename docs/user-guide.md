@@ -697,7 +697,8 @@ reading goes on by itself once it allows it.
 
 **Needs your review** means GitHub currently asks for your review, and **Review
 re-requested** that it asked you before as well. Rows in the Worktrees pane show
-**Review** or **Review again** for the same requests.
+**Review** or **Review again** for the same requests, and a worktree in the
+sidebar a speech bubble while nothing more pressing goes on there.
 
 ### Read the changes
 
@@ -3307,14 +3308,13 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 
 ### See which agents are working or waiting
 
-- A row's mark says the most pressing thing about the
-  agents in it, and tabs, the **Alt+Tab** list and the narrow sidebar use the
-  same marks:
+- A row ends in one mark at most, which says the most pressing thing about it;
+  point at the row for the rest. Tabs, the **Alt+Tab** list, the palette and the
+  narrow sidebar use the same marks:
   - A **yellow mark**: an agent waits for you, with a question, an approval or
     a plan.
-  - A **red mark** with **failed**, **crashed** or **cut off**: a chat's last
-    turn went wrong. A row with both shows both. A turn you stopped yourself is
-    never marked.
+  - A **red mark**: a chat's last turn failed, crashed or was cut off. A row
+    with both shows the yellow one. A turn you stopped yourself is never marked.
   - A **small dot**: something finished, and you haven't looked at it. The
     row's tooltip says how much is new. Unread work isn't listed under
     **Show projects needing attention**, which is for the first two.

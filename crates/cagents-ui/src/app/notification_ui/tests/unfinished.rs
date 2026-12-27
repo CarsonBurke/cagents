@@ -207,7 +207,6 @@ fn a_disconnected_consoles_row_says_so_until_it_reconnects() {
         .unfinished
         .clone()
         .unwrap();
-    assert_eq!(left.words.as_deref(), Some("console disconnected"));
     assert!(!left.settles);
     let channel = SelectionRow::Channel(window.app.durable.channels[0].id);
     drop(
@@ -345,16 +344,15 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
             window.app.sidebar_state.decisions().failed,
             usize::from(tab.failure().is_some()),
         );
-        let words = row.unfinished.as_ref().and_then(|left| left.words.clone());
         let described = row
             .unfinished
             .as_ref()
             .map(|left| left.described.to_string())
             .unwrap_or_default();
-        (tab.state(), words, described)
+        (tab.state(), described)
     };
-    let (state, words, _) = shown(&window);
-    assert_eq!((state, words), (Some(AttentionState::Failed), None));
+    let (state, _) = shown(&window);
+    assert_eq!(state, Some(AttentionState::Failed));
 
     let now = crate::chat::now_ms().unwrap();
     let waiting = LimitWaitView {
@@ -366,9 +364,8 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
         account: None,
     };
     window.app.limit_waits_told(vec![waiting.clone()]);
-    let (state, words, described) = shown(&window);
+    let (state, described) = shown(&window);
     assert_eq!(state, Some(AttentionState::Limited));
-    assert_eq!(words, None, "its hourglass says it");
     assert!(described.starts_with("Out of usage until "), "{described}");
     let left = window.app.sidebar_model.projects[0].channels[0]
         .unfinished
@@ -390,9 +387,8 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
                 ..waiting.clone()
             }),
         );
-        let (state, words, described) = shown(&window);
+        let (state, described) = shown(&window);
         assert_eq!(state, Some(AttentionState::Limited));
-        assert_eq!(words, None, "its hourglass says it");
         assert!(described.starts_with(said), "{described}");
     }
 
@@ -411,8 +407,8 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
         state: LimitWaitState::Ended,
         ..waiting
     }]);
-    let (state, words, _) = shown(&window);
-    assert_eq!((state, words), (Some(AttentionState::Failed), None));
+    let (state, _) = shown(&window);
+    assert_eq!(state, Some(AttentionState::Failed));
 }
 
 /// Looking at a failed chat leaves its mark, in the row and on its tab, and

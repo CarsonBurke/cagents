@@ -2517,78 +2517,6 @@ impl Cagents {
             .collect()
     }
 
-    /// Semantic status indicator for a pane row in the palette, matching the
-    /// sidebar and tab strip instead of drawing monochrome Unicode glyphs.
-    fn palette_pane_status_view(&self, card: CardId) -> Option<Element<'_, Message>> {
-        use crate::agent::standing::Standing;
-        let unread = self.sidebar_state.has_card_update(card);
-        let standing = self
-            .card_state(card)
-            .and_then(|card| self.card_agent(card))
-            .map(|(_, standing)| standing)
-            .filter(|standing| {
-                !matches!(
-                    standing,
-                    Standing::Idle | Standing::Running | Standing::NotRunning
-                )
-            });
-        let mut parts: Vec<Element<'_, Message>> = Vec::with_capacity(3);
-        match standing {
-            Some(standing) => {
-                if let Some(state) = sidebar::AttentionState::of_standing(standing) {
-                    parts.push(sidebar::attention_mark(state, design::COMPACT_ICON_SIZE));
-                }
-                let text =
-                    design::caption(standing.words()).wrapping(iced::widget::text::Wrapping::None);
-                let text = match standing {
-                    Standing::Approval
-                    | Standing::Plan
-                    | Standing::Question
-                    | Standing::Waiting
-                    | Standing::Limited => {
-                        text.class(cosmic::theme::Text::Custom(design::warning_text))
-                    }
-                    Standing::Failed(_) => {
-                        text.class(cosmic::theme::Text::Custom(design::destructive_text))
-                    }
-                    _ => text,
-                };
-                parts.push(text.into());
-                if unread {
-                    parts.push(
-                        design::caption("· Unread")
-                            .class(cosmic::theme::Text::Custom(design::accent_text))
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .into(),
-                    );
-                }
-            }
-            None if unread => {
-                parts.push(sidebar::attention_mark(
-                    sidebar::AttentionState::Unread,
-                    design::COMPACT_ICON_SIZE,
-                ));
-                parts.push(
-                    design::caption("Unread")
-                        .class(cosmic::theme::Text::Custom(design::accent_text))
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into(),
-                );
-            }
-            None => return None,
-        }
-        Some(
-            widget::container(
-                widget::row::with_children(parts)
-                    .spacing(space::XXS)
-                    .align_y(Alignment::Center),
-            )
-            .max_width(220.0)
-            .clip(true)
-            .into(),
-        )
-    }
-
     /// What `card`'s agent does, in the words every other view says it, and
     /// whether it has news. An idle pane says nothing, so the panes doing
     /// something, or waiting on the reader, stand out among the rest.
@@ -3452,7 +3380,11 @@ impl Cagents {
                     |chord| crate::interaction::KeyChord::new(chord.as_str()),
                 )))
             }
-            (None, Detail::PaneStatus(card)) => self.palette_pane_status_view(*card),
+            // The one mark its tab ends in, whose tooltip says the rest; the
+            // row's name says it in words.
+            (None, Detail::PaneStatus(card)) => {
+                sidebar::pane_attention_indicator(self.sidebar_state.card_attention(*card))
+            }
             (None, detail) => Some(self.palette_detail(detail))
                 .filter(|text| !text.is_empty())
                 .map(|text| {

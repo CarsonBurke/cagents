@@ -82,18 +82,18 @@ use context_menus::{file_row_key, new_entry_commands};
 pub(crate) use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
-    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand, FailureWord,
-    GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails, QUICK_DELETE_LEAD,
-    RowGrid, RowStatus, STATUS_GAP, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph,
-    WorktreeIndicator, attention_status, body, build_project_list, card_view, channel_ink,
-    channel_status, channel_view, checkouts_toggle_tooltip, compact_project_identity,
-    context_controls, empty, error, file_commands, focused_row_probe, folded_contents, header,
+    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand,
+    END_CONTROLS_LEAD, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails,
+    RowGrid, RowStatus, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph, WorktreeIndicator,
+    attention_status, body, build_project_list, card_view, channel_ink, channel_status,
+    channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
+    end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
     header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
     project_header_row, project_heading_action, project_identity, project_identity_row,
-    project_menu_commands, project_scroll, project_view, quick_delete_width, rail_deletion_badges,
-    row_open, search, search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner,
-    with_new_slot_hint, worktree_accessible_name, worktree_glyph_tone, worktree_group_row,
-    worktree_indicator, worktree_status, worktree_view,
+    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
+    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
+    worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
+    worktree_status, worktree_view,
 };
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
@@ -1022,10 +1022,10 @@ pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
 pub struct Unfinished {
     /// Whether the person can mark any of it as done.
     pub settles: bool,
-    /// What the row says beside its title of what neither a failure nor a
-    /// limit is. Those have marks of their own, from the row's
-    /// [`AttentionSummary`], and the tooltip says the rest.
-    pub words: Option<Arc<str>>,
+    /// Whether any of it is neither a failure nor a limit. Those have marks
+    /// of their own, from the row's [`AttentionSummary`]; see
+    /// [`Self::shows`] for the rest.
+    unconfirmed: bool,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
     /// The failures and limits `described` tells of, which a count beside it
@@ -1077,25 +1077,23 @@ impl Unfinished {
             described.push_str(&format!("; and {more} more"));
         }
         Some(Self {
-            words: facts
+            unconfirmed: facts
                 .iter()
-                .find(|(failure, fact)| failure.is_none() && fact.kind != OUT_OF_USAGE)
-                .map(|(_, fact)| fact.words.as_str().into()),
+                .any(|(failure, fact)| failure.is_none() && fact.kind != OUT_OF_USAGE),
             described: described.into(),
             settles: facts.iter().any(|(_, fact)| can_be_settled(fact)),
             counted,
         })
     }
 
-    /// The words a row with `attention` shows: none while anything asks for
-    /// the user or goes on there, since its mark is what the row shows.
-    fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.and_then(|left| match attention.state() {
-            None | Some(AttentionState::Unread | AttentionState::Background) => {
-                left.words.as_deref()
-            }
-            _ => None,
-        })
+    /// Whether a row with `attention` marks what was left: not while anything
+    /// asks for the user or goes on there, which its mark shows instead.
+    fn shows(this: Option<&Self>, attention: AttentionSummary) -> bool {
+        this.is_some_and(|left| left.unconfirmed)
+            && matches!(
+                attention.state(),
+                None | Some(AttentionState::Unread | AttentionState::Background)
+            )
     }
 
     /// `attention` in words, without what [`Self::described`] says more of

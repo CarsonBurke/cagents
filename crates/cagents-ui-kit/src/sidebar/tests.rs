@@ -3902,7 +3902,7 @@ fn a_row_marks_an_agent_out_of_usage_and_its_tooltip_says_until_when() {
     let attention = AttentionSummary::card(Some(crate::agent::ActivityState::Working), false, None)
         .limited(true);
     assert_eq!(attention.state(), Some(AttentionState::Limited));
-    assert_eq!(Unfinished::shown(Some(&left), attention), None);
+    assert!(!Unfinished::shows(Some(&left), attention));
     assert!(
         left.described
             .to_lowercase()
@@ -3912,21 +3912,17 @@ fn a_row_marks_an_agent_out_of_usage_and_its_tooltip_says_until_when() {
     );
     assert_eq!(Unfinished::news(Some(&left), attention), "");
     assert!(!left.settles);
-    // Nor do another stop's words, whichever is first.
+    // Nor does another stop's mark, whichever is first.
     let both = [left_fact("cut off", None), fact.clone()];
     let both = Unfinished::of(&both).unwrap();
     assert!(both.settles);
-    assert_eq!(Unfinished::shown(Some(&both), attention), None);
-    // With no mark to say it, a stop is said in words beside the title, but
-    // never that it is out of usage, which has a mark of its own.
-    assert_eq!(
-        Unfinished::shown(
-            left_words("start refused", None).as_ref(),
-            AttentionSummary::default()
-        ),
-        Some("start refused")
-    );
-    assert_eq!(left.words, None);
+    assert!(!Unfinished::shows(Some(&both), attention));
+    // A stop that has no mark of its own has the one for what may be
+    // unfinished, but being out of usage never does.
+    let rest = AttentionSummary::default();
+    let refused = left_words("start refused", None);
+    assert!(Unfinished::shows(refused.as_ref(), rest));
+    assert!(!Unfinished::shows(Some(&left), rest));
 }
 
 /// A failure that both the members and the line on what stopped them tell is
@@ -3959,86 +3955,71 @@ fn left_unfinished(channel: SidebarChannel, words: &str, detail: Option<&str>) -
     channel.with_unfinished(left_words(words, detail))
 }
 
-/// The words stand whole at the row's end at every width the sidebar takes,
-/// and the title has the rest of the room, which a long one fades in. A row
-/// that left nothing keeps all of it for its title.
+/// What a channel left unfinished is one mark at its row's end, never words
+/// that would take the title's room, and only at rest: an agent at work
+/// there, or one that waits on the person or a usage limit, or a run whose
+/// outcome is unknown, has the end instead.
 #[test]
-fn what_a_channel_left_unfinished_shortens_its_title() {
-    for title in [
-        "Release prep".to_owned(),
-        "Investigate the stall ".repeat(4),
-    ] {
-        let quiet = channel_with(&title, &[], 1);
-        let left = left_unfinished(quiet.clone(), "cut off", None);
-        let mut whole = None;
-        for width in [
-            EXPANDED_WIDTH_MIN,
-            DEFAULT_EXPANDED_WIDTH,
-            EXPANDED_WIDTH_MAX,
-        ] {
-            let row = channel_row_layout(&left, width, false);
-            let words = row
-                .texts
-                .iter()
-                .find(|(text, _)| text == "cut off")
-                .unwrap_or_else(|| panic!("{title:?} shows its words at {width}px"))
-                .1;
-            assert_eq!(*whole.get_or_insert(words.width), words.width, "{width}px");
-            assert!(row.title.x + row.title.width <= words.x, "{width}px");
-            assert!(words.x + words.width <= width, "{width}px");
+fn what_a_channel_left_unfinished_is_one_mark_at_rest() {
+    let one = AttentionSummary::default;
+    let cases = [
+        (one(), true),
+        (AttentionSummary { unread: 2, ..one() }, true),
+        (
+            AttentionSummary {
+                working: 1,
+                ..one()
+            },
+            false,
+        ),
+        (
+            AttentionSummary {
+                waiting: 1,
+                ..one()
+            },
+            false,
+        ),
+        (
+            AttentionSummary {
+                limited: 1,
+                ..one()
+            },
+            false,
+        ),
+        (
+            AttentionSummary {
+                unconfirmed: 1,
+                ..one()
+            },
+            false,
+        ),
+    ];
+    let left = left_words("cut off", None);
+    for (attention, marks) in cases {
+        assert_eq!(
+            Unfinished::shows(left.as_ref(), attention),
+            marks,
+            "{attention:?}"
+        );
+        let quiet = channel_with("Release prep", &[], 1).with_attention(attention);
+        let row = left_unfinished(quiet.clone(), "cut off", None);
+        for width in [EXPANDED_WIDTH_MIN, DEFAULT_EXPANDED_WIDTH] {
+            let with = channel_row_layout(&row, width, false);
             assert!(
-                row.title.width >= 80.0,
-                "{title:?} is still readable at {width}px: {:?}",
-                row.title
+                !with.texts.iter().any(|(text, _)| text == "cut off"),
+                "{attention:?} at {width}px says it in words"
             );
-            let unmarked = channel_row_layout(&quiet, width, false).title;
-            assert_eq!(row.title.x, unmarked.x, "{width}px");
-            assert!(row.title.width < unmarked.width, "{width}px");
+            // One mark is as wide as any other, so the title loses its room
+            // only where the row had no mark at all.
+            let without = channel_row_layout(&quiet, width, false);
+            let gives_way = with.title.width < without.title.width - 0.5;
+            assert_eq!(
+                gives_way,
+                attention.state().is_none(),
+                "{attention:?} at {width}px"
+            );
         }
     }
-}
-
-/// An agent at work in the channel, or waiting on the person or a usage
-/// limit, is what its row shows, and so is a run whose outcome is unknown.
-/// Other news leaves the words.
-#[test]
-fn a_channel_shows_what_it_left_unfinished_only_at_rest() {
-    let row = |attention: AttentionSummary| {
-        let channel = channel_with("Release prep", &[], 1).with_attention(attention);
-        let left = left_unfinished(channel.clone(), "cut off", None);
-        let without = channel_row_layout(&channel, 300.0, false);
-        let with = channel_row_layout(&left, 300.0, false);
-        let words = with.texts.iter().any(|(text, _)| text == "cut off");
-        (words, without, with)
-    };
-    let one = AttentionSummary::default;
-    for attention in [
-        AttentionSummary {
-            working: 1,
-            ..one()
-        },
-        AttentionSummary {
-            waiting: 1,
-            ..one()
-        },
-        AttentionSummary {
-            limited: 1,
-            ..one()
-        },
-    ] {
-        let (words, without, with) = row(attention);
-        assert!(!words, "{attention:?}");
-        assert_eq!(without.leaves, with.leaves, "{attention:?}");
-    }
-    let (words, _, _) = row(AttentionSummary { unread: 2, ..one() });
-    assert!(words, "unread news stands beside the words");
-    let unknown = AttentionSummary {
-        unconfirmed: 1,
-        ..one()
-    };
-    let (words, without, with) = row(unknown);
-    assert!(!words, "an unknown outcome is for the user to look at");
-    assert_eq!(without.leaves, with.leaves, "so its mark stands instead");
 }
 
 /// The row's tooltip and name say all of it, whether or not the row has
@@ -4262,7 +4243,7 @@ fn a_channel_title_reaches_the_row_end_under_its_delete() {
             );
             if let Some((_, badge)) = row.badge() {
                 assert!(
-                    badge.x + badge.width <= row.delete.x - QUICK_DELETE_LEAD,
+                    badge.x + badge.width <= row.delete.x - END_CONTROLS_LEAD,
                     "{:?} at {width}px: the badge {badge:?} runs under {:?}",
                     channel.title,
                     row.delete
@@ -6201,74 +6182,129 @@ fn row_indicators_end_the_label_without_moving_it() {
     );
 }
 
-/// However much news there is, a row's end draws a mark and never a number;
-/// a failure adds its word, and its own mark where something more pressing
-/// has the end. The status stays within the room its delete control covers.
+/// A status is one mark in its slot, whatever the row has to say: the most
+/// pressing state's, with no word beside it. Its tooltip says the rest.
 #[test]
-fn a_status_is_its_marks_and_a_failures_word() {
+fn a_status_is_one_mark_and_no_words() {
     let renderer = headless_renderer();
     let failed = |failure| AttentionSummary::default().failing(Some(failure));
+    let working = AttentionSummary {
+        working: 1,
+        ..AttentionSummary::default()
+    };
     let waiting = AttentionSummary {
         waiting: 1,
         ..AttentionSummary::default()
     };
     let cases = [
-        ("unread", AttentionSummary::default(), None),
-        (
-            "working",
-            AttentionSummary {
-                working: 1,
-                ..AttentionSummary::default()
-            },
-            None,
-        ),
-        ("waiting", waiting, None),
-        ("failed", failed(Failure::Failed), Some("failed")),
-        ("crashed", failed(Failure::Crashed), Some("crashed")),
-        ("cut off", failed(Failure::CutOff), Some("cut off")),
+        ("unread", AttentionSummary::default()),
+        ("working", working),
+        ("waiting", waiting),
+        ("failed", failed(Failure::Failed)),
+        ("crashed", failed(Failure::Crashed)),
+        ("cut off", failed(Failure::CutOff)),
         (
             "waiting beside a failure",
             waiting.failing(Some(Failure::Crashed)),
-            Some("crashed"),
         ),
     ];
-    for (name, mut summary, word) in cases {
+    for (name, mut summary) in cases {
         for unread in [1, 120] {
             summary.unread = unread;
-            for shown in [FailureWord::Shown, FailureWord::Hidden] {
-                let status: RowStatus<SidebarAction> =
-                    attention_status(summary, StatusTooltip::Mark, shown).expect(name);
-                let mut element = status.element;
-                let mut tree = Tree::new(&element);
-                let node = element.as_widget_mut().layout(
-                    &mut tree,
-                    &renderer,
-                    &layout::Limits::new(Size::ZERO, Size::new(200.0, WORKTREE_ROW_HEIGHT)),
-                );
-                let mut collect = TextsAndControls::default();
-                element.as_widget_mut().operate(
-                    &mut tree,
-                    Layout::new(&node),
-                    &renderer,
-                    &mut collect,
-                );
-                let texts: Vec<_> = collect
-                    .texts
-                    .iter()
-                    .map(|(text, _)| text.as_str())
-                    .collect();
-                let expected: Vec<_> = word
-                    .filter(|_| shown == FailureWord::Shown)
-                    .into_iter()
-                    .collect();
-                assert_eq!(texts, expected, "{name}");
-                assert!(
-                    node.bounds().width <= status.width_bound,
-                    "{name} is wider than the delete control covers: {:?}, {}",
-                    node.bounds(),
-                    status.width_bound,
-                );
-            }
+            let status: RowStatus<SidebarAction> =
+                attention_status(summary, StatusTooltip::Mark).expect(name);
+            assert_eq!(status.width_bound, ROW_STATUS_WIDTH, "{name}");
+            let mut element = status.element;
+            let mut tree = Tree::new(&element);
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(200.0, WORKTREE_ROW_HEIGHT)),
+            );
+            let mut collect = TextsAndControls::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+            assert!(collect.texts.is_empty(), "{name}: {:?}", collect.texts);
+            assert_eq!(node.bounds().width, ROW_STATUS_WIDTH, "{name}");
+        }
+    }
+}
+
+/// A checkout's row ends in one mark however much there is to say of it, the
+/// most pressing first: an agent waiting for the person, a deletion that
+/// failed, the agents' own states, then the branch's review and checks, then
+/// what is only so.
+#[test]
+fn a_worktree_row_ends_in_its_most_pressing_mark() {
+    let renderer = headless_renderer();
+    let mut worktree = worktree(3, "feature", false);
+    worktree.locked = true;
+    let mut pr = project().pull_requests.remove(0);
+    pr.state = Some(WorktreePullRequestState::Open);
+    pr.needs_review = true;
+    worktree.set_pull_request(pr);
+    let failed_deletion = || {
+        Some(RowDeletion::Failed {
+            reason: "busy".into(),
+            can_keep: true,
+            review: false,
+        })
+    };
+    let end = |worktree: &SidebarWorktree, attention: AttentionSummary| {
+        let row_state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        let mut element = worktree_view(
+            &project(),
+            worktree,
+            true,
+            None,
+            false,
+            GitHubOffer::Ready,
+            ProjectMenus::default(),
+            row_state,
+            false,
+            Some(1),
+            "",
+            true,
+        );
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(300.0, WORKTREE_ROW_HEIGHT)),
+        );
+        let mut collect = TextsAndControls::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+        assert_eq!(collect.texts.len(), 1, "{:?}", collect.texts);
+        let title = collect.texts[0].1;
+        300.0 - ROW_GUTTER - (title.x + title.width)
+    };
+    // However many facts and states hold, the title ends one slot and its
+    // gutter before the row's end.
+    let one = ROW_STATUS_WIDTH + ROW_GUTTER;
+    let states = [
+        AttentionSummary::default(),
+        AttentionSummary {
+            waiting: 1,
+            unread: 3,
+            ..AttentionSummary::default()
+        }
+        .failing(Some(Failure::Crashed)),
+    ];
+    for deletion in [None, failed_deletion(), Some(RowDeletion::Deleting)] {
+        worktree.deletion = deletion;
+        for attention in states {
+            let taken = end(&worktree, attention);
+            assert!(
+                (taken - one).abs() < 0.5,
+                "{:?}, {attention:?}: {taken}px",
+                worktree.deletion
+            );
         }
     }
 }
@@ -6314,7 +6350,7 @@ fn attention_mark_keeps_its_tooltip_only_when_the_row_does_not_describe_it() {
             approval: 1,
             ..AttentionSummary::default()
         };
-        let status = channel_status(summary, 1, None).expect("channel has an attention mark");
+        let status = channel_status(summary, None, 1, None).expect("channel has an attention mark");
         assert!(!crate::interaction::has_tooltip(&Tree::new(
             &status.element
         )));
@@ -6357,7 +6393,7 @@ fn a_scheduled_channel_shows_its_loop_mark_below_attention() {
         "{}",
         quiet.accessible_name_for_test()
     );
-    let status = channel_status(quiet.attention, quiet.chats, Some(scheduled))
+    let status = channel_status(quiet.attention, None, quiet.chats, Some(scheduled))
         .expect("a scheduled channel shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
     assert!(!crate::interaction::has_tooltip(&Tree::new(
@@ -6406,12 +6442,13 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         "{}",
         worktree_accessible_name(&row, &quiet)
     );
-    let status = worktree_status(&quiet).expect("a scheduled worktree shows its mark");
+    let status =
+        worktree_status(&row, &quiet, false, true).expect("a scheduled worktree shows its mark");
     assert_eq!(status.width_bound, ROW_STATUS_WIDTH);
     assert!(!crate::interaction::has_tooltip(&Tree::new(
         &status.element
     )));
-    assert!(worktree_status(&WorktreeRowState::default()).is_none());
+    assert!(worktree_status(&row, &WorktreeRowState::default(), false, true).is_none());
 
     assert_eq!(
         worktree_indicator(&quiet),
@@ -6435,7 +6472,8 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     for (state, set) in states {
         let mut news = quiet.clone();
         set(&mut news.attention);
-        let status = worktree_status(&news).expect("worktree attention has a mark");
+        let status =
+            worktree_status(&row, &news, false, true).expect("worktree attention has a mark");
         assert!(crate::interaction::has_tooltip(&Tree::new(&status.element)));
         assert_eq!(
             worktree_indicator(&news),
@@ -6486,133 +6524,52 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
     );
 }
 
-/// A status wider than its slot widens the slot towards the title rather
-/// than drawing over it, and stays under the delete control's fill.
+/// A chat count wider than the slot widens it towards the title rather than
+/// being drawn over it, and stays under the delete control's fill.
 #[test]
-fn a_wide_channel_status_gives_way_to_its_title_and_hides_under_delete() {
-    let mut channel = SidebarChannel::new(
+fn a_wide_chat_count_gives_way_to_its_title_and_hides_under_delete() {
+    let channel = SidebarChannel::new(
         ChannelId::new(),
         "Investigate why switching channels stalls".into(),
         false,
-        Some(crate::agent::ActivityState::Waiting),
-        true,
+        None,
+        false,
         120,
         true,
         1,
     );
-    channel.attention.unread = 120;
-    channel.attention = channel.attention.failing(Some(Failure::CutOff));
-    let cover = quick_delete_width(
-        channel_status(channel.attention, channel.chats, None)
-            .expect("the channel has news")
+    let cover = end_controls_width(
+        1,
+        channel_status(channel.attention, None, channel.chats, None)
+            .expect("the channel counts its chats")
             .width_bound,
-    );
-    assert!(
-        cover > ICON_CONTROL_SIZE,
-        "the fixture's status outgrows the delete button"
     );
     for width in (160..=360).step_by(20) {
         let width = width as f32;
         let row = channel_row_layout(&channel, width, false);
-        let (count, badge) = row.badge().expect("the row says how it failed");
-        assert_eq!(count, "cut off");
+        let (count, badge) = row.badge().expect("the row counts its chats");
+        assert_eq!(count, "99+");
         assert!(
             row.title.x + row.title.width <= badge.x,
-            "at {width}px the title {:?} runs under the word {badge:?}",
+            "at {width}px the title {:?} runs under the count {badge:?}",
             row.title
         );
         assert!(
             badge.x >= width - cover,
-            "at {width}px the word {badge:?} peeks past the delete fill, {cover}px wide"
+            "at {width}px the count {badge:?} peeks past the delete fill, {cover}px wide"
         );
     }
 }
 
+/// The controls over a row's end are opaque across all of them, and across a
+/// status wider than they are.
 #[test]
-fn a_merged_worktrees_wide_status_hides_under_its_delete() {
-    fn nodes(layout: Layout<'_>, out: &mut Vec<Rectangle>) {
-        out.push(layout.bounds());
-        for child in layout.children() {
-            nodes(child, out);
-        }
-    }
-    let renderer = headless_renderer();
-    let mut worktree = worktree(3, "feature", false);
-    let mut pr = project().pull_requests.remove(0);
-    pr.state = Some(WorktreePullRequestState::Merged);
-    worktree.set_pull_request(pr);
-    let mut row_state = WorktreeRowState::default();
-    row_state.attention.unread = 120;
-    row_state.attention.waiting = 1;
-    row_state.attention = row_state.attention.failing(Some(Failure::Crashed));
-    let bound = worktree_status(&row_state)
-        .expect("the worktree has news")
-        .width_bound;
-    for width in (200..=360).step_by(40) {
-        let width = width as f32;
-        let mut element = worktree_view(
-            &project(),
-            &worktree,
-            false,
-            None,
-            false,
-            GitHubOffer::Ready,
-            ProjectMenus::default(),
-            row_state.clone(),
-            false,
-            Some(1),
-            "",
-            false,
-        );
-        let mut tree = Tree::new(&element);
-        let node = element.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(width, WORKTREE_ROW_HEIGHT)),
-        );
-        let mut collect = TextsAndControls::default();
-        element
-            .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
-        let badge = collect
-            .texts
-            .iter()
-            .find(|(text, _)| text == "crashed")
-            .expect("the row says how it failed")
-            .1;
-        let delete = collect
-            .controls
-            .iter()
-            .find(|(id, _)| *id == worktree_row_id("worktree.delete", project_id(1), worktree.id))
-            .expect("the row mounts its delete button")
-            .1;
-        // The fill behind the button: the narrowest box that ends with the
-        // button and spans the row's height, short of the whole row.
-        let mut boxes = Vec::new();
-        nodes(Layout::new(&node), &mut boxes);
-        let fill = boxes
-            .into_iter()
-            .filter(|bounds| {
-                (bounds.x + bounds.width - (delete.x + delete.width)).abs() < 0.5
-                    && bounds.x < delete.x
-                    && bounds.height >= WORKTREE_ROW_HEIGHT - 0.5
-                    && bounds.width < width - 0.5
-            })
-            .min_by(|a, b| a.width.total_cmp(&b.width))
-            .expect("the delete button has a fill wider than itself");
-        // The status ends with the failure's mark and the waiting one after
-        // the word. A font drawing the status
-        // as wide as its bound must still be covered, so the fill reaches
-        // the bound back from that end, not just the figures drawn here.
-        // The fill fades in over the title before it is opaque.
-        let opaque = fill.x + QUICK_DELETE_LEAD;
-        let status_end = badge.x + badge.width + 2.0 * (STATUS_GAP + ROW_STATUS_WIDTH);
-        assert!(
-            status_end - bound >= opaque - 0.5,
-            "at {width}px a status {bound}px wide ending at {status_end} peeks past the \
-             delete fill {fill:?}"
-        );
-    }
+fn end_controls_cover_themselves_and_the_status() {
+    assert_eq!(end_controls_width(1, ROW_STATUS_WIDTH), {
+        ICON_CONTROL_SIZE.max(ROW_GUTTER + ROW_STATUS_WIDTH).ceil()
+    });
+    assert!(end_controls_width(2, ROW_STATUS_WIDTH) >= 2.0 * ICON_CONTROL_SIZE);
+    assert!(end_controls_width(1, 90.0) >= ROW_GUTTER + 90.0);
 }
 
 /// How far right anything inside the scroll viewport's padded content
