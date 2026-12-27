@@ -7,7 +7,7 @@
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap},
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::Arc,
@@ -23,11 +23,11 @@ use crate::{
         CancellationToken, HeadState, ProcessExecutor, RepositoryService, StatusSnapshot,
         WorktreeRecord,
     },
-    work::{Comparison, Dirty, Head, branch_identity, branch_name},
+    work::{Comparison, Dirty, Head, branch_identity},
 };
 
 use super::{
-    census::{Census, Divergence, RefTip},
+    census::{Census, Divergence, MOST_COUNTED_TOGETHER, RefTip},
     own::{self, OwnCommits},
 };
 
@@ -506,83 +506,57 @@ fn scan_with<E: ProcessExecutor>(
                     .copied()
             })
         };
-        let unmeasured = branches
-            .iter()
-            .filter(|(_, branch)| cached(&branch.oid).is_none())
-            .map(|(name, _)| branch_ref(name))
-            .collect::<Vec<_>>();
-        let measured = if unmeasured.is_empty() {
-            HashMap::new()
-        } else {
-            // `%(ahead-behind)` needs Git 2.41 and the documented floor is
-            // 2.36. The candidates are a handful, so each can be measured on
-            // its own, below; one that cannot is only uncompared.
-            census
-                .divergence(repository, &base.oid, &unmeasured, cancellation)
-                .unwrap_or_else(|error| {
-                    tracing::debug!(%error, "measuring branches one at a time");
-                    HashMap::new()
-                })
-        };
-        for branch in branches.values_mut() {
-            // Always the commit the tips were read at, also when its ref has
-            // moved since: whether that commit landed is read from this.
-            let counts = cached(&branch.oid)
-                .or_else(|| measured.get(&branch.oid).copied())
-                .or_else(|| {
-                    census
-                        .revision_divergence(repository, &base.oid, &branch.oid, cancellation)
-                        .ok()
-                });
-            if let Some(counts) = counts {
-                divergence.insert((branch.oid.clone(), base.oid.clone()), counts);
-                branch.comparison = Some(comparison(base, counts));
+        // Counted by commit, never by ref: one that moved since the tips were
+        // read would be counted where it is now, and whether the commit read
+        // here has landed is decided, and remembered, from these counts.
+        let oids = branches
+            .values()
+            .map(|branch| branch.oid.as_str())
+            .chain(
+                worktrees
+                    .iter()
+                    .filter_map(|worktree| Some(worktree.head.as_ref()?.oid.as_str())),
+            )
+            .collect::<BTreeSet<_>>();
+        let mut unmeasured = Vec::new();
+        let mut counts = HashMap::new();
+        for oid in oids {
+            match cached(oid) {
+                Some(known) => {
+                    counts.insert(oid.to_owned(), known);
+                }
+                None => unmeasured.push(oid),
             }
         }
-        // A detached checkout has no ref to count it by, nor has one whose
-        // branch moved since the tips were read.
-        let counted = |worktree: &Worktree, head: &Head| {
-            worktree
-                .branch
-                .as_deref()
-                .and_then(|name| branches.get(name))
-                .filter(|branch| branch.oid == head.oid)
-                .map(|branch| branch.comparison.clone())
-        };
-        let unmeasured = worktrees
-            .iter()
-            .filter_map(|worktree| Some((worktree, worktree.head.as_ref()?)))
-            .filter(|(worktree, head)| {
-                counted(worktree, head).is_none() && cached(&head.oid).is_none()
-            })
-            .map(|(_, head)| head.oid.as_str())
-            .collect::<BTreeSet<_>>();
-        let measured = if unmeasured.len() > 1 {
-            census
-                .revisions_divergence(repository, &base.oid, &unmeasured, cancellation)
-                .unwrap_or_else(|error| {
-                    tracing::debug!(%error, "measuring detached checkouts one at a time");
-                    HashMap::new()
-                })
-        } else {
-            HashMap::new()
-        };
-        for worktree in &mut worktrees {
-            let Some(head) = &worktree.head else {
-                continue;
-            };
-            worktree.comparison = counted(worktree, head).unwrap_or_else(|| {
-                let counts = cached(&head.oid)
-                    .or_else(|| measured.get(&head.oid).copied())
-                    .or_else(|| {
-                        census
-                            .revision_divergence(repository, &base.oid, &head.oid, cancellation)
-                            .ok()
-                    })?;
-                divergence.insert((head.oid.clone(), base.oid.clone()), counts);
-                Some(comparison(base, counts))
-            });
+        for commits in unmeasured.chunks(MOST_COUNTED_TOGETHER) {
+            if commits.len() > 1 {
+                match census.revisions_divergence(repository, &base.oid, commits, cancellation) {
+                    Ok(measured) => counts.extend(measured),
+                    Err(error) => tracing::debug!(%error, "counting commits one at a time"),
+                }
+            }
+            // One that cannot be counted on its own either is only uncompared.
+            for oid in commits {
+                if !counts.contains_key(*oid)
+                    && let Ok(alone) =
+                        census.revision_divergence(repository, &base.oid, oid, cancellation)
+                {
+                    counts.insert((*oid).to_owned(), alone);
+                }
+            }
         }
+        let compared = |oid: &str| Some(comparison(base, *counts.get(oid)?));
+        for branch in branches.values_mut() {
+            branch.comparison = compared(&branch.oid);
+        }
+        for worktree in &mut worktrees {
+            worktree.comparison = worktree.head.as_ref().and_then(|head| compared(&head.oid));
+        }
+        divergence.extend(
+            counts
+                .into_iter()
+                .map(|(oid, counts)| ((oid, base.oid.clone()), counts)),
+        );
     }
 
     // The words a card goes by come from the commits its branch adds. A
@@ -643,7 +617,7 @@ fn scan_with<E: ProcessExecutor>(
         .map(|(_, head)| head.as_str())
         .collect::<BTreeSet<_>>();
     let mut unreadable = census
-        .missing(repository, &new_heads, cancellation)
+        .missing(repository, new_heads.iter().copied(), cancellation)
         .unwrap_or_else(|error| {
             tracing::debug!(%error, "which pull request heads are here could not be read at once");
             BTreeSet::new()
@@ -939,12 +913,6 @@ fn tracking_refs<E: ProcessExecutor>(
         }
     }
     tracking
-}
-
-fn branch_ref(identity: &str) -> OsString {
-    let mut refname = OsString::from("refs/heads/");
-    refname.push(branch_name(identity));
-    refname
 }
 
 fn comparison(base: &Base, counts: Divergence) -> Comparison {
@@ -1535,7 +1503,7 @@ mod tests {
 
         let few = hints(20, 20);
         let (first, looks) = scan(None, false, &few);
-        assert_eq!(looks, 1);
+        assert_eq!(looks, 2, "one for these and one for what is compared");
         for absent in absent(20) {
             let key = (head.clone(), absent);
             assert_eq!(first.behind.get(&key), Some(&true));
@@ -1555,8 +1523,8 @@ mod tests {
         assert_eq!(moved.behind, more.behind);
     }
 
-    /// Runs Git unless the check, which sees each command first, says that
-    /// one is to fail.
+    /// Runs Git unless the check, which sees each command's arguments and then
+    /// the lines it is to read first, says that one is to fail.
     struct Checked<F>(F);
 
     impl<F: Fn(&[String]) -> bool + Send + Sync> ProcessExecutor for Checked<F> {
@@ -1569,6 +1537,11 @@ mod tests {
                 .arguments
                 .iter()
                 .map(|argument| argument.to_string_lossy().into_owned())
+                .chain(
+                    String::from_utf8_lossy(command.stdin.as_deref().unwrap_or_default())
+                        .lines()
+                        .map(str::to_owned),
+                )
                 .collect::<Vec<_>>();
             if (self.0)(&arguments) {
                 // Not a plain exit 1, which is an answer to some questions.
@@ -1653,7 +1626,7 @@ mod tests {
             &["update-ref", "refs/heads/mine", &commit("beside", "main")],
         );
         let no_command = |arguments: &[String]| {
-            assert!(!asks(arguments, "merge-base"), "{arguments:?}");
+            assert!(!asks(arguments, "--is-ancestor"), "{arguments:?}");
             false
         };
         let (first, none) = landed(&fixture, None, no_command);
@@ -1681,10 +1654,10 @@ mod tests {
             &fixture.root,
             &["update-ref", "refs/remotes/origin/main", &next],
         );
-        // Git before 2.41 counts one commit at a time.
+        // Commits that cannot be counted together are counted one at a time.
         let (counted, names) = landed(&fixture, None, |arguments| {
-            assert!(!asks(arguments, "merge-base"), "{arguments:?}");
-            asks(arguments, "ahead-behind")
+            assert!(!asks(arguments, "--is-ancestor"), "{arguments:?}");
+            asks(arguments, "--topo-order")
         });
         assert_eq!(names, ["mine"]);
         assert_eq!(
@@ -1696,8 +1669,7 @@ mod tests {
             1
         );
         // Without counts, only Git's own answer will do.
-        let uncounted =
-            |arguments: &[String]| asks(arguments, "ahead-behind") || asks(arguments, "rev-list");
+        let uncounted = |arguments: &[String]| asks(arguments, "rev-list");
         let (local, names) = landed(&fixture, None, uncounted);
         assert_eq!(names, ["mine"]);
         assert_eq!(local.branches["mine"].comparison, None);
@@ -1748,24 +1720,101 @@ mod tests {
         assert_eq!(ahead_and_behind(&alone), ahead_and_behind(&moved));
     }
 
-    /// The tips and the counts come from two commands, and an agent may move a
-    /// branch between them. Counts of where it went must not say that the
-    /// commit it left has landed.
+    /// An agent may move a branch once its tip is read, also while Git counts,
+    /// and Git looks up any ref it is given again. Counts of where the branch
+    /// went must not say that the commit it left has landed, so Git is only
+    /// ever asked about commits.
     #[test]
     fn a_branch_that_moves_during_the_scan_is_not_taken_for_landed() {
         let fixture = fixture();
         let left = git(&fixture.root, &["rev-parse", "mine"]).trim().to_owned();
-        let (moved, none) = landed(&fixture, None, |arguments| {
-            if asks(arguments, "ahead-behind") {
+        let counting = std::sync::atomic::AtomicUsize::new(0);
+        let by_commit = |arguments: &[String]| {
+            assert!(!asks(arguments, "ahead-behind:"), "{arguments:?}");
+            if ["cat-file", "merge-base", "rev-list"]
+                .iter()
+                .any(|command| asks(arguments, command))
+            {
+                counting.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let named = arguments
+                    .iter()
+                    .flat_map(|argument| argument.split("..."))
+                    .map(|revision| revision.trim_start_matches('^'))
+                    .any(|revision| {
+                        revision.contains("refs/")
+                            || ["HEAD", "main", "origin/main", "mine", "feature"]
+                                .contains(&revision)
+                    });
+                assert!(!named, "{arguments:?}");
                 git(&fixture.root, &["update-ref", "refs/heads/mine", "main"]);
             }
             false
-        });
+        };
+        let (moved, none) = landed(&fixture, None, by_commit);
+        assert!(counting.into_inner() > 0);
         assert!(none.is_empty(), "{none:?}");
         assert_eq!(moved.branches["mine"].oid, left);
         assert_eq!(moved.branches["mine"].comparison.as_ref().unwrap().ahead, 1);
+        // The next scan finds it where it went.
         let (_, names) = landed(&fixture, Some(&moved), |_| false);
         assert_eq!(names, ["mine"]);
+    }
+
+    #[test]
+    fn more_commits_than_one_read_takes_are_counted_in_several() {
+        let fixture = fixture();
+        let main = git(&fixture.root, &["rev-parse", "main"]).trim().to_owned();
+        let count = MOST_COUNTED_TOGETHER + 1;
+        let mut import = String::new();
+        for index in 0..count {
+            let message = format!("work {index}");
+            import += &format!(
+                "commit refs/heads/many/{index}\ncommitter A <a@example.com> {} +0000\ndata {}\n{message}\nfrom {main}\n\n",
+                1_700_000_000 + index,
+                message.len(),
+            );
+        }
+        SystemProcessExecutor
+            .execute(
+                &CommandSpec::new("git")
+                    .args(["fast-import", "--quiet"])
+                    .cwd(&fixture.root)
+                    .stdin(import),
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        let hints = ForgeHints {
+            branches: (0..count).map(|index| format!("many/{index}")).collect(),
+            ..ForgeHints::default()
+        };
+        let lists = std::sync::atomic::AtomicUsize::new(0);
+        let checked = Checked(|arguments: &[String]| {
+            assert!(!asks(arguments, "--left-right"), "{arguments:?}");
+            if asks(arguments, "--topo-order") {
+                lists.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            false
+        });
+        let local = scan_with(
+            Input {
+                id: ProjectId::new(),
+                repository: &fixture.root.join(".git"),
+                previous: None,
+                change: &git_watch::Change::default(),
+                full: true,
+                in_use: &BTreeSet::new(),
+                hints: &hints,
+                now_unix_ms: crate::chat::now_ms().unwrap(),
+                cancellation: &CancellationToken::new(),
+            },
+            &RepositoryService::new("git", Arc::new(checked)),
+        )
+        .unwrap();
+        assert_eq!(lists.into_inner(), 2);
+        for name in &hints.branches {
+            let comparison = local.branches[name].comparison.as_ref().unwrap();
+            assert_eq!((comparison.ahead, comparison.behind), (1, 0), "{name}");
+        }
     }
 
     #[test]

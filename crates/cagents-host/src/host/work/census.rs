@@ -72,25 +72,6 @@ fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
     Ok(tips)
 }
 
-/// Parses `%(objectname)%00%(ahead-behind:BASE)%00` records, by commit.
-fn parse_divergence(output: &[u8]) -> Result<HashMap<String, Divergence>, GitParseError> {
-    const FORMAT: &str = "git for-each-ref ahead-behind";
-    nul_terminated_lines(output)
-        .enumerate()
-        .map(|(index, record)| {
-            let mut fields = record.splitn(2, |byte| *byte == 0);
-            let (Some(oid), Some(counts)) = (fields.next(), fields.next()) else {
-                return Err(malformed(FORMAT, index, "missing ahead-behind field"));
-            };
-            let oid = Oid::parse_object(String::from_utf8_lossy(oid).into_owned())
-                .map_err(|error| malformed(FORMAT, index, error.to_string()))?;
-            let divergence = parse_counts(counts)
-                .ok_or_else(|| malformed(FORMAT, index, "ahead-behind is not two counts"))?;
-            Ok((oid.as_str().to_owned(), divergence))
-        })
-        .collect()
-}
-
 /// Counts each of `heads` against `base` from `git rev-list --topo-order
 /// --parents` of them all, which may leave out commits every one of them
 /// reaches. Each commit comes after all those that descend from it, so who
@@ -165,6 +146,11 @@ const SUBJECT_CHARS: usize = 240;
 /// the next read: enough to find three bad heads among several hundred.
 const MOST_FAILURES: usize = 32;
 
+/// How many commits one read may count against the default branch. It keeps
+/// their IDs well within what a command may be given as arguments, and the
+/// record of which of them reaches each commit small.
+pub(super) const MOST_COUNTED_TOGETHER: usize = 2048;
+
 /// How long comparing one branch's trees may take. Others wait for it.
 const SIZE_WITHIN: Duration = Duration::from_secs(30);
 
@@ -221,7 +207,7 @@ fn bytes_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Keeps each argv far below `ARG_MAX`; refs are listed as patterns.
+/// Keeps each argv far below `ARG_MAX`.
 fn ref_batches(refs: &[OsString]) -> impl Iterator<Item = &[OsString]> {
     const BUDGET: usize = 32 * 1024;
     let mut remaining = refs;
@@ -284,35 +270,6 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             .parse(cancellation, parse_ref_tips)
     }
 
-    /// Ahead/behind of the commits `refs` (full ref names) are at against
-    /// `base`, in as few processes as the argument budget allows. Counts are
-    /// by the commit Git measured: a ref that moved since its tip was read
-    /// says nothing about that tip. Refs that do not exist add nothing, and
-    /// a pattern also matches refs below it, whose counts are as true.
-    pub(super) fn divergence(
-        &self,
-        repository: &Path,
-        base: &str,
-        refs: &[OsString],
-        cancellation: &CancellationToken,
-    ) -> Result<HashMap<String, Divergence>, RepositoryError> {
-        let mut counts = HashMap::new();
-        let format = format!("--format=%(objectname)%00%(ahead-behind:{base})%00");
-        for batch in ref_batches(refs) {
-            counts.extend(
-                self.git
-                    .query(
-                        repository,
-                        ["for-each-ref".into(), OsString::from(&format)]
-                            .into_iter()
-                            .chain(batch.iter().cloned()),
-                    )
-                    .parse(cancellation, parse_divergence)?,
-            );
-        }
-        Ok(counts)
-    }
-
     /// Ahead/behind of a single revision, such as a detached worktree's head.
     pub(super) fn revision_divergence(
         &self,
@@ -347,18 +304,19 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         })
     }
 
-    /// Ahead/behind of each of `heads`, commits no ref need be at, in three
-    /// processes however many there are. Heads that are not here are absent
-    /// from the result. It fails when they and `base` are more commits apart
-    /// than one read may list.
+    /// Ahead/behind of each of `heads`, at most [`MOST_COUNTED_TOGETHER`]
+    /// commits, in three processes. They are commits rather than refs, since
+    /// Git looks a ref up again while counting, when it may have moved. Heads
+    /// that are not here are absent from the result. It fails when they and
+    /// `base` are more commits apart than one read may list.
     pub(super) fn revisions_divergence(
         &self,
         repository: &Path,
         base: &str,
-        heads: &BTreeSet<&str>,
+        heads: &[&str],
         cancellation: &CancellationToken,
     ) -> Result<HashMap<String, Divergence>, RepositoryError> {
-        let missing = self.missing(repository, heads, cancellation)?;
+        let missing = self.missing(repository, heads.iter().copied(), cancellation)?;
         let heads = heads
             .iter()
             .copied()
@@ -368,7 +326,8 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
             return Ok(HashMap::new());
         }
         // What all of them reach counts for none, and is most of a history.
-        // Unrelated histories share nothing to leave out.
+        // Unrelated histories share nothing to leave out. This command takes
+        // commits only as arguments.
         let shared = self
             .git
             .query(
@@ -557,10 +516,10 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
     /// Which of `oids` are not here, asked in one process however many there
     /// are. Asking about a commit that is not here any other way is a failed
     /// command each time.
-    pub(super) fn missing(
+    pub(super) fn missing<'o>(
         &self,
         repository: &Path,
-        oids: &BTreeSet<&str>,
+        oids: impl IntoIterator<Item = &'o str>,
         cancellation: &CancellationToken,
     ) -> Result<BTreeSet<String>, RepositoryError> {
         // Anything but an object's name would be read as a revision, or as
@@ -770,34 +729,6 @@ mod tests {
         assert_eq!(tips[1].refname, "refs/heads/main");
         assert_eq!(tips[2].refname, "refs/heads/legacy-\u{fffd}");
         assert_eq!(tips[2].oid, B);
-    }
-
-    #[test]
-    fn divergence_counts_parse_per_commit() {
-        let output = format!("{A}\x009 77\0\n{B}\x000 0\0\n");
-        let counts = parse_divergence(output.as_bytes()).unwrap();
-        assert_eq!(counts.len(), 2);
-        assert_eq!(
-            counts[A],
-            Divergence {
-                ahead: 9,
-                behind: 77
-            }
-        );
-        assert_eq!(
-            counts[B],
-            Divergence {
-                ahead: 0,
-                behind: 0
-            }
-        );
-        for malformed in [
-            format!("{A}\0nine\0\n"),
-            format!("{A}\0\n"),
-            "main\x009 77\0\n".into(),
-        ] {
-            assert!(parse_divergence(malformed.as_bytes()).is_err());
-        }
     }
 
     #[test]
@@ -1191,16 +1122,17 @@ mod tests {
                 )
             };
             let base = tip("main");
-            let refs = names.map(|name| OsString::from(format!("refs/heads/{name}")));
-            let counts = census
-                .divergence(repository, &base, &refs, &cancellation)
-                .unwrap();
             let tips = names.map(tip);
             let together = census
                 .revisions_divergence(
                     repository,
                     &base,
-                    &tips.iter().map(String::as_str).chain([B]).collect(),
+                    &tips
+                        .each_ref()
+                        .map(String::as_str)
+                        .into_iter()
+                        .chain([B])
+                        .collect::<Vec<_>>(),
                     &cancellation,
                 )
                 .unwrap();
@@ -1215,9 +1147,8 @@ mod tests {
                     let held = census
                         .is_ancestor(repository, &head, &base, &cancellation)
                         .unwrap();
-                    assert_eq!(counts[&head].ahead == 0, held, "{name} among others");
-                    assert_eq!(alone.ahead == 0, held, "{name} alone");
-                    assert_eq!(together[&head], counts[&head], "{name} without its ref");
+                    assert_eq!(together[&head].ahead == 0, held, "{name} among others");
+                    assert_eq!(alone, together[&head], "{name} alone");
                     held
                 })
                 .collect::<Vec<_>>()
@@ -1366,36 +1297,6 @@ mod tests {
             Some(fs::canonicalize(&linked).unwrap())
         );
 
-        let counts = census
-            .divergence(
-                &root,
-                "refs/remotes/origin/main",
-                &["refs/heads/main".into(), "refs/heads/missing".into()],
-                &cancellation,
-            )
-            .unwrap();
-        assert_eq!(
-            counts,
-            HashMap::from([(
-                main.oid.clone(),
-                Divergence {
-                    ahead: 1,
-                    behind: 0
-                }
-            )])
-        );
-        // The per-ref fallback for Git older than 2.41 agrees.
-        assert_eq!(
-            census
-                .revision_divergence(
-                    &root,
-                    "refs/remotes/origin/main",
-                    "refs/heads/main",
-                    &cancellation
-                )
-                .unwrap(),
-            counts[&main.oid]
-        );
         assert_eq!(
             census
                 .revision_divergence(&root, "refs/remotes/origin/main", &main.oid, &cancellation)
