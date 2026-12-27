@@ -1459,6 +1459,7 @@ impl Cagents {
             goes_on: None,
             asking_about: Vec::new(),
             opened_file: None,
+            branch: None,
         }
     }
 

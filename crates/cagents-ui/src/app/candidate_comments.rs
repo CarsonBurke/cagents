@@ -137,16 +137,21 @@ impl Cagents {
         Task::batch([returned, focus])
     }
 
-    /// What a key that no control took does in a pull request that was
-    /// opened from the candidates.
+    /// What a key that no control took does in a pull request or a branch
+    /// that was opened from the candidates.
     pub(super) fn candidate_key(&mut self, event: &keyboard::Event) -> Option<Task<Message>> {
         let card = self.workspace.focused()?;
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        pane.from_candidates?;
+        if pane.branch.is_none() {
+            pane.from_candidates?;
+        }
         if !self.card_holds_keyboard(card) || self.pane_content_inputs_blocked(card) {
             return None;
+        }
+        if pane.branch.is_some() {
+            return Some(self.branch_key(card, crate::candidates_ui::BranchPage::key(event)?));
         }
         let action = pane
             .review
@@ -155,21 +160,30 @@ impl Cagents {
     }
 
     /// What a key on the tab of `card` does while the candidate it opened has
-    /// no page yet, and so no box to have the keyboard.
+    /// no page yet, and so no box to have the keyboard. A branch never has
+    /// one.
     pub(super) fn candidate_tab_key(
         &self,
         card: CardId,
         event: &keyboard::Event,
-    ) -> Option<ReviewAction> {
+    ) -> Option<Message> {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
+        if pane.branch.is_some() {
+            return Some(Message::BranchKey(
+                card,
+                crate::candidates_ui::BranchPage::key(event)?,
+            ));
+        }
         pane.from_candidates?;
         if pane.review.triage_id().is_some() || pane.review.target().is_some() {
             return None;
         }
-        pane.review
-            .triage_key(event, self.settings.chat_enter_sends)
+        let action = pane
+            .review
+            .triage_key(event, self.settings.chat_enter_sends)?;
+        Some(Message::PullRequestReview { card, action })
     }
 
     /// How `pane`'s comment box answers the pull request it shows.

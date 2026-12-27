@@ -11,9 +11,11 @@ use crate::{
 fn compared(head: &str, files: &[&str]) -> Arc<git::Comparison> {
     Arc::new(git::Comparison {
         head: head.repeat(40),
-        merge_base: "0".repeat(40),
+        merge_base: Some("0".repeat(40)),
         base_ref: "main".into(),
-        directory: "/src/acme-1".into(),
+        directory: "/src/acme/.git".into(),
+        worktree: "/src/acme-1".into(),
+        uncommitted: Vec::new(),
         files: files
             .iter()
             .map(|path| DiffEntry {
@@ -25,6 +27,7 @@ fn compared(head: &str, files: &[&str]) -> Arc<git::Comparison> {
             })
             .collect(),
         omitted: 0,
+        gaps: Vec::new(),
     })
 }
 
