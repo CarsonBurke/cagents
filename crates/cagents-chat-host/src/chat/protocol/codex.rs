@@ -7,7 +7,7 @@ use super::change_description::{file_change_description, may_replace};
 use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{
     Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
-    TransportSpec,
+    StopReach, TransportSpec,
 };
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, TurnBoundary};

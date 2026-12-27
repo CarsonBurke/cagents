@@ -357,6 +357,16 @@ impl Adapter for Codex {
             || self.unwanted_turn_runs()
     }
 
+    fn stop_reach(&self) -> StopReach {
+        if self.turn().is_some() && self.interrupted_turn.as_deref() == self.turn() {
+            StopReach::Reached
+        } else if self.stop_unconfirmed() {
+            StopReach::Open
+        } else {
+            StopReach::Missed
+        }
+    }
+
     fn outcome_deadline(&self) -> Option<std::time::Instant> {
         let stop = self.goal_stop_deadline();
         self.switch_deadline()

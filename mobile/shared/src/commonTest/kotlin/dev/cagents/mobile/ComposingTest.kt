@@ -1,6 +1,7 @@
 package dev.cagents.mobile
 
 import dev.cagents.mobile.client.busyModes
+import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.reasoningFor
 import dev.cagents.mobile.client.runsCommand
 import dev.cagents.mobile.client.sendNowCaption
@@ -104,9 +105,28 @@ class ComposingTest {
 
     @Test
     fun theQueueSaysWhatSendingItNowDoes() {
-        assertEquals("Send now", sendQueueNowLabel(1))
-        assertEquals("Send all 3 now", sendQueueNowLabel(3))
+        assertEquals("Send now", sendQueueNowLabel(waiting = 1, withAgent = 0))
+        assertEquals("Send all 3 now", sendQueueNowLabel(waiting = 3, withAgent = 0))
+        assertEquals("Send 1 now", sendQueueNowLabel(waiting = 1, withAgent = 1))
+        assertEquals("Send 2 now", sendQueueNowLabel(waiting = 2, withAgent = 1))
         assertNull(sendNowCaption(null))
         assertEquals("Stopped the turn to send the queue", sendNowCaption(SendNow.Stopped))
+    }
+
+    @Test
+    fun theQueueSaysWhenItGoes() {
+        assertEquals("Queued for after this turn", queueTitle(waiting = 1, withAgent = 0, busy = true))
+        assertEquals("2 queued for after this turn", queueTitle(waiting = 2, withAgent = 0, busy = true))
+        assertEquals("Queued for the agent's next step", queueTitle(waiting = 0, withAgent = 1, busy = true))
+        assertEquals("2 queued for the agent's next step", queueTitle(waiting = 0, withAgent = 2, busy = true))
+        assertEquals(
+            "1 queued for the agent's next step, 2 for after this turn",
+            queueTitle(waiting = 2, withAgent = 1, busy = true),
+        )
+        assertEquals("2 queued, waiting for you", queueTitle(waiting = 2, withAgent = 0, busy = false))
+        assertEquals(
+            "1 queued for the agent's next step, 1 waiting for you",
+            queueTitle(waiting = 1, withAgent = 1, busy = false),
+        )
     }
 }

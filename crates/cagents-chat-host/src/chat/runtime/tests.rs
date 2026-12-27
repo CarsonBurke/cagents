@@ -3891,6 +3891,98 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     handle.close().unwrap();
 }
 
+/// A stop can be taken just after its turn ended, with nothing left to say so.
+/// A turn the provider begins by itself later is another, unless the provider
+/// can have begun it before the stop reached it.
+#[test]
+fn a_stop_taken_at_rest_names_only_a_turn_it_can_still_reach() {
+    use crate::chat::protocol::StopReach;
+    use crate::chat::{StopCause, stopped_notice};
+    struct AtRest {
+        reaches_next: bool,
+        stopped: bool,
+    }
+    impl Adapter for AtRest {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![Event::Ready(true)],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let events = match command {
+                Command::Interrupt => {
+                    self.stopped = true;
+                    Vec::new()
+                }
+                // The provider begins a turn by itself, and it is stopped.
+                Command::Refresh => vec![
+                    Event::TurnStarted,
+                    Event::Item(stopped_notice("next".into())),
+                    Event::Status {
+                        busy: false,
+                        detail: "Ready".into(),
+                    },
+                ],
+                other => panic!("{other:?}"),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+        fn stop_reach(&self) -> StopReach {
+            if self.reaches_next && self.stopped {
+                StopReach::Reached
+            } else {
+                StopReach::Missed
+            }
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+
+    let lead = StopCause::agent("lead");
+    for reaches_next in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let spec = ProcessSpec {
+            stdout_noise: None,
+            followed: false,
+            execution: None,
+            messages: None,
+            unset_environment: Default::default(),
+            transport: TransportSpec::JsonLines,
+            program: "/bin/cat".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+        };
+        let mut adapter = Box::new(AtRest {
+            reaches_next,
+            stopped: false,
+        });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        assert!(!until(&handle, |snapshot| snapshot.ready).busy);
+        handle
+            .interrupt_owned(None, false, true, Some(lead.clone()))
+            .unwrap();
+        handle.command(Command::Refresh).unwrap();
+        let said = |snapshot: &Snapshot| {
+            snapshot
+                .items
+                .iter()
+                .find(|item| item.id == "next")
+                .map(|item| crate::chat::stop_cause(&item.content))
+        };
+        let snapshot = until(&handle, |snapshot| said(snapshot).is_some());
+        assert_eq!(said(&snapshot), Some(reaches_next.then(|| lead.clone())));
+        handle.close().unwrap();
+    }
+}
+
 /// A provider can say how a turn ended after the conversation came to rest.
 /// That account alone must still reach clients.
 #[test]

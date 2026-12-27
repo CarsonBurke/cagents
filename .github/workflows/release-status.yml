@@ -1,8 +1,8 @@
 name: Update status
 
-# Tells installed builds which versions were taken back, and which one is offered
-# early: makes the signed update status that follows the published one, and
-# replaces it. See docs/releasing.md#the-update-status.
+# Tells installed builds which versions were taken back: makes the signed update
+# status that follows the published one, and replaces it. See
+# docs/releasing.md#the-update-status.
 #
 # Run it twice. Without `sha256` it shows the exact document and signs nothing.
 # Run again with the same inputs and the SHA-256 that it showed, it signs that
@@ -37,10 +37,6 @@ on:
         default: all
       restore:
         description: A version that is no longer taken back
-        type: string
-        default: ""
-      candidate:
-        description: A version to offer early, or none
         type: string
         default: ""
       latest:
@@ -87,7 +83,6 @@ jobs:
           REASON: ${{ inputs.reason }}
           PLATFORM: ${{ inputs.platform }}
           RESTORE: ${{ inputs.restore }}
-          CANDIDATE: ${{ inputs.candidate }}
           LATEST: ${{ inputs.latest }}
           APPROVED: ${{ inputs.sha256 }}
         run: |
@@ -96,7 +91,6 @@ jobs:
           [[ -z $REASON ]] || arguments+=("--reason=$REASON")
           [[ $PLATFORM == all ]] || arguments+=("--target=$PLATFORM")
           [[ -z $RESTORE ]] || arguments+=("--restore=$RESTORE")
-          [[ -z $CANDIDATE ]] || arguments+=("--candidate=$CANDIDATE")
           [[ -z $LATEST ]] || arguments+=("--latest=$LATEST")
           document=$RUNNER_TEMP/update-status.json
           set -o pipefail
