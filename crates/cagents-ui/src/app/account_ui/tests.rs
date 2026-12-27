@@ -1160,6 +1160,85 @@ fn an_account_that_is_out_says_everywhere_when_it_is_back() {
             .find(|choice| choice.id == id)
             .unwrap();
         assert!(choice.detail.ends_with(&until), "{}", choice.detail);
+        // That stands in for the countdown its leading limit would have.
+        assert!(account.headline(NOW).unwrap().resets_at > Some(now));
+        assert_eq!(choice.resets_in, None);
+    }
+}
+
+/// The countdown is of whichever limit leads, which its tip names: a plan may
+/// have no week, only a shorter limit or a longer one.
+#[test]
+fn the_reset_countdown_names_the_limit_it_is_of() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 11_549);
+    let now = unix_seconds(NOW);
+    let session = window(0.2, Some(now + 2 * 3_600 + 14 * 60));
+    let monthly = UsageWindow {
+        key: "monthly".into(),
+        kind: WindowKind::Other,
+        label: "Monthly".into(),
+        span_secs: Some(30 * 86_400),
+        ..window(0.2, Some(now + 12 * 86_400))
+    };
+    for (windows, left, tip) in [
+        (vec![session.clone()], "2h 14m", "5-hour: resets in 2h 14m"),
+        (vec![monthly], "12d", "Monthly: resets in 12d"),
+    ] {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(windows, NOW));
+        let choices = app.account_ui.choices(AccountUsageDisplay::Left);
+        let choice = choices.0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        let countdown = choice.resets_in.as_ref().unwrap();
+        assert_eq!(
+            (countdown.text.as_str(), countdown.tip.as_str()),
+            (left, tip)
+        );
+    }
+}
+
+/// Beside "updated yesterday", a bare `2h 14m` would read as part of it, so
+/// the countdown says there what it counts.
+#[test]
+fn a_countdown_after_an_old_figures_age_says_what_it_counts() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let id = app.account_ui.add_managed_fixture(Provider::Codex, 11_550);
+    let resets_at = unix_seconds(NOW) + 2 * 3_600 + 14 * 60;
+    for (observed_at, old, expected) in [
+        (NOW, false, "2h 14m"),
+        (
+            NOW - schedule::DISPLAY_STALE_AFTER - 1,
+            true,
+            "resets in 2h 14m",
+        ),
+    ] {
+        app.account_ui
+            .account_mut(&id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot(vec![window(0.43, Some(resets_at))], observed_at));
+        let choices = app.account_ui.choices(AccountUsageDisplay::Left);
+        let choice = choices.0[&Provider::Codex]
+            .accounts
+            .iter()
+            .find(|choice| choice.id == id)
+            .unwrap();
+        assert_eq!(
+            choice.detail.contains(" · updated "),
+            old,
+            "{}",
+            choice.detail
+        );
+        assert_eq!(choice.resets_in.as_ref().unwrap().text, expected);
     }
 }
 
@@ -1578,7 +1657,13 @@ fn every_summary_of_an_account_leads_with_its_main_week() {
             choice.detail
         );
         assert_eq!(choice.usage_fraction, fraction);
-        assert_eq!(choice.resets_in, Some(reset));
+        assert_eq!(
+            choice.resets_in,
+            Some(&ResetCountdown {
+                text: reset.into(),
+                tip: format!("Weekly: resets in {reset}"),
+            })
+        );
         assert_eq!(
             choice.shorter.is_some_and(|shorter| shorter.warns),
             expected_shorter_warns
