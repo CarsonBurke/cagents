@@ -53,24 +53,24 @@ impl Adapter for Omp {
     }
 
     fn queued_turn_pending(&self) -> bool {
-        self.queued_turn_reserved
+        self.queue.is_reserved()
     }
 
     fn defer_queued_turn(&mut self) {
         debug_assert!(self.queued_turn_pending());
-        self.queued_turn_reserved = false;
+        self.queue.defer();
         self.activity.set_reserved(false);
     }
 
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
-        if !self.queued_turn_pending() || self.queued.is_empty() {
+        if !self.queued_turn_pending() || self.queue.is_empty() {
             return Err("OMP has no reserved queued turn to prepare".into());
         }
-        self.queued_turn_reserved = false;
+        self.queue.defer();
         let mut step = Step::default();
         if let Err(message) = self.fence_previous_outcome() {
             self.activity.set_reserved(false);
-            self.queue_held = true;
+            self.queue.hold(QueueHold::Other);
             step.events.push(Event::Error {
                 message,
                 fatal: false,
@@ -80,23 +80,17 @@ impl Adapter for Omp {
             step.events.push(self.activity_status());
             return Ok(step);
         }
-        let queued = self.queued.pop_front().expect("checked non-empty");
+        let queued = self.queue.pop_front().expect("checked non-empty");
         self.begin_held_queued_turn(queued, &mut step);
         Ok(step)
     }
 
     fn queued_turn_written(&mut self, request: u64) {
-        self.staged_queue.remove(&request);
+        self.queue.mark_written(request);
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
-        Some(
-            self.staged_queue
-                .values()
-                .chain(&self.queued)
-                .map(|queued| queued.input.recovery())
-                .collect(),
-        )
+        Some(self.queue.recovery_queue(std::iter::empty()))
     }
 
     fn maintain_turn_outcome(&mut self, unknown: Option<chat::UnknownTurnOutcome>) {
@@ -143,7 +137,7 @@ impl Adapter for Omp {
         }
         if self.activity.is_busy()
             || self.execution.is_some()
-            || !self.queued.is_empty()
+            || !self.queue.is_empty()
             || !matches!(
                 &command,
                 Command::Prompt {
@@ -312,7 +306,7 @@ impl Adapter for Omp {
                     return Err(chat::failure::delivery::TURN_BEGAN.into());
                 }
                 if mode == PromptMode::Queue
-                    && (self.activity.is_busy() || self.queue_held || !self.queued.is_empty())
+                    && (self.activity.is_busy() || self.queue.is_held() || !self.queue.is_empty())
                 {
                     let queued = self.build_queued_prompt(message, attachments)?;
                     let typed = queued
@@ -321,7 +315,7 @@ impl Adapter for Omp {
                         .as_deref()
                         .unwrap_or(&queued.input.preview.text)
                         .to_owned();
-                    self.queued.push_back(queued);
+                    self.queue.enqueue(queued);
                     self.use_draft_offers(&typed, &mut step);
                     self.queue_changed(&mut step);
                     step.prompt_queued = true;
@@ -335,7 +329,7 @@ impl Adapter for Omp {
                     PromptMode::Send
                 };
                 if mode == PromptMode::Send
-                    && !self.queued.is_empty()
+                    && !self.queue.is_empty()
                     && slash_name(&message).is_none()
                 {
                     let new_prompt = self.build_queued_prompt(message, attachments)?;
@@ -346,9 +340,9 @@ impl Adapter for Omp {
                         .as_deref()
                         .unwrap_or(&new_prompt.input.preview.text)
                         .to_owned();
-                    self.queue_held = false;
-                    self.queued.push_back(new_prompt);
-                    let next = self.queued.pop_front().expect("checked non-empty");
+                    self.queue.clear_hold();
+                    self.queue.enqueue(new_prompt);
+                    let next = self.queue.pop_front().expect("checked non-empty");
                     self.begin_held_queued_turn(next, &mut step);
                     self.use_draft_offers(&typed, &mut step);
                     return Ok(step);
@@ -371,7 +365,7 @@ impl Adapter for Omp {
                 }
                 if mode == PromptMode::Send {
                     if slash_name(&message).is_none() {
-                        self.queue_held = false;
+                        self.queue.clear_hold();
                     }
                     let id = text(&request, "id").to_owned();
                     self.direct_prompt = Some(DirectPrompt {
@@ -427,8 +421,8 @@ impl Adapter for Omp {
                 });
                 self.overtake_unsettled();
                 self.stop_requested = self.activity.turn_started();
-                if !self.stop_requested && !self.queued.is_empty() {
-                    self.queue_held = true;
+                if !self.stop_requested && !self.queue.is_empty() {
+                    self.queue.hold(QueueHold::Other);
                 }
                 if let Some(prompt) = &mut self.direct_prompt {
                     prompt.later.clear();
@@ -473,21 +467,12 @@ impl Adapter for Omp {
                         "Oh My Pi cannot remove messages queued directly in Oh My Pi.".into(),
                     );
                 }
-                if !self.queued_here(&id) {
+                if !self.queue.owns_id(&id) {
                     return Err("That message is no longer queued with Oh My Pi.".into());
                 }
-                let removed = if let Some(position) = self
-                    .queued
-                    .iter()
-                    .position(|queued| queued.input.preview.id == id)
-                {
-                    self.queued.remove(position);
-                    true
-                } else {
-                    false
-                };
-                if self.queued.is_empty() {
-                    self.queue_held = false;
+                let removed = self.queue.remove(&id).is_some();
+                if self.queue.is_empty() {
+                    self.queue.clear_hold();
                 }
                 step.events
                     .push(Event::QueueRemoval(chat::QueueRemoval { id, removed }));
@@ -499,20 +484,18 @@ impl Adapter for Omp {
                         "Oh My Pi cannot start messages queued directly in Oh My Pi early.".into(),
                     );
                 }
-                let position = self
-                    .queued
-                    .iter()
-                    .position(|queued| queued.input.preview.id == id)
-                    .ok_or("That message is no longer queued with Oh My Pi.")?;
+                if !self.queue.contains_id(&id) {
+                    return Err("That message is no longer queued with Oh My Pi.".into());
+                }
                 if !self.activity.is_busy() {
                     self.fence_previous_outcome()?;
-                    let queued = self.queued.remove(position).expect("checked position");
-                    self.queue_held = false;
+                    let queued = self.queue.remove(&id).expect("checked present");
+                    self.queue.clear_hold();
                     self.begin_held_queued_turn(queued, &mut step);
                 } else {
-                    let queued = self.queued.remove(position).expect("checked position");
-                    self.queue_held = false;
-                    self.queued.push_front(queued);
+                    let queued = self.queue.remove(&id).expect("checked present");
+                    self.queue.clear_hold();
+                    self.queue.push_front(queued);
                     self.queue_changed(&mut step);
                 }
             }
@@ -523,13 +506,13 @@ impl Adapter for Omp {
                             .into(),
                     );
                 }
-                if !self.queued.is_empty() {
+                if !self.queue.is_empty() {
                     self.fence_previous_outcome()?;
-                    self.queue_held = false;
-                    let queued = self.queued.pop_front().expect("checked non-empty");
+                    self.queue.clear_hold();
+                    let queued = self.queue.pop_front().expect("checked non-empty");
                     self.begin_held_queued_turn(queued, &mut step);
                 } else {
-                    self.queue_held = false;
+                    self.queue.clear_hold();
                 }
             }
             Command::ListBranches => step.writes.push(self.request("get_branch_messages")),
@@ -879,8 +862,8 @@ impl Adapter for Omp {
                     "negotiate_protocol" => step = self.refresh(),
                     "abort" if direct_abort => {
                         self.stop_direct_prompt(reader_abort, &mut step);
-                        if !self.queued.is_empty() {
-                            self.queue_held = true;
+                        if !self.queue.is_empty() {
+                            self.queue.hold(QueueHold::Other);
                         }
                         step.events.push(self.activity_status());
                     }
@@ -1029,8 +1012,8 @@ impl Adapter for Omp {
                                     *yielded = None;
                                 }
                                 let retired = self.retire_parent_turn();
-                                if !self.queued.is_empty() {
-                                    self.queue_held = true;
+                                if !self.queue.is_empty() {
+                                    self.queue.hold(QueueHold::Other);
                                 }
                                 if retired {
                                     TurnBoundary::Settled.publish(&mut step.events);
@@ -1190,8 +1173,8 @@ impl Adapter for Omp {
                         }
                         if legacy_settled
                             && !self.activity.is_busy()
-                            && !self.queue_held
-                            && !self.queued.is_empty()
+                            && !self.queue.is_held()
+                            && !self.queue.is_empty()
                         {
                             self.reserve_queued_turn();
                             if self.ready {
@@ -1368,10 +1351,10 @@ impl Adapter for Omp {
                         let id = text(&frame, "id");
                         let direct_stopped = self.direct_prompt_stopped(id);
                         let resolved = self.observe_direct_prompt(DirectEvidence::Resolved(id));
-                        if resolved && !self.queued.is_empty() {
+                        if resolved && !self.queue.is_empty() {
                             if direct_stopped {
-                                self.queue_held = true;
-                            } else if !self.activity.is_busy() && !self.queue_held {
+                                self.queue.hold(QueueHold::Other);
+                            } else if !self.activity.is_busy() && !self.queue.is_held() {
                                 self.reserve_queued_turn();
                             }
                         }
@@ -1631,8 +1614,8 @@ impl Adapter for Omp {
             "auto_compaction_end" => {
                 self.activity.set_compacting(false);
                 if !self.activity.is_busy()
-                    && !self.queue_held
-                    && !self.queued.is_empty()
+                    && !self.queue.is_held()
+                    && !self.queue.is_empty()
                     && !self.has_pending_legacy_execution()
                 {
                     self.reserve_queued_turn();
@@ -1729,14 +1712,17 @@ impl Adapter for Omp {
                         self.acknowledge_interactive_prompt(request, &mut step);
                         self.take_interactive_prompt(request);
                         if self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
-                            if !self.queued.is_empty() {
-                                if direct_stopped
-                                    || frame["status"] == "aborted"
-                                    || (frame["status"] == "error"
-                                        && blocks_omp_queue(text(&frame["error"], "message")))
-                                {
-                                    self.queue_held = true;
-                                } else if !self.activity.is_busy() && !self.queue_held {
+                            if !self.queue.is_empty() {
+                                let hold = if direct_stopped || frame["status"] == "aborted" {
+                                    Some(QueueHold::Other)
+                                } else if frame["status"] == "error" {
+                                    omp_queue_hold(text(&frame["error"], "message"))
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = hold {
+                                    self.queue.hold(reason);
+                                } else if !self.activity.is_busy() && !self.queue.is_held() {
                                     self.reserve_queued_turn();
                                 }
                             }

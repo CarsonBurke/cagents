@@ -987,8 +987,8 @@ impl Claude {
         step: &mut Step,
     ) {
         use crate::chat::runtime::Rejection;
-        self.settle_awaiting_courier(step);
         if released {
+            self.settle_awaiting_courier(step);
             // Claude Code 2.1.325 says what it drops before its answer to a
             // Stop, so this is a later version's: the message stays
             // delivered, at most once.
@@ -999,25 +999,22 @@ impl Claude {
             return;
         }
         let reset = admitted && state == "cleared";
-        if !reset && self.turn_start.is_confirmed() {
-            // Steering the same turn again would only be dropped again, taken
-            // in or not.
-            self.courier_refused_turn = Some(self.attention_generation);
-        }
-        self.courier_steer = Some(Err(if reset {
+        let refused_turn =
+            (!reset && self.turn_start.is_confirmed()).then_some(self.attention_generation);
+        let rejection = if reset {
             Rejection::Unacknowledged(
                 "Claude Code reset the conversation holding the message".into(),
             )
         } else {
             Rejection::Refused(format!("Claude Code {state} the message"))
-        }));
+        };
+        self.courier.reject(rejection, refused_turn);
+        self.settle_awaiting_courier(step);
     }
     /// Whether Claude Code holds a message the courier steered in, which
     /// starts the next turn if the one it was meant for has ended.
     pub(super) fn courier_held(&self) -> bool {
-        self.submissions
-            .values()
-            .any(|submission| submission.courier && !submission.released)
+        self.courier.is_in_flight()
     }
     /// Frees a conversation whose ended turn waited only on courier
     /// messages, once none is left. A turn Claude Code started since frees
@@ -1106,9 +1103,12 @@ impl Claude {
                 step.events.extend(items.into_iter().map(Event::Item));
             }
             submission.deferred_bytes = 0;
-            self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Unacknowledged(
-                "Claude Code took the message into the turn that was stopped".into(),
-            )));
+            self.courier.reject(
+                crate::chat::runtime::Rejection::Unacknowledged(
+                    "Claude Code took the message into the turn that was stopped".into(),
+                ),
+                None,
+            );
         }
     }
     pub(super) fn accept_user_prompt(&mut self, id: &str, step: &mut Step) {
