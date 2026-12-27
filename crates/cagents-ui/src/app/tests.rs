@@ -17754,6 +17754,7 @@ fn aborting_says_which_operation_ended() {
             subject: None,
             progress: None,
             message: None,
+            extra_changed_files: 0,
         });
         let id = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
         app.sidebar_model.source_control.as_mut().unwrap().operation = None;
@@ -20159,6 +20160,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         source_control_mutations: HashMap::new(),
         lost_discards: HashMap::new(),
         kept_discards_asked: HashSet::new(),
+        abort_restores: HashMap::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),

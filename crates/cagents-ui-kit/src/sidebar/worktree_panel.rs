@@ -2619,6 +2619,7 @@ fn operation_banner<'a>(
             SidebarAction::RequestAbortOperation {
                 key: key.clone(),
                 kind: operation.kind,
+                extra_changed_files: operation.extra_changed_files,
             },
             gate,
         ));
@@ -5573,15 +5574,37 @@ pub fn git_confirmation_dialog<'a>(
                 "Mark resolved",
             )
         }
-        GitConfirmation::AbortOperation { kind, .. } => {
+        GitConfirmation::AbortOperation {
+            kind,
+            extra_changed_files,
+            ..
+        } => {
             let noun = kind.noun();
+            let files = match *extra_changed_files {
+                0 => None,
+                1 => Some("1 file".to_owned()),
+                count => Some(format!("{count} files")),
+            };
+            let (body, note) = match files {
+                None => (
+                    format!(
+                        "The {noun} ends unfinished. Conflicts you resolved and changes \
+                         you staged for it can be lost."
+                    ),
+                    "There is no undo for this.",
+                ),
+                Some(files) => (
+                    format!(
+                        "The {noun} ends unfinished. Aborting can discard the conflicts you \
+                         resolved and the other changes you made, in {files}."
+                    ),
+                    "They are saved first, so you can restore them afterwards.",
+                ),
+            };
             (
                 format!("Abort the {noun} in {worktree}?"),
-                format!(
-                    "The {noun} ends unfinished. Conflicts you resolved and changes \
-                     you staged for it can be lost."
-                ),
-                "There is no undo for this.",
+                body,
+                note,
                 "Abort",
             )
         }

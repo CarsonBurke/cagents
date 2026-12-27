@@ -608,6 +608,7 @@ fn open(question: Question) -> Opened {
             confirm_git_command(|key| SidebarAction::RequestAbortOperation {
                 key,
                 kind: crate::repository::OperationKind::Merge,
+                extra_changed_files: 0,
             })
         }
         Question::DeleteStash => confirm_git_command(|key| SidebarAction::RequestDropStash {

@@ -23,7 +23,7 @@ use crate::{
     repository::CancellationToken,
     work::{Item, Keep, Removal, RemovalPlan, Removed, SavedSnapshot, Scope},
     worktree_cleanup::{Survey, WRITTEN_MEANWHILE},
-    worktree_content::{self, Inspection, SNAPSHOT_REFS, Verdict},
+    worktree_content::{self, Inspection, SNAPSHOT_ABORT_TRAILER, SNAPSHOT_REFS, Verdict},
 };
 
 const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -253,7 +253,8 @@ impl Handle {
         Ok(removed)
     }
 
-    /// Every snapshot in the projects `scope` covers, newest first.
+    /// Every snapshot of a removed worktree in the projects `scope` covers,
+    /// newest first.
     pub(super) fn snapshots(
         &self,
         host: &SharedHost,
@@ -266,7 +267,7 @@ impl Handle {
             let command = branch::git_read_command(&repository)
                 .args([
                     "for-each-ref",
-                    "--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)",
+                    &format!("--format=%(refname)%00%(objectname)%00%(creatordate:unix)%00%(subject)%00%(trailers:key={SNAPSHOT_ABORT_TRAILER},valueonly,separator=%x2C)%00%(trailers:key=Cagents-Worktree,valueonly,separator=%x00)"),
                     SNAPSHOT_REFS,
                 ])
                 .output_limits(4 * 1024 * 1024, 64 * 1024);
@@ -537,6 +538,9 @@ fn parse_snapshots(output: &[u8], repository: &Path, name: &str) -> Vec<SavedSna
                 .ok()
                 .map(|seconds| seconds * 1000);
             let subject = fields.next()?.to_owned();
+            if !fields.next()?.is_empty() {
+                return None;
+            }
             let worktree = fields
                 .next()
                 .filter(|path| path.starts_with('/'))

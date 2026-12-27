@@ -596,6 +596,8 @@ pub struct Cagents {
     lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
     /// The worktrees asked what discards from before this window kept.
     kept_discards_asked: HashSet<ActiveWorktreeKey>,
+    /// Pre-abort snapshots offered for restoration from their post-abort notice.
+    abort_restores: HashMap<uuid::Uuid, source_control_binding::AbortRestoreOffer>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -1836,6 +1838,7 @@ impl Application for Cagents {
             source_control_mutations: HashMap::new(),
             lost_discards: HashMap::new(),
             kept_discards_asked: HashSet::new(),
+            abort_restores: HashMap::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),
