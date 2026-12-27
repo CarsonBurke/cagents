@@ -313,17 +313,14 @@ pub fn field_edge_hovered(theme: &Theme) -> Color {
     }
 }
 
-/// [`field_edge`] while the field holds keyboard focus: a slightly stronger
-/// neutral edge rather than an accent outline; the caret already says where
-/// the user is writing.
+/// [`field_edge`] while the field holds keyboard focus. The caret already
+/// says where the user is writing, so focus draws no stronger outline;
+/// only a high-contrast theme, which marks every focus, rings the field.
 pub fn field_edge_focused(theme: &Theme) -> Color {
-    let on: Color = theme.current_container().on.into();
     if theme.cosmic().is_high_contrast {
-        return on;
-    }
-    match control_edge(theme) {
-        Some(edge) => mix(edge, on, 0.42),
-        None => mix(base(theme), on, 0.30),
+        theme.current_container().on.into()
+    } else {
+        field_edge(theme)
     }
 }
 

@@ -4307,55 +4307,54 @@ impl Runtime {
         };
         let composer_editor_id = card_control_id(target.card, "chat-composer");
         content.push(crate::interaction::composer_popover(
-            composer_surface::composer_surface(
-                widget::container(
-                    widget::column::with_children(vec![
-                        subagent_bar,
-                        widget::column::with_children(
-                            self.queue_view(transitioning, enter_sends, content_width)
-                                .map(|queue| self.with_keys_resting(queue))
-                                .into_iter()
-                                .chain(self.restored_waiting_notice())
-                                .chain(self.dictation_view())
-                                .chain(self.side_question_view())
-                                .chain(
-                                    submission_waits
-                                        .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
-                                )
-                                .chain(self.composer_note_view(
-                                    provider_note.map(|text| ProviderNote {
-                                        text,
-                                        action: missing_cli_action,
-                                    }),
-                                    can_copy_draft,
-                                ))
-                                // Above the draft, so the row with Stop keeps
-                                // its place for the second press.
-                                .chain(self.stop_confirmation())
-                                .chain(self.message_beside_plan_view(read_only))
-                                .chain(pictures)
-                                .chain(attachment_tray),
-                        )
+            widget::container(
+                widget::column::with_children(vec![
+                    subagent_bar,
+                    widget::column::with_children(
+                        self.queue_view(transitioning, enter_sends, content_width)
+                            .map(|queue| self.with_keys_resting(queue))
+                            .into_iter()
+                            .chain(self.restored_waiting_notice())
+                            .chain(self.dictation_view())
+                            .chain(self.side_question_view())
+                            .chain(
+                                submission_waits
+                                    .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
+                            )
+                            .chain(self.composer_note_view(
+                                provider_note.map(|text| ProviderNote {
+                                    text,
+                                    action: missing_cli_action,
+                                }),
+                                can_copy_draft,
+                            ))
+                            // Above the draft, so the row with Stop keeps
+                            // its place for the second press.
+                            .chain(self.stop_confirmation())
+                            .chain(self.message_beside_plan_view(read_only))
+                            .chain(pictures)
+                            .chain(attachment_tray),
+                    )
+                    .spacing(step::GAP_XS)
+                    .into(),
+                    widget::row::with_children(row)
                         .spacing(step::GAP_XS)
+                        .align_y(Alignment::End)
+                        .padding([0.0, COMPOSER_TOOLBAR_PADDING])
                         .into(),
-                        widget::row::with_children(row)
-                            .spacing(step::GAP_XS)
-                            .align_y(Alignment::End)
-                            .padding([0.0, COMPOSER_TOOLBAR_PADDING])
-                            .into(),
-                        suggestion_hint,
-                    ])
-                    .width(Length::Fill),
-                )
-                .id(card_control_id(target.card, "chat-composer-surface"))
-                .class(design::surface(
-                    Some(composer_fill),
-                    [design::RADIUS_M; 4],
-                    false,
-                ))
+                    suggestion_hint,
+                ])
                 .width(Length::Fill),
-                composer_editor_id.clone(),
-            ),
+            )
+            .id(card_control_id(target.card, "chat-composer-surface"))
+            // One quiet hairline whether or not the draft has focus: the
+            // caret says where typing goes.
+            .class(design::surface(
+                Some(composer_fill),
+                [design::RADIUS_M; 4],
+                true,
+            ))
+            .width(Length::Fill),
             menu,
             composer_editor_id,
             action(Action::ComposerActions(target, false)),

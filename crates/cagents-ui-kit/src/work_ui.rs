@@ -3142,11 +3142,7 @@ pub(crate) fn card_style(selected: bool) -> cosmic::theme::Button {
                 background: Some(iced::Background::Color(fill)),
                 border_radius: design::RADIUS_S.into(),
                 border_width: design::BORDER_WIDTH,
-                border_color: if selected {
-                    design::field_edge_focused(theme)
-                } else {
-                    design::hairline(theme)
-                },
+                border_color: design::hairline(theme),
                 text_color: Some(theme.current_container().on.into()),
                 ..design::button_style()
             },
