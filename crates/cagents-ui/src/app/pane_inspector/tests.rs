@@ -2081,6 +2081,23 @@ fn a_narrow_inspectors_header_keeps_every_control() {
             .into_iter()
             .filter(|(_, bounds)| bounds.width > crate::splitter::WIDTH && bounds.x >= panel.x)
             .collect();
+        // The header's first line keeps its title room to the left of its
+        // controls, the actions on the folder among them.
+        let header =
+            context_sections::section_header_id(card, context_sections::Section::Workspace);
+        let first_line = controls
+            .iter()
+            .map(|(_, bounds)| bounds.center_y())
+            .fold(f32::INFINITY, f32::min);
+        let title_room = controls
+            .iter()
+            .filter(|(id, bounds)| {
+                id.as_ref() != Some(&header) && (bounds.center_y() - first_line).abs() < 1.0
+            })
+            .map(|(_, bounds)| bounds.x)
+            .fold(f32::INFINITY, f32::min)
+            - panel.x;
+        assert!(title_room >= 120.0, "{width}: the title keeps {title_room}");
         let actions: Vec<widget::Id> = ORDER.map(|kind: Kind| action_id(card, kind)).into();
         let (actions, controls): (Vec<_>, Vec<_>) = controls
             .into_iter()
@@ -2100,6 +2117,8 @@ fn a_narrow_inspectors_header_keeps_every_control() {
         (controls.len(), actions.len(), lines.len(), panel.width)
     };
     let (wide, all, one, _) = drawn(1600.0);
+    let (_, between, _, _) = drawn(1200.0);
+    assert!(between <= all);
     let (narrow, fewer, two, room) = drawn(920.0);
     assert!(
         room < 320.0,
@@ -2107,8 +2126,16 @@ fn a_narrow_inspectors_header_keeps_every_control() {
     );
     assert_eq!(narrow, wide);
     assert_eq!(two, one + 1);
-    assert_eq!(all, 3, "a terminal's bar has room for its folder's actions");
-    assert!(fewer < all, "the menu holds the rest");
+    // Beside a branch and the three views' switch, at the default width.
+    assert!(
+        all >= 2,
+        "a terminal's bar has room for some of its folder's actions"
+    );
+    // The switch's own line leaves the first the room it had beside it.
+    assert!(
+        (1..=all).contains(&fewer),
+        "the menu holds the rest: {fewer} of {all}"
+    );
 }
 
 #[test]

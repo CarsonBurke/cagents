@@ -2678,16 +2678,9 @@ impl Cagents {
                 }
                 // The editor beside the chat lists every change the turn
                 // card has no room for.
-                let scope = self.work_summary(target.card).scope;
-                let path = self
-                    .pane_worktree_key(target.card, &scope)
-                    .map(|key| key.canonical_path)
-                    .or_else(|| {
-                        self.quick_action_directory(target.card)
-                            .map(std::path::Path::to_path_buf)
-                    });
-                return match path {
-                    Some(path) => self.open_worktree_changes(target.card, path),
+                // The same changes the bar's View changes opens.
+                return match self.changes_target(target.card) {
+                    Some((path, _)) => self.open_worktree_changes(target.card, path),
                     None => Task::none(),
                 };
             }

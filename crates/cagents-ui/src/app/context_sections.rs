@@ -439,6 +439,8 @@ struct Pane<'a> {
     /// Whether the controls take a line of their own beneath the title, as
     /// they do where the workspace section heads a card too narrow for both.
     wraps: bool,
+    /// The dense control slots `controls` take, a switch one for each view.
+    slots: usize,
     body: Option<Element<'a, Message>>,
 }
 
@@ -470,21 +472,36 @@ const HEADER_TITLE_ROOM: f32 = 76.0;
 const HEAD_SLOTS: usize = 3;
 
 /// The room the card's own header keeps for what it names, the checkout or
-/// the device, from the actions on it: enough for a branch to be read.
+/// the device, its chevron included, from the actions on it: enough for a
+/// branch to be read.
 const HEAD_TITLE_ROOM: f32 = 120.0;
+
+/// The width of a header's row of controls in an inspector `width` wide.
+fn header_row(width: f32) -> f32 {
+    width - 2.0 * (super::pane_inspector::CARD_GAP + design::list::GUTTER)
+}
 
 /// How many controls fit beside the title of a section's header in an
 /// inspector `width` wide, the disclosure chevron included.
 fn header_slots(width: f32) -> usize {
-    header_slots_beside(width, HEADER_TITLE_ROOM)
+    let slots = (header_row(width) - HEADER_TITLE_ROOM) / (design::DENSE_ROW_HEIGHT + space::XXS);
+    slots.max(1.0) as usize
 }
 
-/// How many controls fit beside a title keeping `title_room` of a header in
-/// an inspector `width` wide, the disclosure chevron included.
-fn header_slots_beside(width: f32, title_room: f32) -> usize {
-    let row = width - 2.0 * (super::pane_inspector::CARD_GAP + design::list::GUTTER);
-    let slots = (row - title_room) / (design::DENSE_ROW_HEIGHT + space::XXS);
-    slots.max(1.0) as usize
+/// How many of the actions on the pane's folder, its menu included, fit in
+/// the card's header in an inspector `width` wide beside `slots` of a
+/// section's own controls, a switch taking one for each view it offers,
+/// while the title keeps its room, its chevron and the toggle theirs. The
+/// actions are as large as the toggle; a section's controls are dense.
+fn head_room(width: f32, slots: usize) -> usize {
+    use super::pane_inspector::{CARD_GAP, CARD_PADDING};
+    let dense = design::DENSE_ROW_HEIGHT + space::XXS;
+    let action = design::PRIMARY_CONTROL_SIZE + space::XXS;
+    // The card's leading gap and the header's padding; the toggle ends the
+    // row at the padding's edge.
+    let row = width - CARD_GAP - 2.0 * CARD_PADDING;
+    let free = row - HEAD_TITLE_ROOM - space::XS - design::PRIMARY_CONTROL_SIZE;
+    ((free - slots as f32 * dense) / action).max(1.0) as usize
 }
 
 /// The card's first line: what it is about, then its controls together at the
@@ -677,6 +694,7 @@ impl Cagents {
         let before = self.workspace_view_shown();
         let before_any_files = self.any_inspector_shows_files();
         let mut save_settings = true;
+        let mut focus = Task::none();
         match action {
             Action::Grip { card, section } => {
                 return iced::widget::operation::focus(section_grip_id(card, section))
@@ -716,6 +734,15 @@ impl Cagents {
                 let folded = self.workspace_open(card);
                 self.pane_inspectors.set_workspace_folded(card, folded);
                 save_settings = false;
+                // A chat's search goes with its header, which had the
+                // keyboard; the card's header takes it.
+                if folded && !self.inspects_checkout(card) {
+                    focus = iced::widget::operation::focus(section_header_id(
+                        card,
+                        Section::Environment,
+                    ))
+                    .map(cosmic::Action::App);
+                }
             }
             Action::Show(view) => {
                 let any_git = !self.active_folder_scope()
@@ -795,7 +822,7 @@ impl Cagents {
         } else {
             Task::none()
         };
-        Task::batch([save, reload, secondary])
+        Task::batch([save, reload, secondary, focus])
     }
 
     /// The worktree `card`'s inspector can commit in: one this window lists
@@ -1254,18 +1281,10 @@ impl Cagents {
             open,
             Action::Toggle(Section::Environment),
         );
-        let mut cluster = self.inspector_bar(card, None, self.head_room(card, 0));
+        let room = head_room(self.pane_inspector_width(card), 0);
+        let mut cluster = self.inspector_bar(card, None, room);
         cluster.extend(toggle);
         head_row(disclosure, cluster)
-    }
-
-    /// How many of the actions on the pane's folder, its menu included, fit
-    /// in the card's header beside `controls` of a section's own, keeping
-    /// the title its room, the chevron's and the toggle's.
-    fn head_room(&self, card: CardId, controls: usize) -> usize {
-        header_slots_beside(self.pane_inspector_width(card), HEAD_TITLE_ROOM)
-            .saturating_sub(2 + controls)
-            .max(1)
     }
 
     /// The workspace section's header where it heads the card: the branch,
@@ -1315,13 +1334,14 @@ impl Cagents {
         );
         let details = self.context_sections.is_open(Section::Environment);
         let mut controls = pane.controls;
+        let width = self.pane_inspector_width(card);
         if !pane.wraps {
-            let room = self.head_room(card, controls.len());
+            let room = head_room(width, pane.slots);
             controls.extend(self.inspector_bar(card, Some(details), room));
             controls.extend(toggle);
             return head_row(disclosure, controls);
         }
-        let mut cluster = self.inspector_bar(card, Some(details), self.head_room(card, 0));
+        let mut cluster = self.inspector_bar(card, Some(details), head_room(width, 0));
         cluster.extend(toggle);
         // The switch at the leading edge, what acts on the view it shows at
         // the trailing one.
@@ -1593,6 +1613,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
+            slots: 0,
             body: open.then(|| self.environment_section(card, elsewhere.is_some())),
         }
     }
@@ -1685,6 +1706,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: Some(self.work_header_controls(card)),
             wraps: false,
+            slots: 0,
             body: open.then(|| self.work_list(card, false)),
         }
     }
@@ -1798,6 +1820,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
+            slots: 0,
             body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
         })
     }
@@ -1823,6 +1846,7 @@ impl Cagents {
             controls: runtime.schedule_stop_all(now).into_iter().collect(),
             revealed: None,
             wraps: false,
+            slots: 0,
             body: open.then(|| runtime.scheduled_view(now)),
         })
     }
@@ -1845,6 +1869,7 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
+            slots: 0,
             body: open.then(|| self.work_list(card, true)),
         }
     }
@@ -2069,6 +2094,12 @@ impl Cagents {
                     .into(),
             );
         }
+        let taken = controls.len()
+            + match (choice, whole_switch) {
+                (false, _) => 0,
+                (true, true) => views.len(),
+                (true, false) => 1,
+            };
         let switch = switch(whole_switch);
         if wraps {
             controls.splice(0..0, switch);
@@ -2113,6 +2144,7 @@ impl Cagents {
             controls,
             revealed: None,
             wraps,
+            slots: taken,
             body,
         }
     }
@@ -2297,6 +2329,7 @@ impl Cagents {
                     .collect(),
                 revealed: None,
                 wraps: false,
+                slots: 0,
                 body: open
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
             });
@@ -2315,6 +2348,7 @@ impl Cagents {
                 controls: vec![dismiss()],
                 revealed: None,
                 wraps: false,
+                slots: 0,
                 body: open.then(|| {
                     inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
                 }),

@@ -9,7 +9,8 @@
 //!
 //! A chat's inspector holds what its agent is doing, not the checkout's
 //! lists, so View changes opens them in the editor, where they are reviewed
-//! and committed. Every other pane's inspector lists its checkout's changes
+//! and committed, or, with none to review, the editor's source control,
+//! where the branch is pulled, pushed and published. Every other pane's inspector lists its checkout's changes
 //! and files itself, so it doesn't repeat them with an action.
 
 use std::borrow::Cow;
@@ -46,9 +47,10 @@ pub enum Action {
     /// The pane's folder in the file manager, or a device's own files in a
     /// device window.
     ShowFolder(CardId),
-    /// The changes in the pane's folder in the editor beside it, from the
-    /// first the pane's conversation made, else the first uncommitted, else
-    /// the first its branch made.
+    /// The changes in the worktree the pane's conversation works in, else
+    /// in its folder, in the editor beside it, from the first the
+    /// conversation made, else the first uncommitted, else the first its
+    /// branch made.
     ViewChanges(CardId),
     /// Copies the branch checked out in the pane's folder.
     CopyBranch(CardId),
@@ -86,7 +88,6 @@ const NO_REMOTE_EDITOR: &str =
     "No editor on this computer that opens files over SSH: VS Code, VSCodium, Cursor or Zed.";
 const NOT_LISTED: &str = "This folder isn't in Projects.";
 const NOT_GIT: &str = "This folder isn't a Git repository.";
-pub(super) const NO_CHANGES: &str = "Nothing has changed here.";
 
 /// One action on the pane's folder.
 pub(super) struct Entry {
@@ -98,6 +99,9 @@ pub(super) struct Entry {
     /// Every editor found, for the editor action, each an item of its own
     /// in the menu.
     editors: Vec<(String, String, widget::icon::Handle)>,
+    /// Whether what it asked for is still under way, as View changes waits
+    /// for a read.
+    pub(super) busy: bool,
 }
 
 impl Cagents {
@@ -122,9 +126,13 @@ impl Cagents {
         );
         let mut bar: Vec<Element<'_, Message>> = Vec::with_capacity(shown + 1);
         for entry in entries.into_iter().take(shown) {
-            let button = crate::ui_controls::icon_button(entry.icon, entry.title)
-                .id(action_id(card, entry.kind))
-                .focus_stop();
+            let button = if entry.busy {
+                crate::ui_controls::activity_button(design::activity_color, entry.title)
+            } else {
+                crate::ui_controls::icon_button(entry.icon, entry.title)
+            }
+            .id(action_id(card, entry.kind))
+            .focus_stop();
             bar.push(
                 match entry.press {
                     Ok(action) => {
@@ -271,7 +279,10 @@ impl Cagents {
             .map(super::device_refusals::elsewhere_notice);
         let directory = self.quick_action_directory(card);
         let folder = |action: Action| directory.map(|_| action).ok_or(Cow::Borrowed(NO_FOLDER));
+        // Only a chat views its changes elsewhere: every other pane's
+        // inspector lists them.
         let views_changes = !self.inspects_checkout(card);
+        let changes = views_changes.then(|| self.changes_target(card)).flatten();
         ORDER
             .into_iter()
             .filter(|kind| *kind != Kind::ViewChanges || views_changes)
@@ -291,6 +302,7 @@ impl Cagents {
                         }
                     }),
                     editors: Vec::new(),
+                    busy: false,
                 },
                 Kind::OpenInEditor => {
                     let editors: Vec<_> = self
@@ -323,6 +335,7 @@ impl Cagents {
                             None => Err(Cow::Borrowed(NO_EDITOR)),
                         },
                         editors,
+                        busy: false,
                     }
                 }
                 Kind::ShowFolder => Entry {
@@ -336,26 +349,30 @@ impl Cagents {
                     .to_owned(),
                     press: folder(Action::ShowFolder(card)),
                     editors: Vec::new(),
+                    busy: false,
                 },
                 Kind::ViewChanges => Entry {
                     kind,
                     icon: Icon::Diff.handle(),
-                    title: "View changes".to_owned(),
-                    press: folder(Action::ViewChanges(card)).and_then(|action| {
-                        let directory = directory.expect("a folder to read");
-                        let worktree = self
-                            .sidebar_model
-                            .worktree_at(directory)
-                            .ok_or(Cow::Borrowed(NOT_LISTED))?;
-                        if self.folder_scope(&worktree) {
-                            Err(Cow::Borrowed(NOT_GIT))
-                        } else if self.nothing_changed_in(card, &worktree) {
-                            Err(Cow::Borrowed(NO_CHANGES))
-                        } else {
-                            Ok(action)
-                        }
-                    }),
+                    title: match changes.as_ref().and_then(|(_, named)| named.as_deref()) {
+                        Some(name) => format!("View changes in {name}"),
+                        None => "View changes".to_owned(),
+                    },
+                    press: changes.as_ref().ok_or(Cow::Borrowed(NO_FOLDER)).and_then(
+                        |(directory, _)| {
+                            let worktree = self
+                                .sidebar_model
+                                .worktree_at(directory)
+                                .ok_or(Cow::Borrowed(NOT_LISTED))?;
+                            if self.folder_scope(&worktree) {
+                                Err(Cow::Borrowed(NOT_GIT))
+                            } else {
+                                Ok(Action::ViewChanges(card))
+                            }
+                        },
+                    ),
                     editors: Vec::new(),
+                    busy: self.pull_request_inspector.awaits_review_for(card),
                 },
             })
             .map(|mut entry| {
@@ -423,14 +440,24 @@ impl Cagents {
                     self.handle_pull_request_ui(pull_request_ui::Action::OpenFolder(directory)),
                 ])
             }
-            Action::ViewChanges(card) => match self.quick_action_target(card) {
-                // The editor that opens beside the pane takes the keyboard.
-                Some(directory) => {
-                    self.pane_inspectors.close_menu();
-                    self.open_worktree_changes(card, directory)
+            Action::ViewChanges(card) => {
+                let from_menu = self.pane_inspectors.close_menu();
+                let Some((directory, _)) = (!self.refuse_card_elsewhere(card))
+                    .then(|| self.changes_target(card))
+                    .flatten()
+                else {
+                    return self.return_to_menu(card, from_menu);
+                };
+                let open = self.open_worktree_changes(card, directory);
+                // The editor that opens beside the pane takes the keyboard;
+                // while the changes are read, or with none opened, the
+                // menu's button keeps it.
+                if self.workspace.focused() == Some(card) {
+                    Task::batch([open, self.return_to_menu(card, from_menu)])
+                } else {
+                    open
                 }
-                None => self.leave_inspector_menu(card),
-            },
+            }
             Action::CopyBranch(card) => {
                 let focus = self.leave_inspector_menu(card);
                 let Some(branch) = self.pane_place(card).branch else {
@@ -457,7 +484,14 @@ impl Cagents {
     /// Closes `card`'s menu for an item pressed in it, giving the keyboard
     /// back to the button that opened it.
     fn leave_inspector_menu(&mut self, card: CardId) -> Task<Message> {
-        if !self.pane_inspectors.close_menu() {
+        let from_menu = self.pane_inspectors.close_menu();
+        self.return_to_menu(card, from_menu)
+    }
+
+    /// Gives the keyboard back to `card`'s menu button when an item of its
+    /// menu, now closed, was pressed.
+    fn return_to_menu(&self, card: CardId, from_menu: bool) -> Task<Message> {
+        if !from_menu {
             return Task::none();
         }
         crate::ui_controls::return_focus(menu_id(card)).map(cosmic::Action::App)
@@ -794,6 +828,7 @@ mod tests {
             editors: (0..editors)
                 .map(|index| (index.to_string(), index.to_string(), Icon::Edit.handle()))
                 .collect(),
+            busy: false,
         };
         let four = || {
             ORDER
