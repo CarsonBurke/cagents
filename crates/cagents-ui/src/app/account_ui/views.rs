@@ -223,10 +223,17 @@ impl Cagents {
                     .into(),
             );
         }
-        if let Some(snapshot) = &account.usage().snapshot
-            && (account.usage().failure.is_some() || is_stale(snapshot, now))
-        {
-            let ago = crate::ui_controls::recorded_ms(snapshot.observed_at).map_or_else(
+        let figures_from = account.usage().snapshot.as_ref().and_then(|snapshot| {
+            old_since(snapshot, now).or_else(|| {
+                account
+                    .usage()
+                    .failure
+                    .is_some()
+                    .then_some(snapshot.observed_at)
+            })
+        });
+        if let Some(observed_at) = figures_from {
+            let ago = crate::ui_controls::recorded_ms(observed_at).map_or_else(
                 || "at an unknown time".to_owned(),
                 |at| {
                     crate::ui_controls::Calendar::at_unix_ms(now)

@@ -736,6 +736,31 @@ fn snapshot(windows: Vec<UsageWindow>, observed_at: Millis) -> UsageSnapshot {
     snapshot
 }
 
+/// A report that renews one limit leaves the other as old as it was, so the
+/// account's figures are dated by the older one.
+#[test]
+fn old_figures_are_dated_by_the_oldest_limit() {
+    let mut weekly = window(0.7, None);
+    weekly.key = "weekly".into();
+    weekly.kind = WindowKind::Weekly;
+    let mut usage = snapshot(vec![window(0.3, None), weekly], NOW);
+    assert_eq!(old_since(&usage, NOW), None);
+
+    let old = NOW - schedule::DISPLAY_STALE_AFTER - 1;
+    usage
+        .codex_partial_observations
+        .windows
+        .insert("weekly".into(), old);
+    assert_eq!(old_since(&usage, NOW), Some(old));
+
+    let usage = snapshot(vec![], old);
+    assert_eq!(
+        old_since(&usage, NOW),
+        Some(old),
+        "it has no limits to date"
+    );
+}
+
 #[test]
 fn usage_preview_rows_are_ticked_only_where_chosen_and_keep_identity() {
     let mut weekly = window(0.7, None);

@@ -1256,8 +1256,8 @@ pub(super) fn account_cell<'a>(
     // say how old they are. A failed check says so beneath the row instead.
     if account.usage().failure.is_none()
         && let Some(observed) = figures(account)
-            .filter(|snapshot| is_stale(snapshot, now))
-            .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
+            .and_then(|snapshot| old_since(snapshot, now))
+            .and_then(crate::ui_controls::recorded_ms)
     {
         let ago = crate::ui_controls::Calendar::at_unix_ms(now)
             .recent(observed)
