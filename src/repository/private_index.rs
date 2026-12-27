@@ -547,7 +547,6 @@ mod tests {
             process::CancellationToken,
             repository::{HistoryRequest, HistoryRevision, RepositoryService},
         };
-        use std::os::unix::fs::PermissionsExt;
 
         let repository = repository();
         let root = repository.path();
@@ -560,8 +559,7 @@ mod tests {
                  printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nx\\n-----END PGP SIGNATURE-----\\n'\n",
                 ran.display()
             );
-            fs::write(path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_fixture::write_script(path, &script).unwrap();
         };
         let tool = outside.path().join("tool");
         program(&tool);

@@ -17,6 +17,7 @@ use super::*;
 use crate::{
     filesystem_recovery_context::FilesystemRecoveryContext,
     recovery_authority::{RecoveryAuthority, RecoverySlot},
+    user_runtime::OwnedLock,
 };
 
 pub(crate) mod interrupted;
@@ -595,7 +596,7 @@ struct Holding {
     // receipt's bounded directory handles, below MAX_RECOVERY_DESCRIPTORS (16).
     files: Vec<File>,
     /// Its lock says that this save is still going on.
-    record: io::Result<File>,
+    record: io::Result<OwnedLock>,
     /// Whether what is left is for `interrupted::finish` to clear away once
     /// this save lets go of it, rather than for the person to resolve.
     left_for_later: bool,
@@ -979,8 +980,15 @@ fn publish_in_holding(
         let prepared = temporary_baseline.insert(prepared);
         // Without it nobody could tell later what is in the private directory.
         let record = holding.record.as_mut().map_err(io_error)?;
-        interrupted::write(record, parent, name, baseline, prepared, &temporary_name)
-            .map_err(io_error)?;
+        interrupted::write(
+            record.file_mut(),
+            parent,
+            name,
+            baseline,
+            prepared,
+            &temporary_name,
+        )
+        .map_err(io_error)?;
         holding.confirm_entries();
         before_publish().map_err(io_error)?;
         // This coherency check is supplementary: the atomic acquisition below,
