@@ -741,25 +741,31 @@ impl Registry {
         let Some(HostedSession::Chat(bound)) = &agent.session else {
             return Ok(false);
         };
-        if !matches!(agent.origin, Origin::Automation { .. })
-            || !source
-                .proof
-                .as_ref()
-                .is_some_and(crate::model::HostSessionProof::is_complete)
+        let Origin::Automation { id: automation_id } = agent.origin else {
+            return Ok(false);
+        };
+        if !source
+            .proof
+            .as_ref()
+            .is_some_and(crate::model::HostSessionProof::is_complete)
             || (source.launch.provider.keeps_history_by_session_id()
                 && source.launch.session_id.is_none())
             || !super::execution::process_ended(&tx, agent.id)?
         {
             return Ok(false);
         }
-        let matches = super::views::exact_agent_pane(&tx, &agent)?.is_some_and(|pane| {
-            let CardKind::Chat(current) = pane.kind else {
-                return false;
-            };
-            [bound, &current]
-                .into_iter()
-                .any(|saved| saved == source || source.is_saved_history_projection_of(saved))
-        });
+        let matches = if is_project_agnostic(&tx, automation_id)? {
+            bound == source || source.is_saved_history_projection_of(bound)
+        } else {
+            super::views::exact_agent_pane(&tx, &agent)?.is_some_and(|pane| {
+                let CardKind::Chat(current) = pane.kind else {
+                    return false;
+                };
+                [bound, &current]
+                    .into_iter()
+                    .any(|saved| saved == source || source.is_saved_history_projection_of(saved))
+            })
+        };
         tx.commit().map_err(|e| e.to_string())?;
         Ok(matches)
     }
@@ -2438,6 +2444,10 @@ impl Registry {
         })
     }
 
+    pub(crate) fn automation_is_project_agnostic(&self, id: Uuid) -> Result<bool, String> {
+        is_project_agnostic(&self.db, id)
+    }
+
     pub(crate) fn automation_for_start(
         &self,
         id: Uuid,
@@ -2679,8 +2689,11 @@ impl Registry {
         // A presentation edit never refreshes filesystem authority.
         let material = !definition.same_execution_as(&automation.definition)
             || (definition.saved_as(&automation.definition) && target_changed);
-        let new_agent =
-            !definition.same_launch_as(&automation.definition) || (material && target_changed);
+        let scope_changed =
+            definition.is_project_agnostic() != automation.definition.is_project_agnostic();
+        let new_agent = !definition.same_launch_as(&automation.definition)
+            || (material && target_changed)
+            || scope_changed;
         let new_target = definition.agent.target != automation.definition.agent.target;
         if material && (automation.active_firing.is_some() || automation.blocked.is_some()) {
             return Err(match active_firing_waits(&tx, &automation)? {
@@ -2722,12 +2735,16 @@ impl Registry {
             automation.enabled = false;
             automation.next = None;
             if new_agent {
-                // A changed provider/account/target must not resume a
+                // A changed provider/account/target/scope must not resume a
                 // conversation accepted under a different session contract.
                 automation.reuse_agent = None;
             }
-            if new_target {
-                automation.channel = automation.definition.agent.target.channel();
+            if new_target || scope_changed || automation.definition.is_project_agnostic() {
+                automation.channel = if automation.definition.is_project_agnostic() {
+                    None
+                } else {
+                    automation.definition.agent.target.channel()
+                };
             }
         }
         if upgrade_identity {
@@ -3421,8 +3438,8 @@ pub(super) fn require_project(tx: &Transaction<'_>, definition: &Definition) -> 
     Ok(())
 }
 
-pub(super) fn is_project_agnostic(tx: &Transaction<'_>, id: Uuid) -> Result<bool, String> {
-    let record: Option<String> = tx
+pub(super) fn is_project_agnostic(db: &Connection, id: Uuid) -> Result<bool, String> {
+    let record: Option<String> = db
         .query_row(
             "SELECT record FROM automations WHERE id=?1",
             [id.to_string()],
@@ -3599,13 +3616,15 @@ impl Registry {
             confirmed_manual,
             input,
             None,
+            false,
             route,
             now_ms,
         )
     }
 
-    /// Claims a firing with optional trigger `input` payload and human-readable
-    /// `trigger_source` label.
+    /// Claims a firing with optional trigger `input` payload, human-readable
+    /// `trigger_source` label, and optional `require_enabled` enforcement
+    /// (for external / shell-command triggers).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim_automation_triggered(
         &mut self,
@@ -3617,6 +3636,7 @@ impl Registry {
         confirmed_manual: bool,
         input: Option<&str>,
         trigger_source: Option<&str>,
+        require_enabled: bool,
         route: &AccountRoute,
         now_ms: u64,
     ) -> Result<Claimed, String> {
@@ -3687,6 +3707,9 @@ impl Registry {
             }
             Trigger::Manual { .. } if !confirmed_manual => {
                 return Err("Confirm unattended execution before running this automation".into());
+            }
+            Trigger::Manual { .. } if require_enabled && !automation.enabled => {
+                return Err("This bot is paused; resume it before triggering".into());
             }
             Trigger::Manual { .. } => {}
             Trigger::PermissionPrompts { .. } => {
@@ -4528,6 +4551,7 @@ fn accept_firing(
         .optional()
         .map_err(|error| error.to_string())?
         .flatten();
+    let has_input = input.is_some();
     let prompt = match input {
         // The prompt is all the person's own, naming what it wants of the item.
         _ if work.is_some() => work
@@ -4545,10 +4569,10 @@ fn accept_firing(
     // One that no later try could change, a prompt too long with what its
     // event said for one, isn't tried again.
     if let Err(why) = request.validate() {
-        // Nor does what one item of the steward queue adds keep the next from
-        // its run.
-        let pause =
-            (!definition.when.answers_prompts() && work.is_none()).then_some(StartProblem::Request);
+        // Nor does a transient trigger payload or one item of the steward
+        // queue keep the next run from starting.
+        let pause = (!definition.when.answers_prompts() && work.is_none() && !has_input)
+            .then_some(StartProblem::Request);
         refuse_start(tx, automation, firing, why, pause, now_ms)?;
         return Ok(None);
     }

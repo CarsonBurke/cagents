@@ -18,7 +18,12 @@ fn as_known_to(
     supports_bots: bool,
     mut response: Response,
 ) -> Result<Response, ProtocolError> {
-    let unknown = |when: &When| !known_to(protocol, supports_bots, when);
+    let unknown_definition = |definition: &crate::automations::Definition| {
+        definition
+            .all_triggers()
+            .any(|when| !known_to(protocol, supports_bots, when))
+            || (!supports_bots && !definition.bot.extra_triggers.is_empty())
+    };
     let alone = match &mut response {
         Response::Listed(automations) => {
             for automation in automations {
@@ -28,11 +33,11 @@ fn as_known_to(
             }
             false
         }
-        Response::Automation(automation) => unknown(&automation.definition.when),
+        Response::Automation(automation) => unknown_definition(&automation.definition),
         Response::Proposal(proposal) => {
-            unknown(&proposal.definition.when) || unknown(&proposal.requested.when)
+            unknown_definition(&proposal.definition) || unknown_definition(&proposal.requested)
         }
-        Response::Detail(detail) => unknown(&detail.definition.when),
+        Response::Detail(detail) => unknown_definition(&detail.definition),
         _ => false,
     };
     if alone {
@@ -112,7 +117,13 @@ pub(super) fn with_visibility(
     if let Some(definition) = operation.definition_mut() {
         definition.visibility = visibility;
     }
-    refuse_unknown_automation(host, &operation, |when| when.schedule().is_some())?;
+    refuse_unknown_automation(host, &operation, |definition| {
+        definition
+            .all_triggers()
+            .all(|when| when.schedule().is_some())
+            && definition.bot.extra_triggers.is_empty()
+            && !definition.is_project_agnostic()
+    })?;
     crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     if carries_event_definition(&response) {
@@ -145,11 +156,20 @@ pub(super) fn json(
         )
     })?;
     let supports_bots = negotiated.contains(Capability::BotAutomations);
-    refuse_unknown_automation(host, &operation, |when| {
-        known_to(frame.version, supports_bots, when)
+    let is_mutation = matches!(
+        operation,
+        crate::automations::Request::Edit { .. } | crate::automations::Request::SetEnabled { .. }
+    );
+    refuse_unknown_automation(host, &operation, |definition| {
+        definition
+            .all_triggers()
+            .all(|when| known_to(frame.version, supports_bots, when))
+            && (supports_bots
+                || (definition.bot.extra_triggers.is_empty()
+                    && (!is_mutation || !definition.is_project_agnostic())))
     })?;
     if !supports_bots {
-        crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
+        crate::host::automations::service::keep_bot_options_for_older_peers(host, &mut operation);
     }
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
     let response = as_known_to(frame.version, supports_bots, response)?;
@@ -308,6 +328,198 @@ mod tests {
         assert_eq!(
             events(STEWARD_QUEUE, true),
             [Some(queue), Some(merged), Some(external), Some(shell)]
+        );
+    }
+
+    #[test]
+    fn pre_bot_automations_peer_refuses_extra_triggers_and_can_clear_reuse_and_command() {
+        use crate::{
+            agent::Provider,
+            agent_execution::{Spec, Surface, Target},
+            automations::{
+                BotOptions, CommandChoice, Definition, DirectoryIdentity, Request, Schedule,
+                SchedulePattern, SessionMode,
+            },
+            host::state::{HostLock, HostState},
+            model::{BootId, HostIncarnation, HostSessionId, HostSessionProof, ProjectKind},
+            workspace_model::ModelEdit,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let mut registry =
+            crate::host::model::Registry::at(&root.path().join("model.sqlite3")).unwrap();
+        registry
+            .apply(&ModelEdit::OpenProject {
+                repository: project.clone(),
+                name: "Fixture".into(),
+                kind: ProjectKind::Folder,
+            })
+            .unwrap();
+        let command = registry
+            .create_command(
+                uuid::Uuid::new_v4(),
+                crate::commands::Definition {
+                    name: "Check".into(),
+                    description: String::new(),
+                    accepts: crate::commands::Accepts::Nothing,
+                    input_label: None,
+                    prompt: "Run check".into(),
+                    variants: vec![crate::commands::Variant {
+                        provider: Provider::Claude,
+                        model: None,
+                        reasoning_effort: None,
+                        permission_mode: Some("plan".into()),
+                    }],
+                    accounts: Default::default(),
+                    session: Default::default(),
+                },
+            )
+            .unwrap();
+        let base_def = Definition {
+            name: "Scheduled Bot".into(),
+            prompt: "Run check".into(),
+            agent: Spec {
+                provider: Provider::Claude,
+                account: None,
+                target: Target {
+                    repository: project.clone(),
+                    directory: project.clone(),
+                    placement: None,
+                },
+                surface: Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            },
+            when: When::Schedule(Schedule {
+                pattern: SchedulePattern::Daily { hour: 9, minute: 0 },
+                timezone: "UTC".into(),
+            }),
+            builtin: None,
+            bot: BotOptions::default(),
+            visibility: Some(Visibility::Headless),
+            session_mode: SessionMode::Reuse,
+            reuse_minutes: Some(30),
+            account_chosen: false,
+            command: Some(CommandChoice {
+                id: command.id,
+                name: command.definition.name.clone(),
+                revision: Some(command.revision),
+                input: None,
+                question: None,
+            }),
+            precheck: None,
+        };
+        let identity = DirectoryIdentity {
+            device: 1,
+            inode: 1,
+        };
+
+        // 1. Bot with extra_triggers (ShellCommand / External) must be refused
+        // for a pre-BotAutomations AutomationJson peer in as_known_to and
+        // refuse_unknown_automation.
+        for extra in [
+            When::ShellCommand {
+                command: "echo hi".into(),
+                interval_seconds: 60,
+                timeout_seconds: 15,
+            },
+            When::External {
+                label: Some("hook".into()),
+            },
+        ] {
+            let mut def = base_def.clone();
+            def.bot.extra_triggers = vec![extra];
+            let saved = registry
+                .create_automation(def, 100, identity.clone())
+                .unwrap();
+            assert!(
+                as_known_to(
+                    STEWARD_QUEUE,
+                    false,
+                    Response::Automation(Box::new(saved.clone()))
+                )
+                .is_err(),
+                "pre-BotAutomations peer must be refused extra_triggers in Automation reply"
+            );
+            assert!(
+                as_known_to(STEWARD_QUEUE, true, Response::Automation(Box::new(saved))).is_ok()
+            );
+        }
+
+        // 2. Pinned scheduled bot with reuse_minutes + command: an older
+        // AutomationJson peer (without BotAutomations) clearing reuse_minutes
+        // and command must succeed while keeping bot.pinned intact.
+        let mut pinned_def = base_def.clone();
+        pinned_def.bot.pinned = true;
+        let pinned = registry
+            .create_automation(pinned_def, 100, identity.clone())
+            .unwrap();
+
+        let mut extra_def = base_def.clone();
+        extra_def.bot.extra_triggers = vec![When::ShellCommand {
+            command: "echo hi".into(),
+            interval_seconds: 60,
+            timeout_seconds: 15,
+        }];
+        let with_extra = registry
+            .create_automation(extra_def, 100, identity)
+            .unwrap();
+
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("older-json-peer-fixture"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        });
+        state.install_model(registry);
+        let host = Arc::new(HostLock::new(state));
+
+        // Pre-BotAutomations peer is refused Show/Edit/SetEnabled on extra_triggers bot.
+        for op in [
+            Request::Show { id: with_extra.id },
+            Request::SetEnabled {
+                id: with_extra.id,
+                revision: with_extra.revision,
+                enabled: true,
+                confirmed: true,
+                shown_command: None,
+            },
+        ] {
+            assert!(
+                refuse_unknown_automation(&host, &op, |def| {
+                    def.all_triggers()
+                        .all(|when| known_to(STEWARD_QUEUE, false, when))
+                        && def.bot.extra_triggers.is_empty()
+                })
+                .is_err()
+            );
+        }
+
+        // Pre-BotAutomations AutomationJson edit clearing reuse_minutes and
+        // command keeps bot.pinned without restoring reuse_minutes or command.
+        let mut edited_def = base_def;
+        edited_def.reuse_minutes = None;
+        edited_def.command = None;
+        edited_def.bot = BotOptions::default();
+        let mut op = Request::Edit {
+            id: pinned.id,
+            revision: pinned.revision,
+            definition: edited_def,
+        };
+        crate::host::automations::service::keep_bot_options_for_older_peers(&host, &mut op);
+        let Request::Edit { definition, .. } = op else {
+            unreachable!()
+        };
+        assert!(definition.bot.pinned, "bot.pinned must be preserved");
+        assert_eq!(
+            definition.reuse_minutes, None,
+            "AutomationJson peer must be able to clear reuse_minutes"
+        );
+        assert_eq!(
+            definition.command, None,
+            "AutomationJson peer must be able to clear command"
         );
     }
 }

@@ -451,22 +451,33 @@ fn create_as(
     id: Uuid,
     mut definition: Definition,
 ) -> Result<Automation, String> {
-    if definition.is_project_agnostic() && definition.agent.target.directory.as_os_str().is_empty()
-    {
-        let dirs = crate::instance::project_dirs()
-            .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
-        let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
-        std::fs::create_dir_all(&bot_dir)
-            .map_err(|error| format!("Cannot create bot workspace directory: {error}"))?;
-        definition.agent.target.directory = bot_dir.clone();
-        definition.agent.target.repository = bot_dir;
-        definition.agent.target.placement = None;
+    let mut cleanup_dir = None;
+    if definition.is_project_agnostic() {
+        if definition.agent.target.directory.as_os_str().is_empty() {
+            let dirs = crate::instance::project_dirs()
+                .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
+            let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+            definition.agent.target.directory = bot_dir.clone();
+            definition.agent.target.repository = bot_dir;
+            definition.agent.target.placement = None;
+        }
+        if !definition.agent.target.directory.exists() {
+            cleanup_dir = Some(definition.agent.target.directory.clone());
+        }
     }
-    let (definition, identity) = prepare(host, definition, None)?;
-    agent_execution::registry(host)?
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .create_automation_as(id, definition, now()?, identity)
+    let result = (|| {
+        let (definition, identity) = prepare(host, definition, None)?;
+        agent_execution::registry(host)?
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .create_automation_as(id, definition, now()?, identity)
+    })();
+    if result.is_err()
+        && let Some(dir) = cleanup_dir
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
+    result
 }
 
 pub(super) fn edit(
@@ -485,33 +496,47 @@ pub(super) fn edit(
             "This automation changed while you were editing it; reload and try again".into(),
         );
     }
-    if definition.is_project_agnostic() && definition.agent.target.directory.as_os_str().is_empty()
+    let mut cleanup_dir = None;
+    if definition.is_project_agnostic() {
+        if definition.agent.target.directory.as_os_str().is_empty() {
+            let dirs = crate::instance::project_dirs()
+                .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
+            let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+            definition.agent.target.directory = bot_dir.clone();
+            definition.agent.target.repository = bot_dir;
+            definition.agent.target.placement = None;
+        }
+        if !definition.agent.target.directory.exists() {
+            cleanup_dir = Some(definition.agent.target.directory.clone());
+        }
+    }
+    let result = (|| {
+        let (mut definition, identity) =
+            prepare(host, definition, Some(&previous.definition.agent.target))?;
+        let target_changed = !previous_target.matches(&identity);
+        definition.visibility = definition.visibility.or(previous.definition.visibility);
+        definition.settle_account(Some(&previous.definition));
+        let material = !definition.same_execution_as(&previous.definition)
+            || (definition.saved_as(&previous.definition) && target_changed);
+        let scope_changed =
+            definition.is_project_agnostic() != previous.definition.is_project_agnostic();
+        let new_agent = !definition.same_launch_as(&previous.definition)
+            || (material && target_changed)
+            || scope_changed;
+        if new_agent {
+            retire_reuse_under_control(host, &previous, revision)?;
+        }
+        registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .edit_automation(id, revision, definition, now()?, identity)
+    })();
+    if result.is_err()
+        && let Some(dir) = cleanup_dir
     {
-        let dirs = crate::instance::project_dirs()
-            .ok_or("Cannot determine data directory for project-agnostic bot workspace")?;
-        let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
-        std::fs::create_dir_all(&bot_dir)
-            .map_err(|error| format!("Cannot create bot workspace directory: {error}"))?;
-        definition.agent.target.directory = bot_dir.clone();
-        definition.agent.target.repository = bot_dir;
-        definition.agent.target.placement = None;
+        let _ = std::fs::remove_dir(dir);
     }
-    let (mut definition, identity) =
-        prepare(host, definition, Some(&previous.definition.agent.target))?;
-    let target_changed = !previous_target.matches(&identity);
-    definition.visibility = definition.visibility.or(previous.definition.visibility);
-    definition.settle_account(Some(&previous.definition));
-    let material = !definition.same_execution_as(&previous.definition)
-        || (definition.saved_as(&previous.definition) && target_changed);
-    let new_agent =
-        !definition.same_launch_as(&previous.definition) || (material && target_changed);
-    if new_agent {
-        retire_reuse_under_control(host, &previous, revision)?;
-    }
-    registry
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .edit_automation(id, revision, definition, now()?, identity)
+    result
 }
 
 pub(super) fn remove(host: &SharedHost, id: Uuid, revision: u64) -> Result<(), String> {
@@ -524,7 +549,14 @@ pub(super) fn remove(host: &SharedHost, id: Uuid, revision: u64) -> Result<(), S
     registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remove_automation(id, revision, now()?)
+        .remove_automation(id, revision, now()?)?;
+    if automation.definition.is_project_agnostic()
+        && let Some(dirs) = crate::instance::project_dirs()
+    {
+        let bot_dir = crate::automations::bot_workspace_dir(dirs.data_dir(), id);
+        let _ = std::fs::remove_dir(bot_dir);
+    }
+    Ok(())
 }
 
 /// Management RPCs hold shared control admission; the execution service additionally
@@ -574,10 +606,10 @@ fn retire_reuse_under_control(
     }
 }
 
-/// Keeps the saved reuse time and saved command on an edit from a peer whose
-/// positional layout has no place for them, which would otherwise clear them
-/// without the person having changed them. Instructions they changed there
-/// take the command's place.
+/// Keeps the saved reuse time, saved command and bot options on an edit from
+/// a peer whose positional layout has no place for them, which would otherwise
+/// clear them without the person having changed them. Instructions they
+/// changed there take the command's place.
 pub(in crate::host) fn keep_what_older_peers_lack(
     host: &SharedHost,
     operation: &mut crate::automations::Request,
@@ -603,6 +635,35 @@ pub(in crate::host) fn keep_what_older_peers_lack(
         definition.command = saved.command;
     }
     if definition.bot.is_default() && !saved.bot.is_default() {
+        definition.bot = saved.bot;
+    }
+}
+
+/// Keeps saved bot-only fields (`pinned`, `project_agnostic`, `extra_triggers`)
+/// on an edit from a JSON peer that lacks `Capability::BotAutomations` and
+/// therefore omits them. Unlike [`keep_what_older_peers_lack`], this does not
+/// preserve `reuse_minutes` or `command`, which `AutomationJson` peers already
+/// know about and may intentionally clear.
+pub(in crate::host) fn keep_bot_options_for_older_peers(
+    host: &SharedHost,
+    operation: &mut crate::automations::Request,
+) {
+    let crate::automations::Request::Edit { id, definition, .. } = operation else {
+        return;
+    };
+    if !definition.bot.is_default() {
+        return;
+    }
+    let Ok(saved) = agent_execution::registry(host).and_then(|registry| {
+        Ok(registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .automation(*id)?
+            .definition)
+    }) else {
+        return;
+    };
+    if !saved.bot.is_default() {
         definition.bot = saved.bot;
     }
 }
@@ -910,6 +971,31 @@ fn prepare(
     Ok(prepared)
 }
 
+/// Returns `true` when `candidate` is an absolute path strictly beneath
+/// `bots_root` with no `..` traversal components.
+fn is_lexically_under_bots_root(candidate: &std::path::Path, bots_root: &std::path::Path) -> bool {
+    use std::path::Component;
+    if !candidate.is_absolute()
+        || !bots_root.is_absolute()
+        || candidate
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        || bots_root
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        return false;
+    }
+    fn normalized(path: &std::path::Path) -> Vec<Component<'_>> {
+        path.components()
+            .filter(|component| !matches!(component, Component::CurDir))
+            .collect()
+    }
+    let root_parts = normalized(bots_root);
+    let candidate_parts = normalized(candidate);
+    candidate_parts.len() > root_parts.len() && candidate_parts.starts_with(&root_parts)
+}
+
 /// As [`prepare`], for a built-in added off or moved: one whose account was
 /// removed is refused only once it is to start.
 ///
@@ -927,14 +1013,25 @@ pub(super) fn prepare_builtin(
         if !definition.agent.target.directory.is_absolute() {
             return Err("Bot workspace directory must be an absolute path".into());
         }
+        if definition
+            .agent
+            .target
+            .directory
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err("Bot workspace directory must not contain '..'".into());
+        }
+        let mut created_bot_dir = None;
         if !definition.agent.target.directory.exists() {
             let bots_root = crate::instance::project_dirs().map(|d| d.data_dir().join("bots"));
-            let under_bots_root = bots_root
-                .as_deref()
-                .is_some_and(|root| definition.agent.target.directory.starts_with(root));
+            let under_bots_root = bots_root.as_deref().is_some_and(|root| {
+                is_lexically_under_bots_root(&definition.agent.target.directory, root)
+            });
             if under_bots_root {
-                std::fs::create_dir_all(&definition.agent.target.directory)
+                crate::secure_file::prepare_private_directory(&definition.agent.target.directory)
                     .map_err(|error| format!("Cannot create bot directory: {error}"))?;
+                created_bot_dir = Some(definition.agent.target.directory.clone());
             } else {
                 return Err(format!(
                     "Bot directory does not exist: {}",
@@ -942,19 +1039,28 @@ pub(super) fn prepare_builtin(
                 ));
             }
         }
-        let directory = std::fs::canonicalize(&definition.agent.target.directory)
-            .map_err(|error| format!("Cannot open the bot directory: {error}"))?;
-        if !directory.is_dir() {
-            return Err("Bot workspace path must be a directory".into());
+        let result = (|| {
+            let directory = std::fs::canonicalize(&definition.agent.target.directory)
+                .map_err(|error| format!("Cannot open the bot directory: {error}"))?;
+            if !directory.is_dir() {
+                return Err("Bot workspace path must be a directory".into());
+            }
+            definition.agent.target.directory = directory.clone();
+            definition.agent.target.repository = directory;
+            definition.agent.target.placement = None;
+            let directory =
+                target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
+            let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
+            validate_open_target(host, &definition, &directory, &identity)
+                .map_err(|(why, _)| why)?;
+            Ok((definition, identity))
+        })();
+        if result.is_err()
+            && let Some(dir) = created_bot_dir
+        {
+            let _ = std::fs::remove_dir(dir);
         }
-        definition.agent.target.directory = directory.clone();
-        definition.agent.target.repository = directory;
-        definition.agent.target.placement = None;
-        let directory =
-            target::open(&definition.agent.target.directory).map_err(|e| e.to_string())?;
-        let identity = target::Identity::capture(&directory).map_err(|e| e.to_string())?;
-        validate_open_target(host, &definition, &directory, &identity).map_err(|(why, _)| why)?;
-        return Ok((definition, identity));
+        return result;
     }
     let model = agent_execution::registry(host)?
         .lock()
@@ -1784,5 +1890,86 @@ mod tests {
             .unwrap(),
             crate::agent_execution::Reply::Closed(_)
         ));
+    }
+
+    #[test]
+    fn prepare_builtin_rejects_parent_dir_traversal_under_bots_root() {
+        let bots_root = std::path::Path::new("/tmp/cagents-data/bots");
+        assert!(is_lexically_under_bots_root(
+            &bots_root.join("bot-123"),
+            bots_root
+        ));
+        assert!(!is_lexically_under_bots_root(bots_root, bots_root));
+        assert!(!is_lexically_under_bots_root(
+            &bots_root.join("../escaped"),
+            bots_root
+        ));
+        assert!(!is_lexically_under_bots_root(
+            std::path::Path::new("/tmp/cagents-data/bots-evil/bot-123"),
+            bots_root
+        ));
+        assert!(!is_lexically_under_bots_root(
+            std::path::Path::new("relative/bot-123"),
+            bots_root
+        ));
+
+        let root = tempfile::tempdir().unwrap();
+        let registry =
+            crate::host::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap();
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("traversal-fixture"),
+            boot_id: BootId::new("boot"),
+            host_incarnation: HostIncarnation::new("incarnation"),
+        });
+        state.install_model(registry);
+        let host = Arc::new(crate::host::state::HostLock::new(state));
+
+        let base = crate::instance::project_dirs()
+            .map(|dirs| dirs.data_dir().join("bots"))
+            .unwrap_or_else(|| root.path().join("bots"));
+        let escaped_name = format!("cagents-test-traversal-{}", Uuid::new_v4());
+        let traversal = base.join("..").join(&escaped_name);
+        let resolved_escape = base.parent().unwrap().join(&escaped_name);
+
+        let definition = Definition {
+            name: "Traversal bot".into(),
+            prompt: "Should fail".into(),
+            agent: crate::agent_execution::Spec {
+                provider: crate::agent::Provider::Claude,
+                account: None,
+                target: crate::agent_execution::Target {
+                    repository: traversal.clone(),
+                    directory: traversal,
+                    placement: None,
+                },
+                surface: crate::agent_execution::Surface::Chat,
+                model: None,
+                permission_mode: None,
+                reasoning_effort: None,
+            },
+            when: crate::automations::When::External {
+                label: Some("hook".into()),
+            },
+            builtin: None,
+            bot: crate::automations::BotOptions {
+                pinned: false,
+                project_agnostic: true,
+                extra_triggers: Vec::new(),
+            },
+            visibility: Some(crate::automations::Visibility::Headless),
+            session_mode: crate::automations::SessionMode::Fresh,
+            reuse_minutes: None,
+            account_chosen: false,
+            command: None,
+            precheck: None,
+        };
+        let err =
+            prepare_builtin(&host, definition, None).expect_err("path traversal must be rejected");
+        assert!(err.contains(".."), "{err}");
+        assert!(
+            !resolved_escape.exists(),
+            "rejected traversal path must never create {}",
+            resolved_escape.display()
+        );
     }
 }

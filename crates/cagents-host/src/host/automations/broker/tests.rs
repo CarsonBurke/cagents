@@ -4320,3 +4320,353 @@ fn unlaunched_precheck_claim_with_deleted_target_fails_cleanly_without_looping()
     assert!(!handle.observe_precheck(&host, &settled, 400).unwrap());
     assert!(handle.0.workers.lock().unwrap().is_empty());
 }
+
+#[test]
+fn run_shell_trigger_enforces_timeout_kills_process_group_strips_env_and_handles_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let opened = crate::host::automations::target::open(&root).unwrap();
+    let identity = crate::host::automations::target::Identity::capture(&opened).unwrap();
+    drop(opened);
+
+    // 1. Continuous stdout (`yes`) must time out promptly without livelocking.
+    let start = Instant::now();
+    let timed_out = run_shell_trigger(&root, &identity, "yes", Duration::from_millis(150), || {
+        false
+    });
+    assert_eq!(timed_out, None);
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "continuous stdout livelocked: {:?}",
+        start.elapsed()
+    );
+
+    // 2. Timeout kills grandchildren in the trigger's own process group.
+    let pid_file = root.join("grandchild.pid");
+    let script = format!(
+        "sleep 30 & echo $! > {}; wait",
+        crate::process::shell_quote(&pid_file.to_string_lossy())
+    );
+    assert_eq!(
+        run_shell_trigger(
+            &root,
+            &identity,
+            &script,
+            Duration::from_millis(200),
+            || { false }
+        ),
+        None
+    );
+    if let Ok(pid_text) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = pid_text.trim().parse::<libc::pid_t>()
+    {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let alive = unsafe { libc::kill(pid, 0) } == 0;
+            if !alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "grandchild process {pid} survived shell trigger timeout"
+        );
+    }
+
+    // 3. AUTHORITY_ENV is stripped and PWD matches the target directory.
+    let env_check = format!(
+        "if [ -n \"${{{}:-}}\" ]; then echo LEAKED; exit 1; fi; pwd",
+        crate::agent_execution::AUTHORITY_ENV
+    );
+    let out = run_shell_trigger(&root, &identity, &env_check, Duration::from_secs(2), || {
+        false
+    })
+    .expect("env check should succeed");
+    assert_eq!(PathBuf::from(out), root);
+
+    // 4. Non-zero exit returns None; exit 0 with empty stdout returns Some("").
+    assert_eq!(
+        run_shell_trigger(&root, &identity, "exit 1", Duration::from_secs(2), || false),
+        None
+    );
+    assert_eq!(
+        run_shell_trigger(&root, &identity, "true", Duration::from_secs(2), || false),
+        Some(String::new())
+    );
+
+    // 5. NUL bytes are stripped and multi-byte UTF-8 output is safely truncated
+    // within MAX_TRIGGER_INPUT_BYTES on a valid char boundary.
+    let nul_out = run_shell_trigger(
+        &root,
+        &identity,
+        "printf 'hi\\000there'",
+        Duration::from_secs(2),
+        || false,
+    )
+    .expect("NUL command should succeed");
+    assert_eq!(nul_out, "hithere");
+
+    let utf8_cmd = "head -c 65534 /dev/zero | tr '\\000' 'a'; printf '€€€'";
+    let truncated = run_shell_trigger(&root, &identity, utf8_cmd, Duration::from_secs(5), || false)
+        .expect("UTF-8 command should succeed");
+    assert!(!truncated.contains('\0'));
+    assert!(truncated.starts_with("aaaa"));
+    assert!(truncated.len() <= crate::automations::MAX_TRIGGER_INPUT_BYTES);
+}
+
+#[test]
+fn run_now_rejects_permission_prompt_directly_and_paused_external_trigger() {
+    let (_directory, _host, handle, automation) = manual_precheck_fixture();
+
+    // Direct Handle::run_now on a When::PermissionPrompt automation is refused.
+    let prompt_def = crate::automations::builtin::default(
+        crate::automations::builtin::PERMISSION_REVIEWER,
+        automation.definition.agent.target.clone(),
+    )
+    .unwrap();
+    let prompt_auto = handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .create_automation(prompt_def, 100, automation.target_identity.clone())
+        .unwrap();
+    let err = handle
+        .run_now(
+            prompt_auto.id,
+            prompt_auto.execution_revision,
+            Uuid::new_v4(),
+            true,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("asks for permission, not by hand"), "{err}");
+
+    // External trigger against a paused bot is refused.
+    let mut external_def = automation.definition.clone();
+    external_def.when = crate::automations::When::External {
+        label: Some("hook".into()),
+    };
+    external_def.precheck = None;
+    let external_auto = handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .create_automation(external_def, 100, automation.target_identity)
+        .unwrap();
+    let err = handle
+        .run_now(
+            external_auto.id,
+            external_auto.execution_revision,
+            Uuid::new_v4(),
+            true,
+            None,
+            Some(crate::automations::ExternalTrigger {
+                input: Some("hello".into()),
+                source: Some("hook".into()),
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("paused"), "{err}");
+}
+
+#[test]
+fn broker_drop_cancels_and_joins_in_flight_command_trigger() {
+    let (directory, host, handle, mut automation) = manual_precheck_fixture();
+    let root = directory.path().canonicalize().unwrap();
+    let bot_dir = root.join("bot-drop");
+    std::fs::create_dir(&bot_dir).unwrap();
+    let opened = crate::host::automations::target::open(&bot_dir).unwrap();
+    let identity = crate::host::automations::target::Identity::capture(&opened).unwrap();
+    drop(opened);
+
+    automation.definition.agent.target.repository = bot_dir.clone();
+    automation.definition.agent.target.directory = bot_dir;
+    automation.definition.bot.project_agnostic = true;
+    automation.definition.precheck = None;
+    automation.definition.when = crate::automations::When::ShellCommand {
+        command: "sleep 30".into(),
+        interval_seconds: 60,
+        timeout_seconds: 30,
+    };
+    {
+        let mut reg = handle.0.registry.lock().unwrap();
+        let created = reg
+            .create_automation(automation.definition, 100, identity)
+            .unwrap();
+        reg.set_event_automation_enabled(created.id, created.revision, true, true, 120)
+            .unwrap();
+    }
+
+    let _ = handle.poll_command_triggers(&host);
+    assert_eq!(
+        handle.0.command_in_flight.lock().unwrap().threads.len(),
+        1,
+        "expected one in-flight command trigger thread"
+    );
+
+    let broker = Broker {
+        handle: handle.clone(),
+        thread: None,
+        _notices: None,
+    };
+    let start = Instant::now();
+    drop(broker);
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "Broker::drop waited too long to cancel and join command trigger: {:?}",
+        start.elapsed()
+    );
+    let in_flight = handle.0.command_in_flight.lock().unwrap();
+    assert!(in_flight.active.is_empty());
+    assert!(in_flight.threads.is_empty());
+}
+
+#[test]
+fn poll_command_triggers_cancels_in_flight_on_pause_and_claim_allows_saved_command_without_shown_revision()
+ {
+    let (directory, host, handle, mut automation) = manual_precheck_fixture();
+    let root = directory.path().canonicalize().unwrap();
+    let bot_dir = root.join("bot-pause");
+    std::fs::create_dir(&bot_dir).unwrap();
+    let opened = crate::host::automations::target::open(&bot_dir).unwrap();
+    let identity = crate::host::automations::target::Identity::capture(&opened).unwrap();
+    drop(opened);
+
+    // Register a saved command and attach it to a ShellCommand bot.
+    let saved_cmd = {
+        let mut reg = handle.0.registry.lock().unwrap();
+        reg.create_command(
+            Uuid::new_v4(),
+            crate::commands::Definition {
+                name: "Inbox sweep".into(),
+                description: String::new(),
+                accepts: crate::commands::Accepts::Nothing,
+                input_label: None,
+                prompt: "Handle incoming items".into(),
+                variants: vec![crate::commands::Variant {
+                    provider: crate::agent::Provider::Claude,
+                    model: None,
+                    reasoning_effort: None,
+                    permission_mode: Some("plan".into()),
+                }],
+                accounts: Default::default(),
+                session: Default::default(),
+            },
+        )
+        .unwrap()
+    };
+    automation.definition.agent.target.repository = bot_dir.clone();
+    automation.definition.agent.target.directory = bot_dir;
+    automation.definition.bot.project_agnostic = true;
+    automation.definition.precheck = None;
+    automation.definition.command = Some(crate::automations::CommandChoice {
+        id: saved_cmd.id,
+        name: saved_cmd.definition.name.clone(),
+        revision: None,
+        input: None,
+        question: None,
+    });
+    automation.definition.bot.extra_triggers = vec![crate::automations::When::ShellCommand {
+        command: "sleep 30".into(),
+        interval_seconds: 60,
+        timeout_seconds: 30,
+    }];
+    let enabled = {
+        let mut reg = handle.0.registry.lock().unwrap();
+        let created = reg
+            .create_automation(automation.definition, 100, identity)
+            .unwrap();
+        reg.set_automation_enabled(
+            created.id,
+            created.revision,
+            Some(crate::automations::Occurrence {
+                due_ms: 9_999_999,
+                local: "2099-01-01 09:00".into(),
+            }),
+            true,
+            120,
+        )
+        .unwrap()
+    };
+
+    // Broker-initiated command trigger claim (check_shown_command = false,
+    // require_enabled = true) succeeds even when shown_command is None.
+    let (claim, launching) = handle
+        .claim_manual_with(
+            enabled.id,
+            enabled.execution_revision,
+            Uuid::new_v4(),
+            None,
+            true,
+            None,
+            false,
+            Some("new mail"),
+            Some("Command · poll"),
+            true,
+            &AccountRoute::Saved,
+            200,
+        )
+        .unwrap();
+    assert!(claim.accepted.is_some());
+    drop(launching);
+
+    // Spawn an in-flight trigger on a second bot, then pause it and verify its
+    // cancel flag is raised on the next poll.
+    let bot_dir2 = root.join("bot-cancel");
+    std::fs::create_dir(&bot_dir2).unwrap();
+    let opened2 = crate::host::automations::target::open(&bot_dir2).unwrap();
+    let identity2 = crate::host::automations::target::Identity::capture(&opened2).unwrap();
+    drop(opened2);
+    let mut def2 = enabled.definition.clone();
+    def2.command = None;
+    def2.when = crate::automations::When::ShellCommand {
+        command: "sleep 30".into(),
+        interval_seconds: 60,
+        timeout_seconds: 30,
+    };
+    def2.bot.extra_triggers.clear();
+    def2.agent.target.repository = bot_dir2.clone();
+    def2.agent.target.directory = bot_dir2;
+    let enabled2 = {
+        let mut reg = handle.0.registry.lock().unwrap();
+        let created = reg.create_automation(def2, 100, identity2).unwrap();
+        reg.set_event_automation_enabled(created.id, created.revision, true, true, 120)
+            .unwrap()
+    };
+    let _ = handle.poll_command_triggers(&host);
+    let cancel_flag = handle
+        .0
+        .command_in_flight
+        .lock()
+        .unwrap()
+        .active
+        .get(&(enabled2.id, enabled2.execution_revision, 0))
+        .cloned()
+        .expect("in-flight trigger flag");
+    assert!(!cancel_flag.load(Ordering::Acquire));
+
+    // Pause the bot and poll again: the in-flight trigger must be cancelled.
+    handle
+        .0
+        .registry
+        .lock()
+        .unwrap()
+        .set_event_automation_enabled(enabled2.id, enabled2.revision, false, false, 250)
+        .unwrap();
+    let _ = handle.poll_command_triggers(&host);
+    assert!(cancel_flag.load(Ordering::Acquire));
+
+    // Join the cancelled thread cleanly via Broker::drop.
+    drop(Broker {
+        handle,
+        thread: None,
+        _notices: None,
+    });
+}

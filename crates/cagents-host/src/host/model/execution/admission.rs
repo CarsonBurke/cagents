@@ -1340,6 +1340,9 @@ fn pane_in_placement(db: &Connection, agent: &Agent) -> Result<bool, String> {
 /// channel or worktree view is gone, or its pane left a view whose checkout,
 /// where the pane would reopen, is gone.
 fn placement_lost(db: &Connection, agent: &Agent) -> Result<bool, String> {
+    if super::is_project_agnostic_bot_agent(db, &agent.origin)? {
+        return Ok(false);
+    }
     let repository = &agent.spec.target.repository;
     match &agent.placement {
         Placement::Channel(channel) => Ok(!channel_open(db, *channel)?),
