@@ -2411,10 +2411,19 @@ fn only_a_query_github_failed_to_answer_is_unanswered() {
     };
     let exit = |stdout, stderr| failed(ProcessFailureKind::Exit, stdout, stderr);
     let gave_up = "Something went wrong while executing your query.";
+    let partial = r#"{"data":{"viewer":{"login":"me"},"open":null},"errors":[{"type":"RESOURCE_LIMITS_EXCEEDED","message":"Resource limits for this query exceeded."}]}"#;
     for (error, unanswered) in [
         (failed(ProcessFailureKind::TimedOut, "", ""), true),
         (exit("HTTP/2.0 502 Bad Gateway\r\n\r\n", ""), true),
         (exit("HTTP/2.0 200 OK\r\n\r\n{}", gave_up), true),
+        (
+            exit(
+                &format!("HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4000\r\n\r\n{partial}"),
+                "gh: Resource limits for this query exceeded.\n",
+            ),
+            true,
+        ),
+        (parse_graphql(partial.as_bytes()).unwrap_err(), true),
         (
             GitHubError::Inspection(format!("GitHub GraphQL error: {gave_up}")),
             true,

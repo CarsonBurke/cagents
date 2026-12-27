@@ -791,7 +791,7 @@ pub(super) struct Failure {
     /// Whether GitHub answered for another repository than the one asked
     /// about, as it does once that has been renamed.
     pub renamed: bool,
-    /// Whether GitHub was reached but failed, or took too long, to answer.
+    /// Whether GitHub failed, or took too long, to answer what was asked.
     pub unanswered: bool,
 }
 
@@ -3506,6 +3506,10 @@ mod tests {
             (
                 "HTTP/2.0 200 OK\r\n\r\n{}",
                 "gh: Something went wrong while executing your query.",
+            ),
+            (
+                "HTTP/2.0 200 OK\r\n\r\n{\"data\":{\"open\":null},\"errors\":[{\"message\":\"Resource limits for this query exceeded.\"}]}",
+                "gh: Resource limits for this query exceeded.",
             ),
         ] {
             assert_eq!(

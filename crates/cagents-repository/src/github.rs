@@ -1822,16 +1822,23 @@ impl GitHubError {
         }
     }
 
-    /// Whether GitHub was reached but failed, or took too long, to answer, as
-    /// it does when a query asks too much of it. A failure to connect, a
-    /// refusal and a rate limit say nothing of the query.
+    /// Whether GitHub failed, or took too long, to answer, as it does when a
+    /// query asks too much of it. A failure to connect, a refusal and a rate
+    /// limit say nothing of the query.
+    ///
+    /// Our own time limit on `gh` counts too, though nothing then tells a slow
+    /// answer from a network that hangs. A caller that asks for less at once
+    /// waits that limit out twice on such a network, and goes on asking for
+    /// less once it is back.
     pub fn is_unanswered(&self) -> bool {
-        // GitHub ends a GraphQL query that runs too long with an error like
-        // these, under a status of 200, 502 or 504.
+        // What GitHub says of a GraphQL query that runs too long or takes too
+        // many resources, under a status of 200, 502 or 504. It may come with
+        // part of the answer.
         let gave_up = |said: &str| {
             [
                 "Something went wrong while executing your query",
                 "couldn't respond to your request in time",
+                "Resource limits for this query exceeded",
             ]
             .iter()
             .any(|message| said.contains(message))
