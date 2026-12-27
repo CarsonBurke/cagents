@@ -416,7 +416,7 @@ mod tests {
     #[test]
     fn cache_keeps_only_recent_images_and_does_not_restart_failed_loads() {
         let mut cache = Cache::default();
-        let mut attachments: Vec<_> = (0..20)
+        let mut attachments: Vec<_> = (0..RECENT + 12)
             .map(|index| attachment(&format!("/fixture/{index}.PNG")))
             .collect();
         attachments.push(attachment("/fixture/text.txt"));

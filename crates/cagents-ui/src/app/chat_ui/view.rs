@@ -2242,6 +2242,17 @@ pub(super) fn queue_row_pictures(attachments: &[Attachment]) -> impl Iterator<It
         .take(QUEUE_ROW_PICTURES)
 }
 
+/// What the other `attachments` are called, which a queue row counts at its
+/// end.
+fn queue_row_files(attachments: &[Attachment]) -> Vec<String> {
+    let pictures: Vec<&Attachment> = queue_row_pictures(attachments).collect();
+    attachments
+        .iter()
+        .filter(|attachment| !pictures.contains(attachment))
+        .map(attachment_title)
+        .collect()
+}
+
 /// `text` without the `[Image N]` references it opens with to `pictures`,
 /// which stand there themselves.
 fn after_pictures<'t>(text: &'t str, pictures: &[&Attachment]) -> &'t str {
@@ -2403,12 +2414,7 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     if !quotes.is_empty() {
         marks.push(counted(Icon::Diff, quotes.len(), quoted));
     }
-    // Those with a picture on the row are not counted at its end too.
-    let others: Vec<String> = attachments
-        .iter()
-        .filter(|attachment| !pictures.contains(attachment))
-        .map(attachment_title)
-        .collect();
+    let others = queue_row_files(attachments);
     if marks_files && !others.is_empty() {
         marks.push(counted(Icon::Attachment, others.len(), others.join(", ")));
     }

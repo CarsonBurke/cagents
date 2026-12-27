@@ -18969,14 +18969,14 @@ fn a_queued_messages_images_are_shown_ahead_of_its_words() {
         texts.iter().any(|text| text == "like [Image 1]"),
         "{texts:?}"
     );
-    assert!(!texts.iter().any(|text| text == "2"), "{texts:?}");
+    assert!(queue_row_files(&[image(1), image(2)]).is_empty());
 
     let mut five: Vec<_> = (3..7).map(image).collect();
     five.push(Attachment::file("/work/notes.txt"));
-    let (_, texts) = shown("Compare these", five);
-    assert!(
-        texts.iter().any(|text| text == "2"),
-        "the fourth image and the notes: {texts:?}"
+    assert_eq!(
+        queue_row_files(&five).len(),
+        2,
+        "the fourth image and the notes"
     );
 
     let (_, texts) = shown("[Image 7]", vec![image(7)]);
