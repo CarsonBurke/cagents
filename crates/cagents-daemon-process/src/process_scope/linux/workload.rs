@@ -68,12 +68,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::daemon::{
-    PinnedProcess,
-    holder_registry::Process,
+use crate::{
     hosted_work::{HostedWork, Spared, note_left},
     process_scope::{CommandStop, CommandStopReporter, Killer},
 };
+use cagents::daemon::{PinnedProcess, holder_registry::Process};
 
 pub(super) const ROOT: &str = "/sys/fs/cgroup";
 const PROVIDER: &str = "provider";
@@ -557,7 +556,7 @@ fn membership(pid: u32) -> io::Result<String> {
 }
 
 fn parent(pid: u32) -> io::Result<u32> {
-    crate::process::stat::parent_of(Path::new(&format!("/proc/{pid}")))
+    cagents::process::stat::parent_of(Path::new(&format!("/proc/{pid}")))
 }
 
 struct Pidfd(OwnedFd);
@@ -1184,7 +1183,7 @@ mod tests {
 
     #[test]
     fn a_leaf_change_wakes_the_sweeper_and_a_poke_reports_none() {
-        use crate::daemon::process_scope::HostedScope;
+        use crate::process_scope::HostedScope;
         use std::{
             io::BufRead,
             process::{Command, Stdio},
@@ -1266,7 +1265,7 @@ mod tests {
     /// command that started it.
     #[test]
     fn ending_a_scope_spares_a_daemon_started_in_it_and_what_runs_below() {
-        use crate::daemon::process_scope::HostedScope;
+        use crate::process_scope::HostedScope;
         use std::{
             io::BufRead,
             os::unix::process::ExitStatusExt,

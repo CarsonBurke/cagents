@@ -3493,7 +3493,8 @@ impl std::fmt::Display for Unanswered {
 /// which `cancel` closes. `cannot` is what a daemon without the operation
 /// can't do, as [`device_outdated`] says it.
 #[cfg(feature = "ui")]
-pub(crate) fn request_named<R: crate::terminal_ipc::named::Operation>(
+#[doc(hidden)]
+pub fn request_named<R: crate::terminal_ipc::named::Operation>(
     request: R,
     within: std::time::Duration,
     cancel: &crate::process::CancellationToken,

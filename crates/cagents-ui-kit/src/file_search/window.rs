@@ -1,8 +1,8 @@
 //! Searches asked of the selected device.
 
-use super::*;
-use crate::{device_service::Unanswered, terminal_ipc::named};
-use std::time::Duration;
+use super::{Reply, Request, names::Names};
+use crate::{device_service::Unanswered, process::CancellationToken, terminal_ipc::named};
+use std::{path::Path, time::Duration};
 
 /// Follows "NAME runs an older cagents that".
 const CANNOT_SEARCH: &str = "can't search its files";

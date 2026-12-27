@@ -27,7 +27,7 @@ pub(super) fn ssh_exit_diagnostics(
 /// The lines SSH and what it ran wrote to stderr, but not where SSH says
 /// that a shared connection's socket no longer answers: it goes on to connect
 /// on its own, so that explains nothing that follows.
-pub(super) fn telling_lines(stderr: &str) -> impl DoubleEndedIterator<Item = &str> {
+pub fn telling_lines(stderr: &str) -> impl DoubleEndedIterator<Item = &str> {
     stderr
         .lines()
         .map(str::trim)
@@ -39,7 +39,7 @@ pub(super) fn telling_lines(stderr: &str) -> impl DoubleEndedIterator<Item = &st
 /// SSH also exits 255 when the command it ran dies by a signal, after that
 /// command wrote its own last words, so only a line in SSH's words counts,
 /// or one that such a line follows from what SSH connects through.
-pub(super) fn ssh_reason(stderr: &str) -> Option<String> {
+pub fn ssh_reason(stderr: &str) -> Option<String> {
     /// How OpenSSH words a failure to connect or log in, before any command
     /// runs on the device.
     const OWN: &[&str] = &[
@@ -143,7 +143,7 @@ const HOST_KEY_CHANGED: &str = "its host key is not the one this computer knows"
 /// What to do about SSH's `reason` for not connecting to `host`. cagents
 /// connects without a terminal, so whatever SSH would ask has to be answered
 /// in one first.
-pub(super) fn ssh_remedy(reason: &str, host: &str) -> String {
+pub fn ssh_remedy(reason: &str, host: &str) -> String {
     if reason == HOST_KEY_CHANGED {
         format!(
             "Make sure that is expected, as another computer could be answering in its place. If it is, run `ssh {host}` in a terminal, which says which saved key to remove, then try again."
@@ -172,7 +172,7 @@ pub(super) fn ssh_remedy(reason: &str, host: &str) -> String {
 /// from this computer, which holds for every process that dials it: unlike a
 /// refused login or a host key, which may depend on the dialling process's
 /// agent or settings.
-pub(super) fn network_failure(reason: &str) -> bool {
+pub fn network_failure(reason: &str) -> bool {
     const NETWORK: &[&str] = &[
         "Connection timed out",
         "Operation timed out",

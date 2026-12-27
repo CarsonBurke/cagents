@@ -555,10 +555,12 @@ fn source_control_header_parts_scoped<'a>(
     let mut download = None;
     if remote {
         // What there is to pull is worth a control; asking whether there is
-        // anything isn't, beside the rest of an inspector's header.
-        if dense && !offers_pull(source) {
+        // anything isn't, beside the rest of an inspector's header. It stays
+        // in the menu meanwhile, so the menu is there whatever a fetch finds.
+        if dense {
             commands.extend(fetch_command(source, modal_open, scope));
-        } else {
+        }
+        if !dense || offers_pull(source) {
             download = download_control(state, source, modal_open, dense, scope);
         }
     }
@@ -4434,7 +4436,7 @@ fn fetch_command(
                 modal_open,
             ))
         },
-        id: pull_focus_id(scope, key),
+        id: scope.entity("panel.fetch", key.worktree_id),
     })
 }
 

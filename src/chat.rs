@@ -100,8 +100,7 @@ mod session_launch;
 use session_launch::*;
 #[cfg(feature = "host")]
 pub(crate) use session_launch::{
-    ClaudeSandbox, claude_launch_homes, claude_permission_settings_files,
-    claude_settings_default_mode, claude_settings_sandbox,
+    ClaudeSandbox, claude_settings_default_mode, claude_settings_sandbox,
 };
 #[cfg(feature = "host")]
 pub use session_launch::{
@@ -114,6 +113,9 @@ pub use session_launch::{
     antigravity_configured_bypass, claude_configured_default_mode, fresh_draft_session,
     fresh_session,
 };
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use session_launch::{claude_launch_homes, claude_permission_settings_files};
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 

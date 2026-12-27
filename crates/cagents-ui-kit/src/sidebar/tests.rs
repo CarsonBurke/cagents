@@ -22867,6 +22867,27 @@ fn inspector_panels_split_out_their_title_and_controls() {
         "{names:?}"
     );
 
+    // Commits to pull get a control of their own, and Fetch stays where it was.
+    let mut behind = panel_model();
+    behind.source_control.as_mut().unwrap().tracking = TrackingState::Compared {
+        upstream: "refs/remotes/origin/main".into(),
+        ahead: 0,
+        behind: 3,
+    };
+    let git = git_inspector_panel(&behind, &state, false);
+    let pull = git.download.expect("there are commits to pull");
+    assert_eq!(
+        accessible_names(&renderer, pull)
+            .first()
+            .map(String::as_str),
+        Some("Pull 3 commits from origin/main")
+    );
+    assert!(
+        git.commands
+            .iter()
+            .any(|command| command.label == "Fetch from origin")
+    );
+
     // Before the worktree is read there is no title, only the spinner.
     let unbound_state = SidebarState::default();
     let unbound = git_inspector_panel(&model, &unbound_state, false);

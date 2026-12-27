@@ -4,8 +4,9 @@
 use std::{fs, path::Path};
 use std::{io, os::unix::net::UnixStream};
 
-use super::{
-    PeerCredentials, PinnedProcess,
+use cagents::daemon::{
+    PeerCredentials, PinnedProcess, current_uid,
+    holder_registry::Process,
     hosting::{MAX_ANCESTORS, daemon_executable},
 };
 
@@ -23,12 +24,9 @@ pub fn peer_requires_session_authority(socket: &UnixStream, peer: PeerCredential
 ///
 /// Returns `NotFound` when the peer has exited, and the underlying error when
 /// it cannot be pinned or read.
-pub fn peer_process(
-    socket: &UnixStream,
-    peer: PeerCredentials,
-) -> io::Result<super::holder_registry::Process> {
+pub fn peer_process(socket: &UnixStream, peer: PeerCredentials) -> io::Result<Process> {
     let process = PinnedProcess::socket_peer(socket, peer.pid)?;
-    let identity = super::holder_registry::Process::read(process.pid() as i32)?;
+    let identity = Process::read(process.pid() as i32)?;
     if process.exited()? {
         return Err(io::ErrorKind::NotFound.into());
     }
@@ -38,7 +36,7 @@ pub fn peer_process(
 enum Ancestor {
     Pinned(PinnedProcess),
     #[cfg(target_os = "macos")]
-    Foreign(crate::pinned_process::ForeignAncestor),
+    Foreign(cagents::pinned_process::ForeignAncestor),
 }
 
 impl Ancestor {
@@ -50,7 +48,7 @@ impl Ancestor {
             Ok(process) => Ok(Self::Pinned(process)),
             #[cfg(target_os = "macos")]
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                crate::pinned_process::ForeignAncestor::open(pid, uid).map(Self::Foreign)
+                cagents::pinned_process::ForeignAncestor::open(pid, uid).map(Self::Foreign)
             }
             Err(error) => Err(error),
         }
@@ -74,7 +72,7 @@ impl Ancestor {
 }
 
 fn hosted_peer(socket: &UnixStream, peer: PeerCredentials) -> io::Result<bool> {
-    let uid = super::current_uid();
+    let uid = current_uid();
     if peer.uid != uid || peer.pid <= 1 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -128,10 +126,10 @@ pub struct HostedAncestry {
     /// The peer, then each of its ancestors in turn, ending with the one
     /// whose parent is [`Self::host`]: a terminal's first process, when the
     /// peer runs inside a terminal without having left its process tree.
-    pub processes: Vec<super::holder_registry::Process>,
+    pub processes: Vec<Process>,
     /// The holder or daemon process the last of [`Self::processes`] is a
     /// child of.
-    pub host: super::holder_registry::Process,
+    pub host: Process,
 }
 
 /// The processes from a hosted socket peer up to the cagents holder or daemon
@@ -143,8 +141,7 @@ pub struct HostedAncestry {
 /// hosted ancestry.
 #[cfg(target_os = "linux")]
 pub fn hosted_ancestry(socket: &UnixStream, peer: PeerCredentials) -> io::Result<HostedAncestry> {
-    use super::holder_registry::Process;
-    let uid = super::current_uid();
+    let uid = current_uid();
     if peer.uid != uid || peer.pid <= 1 {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -203,4 +200,19 @@ pub(super) fn is_host(process: &PinnedProcess) -> io::Result<bool> {
         process.command_name()?.as_slice(),
         b"cagentsd" | b"cagents-holder" | b"cagents-native"
     ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_socket_peer_is_named_as_a_holder_records_its_process() {
+        let (_client, server) = UnixStream::pair().unwrap();
+        let peer = cagents::daemon::peer_credentials(&server).unwrap();
+        assert_eq!(
+            peer_process(&server, peer).unwrap(),
+            Process::read(std::process::id() as i32).unwrap()
+        );
+    }
 }

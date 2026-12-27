@@ -819,7 +819,7 @@ fn with_wait_notice<T: Send>(kind: StartupWaitKind, work: impl FnOnce() -> T + S
 fn probe_first_frame() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
 
-    cagents::update::validate_probe_environment()?;
+    cagents_ui::update::startup::validate_probe_environment()?;
     // The shell calls this after successful presentation. Window creation and
     // RedrawRequested can both happen before the renderer has produced a frame.
     iced::runtime::frame::observe(|_| {
@@ -845,7 +845,7 @@ fn watch_window(
         program: cagents::process::current_executable()?,
         arguments: arguments.to_vec(),
     };
-    cagents::window_host::watch(words, &again, inherited.tried);
+    cagents_ui::window_host::watch(words, &again, inherited.tried);
     Ok(())
 }
 

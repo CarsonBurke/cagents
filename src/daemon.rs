@@ -1,12 +1,4 @@
 #[cfg(feature = "host")]
-pub mod adopted_orphans;
-#[cfg(feature = "host")]
-pub mod child_events;
-#[cfg(feature = "host")]
-pub mod child_reaper;
-#[cfg(all(feature = "host", target_os = "macos"))]
-pub mod descendants;
-#[cfg(feature = "host")]
 pub use crate::peer_confinement::{Confinement, ConfinementReason, socket_peer_confinement};
 /// The exact-process pin the daemon waits on and signals, which no process
 /// that later takes its pid can stand in for.
@@ -17,22 +9,10 @@ pub use crate::pinned_process::{PeerCredentials, peer_credentials};
 pub mod codex_temp;
 pub mod for_good;
 pub mod holder_registry;
-#[cfg(feature = "host")]
-pub mod hosted_work;
 pub mod hosting;
 pub mod lease_handoff;
 #[cfg(feature = "host")]
 pub mod lost_processes;
-#[cfg(feature = "host")]
-pub mod owned_children;
-#[cfg(feature = "host")]
-mod peer_scope;
-#[cfg(all(feature = "host", target_os = "linux"))]
-pub use peer_scope::{HostedAncestry, hosted_ancestry};
-#[cfg(feature = "host")]
-pub use peer_scope::{peer_process, peer_requires_session_authority};
-#[cfg(feature = "host")]
-pub mod process_scope;
 pub mod restart;
 #[doc(hidden)]
 pub mod standby;
@@ -88,7 +68,8 @@ const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const PRIVATE_FILE_MODE: u32 = 0o600;
 const O_NOFOLLOW: c_int = libc::O_NOFOLLOW;
 // Validate the opened descriptor without blocking on an invalid special file.
-const LOCK_OPEN_FLAGS: c_int = O_NOFOLLOW | libc::O_NONBLOCK;
+#[doc(hidden)]
+pub const LOCK_OPEN_FLAGS: c_int = O_NOFOLLOW | libc::O_NONBLOCK;
 #[cfg(feature = "host")]
 const POLL_FOREVER: c_int = -1;
 
@@ -933,7 +914,8 @@ fn read_lock_snapshot<'a>(
 /// without a digest or truncate before rewriting and concurrent in-place
 /// page-cache rewrites, while still failing with `LockMetadata` on a
 /// permanently empty or damaged held lock).
-fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
+#[doc(hidden)]
+pub fn read_lock_metadata_while_held<T: serde::de::DeserializeOwned>(
     lock: &mut File,
 ) -> Result<T, PlatformError> {
     read_lock_metadata_while_held_with(lock, LOCK_METADATA_RETRY_TIMEOUT, std::thread::sleep)
@@ -1356,9 +1338,10 @@ pub(crate) fn write_lock_owner_bytes(lock: &File, bytes: &[u8]) -> io::Result<()
     lock.sync_data()
 }
 
+#[doc(hidden)]
 #[derive(Deserialize)]
-struct StoredLockMetadata {
-    pid: u32,
+pub struct StoredLockMetadata {
+    pub pid: u32,
 }
 
 /// Reads the PID currently recorded in the held daemon lock beside `socket`,
@@ -1891,7 +1874,8 @@ fn open_daemon_pidfd_or_recover(
 /// Pins the recorded daemon and proves it is this user's process holding the
 /// validated lock file open. The pin is taken before the proof, so a pid
 /// reused after it cannot inherit the answer.
-fn open_validated_pidfd(lock: &File, pid: u32) -> io::Result<PinnedProcess> {
+#[doc(hidden)]
+pub fn open_validated_pidfd(lock: &File, pid: u32) -> io::Result<PinnedProcess> {
     if pid <= 1 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1965,7 +1949,8 @@ fn validate_runtime_directory(
     validate_owner(path, metadata, effective_uid)
 }
 
-fn validate_lock_file(
+#[doc(hidden)]
+pub fn validate_lock_file(
     path: &Path,
     metadata: &fs::Metadata,
     effective_uid: u32,

@@ -9,10 +9,6 @@
 //! [`SearchFiles`](crate::terminal_ipc::named::SearchFiles).
 
 pub mod names;
-#[cfg(feature = "ui")]
-mod window;
-#[cfg(feature = "ui")]
-pub use window::*;
 
 use crate::process::CancellationToken;
 use names::Names;

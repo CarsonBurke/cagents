@@ -2088,8 +2088,7 @@ impl Runtime {
                 _ => send_now.is_some_and(chat::SendNow::in_flight),
             };
             let mut place = 0;
-            let mut list: Vec<([u8; 32], Element<'a, Message>)> =
-                Vec::with_capacity(rows.len() + 1);
+            let mut list: Vec<([u8; 32], Element<'a, Message>)> = Vec::with_capacity(rows.len());
             for (index, row) in rows.into_iter().enumerate() {
                 let theirs = index >= own;
                 let waits = row.timing.waits();

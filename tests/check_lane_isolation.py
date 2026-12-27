@@ -290,7 +290,7 @@ class LaneIsolationTests(unittest.TestCase):
             "shared-cli": ("cagents", ()), "shared-host": ("cagents", ("host",)), "shared-ui": ("cagents", ("ui",)),
             "cli": ("cagents-cli", ()), "terminal-client": ("cagents-cli", ()),
             "ui-accounts": ("cagents-ui-accounts", ()),
-            **dict.fromkeys(("host", "chat-host", "terminal-host", "source-control", "conversation-history",
+            **dict.fromkeys(("host", "daemon-process", "chat-host", "terminal-host", "source-control", "conversation-history",
                              "storage-host"), ("cagents-host", ())),
             "ui": ("cagents-ui", ()), "ui-automation": ("automation", ()), "ui-composer": ("composer", ()), "ui-kit": ("settings", ()),
             "ui-settings": ("settings", ()), "ui-transcript": ("cagents-ui-transcript", ()), "ui-work": ("work", ()), **replaced,

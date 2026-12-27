@@ -21,6 +21,7 @@ use cagents_ui_kit::{
     ui_controls, workspace_widget,
 };
 
+pub mod chat_stage;
 pub mod chat_ui;
 
 cagents::test_binary_setup!();

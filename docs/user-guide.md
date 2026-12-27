@@ -612,9 +612,10 @@ The inspector's tabs and its search:
   you edit that message, untick **Amend** and tick it again to amend the new one.
   **Fetch** in the **⋯** menu asks the remote for new commits, and **Pull** appears
   in the header once there are some, in place of push until you have them. If the
-  branch has commits of its own too, Pull asks whether to rebase or merge. When a push is refused because the remote has commits you don't,
-  the same choice appears under the error. Files both sides changed show as
-  conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
+  branch has commits of its own too, Pull asks whether to rebase or merge. When a
+  push is refused because the remote has commits you don't, the same choice appears
+  under the error. Files both sides changed show as conflicts, with **Continue** and
+  **Abort**. Pulling never stashes: Git won't
   rebase until your changes are committed or stashed, and won't merge over a file you
   have changed. Pull also stops before replacing a file Git ignores here with one the
   remote has started tracking. If you amended or rebased commits that were already
@@ -2215,9 +2216,9 @@ will stop it first and when that resets. To keep the figures of the agent in fro
 in the bar, tick the limits
 you want in the account's details.
 
-Account usage keeps itself current while you look at it, about every ten minutes,
-and each row and menu says how old its figures are. A failed read is retried
-automatically; **Try again** beside the failure asks at once.
+Account usage keeps itself current while you look at it, about every ten minutes.
+Figures that are no longer current are drawn faint and say when they are from. A
+failed read is retried automatically; **Try again** beside the failure asks at once.
 
 The Accounts pane also explains which settings new account homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP

@@ -166,7 +166,7 @@ if Path('broken-' + lane).exists():
         # Every package a lane selects, so none is left out as an older
         # commit's missing package would be.
         for package in ("cagents-ui", "cagents-ui-accounts", "cagents-ui-automation", "cagents-ui-composer", "cagents-ui-kit",
-                        "cagents-cli", "cagents-host", "ghostty-vt", "cagents-chat-host",
+                        "cagents-cli", "cagents-host", "ghostty-vt", "cagents-daemon-process", "cagents-chat-host",
                         "cagents-terminal-host", "cagents-terminal-client", "cagents-work-client", "cagents-os",
                         "cagents-ids", "cagents-install", "cagents-repository", "cagents-ui-terminal", "cagents-ui-work", "cagents-dictate",
                         "cagents-browser", "ceditor", "cagents-ui-settings", "cagents-ui-transcript",
