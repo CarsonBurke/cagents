@@ -724,7 +724,7 @@ fn run_work_item(
                 match state {
                     Some(state) => state.label().to_owned(),
                     None if last_state.is_some() => holds.lapsed_words(last_state),
-                    None => "Not read from GitHub yet".to_owned(),
+                    None => "State not known yet".to_owned(),
                 },
             ];
             // Checks that no recent read confirms are not passed off as
@@ -1191,16 +1191,14 @@ fn note<'a>(list: &ConversationPullRequests) -> Option<Element<'a, Action>> {
     })
 }
 
-/// What the list says about how much of the conversation it was read from,
-/// when not all of it.
+/// Why the list may lack what the conversation did, when it couldn't be read.
+/// How much of a long one was looked through is nothing a person acts on.
 fn coverage_note(coverage: &TranscriptCoverage) -> Option<String> {
     match coverage {
-        TranscriptCoverage::Partial | TranscriptCoverage::Empty { partial: true } => {
-            Some("Read from the latest part of this long chat.".to_owned())
-        }
         TranscriptCoverage::Unavailable { reason } => Some(reason.clone()),
         TranscriptCoverage::Complete
-        | TranscriptCoverage::Empty { partial: false }
+        | TranscriptCoverage::Partial
+        | TranscriptCoverage::Empty { .. }
         | TranscriptCoverage::Pending
         | TranscriptCoverage::Unsupported => None,
     }

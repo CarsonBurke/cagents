@@ -2152,10 +2152,7 @@ impl Runtime {
                     );
                 } else if path.starts_with("data:") {
                     rows.push(
-                        design::caption(
-                            "Image could not be decoded or exceeds the display size bound.",
-                        )
-                        .into(),
+                        design::caption("This image is damaged or too large to show.").into(),
                     );
                 }
                 if let Some(description) =

@@ -2608,15 +2608,15 @@ fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
         partial: false,
     });
     assert_eq!(label, "$0.03 est.");
-    assert!(tooltip.contains("ChatGPT plan usage is not billed per token"));
-    let checked = format!("Rates checked {}.", crate::chat::pricing::RATES_CHECKED);
+    assert!(tooltip.contains("A ChatGPT plan isn't billed by the token"));
+    let checked = format!("as of {},", crate::chat::pricing::RATES_CHECKED);
     assert!(tooltip.contains(&checked), "{tooltip}");
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 1_000,
         partial: true,
     });
     assert_eq!(label, "<$0.01 est. · observed");
-    assert!(tooltip.contains("partial estimate"));
+    assert!(tooltip.contains("the total is higher"));
 }
 
 #[test]

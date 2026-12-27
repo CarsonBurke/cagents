@@ -1746,7 +1746,6 @@ fn loading<'a>(label: &'a str) -> Element<'a, Action> {
 fn remote_note<'a>() -> Element<'a, Action> {
     placeholder("Not available for another device’s projects")
         .icon(Icon::Diff.handle())
-        .detail("Commits and changes are read from Git on this computer.")
         .into()
 }
 

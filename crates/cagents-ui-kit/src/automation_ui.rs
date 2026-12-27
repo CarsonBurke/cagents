@@ -5549,13 +5549,6 @@ impl State {
                     if self.history_next.is_some() {
                         content = content.push(button("Older runs", Action::MoreHistory, !busy));
                     }
-                    if !self.history.is_empty() && self.is_all_history() {
-                        content = content.push(crate::design::caption(format!(
-                            "Keeps up to {} finished entries per automation, and a removed automation's finished entries for {} days. Runs still in progress or needing your attention stay.",
-                            crate::automations::HISTORY_RETAINED_ROWS,
-                            crate::automations::REMOVED_HISTORY_RETENTION_DAYS,
-                        )));
-                    }
                 }
                 if let Some(selected) = &self.selected {
                     let open = self.lifecycle_open == Some(selected.id);

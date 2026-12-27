@@ -131,6 +131,25 @@ fn lists_follow_the_inspected_conversation_and_its_revisions() {
     assert!(!state.lists_work());
 }
 
+/// How far back a long chat was looked through is not the reader's concern;
+/// that it couldn't be read at all is.
+#[test]
+fn only_a_chat_that_cannot_be_read_says_so() {
+    for coverage in [
+        TranscriptCoverage::Partial,
+        TranscriptCoverage::Empty { partial: true },
+    ] {
+        assert_eq!(coverage_note(&coverage), None);
+    }
+    let reason = "This chat's transcript could not be found.".to_owned();
+    assert_eq!(
+        coverage_note(&TranscriptCoverage::Unavailable {
+            reason: reason.clone()
+        }),
+        Some(reason)
+    );
+}
+
 #[test]
 fn a_lost_watch_keeps_the_list_that_arrived() {
     let conversation = TerminalId::new();
@@ -1831,7 +1850,7 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
                 None,
                 "Edited files here · 1 uncommitted change there now · /switched",
             ),
-            ("#4", None, "Pushed to #4 · Not read from GitHub yet"),
+            ("#4", None, "Pushed to #4 · State not known yet"),
             (
                 "unscanned",
                 None,

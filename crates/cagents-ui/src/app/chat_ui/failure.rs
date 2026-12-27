@@ -2607,7 +2607,11 @@ impl Runtime {
             };
             rows.push(design::caption(caption).width(Length::Fill).into());
         } else if omitted {
-            rows.push(design::caption("Diagnostic preview is limited to 8 KiB. Copy details includes the complete originals.").width(Length::Fill).into());
+            rows.push(
+                design::caption("Shortened preview. Copy details copies the full diagnostic.")
+                    .width(Length::Fill)
+                    .into(),
+            );
         }
         Some(rows)
     }
