@@ -6,6 +6,20 @@ use super::rows::event_label;
 use super::*;
 use crate::automations::{FiringState, Trigger};
 
+/// What the run's agent said, as a person reads it: one that answers prompts
+/// replies in JSON for the daemon, of which only its reasons are theirs.
+pub(super) fn said(detail: &RunDetail) -> std::borrow::Cow<'_, str> {
+    let text = detail.run.as_ref().map_or("", |run| &run.result.text);
+    if matches!(
+        detail.firing.trigger,
+        crate::automations::Trigger::PermissionPrompts { .. }
+    ) && let Some(reasons) = crate::automations::prompts::reasons(text)
+    {
+        return reasons.into();
+    }
+    text.into()
+}
+
 impl State {
     /// `run`'s page, beneath the trail that leads back from it.
     pub(super) fn run_page<'a>(

@@ -174,7 +174,7 @@ impl Outcome {
             Self::Denied => "Denied",
             Self::Answered => "Answered",
             Self::Deferred => "Left for you",
-            Self::Superseded => "Answered or withdrawn before it could answer",
+            Self::Superseded => "Settled first",
             Self::TimedOut => "Timed out",
             Self::Failed => "Failed",
             Self::Withdrawn => "Turned off first",
@@ -229,6 +229,10 @@ impl Decision {
 pub fn summary(request: &chat::Request) -> String {
     request.headline()
 }
+
+/// Refuses to run a prompt-answering automation by hand while no prompt it
+/// may answer waits.
+pub const NOTHING_WAITS: &str = "No prompts are waiting";
 
 /// The title kept alongside a decision's headline.
 pub fn title(request: &chat::Request) -> String {
@@ -760,6 +764,19 @@ impl Verdicts {
         Verdict::deserialize(entry)
             .map_err(|error| format!("The automation's decision is malformed: {error}"))
     }
+}
+
+/// Why the reviewer decided as it did, from its `reply`: what a person reads
+/// of a run that answers in JSON. `None` when the reply has no decisions.
+pub fn reasons(reply: &str) -> Option<String> {
+    let Verdicts(verdicts) = parse_verdicts(reply).ok()?;
+    let reasons = verdicts
+        .iter()
+        .filter_map(|verdict| verdict["reason"].as_str())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .collect::<Vec<_>>();
+    Some(reasons.join("\n\n"))
 }
 
 /// The verdicts in the reviewer's reply: the last JSON object in it with a

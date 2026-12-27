@@ -579,6 +579,8 @@ impl Cagents {
                     .map(cosmic::Action::App)
             }
             None => Task::none(),
+            Some(Effect::EnterMenu(content)) => crate::ui_controls::enter_popover(content),
+            Some(Effect::ReturnFocus(opener)) => crate::ui_controls::return_focus(opener),
             Some(Effect::ReadRun(run)) => {
                 if let Some((card, host)) = receipt_source {
                     self.defer_run_attention(card, run, host);

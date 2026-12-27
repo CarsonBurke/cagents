@@ -475,7 +475,7 @@ impl LifecycleCause {
     pub fn label(self) -> &'static str {
         match self {
             Self::Created => "Created",
-            Self::Edited => "Definition edited",
+            Self::Edited => "Edited",
             Self::Enabled => "Enabled",
             Self::Disabled => "Disabled",
             Self::Removed => "Removed",

@@ -1716,8 +1716,8 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
             "at {width} px the instructions start folded"
         );
         let actions = outline.last("Run now…");
-        let summary = outline.last("Every day at 09:00 · /fixture");
-        let disclosure = outline.last("Show instructions and launch settings");
+        let summary = outline.last("Paused · Every day at 09:00 · /fixture");
+        let disclosure = outline.last("Show instructions and settings");
         let runs = outline.last("Run history");
         let lifecycle = outline.last("Show changes");
         let name = outline.last("Daily review");
@@ -1742,7 +1742,7 @@ fn selected_automation_leads_with_its_actions_and_folds_its_instructions() {
     assert!(state.update(Action::ToggleLaunchSettings).is_none());
     let outline = Outline::of(&state, 900.0, 4000.0);
     let instructions = outline.text(prompt);
-    assert!(outline.last("Hide instructions and launch settings").y < instructions.y);
+    assert!(outline.last("Hide instructions and settings").y < instructions.y);
     assert!(instructions.y < outline.last("Run history").y);
     // Another automation opens folded.
     let mut other = automation();
@@ -3523,8 +3523,9 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     let vancouver = read_in("America/Vancouver");
     let outline = Outline::of(&vancouver, 900.0, 700.0);
     outline.text("acme-api · Next: Tomorrow at 05:30");
-    outline.text("Enabled · Next: Tomorrow at 05:30 (08:30 America/New_York)");
-    outline.text("Weekdays at 08:30 America/New_York · ~/projects/acme-api");
+    outline.text(
+        "Weekdays at 08:30 America/New_York · Next: Tomorrow at 05:30 (08:30 America/New_York) · ~/projects/acme-api",
+    );
     let home = home.to_string_lossy();
     assert!(
         !outline
@@ -3537,8 +3538,7 @@ fn the_list_and_detail_show_paths_from_home_and_times_by_day() {
     // In the schedule's own zone, neither line names it.
     let new_york = Outline::of(&read_in("America/New_York"), 900.0, 700.0);
     new_york.text("acme-api · Next: Today at 08:30");
-    new_york.text("Enabled · Next: Today at 08:30");
-    new_york.text("Weekdays at 08:30 · ~/projects/acme-api");
+    new_york.text("Weekdays at 08:30 · Next: Today at 08:30 · ~/projects/acme-api");
 }
 
 /// A wrong click doesn't cost its whole wait: another automation can be chosen
@@ -9545,4 +9545,182 @@ fn escape_clears_automation_filter_when_non_empty_and_propagates_when_empty() {
         matches!(messages.as_slice(), [Out::Outer]),
         "empty Escape should propagate: {messages:?}"
     );
+}
+
+/// The page of an automation that answers permission prompts, on, with its
+/// `decisions` read.
+fn reviewing(decisions: Vec<Decision>) -> State {
+    let mut reviewer = automation();
+    reviewer.enabled = true;
+    reviewer.definition.when = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    State {
+        rows: vec![reviewer.summary(None)].into(),
+        list_status: ListStatus::Loaded,
+        history_status: HistoryStatus::Loaded,
+        decisions: Some(Decisions {
+            automation: reviewer.id,
+            all: false,
+            list: Some(decisions),
+            error: None,
+        }),
+        selected: Some(reviewer),
+        ..Default::default()
+    }
+}
+
+fn decision(outcome: Outcome, summary: &str, reason: &str) -> Decision {
+    Decision {
+        id: Uuid::new_v4(),
+        session: crate::model::TerminalId::new(),
+        request_id: "request".into(),
+        prompt: "Claude: Edit".into(),
+        outcome,
+        action: None,
+        reason: reason.into(),
+        at_ms: 1_700_000_000_000,
+        reviewer: None,
+        summary: summary.into(),
+        automation: None,
+        firing: None,
+    }
+}
+
+/// Answering what waits is one press: turning it on agreed to what it does.
+#[test]
+fn an_automation_that_answers_prompts_runs_now_without_a_question() {
+    let mut state = reviewing(Vec::new());
+    assert!(buttons(&state, 900.0).contains(&("Run now".into(), true)));
+    let id = state.selected.as_ref().unwrap().id;
+    let sent_now = sent(state.update(Action::RunNow));
+    assert!(
+        matches!(sent_now, Some(Request::RunNow { id: asked, confirmed: true, .. }) if asked == id)
+    );
+    assert!(state.question().is_none());
+    answer(
+        &mut state,
+        Ok(Response::PromptAnswering(Default::default())),
+    );
+    assert_eq!(state.notice.as_deref(), Some(ANSWERING));
+    assert!(state.error.is_none());
+
+    // Its next decision says more than that it was asked to.
+    state.pending = None;
+    let read = state.read_decisions();
+    assert!(read.is_some());
+    answer(
+        &mut state,
+        Ok(Response::PromptDecisions(vec![decision(
+            Outcome::Approved,
+            "Edit a.rs",
+            "",
+        )])),
+    );
+    assert!(state.notice.is_none());
+
+    // That nothing waits is no failure.
+    state.pending = None;
+    state.update(Action::RunNow);
+    answer(
+        &mut state,
+        Err(format!(
+            "Couldn't run it.\n{}",
+            crate::automations::prompts::NOTHING_WAITS
+        )),
+    );
+    assert_eq!(state.notice.as_deref(), Some("No prompts are waiting."));
+    assert!(state.error.is_none());
+
+    state.pending = None;
+    state.selected.as_mut().unwrap().enabled = false;
+    assert!(buttons(&state, 900.0).contains(&("Run now".into(), false)));
+}
+
+/// What is done now and then is in the menu, which any choice closes.
+#[test]
+fn an_automations_menu_holds_what_is_done_now_and_then() {
+    let mut state = reviewing(Vec::new());
+    let named = |state: &State, name: &str| {
+        buttons(state, 900.0)
+            .iter()
+            .any(|(button, _)| button == name)
+    };
+    assert!(named(&state, "More actions") && !named(&state, "Remove…"));
+    assert!(matches!(
+        state.update(Action::Menu(true)),
+        Some(Effect::EnterMenu(_))
+    ));
+    assert_eq!(state.menu_open, state.selected.as_ref().map(|open| open.id));
+    let opener = question_opener_id(Question::RemoveAutomation);
+    assert!(matches!(
+        state.update(Action::DismissMenu(opener.clone())),
+        Some(Effect::ReturnFocus(to)) if to == opener
+    ));
+    assert!(state.menu_open.is_none());
+
+    state.update(Action::Menu(true));
+    assert!(state.update(Action::Remove).is_none());
+    assert!(state.menu_open.is_none());
+    assert!(matches!(
+        state.question(),
+        Some((_, Question::RemoveAutomation))
+    ));
+}
+
+/// A run that decided prompts is told by its decisions; one that didn't get
+/// that far has nothing else to tell of it.
+#[test]
+fn runs_that_decided_prompts_are_listed_by_their_decisions() {
+    use crate::automations::FiringState;
+    let mut state = reviewing(vec![decision(Outcome::Approved, "Edit a.rs", "Asked for")]);
+    let mut run = history_firing(100, FiringState::Succeeded);
+    run.automation = state.selected.as_ref().unwrap().id;
+    run.trigger = crate::automations::Trigger::PermissionPrompts {
+        request: Uuid::new_v4(),
+        prompts: 1,
+    };
+    state.history = vec![run.clone()].into();
+    let says = |state: &State, text: &str| {
+        Outline::of(state, 900.0, 2000.0)
+            .texts
+            .iter()
+            .any(|(said, _)| said == text)
+    };
+    assert!(says(&state, "Approved · Edit a.rs"));
+    assert!(!says(&state, "Unfinished runs"));
+    run.state = FiringState::Failed;
+    state.history = vec![run].into();
+    assert!(says(&state, "Unfinished runs"));
+    assert!(says(
+        &state,
+        "When an agent asks for permission, in every project"
+    ));
+}
+
+#[test]
+fn a_decision_names_what_was_asked_without_marks_or_whole_paths() {
+    for (recorded, shown) in [
+        (
+            "Edit /home/me/projects/shop/src/cart.rs (+4 more, asks for more)",
+            "Edit src/cart.rs (+4 more)",
+        ),
+        (
+            "Move /home/me/a/b.rs \u{2192} /home/me/c/d.rs",
+            "Move a/b.rs \u{2192} c/d.rs",
+        ),
+        ("Edit src/cart.rs", "Edit src/cart.rs"),
+        ("Write /notes.md", "Write /notes.md"),
+        (
+            "Bash: cd site && \u{2026} (asks for more)",
+            "Bash: cd site &&",
+        ),
+        // What a command names is what it runs on.
+        ("Run: rm -rf /home/me/a/b/c", "Run: rm -rf /home/me/a/b/c"),
+        ("Run: f(x) (in /srv/app)", "Run: f(x) (in /srv/app)"),
+        ("Run: (cd a; ls)", "Run: (cd a; ls)"),
+        ("", ""),
+    ] {
+        assert_eq!(asked(recorded), shown);
+    }
 }

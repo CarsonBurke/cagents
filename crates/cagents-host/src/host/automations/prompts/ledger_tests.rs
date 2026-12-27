@@ -1094,3 +1094,43 @@ fn restored_decisions_fence_reemitted_prompts_without_blocking_new_ones() {
         [((session, "1".into()), reused_raw)]
     );
 }
+
+/// What was left for the person goes back only to the automation asked, and
+/// only while a session still shows it.
+#[test]
+fn a_prompt_left_for_the_person_is_taken_back_when_they_ask() {
+    let session = TerminalId::new();
+    let (left, gone) = (request("r1", "Run tests"), request("r2", "Push"));
+    let mut ledger = Ledger::default();
+    ledger.settle_untracked([(session, left.clone()), (session, gone)], 0);
+    ledger.observe(to_a([(session, left.clone())]), none(), 1);
+    assert!(due_for(&ledger, A).is_empty());
+
+    let given = ledger.take_back(A, [(session, left.clone())], 2);
+    assert_eq!(given, [(session, "r1".to_owned())]);
+    assert_eq!(due_for(&ledger, A).len(), 1);
+    // The next look finds it as it is, and deciding it settles it again.
+    ledger.observe(to_a([(session, left.clone())]), none(), 3);
+    start(&mut ledger, A);
+    let key = (session, "r1".to_owned());
+    assert!(ledger.take_back(A, [(session, left.clone())], 4).is_empty());
+    assert_eq!(ledger.claim(&key, &left, 5), Claim::Current);
+    ledger.observe(to_a([(session, left)]), none(), 6);
+    assert!(due_for(&ledger, A).is_empty());
+}
+
+/// A prompt whose runs failed is tried at once rather than after its wait.
+#[test]
+fn asking_tries_a_failed_prompt_without_waiting() {
+    let session = TerminalId::new();
+    let prompt = request("r1", "Run tests");
+    let mut ledger = Ledger::default();
+    ledger.observe(to_a([(session, prompt.clone())]), none(), 0);
+    start(&mut ledger, A);
+    ledger.end_turn(A);
+    let key = (session, "r1".to_owned());
+    assert!(ledger.retry(&key, &prompt, 1_000));
+    assert!(due_at(&ledger, A, 2_000).is_empty());
+    ledger.take_back(A, [(session, prompt)], 2_000);
+    assert_eq!(due_at(&ledger, A, 2_000).len(), 1);
+}
