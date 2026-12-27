@@ -1050,6 +1050,57 @@ fn pending_mail_for_an_offline_lineage_needs_no_retry() {
     assert_eq!(courier.handle.deliver(&host, true).unwrap(), None);
 }
 
+/// Mail for one that is away is left out of each pass, so what brings the
+/// recipient back has to have the courier look at it again. Nothing else would
+/// for as long as the mail is kept.
+#[test]
+fn mail_is_given_as_soon_as_its_recipient_is_back() {
+    let fixture = Delivering::new(&["Read when you return"]);
+    fixture
+        .host
+        .services()
+        .set_execution_registry(Some(fixture.registry.clone()));
+    let away = fixture
+        .host
+        .lock()
+        .unwrap()
+        .chats
+        .remove(&fixture.session)
+        .unwrap();
+    let courier = fixture.courier.clone();
+    let (reported, passes) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        courier.run_with(
+            || Ok(()),
+            |host| {
+                let due = courier.deliver(host, true)?;
+                reported.send(due).unwrap();
+                Ok(due)
+            },
+        );
+    });
+    let first = passes.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first, None, "only an edge may bring the next pass");
+    assert_eq!(fixture.states(), fixture.all(State::Pending));
+
+    {
+        let mut state = fixture.host.lock().unwrap();
+        state.chats.insert(fixture.session, away);
+        state.chat_added(fixture.session);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while fixture.states() != fixture.all(State::Delivered) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        passes
+            .recv_timeout(left)
+            .expect("the courier slept through its recipient's return");
+    }
+    assert_eq!(fixture.actor.prompt_texts().len(), 1);
+    fixture.courier.0.state.lock().unwrap().stopped = true;
+    fixture.courier.0.wait.wake();
+    thread.join().unwrap();
+}
+
 #[test]
 fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
     let directory = tempfile::tempdir().unwrap();
@@ -4966,7 +5017,10 @@ fn retarget_exact_messages_prefers_paned_half_over_older_paneless_half() {
     // Both halves are in `live`, with the pane-less older half sorting first by UUID.
     let live = BTreeMap::from([(older, lineage), (paned, lineage)]);
     store.retarget_exact_messages(&live).unwrap();
-    let heads = store.delivery_heads(10).unwrap().0;
+    let heads = store
+        .delivery_heads(10, &BTreeSet::from([lineage]))
+        .unwrap()
+        .0;
     assert_eq!(heads.len(), 1);
     assert_eq!(heads[0].exact, Some(paned));
 }

@@ -1377,6 +1377,9 @@ impl Cagents {
                     }
                     ReadFailure::Failed(_) => {
                         was_disconnected = self.device_ui.disconnected.remove(&project_id);
+                        if was_disconnected {
+                            self.device_ui.statuses.reconnected(project_id);
+                        }
                         self.device_ui.probe.forget(project_id);
                         Some(TransientNotice::warning(Raised::Background, reason.clone()))
                     }
@@ -1476,26 +1479,18 @@ impl Cagents {
             .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
-        // One that appeared or changed branch is read while the others rest,
-        // but not before Git has written its files: `git worktree add` locks
-        // it for that long, and until then most of them look deleted.
+        // One that appeared or changed branch is read while the others rest.
         let mut unread = Vec::new();
-        let being_written = |record: &WorktreeRecord| {
-            record.lock.locked && record.lock.reason.as_deref() == Some("initializing")
-        };
         project.worktrees = records
             .iter()
             .map(|record| {
                 let Some(mut row) = shown.remove(&record.id) else {
-                    if !being_written(record) {
-                        unread.push(record.path.clone());
-                    }
+                    unread.push(record.path.clone());
                     return SidebarWorktree::from_repository(record, None);
                 };
-                let (was_on, was_locked) = (row.branch.clone(), row.locked);
+                let was_on = row.branch.clone();
                 row.apply_repository(record, None, None);
-                let unlocked = was_locked && !row.locked;
-                if (row.branch != was_on || unlocked) && !being_written(record) {
+                if row.branch != was_on {
                     unread.push(record.path.clone());
                 }
                 row
@@ -1528,6 +1523,9 @@ impl Cagents {
             }
         }
         let was_disconnected = self.device_ui.disconnected.remove(&project_id);
+        if was_disconnected {
+            self.device_ui.statuses.reconnected(project_id);
+        }
         // The device answered: any project still lost is read now.
         self.device_ui.probe.recovered(project_id, Instant::now());
         self.refresh_ui.finished(project_id, true);
@@ -1549,8 +1547,15 @@ impl Cagents {
                 }
             }
         }
+        let unwritten = records
+            .iter()
+            .filter(|record| record.lock.reason.as_deref() == Some(GIT_INITIALIZING))
+            .map(|record| record.path.clone())
+            .collect();
         let github = self.device_checkouts_listed(project_id, records, asked);
-        self.device_ui.statuses.owe(project_id, unread);
+        self.device_ui
+            .statuses
+            .listed(project_id, unread, unwritten);
         let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device

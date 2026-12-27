@@ -841,11 +841,12 @@ impl RepositoryRuntime {
 
     /// The comparison's menu, for the lines selected as it opens. `review` is
     /// the pull request it is part of, if any.
-    pub(super) fn diff_text_menu(
+    pub(super) fn diff_text_menu<R: DiffReviewHost, M: Clone + 'static>(
         &self,
         card: CardId,
-        review: Option<DiffReviewContext<'_>>,
-    ) -> Vec<widget::menu::Tree<RepositoryAction>> {
+        review: Option<DiffReviewContext<'_, R>>,
+        wrap: impl Fn(RepositoryAction) -> M,
+    ) -> Vec<widget::menu::Tree<M>> {
         let lines = self.selected_diff_lines();
         let nothing = lines.is_none().then_some("Nothing is selected");
         let changes = lines.is_some_and(|(lines, _)| lines.has_change());
@@ -906,8 +907,8 @@ impl RepositoryRuntime {
             .selection()
             .is_some_and(|selection| !selection.is_empty());
         text_menu(groups, selected, &|command| match (command, &comment) {
-            (DiffTextCommand::Comment, Some(comment)) => comment.clone(),
-            _ => self.text_action(card, command),
+            (DiffTextCommand::Comment, Some(comment)) => wrap(comment.clone()),
+            _ => wrap(self.text_action(card, command)),
         })
     }
 

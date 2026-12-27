@@ -451,29 +451,34 @@ pub enum PullRequestCheckRollup {
 }
 
 impl PullRequestCheckRollup {
+    /// Its conclusion once it completed, and what it is doing until then.
+    fn state(&self) -> &RemoteValue {
+        match self {
+            Self::CheckRun {
+                status, conclusion, ..
+            } => conclusion
+                .as_ref()
+                .filter(|value| status.0 == "COMPLETED" && !value.0.is_empty())
+                .unwrap_or(status),
+            Self::StatusContext { state, .. } => state,
+        }
+    }
+
     /// It in the shape of `gh pr checks`, linking `otherwise` where GitHub
     /// gave no link of its own.
     fn summary(&self, otherwise: &Url) -> PullRequestCheck {
-        let (name, state, link, started_at, completed_at, workflow, event) = match self {
+        let state = self.state();
+        let (name, link, started_at, completed_at, workflow, event) = match self {
             PullRequestCheckRollup::CheckRun {
                 name,
-                status,
-                conclusion,
                 details_url,
                 started_at,
                 completed_at,
                 workflow_name,
                 event,
+                ..
             } => (
                 name,
-                if status.0 == "COMPLETED" {
-                    conclusion
-                        .as_ref()
-                        .filter(|value| !value.0.is_empty())
-                        .unwrap_or(status)
-                } else {
-                    status
-                },
                 details_url,
                 started_at.clone(),
                 completed_at.clone(),
@@ -482,12 +487,11 @@ impl PullRequestCheckRollup {
             ),
             PullRequestCheckRollup::StatusContext {
                 context,
-                state,
                 target_url,
                 created_at,
+                ..
             } => (
                 context,
-                state,
                 target_url,
                 created_at.clone(),
                 None,
@@ -495,17 +499,8 @@ impl PullRequestCheckRollup {
                 String::new(),
             ),
         };
-        let bucket = match state.0.as_str() {
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" => "pass",
-            "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED"
-            | "STARTUP_FAILURE" | "STALE" => "fail",
-            "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED" => {
-                "pending"
-            }
-            _ => "unknown",
-        };
         PullRequestCheck {
-            bucket: RemoteValue(bucket.into()),
+            bucket: RemoteValue(bucket_of(&state.0).into()),
             completed_at,
             description: String::new(),
             event,
@@ -521,7 +516,55 @@ impl PullRequestCheckRollup {
     }
 }
 
+/// The bucket `gh pr checks` puts a check in `state` in.
+fn bucket_of(state: &str) -> &'static str {
+    match state {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => "pass",
+        "FAILURE" | "ERROR" | "CANCELLED" | "TIMED_OUT" | "ACTION_REQUIRED" | "STARTUP_FAILURE"
+        | "STALE" => "fail",
+        "PENDING" | "EXPECTED" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED" => "pending",
+        _ => "unknown",
+    }
+}
+
+/// What a check in `state` and gh's `bucket` counts as. gh's coarse buckets
+/// treat cancellation as failure and skips as passes, so those conclusions
+/// come first.
+fn counted_as(state: &str, bucket: &str) -> Option<crate::work::CheckState> {
+    use crate::work::CheckState;
+    match (state, bucket) {
+        ("CANCELLED", _) => Some(CheckState::Cancelled),
+        ("SKIPPED", _) => Some(CheckState::Skipped),
+        (_, "pass") => Some(CheckState::Passed),
+        (_, "fail") => Some(CheckState::Failed),
+        (_, "pending") => Some(CheckState::Pending),
+        _ => None,
+    }
+}
+
 impl PullRequest {
+    /// What each of [`Self::check_summaries`] counts as. A board counts the
+    /// checks of every pull request on it each time it is read, so they are
+    /// only made into summaries where a later run may have replaced one: that
+    /// takes a check that was cancelled.
+    fn check_states(&self) -> Vec<Option<crate::work::CheckState>> {
+        let listed = self.status_check_rollup.as_deref().unwrap_or_default();
+        if listed.iter().any(|check| check.state().0 == "CANCELLED") {
+            return self
+                .check_summaries()
+                .iter()
+                .map(PullRequestCheck::work_state)
+                .collect();
+        }
+        listed
+            .iter()
+            .map(|check| {
+                let state = check.state().0.as_str();
+                counted_as(state, bucket_of(state))
+            })
+            .collect()
+    }
+
     /// Whether the rollup has checks its listing left out, past the pages
     /// read, so only its own state speaks for them.
     pub fn has_unlisted_checks(&self) -> bool {
@@ -629,19 +672,25 @@ impl PullRequestCheck {
     /// failed counts however often it runs again, and one that was skipped ran
     /// nothing in its place.
     fn replaces(&self, cancelled: &Self) -> bool {
-        // When they finished doesn't order them: an older run can outlast a
-        // newer one that was cancelled.
-        let later = match (self.run_and_job(), cancelled.run_and_job()) {
-            (Some(run), Some(cancelled)) => run > cancelled,
-            // GitHub writes every time in UTC, so their text orders them. One
-            // still to finish may have no start yet.
-            _ => self.bucket.0 == "pending" || self.started_at > cancelled.started_at,
-        };
+        // Every pair of a commit's checks is asked about, and few of them are
+        // of one that was cancelled, so their links are only read last.
         cancelled.state.0 == "CANCELLED"
             && !matches!(self.state.0.as_str(), "CANCELLED" | "SKIPPED")
             && !self.workflow.is_empty()
             && self.run_of() == cancelled.run_of()
-            && later
+            && self.is_later_than(cancelled)
+    }
+
+    /// Whether this began after `other`, a run of the same check. When they
+    /// finished doesn't order them: an older run can outlast a newer one that
+    /// was cancelled.
+    fn is_later_than(&self, other: &Self) -> bool {
+        match (self.run_and_job(), other.run_and_job()) {
+            (Some(run), Some(other)) => run > other,
+            // GitHub writes every time in UTC, so their text orders them. One
+            // still to finish may have no start yet.
+            _ => self.bucket.0 == "pending" || self.started_at > other.started_at,
+        }
     }
 
     /// The Actions run and job its link names. GitHub numbers both as it makes
@@ -655,18 +704,9 @@ impl PullRequestCheck {
         Some((run.parse().ok()?, job.parse().ok()?))
     }
 
-    /// The check's actual state. gh's coarse buckets treat cancellation as
-    /// failure and skips as passes, so inspect those conclusions first.
+    /// The check's actual state, whatever gh's bucket makes of it.
     pub fn work_state(&self) -> Option<crate::work::CheckState> {
-        use crate::work::CheckState;
-        match (self.state.0.as_str(), self.bucket.0.as_str()) {
-            ("CANCELLED", _) => Some(CheckState::Cancelled),
-            ("SKIPPED", _) => Some(CheckState::Skipped),
-            (_, "pass") => Some(CheckState::Passed),
-            (_, "fail") => Some(CheckState::Failed),
-            (_, "pending") => Some(CheckState::Pending),
-            _ => None,
-        }
+        counted_as(&self.state.0, &self.bucket.0)
     }
 }
 
@@ -1778,6 +1818,48 @@ impl GitHubError {
             Self::Renamed(_)
             | Self::Validation(GitHubValidationError::InvalidPullRequestUrl(_)) => true,
             Self::InvalidResponse { source, .. } => source.answers_another_repository(),
+            _ => false,
+        }
+    }
+
+    /// Whether GitHub failed, or took too long, to answer, as it does when a
+    /// query asks too much of it. A failure to connect, a refusal and a rate
+    /// limit say nothing of the query.
+    ///
+    /// Our own time limit on `gh` counts too, though nothing then tells a slow
+    /// answer from a network that hangs. A caller that asks for less at once
+    /// waits that limit out twice on such a network, and goes on asking for
+    /// less once it is back.
+    pub fn is_unanswered(&self) -> bool {
+        // What GitHub says of a GraphQL query that runs too long or takes too
+        // many resources, under a status of 200, 502 or 504. It may come with
+        // part of the answer.
+        let gave_up = |said: &str| {
+            [
+                "Something went wrong while executing your query",
+                "couldn't respond to your request in time",
+                "Resource limits for this query exceeded",
+            ]
+            .iter()
+            .any(|message| said.contains(message))
+        };
+        let status = |stdout: &[u8]| {
+            let headers = &stdout[..stdout.len() - graphql_body(stdout).len()];
+            http_status(headers).is_some_and(|status| (500..600).contains(&status))
+        };
+        if self.rate_limit().is_some() {
+            return false;
+        }
+        match self {
+            Self::Process(failure) => {
+                failure.kind == ProcessFailureKind::TimedOut
+                    || status(&failure.stdout)
+                    || gave_up(&String::from_utf8_lossy(&failure.stderr))
+            }
+            Self::InvalidResponse { source, process } => {
+                status(&process.stdout) || source.is_unanswered()
+            }
+            Self::Inspection(message) => gave_up(message),
             _ => false,
         }
     }

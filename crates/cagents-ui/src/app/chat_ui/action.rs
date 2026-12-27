@@ -220,7 +220,7 @@ pub enum Action {
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// The person has chats and automations in this project use this key or
-    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    /// gateway of its settings; see [`cagents_project_trust::payer`].
     UseProjectPayer(String, String),
     /// That answer was kept, or why not.
     ProjectPayerKept(Result<(), String>),

@@ -41,13 +41,16 @@ BUILD_INPUTS = ["src/github*", "src/control/gh.rs", "src/control.rs", "src/modul
                 "crates/cagents-cli/Cargo.toml",
                 "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
                 "crates/cagents-cli/src/main.rs", "crates/cagents-cli/src/control.rs",
-                "crates/cagents-cli/src/control/gh.rs", "build/*.rs",
+                "crates/cagents-cli/src/control/gh.rs",
+                "crates/cagents-build-meta/Cargo.toml", "crates/cagents-build-meta/src/*",
                 "src/instance*", "crates/cagents-os/Cargo.toml",
                 "crates/cagents-os/src/*",
                 "crates/cagents-ids/Cargo.toml", "crates/cagents-ids/src/*",
                 "crates/cagents-install/Cargo.toml", "crates/cagents-install/src/*",
                 "crates/cagents-repository/Cargo.toml",
                 "crates/cagents-repository/src/*",
+                "crates/cagents-project-trust/Cargo.toml",
+                "crates/cagents-project-trust/src/*",
                 "Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain*", "mise.toml"]
 
 
@@ -212,8 +215,8 @@ def build_context(root, source_ref):
                    source_ref + "^{commit}").decode().strip()
     # ls-files-style path globs also include nested GitHub/process modules.
     files = git(root, "ls-tree", "-r", "-z", revision, "--", "src", "Cargo.toml",
-                "Cargo.lock", "build.rs", "build", "crates/cagents-cli", "crates/cagents-os",
-                "crates/cagents-repository",
+                "Cargo.lock", "build.rs", "crates/cagents-build-meta", "crates/cagents-cli", "crates/cagents-os",
+                "crates/cagents-repository", "crates/cagents-project-trust",
                 "rust-toolchain.toml", "rust-toolchain", "mise.toml")
     relevant = [entry for entry in files.split(b"\0") if entry and any(
         fnmatch.fnmatchcase(os.fsdecode(entry.split(b"\t", 1)[1]), pattern)

@@ -27,6 +27,7 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-pull-request-signals = { path = "../cagents-pull-request-signals" }
 yaml-rust.workspace = true
 regex.workspace = true
 unicode-casefold.workspace = true
@@ -77,6 +78,7 @@ resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 # 0.21.2 stopped recursing into each element, which overflowed the stack.
 roxmltree = "0.21.3"
 jiff.workspace = true
+semver.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 thiserror.workspace = true

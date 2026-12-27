@@ -334,7 +334,7 @@ fn acp_spawn_applies_settings_before_prompt_and_preserves_plan_for_followup() {
         let (_caller, observer) = UnixStream::pair().unwrap();
         let peer = daemon::peer_credentials(&observer).unwrap();
         assert!(
-            !daemon::peer_requires_session_authority(&observer, peer),
+            !cagents_daemon_process::peer_requires_session_authority(&observer, peer),
             "run the full CLI and daemon qualification from an external User session"
         );
     }

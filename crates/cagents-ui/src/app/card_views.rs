@@ -117,9 +117,8 @@ impl Cagents {
         if let Some(comment) =
             review.file_comment_control(modal_open, pane.runtime.can_show_file_discussion())
         {
-            review_controls.push(comment.map(move |action| {
-                Message::Repository(RepositoryAction::Review { card: id, action })
-            }));
+            review_controls
+                .push(comment.map(move |action| Message::PullRequestReview { card: id, action }));
         }
         review_controls.push(file_panel_toggle().into());
         if review.shows_description() {
@@ -133,10 +132,9 @@ impl Cagents {
             pane.runtime
                 .shows_diff()
                 .then(|| repository_widget::DiffReview {
-                    stepper: None,
-                    action: None,
                     files: [false, true]
                         .map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+                    ..Default::default()
                 }),
             Message::Repository,
         ) {
@@ -185,7 +183,12 @@ impl Cagents {
                     Some(review),
                     self.tab_focus(),
                 )
-                .map(Message::Repository),
+                .map(move |action| match action {
+                    repository_widget::DiffViewAction::Repository(action) => {
+                        Message::Repository(*action)
+                    }
+                    repository_widget::DiffViewAction::Review(action) => in_review(action),
+                }),
             );
         } else {
             let explain = self.review_explained_in_main_area(id, collapsed);
@@ -713,7 +716,7 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
-                let body = repository_widget::view_with_review(id, runtime, None, self.tab_focus())
+                let body = repository_widget::view_with_tab_focus(id, runtime, self.tab_focus())
                     .map(Message::Repository);
                 widget::container(body)
                     .width(Length::Fill)

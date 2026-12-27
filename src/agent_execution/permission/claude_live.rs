@@ -579,7 +579,9 @@ fn is_strictly_readonly_allow_rule(rule: &str) -> bool {
 /// Reads a settings file non-blockingly and with a hard byte bound, returning
 /// `Ok(None)` when absent, `Ok(Some(bytes))` for a regular file within the
 /// limit, and `Err(())` for FIFOs, unreadable files, or oversized files.
-pub(crate) fn read_regular_settings_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+#[doc(hidden)]
+#[allow(clippy::result_unit_err)]
+pub fn read_regular_settings_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     #[cfg(unix)]
     let open = {
         use std::os::unix::fs::OpenOptionsExt;

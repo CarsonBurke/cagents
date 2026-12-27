@@ -11,6 +11,19 @@
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use cagents::*;
+pub use cagents_project_trust as project_trust;
+
+pub mod daemon {
+    pub use cagents::daemon::*;
+    #[cfg(target_os = "macos")]
+    pub use cagents_daemon_process::descendants;
+    #[cfg(target_os = "linux")]
+    pub use cagents_daemon_process::{HostedAncestry, hosted_ancestry};
+    pub use cagents_daemon_process::{
+        adopted_orphans, child_events, child_reaper, hosted_work, owned_children, peer_process,
+        peer_requires_session_authority, process_scope,
+    };
+}
 
 pub mod handoff;
 pub mod stopped_turns;

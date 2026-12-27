@@ -483,8 +483,7 @@ impl LocalHandle {
                     release_native: release_native.clone(),
                     detached_work: detached_work.clone(),
                     close_cause,
-                    pending_stop: None,
-                    stop_causes: Default::default(),
+                    stops: Default::default(),
                     retain_cleanup_receipt: retain_cleanup_receipt.clone(),
                     provider_parked,
                     incoming,
@@ -1720,7 +1719,11 @@ impl LocalHandle {
     ) -> Result<crate::chat::find::Found, String> {
         use crate::chat::find::{Earlier, Side, Start};
         let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let had_earlier = store().has_provider_earlier();
+        let had_earlier = {
+            let mut store = store();
+            store.flush_pending()?;
+            store.has_provider_earlier()
+        };
         let mut found = self.0.cache_reader.find(request)?;
         let later = match request.message {
             Some(side) => side == Side::Later,

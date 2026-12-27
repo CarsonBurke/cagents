@@ -39,7 +39,7 @@ pub fn read_job(state: &Path) -> Result<Option<UpdateJob>, UpdateError> {
     }
 }
 
-pub(super) fn write_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
+pub fn write_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
     write_state_file(state, "status.json", job)
 }
 
@@ -100,7 +100,7 @@ fn replace_state_file(
     }
     result
 }
-pub(super) fn acquire_lock(state: &Path) -> Result<crate::instance::OwnedLock, UpdateError> {
+pub fn acquire_lock(state: &Path) -> Result<crate::instance::OwnedLock, UpdateError> {
     lock_file(open_worker_lock(state)?)
 }
 

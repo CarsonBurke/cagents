@@ -1279,15 +1279,11 @@ impl Cagents {
         chords: &crate::shortcut_hints::EditorChords,
     ) -> repository_widget::DiffReview<Message> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
-            return repository_widget::DiffReview {
-                stepper: None,
-                action: None,
-                files: [false; 2],
-            };
+            return repository_widget::DiffReview::default();
         };
         let review = self.review_position(card);
         let modal_open = self.modal_is_open();
-        let mut stepper = review.as_ref().and_then(|(key, scope, position)| {
+        let stepper = review.as_ref().and_then(|(key, scope, position)| {
             let count = position.files.len();
             let [previous, next] =
                 [false, true].map(|forward| self.review_neighbor(key, scope, position, forward));
@@ -1323,23 +1319,8 @@ impl Cagents {
             })
         });
         let source = self.source_control_for_worktree(&runtime.descriptor.worktree);
-        if let Some((state, sentence)) = comparison_state(runtime, source) {
-            let stepper = stepper.get_or_insert_with(|| repository_widget::FileStepper {
-                position: String::new(),
-                description: String::new(),
-                previous: None,
-                next: None,
-                previous_chord: chords.previous_file.clone(),
-                next_chord: chords.next_file.clone(),
-            });
-            if stepper.position.is_empty() {
-                stepper.position = state.into();
-                stepper.description = sentence.into();
-            } else {
-                stepper.position = format!("{state} · {}", stepper.position);
-                stepper.description = format!("{sentence}. {}", stepper.description);
-            }
-        }
+        let note = comparison_state(runtime, source)
+            .map(|(label, description)| repository_widget::ComparisonNote { label, description });
         let source = source.filter(|_| !runtime.resolves_comparison());
         // An agent that staged the file being read leaves the button as it
         // was, with nothing to do: a press meant to stage must not unstage.
@@ -1356,6 +1337,7 @@ impl Cagents {
                 return repository_widget::DiffReview {
                     stepper,
                     action: None,
+                    note,
                     files: [false; 2],
                 };
             }
@@ -1365,14 +1347,16 @@ impl Cagents {
             Some((_, ReviewScope::Changes(ChangeArea::Conflict), _))
         );
         let save_first = stage && runtime.is_dirty();
-        let label = if !stage {
-            "Unstage file"
+        let (label, short) = if !stage {
+            ("Unstage file", "Unstage")
         } else if save_first {
-            "Save and stage"
+            // The button stays as wide as it was: its tooltip says that
+            // staging saves the edits first.
+            ("Save and stage", "Stage")
         } else if conflict {
-            "Mark resolved"
+            ("Mark resolved", "Mark resolved")
         } else {
-            "Stage file"
+            ("Stage file", "Stage")
         };
         let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
@@ -1405,16 +1389,12 @@ impl Cagents {
             stepper,
             action: Some(repository_widget::ReviewAction {
                 label,
-                labels: &[
-                    "Stage file",
-                    "Save and stage",
-                    "Mark resolved",
-                    "Unstage file",
-                ],
+                short,
                 message,
                 disabled_reason: disabled_reason.map(str::to_owned),
                 chord: crate::shortcut_hints::fixed_chord(STAGE_SHORTCUT).map(str::to_owned),
             }),
+            note,
             files: [false; 2],
         }
     }

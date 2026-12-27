@@ -17,6 +17,7 @@
 - [Work board polling](#work-board-polling)
 - [Git watcher during builds](#git-watcher-during-builds)
 - [Saved Codex transcript pages](#saved-codex-transcript-pages)
+- [Saved Claude transcript pages](#saved-claude-transcript-pages)
 - [Reference results](#reference-results)
 
 These workloads are opt-in, local, and non-gating. Never compare unoptimized
@@ -320,7 +321,8 @@ counts each connection the window opens to it: the lines between two latencies
 say how many a step needed. To compare two revisions over a slow link, set
 [the fixture device's delay](fixtures.md#a-device), take the same steps
 with `--ui-trace`, and read the lines of both logs; run once without the delay
-too, to see that nothing got slower nearby.
+too, to see that nothing got slower nearby. `scripts/device-traffic` says what
+those connections were for.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
 these and the ordinary debug lines, so no timed step includes waiting for a busy
@@ -406,11 +408,11 @@ tests and headless `frame_cost::measurements` workloads do not replace native
 measurements, selection/Copy/accessibility validation, or complete history
 preservation.
 
-The focused recorder tests require the UI lane; include `development` for
-output-custody tests:
+The focused recorder tests live in `cagents-ui-transcript`; include
+`development` for output-custody tests:
 
 ```sh
-cargo test --locked --no-default-features --features development,ui --lib performance::chat_stage::recording::tests
+cargo test --locked --no-default-features -p cagents-ui-transcript --features development --lib chat_stage::recording::tests
 ```
 
 Run builds and tests only through the repository's serialized admission process.
@@ -1156,6 +1158,28 @@ What to know before comparing:
 - The host is shared, and one with less free memory swaps more or makes an app
   collect garbage sooner. Take the CPU column as indicative only.
 
+## Memory a process has freed
+
+glibc raises its limits with the largest block a process has freed: blocks of
+up to 32 MiB then come from malloc's arenas, and each arena keeps up to 64 MiB
+of free memory at its end. One long transcript read on each of a few threads is
+enough to get there. `cagents::heap` therefore fixes both limits at 1 MiB for
+the daemon and for the `--cagents-native-actor` processes of Claude,
+Antigravity, Muse and Oh My Pi chats, and the daemon shares eight arenas
+between its threads. A chat's process also returns the free pages between its
+live allocations 2 s after it has read its history, and 2 s after its provider
+is paused. Codex's `--cagents-native-holder` processes and terminals' holders
+start before `main` and keep glibc's limits.
+
+The cost is faulting in fresh pages for each block of 1 MiB or more. On an idle
+Ryzen workstation, allocating, filling and freeing 3 MiB takes about 0.44 ms
+instead of 0.02, and growing a string to 4 MiB by doubling 0.6 ms instead of
+0.03. On fw16 under load both are several times that.
+
+To try other limits, set `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
+`MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` in the daemon's environment; each one
+set there replaces the built-in value. #11590 compares several.
+
 ## Idle retained actors
 
 Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
@@ -1257,8 +1281,10 @@ the files of the worktrees a session runs in and of the primary checkout,
 then those with uncommitted changes or work in the last three hours. A scan
 follows an event and reads only what it moved: the worktree list after a
 topology change, the refs after a ref or configuration change, and the
-status of each worktree the event named or whose branch moved. A worktree
-whose files are not watched is read every 15 s only while an agent works
+status of each worktree the event named or whose branch moved. Where a new
+registration may have missed events, it also reads the worktrees whose index
+changed since their last read, or whose own branch's or shared settings did. A
+worktree whose files are not watched is read every 15 s only while an agent works
 there or its files changed in the last four minutes, and once when a window
 starts watching the board with its status more than 15 minutes old. A
 request for a fresh board re-reads every worktree. A project whose
@@ -1266,10 +1292,23 @@ bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
 
-GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
-lookup for a checked-out branch whose pull request someone else opened. While
-a board is being read, listings refresh every 30 seconds; otherwise every 10
-minutes, enough to keep merges and pins current. Failures back off, and a
+GitHub is read with `gh`. While a board is being read, each repository is asked
+every 30 seconds, otherwise every 10 minutes, enough to keep merges and pins
+current. Repositories several projects share are asked about once. A poll
+starts with a conditional REST request for the user's latest changes there; a
+`304` costs none of the account's rate limit. The user's pull requests are read
+again only when that shows a change, while checks run or GitHub works out a
+merge, or once the last read is old: 5 minutes while watched, 30 minutes
+otherwise or with nothing open. That read is one GraphQL request per 25 open
+pull requests, up to 50, which counts their checks by state, and one more per 10
+whose counts, commit or date moved, which lists theirs. If GitHub fails to
+answer it, or takes too long, every check is listed at once instead, and for the
+next 30 minutes. Every check is listed again,
+10 pull requests to a request and one request per further hundred checks of any
+of them, when someone asks for a refresh, when the last read is over 10 minutes
+old, and every 15 minutes: two checks run again can trade places without
+changing the counts. A checked-out branch whose pull request someone else
+opened costs one cached lookup. Failures back off, and a
 project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
 or listing from the last five seconds. It, and a merge made in cagents, also ask
 sooner about checked-out branches with someone else's pull request or none: one
@@ -1335,6 +1374,43 @@ against `9b8523e9a` (after), when every worktree was still polled:
 | `git status` per second | 15.79 | 2.47 |
 | Git CPU, % of one core | 7.22 | 1.71 |
 | Daemon CPU, % of one core | 1.83 | 0.45 |
+
+### When the default branch moves
+
+Every branch and detached checkout is compared with the default branch, so all
+of them are compared again when it moves. One `git for-each-ref` counted the
+branches. Each detached checkout, which no ref names, took a `git rev-list`,
+and each merged pull request whose head was never fetched took a
+`git merge-base --is-ancestor`, to learn whether the default branch holds the
+local commit.
+
+The last question needs no command: a commit that adds nothing to the default
+branch is one it holds, and the counts already say so. The commits of branches
+and detached checkouts are now counted together in three commands: which of
+them are here, what they all share, and one listing of the commits beyond
+that. A read takes up to 2,048 commits. One that fails, such as for a damaged
+history, is split in half until the commit at fault is alone. That one is
+counted by itself, as are any left without a partner and whatever still fails
+after 32 failures. A read that lists more than 16 MB, about 200,000 commits,
+or takes too long is not split, since each half could take as long again: all
+its commits are counted one at a time.
+
+Git is given commits, never ref names. `git for-each-ref` looks a ref up again
+to compute `%(ahead-behind)`, so beside a branch that has just moved it can
+print the counts of one commit and the ID of another, and unlanded work could
+pass for landed.
+
+Processes and CPU per move of the default branch, replayed with read-only
+commands against two busy projects (Git 2.56.1):
+
+| | Before | After |
+| --- | --- | --- |
+| 445 worktrees, 38 detached, 162 missing merged heads | 201, about 15 s | 3, 0.4 s |
+| 1,032 worktrees, 302 detached, no missing merged heads | 303, 3.6 s | 3, 0.07 s |
+
+An installed 0.2.21 daemon started the same 162 `git merge-base`, for 9.3 s of
+CPU, and 39 `git rev-list`, for 1.7 s, within 12 s of one such move in the
+first project.
 
 ### Watch planning
 
@@ -1457,6 +1533,37 @@ and `RUST_LOG=cagents_chat_host::chat::protocol::codex::rollout=trace`. Sum the 
 turn index scans the whole file and validates candidate turn markers. Its
 record count is the fixture's line count, including the appended turn when
 applicable.
+
+## Saved Claude transcript pages
+
+`cagents transcript` reads a long Claude chat from the last 8 MiB of its
+transcript, and more only when a page needs it. Its reader hands over pages and
+nothing else (`create_claude_history_pages`): the chat's saved title can be
+anywhere in the file, so looking for it reads all of it, and the command takes
+the title from the session list. A window shows the title and still looks for it.
+
+An opt-in host test writes a transcript of the given size and times its newest
+page read both ways, then from an index of the whole file, and checks that all
+three are the same. Build it optimized, then run the harness Cargo names:
+
+```sh
+CARGO_PROFILE_DEV_RUNTIME_OPT_LEVEL=2 scripts/cargo-gate test --locked \
+    --no-default-features -p cagents-host --profile dev-runtime --lib --no-run
+CAGENTS_TRANSCRIPT_MEGABYTES=200 target/dev-runtime/deps/cagents_host-HASH \
+    --ignored --exact --nocapture \
+    host::agent_execution::transcript::tests::measure_claude_page
+```
+
+Three runs each (#11571), on a shared workstation with the file in the page
+cache. The middle column is what the command waited for before:
+
+| Transcript | Page only | Page and title | Whole file indexed, and title |
+| --- | --- | --- | --- |
+| 64 MiB | 13-16 ms | 69-82 ms | 172-191 ms |
+| 200 MiB | 15-16 ms | 210-232 ms | 613-721 ms |
+
+The fixture's records are 4 KB of plain text each. With a real 199 MiB
+transcript, the whole command took 157 ms before.
 
 ## Reference results
 

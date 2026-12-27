@@ -22,8 +22,6 @@ mod carrier;
 use carrier::{Carrier, Greeting, Link, LinkEnd, LinkLifecycle, StartFailure};
 mod identity;
 mod key;
-#[cfg(feature = "ui")]
-pub mod loopback;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use identity::load_or_create as load_or_create_id;
@@ -42,8 +40,6 @@ mod no_start_tests;
 pub mod placement;
 pub mod provision;
 mod reachability;
-#[cfg(feature = "ui")]
-pub mod remote_restart;
 mod shared_ssh;
 pub use shared_ssh::lead_shared_ssh_masters;
 mod ssh_carrier;
@@ -55,9 +51,9 @@ pub use reachability::{
 };
 #[cfg(feature = "ui")]
 pub use reachability::{may_be_asleep, may_be_waking};
-#[cfg(test)]
-use ssh_diagnostics::ssh_reason;
-use ssh_diagnostics::{network_failure, ssh_exit_diagnostics};
+use ssh_diagnostics::ssh_exit_diagnostics;
+#[doc(hidden)]
+pub use ssh_diagnostics::{network_failure, ssh_reason, ssh_remedy, telling_lines};
 #[cfg(all(feature = "test-support", feature = "ui"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -2154,7 +2150,8 @@ const FIND_REMOTE_CLI: &str = "find_cagents() { \
     fi; \
 }";
 
-fn remote_cli_command(executable: &str, arguments: &str) -> String {
+#[doc(hidden)]
+pub fn remote_cli_command(executable: &str, arguments: &str) -> String {
     if executable == DEFAULT_EXECUTABLE {
         // The remote user's shell may be fish or csh. Run the lookup in a
         // non-interactive POSIX shell and keep the remote PATH precedence.
@@ -2295,8 +2292,17 @@ fn plain_ssh() -> Command {
     ssh_options(&mut command, None);
     command
 }
+/// [`session_ssh`] joining any shared master for `host`, for UI port forwarding.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn joining_session_ssh(host: &str) -> Command {
+    let route = shared_ssh::joining(host);
+    session_ssh(&route, None)
+}
+
 /// [`plain_ssh`] for one command.
-fn lone_ssh() -> Command {
+#[doc(hidden)]
+pub fn lone_ssh() -> Command {
     let mut command = plain_ssh();
     never_master(&mut command);
     command

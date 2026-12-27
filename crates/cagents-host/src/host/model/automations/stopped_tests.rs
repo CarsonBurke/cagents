@@ -1,9 +1,10 @@
-// Included in the existing Registry automation tests; no provider or shell runs.
+// Submodule of the Registry automation tests; no provider or shell runs.
+use super::*;
 
 const STOPPED_LIMIT: &str = "You've hit your weekly limit · resets Nov 8, 8am (America/Vancouver)";
 
 /// The run `claim` accepted, at work in its conversation.
-fn stopped_at_work(registry: &mut Registry, claim: &Claimed) -> crate::model::RunId {
+pub(super) fn stopped_at_work(registry: &mut Registry, claim: &Claimed) -> crate::model::RunId {
     let accepted = claim.accepted.as_ref().expect("the firing runs");
     bind_fixture_agent(registry, &accepted.agent);
     registry
@@ -22,7 +23,7 @@ fn stopped_at_work(registry: &mut Registry, claim: &Claimed) -> crate::model::Ru
     accepted.run.id
 }
 
-fn stopped_by_limit(registry: &mut Registry, run: crate::model::RunId) {
+pub(super) fn stopped_by_limit(registry: &mut Registry, run: crate::model::RunId) {
     use crate::agent_execution::{ResultSummary, State, Update};
     let revision = registry.agent_run(run).unwrap().revision;
     registry

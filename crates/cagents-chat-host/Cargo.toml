@@ -21,13 +21,15 @@ default = ["full"]
 full = ["cagents/full"]
 development = ["cagents/development"]
 # The fixtures and hooks the daemon's tests use.
-test-support = ["cagents/test-support"]
+test-support = ["cagents/test-support", "cagents-daemon-process/test-support"]
 
 [lib]
 bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }
+cagents-daemon-process = { path = "../cagents-daemon-process" }
+cagents-project-trust = { path = "../cagents-project-trust" }
 base64.workspace = true
 crossbeam-channel.workspace = true
 # Reads an attached image's header to tell whether a provider can take it
@@ -57,3 +59,4 @@ zstd.workspace = true
 cagents-fixture-workspace = { path = "../cagents-fixture-workspace", features = ["test-support"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["host", "test-support"] }
+cagents-daemon-process = { path = "../cagents-daemon-process", features = ["test-support"] }

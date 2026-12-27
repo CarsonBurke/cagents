@@ -1694,9 +1694,10 @@ impl Handle {
     pub fn left_to_do(&self) -> Option<(String, String)> {
         match &self.0 {
             Owner::Local(local) => local.left_to_do(),
-            Owner::Remote(remote) => remote
-                .snapshot(None)
-                .and_then(|snapshot| snapshot.session_id.zip(snapshot.left_to_do)),
+            // Only Codex says any, which never runs in a helper. This is asked
+            // of every open chat again and again, and a helper would answer
+            // with its whole snapshot.
+            Owner::Remote(_) => None,
         }
     }
 

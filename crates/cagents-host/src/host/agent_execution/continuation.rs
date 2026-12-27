@@ -822,10 +822,7 @@ impl Continuations {
                 // as the person can have chosen that just now. So is one that
                 // says it goes on without, or is to say so, as either can end.
                 Some((_, _, None))
-                    if !every
-                        && !awaits_mode(host, open.chat)
-                        && !lacks_mode(host, open.chat)
-                        && !said.contains(&open.chat) =>
+                    if !every && !misses_mode(host, open.chat) && !said.contains(&open.chat) =>
                 {
                     None
                 }
@@ -5132,12 +5129,42 @@ fn place(host: &SharedHost, chat: TerminalId) -> Option<Place> {
             recipe: session.launch.recipe,
         }
     };
-    let modes = host.services().owed_modes();
-    modes.named(&place.name, &chat.to_string(), place.instance);
-    if !changes_modes(place.provider) && modes.row(&place.name).is_some() {
-        modes.note(&place.name, None);
-    }
+    take_name(host, chat, &place.name, place.instance, place.provider);
     Some(place)
+}
+
+/// The name of the [place](place) of `chat`, for a look at every open
+/// conversation: it leaves out how the next process is started, which is all a
+/// launch says, with its environment.
+fn name_of(host: &SharedHost, chat: TerminalId) -> Option<String> {
+    let (name, instance, provider) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let record = state.chats.get(&chat)?;
+        let stream = record.stream();
+        let conversation = stream.handle.session_id();
+        let name = conversation.unwrap_or_else(|| stream.session.id.to_string());
+        let provider = stream.session.launch.provider;
+        drop(stream);
+        (name, record.execution_instance(), provider)
+    };
+    take_name(host, chat, &name, instance, provider);
+    Some(name)
+}
+
+/// The process `instance` of `chat` has the conversation `name`, which what was
+/// noted there before goes by from here on.
+fn take_name(
+    host: &SharedHost,
+    chat: TerminalId,
+    name: &str,
+    instance: uuid::Uuid,
+    provider: Provider,
+) {
+    let modes = host.services().owed_modes();
+    modes.named(name, &chat.to_string(), instance);
+    if !changes_modes(provider) && modes.row(name).is_some() {
+        modes.note(name, None);
+    }
 }
 
 /// Whether a conversation of `provider` can be given a permission mode. One
@@ -6518,21 +6545,17 @@ fn find_mode(
 }
 
 /// Whether the process of `chat` is still to get the mode kept for it.
+#[cfg(test)]
 fn awaits_mode(host: &SharedHost, chat: TerminalId) -> bool {
     let modes = host.services().owed_modes();
     modes.any() && place(host, chat).is_some_and(|place| modes.get(&place.name).is_some())
 }
 
-/// Whether the process of `chat` goes on without the mode kept for the next one,
-/// or one that was kept before.
-fn lacks_mode(host: &SharedHost, chat: TerminalId) -> bool {
+/// Whether the process of `chat` is still to get the mode kept for it, or goes
+/// on without that, or without one that was kept before.
+fn misses_mode(host: &SharedHost, chat: TerminalId) -> bool {
     let modes = host.services().owed_modes();
-    modes.any()
-        && place(host, chat).is_some_and(|place| {
-            modes.let_go(&place.name).is_some()
-                || modes.offered(&place.name).is_some()
-                || modes.forks_with_less(&place.name)
-        })
+    modes.any() && name_of(host, chat).is_some_and(|name| modes.is_missed(&name))
 }
 
 /// Follows the mode kept for the next process of an open conversation, and

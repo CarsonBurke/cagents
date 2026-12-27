@@ -1,8 +1,9 @@
-// Included in the existing Registry automation tests; no provider or shell runs.
+// Submodule of the Registry automation tests; no provider or shell runs.
+use super::*;
 
 /// Lets one agent run at a time and starts someone else's, which holds the
 /// only slot until `slot_wait_release` ends it.
-fn slot_wait_hold(
+pub(super) fn slot_wait_hold(
     registry: &mut Registry,
     definition: &Definition,
 ) -> crate::agent_execution::Accepted {
@@ -22,7 +23,10 @@ fn slot_wait_hold(
         .unwrap()
 }
 
-fn slot_wait_release(registry: &mut Registry, holder: &crate::agent_execution::Accepted) {
+pub(super) fn slot_wait_release(
+    registry: &mut Registry,
+    holder: &crate::agent_execution::Accepted,
+) {
     slot_wait_finish(registry, holder, crate::agent_execution::State::Succeeded);
 }
 
@@ -72,7 +76,7 @@ fn slot_wait_claim(registry: &mut Registry, automation: Uuid, now_ms: u64) -> Cl
         .unwrap()
 }
 
-fn slot_wait_rows(registry: &Registry, table: &str) -> usize {
+pub(super) fn slot_wait_rows(registry: &Registry, table: &str) -> usize {
     registry
         .db
         .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {

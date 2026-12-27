@@ -97,9 +97,9 @@ use project_list::{
 };
 use project_list::{
     ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
-    folder_root, footer, lists_kept_attention_rows, member_is_grouped, ordered_members,
-    pinned_header_fill, primary_worktree_id, pull_how_focus_id, scheduled_line,
-    sidebar_scroll_direction, worktree_group_focus_id,
+    folder_root, footer, lists_kept_attention_rows, ordered_members, pinned_header_fill,
+    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
+    worktree_group_focus_id,
 };
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
@@ -113,14 +113,14 @@ pub use project_list::{
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
 pub use worktree_panel::{
-    InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
+    InspectorPanel, PanelCommand, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
-    git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
-    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+    git_inspector_panel, git_inspector_panel_for, git_panel, inspector_git_tabs,
+    new_entry_control_id, offers_commit, resolve_group_command, summarized_git_inspector_panel_for,
+    worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 use worktree_panel::{
     PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
@@ -131,7 +131,7 @@ use worktree_panel::{
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
 };
-pub(crate) use worktree_panel::{is_folded, toggle_folded};
+pub use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -3157,7 +3157,7 @@ impl ChangesTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Changes => "Uncommitted",
+            Self::Changes => "Changes",
             Self::Branch => "Branch",
             Self::History => "History",
         }
@@ -3921,10 +3921,56 @@ impl NavigationListState {
         }
     }
 
-    /// Whether the list draws `worktree`'s row, scrolled into view or not:
-    /// its project is expanded and the project's checkout display shows it.
-    fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        self.project_expanded(project.id) && self.shows_worktree(project, worktree)
+    /// The checkouts whose rows the list draws, scrolled into view or not,
+    /// found without asking of each one where a folded group draws two of a
+    /// thousand. The compact rail counts the rows it leaves out for having no
+    /// news.
+    fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        // The Attention list names panes instead.
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+        {
+            return Vec::new();
+        }
+        let selected = self.selected_worktree(project);
+        let query = project_filter_query(self, compact);
+        if !query.is_empty() {
+            // What a search finds shows even in a folded project.
+            let whole = project.matches(&query);
+            return project
+                .worktrees
+                .iter()
+                .filter(|worktree| {
+                    whole || selected == Some(worktree.id) || worktree.matches(&query)
+                })
+                .collect();
+        }
+        if !self.project_expanded(project.id) {
+            return Vec::new();
+        }
+        if self.worktree_display(project.id) == SidebarWorktrees::Expanded
+            || self.worktree_group_expanded(project)
+        {
+            return project.worktrees.iter().collect();
+        }
+        let primary = project
+            .worktrees
+            .iter()
+            .position(|worktree| project.is_primary_worktree(&worktree.path));
+        let selected = selected
+            .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
+            .filter(|selected| primary != Some(*selected));
+        [primary, selected]
+            .into_iter()
+            .flatten()
+            .map(|row| &project.worktrees[row])
+            .collect()
     }
 
     /// The checkout row marked as the one in use, if any.
@@ -5237,7 +5283,7 @@ fn reveal_scroll(
 /// them.
 pub type ReviewRequests<'a> = Option<(
     &'a crate::github::GitHubRepoKey,
-    &'a crate::pull_request_review::request_ui::Snapshot,
+    &'a crate::pull_request_observations::ReviewRequestsSnapshot,
 )>;
 
 /// Whether `row` awaits the viewer's review, and whether that was asked

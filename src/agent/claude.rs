@@ -6,8 +6,6 @@ use std::{
 
 #[cfg(feature = "host")]
 pub mod attribution;
-#[cfg(feature = "host")]
-pub mod subagent_cache;
 
 pub const PLUGIN_DIRS_ENV: &str = "CLAUDE_CODE_PLUGIN_DIRS";
 pub const REPORT_PLUGIN_ENV: &str = "CAGENTS_CONVERSATION_PLUGIN";

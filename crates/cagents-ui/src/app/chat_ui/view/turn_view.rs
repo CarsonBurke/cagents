@@ -1711,7 +1711,7 @@ impl Runtime {
                 )
             });
             let mut controls = Vec::new();
-            // Already sent, it can only be copied.
+            // Already with the agent, it can only be copied.
             let with_agent = queued.delivery == chat::QueueDelivery::WithAgent;
             if caps.queue_start && !with_agent {
                 controls.push(QueueControl {
@@ -1927,7 +1927,7 @@ impl Runtime {
             return None;
         }
         let count = rows.len();
-        let (label, status) = self.queue_heading(count);
+        let (label, status) = self.queue_heading();
         let status = status.filter(|_| own > 0);
         let send_now = self.send_now_control(transitioning, enter_sends, count, width);
         let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
@@ -2088,8 +2088,7 @@ impl Runtime {
                 _ => send_now.is_some_and(chat::SendNow::in_flight),
             };
             let mut place = 0;
-            let mut list: Vec<([u8; 32], Element<'a, Message>)> =
-                Vec::with_capacity(rows.len() + 1);
+            let mut list: Vec<([u8; 32], Element<'a, Message>)> = Vec::with_capacity(rows.len());
             for (index, row) in rows.into_iter().enumerate() {
                 let theirs = index >= own;
                 let waits = row.timing.waits();
@@ -2097,8 +2096,6 @@ impl Runtime {
                 let says = match row.timing {
                     _ if theirs => true,
                     QueueTiming::Unconfirmed(_) => true,
-                    // Beside others that still wait, it says it does not.
-                    QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
                 let ends = QueueRowEnds {
@@ -2110,14 +2107,6 @@ impl Runtime {
                     width,
                 };
                 list.push((row.key, queue_row(row, ends)));
-            }
-            if self.snapshot.queued_messages.len() == chat::QueuedMessage::LIMIT {
-                list.push((
-                    queue_row_key("limit", &[]),
-                    widget::container(design::caption("Showing the first 128 queued messages"))
-                        .padding([step::GAP_XS, step::GAP_S])
-                        .into(),
-                ));
             }
             // A row passing the list's foot fades out rather than being cut.
             // The rows keep the scrollbar's rail clear inside their own fill,
@@ -3209,7 +3198,7 @@ impl Runtime {
         };
         // The answer is kept on the computer the chat runs on.
         let offered =
-            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+            cagents_project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
         let body = match offered {
             Some((project, entry)) => {
                 let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());

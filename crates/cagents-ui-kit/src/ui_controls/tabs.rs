@@ -33,6 +33,20 @@ pub struct ViewTab<'a, Message> {
     pub on_press: Option<Message>,
 }
 
+impl<'a, Message> ViewTab<'a, Message> {
+    /// The tab, raising what `map` makes of its message.
+    pub fn map<Other>(self, map: impl FnOnce(Message) -> Other) -> ViewTab<'a, Other> {
+        ViewTab {
+            label: self.label,
+            description: self.description,
+            count: self.count,
+            selected: self.selected,
+            id: self.id,
+            on_press: self.on_press.map(map),
+        }
+    }
+}
+
 /// A pane's single row of text tabs.
 ///
 /// Views of one pane are peers, so they are words on one baseline rather than
@@ -144,7 +158,7 @@ fn tab_button<'a, Message: Clone + 'a>(
 /// where a full-height tab row would outweigh the list it switches: the
 /// selected pill is filled, the others are quiet words until hovered. A
 /// view's count is drawn inside its pill as plain figures after the label
-/// ("Uncommitted 1") rather than as a badge, and spoken with its
+/// ("Changes 1") rather than as a badge, and spoken with its
 /// description, as a [`view_tabs`] count is.
 ///
 /// The selected pill publishes nothing; choosing the view on screen is not
@@ -165,6 +179,10 @@ pub fn pill_tabs<'a, Message: Clone + 'a>(tabs: Vec<ViewTab<'a, Message>>) -> El
 
 /// The height of one [`pill_tabs`] pill.
 const PILL_TAB_HEIGHT: f32 = design::COMPACT_CONTROL_SIZE;
+
+/// The room either side of a [`pill_tabs`] pill's words, so an inspector no
+/// wider than a narrow pane gives it holds a branch's four views on one line.
+const PILL_TAB_INSET: f32 = 5.0;
 
 fn pill_tab<'a, Message: Clone + 'a>(tab: ViewTab<'a, Message>) -> Element<'a, Message> {
     let ViewTab {
@@ -191,7 +209,7 @@ fn pill_tab<'a, Message: Clone + 'a>(tab: ViewTab<'a, Message>) -> Element<'a, M
         .name(name.clone())
         .selected(selected)
         .current(selected)
-        .padding([0.0, space::S])
+        .padding([0.0, PILL_TAB_INSET])
         .height(PILL_TAB_HEIGHT)
         .on_press_maybe(if selected { None } else { on_press });
     if let Some(id) = id {
@@ -306,6 +324,37 @@ mod tests {
             );
             assert!(narrow[2].1.y > narrow[0].1.y, "{kind}: {narrow:?}");
         }
+    }
+
+    /// A pane's inspector switches between four views of a branch, which share
+    /// a line, with dozens of files changed, at the least a narrow pane gives
+    /// it. One dragged narrower than that wraps them.
+    #[test]
+    fn a_branchs_views_share_a_line_in_a_narrow_inspector() {
+        let row = || {
+            pill_tabs(
+                ["Changes", "Branch", "History", "Files"]
+                    .into_iter()
+                    .map(|label| ViewTab {
+                        label: label.into(),
+                        description: label.into(),
+                        count: (label == "Changes")
+                            .then(|| ("28".into(), crate::ui_controls::CountTone::Neutral)),
+                        selected: label == "Changes",
+                        id: None,
+                        on_press: (label != "Changes").then_some(()),
+                    })
+                    .collect(),
+            )
+        };
+        // The gaps either side of the card, and its rows' gutters.
+        let room = design::INSPECTOR_NARROW_WIDTH - 2.0 * space::S - 2.0 * design::list::GUTTER;
+        let tabs = crate::ui_controls::accessibility_probe::control_bounds(row(), room);
+        assert_eq!(tabs.len(), 4, "{tabs:?}");
+        assert!(
+            tabs.iter().all(|(_, bounds)| bounds.y == tabs[0].1.y),
+            "{room} px: {tabs:?}"
+        );
     }
 
     #[test]

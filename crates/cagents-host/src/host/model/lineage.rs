@@ -1058,6 +1058,82 @@ mod tests {
         );
     }
 
+    /// Whoever [`lineage_agent_in`] finds an agent for can be given a message,
+    /// whichever of its sessions that is in.
+    #[test]
+    fn mail_reaches_whoever_has_a_conversation_or_an_open_agent() {
+        use crate::agent_execution::mailbox::{Message, Party, State};
+        use crate::model::MessageId;
+        let (mut registry, _directory, request) = fixture();
+        let [away, hosted, own, first, moved] = std::array::from_fn(|_| TerminalId::new());
+        let _ = registry.succeed(moved, first, None, |_| false).unwrap();
+        let mut agents = Vec::new();
+        for (key, session) in [("own", own), ("moved", moved)] {
+            let request = Submit {
+                idempotency_key: key.into(),
+                ..request.clone()
+            };
+            let agent = registry
+                .submit_agent(&child(TerminalId::new()), &request, 1)
+                .unwrap()
+                .agent
+                .id;
+            registry
+                .db
+                .execute(
+                    "UPDATE agents SET session_id = ?2 WHERE id = ?1",
+                    params![agent.to_string(), session.to_string()],
+                )
+                .unwrap();
+            agents.push(agent);
+        }
+        for lineage in [away, hosted, own, first].map(Lineage) {
+            registry
+                .post_message(&Message {
+                    id: MessageId::new(),
+                    from: Party::user(),
+                    to: Party {
+                        lineage: Some(lineage),
+                        ..Party::user()
+                    },
+                    reply_to: None,
+                    body: "Read this".into(),
+                    wait_until_ms: None,
+                    state: State::Pending,
+                    created_ms: 1,
+                })
+                .unwrap();
+        }
+        let has = [Lineage(hosted), Lineage(TerminalId::new())].into();
+        let reachable = registry.reachable_recipients(&has).unwrap();
+        assert_eq!(reachable, [hosted, own, first].map(Lineage).into());
+        for lineage in [own, first].map(Lineage) {
+            assert!(registry.lineage_agent(lineage).unwrap().is_some());
+        }
+        let (heads, _) = registry.delivery_heads(10, &reachable).unwrap();
+        let to: std::collections::BTreeSet<_> = heads
+            .iter()
+            .filter_map(|head| head.message.to.lineage)
+            .collect();
+        assert_eq!(to, reachable);
+
+        for agent in agents {
+            registry
+                .db
+                .execute(
+                    "UPDATE agents SET closed = 1 WHERE id = ?1",
+                    [agent.to_string()],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            registry.reachable_recipients(&has).unwrap(),
+            [Lineage(hosted)].into()
+        );
+        let nobody = std::collections::BTreeSet::new();
+        assert!(registry.delivery_heads(10, &nobody).unwrap().0.is_empty());
+    }
+
     #[test]
     fn a_successor_owns_its_predecessors_agents_only_once_no_other_member_runs() {
         let (mut registry, _directory, request) = fixture();
