@@ -145,8 +145,8 @@ pub struct PullRequest {
     pub checks: Option<CheckOutcome>,
     #[serde(default)]
     pub review: Option<Review>,
-    /// Whether it merges, as the board of its project has it while it is open.
-    /// Daemons up to 0.2.22 leave this out: there the board says.
+    /// Whether it merges, of an open one in a project. Daemons up to 0.2.22
+    /// leave this out: there the project's board says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merges: Option<Merges>,
 }
@@ -157,13 +157,14 @@ pub struct PullRequest {
 pub enum Merges {
     Cleanly,
     WithConflicts,
-    /// GitHub hasn't said, or the board doesn't have it as open.
+    /// GitHub hasn't said.
     #[serde(other)]
     Unknown,
 }
 
 impl Merges {
-    /// What `board` has of open pull request `number` of `project`.
+    /// What `board` has of open pull request `number` of `project`: nothing
+    /// is known of one it doesn't have as open.
     pub fn on(board: &Board, project: &Path, number: u64) -> Self {
         board
             .items
@@ -172,13 +173,15 @@ impl Merges {
             .filter_map(|item| item.pull_request.as_ref())
             .filter(|pull| pull.number == number && pull.state == PullRequestState::Open)
             .find_map(|pull| pull.mergeable)
-            .map_or(Self::Unknown, |cleanly| {
-                if cleanly {
-                    Self::Cleanly
-                } else {
-                    Self::WithConflicts
-                }
-            })
+            .map_or(Self::Unknown, Self::known)
+    }
+
+    fn known(cleanly: bool) -> Self {
+        if cleanly {
+            Self::Cleanly
+        } else {
+            Self::WithConflicts
+        }
     }
 
     /// Whether it merges without conflicts, where that is known.
@@ -217,7 +220,10 @@ impl From<&super::PullRequest> for PullRequest {
             draft: known.draft,
             checks: known.checks.and_then(|checks| checks.outcome()),
             review: known.review,
-            merges: None,
+            merges: known
+                .mergeable
+                .filter(|_| known.state == PullRequestState::Open)
+                .map(Merges::known),
         }
     }
 }
@@ -285,6 +291,40 @@ mod tests {
                 pull_request: Some(PullRequest::numbered(7)),
                 ..Shown::default()
             }
+        );
+    }
+
+    /// What a 0.2.21 daemon sends has no word on it, which isn't that GitHub
+    /// hasn't said; a 0.2.21 client reads the rest as it always did.
+    #[test]
+    fn whether_it_merges_is_said_beside_what_older_versions_say() {
+        let recorded = r#"{"number":7,"title":"Fix the login page","url":"https://github.com/acme/app/pull/7","state":"open","draft":true,"checks":"passing","review":"required"}"#;
+        let older = serde_json::from_str::<PullRequest>(recorded).unwrap();
+        assert_eq!(older.merges, None);
+        assert_eq!(serde_json::to_string(&older).unwrap(), recorded);
+
+        for (merges, name, cleanly) in [
+            (Merges::Cleanly, "cleanly", Some(true)),
+            (Merges::WithConflicts, "with_conflicts", Some(false)),
+            (Merges::Unknown, "unknown", None),
+        ] {
+            assert_eq!(merges.cleanly(), cleanly);
+            let said = PullRequest {
+                merges: Some(merges),
+                ..older.clone()
+            };
+            let mut sent = serde_json::to_value(&said).unwrap();
+            assert_eq!(
+                serde_json::from_value::<PullRequest>(sent.clone()).unwrap(),
+                said
+            );
+            let field = sent.as_object_mut().unwrap().remove("merges");
+            assert_eq!(field, Some(name.into()));
+            assert_eq!(sent, serde_json::to_value(&older).unwrap());
+        }
+        assert_eq!(
+            serde_json::from_str::<Merges>(r#""after_a_rebase""#).unwrap(),
+            Merges::Unknown
         );
     }
 }
