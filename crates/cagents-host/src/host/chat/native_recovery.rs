@@ -1345,7 +1345,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             let blocked =
                 stopped.blocks_id(record.terminal) && !preserved.contains(&record.terminal);
             if blocked {
-                tracing::warn!(terminal = %record.terminal, "an update stopped this chat, so its holder is not taken up");
+                tracing::warn!(name: "stopped_chat_holder_left", terminal = %record.terminal, "an update stopped this chat, so its holder is not taken up in this pass");
             }
             !blocked
         });

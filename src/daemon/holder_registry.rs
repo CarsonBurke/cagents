@@ -1726,6 +1726,7 @@ fn discover_inner(
             }
             // A holder that finishes removes its own record.
             tracing::warn!(
+                name: "holder_process_gone",
                 terminal = %record.terminal,
                 ?kind,
                 pid = record.holder.pid,

@@ -1565,7 +1565,7 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
             let blocked = stopped.blocks_terminal(record.terminal)
                 && !preserved.contains(&record.terminal);
             if blocked {
-                tracing::warn!(terminal = %record.terminal, "an update stopped this terminal, so its holder is not taken up");
+                tracing::warn!(name: "stopped_terminal_holder_left", terminal = %record.terminal, "an update stopped this terminal, so its holder is not taken up in this pass");
             }
             !blocked
         });
