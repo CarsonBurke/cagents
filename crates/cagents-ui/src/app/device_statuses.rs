@@ -18,6 +18,10 @@ const REST: u32 = 20;
 /// search that changes leaves no more than this to be read for nothing.
 const PART: usize = 16;
 
+/// After this many parts in a row that told of no checkout, the others wait.
+/// One alone may be of checkouts that can't be read, such as deleted ones.
+const SILENT_PARTS: u32 = 2;
+
 /// How long a device that predates the request isn't asked again, unless
 /// someone refreshes a project.
 const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -39,6 +43,8 @@ pub(super) struct State {
     /// someone asks: a `git worktree add` that was cut short never is. Each
     /// is `true` from then until it is told about, however long that takes.
     unwritten: HashMap<ProjectId, HashMap<PathBuf, bool>>,
+    /// The projects whose last read told of no checkout.
+    silent: HashMap<ProjectId, Silent>,
     outdated: Option<Instant>,
     /// Set while someone types a search. What came into view isn't read until
     /// the typing pauses. A listing meanwhile can still start a read.
@@ -56,6 +62,24 @@ enum Due {
     Listed,
     /// Not before this time, as a read of it went unanswered.
     After(Instant),
+}
+
+/// A device that answers for none of a project's checkouts. After
+/// [`SILENT_PARTS`] it is asked for one more part at a time, each after a longer
+/// wait, until it tells of a checkout. These begin in turn with the first rows,
+/// which are the first to show that a fault is over, and with those asked for
+/// longest ago, so that first rows that can't be read don't hold up the others.
+#[derive(Clone, Copy)]
+struct Silent {
+    parts: u32,
+    /// When to ask for the next part, with a listing of the project.
+    until: Instant,
+}
+
+impl Silent {
+    fn waits(self) -> bool {
+        self.parts >= SILENT_PARTS
+    }
 }
 
 /// What the rows on screen follow from, and whether one shows a checkout to
@@ -90,6 +114,11 @@ enum Read {
         part: bool,
         /// Whether it left checkouts to the next part.
         more: bool,
+        /// Those of them that an earlier read asked for in vain.
+        unanswered: HashSet<PathBuf>,
+        /// Whether it only asks again for such, beside the project's rest.
+        retry: bool,
+        answer: Answer,
     },
     /// Not asked for again before `until`, but for the checkouts owed.
     Rests {
@@ -99,6 +128,15 @@ enum Read {
     },
 }
 
+/// What a read has told about.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Answer {
+    Nothing,
+    Checkouts,
+    /// One that an earlier read asked for in vain.
+    Unanswered,
+}
+
 impl State {
     /// Drops what a project that left the window was asked for.
     pub(super) fn forget(&mut self, project_id: ProjectId) {
@@ -106,6 +144,7 @@ impl State {
         self.left_out.remove(&project_id);
         self.owed.remove(&project_id);
         self.unwritten.remove(&project_id);
+        self.silent.remove(&project_id);
     }
 
     /// Ends a project's rest, or marks an in-flight read stale so a fresh read
@@ -204,6 +243,10 @@ impl State {
     ) -> Vec<PathBuf> {
         if asked {
             self.ask_for_unwritten(project_id);
+            // One part, from the first row, finds out whether it answers.
+            if let Some(silent) = self.silent.get_mut(&project_id) {
+                silent.parts = silent.parts.min(SILENT_PARTS);
+            }
         }
         let outdated = !asked
             && self
@@ -226,13 +269,20 @@ impl State {
             shown.retain(readable);
             hidden.retain(readable);
         }
+        let silent = self
+            .silent
+            .get(&project_id)
+            .copied()
+            .filter(|silent| silent.waits());
         let mut checkouts = shown;
         // Those that have since gone are owed no longer.
         let mut before = self.owed.remove(&project_id).unwrap_or_default();
         let mut later = HashMap::new();
         if rests.is_some() {
             checkouts.retain(|checkout| match before.get(checkout) {
-                Some(&Due::After(due)) if now < due => {
+                Some(&Due::After(due))
+                    if now < silent.map_or(due, |silent| silent.until.max(due)) =>
+                {
                     later.insert(checkout.clone(), Due::After(due));
                     false
                 }
@@ -243,9 +293,6 @@ impl State {
                 Some(_) => true,
                 None => false,
             });
-            // Those that went unanswered don't hold up the ones not yet
-            // asked for.
-            checkouts.sort_by_key(|checkout| before.get(checkout).copied());
             later.extend(
                 hidden
                     .iter()
@@ -254,12 +301,17 @@ impl State {
         } else {
             later.extend(hidden.into_iter().map(|checkout| (checkout, Due::AtOnce)));
         }
+        // Those that went unanswered don't hold up the ones not yet asked for.
+        if silent.map_or(rests.is_some(), |silent| silent.parts % 2 == 1) {
+            checkouts.sort_by_key(|checkout| before.get(checkout).copied());
+        }
         let left = checkouts
             .split_off(PART.min(checkouts.len()))
             .into_iter()
             .map(|checkout| {
                 let due = match before.get(&checkout) {
                     Some(&due) if rests.is_some() => due,
+                    Some(&due @ Due::After(_)) if silent.is_some() => due,
                     _ => Due::AtOnce,
                 };
                 (checkout, due)
@@ -279,7 +331,16 @@ impl State {
             .filter(|checkout| before.contains_key(*checkout))
             .cloned()
             .collect();
+        let retry = rests.is_some()
+            && checkouts
+                .iter()
+                .all(|checkout| matches!(before.get(checkout), Some(Due::After(_))));
         let left_out = self.left_out.entry(project_id).or_default();
+        let unanswered = checkouts
+            .iter()
+            .filter(|checkout| left_out.contains(*checkout))
+            .cloned()
+            .collect();
         checkouts.sort_by_key(|checkout| !left_out.contains(checkout));
         if rests.is_none() {
             let owed = self.owed.get(&project_id);
@@ -297,6 +358,9 @@ impl State {
                 rests,
                 part: more || continues,
                 more,
+                unanswered,
+                retry,
+                answer: Answer::Nothing,
             },
         );
         checkouts
@@ -341,8 +405,19 @@ impl State {
         if let Some(left_out) = self.left_out.get_mut(&project_id) {
             left_out.remove(checkout);
         }
-        if let Some(Read::Asked { owed, .. }) = self.projects.get_mut(&project_id) {
+        if let Some(Read::Asked {
+            owed,
+            unanswered,
+            answer,
+            ..
+        }) = self.projects.get_mut(&project_id)
+        {
             owed.remove(checkout);
+            *answer = (*answer).max(if unanswered.contains(checkout) {
+                Answer::Unanswered
+            } else {
+                Answer::Checkouts
+            });
         }
         if let Some(asked) = self
             .unwritten
@@ -373,6 +448,85 @@ impl State {
         }
     }
 
+    /// Whether the device told of no checkout in so many parts that the others
+    /// wait until it tells of one.
+    fn waits_for_answer(&self, project_id: ProjectId) -> bool {
+        self.silent
+            .get(&project_id)
+            .is_some_and(|silent| silent.waits())
+    }
+
+    /// Has the `shown` checkouts wait too, if the device told of none in so
+    /// many parts that another likely would be in vain.
+    fn wait_if_silent(&mut self, project_id: ProjectId, shown: &[PathBuf], now: Instant) {
+        let Some(silent) = self.silent.get(&project_id).filter(|silent| silent.waits()) else {
+            return;
+        };
+        let left_out = self.left_out.get(&project_id);
+        let owed = self.owed.entry(project_id).or_default();
+        for checkout in shown {
+            if left_out.is_some_and(|left_out| left_out.contains(checkout)) {
+                owed.entry(checkout.clone())
+                    .or_insert(Due::After(silent.until));
+            } else if let Some(due) = owed.get_mut(checkout)
+                && *due == Due::AtOnce
+            {
+                // Before those asked for in vain.
+                *due = Due::After(now);
+            }
+        }
+    }
+
+    /// Notes whether a read of `checkouts` that ended told of any, and returns
+    /// for how long those it didn't tell of aren't asked for again.
+    fn heard(
+        &mut self,
+        project_id: ProjectId,
+        answer: Answer,
+        checkouts: u32,
+        retry: bool,
+        took: Duration,
+        now: Instant,
+    ) -> Duration {
+        let rest = took * REST;
+        // As long after its share of the read as a project rests after its own.
+        let share = rest / checkouts.max(1);
+        let before = self.silent.get(&project_id).copied();
+        if answer != Answer::Nothing {
+            self.silent.remove(&project_id);
+            if before.is_some_and(Silent::waits)
+                && let Some(owed) = self.owed.get_mut(&project_id)
+            {
+                // It answers again, so those that waited for that go on. Those
+                // asked for in vain do if one of them was told about.
+                let left_out = self.left_out.get(&project_id);
+                for (checkout, due) in owed.iter_mut() {
+                    let in_vain = left_out.is_some_and(|left_out| left_out.contains(checkout));
+                    if matches!(due, Due::After(_)) && (answer == Answer::Unanswered || !in_vain) {
+                        *due = Due::AtOnce;
+                    }
+                }
+            }
+            return share;
+        }
+        if retry && !before.is_some_and(Silent::waits) {
+            // Those that can't be read say nothing of the others.
+            return rest;
+        }
+        let parts = before.map_or(0, |silent| silent.parts).saturating_add(1);
+        let wait = share
+            .saturating_mul(1 << (parts - 1).min(PART.ilog2()))
+            .min(rest);
+        self.silent.insert(
+            project_id,
+            Silent {
+                parts,
+                until: now + wait,
+            },
+        );
+        wait
+    }
+
     /// Whether the project was read and isn't to be read whole again yet.
     fn rests(&self, project_id: ProjectId) -> bool {
         matches!(self.projects.get(&project_id), Some(Read::Rests { .. }))
@@ -384,7 +538,7 @@ impl State {
     /// that is owed: see [`Self::rests`].
     fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
         self.outdated = outdated.then_some(now);
-        let (at, stale, checkouts, owed, rests, part, more) =
+        let (at, stale, checkouts, owed, reading, rests, part, more, retry, answer) =
             match self.projects.remove(&project_id) {
                 Some(Read::Asked {
                     at,
@@ -394,8 +548,13 @@ impl State {
                     rests,
                     part,
                     more,
-                    reading: _,
-                }) => (at, stale, checkouts, owed, rests, part, more),
+                    reading,
+                    unanswered: _,
+                    retry,
+                    answer,
+                }) => (
+                    at, stale, checkouts, owed, reading, rests, part, more, retry, answer,
+                ),
                 Some(resting @ Read::Rests { .. }) => {
                     self.projects.insert(project_id, resting);
                     return false;
@@ -403,16 +562,21 @@ impl State {
                 None => return false,
             };
         let took = now.saturating_duration_since(at);
+        let wait = if reading.is_empty() {
+            // It failed, and what it asked for waits already.
+            took * REST
+        } else {
+            self.heard(project_id, answer, checkouts, retry, took, now)
+        };
         let again = !outdated
             && (stale
                 || self
                     .owed
                     .get(&project_id)
                     .is_some_and(|owed| owed.values().any(|due| *due == Due::AtOnce)));
-        // One that changed and went unanswered is asked for again, resting as
-        // long after its share of the read as a project does after its own.
+        // One that changed and went unanswered is asked for again.
         if !owed.is_empty() {
-            let due = now + took * REST / checkouts.max(1);
+            let due = now + wait;
             let still = self.owed.entry(project_id).or_default();
             for checkout in owed {
                 still.entry(checkout).or_insert(Due::After(due));
@@ -553,6 +717,17 @@ impl Cagents {
         )
     }
 
+    /// Those of [`Self::shown_device_checkouts`], for a read that ended.
+    fn shown_device_checkout_paths(&self, project_id: ProjectId) -> Vec<PathBuf> {
+        let inspected = self.inspected_device_checkouts();
+        self.sidebar_model
+            .project(project_id)
+            .into_iter()
+            .flat_map(|project| self.shown_device_checkouts(project, &inspected))
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
     /// Reads the checkouts that came into view in this update and were passed
     /// over or changed while nothing showed them.
     pub(super) fn read_device_statuses_shown(&mut self) -> Option<Task<Message>> {
@@ -670,20 +845,21 @@ impl Cagents {
             Ok(statuses) => self.apply_device_statuses(project_id, statuses),
             Err(error) => {
                 tracing::debug!(%error, "a device's checkouts weren't read");
-                if let Some(project) = self.sidebar_model.project(project_id) {
-                    let inspected = self.inspected_device_checkouts();
-                    let shown = self
-                        .shown_device_checkouts(project, &inspected)
-                        .map(Path::to_path_buf)
-                        .collect::<Vec<_>>();
-                    self.device_ui.statuses.failed(project_id, &shown);
-                }
+                let shown = self.shown_device_checkout_paths(project_id);
+                self.device_ui.statuses.failed(project_id, &shown);
             }
         }
-        let statuses = &mut self.device_ui.statuses;
+        let now = Instant::now();
+        let again = self.device_ui.statuses.finished(project_id, outdated, now);
+        if self.device_ui.statuses.waits_for_answer(project_id) {
+            let shown = self.shown_device_checkout_paths(project_id);
+            self.device_ui
+                .statuses
+                .wait_if_silent(project_id, &shown, now);
+        }
         // While the project rests, `read_device_statuses_shown` reads what is
         // owed at the end of this update, and only if something shows it.
-        if statuses.finished(project_id, outdated, Instant::now()) && !statuses.rests(project_id) {
+        if again && !self.device_ui.statuses.rests(project_id) {
             self.read_device_statuses(project_id, false)
         } else {
             Task::none()
@@ -1083,6 +1259,184 @@ mod tests {
         tell(&mut state, project, &read);
         assert!(!state.finished(project, false, after(11)));
         assert!(state.owing(after(100_000)).is_empty());
+    }
+
+    fn rows(count: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|index| PathBuf::from(format!("/{index}")))
+            .collect()
+    }
+
+    /// Reads as the window does after a listing or, if someone `asked`, a
+    /// Refresh, until it asks for no more. Each part takes `took`, and tells of
+    /// the checkouts that `readable` says it can.
+    fn read_after_listing(
+        state: &mut State,
+        project: ProjectId,
+        shown: &[PathBuf],
+        asked: bool,
+        now: &mut Instant,
+        took: Duration,
+        readable: impl Fn(&Path) -> bool,
+    ) -> Vec<Vec<PathBuf>> {
+        state.listed(project, Vec::new(), HashSet::new());
+        let mut parts = Vec::new();
+        let mut part = state.starts(project, shown.to_vec(), Vec::new(), asked, *now);
+        while !part.is_empty() {
+            assert!(parts.len() < shown.len(), "reads without end");
+            *now += took;
+            for checkout in part.iter().filter(|checkout| readable(checkout)) {
+                state.told(project, checkout);
+            }
+            parts.push(part);
+            let again = state.finished(project, false, *now);
+            state.wait_if_silent(project, shown, *now);
+            let more = again && !state.rests(project)
+                || state.owes_any(project, shown.iter().map(PathBuf::as_path));
+            part = if more {
+                state.starts(project, shown.to_vec(), Vec::new(), false, *now)
+            } else {
+                Vec::new()
+            };
+        }
+        parts
+    }
+
+    #[test]
+    fn a_device_that_tells_of_nothing_is_asked_less_and_less() {
+        let shown = rows(1000);
+        let minute = Duration::from_secs(60);
+        // One whose Git hangs, and one that fails at once.
+        for (took, most) in [(minute, 18), (Duration::from_millis(10), 301)] {
+            let mut state = State::default();
+            let project = ProjectId::new();
+            let start = Instant::now();
+            let mut now = start;
+            let mut parts = Vec::new();
+            while now < start + minute * 300 {
+                let read =
+                    read_after_listing(&mut state, project, &shown, false, &mut now, took, |_| {
+                        false
+                    });
+                parts.push(read.len());
+                now += minute;
+            }
+            assert_eq!(parts[0], 2, "{took:?}");
+            assert!(parts[1..].iter().all(|parts| *parts <= 1), "{took:?}");
+            assert!(parts.iter().sum::<usize>() <= most, "{took:?}: {parts:?}");
+        }
+    }
+
+    #[test]
+    fn every_checkout_is_read_once_a_silent_device_answers_again() {
+        let shown = rows(1000);
+        let minute = Duration::from_secs(60);
+        for took in [minute, Duration::from_millis(10)] {
+            // However many parts went unanswered, those asked for in vain and
+            // the others are all read after one that is answered.
+            for silent in 1..6 {
+                for asked in [false, true] {
+                    let mut state = State::default();
+                    let project = ProjectId::new();
+                    let mut now = Instant::now();
+                    let mut read = |state: &mut State, asked, answers: bool| {
+                        let parts = read_after_listing(
+                            state,
+                            project,
+                            &shown,
+                            asked,
+                            &mut now,
+                            if answers { minute / 30 } else { took },
+                            |_| answers,
+                        );
+                        now += minute;
+                        parts
+                    };
+                    let mut left = silent;
+                    while left > 0 {
+                        left -= usize::from(!read(&mut state, false, false).is_empty());
+                    }
+                    let mut told = HashSet::new();
+                    let mut listings = 0;
+                    while told.len() < shown.len() {
+                        listings += 1;
+                        assert!(listings <= 40, "{took:?} {silent}: {}", told.len());
+                        let parts = read(&mut state, asked && listings == 1, true);
+                        if asked {
+                            assert_eq!(parts[0], shown[..PART], "{took:?} {silent}");
+                            assert_eq!(parts.len(), shown.len().div_ceil(PART));
+                        }
+                        told.extend(parts.into_iter().flatten());
+                    }
+                    assert!(state.silent.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn first_rows_that_cannot_be_read_do_not_hold_up_the_others() {
+        let shown = rows(300);
+        let minute = Duration::from_secs(60);
+        let at_once = Duration::from_millis(10);
+        for (took, unreadable, most) in [
+            (minute, PART * 2, 10),
+            (minute, PART * 5, 130),
+            (at_once, PART * 2, 3),
+            (at_once, PART * 5, 9),
+        ] {
+            let mut state = State::default();
+            let project = ProjectId::new();
+            let mut now = Instant::now();
+            let mut told = HashSet::new();
+            let mut listings = 0;
+            while told.len() < shown.len() - unreadable {
+                listings += 1;
+                assert!(listings <= most, "{took:?} {unreadable}: {}", told.len());
+                let parts = read_after_listing(
+                    &mut state,
+                    project,
+                    &shown,
+                    false,
+                    &mut now,
+                    took,
+                    |path| !shown[..unreadable].iter().any(|row| row == path),
+                );
+                told.extend(
+                    parts
+                        .into_iter()
+                        .flatten()
+                        .filter(|path| !shown[..unreadable].contains(path)),
+                );
+                now += minute;
+            }
+        }
+    }
+
+    #[test]
+    fn a_checkout_that_changes_is_read_while_a_silent_device_is_waited_for() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let mut now = Instant::now();
+        let took = Duration::from_secs(60);
+        let shown = many();
+        read_after_listing(&mut state, project, &shown, false, &mut now, took, |_| {
+            false
+        });
+        let last = shown.last().unwrap();
+        state.owe(project, [last.clone()]);
+        assert_eq!(
+            state.starts(project, shown.clone(), Vec::new(), false, now),
+            [last.clone()]
+        );
+        // The device answers, so the others not asked for yet are read. Those
+        // asked for in vain wait for a listing: they may be at fault.
+        state.told(project, last);
+        assert!(state.finished(project, false, now + took));
+        assert_eq!(
+            state.starts(project, shown.clone(), Vec::new(), false, now + took),
+            shown[PART * 2..shown.len() - 1]
+        );
     }
 
     #[test]
@@ -1575,11 +1929,11 @@ mod tests {
     }
 
     /// A device that can't be reached is asked once, and one that can read
-    /// none of the checkouts once for each, though others are hidden.
+    /// none of the checkouts for two parts, though others are hidden.
     #[test]
     fn a_failing_device_is_not_asked_over_and_over_for_hidden_checkouts() {
         type Answer = Result<Vec<(PathBuf, StatusSnapshot)>, String>;
-        let failures: [(Answer, usize); 2] = [(Err("disconnected".into()), 1), (Ok(Vec::new()), 4)];
+        let failures: [(Answer, usize); 2] = [(Err("disconnected".into()), 1), (Ok(Vec::new()), 2)];
         for (failure, requests) in failures {
             let (mut app, project_id) = remote_project_app();
             for index in 1..PART * 4 {
