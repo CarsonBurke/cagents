@@ -241,6 +241,9 @@ pub(super) fn draft_permission_preserves_authority(
 pub(super) struct DraftPermissionPreview {
     pub(super) recipe: Option<(Provider, LaunchRecipe)>,
     pub(super) pending: Option<u64>,
+    /// Whether the pending read is a refresh. Any other may be sharing the
+    /// answer to one that began before the draft asked.
+    pub(super) refreshing: bool,
     pub(super) mode: Option<String>,
     /// Whether the device checked the inherited choice and will accept it.
     pub(super) device_allows_preference: Option<bool>,

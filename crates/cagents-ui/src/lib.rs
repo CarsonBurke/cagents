@@ -12,7 +12,7 @@ cagents::test_binary_setup!();
 /// measurement turns it on, so ordinary tests pay one relaxed load per
 /// allocation. The count is process-wide: read it from a measurement run
 /// alone.
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 pub(crate) mod test_heap {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -73,6 +73,6 @@ pub(crate) mod test_heap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "measurements"))]
 #[global_allocator]
 static TEST_HEAP: test_heap::Counting = test_heap::Counting;

@@ -4,7 +4,7 @@
 //! saved: the daemon that starts the chat reads it from the settings.
 
 use super::*;
-use cagents::project_trust::{self, Brings, Decision, Place, payer};
+use cagents_project_trust::{self as project_trust, Brings, Decision, Place, payer};
 
 /// A project's trust a draft waits on.
 #[derive(Debug, Clone, PartialEq, Eq)]

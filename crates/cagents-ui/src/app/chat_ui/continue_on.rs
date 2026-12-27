@@ -12,9 +12,8 @@ use crate::{
     },
 };
 use cagents_ui_composer::history::Prompt;
+use cagents_ui_transcript::chat_ui::continue_on_kept as kept;
 use kept::{Said, still_there};
-
-mod kept;
 
 /// The person's choice of another account for a stopped chat, until the daemon
 /// answers.

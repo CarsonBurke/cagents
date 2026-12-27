@@ -13,11 +13,10 @@
 use super::*;
 use std::sync::Weak;
 
-mod page;
-use page::Page;
-pub(super) use page::{FenceContext, FenceRewrite, PrefixScan};
-mod references;
-pub(super) use references::ReferenceRows;
+pub(super) use cagents_ui_transcript::chat_ui::logical_prose::{
+    FenceContext, FenceRewrite, PrefixScan, ReferenceRows, Seam,
+};
+use cagents_ui_transcript::chat_ui::logical_prose::{Key, Page, page, text};
 
 /// The largest message read whole. Every message presented costs the view
 /// work for each of its blocks on every frame; the store's window bounds that
@@ -39,24 +38,6 @@ fn hydrated_budget() -> Arc<tokio::sync::Semaphore> {
 /// so they never take the slots Copy needs.
 fn read_slots() -> Arc<tokio::sync::Semaphore> {
     application_capacity!(1)
-}
-
-/// The identity a complete read is valid for. An append keeps it, so a read
-/// made before an append still supplies the prefix.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct Key {
-    cache: uuid::Uuid,
-    token: u64,
-    revision: u64,
-}
-impl Key {
-    fn of(source: &chat::TextCopySource) -> Option<Self> {
-        (source.scope == chat::TextCopyScope::Conversation).then_some(Self {
-            cache: source.cache,
-            token: source.token,
-            revision: source.revision,
-        })
-    }
 }
 
 /// A complete message, charged to the application's budget while held.
@@ -84,34 +65,6 @@ struct Merged {
     parts: Vec<usize>,
     hydrated: usize,
     item: Arc<chat::Item>,
-}
-
-/// Presentation context for a row starting inside a fenced block. Its source
-/// remains the verbatim byte slice, including when copied or extended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Fence {
-    marker: u8,
-    length: usize,
-    indent: u8,
-    language: [u8; 32],
-    language_len: u8,
-}
-
-impl Fence {
-    fn write_opener(self, text: &mut String) {
-        text.extend(std::iter::repeat_n(' ', self.indent as usize));
-        text.extend(std::iter::repeat_n(char::from(self.marker), self.length));
-        if let Ok(language) = std::str::from_utf8(&self.language[..self.language_len as usize]) {
-            text.push_str(language);
-        }
-        text.push('\n');
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Seam {
-    Paragraph,
-    Forced,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -170,17 +123,6 @@ struct Run<'a> {
     start: usize,
     end: usize,
     parts: std::ops::Range<usize>,
-}
-
-fn text(item: &chat::Item) -> Option<(&str, bool, chat::Phase)> {
-    match &item.content {
-        ItemContent::Text {
-            text,
-            thinking,
-            phase,
-        } => Some((text, *thinking, *phase)),
-        _ => None,
-    }
 }
 
 fn text_part(id: &str, bytes: usize) -> Option<chat::TranscriptPart<'_>> {

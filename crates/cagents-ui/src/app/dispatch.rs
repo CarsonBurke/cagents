@@ -1052,9 +1052,14 @@ impl Cagents {
                 };
                 Task::batch([task, self.drain_lsp_intents(card)])
             }
-            Message::Repository(RepositoryAction::Review { card, action }) => {
-                self.handle_pull_request_review(card, action)
-            }
+            Message::Repository(RepositoryAction::BeginReviewLine {
+                card,
+                fence,
+                anchor,
+            }) => self.handle_pull_request_review(
+                card,
+                crate::pull_request_review::Action::begin_line_comment(fence, anchor),
+            ),
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
             Message::Travel(travel) => self.travel(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {

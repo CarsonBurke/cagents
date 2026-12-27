@@ -34,22 +34,37 @@ pub struct Transcript {
     pub len: u64,
 }
 
+impl Transcript {
+    /// Since when it is known to have been there. A file last written before
+    /// it was made is a copy or was restored, and what it holds is older.
+    fn there_ms(&self) -> i64 {
+        self.created_ms.min(self.modified_ms)
+    }
+}
+
+/// The folders in which `root` keeps its transcripts, without links, so that
+/// a transcript has one path however it is reached.
+fn folders(root: &Root) -> impl Iterator<Item = PathBuf> {
+    let names: &[&str] = match root.provider {
+        Provider::Claude => &["projects"],
+        Provider::Codex => &["sessions", "archived_sessions"],
+        Provider::Omp => &["sessions"],
+        // They keep no transcript with figures in it.
+        Provider::Antigravity | Provider::Muse => &[],
+    };
+    names.iter().map(move |name| {
+        let folder = root.path.join(name);
+        folder.canonicalize().unwrap_or(folder)
+    })
+}
+
 /// Every transcript under `roots`. It reads no transcript, only its size and
 /// when it was last written.
 pub fn transcripts(roots: &[Root], cancel: &AtomicBool) -> Vec<Transcript> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for root in roots {
-        let folders: &[&str] = match root.provider {
-            Provider::Claude => &["projects"],
-            Provider::Codex => &["sessions", "archived_sessions"],
-            Provider::Omp => &["sessions"],
-            // They keep no transcript with figures in it.
-            Provider::Antigravity | Provider::Muse => &[],
-        };
-        for folder in folders {
-            let folder = root.path.join(folder);
-            let folder = folder.canonicalize().unwrap_or(folder);
+        for folder in folders(root) {
             if seen.insert(folder.clone()) {
                 let mut left = ENTRY_LIMIT;
                 collect(root, &folder, DEPTH, &mut left, cancel, &mut found);
@@ -68,33 +83,51 @@ pub fn of_conversation(
     path: &Path,
     cancel: &AtomicBool,
 ) -> Vec<Transcript> {
-    let accounts = || roots.iter().filter(|root| root.provider == provider);
     let mut found = Vec::new();
-    let Some(place) = accounts().find_map(|root| path.strip_prefix(&root.path).ok()) else {
+    let Ok(path) = path.canonicalize() else {
         return found;
     };
-    for root in accounts() {
-        // A folder that links to another account's has that one's.
-        let Some(path) = root
-            .path
+    let folders: Vec<(&Root, PathBuf)> = roots
+        .iter()
+        .filter(|root| root.provider == provider)
+        .flat_map(|root| folders(root).map(move |folder| (root, folder)))
+        .collect();
+    let Some(place) = folders
+        .iter()
+        .find_map(|(_, folder)| path.strip_prefix(folder).ok())
+    else {
+        return found;
+    };
+    let mut seen = HashSet::new();
+    for (root, folder) in &folders {
+        // One that accounts share is the first's, as in `transcripts`.
+        if !seen.insert(folder) {
+            continue;
+        }
+        let Some(path) = folder
             .join(place)
             .canonicalize()
             .ok()
-            .filter(|path| path.starts_with(&root.path))
+            .filter(|path| path.starts_with(folder))
         else {
             continue;
         };
         if let Ok(metadata) = std::fs::metadata(&path) {
             found.push(transcript(root, path.clone(), &metadata));
         }
-        collect(
-            root,
-            &path.with_extension(""),
-            DEPTH,
-            &mut { ENTRY_LIMIT },
-            cancel,
-            &mut found,
-        );
+        // A link isn't followed, as in `transcripts`: it can lead to the
+        // helpers of another account.
+        let helpers = path.with_extension("");
+        if helpers.symlink_metadata().is_ok_and(|kept| kept.is_dir()) {
+            collect(
+                root,
+                &helpers,
+                DEPTH,
+                &mut { ENTRY_LIMIT },
+                cancel,
+                &mut found,
+            );
+        }
     }
     found
 }
@@ -152,7 +185,7 @@ fn transcript(root: &Root, path: PathBuf, metadata: &std::fs::Metadata) -> Trans
 
 /// Puts `transcripts` in the order to read them: the latest first, so that
 /// recent days are complete soonest, but the copies of one conversation in
-/// the order they were made.
+/// the order they are known to have been there.
 ///
 /// Continuing a conversation on another account copies its transcript there,
 /// and a response counts for the transcript that is read first, which has to
@@ -171,7 +204,7 @@ pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     for name in names {
         // The latest takes its earlier copies with it.
         if let Some(mut copies) = copies.remove(&name) {
-            copies.sort_by_key(|copy| (copy.created_ms, copy.modified_ms));
+            copies.sort_by_key(|copy| (copy.there_ms(), copy.created_ms, copy.modified_ms));
             ordered.extend(copies);
         }
     }

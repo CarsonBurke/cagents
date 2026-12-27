@@ -29,6 +29,7 @@ bench = false
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["host"] }
 cagents-daemon-process = { path = "../cagents-daemon-process" }
+cagents-project-trust = { path = "../cagents-project-trust" }
 base64.workspace = true
 crossbeam-channel.workspace = true
 # Reads an attached image's header to tell whether a provider can take it

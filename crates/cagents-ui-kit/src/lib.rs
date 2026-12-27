@@ -10,6 +10,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 // These modules name the shared library's modules from this crate's root, as
 // they did when they and the application were one crate.
 use cagents::*;
+pub use cagents_pull_request_signals as pull_request_signals;
 
 #[cfg(all(test, target_os = "linux"))]
 mod accessibility_bus_tests;
@@ -49,7 +50,6 @@ pub mod file_watch {
 }
 #[doc(hidden)]
 pub mod fingerprint;
-pub mod github_markdown;
 pub mod image_clipboard;
 pub mod image_surface;
 pub mod input_trace;
@@ -69,7 +69,6 @@ pub mod project_search;
 pub mod project_search_ui;
 pub mod prompt_answering_ui;
 pub mod pull_request_observations;
-pub mod pull_request_review;
 pub mod question;
 pub mod reorder;
 pub mod repository_widget;
@@ -84,7 +83,8 @@ pub mod sidebar;
 pub mod splitter;
 pub mod startup_window;
 pub mod steward_ui;
-mod sticky_tree;
+#[doc(hidden)]
+pub mod sticky_tree;
 pub(crate) mod syntax_theme;
 pub mod tab_history;
 pub mod tab_strip;
