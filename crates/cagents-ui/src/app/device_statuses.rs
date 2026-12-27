@@ -66,9 +66,9 @@ enum Due {
 
 /// A device that answers for none of a project's checkouts. After
 /// [`SILENT_PARTS`] it is asked for one more part at a time, each after a longer
-/// wait, until it tells of a checkout. These begin in turn with the first rows,
-/// which are the first to show that a fault is over, and with those asked for
-/// longest ago, so that first rows that can't be read don't hold up the others.
+/// wait, until it tells of a checkout. Each is of those not asked for yet, then
+/// of those asked for longest ago, so that first rows that can't be read don't
+/// hold up the others. A Refresh asks for the first rows.
 #[derive(Clone, Copy)]
 struct Silent {
     parts: u32,
@@ -243,10 +243,6 @@ impl State {
     ) -> Vec<PathBuf> {
         if asked {
             self.ask_for_unwritten(project_id);
-            // One part, from the first row, finds out whether it answers.
-            if let Some(silent) = self.silent.get_mut(&project_id) {
-                silent.parts = silent.parts.min(SILENT_PARTS);
-            }
         }
         let outdated = !asked
             && self
@@ -302,7 +298,7 @@ impl State {
             later.extend(hidden.into_iter().map(|checkout| (checkout, Due::AtOnce)));
         }
         // Those that went unanswered don't hold up the ones not yet asked for.
-        if silent.map_or(rests.is_some(), |silent| silent.parts % 2 == 1) {
+        if rests.is_some() || silent.is_some() && !asked {
             checkouts.sort_by_key(|checkout| before.get(checkout).copied());
         }
         let left = checkouts
@@ -494,15 +490,16 @@ impl State {
         let before = self.silent.get(&project_id).copied();
         if answer != Answer::Nothing {
             self.silent.remove(&project_id);
-            if before.is_some_and(Silent::waits)
-                && let Some(owed) = self.owed.get_mut(&project_id)
-            {
+            let waited = before.is_some_and(Silent::waits);
+            if let Some(owed) = self.owed.get_mut(&project_id) {
                 // It answers again, so those that waited for that go on. Those
-                // asked for in vain do if one of them was told about.
+                // asked for in vain do once one of them was told about.
                 let left_out = self.left_out.get(&project_id);
                 for (checkout, due) in owed.iter_mut() {
                     let in_vain = left_out.is_some_and(|left_out| left_out.contains(checkout));
-                    if matches!(due, Due::After(_)) && (answer == Answer::Unanswered || !in_vain) {
+                    if matches!(due, Due::After(_))
+                        && (answer == Answer::Unanswered || waited && !in_vain)
+                    {
                         *due = Due::AtOnce;
                     }
                 }
@@ -1257,7 +1254,12 @@ mod tests {
         assert_eq!(read.len(), PART);
         assert!(many()[PART * 2..].iter().all(|path| read.contains(path)));
         tell(&mut state, project, &read);
-        assert!(!state.finished(project, false, after(11)));
+        // Those can be read now, so the last of them are too.
+        assert!(state.finished(project, false, after(11)));
+        let last = state.starts(project, many(), Vec::new(), false, after(11));
+        assert_eq!(last, many()[PART / 2..PART]);
+        tell(&mut state, project, &last);
+        assert!(!state.finished(project, false, after(12)));
         assert!(state.owing(after(100_000)).is_empty());
     }
 
@@ -1356,18 +1358,18 @@ mod tests {
                     while left > 0 {
                         left -= usize::from(!read(&mut state, false, false).is_empty());
                     }
-                    let mut told = HashSet::new();
-                    let mut listings = 0;
-                    while told.len() < shown.len() {
-                        listings += 1;
-                        assert!(listings <= 40, "{took:?} {silent}: {}", told.len());
-                        let parts = read(&mut state, asked && listings == 1, true);
-                        if asked {
-                            assert_eq!(parts[0], shown[..PART], "{took:?} {silent}");
-                            assert_eq!(parts.len(), shown.len().div_ceil(PART));
-                        }
-                        told.extend(parts.into_iter().flatten());
+                    // Without a Refresh, once the wait is over.
+                    let mut parts = read(&mut state, asked, true);
+                    while parts.is_empty() {
+                        parts = read(&mut state, false, true);
                     }
+                    if asked {
+                        assert_eq!(parts[0], shown[..PART], "{took:?} {silent}");
+                    }
+                    let mut told = parts.into_iter().flatten().collect::<HashSet<_>>();
+                    // Those asked for in vain may have to wait for a listing.
+                    told.extend(read(&mut state, false, true).into_iter().flatten());
+                    assert_eq!(told.len(), shown.len(), "{took:?} {silent} {asked}");
                     assert!(state.silent.is_empty());
                 }
             }
@@ -1380,10 +1382,10 @@ mod tests {
         let minute = Duration::from_secs(60);
         let at_once = Duration::from_millis(10);
         for (took, unreadable, most) in [
-            (minute, PART * 2, 10),
-            (minute, PART * 5, 130),
+            (minute, PART * 2, 5),
+            (minute, PART * 5, 40),
             (at_once, PART * 2, 3),
-            (at_once, PART * 5, 9),
+            (at_once, PART * 5, 6),
         ] {
             let mut state = State::default();
             let project = ProjectId::new();
@@ -1411,6 +1413,42 @@ mod tests {
                 now += minute;
             }
         }
+    }
+
+    #[test]
+    fn a_change_does_not_have_rows_that_hang_asked_for_again() {
+        let shown = rows(1000);
+        let hang = |path: &Path| shown[..PART * 2].iter().any(|row| row == path);
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let minute = Duration::from_secs(60);
+        let start = Instant::now();
+        let mut now = start;
+        let mut in_vain = 0;
+        for listing in 0.. {
+            if now >= start + minute * 300 {
+                break;
+            }
+            // One of the others changes every five minutes or so.
+            if listing % 5 == 4 {
+                state.owe(project, [shown[900].clone()]);
+            }
+            let parts = read_after_listing(
+                &mut state,
+                project,
+                &shown,
+                false,
+                &mut now,
+                Duration::from_secs(10),
+                |path| !hang(path),
+            );
+            in_vain += parts
+                .iter()
+                .filter(|part| part.iter().all(|path| hang(path)))
+                .count();
+            now += minute;
+        }
+        assert!(in_vain <= 120, "{in_vain}");
     }
 
     #[test]
