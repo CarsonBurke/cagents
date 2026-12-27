@@ -17,10 +17,10 @@ use cosmic::{
 
 use super::{
     Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, State, author,
-    candidates, files, old_id,
+    candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
-    rows::{self, Group, Line, Row},
+    rows::{self, Fold, Group, Line, Row},
 };
 use crate::{
     agent::Provider,
@@ -29,7 +29,7 @@ use crate::{
     interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
     model::TerminalId,
     settings::PullRequestFilter,
-    sidebar::{AttentionState, MARK_DONE_LABEL, WorktreePullRequestState},
+    sidebar::{AttentionState, MARK_DONE_LABEL, RowDeletion, WorktreePullRequestState},
     steward_ui,
     ui_controls::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
@@ -54,8 +54,8 @@ const ROW_TOP: f32 = 5.0;
 const TITLE_CENTER: f32 = ROW_TOP + design::LINE_BODY / 2.0;
 /// The line that names a project over its rows.
 const HEADING_HEIGHT: f32 = 32.0;
-/// The line that folds the old rows away.
-const OLD_HEIGHT: f32 = 26.0;
+/// A line that folds rows away.
+const FOLD_HEIGHT: f32 = 26.0;
 /// Between one line and the next.
 const LINE_GAP: f32 = design::BORDER_WIDTH;
 /// A row's leading edge, which holds its mark and is where it is selected.
@@ -77,7 +77,7 @@ pub(super) fn height_of(lines: &[Line]) -> f32 {
         .map(|line| match line {
             Line::Project(_) => HEADING_HEIGHT,
             Line::Row(_) => ROW_HEIGHT,
-            Line::Old => OLD_HEIGHT,
+            Line::Fold(_) => FOLD_HEIGHT,
         })
         .sum();
     tall + lines.len().saturating_sub(1) as f32 * LINE_GAP
@@ -447,7 +447,7 @@ impl<'a> View<'a> {
                 match state.lines[index] {
                     Line::Project(group) => view.heading(&state.listing.groups[group]),
                     Line::Row(row) => view.row(&state.rows[row], option, &calendar, &marks),
-                    Line::Old => view.old(option),
+                    Line::Fold(fold) => view.fold(fold, option),
                 }
             })
             .spacing(LINE_GAP)
@@ -619,20 +619,47 @@ impl<'a> View<'a> {
         .into()
     }
 
-    /// How much work nobody touched for long, listing it below or folding it
-    /// away.
-    fn old(&self, place: Place) -> Element<'a, Action> {
-        let unfolded = self.state.unfolds();
-        let number = self.state.listing.old.len();
+    /// How many rows are apart from the rest and why, listing them below or
+    /// folding them away. Finished worktrees are there to be cleared away
+    /// together, so the room before theirs selects them all.
+    fn fold(&self, fold: Fold, place: Place) -> Element<'a, Action> {
+        let state = self.state;
+        let unfolded = state.unfolds(fold);
+        let folded = state.listing.folded(fold);
+        let number = folded.len();
+        let words = match (fold, number) {
+            (Fold::Old, number) => format!("{number} older"),
+            (Fold::Finished, 1) => "1 worktree with nothing left to review".to_owned(),
+            (Fold::Finished, number) => {
+                format!("{number} worktrees with nothing left to review")
+            }
+        };
+        let lead: Element<'a, Action> = match fold {
+            Fold::Old => widget::container(ui_controls::passive_icon(
+                Icon::History.handle(),
+                design::LEADING_ICON_SIZE,
+            ))
+            .center_x(MARK_WIDTH)
+            .into(),
+            Fold::Finished => {
+                let picked = (state.pickable(fold))
+                    .filter(|card| state.selection.contains(card))
+                    .count();
+                row_mark(
+                    widget::Space::new(),
+                    Checked::of(picked, state.pickable(fold).count()),
+                    format!("Select all {words}"),
+                )
+                .width(MARK_WIDTH)
+                .always_shown()
+                .on_press_maybe(self.gated(Action::CheckFold(fold)))
+                .into()
+            }
+        };
         let button = widget::button::custom(
             widget::row::with_children(vec![
-                widget::container(ui_controls::passive_icon(
-                    Icon::History.handle(),
-                    design::LEADING_ICON_SIZE,
-                ))
-                .center_x(MARK_WIDTH)
-                .into(),
-                design::body(format!("{number} older"))
+                lead,
+                design::body(words.clone())
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -651,15 +678,15 @@ impl<'a> View<'a> {
             .align_y(Alignment::Center),
         )
         .name(format!(
-            "{} {number} older",
+            "{} {words}",
             if unfolded { "Hide" } else { "Show" }
         ))
-        .id(old_id())
-        .class(row_style(self.state.cursor == Some(Cursor::Old), false))
+        .id(fold_id(fold))
+        .class(row_style(state.cursor == Some(Cursor::Fold(fold)), false))
         .padding(0)
         .width(Length::Fill)
-        .height(OLD_HEIGHT)
-        .on_press_maybe(self.gated(Action::Old(!unfolded)));
+        .height(FOLD_HEIGHT)
+        .on_press_maybe(self.gated(Action::Fold(fold, !unfolded)));
         place.option(button, false)
     }
 
@@ -706,7 +733,9 @@ impl<'a> View<'a> {
         }));
 
         let mut about = Vec::with_capacity(6);
-        if row.old && state.several_projects && state.facts.avatars.contains_key(&row.card.project)
+        if row.fold.is_some()
+            && state.several_projects
+            && state.facts.avatars.contains_key(&row.card.project)
         {
             about.push(tooltip(
                 ui_controls::passive_icon(
@@ -774,7 +803,7 @@ impl<'a> View<'a> {
         .height(ROW_HEIGHT)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
-        if let Some((queue, item)) = steward.zip(entry.item) {
+        if let Some((queue, item)) = steward.zip(entry.item).filter(|_| !row.is_finished()) {
             button = context_menu_lazy(button, move || {
                 let choices = state.steward_choices(queue, item, selected);
                 steward_ui::menu_choices(&choices, Action::Steward)
@@ -817,8 +846,9 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The latest thing that matters about a row's work: the person's comment
-    /// to its agent until it has arrived, an agent there that waits for the
+    /// The latest thing that matters about a row's work: that its worktree is
+    /// being deleted or couldn't be, the person's comment to its agent until
+    /// it has arrived, an agent there that waits for the
     /// person or can't go on, what stands in the way of landing it, what they
     /// left unsent, commits left behind, and otherwise what it is about. Work
     /// that shares its title with other work says which it is first.
@@ -831,7 +861,9 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut lead = Vec::new();
-        if row.old && state.several_projects && !state.facts.avatars.contains_key(&row.card.project)
+        if row.fold.is_some()
+            && state.several_projects
+            && !state.facts.avatars.contains_key(&row.card.project)
         {
             lead.push(state.facts.project_name(&row.card.project).into_owned());
         }
@@ -860,7 +892,7 @@ impl<'a> View<'a> {
             .map(|trouble| (trouble.into(), design::destructive_text as TextClass));
         let mut arrived = false;
         // Until their comment has arrived, what the person wrote may be lost.
-        let pending: Option<(Cow<'a, str>, TextClass)> = match comment {
+        let comment: Option<(Cow<'a, str>, TextClass)> = match comment {
             Some(Standing::NotSent(why)) => Some((
                 format!("Your comment wasn’t sent: {why}").into(),
                 design::destructive_text,
@@ -876,6 +908,29 @@ impl<'a> View<'a> {
             }
             None => None,
         };
+        let deletion = state.deletion(row);
+        let deletion_words: Option<(Cow<'a, str>, TextClass)> = deletion.map(|deletion| {
+            match deletion {
+                RowDeletion::Deleting => ("Deleting its worktree…".into(), design::muted_text as _),
+                // Kept on purpose, for it is no longer what the person confirmed.
+                RowDeletion::Failed {
+                    reason,
+                    review: true,
+                    ..
+                } => (
+                    format!("Its worktree was kept: {}", reason.trim_end_matches('.')).into(),
+                    design::warning_text as _,
+                ),
+                RowDeletion::Failed { reason, .. } => (
+                    format!(
+                        "Its worktree couldn’t be deleted: {}",
+                        reason.trim_end_matches('.')
+                    )
+                    .into(),
+                    design::destructive_text as _,
+                ),
+            }
+        });
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(waiting) = waiting {
             (waiting.look().label.into(), design::warning_text)
         } else if let Some(halt) = halt {
@@ -901,6 +956,11 @@ impl<'a> View<'a> {
         } else if entry.unpushed() {
             // Its status mark says so beside any of the others.
             (UNPUSHED.into(), design::warning_text)
+        } else if let Some(because) = (entry.item)
+            .filter(|_| row.is_finished())
+            .and_then(rows::finished_because)
+        {
+            (because.into(), design::muted_text)
         } else {
             let filed = row
                 .filed
@@ -911,14 +971,20 @@ impl<'a> View<'a> {
             )
         };
         // An agent that waits or stopped, or what blocks the work, still says
-        // so beside the comment.
-        let stands = waiting.is_some() || halt.is_some() || blocked;
-        let (text, class) = match pending {
-            Some(pending) => {
-                also = stands.then_some((text, class));
-                pending
+        // so beside that, unless the work is about to go.
+        let stands = (waiting.is_some() || halt.is_some() || blocked)
+            && deletion != Some(&RowDeletion::Deleting);
+        let stands = stands.then_some((text.clone(), class));
+        let (text, class) = match (deletion_words, comment) {
+            (Some(deletion), comment) => {
+                also = comment.or(stands);
+                deletion
             }
-            None => (text, class),
+            (None, Some(comment)) => {
+                also = stands;
+                comment
+            }
+            (None, None) => (text, class),
         };
         (!lead.is_empty() || !text.is_empty()).then(|| Words {
             lead: lead.join(" · "),
@@ -1200,6 +1266,30 @@ impl<'a> View<'a> {
                     .on_press_maybe(self.gated(Action::StewardSelected(mode))),
                 );
             }
+        }
+        let clearable = state.clearable().count();
+        if clearable > 0 {
+            let all = if clearable == 1 {
+                "Delete worktree…"
+            } else {
+                "Delete worktrees…"
+            };
+            let label = if clearable == listed {
+                all.to_owned()
+            } else if clearable == 1 {
+                "Delete 1 worktree…".to_owned()
+            } else {
+                format!("Delete {clearable} worktrees…")
+            };
+            toolbar = toolbar.push(
+                widget::button::custom(
+                    design::body(label.clone()).wrapping(iced::widget::text::Wrapping::None),
+                )
+                .name(label)
+                .class(ui_controls::control_style(false, None))
+                .padding([space::XS, space::S])
+                .on_press_maybe(self.gated(Action::DeleteSelected)),
+            );
         }
         let toolbar = toolbar
             .push(

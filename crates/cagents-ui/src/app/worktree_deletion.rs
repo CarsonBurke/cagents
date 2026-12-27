@@ -240,6 +240,8 @@ struct Check {
     answer: Option<Answer>,
     /// What the person should know of the open candidates filed from it.
     candidates: Option<String>,
+    /// Whether the answer says something would be lost for good.
+    loses: bool,
 }
 
 /// The answers the open confirmations wait for or show, by worktree.
@@ -257,6 +259,7 @@ impl Checks {
             number: self.next,
             answer: None,
             candidates: None,
+            loses: false,
         };
         self.checks.insert(worktree, check);
         self.next
@@ -272,6 +275,9 @@ impl Checks {
     ) -> bool {
         match self.checks.get_mut(&worktree) {
             Some(check) if check.number == number => {
+                check.loses = answer
+                    .review()
+                    .is_some_and(|review| !consequences(review, Telling::Listed).lost.is_empty());
                 check.answer = Some(answer);
                 check.candidates = candidates;
                 true
@@ -286,6 +292,12 @@ impl Checks {
 
     pub(super) fn candidates(&self, worktree: WorktreeId) -> Option<&str> {
         self.checks.get(&worktree)?.candidates.as_deref()
+    }
+
+    /// Whether the answer about `worktree` says something would be lost for
+    /// good.
+    pub(super) fn loses(&self, worktree: WorktreeId) -> bool {
+        self.checks.get(&worktree).is_some_and(|check| check.loses)
     }
 
     /// The number of the question about `worktree` that waits for its answer.
@@ -791,6 +803,53 @@ pub(super) fn nothing_to_show(answer: &Answer) -> bool {
 /// request merged at the very commit the worktree is on.
 pub(super) fn deletes_branch_by_default(review: &Review) -> bool {
     review.merged_pull_request.is_some() && landed_branch(review).is_some()
+}
+
+/// Why a worktree is left out where many are deleted at once, and nobody reads
+/// closely what each would lose: it has work that is nowhere else, or that
+/// can't be known.
+pub(super) fn keeps_from_many(answer: &Answer) -> Option<String> {
+    let review = match answer {
+        Answer::Reviewed(review) => review,
+        Answer::Kept(reason) | Answer::Refused(reason) => return Some(reason.clone()),
+        Answer::DeviceRemovable(_) => {
+            return Some(
+                "That computer's cagents is too old to say whether its commits are pushed.".into(),
+            );
+        }
+    };
+    let Some(inspection) = review.inspection() else {
+        return Some("Its folder isn't there, so nobody can tell what was in it.".into());
+    };
+    if review.working() > 0 {
+        return Some("An agent is still working in it.".into());
+    }
+    let has = |what: &str| Some(format!("It has {what}."));
+    match &inspection.verdict {
+        Verdict::Blocked(_) => review.refusal(),
+        Verdict::Unsaved {
+            beyond_snapshot: true,
+            ..
+        } => Some(NEEDS_ITS_OWN_CONFIRMATION.into()),
+        Verdict::Unsaved {
+            uncommitted: true,
+            unreachable: true,
+            ..
+        } => has("changes nobody committed, and commits that are on no branch"),
+        Verdict::Unsaved {
+            unreachable: true, ..
+        } => has("commits that are on no branch"),
+        Verdict::Unsaved { .. } => has("changes nobody committed"),
+        Verdict::Landed => None,
+        Verdict::CommitsKept if review.merged_pull_request.is_some() => None,
+        Verdict::CommitsKept => match review.unpushed {
+            Some(0) => None,
+            Some(1) => has("1 commit that isn't pushed"),
+            Some(commits) => has(&format!("{commits} commits that aren't pushed")),
+            // The repository has no remote to push them to.
+            None => has("commits that are only on this computer"),
+        },
+    }
 }
 
 /// Where a worktree's consequences are told.
