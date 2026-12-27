@@ -7946,7 +7946,7 @@ fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     panel.focus_control(&idle, &delete(1));
     panel.focus_control(
         &idle,
-        &PanelScope::Standalone.entity("panel.commit.amend", main_key().worktree_id),
+        &PanelScope::Standalone.entity("panel.commit.message", main_key().worktree_id),
     );
     panel.focus_control(&idle, &restore(2));
     list(&mut panel, &[1]);

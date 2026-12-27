@@ -663,8 +663,11 @@ mod tests {
                 "Copy branch",
                 "Show folder details",
             ];
-            let names =
-                context_sections::tests::names_in(app.inspector_menu_items(card, Some(false)));
+            let names = context_sections::tests::names_in(app.inspector_menu_items(
+                card,
+                Some(false),
+                Vec::new(),
+            ));
             // Each item is a button, and its label a text inside it.
             let mut listed: Vec<&'static str> = Vec::new();
             for name in names.iter().map(String::as_str) {
@@ -737,7 +740,7 @@ mod tests {
             .into();
         let card = app.workspace.focused().unwrap();
         // Two editors, then the folder's details.
-        let mut menu = app.inspector_menu_items(card, Some(false));
+        let mut menu = app.inspector_menu_items(card, Some(false), Vec::new());
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(menu.as_widget());
         let bounds = Rectangle::with_size(Size::new(MENU_WIDTH, 600.0));
