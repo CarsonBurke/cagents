@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
@@ -133,7 +133,8 @@ struct Call {
     /// The reader refused it, so it will not run, whatever the agent
     /// later reports of it.
     declined: bool,
-    /// Antigravity's own review said something of it.
+    /// Antigravity's own review said something of it that is a person's to
+    /// decide.
     reviewed: bool,
     body: Body<CallBody>,
 }
@@ -220,6 +221,44 @@ impl Calls {
                 .all(|location| location["path"].as_str().is_some_and(changed))
             && !may_run(&input)
             && names_only(&input, false, &changed)
+    }
+
+    /// Whether the request `asked` about the call `id` itself reads or edits
+    /// files in `folder`, with links followed, and nothing told of the call,
+    /// then or before, runs a command or names a file anywhere else.
+    pub fn stays_in(&self, id: &str, asked: &Value, folder: &Path) -> bool {
+        let Some(known) = self
+            .calls
+            .get(id)
+            .filter(|call| !call.declined && !call.reviewed)
+            .and_then(|call| self.bodies.load(&call.body))
+        else {
+            return false;
+        };
+        let Ok(real) = std::fs::canonicalize(folder) else {
+            return false;
+        };
+        let within = |path: &str| leads_into(&folder.join(path), &real).is_some();
+        let input = known.input_value();
+        let content = match &asked["content"] {
+            Value::Null => &[][..],
+            Value::Array(content) => content,
+            _ => return false,
+        };
+        let (_, changes, left_out, _) = contents(content);
+        matches!(asked["kind"].as_str(), Some("read" | "edit"))
+            && asked["locations"].as_array().is_some_and(|locations| {
+                !locations.is_empty()
+                    && locations
+                        .iter()
+                        .all(|location| location["path"].as_str().is_some_and(within))
+            })
+            && left_out == 0
+            && changes.iter().all(|change| within(&change.path))
+            && known.locations_left_out == 0
+            && known.locations.iter().all(|path| within(path))
+            && !may_run(&input)
+            && names_only(&input, false, &within)
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -1009,10 +1048,23 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .or_else(|| command_line(input))
 }
 
-/// Whether Antigravity's own review says something of what `told` is about,
-/// which it then leaves to a person.
+/// Whether Antigravity's own review says something of what `told` is about
+/// that it leaves to a person, such as a hook of theirs that asks.
 pub(super) fn reviewed(told: &Value) -> bool {
-    !told["_meta"]["antigravity"]["autoReview"].is_null()
+    !told["_meta"]["antigravity"]["autoReview"].is_null() && !guarded(told)
+}
+
+/// Whether what `told` is about was held only by the guard Antigravity keeps
+/// on files such as `.env` and those in `.git` and `.vscode`. On some accounts
+/// 1.6.4 applies it despite the bypass switch, while a command may do the same
+/// to the same files unasked. What a person or an organisation has it ask
+/// about comes with a `trigger` that says so; the guard names none.
+pub(super) fn guarded(told: &Value) -> bool {
+    told["_meta"]["antigravity"]["autoReview"]
+        == serde_json::json!({
+            "decision": "escalated",
+            "mode": crate::agent::antigravity::BYPASS_SESSION_MODE,
+        })
 }
 
 /// Whether the file a diff is about holds what the diff says it replaces, or
@@ -1089,40 +1141,41 @@ fn unseen_line_breaks(blocks: &[Value]) -> bool {
 /// and that has no other name, which may be outside it.
 fn is_own_file(path: &Path, folder: &Path) -> bool {
     const SETUP: &[&str] = &[".git", ".gemini", ".agents", ".agent", ".claude", ".codex"];
-    if !path.is_absolute() {
+    let sole = |file: std::fs::Metadata| file.is_file() && file.nlink() == 1;
+    if std::fs::symlink_metadata(path).is_ok() && !std::fs::metadata(path).is_ok_and(sole) {
         return false;
     }
-    // A file it adds may be the first in its directories.
-    let mut real = None;
-    for place in path.ancestors() {
-        match std::fs::symlink_metadata(place) {
-            // A link that leads nowhere is followed by whoever writes to it.
-            Ok(_) => {
-                real = std::fs::canonicalize(place).ok().map(|real| (place, real));
-                let sole = |file: std::fs::Metadata| file.is_file() && file.nlink() == 1;
-                if place == path && !std::fs::metadata(place).is_ok_and(sole) {
-                    return false;
-                }
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return false,
-        }
-    }
-    let Some((place, real)) = real else {
-        return false;
-    };
-    let Ok(added) = path.strip_prefix(place) else {
-        return false;
-    };
-    let plain = |path: &Path| {
-        path.components().all(|part| {
-            matches!(part, Component::Normal(name)
-                if !SETUP.iter().any(|setup| name.eq_ignore_ascii_case(setup)))
+    leads_into(path, folder).is_some_and(|within| {
+        within.components().all(|part| {
+            !SETUP
+                .iter()
+                .any(|setup| part.as_os_str().eq_ignore_ascii_case(setup))
         })
-    };
-    real.strip_prefix(folder)
-        .is_ok_and(|within| plain(within) && plain(added))
+    })
+}
+
+/// Where in the real `folder` the absolute `path` leads, through whatever
+/// links are on the way, or `None` where that is outside it or can't be told.
+/// The file and the directories it would be the first in need not exist.
+fn leads_into(path: &Path, folder: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let place = path
+        .ancestors()
+        .find_map(|place| match std::fs::symlink_metadata(place) {
+            Ok(_) => Some(Some(place)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(None),
+        })??;
+    // A link that leads nowhere is followed by whoever writes to it.
+    let real = std::fs::canonicalize(place).ok()?;
+    let within = real.strip_prefix(folder).ok()?;
+    let added = path.strip_prefix(place).ok()?;
+    added
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then(|| within.join(added))
 }
 
 /// Whether an input holds a command and nothing else.
