@@ -22847,14 +22847,8 @@ fn inspector_panels_split_out_their_title_and_controls() {
     // Copy branch belongs to the branch the title names, so it stays in
     // the header whether or not the list is shown.
     let copy_branch = git.copy_branch.expect("a branch can be copied");
-    assert_eq!(
-        accessible_names(&renderer, copy_branch),
-        ["Copy branch main"]
-    );
-    assert!(
-        !names.iter().any(|name| name == "Copy branch main"),
-        "{names:?}"
-    );
+    assert_eq!(copy_branch.label, "Copy branch");
+    assert!(!names.iter().any(|name| name == "Copy branch"), "{names:?}");
     assert!(names.iter().any(|name| name == "View as tree"), "{names:?}");
     assert!(
         !names.iter().any(|name| name == "Filter files"),
@@ -22929,14 +22923,9 @@ fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
         let header = panel
             .upload
             .into_iter()
-            .chain(panel.copy_branch)
+            .chain(panel.copy_branch.map(PanelCommand::into_button))
             .chain(panel.controls)
-            .chain(
-                panel
-                    .commands
-                    .into_iter()
-                    .map(|command| command.into_button(true)),
-            )
+            .chain(panel.commands.into_iter().map(PanelCommand::into_button))
             .collect::<Vec<_>>();
         (
             accessible_names(&renderer, widget::row::with_children(header).into()),

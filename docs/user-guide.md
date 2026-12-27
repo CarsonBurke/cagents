@@ -485,16 +485,17 @@ floats over the side. The sidebar's edge works the same way.
   and the file manager. In a chat, **View changes** opens what changed in an editor
   beside it. In a terminal or an editor, the magnifier searches the files' text,
   and an arrow appears while there are commits to pull or push. The **⋯** menu at
-  the end of the line has **Fetch**, **Stash changes**, **Amend last commit**, how
-  the changes are listed, your other editors, **Copy branch**, and the folder's
-  details: the project, its path and the branch with its upstream.
+  the end of the line has your other editors, **Copy branch**, and the folder's
+  details: the project, its path and the branch with its upstream. While a tab of
+  changes is shown it also has **Fetch**, and on **Changes** it has **Stash
+  changes**, **Amend last commit** and how the changes are listed.
 - One row of tabs switches between the worktree's **Changes**, **Branch**,
   **History** and **Files**. When the header names a computer or a folder, the
-  tabs' section has a header of its own beneath, with what acts on its worktree.
-  A chat's inspector has only the search, while you search. In a terminal or an editor the section opens by default, and
-  folding it there folds it in that pane until cagents restarts. A folder that is
-  not a Git worktree lists its files without tabs, and a window of another computer
-  has no search.
+  tabs' section has a header of its own beneath, whose **⋯** menu has what acts on
+  its worktree. A chat's inspector has only the search, while you search. In a
+  terminal or an editor the section opens by default, and folding it there folds
+  it in that pane until cagents restarts. A folder that is not a Git worktree
+  lists its files without tabs, and a window of another computer has no search.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -609,8 +610,8 @@ The inspector's tabs and its search:
   fills an empty message with the last commit's. If the last commit changes after
   you edit that message, untick **Amend** and tick it again to amend the new one.
   **Fetch** in the **⋯** menu asks the remote for new commits, and **Pull** appears
-  in the header once there are some, in place of push until you have them. If the branch has commits of its own too, Pull asks whether to
-  rebase or merge. When a push is refused because the remote has commits you don't,
+  in the header once there are some, in place of push until you have them. If the
+  branch has commits of its own too, Pull asks whether to rebase or merge. When a push is refused because the remote has commits you don't,
   the same choice appears under the error. Files both sides changed show as
   conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
   rebase until your changes are committed or stashed, and won't merge over a file you

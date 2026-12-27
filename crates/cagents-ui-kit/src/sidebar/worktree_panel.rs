@@ -435,7 +435,7 @@ pub(super) struct HeaderParts<'a> {
     /// Fetch in `commands`.
     pub(super) download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
-    pub(super) copy_branch: Option<Element<'a, SidebarAction>>,
+    pub(super) copy_branch: Option<PanelCommand>,
     pub(super) controls: Vec<Element<'a, SidebarAction>>,
     /// What a dense header leaves to its menu.
     pub(super) commands: Vec<PanelCommand>,
@@ -453,12 +453,9 @@ pub struct PanelCommand {
 }
 
 impl PanelCommand {
-    /// The command as an icon in a header, `dense` in an inspector's.
-    pub fn into_button<'a>(self, dense: bool) -> Element<'a, SidebarAction> {
-        let mut button = crate::ui_controls::icon_button(self.icon, self.label).id(self.id);
-        if dense {
-            button = button.dense();
-        }
+    /// The command as an icon in a header.
+    pub(super) fn into_button<'a>(self) -> Element<'a, SidebarAction> {
+        let button = crate::ui_controls::icon_button(self.icon, self.label).id(self.id);
         match self.press {
             Ok(action) => button.on_press_maybe(action),
             Err(reason) => button.disabled_reason(reason),
@@ -568,21 +565,23 @@ fn source_control_header_parts_scoped<'a>(
     let copy_branch = worktree
         .and_then(|row| row.branch.as_deref())
         .filter(|_| !worktree.is_some_and(|row| row.detached))
-        .map(|branch| {
-            scale(crate::ui_controls::icon_button(
-                if dense { Icon::Copy } else { Icon::CopyPath },
-                format!("Copy branch {branch}"),
-            ))
-            .on_press_maybe(gated(
+        .map(|branch| PanelCommand {
+            icon: if dense { Icon::Branch } else { Icon::CopyPath },
+            // A menu hangs from the header that names the branch.
+            label: if dense {
+                "Copy branch".into()
+            } else {
+                format!("Copy branch {branch}").into()
+            },
+            press: Ok(gated(
                 SidebarAction::ProjectCommand {
                     project_id: key.project_id,
                     worktree_id: Some(key.worktree_id),
                     command: ProjectCommand::CopyBranch,
                 },
                 modal_open,
-            ))
-            .id(scope.entity("source.copy-branch", key.worktree_id))
-            .into()
+            )),
+            id: scope.entity("source.copy-branch", key.worktree_id),
         });
     match view {
         PanelView::Files => {
@@ -667,7 +666,7 @@ fn source_control_header_parts_scoped<'a>(
         PanelView::Git(_) | PanelView::PullRequests => {}
     }
     if !dense {
-        controls.extend(commands.drain(..).map(|command| command.into_button(false)));
+        controls.extend(commands.drain(..).map(PanelCommand::into_button));
     }
     // A folder is named by its own chrome: a worktree row an application
     // keeps for it knows no branch, and its tooltip would call that a
@@ -743,7 +742,7 @@ pub(super) fn source_control_header<'a>(
         .download
         .into_iter()
         .chain(parts.upload)
-        .chain(parts.copy_branch)
+        .chain(parts.copy_branch.map(PanelCommand::into_button))
         .chain(creates)
         .chain(parts.controls)
     {
@@ -1351,7 +1350,7 @@ pub struct InspectorPanel<'a> {
     /// Pull, while there is something to pull, which comes before it.
     pub download: Option<Element<'a, SidebarAction>>,
     /// Copy branch, which follows it.
-    pub copy_branch: Option<Element<'a, SidebarAction>>,
+    pub copy_branch: Option<PanelCommand>,
     /// The controls that arrange the body: the files filter. Compact icon
     /// buttons, sized for a dense header row.
     pub controls: Vec<Element<'a, SidebarAction>>,

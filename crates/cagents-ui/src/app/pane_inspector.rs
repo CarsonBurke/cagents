@@ -26,6 +26,7 @@
 //! Only a pane whose work belongs to a worktree has an inspector; see
 //! [`offers_inspector`].
 
+use super::inspector_toolbar::Menu;
 use super::*;
 
 mod width;
@@ -126,6 +127,8 @@ struct PaneState {
     /// Per-pane Files/Source control view override; `None` follows the
     /// window's saved `context_sections.workspace_view`.
     workspace_view: Option<context_sections::WorkspaceView>,
+    /// The view a search took the place of, which leaving it shows again.
+    searched_from: Option<context_sections::WorkspaceView>,
     /// Whether the workspace section is folded in this pane, where the pane
     /// follows no conversation and so the window's fold doesn't decide it;
     /// see `Cagents::workspace_folds_in_pane`.
@@ -198,8 +201,8 @@ pub(super) struct PaneInspectors {
     uncovered: Option<CardId>,
     /// The drag resizing an inspector, from its first step to its end.
     drag: Option<WidthDrag>,
-    /// The pane whose inspector has its menu open.
-    menu: Option<CardId>,
+    /// The open menu of an inspector.
+    menu: Option<Menu>,
 }
 
 /// What an incremental sync of the inspectors depends on besides the durable
@@ -462,21 +465,21 @@ impl PaneInspectors {
         self.drag.is_some_and(|drag| drag.card == card)
     }
 
-    /// The pane whose open inspector shows its menu.
-    pub(super) fn menu(&self) -> Option<CardId> {
-        self.menu.filter(|card| self.is_open(*card))
+    /// The menu an open inspector shows.
+    pub(super) fn menu(&self) -> Option<Menu> {
+        self.menu.filter(|menu| self.is_open(menu.card()))
     }
 
-    /// Opens the menu of the pane's inspector, or closes it if it is open;
+    /// Opens `menu` in place of any other, or closes it if it is open;
     /// returns whether it opened.
-    pub(super) fn toggle_menu(&mut self, card: CardId) -> bool {
-        self.menu = (self.menu() != Some(card)).then_some(card);
+    pub(super) fn toggle_menu(&mut self, menu: Menu) -> bool {
+        self.menu = (self.menu() != Some(menu)).then_some(menu);
         self.menu.is_some()
     }
 
-    /// Closes the open menu; returns whether one was.
-    pub(super) fn close_menu(&mut self) -> bool {
-        let open = self.menu().is_some();
+    /// Closes the open menu, and returns which it was.
+    pub(super) fn close_menu(&mut self) -> Option<Menu> {
+        let open = self.menu();
         self.menu = None;
         open
     }
@@ -634,6 +637,7 @@ impl PaneInspectors {
                 open,
                 chosen: true,
                 workspace_view: pane.workspace_view,
+                searched_from: pane.searched_from,
                 workspace_folded: pane.workspace_folded,
                 ..PaneState::default()
             };
@@ -740,6 +744,20 @@ impl PaneInspectors {
         view: context_sections::WorkspaceView,
     ) {
         self.panes.entry(card).or_default().workspace_view = Some(view);
+    }
+
+    /// The view of `card`'s worktree that its search took the place of.
+    pub(super) fn searched_from(&self, card: CardId) -> Option<context_sections::WorkspaceView> {
+        self.panes.get(&card).and_then(|pane| pane.searched_from)
+    }
+
+    /// Remembers the view a search of `card`'s worktree takes the place of.
+    pub(super) fn set_searched_from(
+        &mut self,
+        card: CardId,
+        view: context_sections::WorkspaceView,
+    ) {
+        self.panes.entry(card).or_default().searched_from = Some(view);
     }
 
     /// Whether the pane folded its workspace section in that pane alone.
@@ -1883,8 +1901,8 @@ impl Cagents {
         }
         // Nor does anything close the menu of a pane gone from the screen,
         // which would keep every browser's page hidden for it.
-        if self.pane_inspectors.menu.is_some_and(|card| {
-            workspace.visibility(card) != Some(crate::workspace::VisibilityClass::Visible)
+        if self.pane_inspectors.menu.is_some_and(|menu| {
+            workspace.visibility(menu.card()) != Some(crate::workspace::VisibilityClass::Visible)
         }) {
             self.pane_inspectors.close_menu();
         }

@@ -394,6 +394,9 @@ pub enum Action {
         card: CardId,
         view: WorkspaceView,
     },
+    /// Search the files of `card`'s worktree, or go back from that to the
+    /// view it took the place of.
+    ToggleSearch(CardId),
     /// Fold or unfold `card`'s workspace section in that pane only, where
     /// its pane follows no conversation; see
     /// [`Cagents::workspace_folds_in_pane`].
@@ -584,14 +587,18 @@ impl Cagents {
     /// shows Files; otherwise `card`'s own per-pane view if chosen, falling
     /// back to the window's saved default.
     pub(super) fn workspace_view_for(&self, card: CardId) -> WorkspaceView {
-        let scope = self.work_summary(card).scope;
-        let folder_scope = self
-            .pane_worktree_key(card, &scope)
-            .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
         self.pane_inspectors
             .workspace_view(card)
             .unwrap_or(self.context_sections.workspace_view)
-            .within(!folder_scope)
+            .within(self.lists_git(card))
+    }
+
+    /// Whether `card`'s inspector is on a Git worktree, not a plain folder.
+    fn lists_git(&self, card: CardId) -> bool {
+        let scope = self.work_summary(card).scope;
+        !self
+            .pane_worktree_key(card, &scope)
+            .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key))
     }
 
     /// Whether any visible inspector currently has its Workspace section open
@@ -754,12 +761,12 @@ impl Cagents {
                 if view != WorkspaceView::Search && !self.inspects_checkout(card) {
                     return Task::none();
                 }
-                let scope = self.work_summary(card).scope;
-                let folder_scope = self
-                    .pane_worktree_key(card, &scope)
-                    .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
-                if view == WorkspaceView::SourceControl && folder_scope {
+                if view == WorkspaceView::SourceControl && !self.lists_git(card) {
                     return Task::none();
+                }
+                let from = self.workspace_view_for(card);
+                if view == WorkspaceView::Search && from != view {
+                    self.pane_inspectors.set_searched_from(card, from);
                 }
                 self.pane_inspectors.set_workspace_view(card, view);
                 if self.workspace_folds_in_pane(card) {
@@ -770,6 +777,30 @@ impl Cagents {
                 } else {
                     save_settings = false;
                 }
+            }
+            Action::ToggleSearch(card) => {
+                let searching = self.workspace_open(card)
+                    && self.workspace_view_for(card) == WorkspaceView::Search;
+                if searching {
+                    let view = self
+                        .pane_inspectors
+                        .searched_from(card)
+                        .unwrap_or(WorkspaceView::SourceControl)
+                        .within(self.lists_git(card));
+                    return self.handle_context_section(Action::ShowIn { card, view });
+                }
+                let show = self.handle_context_section(Action::ShowIn {
+                    card,
+                    view: WorkspaceView::Search,
+                });
+                return Task::batch([
+                    show,
+                    // Asked for apart, so the field it goes to is drawn.
+                    cosmic::task::message(Message::FileSearch(
+                        card,
+                        crate::project_search_ui::Action::Field { select: true },
+                    )),
+                ]);
             }
             Action::Commit(card) => {
                 if !self.pane_can_commit(card) {
@@ -1940,18 +1971,16 @@ impl Cagents {
             (!modal).then_some(Message::ContextSection(Action::ShowIn { card, view }))
         };
         // Searching is something to do in the checkout, not a list of what is
-        // in it, so it is an action, and pressed again goes back to the lists.
+        // in it, so it is an action, and pressed again goes back to the list.
         let searching = open && view == WorkspaceView::Search;
         let search = (choice && views.contains(&WorkspaceView::Search)).then(|| {
             crate::ui_controls::icon_button(Icon::Search, "Search in files")
                 .id(card_control_id(card, "inspector.search"))
                 .focus_stop()
                 .selected(searching)
-                .on_press_maybe(show(if searching {
-                    views[0]
-                } else {
-                    WorkspaceView::Search
-                }))
+                .on_press_maybe(
+                    (!modal).then_some(Message::ContextSection(Action::ToggleSearch(card))),
+                )
         });
         // Every open inspector shows its own worktree's changes and files
         // directly, sharing source-control state across panes on the same
@@ -2008,40 +2037,24 @@ impl Cagents {
                 );
                 bar.commands = panel.commands;
             } else {
-                // These act on the checkout this section names, which may not
-                // be the one the card's header does. Short of room, the header
-                // gives up copying the branch, then what is wanted now and
-                // then, before any of its title.
-                let slots = header_slots(self.pane_inspector_width(card));
-                let mut copy_branch = panel
-                    .copy_branch
-                    .filter(|_| !self.is_its_own_checkout(card, &scope));
-                let mut commands = panel.commands;
-                let mut wanted = 1
-                    + controls.len()
-                    + usize::from(copy_branch.is_some())
-                    + usize::from(remote.is_some())
-                    + panel.controls.len()
-                    + commands.len()
-                    + usize::from(search.is_some());
-                if wanted > slots && copy_branch.take().is_some() {
-                    wanted -= 1;
-                }
-                if wanted > slots {
-                    commands.clear();
-                }
                 controls.extend(
-                    copy_branch
+                    remote
                         .into_iter()
-                        .chain(remote)
                         .chain(panel.controls)
-                        .chain(
-                            commands
-                                .into_iter()
-                                .map(|command| command.into_button(true)),
-                        )
                         .map(|control| control.map(map_action)),
                 );
+                // These act on the checkout this section names, which may not
+                // be the one the card's header does, so they have a menu of
+                // their own. The card's copies the branch of the pane's own.
+                let mut commands = panel.commands;
+                commands.extend(
+                    panel
+                        .copy_branch
+                        .filter(|_| !self.is_its_own_checkout(card, &scope)),
+                );
+                if !commands.is_empty() {
+                    controls.push(self.checkout_menu(card, commands));
+                }
             }
             // A failed push or a refused read is said even while the list
             // is folded away. Each part keeps its place in the column, so the
@@ -2099,7 +2112,11 @@ impl Cagents {
             bar.controls.splice(0..0, search.map(Into::into));
             Some(Head { bar, tabs })
         } else {
-            controls.extend(search.map(|search| search.dense().into()));
+            // Last, so it stays under the pointer as the menu goes with the
+            // list it is about.
+            controls.extend(search.map(|search| {
+                super::inspector_toolbar::keeps_state(card, "inspector.search", search.dense())
+            }));
             if let Some(tabs) = tabs {
                 body = Some(
                     widget::column::with_children(vec![
