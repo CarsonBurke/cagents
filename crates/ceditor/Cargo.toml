@@ -13,6 +13,9 @@ workspace = true
 default = []
 development = ["cagents/development", "cagents-ui-kit/development"]
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents = { path = "../..", default-features = false, features = ["ui"] }

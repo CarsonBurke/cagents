@@ -1,12 +1,12 @@
-// Shared by the build scripts of every package whose executables state their
-// version with `cagents::stamp_version!()`. Each includes this file.
+//! Checkout build metadata stamped by the build scripts of every package whose
+//! executables state their version with `cagents::stamp_version!()`.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Gives this package's executables the checkout's build metadata, as
 /// `CAGENTS_CHECKOUT_METADATA`. `checkout` is the root of the workspace.
-fn stamp_checkout_metadata(checkout: &Path) {
+pub fn stamp_checkout_metadata(checkout: &Path) {
     let base = std::env::var("CARGO_PKG_VERSION").expect("cargo sets CARGO_PKG_VERSION");
     if let Some(metadata) = git_metadata(&base, checkout) {
         println!("cargo:rustc-env=CAGENTS_CHECKOUT_METADATA={metadata}");

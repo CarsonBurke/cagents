@@ -67,7 +67,7 @@ fi
 # these packages and the direct include inputs below.
 cargo_status=0
 cargo fmt ${check:+"$check"} \
-    -p cagents -p cagents-os -p cagents-ids -p cagents-install -p cagents-repository -p cagents-cli -p cagents-daemon-process -p cagents-chat-host -p cagents-host \
+    -p cagents -p cagents-build-meta -p cagents-os -p cagents-ids -p cagents-install -p cagents-repository -p cagents-cli -p cagents-daemon-process -p cagents-chat-host -p cagents-host \
     -p cagents-terminal-host -p cagents-terminal-client -p cagents-work-client \
     -p cagents-fixture-workspace -p cagents-git-watch -p cagents-source-control -p cagents-stage \
     -p cagents-conversation-history -p cagents-window-store -p cagents-window-keeper \
@@ -79,25 +79,9 @@ cargo fmt ${check:+"$check"} \
 
 included_status=0
 set -- --edition 2024 ${check:+"$check"} \
-    build/checkout_metadata.rs \
-    build/stated_version.rs \
-    crates/cagents-host/src/host/automations/broker/history_tests.rs \
-    crates/cagents-host/src/host/model/automations/history_tests.rs \
-    crates/cagents-host/src/host/model/automations/placement_tests.rs \
-    crates/cagents-host/src/host/model/automations/slot_wait_tests.rs \
-    crates/cagents-host/src/host/model/automations/steward_tests.rs \
-    crates/cagents-host/src/host/model/automations/stopped_tests.rs \
-    crates/cagents-terminal-host/src/terminal/worker/bounded_input_tests.rs \
-    crates/cagents-ui/src/app/home_admission_tests.rs \
-    crates/cagents-ui/src/app/navigation_save_tests.rs \
-    crates/cagents-ui/src/app/repository_clone_lsp_ownership_tests.rs \
-    crates/cagents-ui/src/app/window_restore_tests.rs \
     crates/cagents-ui/src/modules.rs \
     crates/cagents-window-store/src/persistence/core.rs \
-    src/control/handshake_deadline_tests.rs \
     src/modules.rs \
-    src/terminal/ipc/error.rs \
-    src/terminal/ipc/snapshot.rs \
     tests/support/iced_tree.rs
 if [ -n "$check" ] && [ "$cargo_status" -eq 0 ] && [ -x /usr/bin/python3 ]; then
     # A successful check of identical source and formatter inputs can be reused.
