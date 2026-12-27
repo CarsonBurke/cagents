@@ -415,10 +415,8 @@ impl Adapter for Codex {
         };
         self.ready
             && self.direct_input
-            && Some(turn) != self.courier_refused_turn.as_deref()
+            && self.courier.can_steer(Some(turn))
             && !self.turn_missed_the_mode()
-            && !self.courier_steer_pending()
-            && self.courier_steer.is_none()
             // Such a turn may run in another mode than the chat's.
             && self.unconfirmed.is_none()
             && !self.compaction_admission_pending()
@@ -455,18 +453,16 @@ impl Adapter for Codex {
         )?;
         self.submissions
             .steered(turn, client, sent_request(&step, "turn/steer")?, None);
+        self.courier.begin();
         Ok(step)
     }
 
     fn courier_steer_pending(&self) -> bool {
-        self.pending
-            .values()
-            .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
-            || self.submissions.courier_unread()
+        self.courier.is_in_flight()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer.take()
+        self.courier.take_outcome()
     }
 
     fn compaction_admission_pending(&self) -> bool {

@@ -737,6 +737,70 @@ fn inbox_dismissal_survives_restart_and_successor_but_new_arrival_reactivates() 
     assert_eq!(journal.list().unwrap()[0].id, lifecycle.id);
 }
 
+/// The courier tells of waiting mail in every pass, and each commit is synced.
+#[test]
+fn an_arrival_told_again_writes_only_what_changed() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("attention.sqlite3");
+    let mut journal = Journal::open(&path).unwrap();
+    // SQLite appends every page a commit changes to its log.
+    let written = || {
+        std::fs::metadata(directory.path().join("attention.sqlite3-wal"))
+            .unwrap()
+            .len()
+    };
+    let inbox = |session| {
+        let lineage = crate::agent_execution::Lineage(TerminalId::new());
+        inbox_event(lineage, session, crate::model::MessageId::new())
+    };
+    let owner = |journal: &Journal, event: &Event| {
+        let key = event.target().storage_key();
+        let select = "SELECT window, ordinal FROM owners WHERE session = ?1";
+        journal
+            .0
+            .query_row(select, [key], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+    };
+    let sessions = [TerminalId::new(), TerminalId::new()];
+    journal.remember_window(sessions, "first").unwrap();
+    let events = sessions.map(inbox);
+    for event in &events {
+        assert!(journal.record(event.clone(), false).unwrap().is_some());
+    }
+    let notices = journal.list().unwrap();
+    let before = written();
+    for event in events.iter().cycle().take(6) {
+        assert!(journal.record(event.clone(), false).unwrap().is_none());
+    }
+    assert_eq!(written(), before);
+    assert_eq!(journal.list().unwrap(), notices);
+
+    // What did change is saved, and is there after a crash.
+    journal.remember_window([sessions[0]], "second").unwrap();
+    assert!(journal.record(events[0].clone(), false).unwrap().is_none());
+    assert!(written() > before);
+    let copy = directory.path().join("copy.sqlite3");
+    for end in ["", "-wal"] {
+        std::fs::copy(
+            directory.path().join(format!("attention.sqlite3{end}")),
+            directory.path().join(format!("copy.sqlite3{end}")),
+        )
+        .unwrap();
+    }
+    let mut crashed = Journal::open(&copy).unwrap();
+    assert_eq!(crashed.list().unwrap(), journal.list().unwrap());
+    assert_eq!(owner(&crashed, &events[0]).0, "second");
+
+    // It stays among the recent owners however many come after it.
+    seed_owners(&mut journal);
+    assert!(journal.record(events[1].clone(), false).unwrap().is_none());
+    let (window, ordinal) = owner(&journal, &events[1]);
+    assert_eq!(window, "first");
+    assert_eq!(ordinal, 10000 + MAX_SESSIONS);
+}
+
 #[test]
 fn failed_notice_write_rolls_back_replay_and_owner_changes() {
     let directory = tempfile::tempdir().unwrap();

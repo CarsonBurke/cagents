@@ -628,8 +628,16 @@ fn board_mergeable_reads_conflict_status_from_matching_open_card() {
         make_item("/work/app/.git", 7, PullRequestState::Open, None),
         make_item("/work/app/.git", 7, PullRequestState::Open, Some(false)),
     ]);
-    assert_eq!(board_mergeable(&board, repo, 7), Some(false));
-    assert_eq!(board_mergeable(&board, repo, 8), None);
+    let from_board = |board: &Board, number| {
+        let mut shown = login();
+        shown.pull_request.as_mut().unwrap().number = number;
+        mergeable(&shown, |project| {
+            assert_eq!(project, repo);
+            Some(board.clone())
+        })
+    };
+    assert_eq!(from_board(&board, 7), Some(false));
+    assert_eq!(from_board(&board, 8), None);
 
     let clean = make_board(vec![make_item(
         "/work/app/.git",
@@ -637,7 +645,7 @@ fn board_mergeable_reads_conflict_status_from_matching_open_card() {
         PullRequestState::Open,
         Some(true),
     )]);
-    assert_eq!(board_mergeable(&clean, repo, 7), Some(true));
+    assert_eq!(from_board(&clean, 7), Some(true));
 
     let closed_only = make_board(vec![make_item(
         "/work/app/.git",
@@ -645,5 +653,29 @@ fn board_mergeable_reads_conflict_status_from_matching_open_card() {
         PullRequestState::Closed,
         Some(false),
     )]);
-    assert_eq!(board_mergeable(&closed_only, repo, 7), None);
+    assert_eq!(from_board(&closed_only, 7), None);
+    assert_eq!(mergeable(&login(), |_| None), None);
+}
+
+/// Only an older daemon has to be asked for the whole board, and only of an
+/// open pull request in a project.
+#[test]
+fn the_board_is_not_read_for_what_the_daemon_said() {
+    let answer = |shown: &Shown| mergeable(shown, |_| panic!("the board was read"));
+    let mut shown = login();
+    for (merges, expected) in [
+        (Merges::Cleanly, Some(true)),
+        (Merges::WithConflicts, Some(false)),
+        (Merges::Unknown, None),
+    ] {
+        shown.pull_request.as_mut().unwrap().merges = Some(merges);
+        assert_eq!(answer(&shown), expected);
+    }
+    let mut elsewhere = shown.clone();
+    elsewhere.project = None;
+    elsewhere.pull_request.as_mut().unwrap().merges = Some(Merges::WithConflicts);
+    assert_eq!(answer(&elsewhere), None);
+    let mut merged = login();
+    merged.pull_request.as_mut().unwrap().state = Some(PullRequestState::Merged);
+    assert_eq!(answer(&merged), None);
 }

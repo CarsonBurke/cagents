@@ -48,9 +48,10 @@ phase = ("metadata" if cargo and sys.argv[1:2] == ["metadata"] else
     "list-all" if "--list" in sys.argv else "test")
 
 def held():
+    # Shared, so that two processes looking at once don't each find the other's.
     with open(os.environ["CAGENTS_BUILD_LOCK"], "a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         return False
@@ -298,7 +299,7 @@ class TestLib(unittest.TestCase):
     def held(self):
         with self.lock.open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
             return False
@@ -686,11 +687,11 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
-                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
+                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
                           "--package", "cagents-daemon-process", "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-stage", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
                           "--features", "cagents/host"],
-                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
+                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
                                "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-automation", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
                                "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-ui-work", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]}
@@ -748,6 +749,20 @@ class TestLib(unittest.TestCase):
         env = dict(self.env)
         del env["CAGENTS_BUILD_REMOTE"]
         return env
+
+    def test_only_host_tests_that_may_start_the_daemon_have_it_built(self):
+        for lane, prefix, env, skipped in (
+                ("host", "module::", {}, True),
+                ("host", "host::provider_update_contract::", {}, False),
+                ("host", "module::", {"CAGENTS_TEST_HELPER": "1"}, False),
+                ("chat-host", "module::", {}, False)):
+            with self.subTest(lane=lane, prefix=prefix, env=env):
+                # The fixture's harness has only `module::` tests, so the
+                # other selection runs an exact one with it.
+                names = [] if prefix == "module::" else ["module::one"]
+                result = self.invoke(lane, *names, "--prefix", prefix, env={**self.env, **env})
+                self.assertEqual("without the matched cagentsd" in result.stderr, skipped, result.stderr)
+                self.assertIn("test-lib: running", result.stderr)
 
     def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
         env = self.on_a_build_host()
@@ -1175,6 +1190,8 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                 self.configure(hold="test")
                 process = self.start("cli", "module::one")
                 self.wait_for(lambda: (self.root / "test.ready").exists(), "the harness")
+                # Cargo records itself once it has started the runner, which may be after the harness is ready.
+                self.wait_for(lambda: self.events("cargo-run"), "Cargo")
                 self.assertEqual(self.events("test")[0]["pid"], self.events("cargo-run")[0]["child"])
                 os.killpg(process.pid, number)
                 self.wait_for(lambda: (self.root / "test.signalled").exists(), "the signal")
@@ -1253,6 +1270,20 @@ class WithoutTests(unittest.TestCase):
         files = {"src/lib.rs": "mod r#type;\n", "src/type.rs": "#[test]\nfn r#move() {}\n"}
         self.assertEqual(self.empty(files, "r#type::", names=["r#type::r#move", "r#type::r#loop"]),
                          {"r#type::r#loop": "type has no function loop"})
+
+    def test_a_modules_own_source_leaves_out_the_modules_inside_it(self):
+        with tempfile.TemporaryDirectory(prefix="cagents-rust-modules-") as directory:
+            library = Path(directory, "lib.rs")
+            library.write_text('const A: &str = "a";\nmod one { const B: &str = "b"; mod two { /* c */ } }\n'
+                               'mod three;\ninclude!("more.rs");\nfn d() {}\n')
+            Path(directory, "three.rs").write_text("fn e() {}\n")
+            Path(directory, "more.rs").write_text("mod four { fn f() {} }\nfn g() {}\n")
+            own = {module.path: module.own_source() for module in rust_modules.Tree(library).modules()}
+        self.assertEqual(own, {
+            "crate": 'const A: &str = "a";\nmod one {}\nmod three;\ninclude!("more.rs");\nfn d() {}\n'
+                     "mod four {}\nfn g() {}\n",
+            "crate::one": ' const B: &str = "b"; mod two {} ', "crate::one::two": " /* c */ ",
+            "crate::three": "fn e() {}\n", "crate::four": " fn f() {} "})
 
     def test_either_of_two_modules_of_one_name_may_have_the_tests(self):
         source = "#[cfg(unix)]\nmod os { #[test] fn f() {} }\n#[cfg(windows)]\nmod os {}\n"

@@ -1158,6 +1158,28 @@ What to know before comparing:
 - The host is shared, and one with less free memory swaps more or makes an app
   collect garbage sooner. Take the CPU column as indicative only.
 
+## Memory a process has freed
+
+glibc raises its limits with the largest block a process has freed: blocks of
+up to 32 MiB then come from malloc's arenas, and each arena keeps up to 64 MiB
+of free memory at its end. One long transcript read on each of a few threads is
+enough to get there. `cagents::heap` therefore fixes both limits at 1 MiB for
+the daemon and for the `--cagents-native-actor` processes of Claude,
+Antigravity, Muse and Oh My Pi chats, and the daemon shares eight arenas
+between its threads. A chat's process also returns the free pages between its
+live allocations 2 s after it has read its history, and 2 s after its provider
+is paused. Codex's `--cagents-native-holder` processes and terminals' holders
+start before `main` and keep glibc's limits.
+
+The cost is faulting in fresh pages for each block of 1 MiB or more. On an idle
+Ryzen workstation, allocating, filling and freeing 3 MiB takes about 0.44 ms
+instead of 0.02, and growing a string to 4 MiB by doubling 0.6 ms instead of
+0.03. On fw16 under load both are several times that.
+
+To try other limits, set `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
+`MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` in the daemon's environment; each one
+set there replaces the built-in value. #11590 compares several.
+
 ## Idle retained actors
 
 Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
@@ -1268,10 +1290,21 @@ bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
 
-GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
-lookup for a checked-out branch whose pull request someone else opened. While
-a board is being read, listings refresh every 30 seconds; otherwise every 10
-minutes, enough to keep merges and pins current. Failures back off, and a
+GitHub is read with `gh`. While a board is being read, each repository is asked
+every 30 seconds, otherwise every 10 minutes, enough to keep merges and pins
+current. Repositories several projects share are asked about once. A poll
+starts with a conditional REST request for the user's latest changes there; a
+`304` costs none of the account's rate limit. The user's pull requests are read
+again only when that shows a change, while checks run or GitHub works out a
+merge, or once the last read is old: 5 minutes while watched, 30 minutes
+otherwise or with nothing open. That read is one GraphQL request, which counts
+the checks of up to 50 open pull requests by state, and one more per 10 whose
+counts, commit or date moved, which lists theirs. Every check is listed again,
+10 pull requests to a request and one request per further hundred checks of any
+of them, when someone asks for a refresh, when the last read is over 10 minutes
+old, and every 15 minutes: two checks run again can trade places without
+changing the counts. A checked-out branch whose pull request someone else
+opened costs one cached lookup. Failures back off, and a
 project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
 or listing from the last five seconds. It, and a merge made in cagents, also ask
 sooner about checked-out branches with someone else's pull request or none: one
@@ -1337,6 +1370,43 @@ against `9b8523e9a` (after), when every worktree was still polled:
 | `git status` per second | 15.79 | 2.47 |
 | Git CPU, % of one core | 7.22 | 1.71 |
 | Daemon CPU, % of one core | 1.83 | 0.45 |
+
+### When the default branch moves
+
+Every branch and detached checkout is compared with the default branch, so all
+of them are compared again when it moves. One `git for-each-ref` counted the
+branches. Each detached checkout, which no ref names, took a `git rev-list`,
+and each merged pull request whose head was never fetched took a
+`git merge-base --is-ancestor`, to learn whether the default branch holds the
+local commit.
+
+The last question needs no command: a commit that adds nothing to the default
+branch is one it holds, and the counts already say so. The commits of branches
+and detached checkouts are now counted together in three commands: which of
+them are here, what they all share, and one listing of the commits beyond
+that. A read takes up to 2,048 commits. One that fails, such as for a damaged
+history, is split in half until the commit at fault is alone. That one is
+counted by itself, as are any left without a partner and whatever still fails
+after 32 failures. A read that lists more than 16 MB, about 200,000 commits,
+or takes too long is not split, since each half could take as long again: all
+its commits are counted one at a time.
+
+Git is given commits, never ref names. `git for-each-ref` looks a ref up again
+to compute `%(ahead-behind)`, so beside a branch that has just moved it can
+print the counts of one commit and the ID of another, and unlanded work could
+pass for landed.
+
+Processes and CPU per move of the default branch, replayed with read-only
+commands against two busy projects (Git 2.56.1):
+
+| | Before | After |
+| --- | --- | --- |
+| 445 worktrees, 38 detached, 162 missing merged heads | 201, about 15 s | 3, 0.4 s |
+| 1,032 worktrees, 302 detached, no missing merged heads | 303, 3.6 s | 3, 0.07 s |
+
+An installed 0.2.21 daemon started the same 162 `git merge-base`, for 9.3 s of
+CPU, and 39 `git rev-list`, for 1.7 s, within 12 s of one such move in the
+first project.
 
 ### Watch planning
 

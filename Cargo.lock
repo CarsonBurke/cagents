@@ -941,6 +941,7 @@ dependencies = [
  "base64 0.22.1",
  "bitflags 2.13.1",
  "blake3",
+ "cagents-build-meta",
  "cagents-ids",
  "cagents-install",
  "cagents-mobile-api",
@@ -1003,6 +1004,7 @@ version = "0.2.23"
 dependencies = [
  "ash",
  "base64 0.22.1",
+ "cagents-build-meta",
  "cef",
  "cef-dll-sys",
  "directories",
@@ -1035,6 +1037,10 @@ dependencies = [
  "zbus",
  "zeroize",
 ]
+
+[[package]]
+name = "cagents-build-meta"
+version = "0.0.0"
 
 [[package]]
 name = "cagents-chat-host"
@@ -1073,6 +1079,7 @@ version = "0.2.23"
 dependencies = [
  "base64 0.22.1",
  "cagents",
+ "cagents-build-meta",
  "cagents-mobile-api",
  "cagents-terminal-client",
  "cagents-window-keeper",
@@ -1143,6 +1150,7 @@ name = "cagents-dictate"
 version = "0.2.23"
 dependencies = [
  "base16ct",
+ "cagents-build-meta",
  "clap",
  "cpal",
  "hound",
@@ -1188,6 +1196,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "cagents",
+ "cagents-build-meta",
  "cagents-chat-host",
  "cagents-conversation-history",
  "cagents-daemon-process",
@@ -1406,6 +1415,7 @@ dependencies = [
  "cagents",
  "cagents-browser",
  "cagents-browser-import",
+ "cagents-build-meta",
  "cagents-conversation-history",
  "cagents-dictate",
  "cagents-fixture-workspace",
@@ -1730,6 +1740,7 @@ version = "0.2.23"
 dependencies = [
  "async-channel",
  "cagents",
+ "cagents-build-meta",
  "cagents-source-control",
  "cagents-ui-kit",
  "cagents-window-store",

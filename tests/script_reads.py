@@ -13,9 +13,11 @@ sys.dont_write_bytecode = True
 import script_reads
 
 # Rust that names a script only in what it tells a person to run.
-MESSAGES = {("crates/cagents-fixture-workspace/src/destination.rs", "scripts/fixture-workspace"),
+MESSAGES = {("crates/cagents-chat-host/src/chat/runtime/retained_actor/transport/wire.rs", "scripts/test-lib"),
+            ("crates/cagents-fixture-workspace/src/destination.rs", "scripts/fixture-workspace"),
             ("crates/cagents-fixture-workspace/src/lib.rs", "scripts/fixture-workspace"),
             ("crates/cagents-fixture-workspace/src/lib.rs", "scripts/run-development"),
+            ("crates/cagents-host/src/host/automations/precheck/worker.rs", "scripts/test-lib"),
             ("crates/cagents-ui/src/browser/cef/host.rs", "scripts/cef-dist"),
             ("src/daemon.rs", "scripts/run-development"),
             ("src/daemon/hosting.rs", "scripts/run-development"),

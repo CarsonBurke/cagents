@@ -1880,27 +1880,27 @@ fn queued_byte_budget_counts_each_compact_block() {
     let block_bytes: usize = blocks.iter().map(|block| block.to_string().len()).sum();
     acp.queue("first".into(), vec![], blocks.clone(), vec![])
         .unwrap();
-    assert_eq!(acp.queued[0].bytes, block_bytes);
+    assert_eq!(acp.queue[0].bytes, block_bytes);
 
     // Account for earlier queued data without allocating a full size fixture.
-    acp.queued[0].bytes = MAX_QUEUED_BYTES - block_bytes;
+    acp.queue[0].bytes = MAX_QUEUED_BYTES - block_bytes;
     acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
         .unwrap();
     let staged = acp.prepare_queued_turn().unwrap();
     let request = staged.writes[0]["id"].as_u64().unwrap();
     acp.queue("fills budget".into(), vec![], blocks.clone(), vec![])
         .unwrap();
-    assert_eq!(acp.queued[0].bytes, block_bytes);
+    assert_eq!(acp.queue[0].bytes, block_bytes);
     assert!(
         acp.queue("over budget".into(), vec![], blocks.clone(), vec![])
             .is_err()
     );
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 
     acp.queued_turn_written(request);
     acp.queue("fits after write".into(), vec![], blocks, vec![])
         .unwrap();
-    assert_eq!(acp.queued.len(), 2);
+    assert_eq!(acp.queue.len(), 2);
 }
 
 #[test]
@@ -2014,7 +2014,7 @@ fn what_the_reader_sends_from_the_queue_is_held_until_it_is_written() {
         assert_eq!(recovery_texts(&acp), held);
         acp.queued_turn_written(request);
         assert_eq!(recovery_texts(&acp), left);
-        assert_eq!(acp.queued.len(), left.len());
+        assert_eq!(acp.queue.len(), left.len());
     }
 }
 
@@ -2037,7 +2037,7 @@ fn a_message_sent_with_a_full_queue_is_refused_and_sends_nothing() {
     parked(&mut acp, &["draft"; MAX_QUEUED]);
     assert!(acp.command(send("one more", PromptMode::Send)).is_err());
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queued.len(), MAX_QUEUED);
+    assert_eq!(acp.queue.len(), MAX_QUEUED);
     let step = acp.command(Command::SendQueuedNow).unwrap();
     assert_eq!(prompt_texts(only_write(&step)).len(), MAX_QUEUED);
 }
@@ -2593,7 +2593,7 @@ fn a_new_agent_process_starts_with_an_empty_queue_and_knows_no_earlier_one() {
             .is_err()
     );
     assert!(acp.command(Command::StartQueued { id: stale }).is_err());
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 }
 
 /// Antigravity 1.5.17, recorded: a second `session/prompt` sent while the
@@ -5631,7 +5631,7 @@ fn a_correlated_run_never_takes_the_readers_held_queue() {
             .is_err()
     );
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 }
 
 /// Whether the conversation last said, in a step, that it takes steering
@@ -5663,7 +5663,7 @@ fn a_correlated_runs_turn_is_never_steered() {
     assert!(step.writes.is_empty(), "{:?}", step.writes);
     let refused = acp.command(Command::SendQueuedNow).unwrap_err();
     assert!(refused.contains("when the turn ends"), "{refused}");
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
     assert_eq!(acp.turn.as_ref().unwrap().requests.len(), 1);
     // Answered, the run lets go: the queue starts the next turn, which
     // takes steering again.
@@ -5702,7 +5702,7 @@ fn a_stopped_correlated_run_gives_steering_back() {
         .unwrap();
     assert_eq!(steering(&ended), Some((true, true)));
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 }
 
 /// The courier steers another session's message into a turn only while the
@@ -5771,7 +5771,7 @@ fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
     let steered = only_write(&message).clone();
     assert_eq!(prompt_texts(&steered), ["From the lead: stop early."]);
     assert!(steer(&mut acp, "mine").writes.is_empty());
-    assert_eq!(acp.queued.len(), 1, "the person's waits for the run");
+    assert_eq!(acp.queue.len(), 1, "the person's waits for the run");
     acp.receive(says("Stopping early.")).unwrap();
     let ends = |step: &Step| {
         step.events
@@ -11962,7 +11962,7 @@ fn usage_limit_holds_queue_and_records_provider_error_for_antigravity_and_muse()
         let second_prompt = only_write(&started).clone();
         assert_eq!(prompt_texts(&second_prompt), ["queued one"]);
         assert_eq!(queue_listing(&started), Some(Vec::new()));
-        assert!(acp.queued.is_empty());
+        assert!(acp.queue.is_empty());
         crate::chat::runtime::project_events_for_test(&mut snapshot, started.events);
 
         let error_index = snapshot
@@ -12063,7 +12063,7 @@ fn login_recovered_releases_antigravity_sign_in_hold_once_and_leaves_muse_held()
     assert_eq!(prompt_writes.len(), 1);
     assert_eq!(prompt_texts(prompt_writes[0]), ["after login"]);
     assert!(!agy.queued_turn_pending());
-    assert!(agy.queued.is_empty());
+    assert!(agy.queue.is_empty());
     crate::chat::runtime::project_events_for_test(&mut snapshot, next.events);
     let error_index = snapshot
         .items
@@ -12119,7 +12119,7 @@ fn login_recovered_releases_antigravity_sign_in_hold_once_and_leaves_muse_held()
     assert_eq!(queue_texts(&muse), ["after manual send"]);
     let sent = muse.command(Command::SendQueuedNow).unwrap();
     assert_eq!(prompt_texts(only_write(&sent)), ["after manual send"]);
-    assert!(muse.queued.is_empty());
+    assert!(muse.queue.is_empty());
 }
 
 #[test]

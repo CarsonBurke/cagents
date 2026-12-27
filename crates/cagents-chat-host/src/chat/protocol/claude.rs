@@ -1696,15 +1696,12 @@ struct Claude {
     bypass_refused_as_root: bool,
     /// The mode the launch recipe names.
     launch_mode: Option<String>,
-    /// What became of the courier's last steer, once Claude Code said:
-    /// taken as it starts the message, refused as it drops it.
-    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
+    /// Single-flight courier steer tracking: in-flight state, outcome waiting
+    /// for the actor, refused turn generation, and unrun-at-close behavior.
+    courier: super::session_core::CourierSteerSlot<u64, true>,
     /// The turn ended before taking a message the courier steered in, which
     /// starts the next; the conversation stays busy until it does.
     awaiting_courier: bool,
-    /// The turn in which Claude Code refused a courier steer. That turn takes
-    /// no further one, which the courier delivers after it instead.
-    courier_refused_turn: Option<u64>,
     interruption: Option<StopProgress>,
     /// Unanswered Stops, including recent controls already retired by a
     /// result or the other attempt's answer.
@@ -1757,9 +1754,9 @@ struct Claude {
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
     saved_source: Option<saved::Source>,
-    /// Who stopped the conversation's turns, as cagents kept it, with the
-    /// conversation they were read for; see [`Claude::stop_causes`].
-    stop_causes: Option<(String, super::stop_causes::Causes)>,
+    /// Who stopped the conversation's turns, as cagents kept it, cached per
+    /// conversation ID; see [`Claude::stop_causes`].
+    stop_causes: super::session_core::StopCauseCache,
     /// The configuration and working directories the conversation's
     /// transcript is found by.
     transcripts: Option<(PathBuf, PathBuf)>,

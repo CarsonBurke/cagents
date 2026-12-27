@@ -217,15 +217,17 @@ impl Codex {
                     // be steered in (a review, a compaction, another output
                     // schema), so that turn is not asked again. An app-server
                     // overloaded for the moment asks to be retried.
-                    if error["code"].as_i64() != Some(SERVER_OVERLOADED) {
-                        self.courier_refused_turn = Some(turn);
-                    }
-                    self.courier_steer = Some(Err(crate::chat::runtime::Rejection::Refused(
-                        error["message"]
-                            .as_str()
-                            .unwrap_or("Codex refused the steer")
-                            .to_owned(),
-                    )));
+                    let refused_turn =
+                        (error["code"].as_i64() != Some(SERVER_OVERLOADED)).then_some(turn);
+                    self.courier.reject(
+                        crate::chat::runtime::Rejection::Refused(
+                            error["message"]
+                                .as_str()
+                                .unwrap_or("Codex refused the steer")
+                                .to_owned(),
+                        ),
+                        refused_turn,
+                    );
                     return Ok(step);
                 }
                 if matches!(pending, Pending::Compact) {

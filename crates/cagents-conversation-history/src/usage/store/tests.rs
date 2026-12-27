@@ -38,6 +38,7 @@ fn advance(store: &mut Store, account: &str, path: &str, used: &[Used]) {
     store
         .advance(Provider::Claude, account, Path::new(path), used, &place(9))
         .unwrap();
+    store.flush().unwrap();
 }
 
 fn turn(now: Live) -> Turn<'static> {
@@ -82,6 +83,125 @@ fn a_response_counts_once_for_the_account_that_was_read_first() {
     rows.sort_unstable();
     assert_eq!(rows, [("claude:a", 1, 100, 10), ("claude:b", 1, 100, 25)]);
     assert_eq!(recorded.conversations.len(), 1);
+}
+
+/// All that is counted, by name.
+fn described(store: &mut Store) -> Vec<String> {
+    let recorded = store.read(0, i64::MAX).unwrap();
+    let chat = |id: &i64| {
+        let chat = &recorded.conversations[id];
+        (chat.provider, chat.session.clone())
+    };
+    let rows = recorded.rows.iter().map(|row| {
+        let counts = Row {
+            conversation: 0,
+            account: 0,
+            directory: 0,
+            model: 0,
+            ..row.clone()
+        };
+        let account = &recorded.accounts[&row.account];
+        let directory = &recorded.directories[&row.directory];
+        let model = &recorded.models[&row.model];
+        format!(
+            "{:?}",
+            (chat(&row.conversation), account, directory, model, counts)
+        )
+    });
+    let reported = recorded.reported.iter().map(|reported| {
+        let account = &recorded.accounts[&reported.account];
+        let cost = (reported.until_ms, reported.microusd);
+        format!("{:?}", (chat(&reported.conversation), account, cost))
+    });
+    let chats = recorded
+        .conversations
+        .values()
+        .map(|chat| format!("{chat:?}"));
+    let mut lines: Vec<_> = rows.chain(reported).chain(chats).collect();
+    lines.sort_unstable();
+    lines
+}
+
+#[test]
+fn steps_saved_together_count_as_ones_saved_apart() {
+    let helper = |id| Used {
+        helper: true,
+        ..used(id, 7, 1)
+    };
+    let live = |cost, at_ms| {
+        turn(Live {
+            cost: Some(cost),
+            at_ms,
+            ..Live::default()
+        })
+    };
+    let count = |apart: bool| {
+        let (_folder, mut store) = open();
+        let step = |store: &mut Store, provider, account, path, used: &[Used]| {
+            let place = place(used.len() as u64);
+            store
+                .advance(provider, account, Path::new(path), used, &place)
+                .unwrap();
+            if apart {
+                store.flush().unwrap();
+            }
+        };
+        let (claude, codex) = (Provider::Claude, Provider::Codex);
+        let first = [used(1, 5, 10), used(2, 6, 20), used(2, 6, 25)];
+        step(&mut store, claude, "claude:a", "/a/chat", &first);
+        // Another account's copy goes on, and corrects a response.
+        let copy = [used(1, 5, 10), used(2, 6, 30), used(3, DAY, 1)];
+        step(&mut store, claude, "claude:b", "/b/chat", &copy);
+        // Another provider can use the same ID for a conversation.
+        step(&mut store, codex, "codex:a", "/c/chat", &[used(4, 5, 1)]);
+        step(&mut store, claude, "claude:a", "/a/helper", &[helper(5)]);
+        store.settle(&live(900, 1_000)).unwrap();
+        store.settle(&live(1_400, 2_000)).unwrap();
+        let after = [
+            used(6, 1_500, 2),
+            used(7, 2_500, 2),
+            Used {
+                conversation: "another".into(),
+                directory: "/elsewhere".into(),
+                reported: Some(5),
+                ..used(8, 1_500, 2)
+            },
+        ];
+        step(&mut store, claude, "claude:a", "/a/chat", &after);
+        let helpers = [helper(5), helper(9)];
+        step(&mut store, claude, "claude:a", "/a/helper", &helpers);
+        step(&mut store, claude, "claude:b", "/b/helper", &helpers);
+        (described(&mut store), store.places().unwrap())
+    };
+    let (together, places) = count(false);
+    assert_eq!((together, places.clone()), count(true));
+    assert_eq!(places.len(), 5);
+}
+
+#[test]
+fn a_save_that_fails_loses_nothing() {
+    let (folder, mut store) = open();
+    store
+        .advance(
+            Provider::Claude,
+            "claude:a",
+            Path::new("/a/chat"),
+            &[used(1, 5, 10)],
+            &place(9),
+        )
+        .unwrap();
+    let other = Connection::open(folder.path().join("usage.sqlite3")).unwrap();
+    store
+        .db
+        .busy_timeout(std::time::Duration::from_millis(1))
+        .unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert!(store.save(Progress::default()).is_err());
+    other.execute_batch("ROLLBACK").unwrap();
+    assert!(store.places().unwrap().is_empty());
+    store.save(Progress::default()).unwrap();
+    assert_eq!(store.places().unwrap().len(), 1);
+    assert_eq!(store.read(0, DAY).unwrap().rows[0].tokens.output, 10);
 }
 
 #[test]

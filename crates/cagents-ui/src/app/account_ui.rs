@@ -39,8 +39,8 @@ use cagents_ui_accounts::probe::{
 use crate::account::login::{login_arguments, sign_in_provider};
 use crate::account::routing::{Hold, Reach};
 use crate::account::{
-    self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
-    UsageStatus, UsageWindow,
+    self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageStatus,
+    UsageWindow,
     cache::{Cache, Catalog, CatalogObservation, Entry},
     home::Homes,
     omp::{self, History},
@@ -2816,6 +2816,21 @@ fn usage_is_old(snapshot: &UsageSnapshot, now: Millis) -> bool {
 fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> bool {
     now.saturating_sub(snapshot.window_observed_at(window)) > schedule::DISPLAY_STALE_AFTER
         || snapshot.window_has_reset(window, now)
+}
+
+/// When the oldest figure of `snapshot` is from, once one is too old to
+/// pass for current. Reports renew its windows one by one, so its own age
+/// counts only when it has none.
+fn old_since(snapshot: &UsageSnapshot, now: Millis) -> Option<Millis> {
+    if snapshot.windows.is_empty() {
+        return usage_is_old(snapshot, now).then_some(snapshot.observed_at);
+    }
+    snapshot
+        .windows
+        .iter()
+        .filter(|window| window_is_stale(snapshot, window, now))
+        .map(|window| snapshot.window_observed_at(window))
+        .min()
 }
 
 /// When the figure of `window` is from, once it is too old to pass for

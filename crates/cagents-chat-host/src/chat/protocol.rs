@@ -23,6 +23,7 @@ mod protobuf;
 mod recorded_mode;
 mod saved;
 mod saved_plan;
+pub(crate) mod session_core;
 mod spill;
 pub(crate) mod stop_causes;
 mod terminal_output;
@@ -1610,7 +1611,7 @@ pub trait Adapter: Send {
 
 /// Keeps the submitted input alongside the projection shown while it waits.
 /// Most messages fit in the projection, so they need no separate text.
-struct QueuedInput {
+pub(crate) struct QueuedInput {
     preview: super::QueuedMessage,
     full_text: Option<String>,
 }

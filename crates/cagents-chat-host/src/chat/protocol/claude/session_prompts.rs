@@ -469,6 +469,9 @@ impl Claude {
                     hold: None,
                 },
             );
+            if courier {
+                self.courier.begin();
+            }
         }
         step.writes.push(frame);
         if mode == PromptMode::Steer && self.tracked_compaction.take().is_some() {

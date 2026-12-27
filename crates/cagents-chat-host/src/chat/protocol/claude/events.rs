@@ -349,11 +349,10 @@ impl Claude {
                 stop_requests,
                 deferred_attention,
                 suggestion_turn,
-                courier_refused_turn,
+                // Owed to the courier, which takes it after this frame.
+                courier,
                 between_turn_stop_generation,
                 interruption,
-                // Owed to the courier, which takes it after this frame.
-                courier_steer,
                 // Settled above, or below once everything else is gone.
                 activity,
                 login,
@@ -1636,7 +1635,7 @@ impl Claude {
                                 submission.courier && !submission.released
                             })
                         {
-                            self.courier_steer = Some(Ok(()));
+                            self.courier.accept();
                         }
                         if state == "started"
                             && (self.submissions.contains_key(id)

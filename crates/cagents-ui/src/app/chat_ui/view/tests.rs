@@ -18403,11 +18403,13 @@ fn queued_rows_follow_a_send_now_under_way() {
             QueueTiming::Held
         );
     }
-    // What the agent already has stays with it.
+    // What the agent already has stays immutable even during Send now or a stop,
+    // while rendering under the unified "Next step" timing label.
     assert_eq!(
         timing(WithAgent, false, false, Some(Delivering), true),
         QueueTiming::WithAgent
     );
+    assert_eq!(QueueTiming::WithAgent.words(), "Next step");
     // A stop decides what happens to the rest, whatever else is under way.
     for after_stop in [QueueTiming::AfterStop, QueueTiming::HeldByStop] {
         let stopping = |delivery, recalling| {
@@ -18582,8 +18584,18 @@ fn a_single_queued_message_is_one_line() {
     let (_, names) = queue_shown(&runtime, 900.0);
     assert!(
         names.iter().any(|name| name == "Copy queued message"),
-        "the keyboard still reaches a sent message's copy: {names:?}"
+        "the keyboard still reaches a non-removable message's copy: {names:?}"
     );
+    for absent in [
+        "Take back to edit",
+        "Remove from the queue",
+        "Send next, ahead of the rest",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == absent),
+            "non-removable WithAgent message must hide {absent}: {names:?}"
+        );
+    }
 }
 
 /// While a turn is being stopped, a queued message says what follows the
@@ -19073,10 +19085,11 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
     assert_eq!(pressed(&mut runtime, true), Vec::<String>::new());
 }
 
-/// A message already with the agent is ahead of the ones that wait, which
-/// still say when the first of them goes and count from it.
+/// A message already with the agent renders under the unified `"Next step"`
+/// timing label (no `"Sent"` split) while keeping its non-removable tooltip
+/// alongside `NextTurn` rows.
 #[test]
-fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
+fn with_agent_message_renders_under_next_step_without_sent_split() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -19094,17 +19107,21 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     })
     .collect();
     let (_, names) = queue_shown(&runtime, 900.0);
-    for expected in ["Sent. With the agent", "1. Next turn. ", "2. Sent when"] {
+    for expected in ["Next step. With the agent", "Next turn. "] {
         assert!(
             names.iter().any(|name| name.starts_with(expected)),
             "{expected} in {names:?}"
         );
     }
-    // Folded, it shows the first that waits, not the one already gone.
+    assert!(
+        !names.iter().any(|name| name.starts_with("Sent.")),
+        "no Sent split: {names:?}"
+    );
+    // Folded, it shows the first message in order.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
     let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
-    assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
+    assert!(shown.iter().any(|text| text == "Message 0"), "{shown:?}");
 }
 
 /// Follow-ups held for an update say so on their rows too, never that they
