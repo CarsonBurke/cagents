@@ -38964,7 +38964,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
         "/release-notes summarize\nthe change."
     );
     // A message opening with a command stays one: the skill goes at the
-    // caret, where the hint says it is sent as words.
+    // caret, where it is sent as words.
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.replace_draft(text_editor::Content::with_text("/review the change"));
     runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
