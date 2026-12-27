@@ -124,7 +124,7 @@ impl ChildEvents {
         // SAFETY: kqueue returned a descriptor owned only here.
         let queue = unsafe { OwnedFd::from_raw_fd(queue) };
         // A fork does not inherit a kqueue, but an exec of this process would.
-        crate::descriptor::set_close_on_exec(queue.as_fd())?;
+        cagents::descriptor::set_close_on_exec(queue.as_fd())?;
         let filter = libc::kevent {
             ident: libc::SIGCHLD as libc::uintptr_t,
             filter: libc::EVFILT_SIGNAL,

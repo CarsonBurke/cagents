@@ -2122,7 +2122,8 @@ fn apply_commit_credit(
 /// Asks for cagents' default subagent cache lifetime in a terminal that runs
 /// Claude, where nothing it runs with decides it.
 fn apply_subagent_cache(command: &mut CommandBuilder, execution: &LaunchRecipe) {
-    use crate::agent::{Provider, claude::subagent_cache};
+    use crate::agent::Provider;
+    use cagents_daemon_process::subagent_cache;
     if !matches!(Provider::launched(execution), Some((Provider::Claude, _))) {
         return;
     }

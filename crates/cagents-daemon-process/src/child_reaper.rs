@@ -10,7 +10,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-pub use crate::pinned_process::PinnedChild;
+pub use cagents::pinned_process::PinnedChild;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test_service::TestService;
@@ -317,7 +317,7 @@ impl Reservation {
         service.progress(&mut state);
         drop(state);
         if exit_policy != ExitPolicy::Required {
-            crate::daemon::wake();
+            cagents::daemon::wake();
         }
         Ok(())
     }
@@ -349,7 +349,7 @@ impl Reservation {
         }
         service.progress(&mut state);
         drop(state);
-        crate::daemon::wake();
+        cagents::daemon::wake();
         tracing::error!(pid, %reason, "Preserved original child and admission credit without reaping authority; new helper admission is unavailable");
     }
 }
@@ -368,7 +368,7 @@ impl Drop for Reservation {
             // No timer retries the idle census. Publish eligibility before
             // waking its owner, without borrowing the reaper's mutex.
             if exit_ready {
-                crate::daemon::wake();
+                cagents::daemon::wake();
             }
         }
     }
@@ -497,7 +497,7 @@ impl ExitReadiness {
     }
 }
 struct Service {
-    event: crate::descriptor::Wake,
+    event: cagents::descriptor::Wake,
     state: Mutex<State>,
     progress: Condvar,
     #[cfg(any(test, feature = "test-support"))]
@@ -561,7 +561,7 @@ impl Service {
         free.try_reserve_exact(capacity).map_err(io::Error::other)?;
         free.extend((0..capacity).rev());
         let service = Arc::new(Self {
-            event: crate::descriptor::wake()?,
+            event: cagents::descriptor::wake()?,
             state: Mutex::new(State {
                 entries,
                 quarantined,
@@ -656,7 +656,7 @@ impl Service {
             state.failure = Some(format!("Exact-child recovery wake failed: {error}"));
             self.progress(&mut state);
             drop(state);
-            crate::daemon::wake();
+            cagents::daemon::wake();
             return Err(error);
         }
         let retained = state
@@ -674,7 +674,7 @@ impl Service {
         }
         self.progress(&mut state);
         drop(state);
-        crate::daemon::wake();
+        cagents::daemon::wake();
         Ok(RetryReport {
             rearmed: rearmed.len(),
             retained,
@@ -755,7 +755,7 @@ impl Service {
         state.worker_alive = false;
         self.progress(&mut state);
         drop(state);
-        crate::daemon::wake();
+        cagents::daemon::wake();
     }
     fn run(&self) {
         // Includes an unexpected worker panic: retained originals remain in
@@ -773,7 +773,7 @@ impl Service {
                 }
                 self.0.progress(&mut state);
                 drop(state);
-                crate::daemon::wake();
+                cagents::daemon::wake();
             }
         }
         let _lifetime = WorkerLifetime(self);
@@ -888,7 +888,7 @@ impl Service {
                 self.progress(&mut state);
                 drop(state);
                 if should_wake_daemon {
-                    crate::daemon::wake();
+                    cagents::daemon::wake();
                 }
             }
             if settling {

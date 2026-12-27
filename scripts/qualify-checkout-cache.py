@@ -471,6 +471,7 @@ def main():
         ) == 1, source
     for source in (
         "src/modules.rs", "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
+        "crates/cagents-daemon-process/src/lib.rs",
         "crates/cagents-chat-host/src/lib.rs",
         "crates/cagents-terminal-host/src/lib.rs",
         "crates/cagents-host/build.rs", "crates/cagents-host/src/lib.rs",

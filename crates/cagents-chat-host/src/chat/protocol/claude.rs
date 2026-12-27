@@ -788,7 +788,7 @@ pub(crate) fn apply_subagent_cache(
     recipe: &crate::model::LaunchRecipe,
     inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) {
-    use crate::agent::claude::subagent_cache;
+    use cagents_daemon_process::subagent_cache;
     let launch = crate::model::LaunchRecipe {
         arguments: spec.arguments.clone(),
         working_directory: spec.working_directory.clone(),

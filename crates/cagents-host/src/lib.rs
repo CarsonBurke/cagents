@@ -14,6 +14,18 @@ use cagents_fixture_workspace as fixture_workspace;
 use cagents_git_watch as git_watch;
 use cagents_window_store as persistence;
 
+pub mod daemon {
+    pub use cagents::daemon::*;
+    #[cfg(target_os = "macos")]
+    pub use cagents_daemon_process::descendants;
+    #[cfg(target_os = "linux")]
+    pub use cagents_daemon_process::{HostedAncestry, hosted_ancestry};
+    pub use cagents_daemon_process::{
+        adopted_orphans, child_events, child_reaper, hosted_work, owned_children, peer_process,
+        peer_requires_session_authority, process_scope,
+    };
+}
+
 /// The shared library's terminal module with the terminal host's worker.
 pub use cagents_terminal_host::{session_environment, terminal};
 

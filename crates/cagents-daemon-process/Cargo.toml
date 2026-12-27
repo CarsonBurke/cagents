@@ -1,0 +1,38 @@
+[package]
+name = "cagents-daemon-process"
+# Part of the daemon, which states the product version.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+# Host-only daemon process supervision: exact-child reaping, subreaper orphan
+# adoption, child exit events, Darwin descendant tracking, hosted-work
+# protection, owned-children teardown, local socket peer-scope ancestry,
+# process-scope isolation, and Claude subagent prompt-cache launch settings.
+# Never libcosmic or CEF, and never resolved by CLI, UI, or editor lanes.
+[features]
+default = []
+# Test fixtures and hooks shared by cagents-host, cagents-chat-host, and
+# cagents-terminal-host tests.
+test-support = ["cagents/test-support"]
+
+[lib]
+bench = false
+
+[dependencies]
+cagents = { path = "../..", default-features = false, features = ["host"] }
+libc.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json = { workspace = true, features = ["raw_value"] }
+tracing.workspace = true
+uuid = { workspace = true, features = ["serde", "v4"] }
+
+[dev-dependencies]
+# The shared library's test fixtures, which these tests also use.
+cagents = { path = "../..", default-features = false, features = ["host", "test-support"] }
+tempfile.workspace = true

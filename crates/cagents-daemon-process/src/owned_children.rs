@@ -1,5 +1,5 @@
 //! Descendant cleanup for dedicated process owners, never the daemon itself.
-use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
+use cagents::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::{
     io,
     os::unix::process::ExitStatusExt,
@@ -26,7 +26,7 @@ pub enum DetachedWork {
 pub fn initialize_provider_owner() -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        crate::process::become_subreaper()
+        cagents::process::become_subreaper()
     }
     #[cfg(target_os = "macos")]
     {
@@ -356,7 +356,7 @@ impl OwnedChildren {
                 // Let the provider end its own session, as quitting its CLI
                 // would, before anything is forced.
                 self.signal_provider(libc::SIGTERM)?;
-                let grace = Instant::now() + crate::chat::TERMINATE_GRACE.min(timeout);
+                let grace = Instant::now() + cagents::chat::TERMINATE_GRACE.min(timeout);
                 while !(self.exited() && self.provider.exited()) && Instant::now() < grace {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -365,7 +365,7 @@ impl OwnedChildren {
             #[cfg(target_os = "macos")]
             if let Some(child) = &self.child
                 && let Err(error) =
-                    crate::process::identity::finish_unreaped_group(child.id() as i32, timeout)
+                    cagents::process::identity::finish_unreaped_group(child.id() as i32, timeout)
             {
                 if self.detached == DetachedWork::Stop
                     && let Some(tracker) = &mut self.descendants
@@ -395,7 +395,7 @@ impl OwnedChildren {
             #[cfg(target_os = "macos")]
             {
                 let pid = child.id() as i32;
-                crate::process::identity::signal_unreaped_group(pid, signal)?;
+                cagents::process::identity::signal_unreaped_group(pid, signal)?;
                 // SAFETY: this helper owns the unreaped child. It may have
                 // left the original group, but its own pid is still reserved.
                 if unsafe { libc::kill(pid, signal) } == -1 {
@@ -563,7 +563,7 @@ pub fn direct_children_of(pid: i32) -> io::Result<std::collections::BTreeSet<i32
 
 #[cfg(target_os = "macos")]
 pub fn direct_children() -> io::Result<std::collections::BTreeSet<i32>> {
-    Ok(crate::pinned_process::children_of(std::process::id())?
+    Ok(cagents::pinned_process::children_of(std::process::id())?
         .into_iter()
         .filter_map(|pid| i32::try_from(pid).ok())
         .collect())
@@ -722,7 +722,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn an_ordinary_teardown_leaves_what_the_provider_leaves() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         // Stands in for the native holder: the subreaper owning the provider.
@@ -750,7 +750,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_server_its_launcher_left_here_ends_with_the_provider() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         subreaper();
@@ -776,7 +776,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_force_stopped_provider_spares_nothing() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         subreaper();
@@ -801,7 +801,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_providers_exit_is_its_servers_rather_than_a_launchers_that_left() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         subreaper();
@@ -845,7 +845,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_killed_server_its_launcher_left_here_spares_nothing() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         subreaper();
@@ -882,7 +882,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_teardown_that_did_not_decide_stops_everything() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         subreaper();
@@ -899,14 +899,14 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn stopping_everything_spares_the_daemon_and_the_sessions_it_hosts() {
-        if crate::retained_fixture::run_isolated() {
+        if cagents::retained_fixture::run_isolated() {
             return;
         }
         subreaper();
         let root = tempfile::tempdir_in("/var/tmp").unwrap();
         // SAFETY: this isolated process runs only this test.
         unsafe { std::env::set_var("XDG_RUNTIME_DIR", root.path()) };
-        let hosted = crate::daemon::hosted_work::test_support::daemon_and_holder();
+        let hosted = crate::hosted_work::test_support::daemon_and_holder();
         let provider = provider_with_detached_work(root.path()).spawn().unwrap();
         let work = detached_work(root.path());
         let mut children = OwnedChildren::new(provider);
