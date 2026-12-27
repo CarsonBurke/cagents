@@ -40,7 +40,7 @@ usage() {
         '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR] [--summaries FILE]' \
         '       scripts/publish-release --version VERSION --offer SHA256 --canaries FILE [--bridge DIR]' \
         'Validate an existing local bundle and publish it through authenticated gh.' \
-        'Publishing makes a prerelease, which only those who name the version get. --offer then offers it to everybody.' \
+        'Publishing makes a nightly, a prerelease which only those who name the version get. --offer then offers it to everybody.' \
         '--draft uploads and verifies it as a draft release, and publishes nothing.' \
         '--expect-metadata SHA256 checks that the draft input is the metadata signed by the Release workflow.' \
         "--promote SHA256 publishes VERSION's existing draft, uploading nothing: it downloads the draft, verifies it" \
@@ -316,22 +316,24 @@ if "$FILE_LISTS"; then command -v zstd >/dev/null 2>&1 || fail 'required command
 # Before a release is offered to everybody, one computer of each platform has
 # updated to it, by naming its version. Whoever ran that writes down what
 # happened, and whether the way on from it to a made-up next release failed: an
-# update that ends where nobody can update any more can't be taken back.
+# update that ends where nobody can update any more can't be taken back. They
+# must have come from the release that everybody has now, FROM: a nightly can
+# have been tried before that one was offered, or while a later one was.
 check_canaries() {
-    jq -es --arg version "$VERSION" --arg digest "$REHEARSED" \
+    local from=$1
+    jq -es --arg version "$VERSION" --arg digest "$REHEARSED" --arg from "$from" \
         --arg linux "$TARGET" --arg macos aarch64-apple-darwin '
         length == 1 and (.[0]
             | (keys == ["canaries", "metadata_sha256", "version"])
                 and .version == $version and .metadata_sha256 == $digest
                 and ([.canaries[].platform] | sort) == ([$linux, $macos] | sort)
-                and all(.canaries[]; keys == ["from_this", "platform", "to_this"]
-                    and .to_this == "passed" and (.from_this | IN("passed", "not run"))))
+                and all(.canaries[]; keys == ["from_this", "from_version", "platform", "to_this"]
+                    and .from_version == $from and .to_this == "passed" and (.from_this | IN("passed", "not run"))))
     ' "$CANARIES" >/dev/null 2>&1 \
-        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
+        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated from $from, the newest release everybody was offered, to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
 }
 if [[ $ON_GITHUB == offer ]]; then
     "$FILE_LISTS" || fail "$TAG has no file lists, which installed builds update from; the first release with them is v0.2.20"
-    check_canaries
 fi
 
 # Require both desktop sets from 0.2.5, including drafts created with older
@@ -903,8 +905,6 @@ check_small_set() {
         || fail "release directory does not hold the exact expected small asset set"
 }
 
-# What a release's body says from the moment everybody is offered it.
-OFFERED_MARKER='<!-- offered to everybody -->'
 # What the release on GitHub must be for the step at hand, and what to say of it.
 if [[ $ON_GITHUB == offer ]]; then
     EXPECTED_STATE='.draft == false and .prerelease == true' WORK_NAME=prerelease
@@ -937,6 +937,13 @@ if [[ -n $ON_GITHUB ]]; then
     # Taken back, it is a prerelease again, and its canaries once passed.
     jq -e --arg marker "$OFFERED_MARKER" '.body // "" | contains($marker) | not' <<< "$served_release" >/dev/null \
         || fail "$TAG was offered to everybody before and taken back, so it is not offered again; release the next version"
+    if [[ $ON_GITHUB == offer ]]; then
+        newest_offered=$(awk -F '\t' '$3 == "true" {newest = $1} END {print newest}' <<< "$candidates")
+        [[ -n $newest_offered ]] || fail "there is no release before $TAG for its canaries to update from"
+        version_after "$VERSION" "${newest_offered#v}" \
+            || fail "refusing to offer $TAG: everybody was offered ${newest_offered#v} already"
+        check_canaries "${newest_offered#v}"
+    fi
     RELEASE_ASSETS=$(served_assets "$served_release")
     served_names=$(jq -r '.assets[].name' <<< "$served_release")
     if [[ $ON_GITHUB == offer ]]; then
@@ -1268,7 +1275,7 @@ if [[ $(jq 'length' <<< "$releases") == 0 ]]; then
     [[ -z $ON_GITHUB ]] || fail "the $WORK_NAME of $TAG is gone"
     # Use the creation response: the releases listing can lag behind this write.
     release=$(gh api --hostname github.com --method POST "repos/$REPOSITORY/releases" \
-        -f "tag_name=$TAG" -f "name=cagents and ceditor $TAG" \
+        -f "tag_name=$TAG" -f "name=$(release_title "$TAG")" \
         -F draft=true -F "body=@$NOTES")
 else
     release=$(jq -c '.[0]' <<< "$releases")
@@ -1357,18 +1364,22 @@ else
 fi
 check_remote_tag
 # Never publish below a newer release, nor a second one of a version. Even a
-# newer prerelease counts: this one's number is used up once it is out.
+# newer nightly counts: this one's number is used up once it is out. To be
+# offered to everybody, a release must only be newer than what they were offered.
 published_now=$(gh api --hostname github.com --paginate "repos/$REPOSITORY/releases?per_page=100")
 # A predecessor published during verification may introduce a new source
 # protocol or a Mac reader that needs the previous generation's bridge.
 current_candidates=$(published_candidates <<< "$published_now")
 [[ $current_candidates == "$candidates" ]] \
     || fail "the published release inventory changed while $TAG was verified; run this again"
-newer=$(jq -rs --arg id "$RELEASE_ID" '.[][] | select(.draft == false and (.id | tostring) != $id) | .tag_name' <<< "$published_now" |
+newer=$(jq -rs --arg id "$RELEASE_ID" --arg step "$ON_GITHUB" '
+        .[][] | select(.draft == false and (.id | tostring) != $id and ($step != "offer" or .prerelease != true)) | .tag_name
+    ' <<< "$published_now" |
     sed -n 's/^v\([0-9]*\.[0-9]*\.[0-9]*\)$/\1/p' |
     while IFS= read -r published; do
         version_after "$VERSION" "$published" || printf '%s\n' "$published"
     done)
+[[ -z $newer || $ON_GITHUB != offer ]] || fail "refusing to offer $TAG: everybody was offered $(head -n1 <<< "$newer") already"
 [[ -z $newer ]] || fail "refusing to publish $TAG: $(head -n1 <<< "$newer") is published already"
 release=$(read_owned_release)
 [[ $(served_assets "$release") == "$RELEASE_ASSETS" ]] \
@@ -1382,17 +1393,18 @@ if [[ $ON_GITHUB == offer ]]; then
     # One request, so a cut-off leaves a prerelease or the latest release and
     # nothing between them.
     gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-        -F prerelease=false -f make_latest=true -F "body=@$NOTES" --jq .html_url
+        -F prerelease=false -f make_latest=true -f "name=$(release_title "$TAG")" -F "body=@$NOTES" --jq .html_url
     printf '%s is the latest release: every installed cagents offers it.\n' "$TAG"
     exit 0
 fi
 # Publication sets the body again, so a summary that landed on main after
-# the draft was left still reaches the release. As a prerelease it is what
-# only those who name its version get, until the canaries have run it.
+# the draft was left still reaches the release. It is a nightly then, which
+# only those who name its version get, until somebody offers it to everybody.
 gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
-    -F draft=false -F prerelease=true -f make_latest=false -F "body=@$NOTES" --jq .html_url
+    -F draft=false -F prerelease=true -f make_latest=false -f "name=$(release_title "$TAG" nightly)" \
+    -F "body=@$NOTES" --jq .html_url
 if [[ -n $ON_GITHUB ]]; then
-    printf 'Published %s from its verified, rehearsed draft, as a prerelease.\n' "$TAG"
+    printf 'Published %s from its verified, rehearsed draft, as a nightly.\n' "$TAG"
 else
-    printf 'Published %s from verified local assets, as a prerelease.\n' "$TAG"
+    printf 'Published %s from verified local assets, as a nightly.\n' "$TAG"
 fi

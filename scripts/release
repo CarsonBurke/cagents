@@ -35,22 +35,41 @@ usage() {
 Usage: scripts/release COMMAND [VERSION] [OPTIONS]
 
   ship [--yes] [--commit SHA] [--dry-run] [--canaries FILE]
-                   Release main to everybody. Takes the newest commit whose
+                   Release main as a nightly. Takes the newest commit whose
                    tests passed and whose files for Linux and Apple Silicon
                    are complete, or SHA, and shows how far it is behind main;
                    tags it, for GitHub Actions to sign those files; publishes
-                   them as a prerelease; has a fresh Linux and a fresh Mac
-                   machine update to it from GitHub; then offers it to
-                   everybody and starts the next version on main. If a
-                   machine cannot update, it gives the version up instead.
+                   them as a nightly, which only those who name its version
+                   get; has a fresh Linux and a fresh Mac machine update to
+                   it from GitHub; then starts the next version on main. If
+                   a machine cannot update, it gives the version up instead.
+                   Nobody is offered a nightly until you offer it.
                    Run again after an interruption, it goes on from there.
                    --dry-run only shows what it would release. --yes skips
                    typing the version. FILE holds what the canaries of the
-                   prerelease showed, if they ran by hand
+                   nightly showed, if they ran by hand
                    (docs/releasing.md#canaries). The commands below do the
                    same steps one by one, or sign with a key of your own.
+  offer VERSION [--canaries FILE] [--yes]
+                   Offer the nightly VERSION to everybody, once you have used
+                   it and want them to have it. Newer nightlies may be out,
+                   but nothing newer that everybody was offered. Requires
+                   that a fresh Linux and a fresh Mac machine updated to it,
+                   and has them do so again if GitHub no longer has their
+                   result; or takes that from FILE
+                   (docs/releasing.md#canaries). Verifies every asset again,
+                   makes it the latest release and, if main still declares
+                   VERSION, starts the next one. Run again after a failure,
+                   it resumes. --yes skips typing the version.
+  nightly VERSION [--yes]
+                   Make VERSION, the newest release everybody was offered, a
+                   nightly again: they are offered the one before it instead,
+                   and computers that have VERSION keep it. You can offer it
+                   again later. For a release that must not come back, see
+                   docs/releasing.md#taking-a-release-back.
   abandon VERSION --reason TEXT [--yes]
-                   Give up VERSION, tagged but never offered to everybody:
+                   Give up VERSION, which main still declares, tagged but
+                   never offered to everybody:
                    open and land the pull request that starts the next patch
                    version on main, lists the tag as abandoned for the reason
                    TEXT, which is public, and moves its summary on.
@@ -127,20 +146,13 @@ Usage: scripts/release COMMAND [VERSION] [OPTIONS]
                    release workflow. It leaves
                    the signed release as a draft. Run again after rehearse
                    VERSION --from-draft passes on HOST to publish the draft
-                   as a prerelease, which only those who name the version
+                   as a nightly, which only those who name the version
                    get. --yes skips typing the version
                    (docs/releasing.md#signing-in-github-actions).
   publish VERSION  Verify the signed bundle, then push its tag and publish it
-                   on GitHub as a prerelease, after you confirm by typing the
-                   version. Run again after a failure, it resumes.
-  offer VERSION --canaries FILE [--yes] [--build-host HOST]
-                   Offer the prerelease VERSION to everybody, once FILE says
-                   that a Linux computer and a Mac updated to it and on from
-                   it (docs/releasing.md#canaries): verify every asset
-                   again, make it the latest release, then open and land the
-                   pull request that starts the next patch version on main.
-                   Run again after a failure, it resumes. --yes skips typing
-                   the version.
+                   on GitHub as a nightly, after you confirm by typing the
+                   version. Run again after a failure, it resumes. ship then
+                   has the canaries update to it and starts the next version.
 
 Sign between cut or build and feed or publish, with your own key:
   ssh-keygen -Y sign -n cagents-release -f KEY BUNDLE/release-metadata.json
@@ -207,8 +219,8 @@ done
 [[ $COMMAND == cut || ( -z $KEY && $WAIT == false ) ]] \
     || fail '--key and --wait are for cut'
 [[ $ACTIONS == false || $COMMAND == cut || $COMMAND == publish ]] || fail '--actions is for cut and publish'
-[[ $YES == false || $COMMAND == ship || $COMMAND == publish || $COMMAND == offer || $COMMAND == abandon ]] \
-    || fail '--yes is for ship, publish, offer and abandon'
+[[ $YES == false || $COMMAND == ship || $COMMAND == publish || $COMMAND == offer || $COMMAND == nightly || $COMMAND == abandon ]] \
+    || fail '--yes is for ship, publish, offer, nightly and abandon'
 [[ -z $CANARIES || $COMMAND == ship || $COMMAND == offer ]] || fail '--canaries is for ship and offer'
 [[ -z $REASON || $COMMAND == abandon ]] || fail '--reason is for abandon'
 [[ $ACTIONS == false || -z $KEY ]] || fail '--actions signs in GitHub Actions; drop --key'
@@ -1165,7 +1177,7 @@ cut_release() {
 }
 
 # The pull request that starts the next patch version on main, as `release
-# offer` opens and lands it after each release. Running it again resumes:
+# ship` opens and lands it after each release. Running it again resumes:
 # it lands the pull request already open, or opens it afresh.
 # Rebuilds BRANCH in WORKTREE as main plus the bump to NEXT, and pushes it,
 # which also updates its open pull request, and sets BUMP_HEAD to the commit
@@ -1212,11 +1224,11 @@ land_bump() {
 }
 
 start_next_version() {
-    local next branch worktree declared number title body standing status=0 again=${AGAIN:-scripts/release offer $VERSION}
+    local next branch worktree declared number title body standing status=0
     next=${VERSION%.*}.$((${VERSION##*.} + 1))
     if [[ -z $ABANDON_REASON ]]; then
         BUMP_TITLE="chore(release): start $next after $TAG"
-        standing="$TAG is offered to everybody"
+        standing="$TAG is published"
     else
         BUMP_TITLE="chore(release): start $next, abandoning $TAG"
         standing="$TAG is given up, listed as abandoned with its summary moved on ($ABANDON_REASON)"
@@ -1267,7 +1279,7 @@ start_next_version() {
         land_bump "$number" || status=$?
     fi
     ((status == 0)) \
-        || fail "#$number, which starts $next, did not land; run $again again once it can"
+        || fail "#$number, which starts $next, did not land; run $AGAIN again once it can"
     [[ ! -d $worktree ]] || repository_git worktree remove --force "$worktree"
 }
 
@@ -1682,7 +1694,7 @@ publish_in_actions() {
     repository_git push --quiet origin "$tag_object:refs/tags/$TAG" || fail "cannot push $TAG to origin"
     printf 'Pushed %s. The release workflow qualifies the Linux and Apple Silicon packages for the tag and leaves a signed draft:\n' "$TAG"
     printf '  https://github.com/%s/actions/workflows/release.yml\n' "$GITHUB_REPOSITORY"
-    printf 'Then rehearse its update, and publish it as a prerelease:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
+    printf 'Then rehearse its update, and publish it as a nightly:\n  scripts/release rehearse %s --from-draft\n  scripts/release publish %s --actions\n' \
         "$VERSION" "$VERSION"
     return 1
 }
@@ -1727,7 +1739,7 @@ publish_draft() {
         || fail "$TAG's draft was rehearsed updating from $from, but the newest published release is now ${latest#v}; rehearse it again: scripts/release rehearse $VERSION --from-draft"
     printf 'Rehearsal used harness %s.\n' "$harness_sha"
     if [[ $YES == false ]]; then
-        printf 'Publishing %s makes its rehearsed draft a prerelease and uses up the version. It is offered to nobody yet.\n' "$TAG"
+        printf 'Publishing %s makes its rehearsed draft a nightly and uses up the version. It is offered to nobody yet.\n' "$TAG"
         read -r -p "Type $VERSION to publish: " answer
         [[ $answer == "$VERSION" ]] || fail 'not published'
     fi
@@ -1736,14 +1748,18 @@ publish_draft() {
         || fail "$TAG is not published; once the cause is fixed, run scripts/release publish $VERSION --actions again"
 }
 
-# A published release is a prerelease until its canaries have run it: what is
-# left to do, with the file that says so to fill in.
+# What the canaries of a nightly have to do, with the file that says so to fill in.
 print_canary_steps() {
-    local digest
+    local digest from
     digest=$(published_metadata) || exit 1
+    from=$(canary_source) || exit 1
     cat <<EOF
-$TAG is a prerelease on GitHub. Only those who name its version get it.
-Update fw16 and a Mac to it by naming it (docs/releasing.md#canaries), and on
+$TAG is a nightly on GitHub. Only those who name its version get it.
+If main still declares $VERSION, this has a fresh Linux and a fresh Mac machine
+update to it, and then starts the next version:
+  scripts/release ship
+
+Or update fw16 and a Mac from $from to it by naming it (docs/releasing.md#canaries), and on
 from it to a made-up next version unless that was shown before. Write down what
 happened, with "passed" or "failed" for each you did, in a file:
 
@@ -1751,13 +1767,25 @@ happened, with "passed" or "failed" for each you did, in a file:
   "version": "$VERSION",
   "metadata_sha256": "$digest",
   "canaries": [
-    {"platform": "x86_64-unknown-linux-gnu", "to_this": "not run", "from_this": "not run"},
-    {"platform": "aarch64-apple-darwin", "to_this": "not run", "from_this": "not run"}
+    {"platform": "x86_64-unknown-linux-gnu", "from_version": "$from", "to_this": "not run", "from_this": "not run"},
+    {"platform": "aarch64-apple-darwin", "from_version": "$from", "to_this": "not run", "from_this": "not run"}
   ]
 }
 
-Then offer it to everybody:
-  scripts/release offer $VERSION --canaries FILE
+Then have main go on with the next version:
+  scripts/release ship --canaries FILE
+
+EOF
+    print_offer_steps
+}
+
+# How a nightly gets to everybody.
+print_offer_steps() {
+    cat <<EOF
+Use it on a computer of your own:
+  cagents daemon upgrade --version $VERSION
+Once everybody should have it:
+  scripts/release offer $VERSION
 EOF
 }
 
@@ -1773,38 +1801,109 @@ published_metadata() {
     printf '%s\n' "$digest"
 }
 
-# Ends the trial of a prerelease whose canaries passed: every installed cagents
-# offers it from then on, and main takes the next version.
+# Makes a nightly whose canaries passed the release every installed cagents
+# offers from then on. If main still declares its version, it takes the next.
 offer_release() {
-    local state digest answer latest
+    local state digest answer latest body
+    AGAIN="scripts/release offer $VERSION"
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
     state=$(release_state) || exit 1
     case $state in
         none|draft) fail "$TAG is not published yet; publish it first, and update the canaries to it" ;;
         prerelease)
-            [[ -n $CANARIES ]] || fail "offer needs what the canaries of $VERSION showed: --canaries FILE; scripts/release publish $VERSION prints the file to fill in"
+            body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body // ""') || fail "cannot read $TAG on GitHub"
+            [[ $body != *"$OFFERED_MARKER"* ]] \
+                || fail "$TAG was taken back, which is for good; release the next version"
+            read_origin
+            # The nightly can have been shipped from another computer.
+            repository_git fetch --quiet --no-tags origin '+refs/tags/v*:refs/tags/v*' || fail 'cannot fetch the release tags from origin'
+            [[ $(repository_git show "$MAIN:scripts/release-metadata") != *"\"$TAG\","* ]] \
+                || fail "main gave $TAG up, so nobody is offered it: see ABANDONED_TAGS in scripts/release-metadata"
+            # publish-release refuses this too, but only after the canaries ran.
+            latest=$(latest_release) || exit 1
+            [[ $(printf '%s\n' "$latest" "$TAG" | sort -V | tail -n1) == "$TAG" ]] \
+                || fail "everybody is offered $latest already, which is newer than $TAG"
             digest=$(published_metadata) || exit 1
-            if ! jq -e 'all(.canaries[]; .from_this == "passed")' "$CANARIES" >/dev/null 2>&1; then
-                printf 'Not shown: that %s updates on to a next version on both platforms.\n' "$TAG"
-            fi
             if [[ $YES == false ]]; then
                 printf 'Offering %s makes it the update every installed cagents offers.\n' "$TAG"
                 read -r -p "Type $VERSION to offer it to everybody: " answer
                 [[ $answer == "$VERSION" ]] || fail 'not offered'
             fi
+            STEP_STARTED=$SECONDS
+            ship_canaries
+            if ! jq -e 'all(.canaries[]; .from_this == "passed")' "$CANARIES" >/dev/null 2>&1; then
+                printf 'Not shown: that %s updates on to a next version on both platforms.\n' "$TAG"
+            fi
             "$ROOT_DIR/scripts/publish-release" --version "$VERSION" --offer "$digest" --canaries "$CANARIES" \
-                || fail "$TAG is not offered to everybody; once the cause is fixed, run ${AGAIN:-scripts/release offer $VERSION --canaries FILE} again"
+                || fail "$TAG is not offered to everybody; once the cause is fixed, run the same command again"
             ;;
-        published) printf '%s is no prerelease any more.\n' "$TAG" ;;
+        published) printf '%s is no nightly any more.\n' "$TAG" ;;
     esac
-    # Main's next version is for a release everybody is offered: cut off after
-    # it was, this goes on from here, but never for one that was withdrawn.
+    # Cut off after it was offered, this goes on from here, but never for one
+    # that was withdrawn.
     latest=$(latest_release) || exit 1
     [[ $latest == "$TAG" ]] \
         || fail "the latest release is $latest, not $TAG; if $TAG was not withdrawn, run this again"
     start_next_version
 }
 
-# The release every installed cagents offers, which is never a prerelease.
+# Makes the newest release everybody was offered a nightly again. The one before
+# it becomes the latest first, so GitHub never has to pick one, and as the older
+# of the two it leads no trust generation to this one. Cut off, it goes on from
+# there when run again.
+make_nightly() {
+    local releases state previous='' latest id answer
+    [[ $(printf '%s\n' 0.2.20 "$VERSION" | sort -V | head -n1) == 0.2.20 ]] \
+        || fail "$TAG has no file lists, which offer requires, so it could never be offered again; the first release with them is v0.2.20"
+    trap remove_scratch EXIT
+    trap 'exit 1' HUP INT TERM
+    releases=$(gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -cse '
+        [.[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+            | {id, tag: .tag_name, nightly: (.prerelease == true), body: (.body // "")}]
+        | sort_by(.tag | ltrimstr("v") | split(".") | map(tonumber))') || fail 'cannot read the releases on GitHub'
+    state=$(jq -r --arg tag "$TAG" --arg marker "$OFFERED_MARKER" '
+        (map(select(.nightly | not)) | last.tag) as $newest
+        | map(select(.tag == $tag))[0]
+        | if . == null then "none"
+          elif .nightly then (if .body | contains($marker) then "taken back" else "nightly" end)
+          elif .tag == $newest then "newest" else "older" end' <<< "$releases") || fail 'cannot read the releases on GitHub'
+    case $state in
+        none) fail "$TAG is not published" ;;
+        'taken back') fail "$TAG was taken back, which is for good; release the next version" ;;
+        older) fail "everybody was offered a newer release than $TAG, and only the newest can become a nightly again" ;;
+        nightly) printf '%s is a nightly already.\n' "$TAG" ;;
+        newest)
+            read -r previous id < <(jq -r 'map(select(.nightly | not))[-2] // empty | "\(.tag) \(.id)"' <<< "$releases") || :
+            [[ -n $previous ]] || fail "there is no release before $TAG to offer instead"
+            # An older one is the latest where newer ones lead to one taken back.
+            latest=$(latest_release) || exit 1
+            [[ $latest == "$TAG" || $latest == "$previous" ]] \
+                || fail "the latest release is $latest, not $TAG, so nobody is offered $TAG; see docs/releasing.md#taking-a-release-back"
+            if [[ $YES == false ]]; then
+                printf 'Everybody is offered %s again instead of %s. Computers that have %s keep it.\n' "$previous" "$TAG" "$TAG"
+                read -r -p "Type $VERSION to make it a nightly: " answer || :
+                [[ $answer == "$VERSION" ]] || fail 'nothing changed'
+            fi
+            gh api --hostname github.com --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -f make_latest=true >/dev/null \
+                || fail "cannot make $previous the latest release; run the same command again"
+            SHIP_DIR=$(mktemp -d "${TMPDIR:-/var/tmp}/cagents-nightly.XXXXXX")
+            jq -r --arg tag "$TAG" --arg marker "$OFFERED_MARKER" '.[] | select(.tag == $tag).body
+                | split("\n") | map(select(rtrimstr("\r") != $marker)) | join("\n")' <<< "$releases" > "$SHIP_DIR/body"
+            id=$(jq -r --arg tag "$TAG" '.[] | select(.tag == $tag).id' <<< "$releases")
+            gh api --hostname github.com --method PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F prerelease=true \
+                -f make_latest=false -f "name=$(release_title "$TAG" nightly)" -F "body=@$SHIP_DIR/body" >/dev/null \
+                || fail "$previous is the latest release, but $TAG is no nightly yet; run the same command again"
+            printf '%s is a nightly, and everybody is offered %s.\n' "$TAG" "$previous"
+            ;;
+    esac
+    # The site links the latest release, and GitHub starts no build of it for this.
+    gh workflow run pages.yml -R "$GITHUB_REPOSITORY" --ref main >/dev/null \
+        || fail 'the website still links the release from before; run the same command again'
+    printf 'The website is being built again: https://github.com/%s/actions/workflows/pages.yml\n' "$GITHUB_REPOSITORY"
+}
+
+# The release every installed cagents offers, which is never a nightly.
 latest_release() {
     gh release view -R "$GITHUB_REPOSITORY" --json tagName --jq .tagName \
         || fail 'cannot read the latest release'
@@ -1918,6 +2017,11 @@ abandon() {
     [[ -n $(pushed_commit) ]] || fail "$TAG is not on origin, so its number is still free: fix main and ship it"
     state=$(release_state) || exit 1
     [[ $state != published ]] || fail "$TAG is offered to everybody; see docs/releasing.md#taking-a-release-back"
+    if [[ $state == prerelease ]]; then
+        read_origin
+        [[ $(version_at "$MAIN") == "$VERSION" || $(repository_git show "$MAIN:scripts/release-metadata") == *"\"$TAG\","* ]] \
+            || fail "main has gone on from $TAG, and nobody is offered it unless you do that, so there is nothing to give up"
+    fi
     if [[ $YES == false ]]; then
         printf 'Giving %s up uses its number: nobody is ever offered it, and main takes the next version.
 ' "$TAG"
@@ -1938,11 +2042,13 @@ signed_bundle() {
 
 # shellcheck source=scripts/release-ship.sh
 source "$ROOT_DIR/scripts/release-ship.sh"
+# shellcheck source=scripts/release-github-tags.sh
+source "$ROOT_DIR/scripts/release-github-tags.sh"
 
 # bump only edits this checkout's manifests and feed only reads a signed
 # bundle; every other command acts on the release with this checkout's tooling.
 case $COMMAND in
-    cut|build|prepare-macos|rehearse|publish|offer|abandon) require_current_tooling ;;
+    cut|build|prepare-macos|rehearse|publish|offer|nightly|abandon) require_current_tooling ;;
     ship) prepare_ship ;;
 esac
 
@@ -1968,7 +2074,7 @@ case $COMMAND in
             if [[ $state == published || $state == prerelease ]]; then
                 printf '%s is published already.\n' "$TAG"
             else
-                printf 'Publishing %s makes it a prerelease and uses up the version. It is offered to nobody yet.\n' "$TAG"
+                printf 'Publishing %s makes it a nightly and uses up the version. It is offered to nobody yet.\n' "$TAG"
                 read -r -p "Type $VERSION to publish: " answer
                 [[ $answer == "$VERSION" ]] || fail 'not published'
                 # It verifies the signature, checksums, archives and a smoke
@@ -1980,12 +2086,13 @@ case $COMMAND in
         fi
         state=$(release_state) || exit 1
         if [[ $state == published ]]; then
-            printf 'It is no prerelease any more. If main still declares %s, scripts/release offer %s starts the next version.\n' \
+            printf 'It is no nightly any more. If main still declares %s, scripts/release offer %s starts the next version.\n' \
                 "$VERSION" "$VERSION"
         else
             print_canary_steps
         fi
         ;;
     offer) offer_release ;;
+    nightly) make_nightly ;;
     *) fail "unknown command: $COMMAND (see --help)" ;;
 esac

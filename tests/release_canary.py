@@ -153,6 +153,7 @@ class MergePartsTests(unittest.TestCase):
             "version": version,
             "platform": platform,
             "runner": runner,
+            "from_version": "0.2.19",
             "metadata_sha256": digest,
             "to_this": to_this,
             "from_this": from_this,
@@ -172,8 +173,8 @@ class MergePartsTests(unittest.TestCase):
         self.assertEqual(
             merged["canaries"],
             [
-                {"platform": "x86_64-unknown-linux-gnu", "to_this": "passed", "from_this": "not run"},
-                {"platform": "aarch64-apple-darwin", "to_this": "passed", "from_this": "not run"},
+                {"platform": "x86_64-unknown-linux-gnu", "from_version": "0.2.19", "to_this": "passed", "from_this": "not run"},
+                {"platform": "aarch64-apple-darwin", "from_version": "0.2.19", "to_this": "passed", "from_this": "not run"},
             ],
         )
 
@@ -194,7 +195,24 @@ class MergePartsTests(unittest.TestCase):
         merged, warnings = canary.merge_parts("0.2.20", parts)
         self.assertEqual(warnings, [])
         mac = next(c for c in merged["canaries"] if c["platform"] == "aarch64-apple-darwin")
-        self.assertEqual(mac, {"platform": "aarch64-apple-darwin", "to_this": "not run", "from_this": "not run"})
+        self.assertEqual(mac, {"platform": "aarch64-apple-darwin", "from_version": "", "to_this": "not run", "from_this": "not run"})
+
+    def test_the_version_updated_from_is_that_of_the_runners_that_decide(self):
+        parts = [
+            self._part("aarch64-apple-darwin", "failed", runner="macos-15"),
+            self._part("aarch64-apple-darwin", "passed", runner="macos-26") | {"from_version": "0.2.18"},
+        ]
+        merged, _ = canary.merge_parts("0.2.20", parts)
+        self.assertEqual((merged["canaries"][1]["to_this"], merged["canaries"][1]["from_version"]), ("failed", "0.2.19"))
+
+    def test_runners_that_updated_from_different_versions_name_none(self):
+        parts = [
+            self._part("aarch64-apple-darwin", "passed", runner="macos-15"),
+            self._part("aarch64-apple-darwin", "passed", runner="macos-26") | {"from_version": "0.2.18"},
+        ]
+        merged, warnings = canary.merge_parts("0.2.20", parts)
+        self.assertTrue(any("from different versions" in w for w in warnings))
+        self.assertEqual(merged["canaries"][1]["from_version"], "")
 
     def test_disagreeing_metadata_digests_fail_both_platforms(self):
         parts = [
