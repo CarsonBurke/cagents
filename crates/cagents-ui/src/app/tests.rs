@@ -10934,7 +10934,7 @@ fn repository_load_result(
         open_cards: false,
         project_id,
         generation: 1,
-        result: result.map(Box::new),
+        result: result.map(Box::new).map_err(Into::into),
     }
 }
 
@@ -11276,6 +11276,31 @@ fn failed_sidebar_refresh_finishes_loading_with_an_error() {
     assert_eq!(
         app.sidebar_model.data_state,
         SidebarDataState::Error("refresh failed".into())
+    );
+}
+
+/// A pane outside every project has no row that could carry a first folder's
+/// failure.
+#[test]
+fn a_failed_first_folder_stays_an_error_beside_other_folders() {
+    let mut model = SidebarModel::loading(SidebarMode::Expanded);
+    model.other_folders.push(sidebar::SidebarCard::new(
+        CardId::new(),
+        "Agent".into(),
+        true,
+        None,
+        sidebar::AttentionSummary::default(),
+    ));
+
+    repository_load::finish_repository_load_failure(
+        &mut model,
+        ProjectId::new(),
+        "not a folder".to_owned(),
+    );
+
+    assert_eq!(
+        model.data_state,
+        SidebarDataState::Error("not a folder".into())
     );
 }
 
@@ -15396,6 +15421,27 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
         )),
     );
     card
+}
+
+/// A deleted folder still shows the editor left open in it, but starts no
+/// chat there.
+#[test]
+fn opening_a_deleted_folder_an_editor_holds_starts_no_chat() {
+    let mut app = context_inspector_test_app(false);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap();
+    let editor = repository_card(&mut app, path.to_str().unwrap());
+    folder.close().unwrap();
+    let leases = tempfile::tempdir().unwrap();
+    app.worktree_protections
+        .use_fixture_runtime(leases.path().into());
+
+    let (opened, _) = app.select_worktree_checked(path.clone(), true);
+
+    assert!(opened);
+    assert_eq!(app.active_workspace.as_deref(), Some(path.as_path()));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [editor]);
+    assert_eq!(app.durable.cards.len(), 1);
 }
 
 /// An editor opened from another worktree's changes names that worktree,
@@ -22703,7 +22749,7 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     );
     assert_eq!(app.durable.cards[1].id, review);
 
-    // A shortcut typed while hovering chooses nothing; typing does.
+    // A modifier held while hovering chooses nothing; typing does.
     viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[2]));
     type_key(
         &mut app,
@@ -22737,6 +22783,58 @@ fn a_pane_opened_without_an_opener_follows_the_chosen_pane_not_the_hovered_one()
     assert_eq!(app.placement_anchor(), Some(ids[1]));
     drop(app.update(Message::FocusCard(ids[3])));
     assert_eq!(app.placement_anchor(), Some(ids[3]));
+}
+
+/// A shortcut is pressed at the pane that has the focus, so the pane it
+/// opens goes beside that one, whether a click or only the pointer resting
+/// there focused it. The palette opened by a shortcut is aimed there too.
+#[test]
+fn a_pane_opened_by_a_shortcut_goes_beside_the_hovered_pane() {
+    let new_chat = |app: &mut Cagents| {
+        app.settings.keyboard_shortcuts.new_native_thread = vec!["Ctrl+Shift+N".into()];
+        drop(
+            app.update(
+                KeyPress::character("n")
+                    .modified("N")
+                    .code(keyboard::key::Code::KeyN)
+                    .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT)
+                    .message(false),
+            ),
+        );
+        app.workspace.focused().unwrap()
+    };
+    // The keyboard may still be in a field outside the panes.
+    for held_outside in [false, true] {
+        let (mut app, ids) = four_terminals();
+        app.settings.focus_follows_mouse = true;
+        viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[3]));
+        if held_outside {
+            drop(app.update(Message::HoverKeyboardHeldOutside(ids[3])));
+        }
+        assert_eq!(app.placement_anchor(), Some(ids[0]));
+        let chat = new_chat(&mut app);
+        assert!(!ids.contains(&chat));
+        assert_eq!(
+            app.workspace.order().collect::<Vec<_>>(),
+            [ids[0], ids[1], ids[2], ids[3], chat]
+        );
+        assert_eq!(app.durable.cards.last().map(|card| card.id), Some(chat));
+    }
+
+    let (mut app, ids) = four_terminals();
+    app.settings.focus_follows_mouse = true;
+    app.settings.keyboard_shortcuts.command_palette = vec!["Ctrl+Alt+J".into()];
+    viewport(&mut app, WorkspaceViewportEvent::PointerEntered(ids[2]));
+    drop(
+        app.update(
+            KeyPress::character("j")
+                .code(keyboard::key::Code::KeyJ)
+                .modifiers(keyboard::Modifiers::CTRL | keyboard::Modifiers::ALT)
+                .message(false),
+        ),
+    );
+    assert!(app.palette.is_open());
+    assert_eq!(app.placement_anchor(), Some(ids[2]));
 }
 
 /// Tab into a pane brings it into view and makes it the pane shortcuts act
@@ -24582,6 +24680,7 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
         )
         .err()
         .unwrap()
+        .summary
     };
 
     for closed in [&locked, &metadata] {
@@ -24605,7 +24704,8 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
             &[(project.clone(), ProjectKind::Git)],
         )
         .err()
-        .unwrap(),
+        .unwrap()
+        .summary,
     ];
     for closed in [&locked, &metadata] {
         std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();

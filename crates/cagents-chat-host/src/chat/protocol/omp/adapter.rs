@@ -1,6 +1,10 @@
 use super::*;
 
 impl Adapter for Omp {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(crate::agent::Provider::Omp)
+    }
+
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Omp {
             approval_mode: self.approval_mode,

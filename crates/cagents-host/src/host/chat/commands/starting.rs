@@ -89,6 +89,7 @@ pub(super) fn start_chat(
         return attachment::attach(host, client, resumed);
     }
     let id = session.id;
+    let plain_resume = source.is_none();
     let response = start(
         host,
         client,
@@ -102,11 +103,23 @@ pub(super) fn start_chat(
     // bound: its row, pane and channel move to the running successor.
     // The provider already runs, so a refusal leaves the agent with
     // the ended process (still closable) rather than failing the start.
-    if let Some(started) = host.chat_presentation().session(id)
-        && crate::host::agent_execution::follow_restart(host, &started)
-        && client != crate::host::agent_execution::EXECUTION_CLIENT
+    let followed = host.chat_presentation().session(id).is_some_and(|started| {
+        if crate::host::agent_execution::follow_restart(host, &started) {
+            if client != crate::host::agent_execution::EXECUTION_CLIENT {
+                crate::host::agent_execution::send_refused_prompt_once_signed_in(host, started);
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if !followed
+        && plain_resume
+        && let ServerResponse::ChatAttached {
+            session: attached, ..
+        } = &response
     {
-        crate::host::agent_execution::send_refused_prompt_once_signed_in(host, started);
+        adopt_resumed_plain_chat_pane(host, attached);
     }
     Ok(response)
 }

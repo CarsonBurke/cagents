@@ -2214,8 +2214,8 @@ impl Cagents {
         }
     }
 
-    /// `source`'s changes, with the part `card`'s conversation made when its
-    /// edits are known in full.
+    /// Where a review of `source`'s changes starts: at what `card`'s
+    /// conversation changed, when its edits are known in full.
     pub(super) fn changes_digest_for(
         &self,
         card: CardId,

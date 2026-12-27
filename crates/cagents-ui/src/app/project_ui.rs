@@ -1346,6 +1346,43 @@ impl Cagents {
             .unwrap_or_else(|| card_in_scope(card, self.durable.card_scopes.get(&card.id), scope))
     }
 
+    /// Open panes belonging to `project`, across every channel and checkout.
+    pub(super) fn project_open_panes(&self, project: ProjectId) -> Vec<CardId> {
+        self.open_project_panes()
+            .filter(|(owner, _)| *owner == project)
+            .map(|(_, card)| card)
+            .collect()
+    }
+
+    /// Closes every open pane belonging to `project_id` without removing the
+    /// project from the sidebar or persistence. Dirty editors are prompted
+    /// first, and busy agents or terminals go through their normal close
+    /// confirmations one by one.
+    pub(super) fn close_project_panes(&mut self, project_id: ProjectId) -> Task<Message> {
+        let dirty: VecDeque<CardId> = self
+            .project_open_panes(project_id)
+            .into_iter()
+            .filter(|card| {
+                self.cards
+                    .get(card)
+                    .is_some_and(CardRuntime::blocks_navigation)
+            })
+            .collect();
+        self.begin_dirty_close(DirtyCloseIntent::ProjectPanes(project_id), dirty)
+    }
+
+    /// Continues closing a project's open panes after any dirty-editor prompts
+    /// have settled.
+    pub(super) fn finish_close_project_panes(&mut self, project_id: ProjectId) -> Task<Message> {
+        let cards = self.project_open_panes(project_id);
+        Task::batch(
+            cards
+                .into_iter()
+                .map(|card| self.close_card_in_turn(card))
+                .collect::<Vec<_>>(),
+        )
+    }
+
     /// Whether `project` owns `card` by a record that names its project: the
     /// channel holding it, or the repository it views. `None` leaves the
     /// answer to the card's directory.

@@ -186,6 +186,34 @@ fn a_page_is_as_long_as_the_screen_whatever_its_rows_wrap_onto() {
     assert_eq!(page_rows(&page, 0, 5, page.extent(5).0, 100.0, false), 3);
 }
 
+/// However often frames come, a drag held past the edge goes as far in the
+/// same time, and it starts anew once back inside.
+#[test]
+fn a_drag_past_the_edge_scrolls_as_fast_at_any_frame_rate() {
+    let viewport = Rectangle::with_size(iced::Size::new(100.0, 100.0));
+    let below = Some(Point::new(50.0, 140.0));
+    let start = std::time::Instant::now();
+    let gone = |frame: u64| {
+        let mut edge = EdgeScroll::default();
+        let steps = (0..960 / frame).filter_map(|index| {
+            let now = start + std::time::Duration::from_millis(index * frame);
+            edge.step(now, below, viewport)
+        });
+        steps.sum::<f32>()
+    };
+    let [fast, slow] = [gone(8), gone(32)];
+    assert!((fast - 720.0).abs() < 1.0, "{fast}");
+    assert!((slow - fast).abs() < 20.0, "{slow}");
+
+    let mut edge = EdgeScroll::default();
+    assert_eq!(edge.step(start, below, viewport), Some(12.0));
+    assert_eq!(edge.step(start, below, viewport), Some(0.0));
+    let inside = Some(Point::new(50.0, 50.0));
+    assert_eq!(edge.step(start, inside, viewport), None);
+    assert_eq!(edge.step(start, below, viewport), Some(12.0));
+    assert_eq!(edge.step(start, None, viewport), None);
+}
+
 /// A row taller than the screen has no place where all of it shows, so it is
 /// left where the reader has it.
 #[test]

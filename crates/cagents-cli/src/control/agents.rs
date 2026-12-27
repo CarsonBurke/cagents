@@ -254,6 +254,7 @@ fn summary_row(
     projects: &[ModelProject],
     stopped: &[AgentLost],
     going: &[(AgentId, String)],
+    exits: &[(AgentId, String)],
     taken_over: bool,
     detail: Detail,
 ) -> Value {
@@ -277,7 +278,7 @@ fn summary_row(
         .put("state", word(summary.state))
         .put("taken_over", taken_over)
         .put("run", summary.run)
-        .put("exit", exit_note(summary, stopped))
+        .put("exit", exit_note(summary, stopped, exits))
         .put("stopped", stopped_note(summary, stopped))
         .put("background", going_note(summary, going))
         .put(
@@ -305,6 +306,7 @@ fn list_human(
     projects: &[ModelProject],
     stopped: &[AgentLost],
     going: &[(AgentId, String)],
+    exits: &[(AgentId, String)],
     program: &str,
 ) -> String {
     use super::format;
@@ -344,7 +346,7 @@ fn list_human(
                 handles.name(summary.agent.id),
                 summary.agent.name.clone().unwrap_or_default(),
                 summary.agent.spec.provider.executable().into(),
-                match exit_note(summary, stopped) {
+                match exit_note(summary, stopped, exits) {
                     Some(exit) => {
                         format!("{} ({})", state_label(summary.state), format::plain(exit))
                     }
@@ -484,10 +486,37 @@ fn stopped_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a s
 
 /// How the provider of `summary` ended, where that failed its run, as
 /// `agent status` says it.
-fn exit_note<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a str> {
+fn exit_note<'a>(
+    summary: &Summary,
+    stopped: &'a [AgentLost],
+    exits: &'a [(AgentId, String)],
+) -> Option<&'a str> {
+    if summary.state != State::Failed {
+        return None;
+    }
     loss(summary, stopped)
-        .filter(|_| summary.state == State::Failed)
         .and_then(|lost| lost.exit.as_deref())
+        .or_else(|| {
+            exits
+                .iter()
+                .find(|(agent, _)| *agent == summary.agent.id)
+                .map(|(_, exit)| exit.as_str())
+        })
+}
+
+/// How the provider of `status` ended, when it is still the failed `run`
+/// listed for the agent and its diagnostic names a provider exit.
+fn failed_exit(status: &ObservedStatus, run: RunId) -> Option<String> {
+    if status.run.id != run || status.run.state != State::Failed {
+        return None;
+    }
+    status
+        .run
+        .result
+        .diagnostic
+        .as_deref()
+        .and_then(ProviderExit::said_in)
+        .map(|exit| exit.to_string())
 }
 
 fn loss<'a>(summary: &Summary, stopped: &'a [AgentLost]) -> Option<&'a AgentLost> {
@@ -564,6 +593,11 @@ fn taken_over_note(agents: &[String]) -> Option<String> {
         agents.join(", ")
     ))
 }
+
+/// How long an interrupt that was taken may wait for its turn to end, which
+/// is when what the agent left running is known, and how often it looks.
+const INTERRUPTED_TIMEOUT: Duration = Duration::from_secs(2);
+const INTERRUPTED_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Said of a prompt to an agent whose last run was interrupted.
 const WENT_ON: &str = "Its last run was cut off, and some of that work may already be done. This prompt goes on from there.";
@@ -1714,11 +1748,57 @@ impl Session {
         self.listed()
             .into_iter()
             .filter(|member| {
-                member
-                    .session
-                    .delegation
-                    .as_ref()
-                    .is_some_and(|delegation| agents.contains(&delegation.agent))
+                let id = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                agents.contains(&id)
+            })
+            .collect()
+    }
+
+    /// [`Self::members`] over the connection there is, each read answered by
+    /// `deadline`. A read that fails ends that connection, and without one
+    /// this reads nothing rather than start a service for it.
+    fn members_before(&mut self, agents: &[AgentId], deadline: Option<Instant>) -> Vec<Member> {
+        let authority = self.context.authority.clone();
+        let Some(client) = self.connection.as_mut() else {
+            return Vec::new();
+        };
+        let listed =
+            client.agent_before(authority.clone(), Operation::Sessions(Scope::All), deadline);
+        let mut listing = match listed {
+            Ok(Reply::Sessions(listing)) => listing,
+            Ok(_) => return Vec::new(),
+            Err(error) => {
+                tracing::debug!(%error, "cannot read what each agent is doing");
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+                return Vec::new();
+            }
+        };
+        match client.agent_standings_before(authority, deadline) {
+            Ok(standings) => super::sessions::tell_standings(
+                &mut listing.caller,
+                &mut listing.sessions,
+                &standings,
+            ),
+            Err(error) => {
+                tracing::debug!(%error, "cannot read what each agent is doing");
+                // Its reply may still come, and is no answer to what is asked next.
+                self.connection = None;
+            }
+        }
+        listing
+            .caller
+            .into_iter()
+            .chain(listing.sessions)
+            .filter(|member| {
+                let id = member.session.delegation.as_ref().map_or_else(
+                    || AgentId::from_uuid(member.session.id.as_uuid()),
+                    |delegation| delegation.agent,
+                );
+                agents.contains(&id)
             })
             .collect()
     }
@@ -2405,11 +2485,29 @@ pub(super) fn execute_with_context(
                     Some((agent, super::sessions::left_going(member, now)?))
                 })
                 .collect();
+            // A failed run whose crash was already settled, or happened before
+            // the chat reported work, is absent from `stopped`; its own status
+            // still carries how its provider ended.
+            let exits: Vec<(AgentId, String)> = summaries
+                .iter()
+                .filter(|summary| {
+                    summary.state == State::Failed && exit_note(summary, &stopped, &[]).is_none()
+                })
+                .filter_map(|summary| {
+                    let status = session
+                        .call(Operation::Status(summary.agent.id))
+                        .and_then(status_reply)
+                        .ok()?;
+                    let exit = failed_exit(&status, summary.run)?;
+                    Some((summary.agent.id, exit))
+                })
+                .collect();
             let mut human = list_human(
                 &summaries,
                 &projects,
                 &stopped,
                 &going,
+                &exits,
                 &super::format::program(),
             );
             if unknown {
@@ -2442,7 +2540,9 @@ pub(super) fn execute_with_context(
                 .iter()
                 .map(|summary| {
                     let taken_over = taken_over.contains(&summary.agent.id);
-                    summary_row(summary, &projects, &stopped, &going, taken_over, detail)
+                    summary_row(
+                        summary, &projects, &stopped, &going, &exits, taken_over, detail,
+                    )
                 })
                 .collect();
             let mut data = match detail {
@@ -2511,6 +2611,17 @@ pub(super) fn execute_with_context(
                 data["withdrawn"] = json!(interrupted.withdrawn);
                 data["next"] = json!(interrupted.next);
             }
+            let member = once_interrupted(
+                |deadline| session.members_before(&[agent], Some(deadline)).pop(),
+                INTERRUPTED_INTERVAL,
+                INTERRUPTED_TIMEOUT,
+            );
+            tell_left_running(
+                &mut human,
+                &mut data,
+                member.as_ref(),
+                super::sessions::now_ms(),
+            );
             Ok(CommandOutput {
                 command: "agent.interrupt",
                 data,
@@ -2947,6 +3058,66 @@ fn interrupted_queue(
     said
 }
 
+/// The interrupted agent as `read` finds it once its turn has ended, or as it
+/// is after `timeout`. One at rest with nothing left running is read twice in
+/// a row: Codex is asked what still runs only as the turn ends. `read` is
+/// given when to answer by. Once it can't, the agent is as it was read last,
+/// or `None` if it never was, which is no failure of the interrupt.
+fn once_interrupted(
+    mut read: impl FnMut(Instant) -> Option<Member>,
+    interval: Duration,
+    timeout: Duration,
+) -> Option<Member> {
+    use cagents::agent::{ActivityState, standing::Standing};
+    let deadline = Instant::now() + timeout;
+    let mut last = None;
+    let mut rested = false;
+    loop {
+        let Some(member) = read(deadline) else {
+            return last;
+        };
+        let ending = match member.session.state {
+            // Other work that goes on, such as a message that ran next, is
+            // not waited for. Any other standing leaves the turn in doubt:
+            // a saved request is named ahead of a turn told to stop, and a
+            // daemon that predates standings names none.
+            ActivityState::Working => member.standing != Some(Standing::Working),
+            ActivityState::Background => true,
+            _ => false,
+        };
+        let known = !ending && (member.background.is_some() || rested);
+        if known || Instant::now() + interval >= deadline {
+            return Some(member);
+        }
+        rested = !ending;
+        last = Some(member);
+        thread::sleep(interval);
+    }
+}
+
+/// Adds what an interrupted agent left running, or that its turn hasn't ended,
+/// in the words and fields of `agent status`.
+fn tell_left_running(human: &mut String, data: &mut Value, member: Option<&Member>, now: u64) {
+    use cagents::agent_execution::directory::Shown;
+    let Some(member) = member else {
+        return;
+    };
+    if member.shown() == Some(Shown::Stopping)
+        && let Some(line) = provider_line(member)
+    {
+        human.push('\n');
+        human.push_str(line);
+    }
+    if let Some(standing) = member.standing {
+        data["standing"] = json!(standing.name());
+    }
+    if let Some(left) = super::sessions::left_going(member, now) {
+        human.push('\n');
+        human.push_str(&left);
+        data["background"] = json!(left);
+    }
+}
+
 /// Adds to a follow-up's `output` the settings it changed, after the first
 /// line, which readers of the output parse.
 fn add_settings(
@@ -2957,7 +3128,6 @@ fn add_settings(
     output.human = with_second_line(&output.human, &settings_line(name, applied));
     output.data["settings"] = json!(applied);
 }
-
 /// What an agent's settings are now, and when they apply.
 fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings) -> String {
     let mut parts = vec![match &applied.model {

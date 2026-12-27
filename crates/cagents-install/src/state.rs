@@ -41,6 +41,9 @@ pub struct State {
     /// The nightly offered to those who want them, as last seen. 0.2.20 and
     /// 0.2.21 read it under this name too.
     pub candidate: Option<String>,
+    /// The last nightly not to be offered any more, nor any before it but
+    /// [`State::candidate`]. Older versions don't know it.
+    pub withheld: Option<String>,
     /// The turn and the number of the newest signed status seen, so that an
     /// old one cannot be passed off as new.
     pub status_turn: u64,
@@ -172,6 +175,14 @@ impl State {
             || self.withdrawn.iter().any(|it| it.version == version)
     }
 
+    /// Whether `version` is newer than what everybody is offered, as far as the
+    /// last look knows.
+    pub fn is_nightly(&self, version: &str) -> bool {
+        let latest = self.checked.as_ref();
+        let latest = latest.and_then(|checked| checked.version.as_deref());
+        latest.is_some_and(|latest| later(version, latest))
+    }
+
     /// Somebody asks for a version, even if it did not work here before.
     /// Returns false, and changes nothing, for a press that was counted
     /// already: whatever came of it stands.
@@ -219,6 +230,7 @@ impl State {
             failed: take_each(&mut fields, "failed"),
             withdrawn: take_each(&mut fields, "withdrawn"),
             candidate: take(&mut fields, "candidate"),
+            withheld: take(&mut fields, "withheld"),
             status_turn: take(&mut fields, "status_turn").unwrap_or_default(),
             status_number: take(&mut fields, "status_number").unwrap_or_default(),
             checked: take(&mut fields, "checked"),
@@ -243,6 +255,7 @@ impl State {
         put("failed", json(&self.failed[old..]));
         put("withdrawn", json(&self.withdrawn));
         put("candidate", json(&self.candidate));
+        put("withheld", json(&self.withheld));
         put("status_turn", json(&self.status_turn));
         put("status_number", json(&self.status_number));
         put("checked", json(&self.checked));
@@ -443,6 +456,21 @@ mod tests {
         assert!(still_wants("0.2.23"));
     }
 
+    /// From what 0.2.21 wrote down too.
+    #[test]
+    fn a_version_newer_than_the_one_for_everybody_is_a_nightly() {
+        let read = |text: &str| State::read(text.as_bytes());
+        let state = read(
+            r#"{"candidate":"0.2.23","checked":{"at":5,"version":"0.2.22","error":"offline"}}"#,
+        );
+        assert!(state.is_nightly("0.2.23"));
+        assert!(!state.is_nightly("0.2.22") && !state.is_nightly("0.2.21"));
+        // Nobody knows yet what everybody is offered.
+        for text in [r#"{"candidate":"0.2.23"}"#, r#"{"checked":{"at":5}}"#, "{"] {
+            assert!(!read(text).is_nightly("0.2.23"), "{text}");
+        }
+    }
+
     #[test]
     fn the_parts_another_version_wrote_are_kept() {
         let (fixture, _) = Fixture::new(&["0.2.20"]);
@@ -522,6 +550,7 @@ mod tests {
                 go_back: true,
             }],
             candidate: Some("0.2.23".into()),
+            withheld: Some("0.2.22".into()),
             status_turn: 2,
             status_number: 7,
             checked: Some(Checked {
@@ -536,6 +565,39 @@ mod tests {
             .update_state(&fixture.lock(), |state| *state = all.clone())
             .unwrap();
         assert_eq!(fixture.install.state(), all);
+    }
+
+    /// 0.2.22 and older keep `withheld` without knowing it, and go on reading
+    /// `candidate`.
+    #[test]
+    fn a_withheld_nightly_lies_beside_what_older_versions_read() {
+        let (fixture, _) = Fixture::new(&["0.2.20"]);
+        let path = fixture.install.prefix().join(STATE);
+        fs::write(
+            &path,
+            "{\n  \"candidate\": \"0.2.22\",\n  \"status_number\": 3\n}\n",
+        )
+        .unwrap();
+        let state = fixture.install.state();
+        assert_eq!(state.candidate.as_deref(), Some("0.2.22"));
+        assert_eq!(state.withheld, None);
+        let withhold = |withheld: Option<&str>| {
+            let withheld = withheld.map(Into::into);
+            let change = |state: &mut State| state.withheld = withheld;
+            let lock = fixture.lock();
+            fixture.install.update_state(&lock, change).unwrap();
+            // The order of the keys depends on the features of the build.
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap()
+        };
+        assert_eq!(
+            withhold(Some("0.2.21")),
+            serde_json::json!({"candidate": "0.2.22", "status_number": 3, "withheld": "0.2.21"})
+        );
+        assert_eq!(fixture.install.state().withheld.as_deref(), Some("0.2.21"));
+        assert_eq!(
+            withhold(None),
+            serde_json::json!({"candidate": "0.2.22", "status_number": 3})
+        );
     }
 
     #[test]

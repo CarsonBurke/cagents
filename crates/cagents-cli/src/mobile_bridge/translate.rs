@@ -1186,7 +1186,7 @@ fn notice(notice: &notifications::Notice) -> api::Notice {
             Kind::NotResumed => api::NoticeKind::NotResumed,
             Kind::MergedWorktree => api::NoticeKind::MergedWorktree,
         },
-        title: event.evidence.kind.label().into(),
+        title: event.evidence.label().into(),
         session: match &event.target {
             notifications::Target::Session(id) => Some(id.to_string()),
             notifications::Target::PullRequest(_)

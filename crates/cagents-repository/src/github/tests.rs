@@ -1117,6 +1117,69 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
     );
 }
 
+/// Two workflow files can give their workflows, and the checks in them, the
+/// same names.
+#[test]
+fn workflows_that_share_a_name_are_told_apart_by_their_numbers() {
+    let run = |workflow: Option<u64>, state: &str, minute: u8| {
+        let mut run = serde_json::json!({
+            "__typename": "CheckRun", "name": "test", "status": "COMPLETED",
+            "conclusion": state, "startedAt": format!("2026-12-01T10:{minute:02}:00Z"),
+            "workflowName": "CI", "event": "push",
+        });
+        if let Some(workflow) = workflow {
+            run["workflowId"] = workflow.into();
+        }
+        serde_json::from_value::<PullRequestCheckRollup>(run).unwrap()
+    };
+    let listed = |checks: Vec<PullRequestCheckRollup>| {
+        let mut listed = fixture_pull_request(7);
+        listed.status_check_rollup = Some(checks);
+        // As a window keeps it and another reads it.
+        serde_json::from_slice::<PullRequest>(&serde_json::to_vec(&listed).unwrap())
+            .unwrap()
+            .check_summaries()
+    };
+    let states = |checks: Vec<PullRequestCheck>| {
+        checks
+            .into_iter()
+            .map(|check| check.state.0)
+            .collect::<Vec<_>>()
+    };
+    let cancelled = run(Some(7), "CANCELLED", 1);
+    assert_eq!(
+        states(listed(vec![cancelled.clone(), run(Some(8), "SUCCESS", 5)])),
+        ["CANCELLED", "SUCCESS"]
+    );
+    assert_eq!(
+        states(listed(vec![cancelled, run(Some(7), "SUCCESS", 5)])),
+        ["SUCCESS"]
+    );
+    // One saved by an earlier version, or listed by gh, has no number.
+    assert_eq!(
+        states(listed(vec![
+            run(None, "CANCELLED", 1),
+            run(None, "SUCCESS", 5)
+        ])),
+        ["SUCCESS"]
+    );
+
+    // Nor does a pass in one hide a failure in the other.
+    let newest = |checks| {
+        states(PullRequestCheck::newest_runs(listed(checks), |check| {
+            check.started_at.clone()
+        }))
+    };
+    assert_eq!(
+        newest(vec![run(Some(7), "FAILURE", 1), run(Some(8), "SUCCESS", 5)]),
+        ["FAILURE", "SUCCESS"]
+    );
+    assert_eq!(
+        newest(vec![run(Some(7), "FAILURE", 1), run(Some(7), "SUCCESS", 5)]),
+        ["SUCCESS"]
+    );
+}
+
 #[test]
 fn rollup_preserves_running_completed_failures_and_legacy_statuses() {
     let output = br#"[{"number":7,"title":"Title","state":"OPEN","headRefName":"feature","baseRefName":"main","updatedAt":"now","url":"https://github.com/owner/repo/pull/7","statusCheckRollup":[

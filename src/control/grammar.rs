@@ -439,7 +439,7 @@ pub enum TopCommand {
     },
     /// Show what agents used, by project or by model.
     #[command(
-        after_help = "Counts every chat, agent in a terminal and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
+        after_help = "Counts every chat, agent in a terminal and helper this computer has records of, open or not, also those run outside cagents. A share weighs each response by what its tokens cost at API prices, so agents and models can be compared. Costs a provider reported are apart from those estimated from API prices, which a subscription isn't charged. A turn of an open Claude chat is counted once it ends. What has no figures is listed below the table. For what is left of each account's limits, use `cagents account list`."
     )]
     Usage(UsageArgs),
     /// Inspect and update the provider CLIs the background service uses.

@@ -330,6 +330,14 @@ impl ConfirmedPolicy {
             .map(|policy| (&policy.approval, &policy.sandbox))
     }
 
+    /// Who answers an approval, as Codex last reported, where it names one.
+    pub(super) fn reviewer(&self) -> Option<&Value> {
+        self.policy
+            .as_ref()
+            .map(|policy| &policy.reviewer)
+            .filter(|reviewer| !reviewer.is_null())
+    }
+
     /// Whether the policy Codex last reported is the one chosen last.
     fn as_chosen(&self) -> bool {
         let Some((approval, sandbox)) = &self.chosen else {

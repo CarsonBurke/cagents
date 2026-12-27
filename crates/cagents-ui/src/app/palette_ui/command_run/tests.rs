@@ -634,6 +634,19 @@ fn no_eligible_account_offers_the_first_to_free_up() {
     assert!(!label.contains("claude/system"), "{label}");
 }
 
+/// A provider can turn an account down with no limit to wait for.
+#[test]
+fn a_denial_with_no_reset_is_not_worded_as_a_usage_limit() {
+    let (summary, detail, options) = refusal(&RunError::NoEligibleAccount { earliest: None }, &[]);
+    assert_eq!(summary, "None of its accounts can take work right now.");
+    assert_eq!(detail, None);
+    assert!(
+        !options
+            .iter()
+            .any(|(_, action)| matches!(action, Action::RunAnyway(_)))
+    );
+}
+
 #[test]
 fn a_stale_reread_does_not_start_a_later_run() {
     let tidy = summary("Tidy up", Accepts::Nothing, None);

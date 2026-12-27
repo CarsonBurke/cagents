@@ -1586,8 +1586,6 @@ impl Application for Cagents {
                 "Could not enable opt-in chat stage measurements");
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
-        // Before any system theme is applied, so none shows the stock warning.
-        cosmic::theme::adjust_system_themes(crate::theme::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
         let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {

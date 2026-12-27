@@ -1153,6 +1153,86 @@ fn a_rest_that_cannot_be_read_is_asked_for_again() {
     assert_eq!(pages, expected[1..]);
 }
 
+/// A conversation opened from its end learns of more lost messages once the
+/// rest is read. Each that no gap marks is counted by then, in one notice.
+#[test]
+fn lost_messages_without_a_gap_are_counted_once_the_rest_is_read() {
+    let nowhere = r#"{"parentU"#;
+    let after = |parent: &str| {
+        format!(
+            r#"{{"parentUuid":"{parent}","isSidechain":false,"message":{{"role":"assistant","content":"Lo"#
+        )
+    };
+    let (here, long_ago) = (after("row-610"), after("row-20"));
+    let one = "One saved message could not be read";
+    let two = "2 saved messages could not be read";
+    // What is lost early and late, what is said on opening, whether a gap
+    // shows then, and what is said at the end.
+    for (early, late, opened, gap, read) in [
+        (Some(nowhere), Some(here.as_str()), None, true, Some(one)),
+        (None, Some(here.as_str()), None, true, None),
+        (Some(nowhere), Some(nowhere), Some(one), false, Some(two)),
+        (None, Some(nowhere), Some(one), false, Some(one)),
+        // Only the rest tells where this one was, among rows already shown.
+        (None, Some(long_ago.as_str()), None, false, Some(one)),
+    ] {
+        let case = format!("{early:?} {late:?}");
+        let fixture = long_conversation();
+        let text = String::from_utf8(fixture.bytes.clone()).unwrap();
+        let mut lines = text.lines().collect::<Vec<_>>();
+        // The later first, so that the earlier moves nothing.
+        lines.splice(611..611, late);
+        lines.splice(101..101, early);
+        std::fs::write(&fixture.path, lines.join("\n") + "\n").unwrap();
+
+        let mut page = opened_from_its_end(&fixture);
+        let mut resident = crate::chat::runtime::history_test::HistoryHarness::default();
+        let said = |items: &[Item]| {
+            let words = |id: &str| {
+                items
+                    .iter()
+                    .filter(|item| item.id.starts_with(id))
+                    .map(|item| match &item.content {
+                        ItemContent::Delivery { summary, body, .. } => format!("{summary}: {body}"),
+                        _ => panic!("{case}: {item:?}"),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (
+                words("history-notice:Some saved messages"),
+                words("history-gap:").len(),
+            )
+        };
+        let check = |items: &[Item], expected: Option<&str>| {
+            let (notices, gaps) = said(items);
+            assert_eq!(notices.len(), usize::from(expected.is_some()), "{case}");
+            if let (Some(notice), Some(expected)) = (notices.first(), expected) {
+                assert!(notice.contains(expected), "{case}: {notice}");
+            }
+            assert_eq!(gaps, usize::from(gap), "{case}");
+        };
+        resident.apply_step(page.initialize().unwrap());
+        check(&resident.items(), opened);
+        loop {
+            let step = earlier(page.as_mut()).unwrap();
+            let more = step.events.iter().any(|event| {
+                matches!(
+                    event,
+                    Event::History {
+                        has_earlier: true,
+                        ..
+                    }
+                )
+            });
+            resident.apply_step(step);
+            if !more {
+                break;
+            }
+        }
+        check(&resident.items(), read);
+    }
+}
+
 /// A reader asked for no more than the end, as one that only looks for the
 /// last answer, still refuses what comes before it.
 #[test]

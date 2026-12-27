@@ -2702,8 +2702,10 @@ impl Actor {
     /// window, stays no one's.
     pub(super) fn attribute_stops(&mut self, events: &mut [Event]) {
         let adapter = &mut self.adapter;
-        self.stops
-            .attribute_events(events, |marker, cause| adapter.remember_stop(marker, cause));
+        let reach = adapter.stop_reach();
+        self.stops.attribute_events(events, reach, |marker, cause| {
+            adapter.remember_stop(marker, cause)
+        });
     }
 
     pub(super) fn settle_execution(
@@ -2835,7 +2837,11 @@ impl Actor {
                 let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 super::super::notification::FrameContext::capture(&state)
             };
-            frame_context.project(&step.events, &self.receipt_retries.pending)
+            frame_context.project_outcomes(
+                self.adapter.provider(),
+                &step.events,
+                &self.receipt_retries.pending,
+            )
         } else {
             Default::default()
         };
@@ -3296,7 +3302,7 @@ impl Actor {
     pub(super) fn apply_with_attention(
         &mut self,
         event: Event,
-        content: Option<crate::notifications::Content>,
+        outcome: Option<super::super::notification::FrameOutcome>,
         preview_observed: bool,
         starting_busy: bool,
         flushed_idle: Option<String>,
@@ -3384,13 +3390,23 @@ impl Actor {
                         self.dirty = true;
                     }
                 }
-                if let Some(evidence) = evidence {
+                if let Some(mut evidence) = evidence {
+                    let content = outcome.map(|outcome| {
+                        if outcome.out_of_usage {
+                            evidence.mark_out_of_usage();
+                        }
+                        outcome.content
+                    });
                     (self.notify)(Update::AttentionContext { evidence, content });
                 }
                 return;
             }
             if let Some(evidence) = self.attention.apply(&event) {
-                (self.notify)(Update::AttentionContext { evidence, content });
+                // Only a finished turn has an outcome to tell about.
+                (self.notify)(Update::AttentionContext {
+                    evidence,
+                    content: None,
+                });
             }
         }
         if reset {

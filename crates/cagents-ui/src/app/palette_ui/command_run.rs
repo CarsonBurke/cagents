@@ -529,11 +529,13 @@ fn refusal(
                 )
             });
             options.push(back());
-            (
-                "None of its accounts has usage to spare right now.".into(),
-                detail,
-                options,
-            )
+            // Without a reset, a provider may have turned its account down
+            // for another reason than its usage, so none is given.
+            let summary = match earliest {
+                Some(_) => "None of its accounts has usage to spare right now.",
+                None => "None of its accounts can take work right now.",
+            };
+            (summary.into(), detail, options)
         }
         RunError::LoginNeeded { provider, .. } => (
             format!("Sign in to {} to run this command.", provider.label()),

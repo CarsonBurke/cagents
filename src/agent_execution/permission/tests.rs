@@ -78,6 +78,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
 fn every_rankable_mode_reaches_its_tier() {
     use Tier::*;
     for (provider, mode, tier) in [
+        (Provider::Claude, "dontAsk/read-only", ReadOnly),
         (Provider::Claude, "plan", ReadOnly),
         (Provider::Claude, "dontAsk", Ask),
         (Provider::Claude, "default", Ask),
@@ -265,6 +266,7 @@ fn a_child_of_the_same_provider_compares_exactly() {
     assert!(child(&claude("bypassPermissions"), "bypassPermissions").is_ok());
     // Each mode allows every stricter one and none looser.
     let order = [
+        "dontAsk/read-only",
         "plan",
         "dontAsk",
         "default",
@@ -1048,6 +1050,101 @@ fn an_antigravity_terminal_s_sandbox_follows_its_switch_and_settings() {
         .as_deref(),
         Some("inside Antigravity's sandbox")
     );
+}
+
+/// cagents' read-only Claude mode is within every session's own, also one that
+/// itself only reads. Whoever may start it could already start a Claude agent
+/// that plans, which may do more.
+#[test]
+fn any_agent_may_start_a_claude_agent_that_only_reads() {
+    let mut leads = vec![Ceiling::unknown()];
+    for provider in Provider::ALL {
+        leads.push(Ceiling::confirmed(provider, None));
+        leads.extend(
+            provider
+                .permission_modes()
+                .iter()
+                .map(|mode| Ceiling::confirmed(provider, Some(mode))),
+        );
+    }
+    for mode in ["never/read-only", "untrusted/read-only"] {
+        let lead = Ceiling::confirmed(Provider::Codex, Some(mode));
+        assert_eq!(lead.tier(), Tier::ReadOnly, "{mode}");
+        leads.push(lead);
+    }
+    for lead in &leads {
+        for asked in [READ_ONLY, "plan"] {
+            assert_eq!(
+                lead.child(Provider::Claude, Some(asked)).as_deref(),
+                Ok(asked),
+                "{lead:?}"
+            );
+        }
+    }
+    // It gives nothing looser itself, and nobody is started in it unasked.
+    let reads = Ceiling::confirmed(Provider::Claude, Some(READ_ONLY));
+    assert_eq!(Ceiling::from_stated(&reads.stated()).as_ref(), Ok(&reads));
+    for (provider, mode) in [
+        (Provider::Claude, "plan"),
+        (Provider::Claude, "dontAsk"),
+        (Provider::Codex, "untrusted/workspace-write"),
+    ] {
+        assert!(reads.child(provider, Some(mode)).is_err(), "{mode}");
+    }
+    let plan = Ceiling::confirmed(Provider::Claude, Some("plan"));
+    assert_eq!(plan.child(Provider::Claude, None).as_deref(), Ok("plan"));
+    let codex = Ceiling::confirmed(Provider::Codex, Some("never/read-only"));
+    assert_eq!(codex.child(Provider::Claude, None).as_deref(), Ok("plan"));
+    // Its process runs in `dontAsk`, which stands for no more than that.
+    assert_eq!(asks(Provider::Claude, READ_ONLY), Some(false));
+    assert!(!allows_no_more(Provider::Claude, READ_ONLY, "dontAsk"));
+}
+
+/// Claude Code has no mode named so: it refuses the option, and starts in
+/// `default` where its environment or settings name it. So neither makes a
+/// terminal one that only reads.
+#[cfg(feature = "host")]
+#[test]
+fn a_launch_that_only_names_the_read_only_mode_does_not_only_read() {
+    let home = tempfile::tempdir().unwrap();
+    let settings = home.path().join(".claude");
+    std::fs::create_dir(&settings).unwrap();
+    std::fs::write(
+        settings.join("settings.json"),
+        r#"{"permissions":{"defaultMode":"dontAsk/read-only"}}"#,
+    )
+    .unwrap();
+    let recipe = |arguments: &[&str], mode: Option<&str>| {
+        let mut recipe = crate::model::LaunchRecipe {
+            program: "claude".into(),
+            arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+            working_directory: home.path().into(),
+            environment: [("HOME".into(), home.path().display().to_string())].into(),
+            unset_environment: ["CLAUDE_CONFIG_DIR".into()].into(),
+        };
+        match mode {
+            Some(mode) => {
+                recipe
+                    .environment
+                    .insert("CLAUDE_CODE_PERMISSION_MODE".into(), mode.into());
+            }
+            None => {
+                recipe
+                    .unset_environment
+                    .insert("CLAUDE_CODE_PERMISSION_MODE".into());
+            }
+        }
+        recipe
+    };
+    let plan = Ceiling::confirmed(Provider::Claude, Some("plan"));
+    for launch in [
+        recipe(&["--permission-mode", READ_ONLY], None),
+        recipe(&[], Some(READ_ONLY)),
+        recipe(&[], None),
+    ] {
+        assert_eq!(Ceiling::launched(&launch).tier(), Tier::Ask, "{launch:?}");
+        assert!(plan.terminal_child(&launch).is_err(), "{launch:?}");
+    }
 }
 
 /// What a terminal runs is a child of the agent that starts it: a provider
@@ -2184,6 +2281,68 @@ fn an_unconfirmed_conversation_keeps_a_strict_launch() {
         Ceiling::conversation(Provider::Codex, None, &unsandboxed).sandbox(),
         None
     );
+}
+
+/// Newer versions of Codex have no `on-failure`, so a conversation launched
+/// with it confirms `on-request`, with the person as who answers. Its child
+/// gets `on-failure` too, under which nobody else ever answers.
+#[cfg(feature = "host")]
+#[test]
+fn a_child_of_a_conversation_launched_with_on_failure_gets_that_too() {
+    let recipe = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "codex".into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let child = |confirmed, arguments: &[&str]| {
+        Ceiling::conversation(Provider::Codex, Some(confirmed), &recipe(arguments))
+            .child(Provider::Codex, None)
+            .unwrap()
+    };
+    let launched = ["--ask-for-approval", "on-failure", "-s", "workspace-write"];
+    // In the sandbox it has now, whatever it was launched with.
+    for (confirmed, given) in [
+        ("workspaceWrite", "on-failure/workspace-write"),
+        ("readOnly", "on-failure/read-only"),
+        (
+            "on-request/danger-full-access",
+            "on-failure/danger-full-access",
+        ),
+        // Another policy was chosen since.
+        ("untrusted/read-only", "untrusted/read-only"),
+        ("never/workspace-write", "never/workspace-write"),
+    ] {
+        assert_eq!(child(confirmed, &launched), given, "{confirmed}");
+    }
+    assert_eq!(
+        child("readOnly", &["-a", "on-failure"]),
+        "on-failure/read-only"
+    );
+    // The last one named counts.
+    for launched in [
+        &["-a", "on-failure", "-a", "on-request"][..],
+        &["-a", "on-request", "-s", "read-only"],
+        &[],
+    ] {
+        assert_eq!(
+            child("workspaceWrite", launched),
+            "on-request/workspace-write"
+        );
+    }
+    // It admits what `on-request` does.
+    let ceiling =
+        Ceiling::conversation(Provider::Codex, Some("workspaceWrite"), &recipe(&launched));
+    for (mode, admitted) in [
+        ("on-request/workspace-write", true),
+        ("untrusted/read-only", true),
+        ("never/workspace-write", false),
+        ("on-request/danger-full-access", false),
+    ] {
+        let given = ceiling.child(Provider::Codex, Some(mode));
+        assert_eq!(given.is_ok(), admitted, "{mode}");
+    }
 }
 
 /// A native Muse conversation that withholds writes or the shell starts

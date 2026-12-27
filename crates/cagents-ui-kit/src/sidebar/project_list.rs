@@ -12,7 +12,7 @@ use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
-    model.has_project_rows()
+    model.has_rows()
 }
 
 pub fn search_focus_id() -> Id {
@@ -164,8 +164,12 @@ pub(super) struct SidebarProjectsProps {
     device: Option<String>,
     beside_start_page: bool,
     steward_queue: bool,
+    /// What became of opening a first project. `Ready` once there is one: a
+    /// project shows its own state.
+    first_project: SidebarDataState,
     nav: FastEq<NavigationListState>,
     unavailable_projects: FastEq<Vec<UnavailableProject>>,
+    other_folders: FastEq<Vec<SidebarCard>>,
     project_ranks: FastEq<HashMap<PathBuf, usize>>,
     external_editors: FastEq<Vec<SidebarEditor>>,
     /// See [`names_alike_at_the_start`]. Kept rather than the pane's width,
@@ -190,8 +194,14 @@ impl SidebarProjectsProps {
             device: model.device.clone(),
             beside_start_page: model.beside_start_page,
             steward_queue: model.steward_queue,
+            first_project: if model.has_project_rows() {
+                SidebarDataState::Ready
+            } else {
+                model.first_project_state().clone()
+            },
             nav: FastEq(state.nav.clone()),
             unavailable_projects: FastEq(model.unavailable_projects.clone()),
+            other_folders: FastEq(model.other_folders.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
             names_alike: BTreeSet::new(),
@@ -384,7 +394,12 @@ pub(super) fn view_inner<'a>(
         // Rows hold still while the pointer rests on the list (including the
         // pinned Attention decision bar above it); see `ListHold`.
         let project_area: Element<'a, SidebarAction> = widget::container(
-            if model.has_project_rows() && !matches!(model.data_state, SidebarDataState::Error(_)) {
+            // Panes outside every project are listed whatever became of opening a
+            // first one.
+            if !model.other_folders.is_empty()
+                || model.has_project_rows()
+                    && !matches!(model.data_state, SidebarDataState::Error(_))
+            {
                 crate::retained_subtree::view_pure(
                     SidebarProjectsProps::capture(model, state, compact, modal_open)
                         .with_width(width),
@@ -699,7 +714,7 @@ pub(super) fn header<'a>(
     shortcuts: &crate::settings::KeyboardShortcuts,
 ) -> Element<'a, SidebarAction> {
     let mut actions: Vec<Element<'a, SidebarAction>> = Vec::with_capacity(5);
-    if !model.projects.is_empty() {
+    if model.has_filtered_rows() {
         let attention = state.nav.filter == SidebarFilter::Attention;
         // What the strip would show, had the pointer over the list not kept
         // it from moving the rows.
@@ -736,11 +751,11 @@ pub(super) fn header<'a>(
             )),
             held_back,
         ));
-        if !state.nav.checkouts_withheld {
+        if !state.nav.checkouts_withheld && !model.projects.is_empty() {
             actions.push(checkouts_toggle(state, modal_open, shortcuts));
         }
     }
-    if model.has_project_rows() {
+    if model.has_rows() {
         let selected = search_toggle_lit(state);
         let search_button: Element<'a, SidebarAction> = crate::ui_controls::icon_button(
             Icon::Search,
@@ -1189,9 +1204,12 @@ pub(super) fn body<'a>(
     compact: bool,
     modal_open: bool,
 ) -> Element<'a, SidebarAction> {
-    match &model.data_state {
-        SidebarDataState::Loading => loading(),
-        SidebarDataState::Error(message) => error(message, compact, modal_open),
+    let middle = |state: Element<'static, SidebarAction>| -> Element<'a, SidebarAction> {
+        widget::container(state).center(Length::Fill).into()
+    };
+    match model.first_project_state() {
+        SidebarDataState::Loading => middle(loading()),
+        SidebarDataState::Error(message) => middle(error(message, compact, modal_open)),
         SidebarDataState::Ready => build_project_list(&SidebarProjectsProps::capture(
             model, state, compact, modal_open,
         )),
@@ -1232,7 +1250,9 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     .is_some()
         })
         .collect::<Vec<_>>();
-    let in_progress = in_progress_rows(&props.projects.projects, nav, compact);
+    let other_folders = other_folder_rows(&props.other_folders, nav, compact);
+    let in_progress =
+        in_progress_rows(&props.projects.projects, &props.other_folders, nav, compact);
     let in_progress = (!in_progress.is_empty()).then(|| {
         in_progress_section(
             &in_progress,
@@ -1243,8 +1263,24 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         )
     });
     let sticky_viewport = row_interaction::StickyViewport::default();
-    if projects.is_empty() && unavailable.is_empty() {
-        let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
+    // Search results are revealed while their input is available, including
+    // the compact popover. Otherwise preserve explicit project collapses.
+    let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
+    // A search or a filter with no match has its own way back, which how the
+    // first project stands must not take the place of.
+    let whole_list = !searching && nav.filter == SidebarFilter::All;
+    let without_projects = || match &props.first_project {
+        SidebarDataState::Loading if whole_list => loading(),
+        SidebarDataState::Error(message) if whole_list => error(message, compact, modal_open),
+        _ => empty(
+            nav,
+            compact,
+            modal_open,
+            props.beside_start_page,
+            props.bots_needing_attention,
+        ),
+    };
+    if projects.is_empty() && unavailable.is_empty() && other_folders.is_empty() {
         return project_scroll(
             match in_progress {
                 Some(in_progress) => {
@@ -1258,35 +1294,16 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                         in_progress
                     } else {
                         // Nothing needs the user, though agents are still at work.
-                        widget::column::with_children(vec![
-                            empty(
-                                nav,
-                                compact,
-                                modal_open,
-                                props.beside_start_page,
-                                props.bots_needing_attention,
-                            ),
-                            in_progress,
-                        ])
-                        .into()
+                        widget::column::with_children(vec![without_projects(), in_progress]).into()
                     }
                 }
-                None => empty(
-                    nav,
-                    compact,
-                    modal_open,
-                    props.beside_start_page,
-                    props.bots_needing_attention,
-                ),
+                None => without_projects(),
             },
             nav.filter,
             sticky_viewport,
         );
     }
 
-    // Search results are revealed while their input is available, including
-    // the compact popover. Otherwise preserve explicit project collapses.
-    let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
     let selection = nav.drawn_selection();
     let rows = projects.len() + unavailable.len();
     let mut column =
@@ -1346,19 +1363,39 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         }
     }
 
-    let mut column = RowInteraction::projects(
-        column.into(),
-        ids,
-        !modal_open && !compact,
-        sticky_viewport.clone(),
-    );
+    let mut column = if ids.is_empty() {
+        // A pane outside every project leaves a first folder still to open. A
+        // filter or a search leaves no such gap: it found these panes.
+        whole_list.then(without_projects)
+    } else {
+        Some(RowInteraction::projects(
+            column.into(),
+            ids,
+            !modal_open && !compact,
+            sticky_viewport.clone(),
+        ))
+    };
+    if !other_folders.is_empty() {
+        let section = other_folders_section(
+            &other_folders,
+            nav,
+            props.drawn_followed_card,
+            compact,
+            modal_open,
+        );
+        column = Some(
+            widget::column::with_children(column.into_iter().chain([section]).collect::<Vec<_>>())
+                .spacing(if compact { space::XS } else { space::S })
+                .into(),
+        );
+    }
+    let mut column = column.expect("a list with no project has other folders");
     // Under the pointer, the control neither comes nor goes: it would move
     // the Working rows below it.
-    if nav
-        .list_hold
-        .get()
-        .map_or(lists_kept_attention_rows(&projects), |hold| hold.hide_read)
-    {
+    if nav.list_hold.get().map_or(
+        lists_kept_attention_rows(&projects, &other_folders, nav),
+        |hold| hold.hide_read,
+    ) {
         column =
             widget::column::with_children(vec![column, hide_read_attention(compact, modal_open)])
                 .spacing(space::XS)
@@ -1381,17 +1418,24 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
 
 /// Whether the Attention list holds a row only because it was dealt with
 /// there and has not needed attention since.
-pub(super) fn lists_kept_attention_rows(projects: &[FilteredProject<'_>]) -> bool {
-    projects.iter().any(|project| {
-        project
-            .channels
-            .iter()
-            .any(|channel| project.nav.channel_listing(channel) != Listing::Live)
-            || project
-                .cards
+pub(super) fn lists_kept_attention_rows(
+    projects: &[FilteredProject<'_>],
+    other_folders: &[&SidebarCard],
+    nav: &NavigationListState,
+) -> bool {
+    other_folders
+        .iter()
+        .any(|card| nav.card_listing(card) != Listing::Live)
+        || projects.iter().any(|project| {
+            project
+                .channels
                 .iter()
-                .any(|card| project.nav.card_listing(card) != Listing::Live)
-    })
+                .any(|channel| project.nav.channel_listing(channel) != Listing::Live)
+                || project
+                    .cards
+                    .iter()
+                    .any(|card| project.nav.card_listing(card) != Listing::Live)
+        })
 }
 
 /// The Attention list keeps rows the user dealt with where they were, so
@@ -1461,18 +1505,16 @@ pub(super) fn loading() -> Element<'static, SidebarAction> {
     .align_x(Alignment::Center)
     .spacing(space::S);
     widget::container(content)
-        .center(Length::Fill)
+        .center_x(Length::Fill)
         .padding(space::M)
-        .width(Length::Fill)
-        .height(Length::Fill)
         .into()
 }
 
-pub(super) fn error<'a>(
-    message: &'a str,
+pub(super) fn error(
+    message: &str,
     compact: bool,
     modal_open: bool,
-) -> Element<'a, SidebarAction> {
+) -> Element<'static, SidebarAction> {
     let reason = crate::ui_controls::sentence(message);
     // Shown only while there is no project, when `Refresh` asks for a folder.
     if compact {
@@ -1489,8 +1531,7 @@ pub(super) fn error<'a>(
             .spacing(space::S)
             .align_x(Alignment::Center),
         )
-        .center(Length::Fill)
-        .height(Length::Fill)
+        .center_x(Length::Fill)
         .into();
     }
     widget::container(
@@ -1508,10 +1549,8 @@ pub(super) fn error<'a>(
         .align_x(Alignment::Center)
         .spacing(space::S),
     )
-    .center(Length::Fill)
+    .center_x(Length::Fill)
     .padding(space::L)
-    .width(Length::Fill)
-    .height(Length::Fill)
     .into()
 }
 
@@ -2271,6 +2310,8 @@ fn unreachable_project<'a>(
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
     let waiting = matches!(stand_in, StandIn::Waiting(_));
+    let show_close_panes = !waiting && nav.project_has_open_panes(project);
+    let detail = (!waiting).then(|| project.read_failure_detail()).flatten();
     stand_in_row(
         StandInRow {
             name: &project.name,
@@ -2283,7 +2324,16 @@ fn unreachable_project<'a>(
             stand_in,
             reloading: project.reloading,
             retry: project_heading_action(project, nav.listed_under(project)),
+            show_close_panes,
+            close_panes: show_close_panes.then_some(SidebarAction::CloseProjectPanes {
+                project_id: project.id,
+            }),
+            close_panes_id: Some(chrome.close_panes_id.clone()),
             remove: (!waiting).then(|| remove_project(project)),
+            detail,
+            details_open: nav.project_error_details_open(project.id),
+            toggle_details: detail.map(|_| SidebarAction::ToggleProjectErrorDetails(project.id)),
+            details_id: Some(chrome.error_details_id.clone()),
             open_id: Some(chrome.open_id.clone()),
             retry_id: Some(chrome.retry_id.clone()),
             selection: Some(SelectionRow::Project(project.id)),
@@ -2318,6 +2368,7 @@ fn unavailable_project(
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
 ) -> Element<'static, SidebarAction> {
+    let detail = project.detail.as_deref().filter(|text| !text.is_empty());
     stand_in_row(
         StandInRow {
             name: &project.name,
@@ -2327,9 +2378,17 @@ fn unavailable_project(
             reloading: project.reloading,
             retry: (!project.reloading)
                 .then(|| SidebarAction::RetryUnavailableProject(project.repository.clone())),
+            show_close_panes: false,
+            close_panes: None,
+            close_panes_id: None,
             remove: Some(SidebarAction::RemoveUnavailableProject(
                 project.repository.clone(),
             )),
+            detail,
+            details_open: nav.unavailable_error_details_open(&project.repository),
+            toggle_details: detail
+                .map(|_| SidebarAction::ToggleUnavailableErrorDetails(project.repository.clone())),
+            details_id: None,
             open_id: None,
             retry_id: None,
             selection: None,
@@ -2354,7 +2413,14 @@ struct StandInRow<'a> {
     reloading: bool,
     /// What reading the project again presses, while that is possible.
     retry: Option<SidebarAction>,
+    show_close_panes: bool,
+    close_panes: Option<SidebarAction>,
+    close_panes_id: Option<Id>,
     remove: Option<SidebarAction>,
+    detail: Option<&'a str>,
+    details_open: bool,
+    toggle_details: Option<SidebarAction>,
+    details_id: Option<Id>,
     open_id: Option<Id>,
     retry_id: Option<Id>,
     selection: Option<SelectionRow>,
@@ -2377,7 +2443,11 @@ fn stand_in_row(
     let grid = RowGrid::project(compact);
     let waiting = matches!(row.stand_in, StandIn::Waiting(_));
     let retry = row.retry.and_then(|action| gated(action, modal_open));
+    let close_panes = row.close_panes.and_then(|action| gated(action, modal_open));
     let remove = row.remove.and_then(|action| gated(action, modal_open));
+    let toggle_details = row
+        .toggle_details
+        .and_then(|action| gated(action, modal_open));
     let (description, caption) = match row.stand_in {
         StandIn::Unreadable(reason) => (
             unreadable_description(row.name, reason, row.reloading),
@@ -2417,7 +2487,7 @@ fn stand_in_row(
         control = control.id(id);
     }
     let control = grid.mount(crate::interaction::tooltip(control, description.clone()));
-    let control = stand_in_menu(control, retry.clone(), remove.clone());
+    let control = stand_in_menu(control, retry.clone(), close_panes.clone(), remove.clone());
     let header = match row.selection {
         Some(selection) => RowInteraction::selectable(control, selection, nav, !modal_open),
         None => control,
@@ -2441,13 +2511,23 @@ fn stand_in_row(
             description,
             row.reloading,
             retry,
+            row.show_close_panes,
+            close_panes,
+            row.close_panes_id,
             remove,
             row.retry_id,
         )
     });
+    let error_detail = row.detail.map(|text| ErrorDetail {
+        project_name: row.name,
+        text,
+        open: row.details_open,
+        toggle: toggle_details,
+        id: row.details_id,
+    });
     let mut details = widget::column::with_capacity(row.operations.len() + 1)
         .spacing(space::XS)
-        .push(reason_block(caption, actions));
+        .push(reason_block(caption, actions, error_detail));
     for operation in row.operations {
         details = details.push(operation);
     }
@@ -2481,37 +2561,81 @@ fn unreadable_description(name: &str, reason: &str, reloading: bool) -> String {
     )
 }
 
+struct ErrorDetail<'a> {
+    project_name: &'a str,
+    text: &'a str,
+    open: bool,
+    toggle: Option<SidebarAction>,
+    id: Option<Id>,
+}
+
 /// Why a project's row lists nothing, or nothing new, and the ways out of it,
 /// starting where the project's name does.
 fn reason_block(
     caption: String,
     actions: Option<Element<'static, SidebarAction>>,
+    detail: Option<ErrorDetail<'_>>,
 ) -> Element<'static, SidebarAction> {
-    widget::container(
-        widget::column::with_capacity(2)
-            .spacing(space::XS)
-            .width(Length::Fill)
-            .push(
-                design::caption(caption)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+    let mut column = widget::column::with_capacity(4)
+        .spacing(space::XS)
+        .width(Length::Fill)
+        .push(design::caption(caption).wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph))
+        .push_maybe(actions);
+    if let Some(detail) = detail {
+        let mut disclosure =
+            crate::ui_controls::button::disclosure("Details", "Hide details", detail.open)
+                .compact()
+                .name(if detail.open {
+                    format!("Hide technical details for {}", detail.project_name)
+                } else {
+                    format!("Show technical details for {}", detail.project_name)
+                })
+                .on_press_maybe(detail.toggle);
+        if let Some(id) = detail.id {
+            disclosure = disclosure.id(id);
+        }
+        column = column.push(disclosure).push(slot(detail.open.then(|| {
+            widget::container(
+                widget::selectable_text(detail.text.to_owned())
+                    .size(design::TEXT_CAPTION)
+                    .font(cosmic::iced::Font::MONOSPACE)
+                    .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
             )
-            .push_maybe(actions),
-    )
-    .padding(Padding {
-        left: ROW_GUTTER + design::list::TEXT_INDENT,
-        ..Padding::ZERO
-    })
-    .into()
+            .padding(space::XS)
+            .width(Length::Fill)
+            .class(theme::Container::custom(|theme| {
+                cosmic::iced::widget::container::Style {
+                    background: Some(cosmic::iced::Background::Color(design::raised(theme))),
+                    border: cosmic::iced::Border {
+                        radius: design::RADIUS_S.into(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .into()
+        })));
+    }
+    widget::container(column)
+        .padding(Padding {
+            left: ROW_GUTTER + design::list::TEXT_INDENT,
+            ..Padding::ZERO
+        })
+        .into()
 }
 
-/// An unreadable project's Try again and Remove…. A dialog disables both
-/// rather than hiding either, so the row keeps its shape while the dialog
-/// covers it.
+/// An unreadable project's Try again, optional Close panes, and Remove…. A
+/// dialog disables them rather than hiding them, so the row keeps its shape
+/// while the dialog covers it.
 fn recovery_actions(
     name: &str,
     description: String,
     reloading: bool,
     retry: Option<SidebarAction>,
+    show_close_panes: bool,
+    close_panes: Option<SidebarAction>,
+    close_panes_id: Option<Id>,
     remove: Option<SidebarAction>,
     retry_id: Option<Id>,
 ) -> Element<'static, SidebarAction> {
@@ -2525,15 +2649,28 @@ fn recovery_actions(
     if let Some(id) = retry_id {
         try_again = try_again.id(id);
     }
-    widget::row::with_capacity(2)
+    let mut actions: Vec<Element<'static, SidebarAction>> = Vec::with_capacity(3);
+    actions.push(try_again.into());
+    if show_close_panes {
+        let mut close = crate::ui_controls::button::quiet("Close panes")
+            .name(format!("Close open panes in project {name}"))
+            .on_press_maybe(close_panes);
+        if let Some(id) = close_panes_id {
+            close = close.id(id);
+        }
+        actions.push(close.into());
+    }
+    actions.push(
+        crate::ui_controls::button::quiet("Remove…")
+            .name(format!("Remove project {name}"))
+            .on_press_maybe(remove)
+            .into(),
+    );
+    widget::row::with_children(actions)
         .spacing(space::XS)
         .align_y(Alignment::Center)
-        .push(try_again)
-        .push(
-            crate::ui_controls::button::quiet("Remove…")
-                .name(format!("Remove project {name}"))
-                .on_press_maybe(remove),
-        )
+        .wrap()
+        .vertical_spacing(space::XS)
         .into()
 }
 
@@ -2555,23 +2692,31 @@ fn remove_project(project: &SidebarProject) -> SidebarAction {
     }
 }
 
-/// The header's context menu: Try again, while it can run, and Remove.
+/// The header's context menu: Try again, optional Close panes, and Remove.
 fn stand_in_menu(
     content: Element<'static, SidebarAction>,
     retry: Option<SidebarAction>,
+    close_panes: Option<SidebarAction>,
     remove: Option<SidebarAction>,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
-    if retry.is_none() && remove.is_none() {
+    if retry.is_none() && close_panes.is_none() && remove.is_none() {
         return content;
     }
     crate::interaction::context_menu_lazy(content, move || {
-        let mut entries = Vec::with_capacity(2);
+        let mut entries = Vec::with_capacity(3);
         if let Some(retry) = &retry {
             entries.push(Item::Button(
                 "Try again".to_owned(),
                 Some(Icon::Refresh.handle()),
                 RunAction(retry),
+            ));
+        }
+        if let Some(close_panes) = &close_panes {
+            entries.push(Item::Button(
+                "Close panes".to_owned(),
+                Some(Icon::Close.handle()),
+                RunAction(close_panes),
             ));
         }
         if let Some(remove) = &remove {
@@ -3016,17 +3161,40 @@ pub(super) fn project_view<'a>(
     if let Some(reason) = failure {
         // Folded or not, because folding puts away the project's rows, and
         // this is the state of the project itself.
+        let show_close_panes = nav.project_has_open_panes(entity);
+        let close_panes = show_close_panes
+            .then_some(SidebarAction::CloseProjectPanes {
+                project_id: entity.id,
+            })
+            .and_then(|action| gated(action, modal_open));
         let recovery = recovery_actions(
             &entity.name,
             unreadable_description(&entity.name, reason, entity.reloading),
             entity.reloading,
             retry_project(entity).and_then(|action| gated(action, modal_open)),
+            show_close_panes,
+            close_panes,
+            Some(chrome.close_panes_id.clone()),
             gated(remove_project(entity), modal_open),
             Some(chrome.retry_id.clone()),
         );
+        let detail = entity.read_failure_detail().map(|text| ErrorDetail {
+            project_name: &entity.name,
+            text,
+            open: nav.project_error_details_open(entity.id),
+            toggle: gated(
+                SidebarAction::ToggleProjectErrorDetails(entity.id),
+                modal_open,
+            ),
+            id: Some(chrome.error_details_id.clone()),
+        });
         column = column.push(
-            widget::container(reason_block(unreadable_caption(reason), Some(recovery)))
-                .padding(Padding::ZERO.bottom(space::XS)),
+            widget::container(reason_block(
+                unreadable_caption(reason),
+                Some(recovery),
+                detail,
+            ))
+            .padding(Padding::ZERO.bottom(space::XS)),
         );
     }
     let requests = request_rows(nav.project_requests(project_id), false, modal_open);
@@ -3090,7 +3258,7 @@ pub(super) fn project_view<'a>(
             members.push((
                 SelectionRow::Card(card.id),
                 card_view(
-                    entity,
+                    Some(entity),
                     card,
                     nav,
                     project.drawn_followed_card,
@@ -3126,9 +3294,16 @@ fn project_menu(
 ) -> Element<'static, SidebarAction> {
     let (entity, nav) = (project.project, project.nav);
     if entity.read_failure().is_some() {
+        let close_panes = nav
+            .project_has_open_panes(entity)
+            .then_some(SidebarAction::CloseProjectPanes {
+                project_id: entity.id,
+            })
+            .and_then(|action| gated(action, modal_open));
         return stand_in_menu(
             header,
             retry_project(entity).and_then(|action| gated(action, modal_open)),
+            close_panes,
             gated(remove_project(entity), modal_open),
         );
     }
@@ -3394,7 +3569,7 @@ fn compact_project<'a>(
         members.push((
             SelectionRow::Card(card.id),
             card_view(
-                entity,
+                Some(entity),
                 card,
                 nav,
                 project.drawn_followed_card,
@@ -3769,8 +3944,9 @@ pub(super) fn channel_status(
 /// The one mark at the end of a worktree or checkout row: the most pressing
 /// thing about it. What needs the user comes first, then what its agents do,
 /// then its branch's review and checks, then the rest. Only what an agent
-/// left running gives way to a review or a failed check. The row's tooltip and
-/// accessible name say all of it.
+/// left running gives way to a review or a failed check, and what may not be
+/// finished to a failed check alone. The row's tooltip and accessible name say
+/// all of it.
 pub(super) fn worktree_status(
     worktree: &SidebarWorktree,
     row_state: &WorktreeRowState,
@@ -3782,17 +3958,31 @@ pub(super) fn worktree_status(
     let indicators = worktree_indicators(worktree);
     let pull_request = indicators.pull_request;
     let checks = pull_request.and_then(SidebarPullRequest::active_checks);
-    // Something left running asks nothing of anyone and can go on for days,
-    // so it gives way to what the branch is held up by.
-    let held_up = checks == Some(CheckStatus::Failing)
-        || pull_request.is_some_and(SidebarPullRequest::review_requested);
-    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention)
-        .or_else(|| unfinished_status(row_state.unfinished.as_ref(), attention))
-        .or_else(|| {
-            attention_status(attention, StatusTooltip::Row)
-                .filter(|_| !(held_up && attention.state() == Some(AttentionState::Background)))
-        })
-    {
+    let failing = checks == Some(CheckStatus::Failing);
+    let unfinished = row_state.unfinished.as_ref();
+    let shown = if Unfinished::shows(unfinished, attention) {
+        Some(AttentionState::Unconfirmed)
+    } else {
+        attention.state()
+    };
+    let gives_way = match shown {
+        // Something left running asks nothing of anyone and can go on for
+        // days, so it gives way to what the branch is held up by.
+        Some(AttentionState::Background) => {
+            failing || pull_request.is_some_and(SidebarPullRequest::review_requested)
+        }
+        // A failed check is something to act on; that work may not be
+        // finished is only something to look into.
+        Some(AttentionState::Unconfirmed) => failing,
+        _ => false,
+    };
+    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention).or_else(|| {
+        if gives_way {
+            return None;
+        }
+        unfinished_status(unfinished, attention)
+            .or_else(|| attention_status(attention, StatusTooltip::Row))
+    }) {
         return Some(status);
     }
     let mark = |icon, label: &str, tone| status_icon(icon, label.to_owned(), tone);
@@ -4419,11 +4609,12 @@ fn pane_glyph(card: &SidebarCard, ink: RowInk, compact: bool) -> Element<'static
     child_glyph(card.icon(), GlyphTone::Ink(ink), compact)
 }
 
-/// One pane the Attention list names on its own row: its kind, its title and
-/// the checkout it runs in, and its news in the indicator slot. Opening it
-/// goes to that checkout, focuses the pane and reads it.
+/// One pane the list names on its own row: its kind, its title and the
+/// checkout it runs in, or its folder outside every listed `project`, and its
+/// news in the indicator slot. Opening it goes there, focuses the pane and
+/// reads it.
 pub(super) fn card_view(
-    project: &SidebarProject,
+    project: Option<&SidebarProject>,
     card: &SidebarCard,
     nav: &NavigationListState,
     drawn_followed_card: Option<CardId>,
@@ -4433,7 +4624,7 @@ pub(super) fn card_view(
     let grid = RowGrid::child(compact);
     let listing = nav.card_listing(card);
     let ink = RowInk::Full.listed(listing);
-    let checkout = card.checkout(project);
+    let within = card.place(project);
     let glyph = pane_glyph(card, ink, compact);
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
@@ -4449,7 +4640,7 @@ pub(super) fn card_view(
             glyph,
             Some(titled_label(
                 &card.title,
-                checkout,
+                within,
                 &nav.query,
                 ink,
                 TitleWeight::Row,
@@ -4460,7 +4651,7 @@ pub(super) fn card_view(
                 .map(|status| status.element),
         )
     };
-    let place = checkout.map_or_else(String::new, |checkout| format!(" in {checkout}"));
+    let place = within.map_or_else(String::new, |within| format!(" in {within}"));
     let told = Unfinished::news(unfinished, card.attention);
     let news = if told.is_empty() {
         String::new()
@@ -4477,10 +4668,13 @@ pub(super) fn card_view(
         card.title,
         listing.accessible_suffix()
     );
-    let mut tip = checkout.map_or_else(
-        || card.title.clone(),
-        |checkout| format!("{} · {checkout}", card.title),
-    );
+    let mut tip = card
+        .folder_path()
+        .or(within.map(Cow::Borrowed))
+        .map_or_else(
+            || card.title.clone(),
+            |within| format!("{} · {within}", card.title),
+        );
     if let Some(provider) = card
         .provider
         .map(crate::agent::Provider::label)
@@ -4567,7 +4761,7 @@ pub fn in_progress_holds_focus(
             operation::Outcome::Some(self.inside)
         }
     }
-    let rows = in_progress_rows(&model.projects, &state.nav, compact)
+    let rows = in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
         .into_iter()
         .map(|row| selection_row_focus_id(row.row()))
         .collect();
@@ -4619,6 +4813,43 @@ pub(super) fn focused_row_probe(
             .map(|row| (selection_row_focus_id(row), row))
             .collect(),
         focused: None,
+    }
+}
+
+/// The heading over the panes that run outside every listed project.
+pub(super) const OTHER_FOLDERS: &str = "Other folders";
+
+/// The panes outside every listed project, after the projects. Its heading
+/// only names them: there is no project behind it to open or fold. The rail
+/// has no room for words, so there its rows share a tray as a project's do.
+fn other_folders_section(
+    cards: &[&SidebarCard],
+    nav: &NavigationListState,
+    drawn_followed_card: Option<CardId>,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let mut column = widget::column::with_capacity(1 + cards.len()).width(Length::Fill);
+    if !compact {
+        column = column.push(
+            widget::container(design::section_heading(OTHER_FOLDERS))
+                .padding([space::XS, ROW_GUTTER]),
+        );
+    }
+    for card in cards {
+        column = column.push(card_view(
+            None,
+            card,
+            nav,
+            drawn_followed_card,
+            modal_open,
+            compact,
+        ));
+    }
+    if compact {
+        rail::group(column.into(), true)
+    } else {
+        column.into()
     }
 }
 
@@ -4763,7 +4994,8 @@ fn in_progress_row(
                     channel.attention,
                     channel.selected,
                     channel.open_id.clone(),
-                    row_open(navigation::Current::Channel(row.project, channel)),
+                    row.project
+                        .map(|project| row_open(navigation::Current::Channel(project, channel))),
                 )
             }
             InProgressItem::Card(card) => {
@@ -4786,7 +5018,7 @@ fn in_progress_row(
                     card.attention,
                     drawn_followed_card == Some(card.id),
                     card.open_id.clone(),
-                    row_open(navigation::Current::Card(row.project, card)),
+                    Some(row_open(navigation::Current::Card(row.project, card))),
                 )
             }
         };
@@ -4810,7 +5042,7 @@ fn in_progress_row(
         .control(content, selected)
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
-        .on_press_maybe(gated(action, modal_open));
+        .on_press_maybe(action.and_then(|action| gated(action, modal_open)));
     let mut tip = tip_header;
     if let Some(members) = members_tip {
         tip.push('\n');
@@ -5216,6 +5448,34 @@ pub(super) fn worktree_accessible_name(
     Cow::Owned(name)
 }
 
+/// What a worktree's row says on hover. One being deleted still tells the news
+/// of its sessions, which the deletion's mark takes the place of.
+pub(super) fn worktree_tooltip(
+    worktree: &SidebarWorktree,
+    primary: bool,
+    row_state: &WorktreeRowState,
+) -> crate::interaction::TipBody<'static> {
+    let news = worktree_news(row_state);
+    let mut tooltip = worktree.chrome.tooltip.to_string();
+    for line in primary
+        .then(|| MAIN_CHECKOUT.to_owned())
+        .into_iter()
+        .chain((!news.is_empty()).then_some(news))
+        .chain(
+            row_state
+                .unfinished
+                .as_ref()
+                .map(|left| left.described.to_string()),
+        )
+        .chain(row_state.background.as_deref().map(str::to_owned))
+        .chain(row_state.scheduled.as_deref().map(scheduled_line))
+    {
+        tooltip.push('\n');
+        tooltip.push_str(&line);
+    }
+    deletion_tooltip(&tooltip, worktree.deletion.as_ref())
+}
+
 /// What a worktree's own state contributes to an indicator, as inputs rather
 /// than widgets.
 ///
@@ -5346,30 +5606,9 @@ pub(super) fn worktree_view(
             inert,
         ));
     let action: Element<'static, SidebarAction> = action.into();
-    let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
-    if !deleting {
-        let news = worktree_news(&row_state);
-        for line in primary
-            .then(|| MAIN_CHECKOUT.to_owned())
-            .into_iter()
-            .chain((!news.is_empty()).then_some(news))
-            .chain(
-                row_state
-                    .unfinished
-                    .as_ref()
-                    .map(|left| left.described.to_string()),
-            )
-            .chain(row_state.background.as_deref().map(str::to_owned))
-            .chain(scheduled.map(scheduled_line))
-        {
-            let tooltip = tooltip.to_mut();
-            tooltip.push('\n');
-            tooltip.push_str(&line);
-        }
-    }
     let action = crate::interaction::tooltip_described(
         action,
-        deletion_tooltip(&tooltip, deletion),
+        worktree_tooltip(worktree, primary, &row_state),
         chrome.description.to_string(),
     );
     let controls = failed_deletion_controls(

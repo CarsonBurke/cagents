@@ -32,7 +32,7 @@ fn in_progress_rows<'a>(
     state: &SidebarState,
     compact: bool,
 ) -> Vec<InProgressRow<'a>> {
-    super::in_progress_rows(&model.projects, &state.nav, compact)
+    super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
 fn header_selection(
@@ -393,6 +393,90 @@ fn compact_attention_terminal(id: CardId) -> crate::model::CardState {
     }
 }
 
+/// A chat is told of on its channel's project, through any open pane of its
+/// conversation; on no row when channels of two projects hold it or two rows
+/// share its checkout; and not at all once its own pane closes.
+#[test]
+fn a_chat_is_placed_by_its_whole_conversation() {
+    use crate::model::{CardKind, Existence, ProjectChannel, Tombstone, WorkspaceState};
+
+    let closed = || Existence::Closed {
+        tombstone: Tombstone {
+            operation_id: None,
+            closed_at_unix_ms: 0,
+            reason: None,
+        },
+    };
+    let first = project();
+    let mut second = project();
+    second.id = project_id(99);
+    let terminal = compact_attention_terminal(CardId::new());
+    let CardKind::Terminal(session) = &terminal.kind else {
+        unreachable!("the card holds a terminal");
+    };
+    let mut chat = terminal.clone();
+    chat.id = CardId::new();
+    chat.kind = CardKind::Chat(crate::chat::Session {
+        id: session.id,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: session.launch.clone(),
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    });
+    // Each holds the conversation's terminal rather than its chat.
+    let channel = |project: ProjectId| ProjectChannel {
+        id: ChannelId::new(),
+        project_id: project,
+        title: "Tokens".into(),
+        title_source: Default::default(),
+        ordinal: 0,
+        shared: false,
+        cards: vec![terminal.id],
+        focused: None,
+        checkout: None,
+    };
+    let state = SidebarState::default();
+    let told = |durable: &WorkspaceState, projects: &[SidebarProject]| {
+        state
+            .chat_rows(&ChatPlaces::new(durable, projects), [(chat.id, ())])
+            .into_keys()
+            .collect::<Vec<_>>()
+    };
+    let mut durable = WorkspaceState {
+        cards: vec![terminal.clone(), chat.clone()].into(),
+        channels: vec![channel(first.id)],
+        ..Default::default()
+    };
+    let linked = &first.worktrees[1];
+    durable.card_scopes.insert(chat.id, linked.path.clone());
+    let alone = [first.clone()];
+    let both = [first.clone(), second.clone()];
+    assert_eq!(told(&durable, &alone), vec![ChatRow::Project(first.id)]);
+    durable.channels.push(channel(second.id));
+    assert!(told(&durable, &alone).is_empty(), "two projects hold it");
+
+    // A closed pane keeps its conversation in no channel.
+    durable.cards[0].existence = closed();
+    assert_eq!(
+        told(&durable, &alone),
+        vec![
+            ChatRow::Worktree(first.id, linked.id),
+            ChatRow::Worktrees(first.id),
+            ChatRow::Project(first.id),
+        ]
+    );
+    assert!(told(&durable, &both).is_empty(), "two rows share the path");
+
+    durable.cards[1].existence = closed();
+    assert!(told(&durable, &alone).is_empty(), "its pane closed");
+}
+
 #[test]
 fn compact_attention_projection_counts_open_logical_conversations_once_and_reuses_unchanged_metadata()
  {
@@ -715,13 +799,14 @@ fn attention_cache_refolds_when_kept_pane_rows_go() {
         "the read pane keeps its row"
     );
     // Leaving the filter forgets the kept row. Nothing else places a pane
-    // with no scope and nothing to show, so its row goes, though neither
-    // attention nor the workspace changed.
+    // with no scope and nothing to show in the project, so its row leaves it,
+    // though neither attention nor the workspace changed.
     let rebuilt = state.attention_projection_rebuilds;
     state.apply(&SidebarAction::SetFilter(SidebarFilter::All));
     refresh_attention(&mut state, &mut model, &durable);
     assert_eq!(state.attention_projection_rebuilds, rebuilt + 1);
-    assert_eq!(state.pane_cards().count(), 0);
+    assert!(model.projects[0].panes.is_empty());
+    assert_eq!(model.other_folders[0].id, card.id);
 }
 
 #[test]
@@ -1749,6 +1834,7 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     let mut entry = project();
     let proj_id = entry.id;
     let worktree_id = entry.worktrees[0].id;
+    let checkout = entry.worktrees[0].path.clone();
     let ch_a = ChannelId::from_uuid(Uuid::from_u128(901));
     let ch_b = ChannelId::from_uuid(Uuid::from_u128(902));
     entry.channels = vec![
@@ -1814,7 +1900,9 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     let terminal_id = CardId::new();
     let mut terminal = compact_attention_terminal(terminal_id);
     terminal.title = "Shell".into();
+    let card_scopes: std::collections::HashMap<_, _> = [(terminal_id, checkout)].into();
     let durable_in_a = Arc::new(WorkspaceState {
+        card_scopes: card_scopes.clone().into(),
         cards: vec![card.clone(), terminal.clone()].into(),
         channels: vec![
             ProjectChannel {
@@ -1852,6 +1940,7 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     // `nav`.
     terminal.title = "Renamed shell".into();
     let durable_unrelated = Arc::new(WorkspaceState {
+        card_scopes: card_scopes.clone().into(),
         cards: vec![card.clone(), terminal.clone()].into(),
         channels: durable_in_a.channels.clone(),
         ..Default::default()
@@ -1879,6 +1968,7 @@ fn sidebar_projects_props_invalidates_approval_requests_and_channel_shares() {
     // total attention and worktree attention maps are unchanged, only
     // `projected_attention.channels` changes.
     let durable_in_b = Arc::new(WorkspaceState {
+        card_scopes: card_scopes.into(),
         cards: vec![card, terminal].into(),
         channels: vec![
             ProjectChannel {
@@ -2589,6 +2679,12 @@ fn drawn_rows(model: &SidebarModel, state: &SidebarState, compact: bool) -> Vec<
                 )
                 .chain(project.panes.iter().map(|card| SelectionRow::Card(card.id)))
         })
+        .chain(
+            model
+                .other_folders
+                .iter()
+                .map(|card| SelectionRow::Card(card.id)),
+        )
         .map(|row| (selection_row_focus_id(row), row))
         .collect();
     published(&mut project_list(model, state, compact, false))
@@ -2978,7 +3074,7 @@ fn hidden_checkouts_keep_news_no_drawn_row_carries_on_the_rail_chip() {
 }
 
 #[test]
-fn a_quiet_alias_cannot_give_unowned_news_a_row() {
+fn a_quiet_alias_cannot_file_unowned_news_under_its_project() {
     let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
     let linked = model.projects[0].worktrees[1].path.clone();
     let canonical = compact_attention_terminal(CardId::new());
@@ -2986,7 +3082,7 @@ fn a_quiet_alias_cannot_give_unowned_news_a_row() {
     alias.id = CardId::new();
     let durable = Arc::new(crate::model::WorkspaceState {
         card_scopes: [(alias.id, linked)].into_iter().collect(),
-        cards: vec![canonical.clone(), alias].into(),
+        cards: vec![canonical.clone(), alias.clone()].into(),
         ..Default::default()
     });
     let mut state = SidebarState::default();
@@ -2994,6 +3090,236 @@ fn a_quiet_alias_cannot_give_unowned_news_a_row() {
     state.observe_card_update(canonical.id);
     refresh_attention(&mut state, &mut model, &durable);
     assert!(model.projects[0].panes.is_empty());
+    // The news still has one row, which either pane leads to.
+    let [row] = model.other_folders.as_slice() else {
+        panic!("one row for the conversation");
+    };
+    assert_eq!((row.id, row.attention.unread), (canonical.id, 1));
+    assert_eq!(state.attention_card_row(alias.id), Some(canonical.id));
+}
+
+/// An agent whose folder no listed project holds still waits for the person,
+/// so its pane has a row like any other, after the projects.
+#[test]
+fn panes_outside_every_project_are_listed_after_the_projects() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let [waiting, working, quiet] =
+        [101, 102, 103].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let durable = pane_workspace(&[
+        (waiting, Path::new("/srv/one/notes")),
+        (working, Path::new("/srv/two/notes")),
+        (quiet, Path::new("/repo/cagents/.worktrees/deleted")),
+    ]);
+    let mut state = expanded_worktree_state();
+    for (card, activity) in [
+        (waiting, ActivityState::Waiting),
+        (working, ActivityState::Working),
+    ] {
+        state.set_card_activity(card, Activity::new(Provider::Codex, activity));
+    }
+    refresh_attention(&mut state, &mut model, &durable);
+
+    assert!(model.projects[0].panes.is_empty());
+    assert_eq!(
+        model
+            .other_folders
+            .iter()
+            .map(|card| (card.id, card.place(None)))
+            .collect::<Vec<_>>(),
+        [
+            (waiting, Some("one/notes")),
+            (working, Some("two/notes")),
+            (quiet, Some("deleted")),
+        ],
+        "folders of one name are told apart"
+    );
+    let rows = [waiting, working, quiet].map(SelectionRow::Card);
+    let listed = visible_selection_rows(&model, &state, false);
+    assert_eq!(listed.first(), Some(&SelectionRow::Project(project_id(1))));
+    assert!(listed.ends_with(&rows), "{listed:?}");
+    assert!(drawn_rows(&model, &state, false).ends_with(&rows));
+    for row in rows {
+        assert_eq!(
+            pane_row_place(&model, &state, false, row),
+            Some(PaneRowPlace::OtherFolders)
+        );
+        let current = navigation::Current::find(&model, row).expect("the row opens");
+        assert!(current.project().is_none());
+    }
+    state.follow_card(Some(working));
+    assert_eq!(state.drawn_followed_card(), Some(working));
+
+    state.apply(&SidebarAction::SearchChanged("srv/two".into()));
+    assert_eq!(visible_selection_rows(&model, &state, false), [rows[1]]);
+    state.apply(&SidebarAction::SearchChanged(String::new()));
+
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    assert_eq!(
+        visible_selection_rows(&model, &state, false),
+        [rows[0], rows[1]],
+        "the waiting pane, then the one under Working"
+    );
+    assert_eq!(
+        pane_row_place(&model, &state, false, rows[1]),
+        Some(PaneRowPlace::InProgress)
+    );
+    assert_eq!(
+        in_progress_rows(&model, &state, false)[0].place(),
+        "two/notes"
+    );
+}
+
+/// A pane whose checkout two projects list is in neither, and goes back under
+/// its project once only one does. The heading goes with the last such pane.
+#[test]
+fn a_pane_two_projects_claim_is_listed_apart_until_one_does() {
+    let entry = project();
+    let mut other = entry.clone();
+    other.id = project_id(99);
+    let card = CardId::from_uuid(Uuid::from_u128(104));
+    let durable = pane_workspace(&[(card, &entry.worktrees[1].path)]);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![entry, other]);
+    let mut state = expanded_worktree_state();
+    let headed = |model: &SidebarModel, state: &SidebarState| {
+        laid_out_texts(
+            project_list(model, state, false, false),
+            Size::new(320.0, 2_000.0),
+        )
+        .iter()
+        .any(|(text, _)| text == OTHER_FOLDERS)
+    };
+    let ids = |rows: &[SidebarCard]| rows.iter().map(|card| card.id).collect::<Vec<_>>();
+    refresh_attention(&mut state, &mut model, &durable);
+    assert!(
+        model
+            .projects
+            .iter()
+            .all(|project| project.panes.is_empty())
+    );
+    assert_eq!(ids(&model.other_folders), [card]);
+    assert!(headed(&model, &state));
+
+    model.projects.pop();
+    refresh_attention(&mut state, &mut model, &durable);
+    assert_eq!(ids(&model.projects[0].panes), [card]);
+    assert!(model.other_folders.is_empty());
+    assert!(!headed(&model, &state));
+}
+
+/// Panes outside every project say nothing of opening a first one: while it
+/// loads, a device has yet to answer, or it failed, the list says so above
+/// them.
+#[test]
+fn a_first_project_shows_its_progress_above_other_folders() {
+    let card = CardId::from_uuid(Uuid::from_u128(105));
+    let durable = pane_workspace(&[(card, Path::new("/srv/notes"))]);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let mut state = SidebarState::default();
+    refresh_attention(&mut state, &mut model, &durable);
+    for (data_state, awaiting_device, button) in [
+        (SidebarDataState::Ready, false, Some("Open folder")),
+        (SidebarDataState::Ready, true, None),
+        (SidebarDataState::Loading, false, None),
+        (
+            SidebarDataState::Error("No folder".into()),
+            false,
+            Some("Choose a folder"),
+        ),
+    ] {
+        model.data_state = data_state;
+        model.awaiting_device = awaiting_device;
+        let names = accessible_names(
+            &headless_renderer(),
+            view(&model, &state, SidebarMode::Expanded, 320.0, false),
+        );
+        assert!(
+            names.iter().any(|name| name.starts_with("Open pane Agent")),
+            "{names:?}"
+        );
+        for label in ["Open folder", "Choose a folder"] {
+            assert_eq!(
+                names.iter().any(|name| name == label),
+                button == Some(label),
+                "{:?}: {names:?}",
+                model.data_state
+            );
+        }
+        assert_eq!(
+            draws_work_spinner(&project_list(&model, &state, false, false)),
+            button.is_none(),
+            "{:?}",
+            model.data_state
+        );
+    }
+}
+
+/// A search or a filter that finds nothing keeps its own way back, however
+/// opening a first project went.
+#[test]
+fn a_first_projects_state_leaves_a_search_and_a_filter_their_way_back() {
+    let card = CardId::from_uuid(Uuid::from_u128(107));
+    let durable = pane_workspace(&[(card, Path::new("/srv/notes"))]);
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, Vec::new());
+    let mut searched = SidebarState::default();
+    refresh_attention(&mut searched, &mut model, &durable);
+    let mut filtered = searched.clone();
+    searched.apply(&SidebarAction::SearchChanged("nothing".into()));
+    filtered.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    for data_state in [
+        SidebarDataState::Loading,
+        SidebarDataState::Error("No folder".into()),
+    ] {
+        model.data_state = data_state;
+        for (state, way_back) in [(&searched, "Clear search"), (&filtered, "Show all")] {
+            let names = accessible_names(
+                &headless_renderer(),
+                project_list(&model, state, false, false),
+            );
+            assert!(
+                names.iter().any(|name| name.starts_with(way_back)),
+                "{way_back}, {:?}: {names:?}",
+                model.data_state
+            );
+            assert!(!names.iter().any(|name| name == "Choose a folder"));
+            assert!(!draws_work_spinner(&project_list(
+                &model, state, false, false
+            )));
+        }
+    }
+}
+
+/// A sign-in or an install runs in the home folder, which is no work of the
+/// person's there. It has a row only while it waits for them.
+#[test]
+fn a_sign_in_or_an_install_outside_every_project_has_a_row_only_while_it_waits() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let shell = crate::model::LaunchRecipe::shell("/srv/home".into()).unwrap();
+    let mut sign_in = shell.clone();
+    sign_in.program = "claude".into();
+    sign_in.arguments = vec!["auth".into(), "login".into()];
+    let install = crate::account::install::recipe(Provider::Codex, shell);
+    for launch in [sign_in, install] {
+        let mut card = compact_attention_terminal(CardId::new());
+        let id = card.id;
+        let crate::model::CardKind::Terminal(session) = &mut card.kind else {
+            unreachable!("the fixture is a terminal");
+        };
+        session.launch = launch;
+        let durable = Arc::new(crate::model::WorkspaceState {
+            cards: vec![card].into(),
+            ..Default::default()
+        });
+        let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+        let mut state = SidebarState::default();
+        refresh_attention(&mut state, &mut model, &durable);
+        assert!(model.other_folders.is_empty());
+
+        state.set_card_activity(id, Activity::new(Provider::Claude, ActivityState::Waiting));
+        refresh_attention(&mut state, &mut model, &durable);
+        assert_eq!(model.other_folders.len(), 1);
+        assert_eq!(model.other_folders[0].id, id);
+    }
 }
 
 #[test]
@@ -6366,6 +6692,80 @@ fn a_held_up_branch_outranks_what_an_agent_left_running() {
     assert!(!of_branch(&worktree, unread));
     let plain = self::worktree(3, "feature", false);
     assert!(!of_branch(&plain, background));
+}
+
+/// Failing checks are for the person to act on, so they take the place of the
+/// mark that says only that something may not be finished, whether a stopped
+/// chat left it or a run ended without saying how. A requested review does
+/// not, nor do failing checks take the place of any other news.
+#[test]
+fn failing_checks_outrank_what_may_not_be_finished() {
+    let with_checks = |checks, needs_review| {
+        let mut worktree = worktree(3, "feature", false);
+        let mut pr = project().pull_requests.remove(0);
+        pr.state = Some(WorktreePullRequestState::Open);
+        pr.checks = checks;
+        pr.needs_review = needs_review;
+        worktree.set_pull_request(pr);
+        worktree
+    };
+    // Only a branch's marks have a tooltip of their own.
+    let of_branch = |worktree: &SidebarWorktree, row_state: &WorktreeRowState| {
+        let status = worktree_status(worktree, row_state, true, true).expect("a mark");
+        crate::interaction::has_tooltip(&Tree::new(&status.element))
+    };
+    let failing = with_checks(CheckStatus::Failing, false);
+    let review = with_checks(CheckStatus::Passing, true);
+    let unknown = AttentionSummary::card(None, true, Some(UpdateConcern::Unconfirmed));
+    let quiet = AttentionSummary::default();
+    let unread = AttentionSummary { unread: 1, ..quiet };
+    let left = || left_words("console disconnected", None);
+    for (attention, unfinished) in [(unknown, None), (quiet, left()), (unread, left())] {
+        let state = WorktreeRowState {
+            attention,
+            unfinished,
+            ..WorktreeRowState::default()
+        };
+        assert!(of_branch(&failing, &state), "{state:?}");
+        assert!(!of_branch(&review, &state), "{state:?}");
+    }
+    let working = AttentionSummary {
+        working: 1,
+        ..quiet
+    };
+    let failed = quiet.failing(Some(crate::agent::standing::Failure::Failed));
+    for attention in [unread, working, failed] {
+        let state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        assert!(!of_branch(&failing, &state), "{attention:?}");
+    }
+}
+
+/// A row being deleted ends in the deletion's mark, so only its tooltip can
+/// say what goes on in the sessions that end with it.
+#[test]
+fn a_worktree_being_deleted_still_tells_its_sessions_news() {
+    let mut row = worktree(1, "feature", false);
+    let state = WorktreeRowState {
+        attention: AttentionSummary {
+            working: 2,
+            ..AttentionSummary::default()
+        },
+        unfinished: left_words("console disconnected", None),
+        background: Some("Waiting for a background command: cargo build".into()),
+        ..WorktreeRowState::default()
+    };
+    let news = "2 agents working\nConsole disconnected\n\
+                Waiting for a background command: cargo build";
+    let kept = worktree_tooltip(&row, false, &state).plain();
+    assert!(kept.ends_with(news), "{kept}");
+    row.deletion = Some(RowDeletion::Deleting);
+    assert_eq!(
+        worktree_tooltip(&row, false, &state).plain(),
+        format!("{kept}\nDeleting…")
+    );
 }
 
 #[test]
@@ -12216,6 +12616,15 @@ fn no_two_controls_in_one_frame_share_an_identity() {
         )],
     );
     let populated = vec![crowded, other];
+    // With no project, a pane outside them all shares the list with the empty
+    // or failed state.
+    let outside = SidebarCard::new(
+        CardId::from_uuid(Uuid::from_u128(106)),
+        "Agent".into(),
+        true,
+        None,
+        AttentionSummary::default(),
+    );
     let selections = [
         None,
         Some(SidebarSelection::Project(project_id(1))),
@@ -12238,19 +12647,25 @@ fn no_two_controls_in_one_frame_share_an_identity() {
             SidebarDataState::Loading,
             SidebarDataState::Error("git exited with status 128".to_owned()),
         ] {
-            for projects in [Vec::new(), populated.clone()] {
+            for (projects, other_folders) in [
+                (Vec::new(), Vec::new()),
+                (populated.clone(), Vec::new()),
+                (Vec::new(), vec![outside.clone()]),
+            ] {
                 let model = SidebarModel {
                     mode,
                     data_state: data_state.clone(),
                     bots: SharedRevisioned::default(),
                     projects: projects.into(),
                     unavailable_projects: SharedRevisioned::default(),
+                    other_folders: other_folders.into(),
                     project_ranks: SharedRevisioned::default(),
                     source_control: None,
                     external_editors: SharedRevisioned::default(),
                     file_management: false,
                     device: None,
                     beside_start_page: false,
+                    awaiting_device: false,
                     steward_queue: false,
                 };
                 for selection in &selections {
@@ -12272,10 +12687,12 @@ fn no_two_controls_in_one_frame_share_an_identity() {
                             assert!(
                                 seen.insert(id.clone()),
                                 "{id} is rendered twice at {mode:?} \
-                                     with {} project(s), {data_state:?}, \
+                                     with {} project(s) and {} pane(s) \
+                                     outside them, {data_state:?}, \
                                      selection {selection:?}, controls \
                                      {controls_expanded}",
-                                model.projects.len()
+                                model.projects.len(),
+                                model.other_folders.len()
                             );
                         }
                     }
@@ -13336,7 +13753,7 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
         .find(|card| card.id == ended)
         .unwrap();
     assert!(draws_work_spinner(&card_view(
-        &model.projects[0],
+        Some(&model.projects[0]),
         kept,
         &state.nav,
         state.drawn_followed_card(),
@@ -17056,6 +17473,7 @@ fn an_unavailable_shared_project_recovers_as_an_unreadable_project_does() {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
         reason: "No folder found at /mnt/tools".into(),
+        detail: None,
         reloading: false,
     });
     assert_ne!(sidebar_props(&model, &state), empty);
@@ -17109,6 +17527,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
         reason: "No folder found at /mnt/tools".into(),
+        detail: None,
         reloading: false,
     });
     let texts = drawn_texts(
@@ -17157,6 +17576,7 @@ fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
         name: "Shared tools".into(),
         repository: "/mnt/tools".into(),
         reason: "No folder found at /mnt/tools".into(),
+        detail: None,
         reloading: false,
     });
     let state = SidebarState::default();
@@ -17202,6 +17622,7 @@ fn an_unavailable_project_stands_where_it_will_sort_once_it_loads() {
         name: "docs".into(),
         repository: "/work/docs".into(),
         reason: "No folder found at /work/docs".into(),
+        detail: None,
         reloading: false,
     });
     // Each project's row, top to bottom, by the label it draws: its name, or
@@ -17288,6 +17709,7 @@ fn a_new_order_that_moves_only_an_unavailable_project_redraws_the_list() {
         name: "docs".into(),
         repository: "/work/docs".into(),
         reason: "No folder found at /work/docs".into(),
+        detail: None,
         reloading: false,
     });
     let state = SidebarState::default();
@@ -22639,15 +23061,19 @@ fn sidebar_hover_preserves_hide_read_visibility_and_releases_when_search_closes(
         .nav
         .retained_attention
         .insert(SelectionRow::Card(id), Listing::Read);
-    assert!(lists_kept_attention_rows(&filtered_projects(
-        &model, &state, true
-    )));
+    assert!(lists_kept_attention_rows(
+        &filtered_projects(&model, &state, true),
+        &[],
+        &state.nav,
+    ));
 
     state.apply(&SidebarAction::ToggleControls);
     state.apply(&SidebarAction::SearchChanged("Working pane".into()));
-    assert!(!lists_kept_attention_rows(&filtered_projects(
-        &model, &state, true
-    )));
+    assert!(!lists_kept_attention_rows(
+        &filtered_projects(&model, &state, true),
+        &[],
+        &state.nav,
+    ));
     state.hover_list(&model, true, true);
     let hold = state.nav.list_hold.get().unwrap();
     assert!(!hold.hide_read);
@@ -22819,7 +23245,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
         Some("main")
     );
     assert_eq!(git.busy, None);
-    // Push stands apart, for a summary that offers it in words to replace.
+    // Push stands apart from the controls that arrange the rows.
     let upload = git
         .upload
         .expect("a branch ahead of its upstream is pushed");
@@ -22928,44 +23354,23 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     );
 }
 
-/// While a summary folds the changes away, the Git panel builds none of its
-/// rows, yet keeps every header control and a notice such as a failed push.
+/// A failed push is a notice of its own for the app to draw above the rows,
+/// which stay listed.
 #[test]
-fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
+fn an_inspector_panel_keeps_a_failed_push_apart_from_its_rows() {
     let renderer = headless_renderer();
     let mut model = panel_model();
+    let state = panel_state(&model);
+    assert!(git_inspector_panel(&model, &state, false).notices.is_none());
     model.source_control.as_mut().unwrap().error = Some(MutationProblem {
         headline: "Push was rejected".into(),
         cause: String::new(),
         output: None,
         behind: false,
     });
-    let state = panel_state(&model);
-    let names = |panel: InspectorPanel<'_>| {
-        let header = panel
-            .upload
-            .into_iter()
-            .chain(panel.copy_branch.map(PanelCommand::into_button))
-            .chain(panel.controls)
-            .chain(panel.commands.into_iter().map(PanelCommand::into_button))
-            .collect::<Vec<_>>();
-        (
-            accessible_names(&renderer, widget::row::with_children(header).into()),
-            panel
-                .notices
-                .map(|notices| accessible_names(&renderer, notices)),
-            accessible_names(&renderer, panel.body),
-        )
-    };
-    let (shown_header, shown_notices, shown_body) =
-        names(git_inspector_panel(&model, &state, false));
-    let (folded_header, folded_notices, folded_body) =
-        names(folded_git_inspector_panel(&model, &state, false));
-    assert!(!shown_body.is_empty(), "the shown panel lists its changes");
-    assert!(folded_body.is_empty(), "{folded_body:?}");
-    assert_eq!(folded_header, shown_header);
-    assert!(folded_notices.is_some());
-    assert_eq!(folded_notices, shown_notices);
+    let failed = git_inspector_panel(&model, &state, false);
+    assert!(failed.notices.is_some());
+    assert!(!accessible_names(&renderer, failed.body).is_empty());
 }
 
 /// More files than a page puts the page controls after the rows they turn,
@@ -23141,24 +23546,6 @@ fn the_inspector_git_views_are_named_tabs() {
     assert_eq!(
         switches(inspector_git_tabs(source, PanelScope::Standalone, false)),
         beside_files
-    );
-}
-
-/// Under a summary that counts them, the uncommitted files aren't counted
-/// again on their tab, whose name still says how many there are.
-#[test]
-fn a_summary_and_the_tab_beneath_it_count_the_changes_once() {
-    let model = panel_model();
-    let mut state = panel_state(&model);
-    state.worktree_view.changes_tab = ChangesTab::Changes;
-    let source = model.source_control.as_ref();
-    let panel =
-        summarized_git_inspector_panel_for(&model, &state, source, PanelScope::Standalone, false);
-    let changes = &panel.tabs[0];
-    assert!(changes.count.is_none());
-    assert_eq!(
-        changes.description,
-        "Uncommitted changes in this worktree: 4"
     );
 }
 
@@ -24232,6 +24619,116 @@ fn paths_told_apart_by_their_ends_compare_as_paths_do() {
             assert_eq!(is_path(other), other == path, "{other:?} and {path:?}");
         }
     }
+}
+
+/// Technical error details on an unreadable or unavailable project start
+/// collapsed behind a Details toggle and expand/collapse cleanly (#1114).
+#[test]
+fn unreadable_project_error_details_start_collapsed_and_toggle_open_and_closed() {
+    let mut unreadable = project();
+    let project_id = unreadable.id;
+    unreadable.unreachable = Some("/work/cagents isn't there.".into());
+    unreadable.unreachable_detail =
+        Some("/work/cagents: No such file or directory (os error 2)".into());
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![unreadable]);
+    model.unavailable_projects.push(UnavailableProject {
+        name: "Shared tools".into(),
+        repository: "/mnt/tools".into(),
+        reason: "/mnt/tools isn't there.".into(),
+        detail: Some("/mnt/tools: No such file or directory (os error 2)".into()),
+        reloading: false,
+    });
+    let mut state = SidebarState::default();
+
+    let texts_in = |state: &SidebarState| -> Vec<String> {
+        drawn_texts(project_list(&model, state, false, false), 320.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    };
+
+    let collapsed = texts_in(&state);
+    assert!(
+        collapsed.iter().any(|text| text == "Details"),
+        "{collapsed:?}"
+    );
+    assert!(
+        !collapsed.iter().any(|text| text.contains("os error 2")),
+        "raw errno must stay hidden until expanded: {collapsed:?}"
+    );
+
+    let before = sidebar_props(&model, &state);
+    state.apply(&SidebarAction::ToggleProjectErrorDetails(project_id));
+    assert_ne!(sidebar_props(&model, &state), before);
+    let expanded = texts_in(&state);
+    assert!(
+        expanded.iter().any(|text| text == "Hide details"),
+        "{expanded:?}"
+    );
+    assert!(
+        expanded
+            .iter()
+            .any(|text| text.contains("/work/cagents: No such file or directory (os error 2)")),
+        "{expanded:?}"
+    );
+    assert!(
+        !expanded
+            .iter()
+            .any(|text| text.contains("/mnt/tools: No such file")),
+        "unavailable row stays collapsed: {expanded:?}"
+    );
+
+    state.apply(&SidebarAction::ToggleUnavailableErrorDetails(
+        "/mnt/tools".into(),
+    ));
+    let both = texts_in(&state);
+    assert!(
+        both.iter()
+            .any(|text| text.contains("/mnt/tools: No such file or directory (os error 2)")),
+        "{both:?}"
+    );
+
+    state.clear_project_error_details(project_id);
+    state.apply(&SidebarAction::ToggleUnavailableErrorDetails(
+        "/mnt/tools".into(),
+    ));
+    let closed_again = texts_in(&state);
+    assert!(
+        !closed_again.iter().any(|text| text.contains("os error 2")),
+        "{closed_again:?}"
+    );
+}
+
+/// An unreadable project offers Close panes only while it holds open panes,
+/// and keeps the button drawn (disabled) while a modal is open (#1114).
+#[test]
+fn unreadable_project_offers_close_panes_only_when_it_has_open_panes() {
+    let mut unreadable = project();
+    let project_id = unreadable.id;
+    unreadable.unreachable = Some("/work/cagents isn't there.".into());
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![unreadable]);
+    let mut state = SidebarState::default();
+
+    let has_close_panes = |model: &SidebarModel, state: &SidebarState, modal_open: bool| {
+        drawn_texts(project_list(model, state, false, modal_open), 320.0)
+            .into_iter()
+            .any(|(text, _)| text == "Close panes")
+    };
+
+    assert!(!has_close_panes(&model, &state, false));
+
+    state.set_unreadable_with_panes([project_id].into_iter().collect());
+    assert!(has_close_panes(&model, &state, false));
+    assert!(
+        has_close_panes(&model, &state, true),
+        "Close panes stays drawn (disabled) under a modal"
+    );
+
+    // Nor does it need the checkouts, which a restart may never have listed.
+    model.projects[0].worktrees.clear();
+    assert!(has_close_panes(&model, &state, false));
+    state.set_unreadable_with_panes(BTreeSet::new());
+    assert!(!has_close_panes(&model, &state, false));
 }
 
 /// Hovering a change, branch, commit or compact folder row opens a tooltip

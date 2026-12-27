@@ -519,10 +519,34 @@ impl Cursor {
     }
 }
 
+/// Where on the board each chat and each worktree is, so that a row whose
+/// agent stopped looks at that agent's work alone.
+#[derive(Debug, Default)]
+struct Places {
+    chats: HashMap<TerminalId, Vec<usize>>,
+    worktrees: HashMap<PathBuf, usize>,
+}
+
+impl Places {
+    fn of(board: &Board) -> Self {
+        let mut places = Self::default();
+        for (at, item) in board.items.iter().enumerate() {
+            for session in &item.sessions {
+                places.chats.entry(session.id).or_default().push(at);
+            }
+            if let Some(tree) = &item.worktree {
+                places.worktrees.entry(tree.path.clone()).or_insert(at);
+            }
+        }
+        places
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     /// The branches and pull requests there are, as the Work board has them.
     board: Option<Arc<Board>>,
+    places: Places,
     /// What was filed for review, and what each of those says first.
     candidates: Vec<Candidate>,
     summaries: Vec<Option<String>>,
@@ -1089,44 +1113,59 @@ impl State {
     /// and this is the work it was last on. The agent can have gone on in
     /// another session since it filed this.
     fn halted_author(&self, candidate: &Candidate) -> Option<TerminalId> {
+        if self.halts.is_empty() {
+            return None;
+        }
         let author = candidate.author.as_ref()?;
-        let is_author = |chat: TerminalId| {
-            chat == author.session
-                || self
-                    .sessions
+        // The sessions it is known to have had.
+        let chats: Vec<TerminalId> = std::iter::once(author.session)
+            .chain(
+                self.sessions
                     .iter()
-                    .any(|session| session.id == chat && session.lineage == author.lineage.0)
-        };
+                    .filter(|session| session.lineage == author.lineage.0)
+                    .map(|session| session.id),
+            )
+            .collect();
         let (&chat, halt) = self
             .halts
             .iter()
-            .filter(|(chat, _)| is_author(**chat))
+            .filter(|(chat, _)| chats.contains(chat))
             // Of two that tell the same, the session it went on in.
             .max_by_key(|(chat, halt)| (halt.stopped_at(), **chat != author.session, **chat))?;
-        let goes_on = self.board.as_ref().is_some_and(|board| {
-            board
-                .items
-                .iter()
-                .flat_map(|item| &item.sessions)
-                .any(|session| is_author(session.id) && self.goes_on(session))
-        });
-        (!goes_on && self.last_worked_in(is_author, halt) == Some(&candidate.worktree))
+        let listed = self.work_of(&chats);
+        let goes_on = listed
+            .iter()
+            .flat_map(|item| &item.sessions)
+            .any(|session| chats.contains(&session.id) && self.goes_on(session));
+        (!goes_on && self.last_worked_in(&chats, &listed, halt) == Some(&candidate.worktree))
             .then_some(chat)
     }
 
-    /// The worktree the agent whose sessions `is_agent` knows last filed or
-    /// changed work in before `halt`. The board lists a chat where it started,
-    /// which alone doesn't say that it worked there.
-    fn last_worked_in(
-        &self,
-        is_agent: impl Fn(TerminalId) -> bool,
+    /// The work the board lists any of `chats` on, in its order.
+    fn work_of(&self, chats: &[TerminalId]) -> Vec<&crate::work::Item> {
+        let mut places: Vec<usize> = chats
+            .iter()
+            .filter_map(|chat| self.places.chats.get(chat))
+            .flatten()
+            .copied()
+            .collect();
+        places.sort_unstable();
+        places.dedup();
+        places
+            .into_iter()
+            .filter_map(|at| self.board.as_ref()?.items.get(at))
+            .collect()
+    }
+
+    /// The worktree the agent that had `chats`, which the board has on
+    /// `listed`, last filed or changed work in before `halt`. The board lists a
+    /// chat where it started, which alone doesn't say that it worked there.
+    fn last_worked_in<'a>(
+        &'a self,
+        chats: &[TerminalId],
+        listed: &[&'a crate::work::Item],
         halt: &Halt,
-    ) -> Option<&PathBuf> {
-        let items = self
-            .board
-            .as_ref()
-            .map(|board| board.items.as_slice())
-            .unwrap_or_default();
+    ) -> Option<&'a PathBuf> {
         let until = match halt {
             // The time of one cut off can be from before its last changes.
             Halt::Stopped(fact) if fact.kind != CUT_OFF => fact.at_ms,
@@ -1136,7 +1175,7 @@ impl State {
             let others = item
                 .sessions
                 .iter()
-                .any(|session| session.is_agent() && !is_agent(session.id));
+                .any(|session| session.is_agent() && !chats.contains(&session.id));
             if others {
                 // Theirs, for all that is known.
                 return None;
@@ -1167,28 +1206,23 @@ impl State {
                 candidate
                     .author
                     .as_ref()
-                    .is_some_and(|author| is_agent(author.session))
+                    .is_some_and(|author| chats.contains(&author.session))
             })
             .map(|candidate| {
-                let changed = items
-                    .iter()
-                    .find(|item| {
-                        item.worktree
-                            .as_ref()
-                            .is_some_and(|tree| tree.path == candidate.worktree)
-                    })
+                let changed = self
+                    .places
+                    .worktrees
+                    .get(&candidate.worktree)
+                    .and_then(|at| self.board.as_ref()?.items.get(*at))
                     .and_then(changed);
                 (changed.max(Some(candidate.created_ms)), &candidate.worktree)
             });
         // Agents file work of other worktrees from the main checkout, so
         // being there says nothing.
-        let listed = items
-            .iter()
-            .filter(|item| item.sessions.iter().any(|session| is_agent(session.id)))
-            .filter_map(|item| {
-                let tree = item.worktree.as_ref().filter(|tree| !tree.primary)?;
-                Some((changed(item), &tree.path))
-            });
+        let listed = listed.iter().filter_map(|item| {
+            let tree = item.worktree.as_ref().filter(|tree| !tree.primary)?;
+            Some((changed(item), &tree.path))
+        });
         listed
             .chain(filed)
             .max_by_key(|(at, _)| *at)
@@ -1249,6 +1283,7 @@ impl State {
         let same = (self.board.as_deref().zip(board.map(Arc::as_ref)))
             .is_some_and(|(was, now)| rows::same_work(was, now));
         self.board = board.cloned();
+        self.places = board.map(|board| Places::of(board)).unwrap_or_default();
         // Rows held in place are due to be sorted once nothing holds them.
         if !same || (self.held && !held) {
             self.reread(held);

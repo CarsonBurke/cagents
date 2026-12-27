@@ -4151,9 +4151,10 @@ uses that harness's commands: `drive hover X,Y` moves the pointer (there is no
 by way of the screen's origin, so a hover can cross panes on the way and
 focuses the pane it ends over. To park the pointer before a shot, use
 `drive hover 1,1`: it ends on the title bar, over no pane. Parking it over a
-pane focuses that pane and moves the tab highlight there, but new panes still
-open beside the one you clicked, so it can look as if a click didn't focus
-anything. `drive wait TEXT` and `drive click TEXT` look up accessible names on the
+pane focuses that pane and moves the tab highlight there, but a pane
+opened from the sidebar or a menu still opens beside the one you clicked, so
+it can look as if a click didn't focus anything. A shortcut opens its pane
+beside the one the pointer is over. `drive wait TEXT` and `drive click TEXT` look up accessible names on the
 session's private AT-SPI bus first. When a name is missing from the tree, the
 harness reads the screen and joins adjacent words on the same line, so use
 the full label, for example `drive click 'Long chat'`. A click checks once.

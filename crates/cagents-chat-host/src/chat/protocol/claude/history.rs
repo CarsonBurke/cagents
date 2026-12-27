@@ -342,7 +342,19 @@ impl History {
             .take_while(|link| link.offset().is_none())
             .count();
         whole.subagent_dir.clone_from(&self.subagent_dir);
-        Ok((whole, at - marked))
+        let at = at - marked;
+        // The rows handed over keep the markers they came with. A message
+        // that only all of the transcript places among them has none.
+        let lost = |links: &[Link]| {
+            links.iter().fold((0, 0), |lost, link| match link {
+                Link::Gap(gap) => (lost.0 + gap.damaged, lost.1 + gap.oversized),
+                Link::Record(..) => lost,
+            })
+        };
+        let (found, seen) = (lost(&whole.chain[at..]), lost(shown));
+        whole.unplaced.damaged += found.0.saturating_sub(seen.0);
+        whole.unplaced.oversized += found.1.saturating_sub(seen.1);
+        Ok((whole, at))
     }
 
     /// Whether the record at `offset` is about a tool call made before the
@@ -1048,7 +1060,6 @@ impl History {
 
         // Keep each admitted skipped message at its own file position. Branch
         // records may fall between skipped ancestors from the active chain.
-        let mut marked = true;
         let mut unplaced = Gap::default();
         let mut gaps = Vec::new();
         let mut parents = history_branches::Parents::new(&nodes, &skipped, &written);
@@ -1094,7 +1105,6 @@ impl History {
                     Some(Some(parent)) if parents.resolve(parent, record.at).is_none() => continue,
                     Some(_) => {}
                     None => {
-                        marked = false;
                         unplaced.add(record);
                         continue;
                     }
@@ -1144,16 +1154,6 @@ impl History {
                 }),
             );
         }
-        let (damaged, oversized) = chain
-            .iter()
-            .filter_map(|link| match link {
-                Link::Gap(gap) => Some(gap),
-                Link::Record(..) => None,
-            })
-            .chain([&unplaced])
-            .fold((0, 0), |(damaged, oversized), gap| {
-                (damaged + gap.damaged, oversized + gap.oversized)
-            });
         let latest_prompt = chain
             .iter()
             .filter_map(Link::offset)
@@ -1251,9 +1251,7 @@ impl History {
             stopped_tools,
             unavailable_results,
             tool_identities,
-            damaged,
-            oversized,
-            marked,
+            unplaced,
             handed: (0, 0),
         };
         if ending && from > 0 {

@@ -7,7 +7,7 @@ use super::change_description::{file_change_description, may_replace};
 use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{
     Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
-    TransportSpec,
+    StopReach, TransportSpec,
 };
 use crate::account::{self, LiveReport};
 use crate::chat::activity::{NamedTurnBoundary, ParentActivity, TurnBoundary};
@@ -38,6 +38,7 @@ mod images;
 mod left_to_do;
 mod mode_in_force;
 mod mode_switch;
+mod on_failure;
 mod outage;
 mod paused_goal;
 mod recorded_agents;
@@ -832,6 +833,7 @@ fn create_inner(
             stopped_by_updates: super::turns_stopped_by_updates(),
             stop_causes: Default::default(),
             noted_deprecations: HashSet::new(),
+            opening_warnings: false,
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -1823,6 +1825,12 @@ struct Codex {
     /// The deprecation notices already logged, which Codex repeats at every
     /// thread it starts or resumes.
     noted_deprecations: HashSet<String>,
+    /// Whether a plain `warning` is one of those Codex gives as it opens a
+    /// thread, about the person's settings. It gives them before the thread's
+    /// first turn, and nothing in them says so. This holds from the request
+    /// that opens the thread until Codex announces a turn: its answer to a
+    /// prompt sent right away can come before them.
+    opening_warnings: bool,
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,

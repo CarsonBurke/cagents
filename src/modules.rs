@@ -72,6 +72,7 @@ pub mod file_search;
 pub mod file_url;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod file_watch;
+pub mod folder_names;
 #[doc(hidden)]
 pub use cagents_os::filesystem_recovery_context;
 #[cfg(all(

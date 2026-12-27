@@ -780,10 +780,10 @@ pub struct SourceControlModel {
     /// states it; `None` for a clean worktree. A path both staged and
     /// unstaged is one changed file, not two.
     pub(super) change_count_label: Option<Box<str>>,
-    /// The changes' size, for the inspector's summary.
+    /// How many changes there are, which decides the branch's next step.
     pub(super) totals: digest::Totals,
-    /// Each changed path's size, built the first time a summary asks which
-    /// of them a chat made.
+    /// Where each changed path is listed, built the first time a digest asks
+    /// which of them a chat made.
     pub(super) changed: digest::ChangedIndex,
     pub branch_changes: BranchChanges,
     pub history: Vec<CommitRow>,

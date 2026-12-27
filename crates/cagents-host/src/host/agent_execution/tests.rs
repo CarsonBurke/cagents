@@ -1,6 +1,7 @@
 pub(in crate::host) mod acp_mode;
 mod arrange;
 mod automation_removal;
+mod automation_transcript_durability;
 mod browser_panes;
 mod file_opens;
 mod full_access;
@@ -4390,7 +4391,8 @@ fn failed_shutdown_stop_keeps_process_authority_until_the_stop_can_be_saved() {
     );
 }
 
-fn fixture_with_codex_listener() -> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
+pub(in crate::host) fn fixture_with_codex_listener()
+-> (tempfile::TempDir, SharedHost, Submit, std::path::PathBuf) {
     // Keep the Unix address short even when fixture data lives under a long TMPDIR.
     let socket_root = tempfile::Builder::new()
         .permissions(std::fs::Permissions::from_mode(0o700))
@@ -12072,10 +12074,9 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let root = path.parent().unwrap();
     let first = agent_taking_messages(&host, request, root);
     let agent = first.agent.id;
-    let courier = mailbox::Courier::start(&host).unwrap();
-    // The turn's start wakes the courier too, which could take the message
-    // before its sender does.
-    courier.wake_and_wait_for_scan();
+    // The sender hands it over by itself: a courier at work could take it
+    // first, on any wake, and the sender would then hear nothing of the turn.
+    mailbox::Courier::paused_for_test(&host).unwrap();
 
     let handed = deliver(&host, agent.to_string(), "Look at the other file");
     assert_eq!(handed.agent, None, "no run of its own: {handed:?}");
@@ -12099,6 +12100,7 @@ fn a_message_reaches_an_agent_at_work_in_its_running_turn() {
     let ended = settled(&host, first.run.id);
     assert_eq!(ended.state, State::Succeeded, "{ended:?}");
     assert_eq!(ended.result.text, "SERVICE_RESULT_1");
+    let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     assert_eq!(latest_run(&host, agent), first.run.id);
     assert_eq!(steered(root).len(), 2);
@@ -12239,8 +12241,8 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
         "the run never entered Running",
     );
     handle.command(chat::Command::LoadLater).unwrap();
-    let courier = mailbox::Courier::start(&host).unwrap();
-    courier.wake_and_wait_for_scan();
+    // As above, only the sender hands it over.
+    mailbox::Courier::paused_for_test(&host).unwrap();
     let handed = deliver(&host, agent.to_string(), "After all, stop");
     assert_eq!(handed.agent, None, "{handed:?}");
     assert_eq!(handed.delivery.taken, Some(Taken::NextStep), "{handed:?}");
@@ -12250,6 +12252,7 @@ fn a_message_the_turn_ended_before_leaves_the_run_its_own_answer() {
     assert_eq!(ended.result.text, "SERVICE_RESULT_1");
     eventually(|| prompts(root) == 2, "Claude never went on with it");
     eventually(|| handle.is_idle(), "that turn never ended");
+    let courier = mailbox::Courier::start(&host).unwrap();
     courier.wake_and_wait_for_scan();
     let id = handed.delivery.sent.message.id;
     assert_eq!(message_state(&host, id), Delivery::Delivered);

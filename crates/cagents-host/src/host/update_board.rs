@@ -165,7 +165,7 @@ mod tests {
         board.change(|status| {
             status.offer = Some(Offer {
                 version: "9.9.9".into(),
-                notes: None,
+                ..Offer::default()
             });
         });
         let told = waiting.join().unwrap();

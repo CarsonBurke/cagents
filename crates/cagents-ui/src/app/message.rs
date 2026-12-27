@@ -248,7 +248,7 @@ pub enum Message {
         open_cards: bool,
         project_id: ProjectId,
         generation: u64,
-        result: Result<Box<LoadedRepository>, String>,
+        result: Result<Box<LoadedRepository>, repository_load::RepositoryLoadError>,
     },
     PassiveWorktreeOwners(Box<worktree_ui::PassiveWorktreeOwners>),
     InitialWorktreeProtection {
@@ -599,11 +599,11 @@ pub enum Message {
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     /// A file link opened in its system application: the file's name,
-    /// whether the device dialog asked for it, and what the opener reported.
+    /// whether the device dialog asked for it, and what became of it.
     SystemFileOpened {
         name: String,
         in_dialog: bool,
-        result: Result<file_manager::Opened, String>,
+        result: Result<file_manager::Opened, file_ui::NotOpened>,
     },
     /// Bytes of a device file being opened here that have arrived, of how
     /// many.

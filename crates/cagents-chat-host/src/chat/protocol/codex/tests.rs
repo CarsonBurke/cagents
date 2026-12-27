@@ -4240,6 +4240,31 @@ fn a_chat_that_codex_says_is_on_priority_is_in_fast_mode() {
     }
 }
 
+/// Codex before 0.149 gives a fork the account's reviewer, which can be Codex
+/// itself.
+#[test]
+fn a_fork_keeps_who_answers_an_approval() {
+    let mut adapter = adapter();
+    let mut reviewer_of_fork = |reviewer: Value| {
+        adapter.confirmed_policy.attached(&json!({
+            "approvalPolicy": "on-request",
+            "sandbox": {"type":"workspaceWrite"},
+            "approvalsReviewer": reviewer,
+        }));
+        let fork = adapter.command(Command::Branch { id: None }).unwrap();
+        adapter
+            .pending
+            .retain(|_, pending| !matches!(pending, Pending::Fork));
+        assert_eq!(fork.writes[0]["method"], "thread/fork");
+        fork.writes[0]["params"].get("approvalsReviewer").cloned()
+    };
+    for reviewer in ["user", "auto_review"] {
+        assert_eq!(reviewer_of_fork(json!(reviewer)), Some(json!(reviewer)));
+    }
+    // One too old to say so isn't told either.
+    assert_eq!(reviewer_of_fork(Value::Null), None);
+}
+
 #[test]
 fn fast_mode_is_advertised_only_by_selected_model_service_tiers() {
     let mut adapter = adapter();
@@ -4375,6 +4400,7 @@ pub(super) fn adapter() -> Codex {
         expected_home: std::fs::canonicalize("/tmp").unwrap(),
         stopped_by_updates: Default::default(),
         noted_deprecations: Default::default(),
+        opening_warnings: false,
         next_id: 0,
         pending: BTreeMap::new(),
         unknown_kinds: BTreeMap::new(),
@@ -5367,6 +5393,170 @@ fn a_settings_warning_codex_repeats_is_shown_once() {
         "{:?}",
         other.events
     );
+}
+
+/// What Codex says at every thread it starts or resumes where the person's
+/// `config.toml` turns on a feature still being made, and where it sets one
+/// that is gone. Neither says that it is about the settings.
+const STARTUP_WARNINGS: [&str; 2] = [
+    "Under-development features enabled: shell_zsh_fork. Under-development features are incomplete and may behave unpredictably. To suppress this warning, set `suppress_unstable_features_warning = true` in /home/person/.codex/config.toml.",
+    "`[features.guardianv2].async_classifier_mode` is deprecated and ignored",
+];
+
+fn warning(thread: &str, message: &str) -> Value {
+    json!({"method":"warning","params":{"threadId":thread,"message":message}})
+}
+
+/// The notices `step` shows, with their words: this conversation's own, or
+/// its subagents'.
+fn notices(step: &Step) -> Vec<(String, String)> {
+    step.events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Item(item) | Event::SubagentItem { item, .. } if item.role == Role::System => {
+                match &item.content {
+                    ItemContent::Text { text, .. } => Some((item.id.clone(), text.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An adapter that resumes its thread, and the ID of its request.
+fn resuming() -> (Codex, Value) {
+    let mut codex = adapter();
+    codex.attached = false;
+    let mut asked = Step::default();
+    codex.attach(None, &mut asked).unwrap();
+    let request = asked
+        .writes
+        .iter()
+        .find(|frame| frame["method"] == "thread/resume")
+        .unwrap();
+    let id = request["id"].clone();
+    (codex, id)
+}
+
+fn resumed(id: &Value, status: &str, turns: Value) -> Value {
+    json!({"id":id,"result":{"thread":{"id":"thread-exact","canAcceptDirectInput":true,"status":{"type":status}},"model":"model","initialTurnsPage":{"data":turns,"nextCursor":null}}})
+}
+
+#[test]
+fn a_startup_warning_codex_repeats_at_each_resume_is_shown_once() {
+    let mut shown = Vec::new();
+    for prompted in [false, true] {
+        let (mut codex, id) = resuming();
+        codex.receive(resumed(&id, "idle", json!([]))).unwrap();
+        // A message sent at once is answered before the warnings come. Only
+        // the turn's own start follows them.
+        let turn = prompted.then(|| {
+            let sent = codex
+                .command(Command::Prompt {
+                    text: "Go on".into(),
+                    attachments: vec![],
+                    mode: PromptMode::Send,
+                })
+                .unwrap();
+            let request = sent
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "turn/start")
+                .unwrap();
+            codex
+                .receive(json!({"id":request["id"],"result":{"turn":{"id":"turn","status":"inProgress","items":[]}}}))
+                .unwrap()
+        });
+        assert!(turn.is_none_or(|step| notices(&step).is_empty()));
+        shown.push(
+            STARTUP_WARNINGS
+                .iter()
+                .flat_map(|said| notices(&codex.receive(warning("thread-exact", said)).unwrap()))
+                .collect::<Vec<_>>(),
+        );
+        codex
+            .receive(json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":{"id":"turn","status":"inProgress","items":[]}}}))
+            .unwrap();
+        // What Codex warns of as it works shows each time.
+        let [first, second] = [(); 2].map(|()| {
+            notices(
+                &codex
+                    .receive(warning("thread-exact", STARTUP_WARNINGS[0]))
+                    .unwrap(),
+            )
+        });
+        assert_eq!((first.len(), second.len()), (1, 1));
+        assert_ne!(first[0].0, second[0].0);
+        assert_ne!(first[0].0, shown[0][0].0);
+    }
+    let words: Vec<_> = shown[0].iter().map(|(_, text)| text.as_str()).collect();
+    assert_eq!(words, STARTUP_WARNINGS);
+    assert_ne!(shown[0][0].0, shown[0][1].0);
+    // The same items again, which the conversation keeps where they first were.
+    assert_eq!(shown[0], shown[1]);
+    // Its server says the first one as a `configWarning` too, in the same words.
+    let configured = adapter()
+        .receive(json!({"method":"configWarning","params":{"summary":STARTUP_WARNINGS[0],"details":null}}))
+        .unwrap();
+    assert_eq!(notices(&configured), shown[0][..1]);
+}
+
+#[test]
+fn a_warning_in_a_turn_already_running_at_the_resume_shows_each_time() {
+    let (mut codex, id) = resuming();
+    let running = json!([{"id":"turn","status":"inProgress","items":[]}]);
+    codex.receive(resumed(&id, "active", running)).unwrap();
+    let [first, second] =
+        [(); 2].map(|()| notices(&codex.receive(warning("thread-exact", "Slow")).unwrap()));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert_ne!(first[0].0, second[0].0);
+}
+
+#[test]
+fn a_subagent_s_startup_warning_is_shown_once_in_its_transcript() {
+    let started = json!({"method":"turn/started","params":{"threadId":"child-thread","turn":{"id":"child-turn","status":"inProgress","items":[]}}});
+    // Its thread is read as it starts, so what it says meanwhile waits for
+    // that and its turn is under way in the answer. Where it was found later,
+    // the warnings are the turn's own.
+    for from_its_start in [true, false] {
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let mut parent = adapter();
+            let found = parent
+                .receive(json!({"method":"thread/started","params":{"thread":{"id":"child-thread","parentThreadId":"thread-exact","agentNickname":"Quinn","status":{"type":"idle"}}}}))
+                .unwrap();
+            let read = found
+                .writes
+                .iter()
+                .find(|frame| frame["method"] == "thread/resume")
+                .unwrap();
+            let waiting = parent
+                .receive(warning("child-thread", STARTUP_WARNINGS[0]))
+                .unwrap();
+            assert!(waiting.events.is_empty(), "{:?}", waiting.events);
+            if from_its_start {
+                parent.receive(started.clone()).unwrap();
+            }
+            let answer = parent
+                .receive(json!({"id":read["id"],"result":{"thread":{"id":"child-thread","status":{"type":"active"}},"initialTurnsPage":{"data":[{"id":"child-turn","status":"inProgress","items":[]}],"nextCursor":null}}}))
+                .unwrap();
+            assert!(answer.events.iter().any(
+                |event| matches!(event, Event::SubagentItem { id, .. } if id == "child-thread")
+            ));
+            shown.extend(notices(&answer));
+            // And one from its turn.
+            shown.extend(notices(
+                &parent.receive(warning("child-thread", "Slow")).unwrap(),
+            ));
+        }
+        let [first, work, again, more_work] = shown.as_slice() else {
+            panic!("{shown:?}")
+        };
+        assert_eq!(first.1, STARTUP_WARNINGS[0]);
+        assert_eq!(first.0 == again.0, from_its_start);
+        assert_ne!(work.0, more_work.0);
+    }
 }
 
 #[test]

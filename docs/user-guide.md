@@ -220,6 +220,9 @@ What the project forbids still holds where the agent has a way to be told, and c
   Rows show matching pull requests and their CI status. See
   [which agents are working or waiting](#see-which-agents-are-working-or-waiting)
   for how a row says what its agents are doing.
+- Chats and terminals in a folder that isn't in one of your projects are under
+  **Other folders**, after the projects, and so are those whose worktree was
+  deleted. Each row names its folder.
 - Right-click a project or worktree row for its actions, or press the **Menu**
   key or **Shift+F10** on it.
 - Deleting a worktree first shows what it holds. Uncommitted changes, and commits
@@ -368,7 +371,7 @@ determine which models and permissions are available.
   **Pull requests**, **Worktrees** or **Accounts**, then starts on its first
   one.
 - In the sidebar, **Left** on a channel or worktree goes to its heading. On a
-  project's, another **Left** folds it.
+  project's, another **Left** folds it. **Other folders** doesn't fold.
 - Closing a file, a diff, a pull request or a page such as Settings goes back to
   the pane you were in before it, as long as you haven't left the channel since.
   Closing a chat or terminal goes to the one beside it.
@@ -2180,8 +2183,13 @@ helpers, whether it ran in a chat, in a terminal or outside cagents.
 
 **Share** adds up different agents and models by weighing each response's
 tokens by their API prices. **Reported cost** is what an agent said its work
-cost. **At API prices** is an estimate for the rest; a subscription isn't
-charged it. See [Cost estimates](codex-cost-estimates.md).
+cost, which it may say on a subscription too. **At API prices** is an estimate,
+which a subscription isn't charged. Beside a reported cost it covers only the
+other turns, and is headed **Rest at API prices**. See
+[Cost estimates](codex-cost-estimates.md).
+
+A turn of an open Claude chat is counted once it ends, so the report leaves out
+what one still at work, or waiting for your answer, has used so far.
 
 An account's weekly limit is put down to projects or models only when the work
 on this computer explains how it filled up. Otherwise the report says it can't

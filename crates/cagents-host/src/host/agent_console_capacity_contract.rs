@@ -86,7 +86,7 @@ impl PrivateHostFixture {
                     error["error"]["details"]["idempotency_key"].is_string()
                         && error["error"]["message"]
                             .as_str()
-                            .is_some_and(|message| message.contains("the daemon did not answer"))
+                            .is_some_and(cagents::control::says_unanswered)
                 });
             if !unanswered {
                 return (output, repeated);

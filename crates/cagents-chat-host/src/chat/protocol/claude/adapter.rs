@@ -3,6 +3,10 @@ use super::*;
 const READ_ONLY: &str = "This saved conversation is read-only; no provider was started";
 
 impl Adapter for Claude {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(crate::agent::Provider::Claude)
+    }
+
     fn provider_metadata(&self) -> super::super::ProviderMetadata {
         super::super::ProviderMetadata::Claude {
             prepared_identity: self
@@ -365,11 +369,10 @@ impl Adapter for Claude {
         if let Some(mut history) = self.history.take() {
             history.settle_stopped();
             self.refused_agents = history.refused_launches();
-            if let Some(body) = skipped_records(
-                history.damaged,
-                history.oversized,
-                history.marked,
-                !matches!(history.chain.first(), Some(Link::Gap(gap)) if gap.earlier),
+            // A message marked where it was is explained there.
+            if let Some(body) = unplaced_records(
+                history.unplaced,
+                history.chain.iter().all(|link| link.offset().is_some()),
                 !self.history_only,
             ) {
                 step.events.push(Event::Item(history_notice(
