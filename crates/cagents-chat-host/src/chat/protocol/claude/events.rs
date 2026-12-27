@@ -1587,15 +1587,13 @@ impl Claude {
                         && !made_way
                         && turn_was_user_prompt
                         && self.deferred_attention.is_empty()
-                    {
-                        if self.held_state == BufferedState::ForSignIn
+                        && (self.held_state == BufferedState::ForSignIn
                             || self
                                 .submissions
                                 .values()
-                                .any(|submission| submission.hold == Some(Hold::ForSignIn))
-                        {
-                            self.release_sign_in_held(&mut step);
-                        }
+                                .any(|submission| submission.hold == Some(Hold::ForSignIn)))
+                    {
+                        self.release_sign_in_held(&mut step);
                     }
                     let courier_held = self.courier_held();
                     let reserve_next = !native_stop
