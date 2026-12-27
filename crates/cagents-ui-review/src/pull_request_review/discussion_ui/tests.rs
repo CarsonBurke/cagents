@@ -5630,7 +5630,7 @@ async fn noop_and_cleared_fresh_actions_while_loading_do_not_hide_saved_cached_d
             Action::Event(ReviewEvent::Approve),
             Action::Begin(anchor()),
             Action::Summary(text_editor::Action::Edit(text_editor::Edit::Backspace)),
-            Action::CommentBox(text_editor::Action::Edit(text_editor::Edit::Insert('x'))),
+            Action::CommentBox(text_editor::Action::Edit(text_editor::Edit::Backspace)),
             Action::HandedOver(None),
             Action::Finished {
                 generation: state.generation.wrapping_sub(1),
@@ -5648,6 +5648,18 @@ async fn noop_and_cleared_fresh_actions_while_loading_do_not_hide_saved_cached_d
         assert!(!state.cache_dirty && !state.drafts_dirty, "{moved_head}");
         assert!(!state.waits_for_draft(), "{moved_head}");
         assert_eq!(state.restart_blocker(), None, "{moved_head}");
+
+        // The comment box takes text by then, which is no draft yet. A restart
+        // would lose it, until it is deleted again.
+        for (edit, blocker) in [
+            (text_editor::Edit::Insert('x'), Some(EARLY)),
+            (text_editor::Edit::Backspace, None),
+        ] {
+            let typed = Action::CommentBox(text_editor::Action::Edit(edit));
+            drop(state.update(ReviewAction::Discussion(typed)));
+            assert_eq!(state.restart_blocker(), blocker, "{moved_head}");
+            assert!(!state.drafts_need_save(), "{moved_head}");
+        }
 
         // Typing into an empty summary and deleting it before `Cached` arrives on a fresh
         // (non-parked) open must still allow the saved cached draft to restore.
