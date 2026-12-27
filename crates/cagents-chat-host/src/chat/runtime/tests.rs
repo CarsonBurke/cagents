@@ -3896,6 +3896,7 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
 /// can have begun it before the stop reached it.
 #[test]
 fn a_stop_taken_at_rest_names_only_a_turn_it_can_still_reach() {
+    use crate::chat::protocol::StopReach;
     use crate::chat::{StopCause, stopped_notice};
     struct AtRest {
         reaches_next: bool,
@@ -3930,8 +3931,12 @@ fn a_stop_taken_at_rest_names_only_a_turn_it_can_still_reach() {
                 ..Step::default()
             })
         }
-        fn stop_unconfirmed(&self) -> bool {
-            self.reaches_next && self.stopped
+        fn stop_reach(&self) -> StopReach {
+            if self.reaches_next && self.stopped {
+                StopReach::Reached
+            } else {
+                StopReach::Missed
+            }
         }
         fn receive(&mut self, _: Value) -> Result<Step, String> {
             Ok(Step::default())

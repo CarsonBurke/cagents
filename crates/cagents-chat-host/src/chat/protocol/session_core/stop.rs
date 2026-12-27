@@ -1,19 +1,27 @@
 //! Stop-cause attribution for the runtime actor and per-session stop-cause
 //! caching for providers that persist stop markers on disk (`Claude`, `Codex`).
 
-use super::super::stop_causes;
+use super::super::{StopReach, stop_causes};
 use crate::chat::{Event, StopCause};
 use std::collections::HashMap;
 
 /// A stop asked for, whose marker the provider has yet to draw.
 struct PendingStop {
     by: StopCause,
-    /// Whether the turn under way when it was asked has since ended (or had
-    /// already settled when the stop arrived). A provider can stop a turn
-    /// before it says the turn started, so a turn that starts after this one
-    /// ended isn't the stop's, unless the provider had begun it before the
-    /// stop reached it.
-    turn_ended: bool,
+    turn: StoppedTurn,
+}
+
+/// How the turn a pending stop was asked for stands.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StoppedTurn {
+    /// It runs, or is about to be named: a provider can stop a turn before it
+    /// says the turn started.
+    Runs,
+    /// It has ended, perhaps before the stop was asked. Its marker can still
+    /// follow.
+    Ended,
+    /// It has ended, and another began that the stop may yet end too.
+    MayBeNext,
 }
 
 /// Tracks the pending stop request and remembers attributed stop markers across
@@ -27,17 +35,20 @@ pub(crate) struct StopAttribution {
 impl StopAttribution {
     /// Records an accepted stop command whose cause is `by`.
     ///
-    /// When `currently_busy` is `false` (the turn had already settled before
-    /// the stop arrived), `turn_ended` is marked immediately so the pending
-    /// attribution can still match an immediate marker for the settled turn
-    /// without staying armed across a later provider-started turn it can't
-    /// reach (#11513).
+    /// When `currently_busy` is `false`, its turn had already settled. The
+    /// pending attribution can still match an immediate marker for that turn,
+    /// but names a later provider-started one's only if the stop reaches it
+    /// too (#11513).
     /// A stop with no attributed cause (`None`) clears any earlier pending
     /// stop so it cannot bleed into a later marker.
     pub(crate) fn note_stop(&mut self, by: Option<StopCause>, currently_busy: bool) {
         self.pending = by.map(|by| PendingStop {
             by,
-            turn_ended: !currently_busy,
+            turn: if currently_busy {
+                StoppedTurn::Runs
+            } else {
+                StoppedTurn::Ended
+            },
         });
     }
 
@@ -50,14 +61,14 @@ impl StopAttribution {
     /// causes or the pending stop, calling `remember` once when a pending stop
     /// is bound to a marker so the adapter can persist it.
     ///
-    /// `reaches_turn` is the adapter's `stop_unconfirmed` once it has taken
-    /// these events in: whether the stop can still end the turn they start.
-    /// Between two turns of a Codex goal, the next can begin before the stop
-    /// reaches the goal, and the stop then ends that one.
+    /// `reach` is the adapter's [`StopReach`] once it has taken these events
+    /// in. Between two turns of a Codex goal, the next can begin before the
+    /// stop reaches the goal: the stop then ends that turn too, unless a
+    /// queued message turns out to have begun it.
     pub(crate) fn attribute_events(
         &mut self,
         events: &mut [Event],
-        reaches_turn: bool,
+        reach: StopReach,
         mut remember: impl FnMut(&str, &StopCause),
     ) {
         for event in events {
@@ -66,23 +77,22 @@ impl StopAttribution {
                 Event::TurnSettled
                 | Event::TurnFinished { .. }
                 | Event::Status { busy: false, .. } => {
-                    if let Some(pending) = &mut self.pending {
-                        pending.turn_ended = true;
+                    match self.pending.as_mut().map(|pending| &mut pending.turn) {
+                        // It ended before the stop was sent to it.
+                        Some(StoppedTurn::MayBeNext) => self.pending = None,
+                        Some(turn) => *turn = StoppedTurn::Ended,
+                        None => {}
                     }
                     continue;
                 }
-                // A stop asked for an earlier turn, which ended without a
-                // marker (or had already settled when asked), isn't a later
-                // one's it can't reach. One asked while busy before the
-                // provider said its turn started is still that turn's.
+                // One asked while busy before the provider said its turn
+                // started is still that turn's.
                 Event::TurnStarted | Event::TurnAdopted => {
-                    if !reaches_turn
-                        && self
-                            .pending
-                            .as_ref()
-                            .is_some_and(|pending| pending.turn_ended)
+                    if let Some(pending) = &mut self.pending
+                        && pending.turn == StoppedTurn::Ended
                     {
-                        self.pending = None;
+                        pending.turn = StoppedTurn::MayBeNext;
+                        self.follow(reach);
                     }
                     continue;
                 }
@@ -97,6 +107,20 @@ impl StopAttribution {
                 crate::chat::attribute_stop(item, &cause);
                 remember(&item.id, &cause);
                 self.causes.insert(item.id.clone(), cause);
+            }
+        }
+        self.follow(reach);
+    }
+
+    /// Settles whether a stop is the next turn's too, once that is known.
+    fn follow(&mut self, reach: StopReach) {
+        if let Some(pending) = &mut self.pending
+            && pending.turn == StoppedTurn::MayBeNext
+        {
+            match reach {
+                StopReach::Reached => pending.turn = StoppedTurn::Runs,
+                StopReach::Open => {}
+                StopReach::Missed => self.pending = None,
             }
         }
     }
@@ -167,7 +191,7 @@ mod tests {
             Event::Item(stopped_notice("later-stop".into())),
         ];
         let mut remembered = Vec::new();
-        stops.attribute_events(&mut events, false, |marker, cause| {
+        stops.attribute_events(&mut events, StopReach::Missed, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
 
@@ -183,7 +207,7 @@ mod tests {
             Event::TurnAdopted,
             Event::Item(stopped_notice("adopted-stop".into())),
         ];
-        stops.attribute_events(&mut adopted_events, false, |marker, cause| {
+        stops.attribute_events(&mut adopted_events, StopReach::Missed, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
         let Event::Item(item) = &adopted_events[1] else {
@@ -204,7 +228,7 @@ mod tests {
             Event::Item(stopped_notice("held-stop".into())),
         ];
         let mut remembered = Vec::new();
-        stops.attribute_events(&mut events, false, |marker, cause| {
+        stops.attribute_events(&mut events, StopReach::Missed, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
 
@@ -216,7 +240,7 @@ mod tests {
 
         // Re-emitting the same marker attributes it again from cache without re-persisting.
         let mut reread = vec![Event::Item(stopped_notice("held-stop".into()))];
-        stops.attribute_events(&mut reread, false, |marker, cause| {
+        stops.attribute_events(&mut reread, StopReach::Missed, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
         let Event::Item(item) = &reread[0] else {
@@ -227,24 +251,39 @@ mod tests {
     }
 
     #[test]
-    fn stop_after_its_turn_ended_names_the_next_only_while_it_can_reach_it() {
+    fn stop_after_its_turn_ended_names_the_next_only_once_sent_to_it() {
+        use StopReach::{Missed, Open, Reached};
         let lead = StopCause::agent("lead");
-        for (busy, reaches_turn) in [(false, true), (false, false), (true, true), (true, false)] {
-            let mut stops = StopAttribution::default();
-            stops.note_stop(Some(lead.clone()), busy);
-            stops.attribute_events(&mut [Event::TurnSettled], false, |_, _| {});
-            stops.attribute_events(&mut [Event::TurnStarted], reaches_turn, |_, _| {});
-            // The adapter has sent the stop by now, so nothing waits on it.
-            let mut stopped = [Event::Item(stopped_notice("next".into()))];
-            stops.attribute_events(&mut stopped, false, |_, _| {});
-            let [Event::Item(item)] = &stopped else {
-                panic!("expected stop item");
-            };
-            assert_eq!(
-                stop_cause(&item.content),
-                reaches_turn.then(|| lead.clone()),
-                "busy {busy}, reaches {reaches_turn}"
-            );
+        for busy in [false, true] {
+            // How the stop stands as the next turn starts, and as it works.
+            for (starts, works, named) in [
+                (Open, Reached, true),
+                (Reached, Reached, true),
+                // A queued message had begun it.
+                (Open, Missed, false),
+                // It ended before anyone knew whose it was.
+                (Open, Open, false),
+                (Missed, Missed, false),
+            ] {
+                let mut stops = StopAttribution::default();
+                stops.note_stop(Some(lead.clone()), busy);
+                stops.attribute_events(&mut [Event::TurnSettled], Missed, |_, _| {});
+                stops.attribute_events(&mut [Event::TurnStarted], starts, |_, _| {});
+                stops.attribute_events(&mut [], works, |_, _| {});
+                let mut ended = [
+                    Event::TurnSettled,
+                    Event::Item(stopped_notice("next".into())),
+                ];
+                stops.attribute_events(&mut ended, Missed, |_, _| {});
+                let [_, Event::Item(item)] = &ended else {
+                    panic!("expected stop item");
+                };
+                assert_eq!(
+                    stop_cause(&item.content),
+                    named.then(|| lead.clone()),
+                    "busy {busy}, {starts:?} then {works:?}"
+                );
+            }
         }
     }
 

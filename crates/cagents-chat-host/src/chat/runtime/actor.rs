@@ -2702,11 +2702,10 @@ impl Actor {
     /// window, stays no one's.
     pub(super) fn attribute_stops(&mut self, events: &mut [Event]) {
         let adapter = &mut self.adapter;
-        let reaches_turn = adapter.stop_unconfirmed();
-        self.stops
-            .attribute_events(events, reaches_turn, |marker, cause| {
-                adapter.remember_stop(marker, cause)
-            });
+        let reach = adapter.stop_reach();
+        self.stops.attribute_events(events, reach, |marker, cause| {
+            adapter.remember_stop(marker, cause)
+        });
     }
 
     pub(super) fn settle_execution(

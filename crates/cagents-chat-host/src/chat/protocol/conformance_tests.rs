@@ -1784,8 +1784,8 @@ fn check_stop_attribution_and_close_drain(profile: Profile) {
 
     let mut end_events = driver.finish_interrupted_turn(&turn, &stop_step);
     let mut remembered = Vec::new();
-    let reaches_turn = driver.adapter().stop_unconfirmed();
-    stops.attribute_events(&mut end_events, reaches_turn, |marker, cause| {
+    let reach = driver.adapter().stop_reach();
+    stops.attribute_events(&mut end_events, reach, |marker, cause| {
         remembered.push((marker.to_owned(), cause.clone()));
         driver.adapter_mut().remember_stop(marker, cause);
     });
@@ -1816,8 +1816,8 @@ fn check_stop_attribution_and_close_drain(profile: Profile) {
     stops.note_stop(Some(StopCause::agent("lead")), false);
     let mut later_events = driver.deliver_unattributed_stop_turn();
     let mut leaked = Vec::new();
-    let reaches_turn = driver.adapter().stop_unconfirmed();
-    stops.attribute_events(&mut later_events, reaches_turn, |marker, cause| {
+    let reach = driver.adapter().stop_reach();
+    stops.attribute_events(&mut later_events, reach, |marker, cause| {
         leaked.push((marker.to_owned(), cause.clone()));
     });
     assert!(

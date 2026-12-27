@@ -1119,7 +1119,7 @@ fn stopper(
     let mut said = None;
     for frame in frames.iter().chain([&end]) {
         let mut step = codex.receive(frame.clone()).unwrap();
-        stops.attribute_events(&mut step.events, codex.stop_unconfirmed(), |_, _| {});
+        stops.attribute_events(&mut step.events, codex.stop_reach(), |_, _| {});
         for event in &step.events {
             match event {
                 Event::Status { busy: now, .. } => *busy = *now,
@@ -1134,57 +1134,71 @@ fn stopper(
 }
 
 /// A goal can have begun its next turn before the stop reached it. That turn is
-/// the stop's too, and says who asked. No later one does.
+/// the stop's too, and says who asked. One a queued message began isn't, nor is
+/// any later one.
 #[test]
 fn a_goals_turn_begun_before_the_stop_reached_it_says_who_stopped_it() {
     let lead = StopCause::agent("lead");
-    for (runs, begun) in [(false, true), (true, true), (false, false)] {
-        let mut codex = adapter();
-        let mut stops = StopAttribution::default();
-        let mut busy = false;
-        codex.receive(updated("Fix the build", "active")).unwrap();
-        if runs {
-            let started = codex
-                .receive(turn("turn/started", "one", "inProgress"))
-                .unwrap();
-            busy = started
-                .events
-                .iter()
-                .any(|event| matches!(event, Event::Status { busy: true, .. }));
-        }
-        assert_eq!(busy, runs);
-        let stop = codex.interrupt_by_reader().unwrap();
-        stops.note_stop(Some(lead.clone()), busy);
-        let mut frames = vec![json!({"id":stop.writes[0]["id"],
-            "result":{"goal":goal_of("Fix the build", "paused")}})];
-        if runs {
-            frames.push(turn("turn/completed", "one", "completed"));
-        }
-        if begun {
-            frames.extend([
-                turn("turn/started", "two", "inProgress"),
-                item("reasoning", "two"),
-            ]);
+    for runs in [false, true] {
+        for (first, answer_first, ended) in [
+            (Some("reasoning"), true, true),
+            (Some("reasoning"), false, true),
+            (Some("userMessage"), true, false),
+            (Some("userMessage"), false, false),
+            // Codex's own window stops it before it shows whose it is.
+            (None, true, false),
+        ] {
+            let mut codex = adapter();
+            let mut stops = StopAttribution::default();
+            let mut busy = false;
+            codex.receive(updated("Fix the build", "active")).unwrap();
+            if runs {
+                let started = codex
+                    .receive(turn("turn/started", "one", "inProgress"))
+                    .unwrap();
+                busy = started
+                    .events
+                    .iter()
+                    .any(|event| matches!(event, Event::Status { busy: true, .. }));
+            }
+            assert_eq!(busy, runs);
+            let stop = codex.interrupt_by_reader().unwrap();
+            stops.note_stop(Some(lead.clone()), busy);
+            let answer = json!({"id":stop.writes[0]["id"],
+                "result":{"goal":goal_of("Fix the build", "paused")}});
+            let mut frames = Vec::new();
+            if runs {
+                frames.push(turn("turn/completed", "one", "completed"));
+            }
+            frames.push(turn("turn/started", "two", "inProgress"));
+            frames.extend(first.map(|kind| item(kind, "two")));
+            frames.insert(if answer_first { 0 } else { frames.len() }, answer);
             assert_eq!(
                 stopper(&mut codex, &mut stops, &mut busy, &frames, "two"),
-                Some(lead.clone()),
-                "one runs: {runs}"
+                ended.then(|| lead.clone()),
+                "one runs: {runs}, {first:?}, answered first: {answer_first}"
             );
-            frames.clear();
         }
-        // The goal goes on, and Codex's own window stops it.
-        for frame in frames {
-            codex.receive(frame).unwrap();
-        }
+
+        // The stop reached no turn, the goal goes on, and Codex's own window
+        // stops it.
+        let mut codex = adapter();
+        let mut stops = StopAttribution::default();
+        codex.receive(updated("Fix the build", "active")).unwrap();
+        let stop = codex.interrupt_by_reader().unwrap();
+        stops.note_stop(Some(lead.clone()), false);
+        codex
+            .receive(json!({"id":stop.writes[0]["id"],
+                "result":{"goal":goal_of("Fix the build", "paused")}}))
+            .unwrap();
         slash(&mut codex, "/goal resume").unwrap();
         let later = [
             turn("turn/started", "three", "inProgress"),
             item("reasoning", "three"),
         ];
         assert_eq!(
-            stopper(&mut codex, &mut stops, &mut busy, &later, "three"),
-            None,
-            "one runs: {runs}, two begun: {begun}"
+            stopper(&mut codex, &mut stops, &mut false, &later, "three"),
+            None
         );
     }
 }
