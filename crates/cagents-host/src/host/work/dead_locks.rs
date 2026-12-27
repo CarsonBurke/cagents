@@ -63,6 +63,10 @@ const MAINTENANCE_LOCK: &str = "objects/maintenance.lock";
 /// repack a busy one often.
 const PACKED_FOR: Duration = Duration::from_secs(24 * 3_600);
 
+/// How far the clock may be set while a repository is packed. By more, and what
+/// was packed can already look old enough to prune.
+const CLOCK_SET: Duration = Duration::from_secs(24 * 3_600);
+
 /// What has to stay free on the disk beside the second copy of a repository's
 /// objects that packing them writes.
 const RESERVE: u64 = 1 << 30;
@@ -106,6 +110,7 @@ struct Computer<'a> {
     processes: &'a Path,
     local_disk: fn(&fs::File) -> io::Result<bool>,
     free_space: fn(&Path) -> io::Result<u64>,
+    clocks: &'a dyn Fn() -> io::Result<Clocks>,
     #[cfg(test)]
     before_verify: Option<&'a dyn Fn(&Path)>,
 }
@@ -117,15 +122,49 @@ impl<'a> Computer<'a> {
             processes,
             local_disk: on_local_disk,
             free_space: try_out::free_space,
+            clocks: &Clocks::now,
             #[cfg(test)]
             before_verify: None,
         }
     }
 }
 
+/// The time that files are dated by, and one that nobody can set.
+#[derive(Clone, Copy, Debug)]
+struct Clocks {
+    wall: SystemTime,
+    since_boot: Duration,
+}
+
+impl Clocks {
+    fn now() -> io::Result<Self> {
+        Ok(Self {
+            wall: SystemTime::now(),
+            since_boot: crate::process::clock::since_boot()?,
+        })
+    }
+
+    /// Refuses a clock that was set far ahead or back since `earlier`.
+    fn refuse_set_since(&self, earlier: &Self) -> io::Result<()> {
+        let passed = self.since_boot.saturating_sub(earlier.since_boot);
+        let set = earlier.wall.checked_add(passed).map(|expected| {
+            self.wall
+                .duration_since(expected)
+                .unwrap_or_else(|back| back.duration())
+        });
+        match set {
+            Some(set) if set <= CLOCK_SET => Ok(()),
+            _ => Err(io::Error::other(
+                "the clock was set by more than a day meanwhile, so what was packed may look old",
+            )),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Held {
-    /// The repositories whose locks were kept for a process that may hold them.
+    /// The repositories to look at again: a process may hold their locks, or the
+    /// one on their maintenance stayed.
     kept: Arc<Mutex<HashMap<PathBuf, Instant>>>,
     /// When the locks on single branches were last looked for.
     walked: Mutex<HashMap<PathBuf, Instant>>,
@@ -196,12 +235,7 @@ impl Held {
     /// can appear while the computer runs, unless the first one kept some.
     pub(super) fn clear(&self, checkout: &Path, first: bool) {
         self.clear_abandoned(checkout, first);
-        let held = || self.kept.lock().unwrap_or_else(|p| p.into_inner());
-        if !first
-            && held()
-                .get(checkout)
-                .is_none_or(|kept| kept.elapsed() < AGAIN)
-        {
+        if !first && !self.is_due(checkout) {
             return;
         }
         let started = crate::process::clock::since_boot()
@@ -213,10 +247,23 @@ impl Held {
             tracing::warn!("Git lock files were kept: /proc is not procfs");
             return;
         }
+        self.clear_older(checkout, started, processes);
+    }
+
+    /// Whether to look again at a repository some of whose locks were kept.
+    fn is_due(&self, checkout: &Path) -> bool {
+        let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
+        kept.get(checkout)
+            .is_some_and(|kept| kept.elapsed() >= AGAIN)
+    }
+
+    /// Removes the locks from before the computer `started` that none of its
+    /// `processes` may hold.
+    fn clear_older(&self, checkout: &Path, started: SystemTime, processes: &Path) {
         let computer = Computer::real(started, processes);
         let step = clear_step(&computer, checkout);
         let kept = matches!(step.outcome, Outcome::Held(_));
-        let mut held = held();
+        let mut held = self.kept.lock().unwrap_or_else(|p| p.into_inner());
         if kept {
             held.insert(checkout.to_owned(), Instant::now());
         } else {
@@ -224,7 +271,12 @@ impl Held {
         }
         drop(held);
         if let Some(pending) = step.maintenance {
-            self.spawn_maintenance_repack(checkout.to_owned(), started, pending);
+            self.spawn_maintenance_repack(
+                checkout.to_owned(),
+                started,
+                processes.to_owned(),
+                pending,
+            );
         }
     }
 
@@ -232,6 +284,7 @@ impl Held {
         &self,
         checkout: PathBuf,
         started: SystemTime,
+        processes: PathBuf,
         pending: PendingMaintenance,
     ) {
         {
@@ -253,12 +306,12 @@ impl Held {
                     repacking,
                     common: pending.common.clone(),
                 };
-                let computer = Computer::real(started, Path::new("/proc"));
+                let computer = Computer::real(started, &processes);
                 let outcome = finish_maintenance(&computer, &packed, &pending, |common| {
                     let _turn = packing.lock().unwrap_or_else(|p| p.into_inner());
                     pack_without_pruning(&computer, common, &cancellation, repack)
                 });
-                if matches!(outcome, MaintenanceOutcome::Held(_)) {
+                if outcome != MaintenanceOutcome::Removed {
                     kept.lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(checkout, Instant::now());
@@ -484,7 +537,12 @@ fn finish_maintenance(
 ) -> MaintenanceOutcome {
     let succeeded = packed.lately(pending).unwrap_or_else(|| {
         let at = SystemTime::now();
-        let result = pack(&pending.common);
+        // A clock set far ahead makes this attempt look old, so that the next
+        // scan packs again by the right time.
+        let result = (computer.clocks)().and_then(|before| {
+            pack(&pending.common)?;
+            (computer.clocks)()?.refuse_set_since(&before)
+        });
         if let Err(error) = &result {
             tracing::warn!(
                 repository = %pending.common.display(),

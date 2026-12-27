@@ -1197,8 +1197,10 @@ repack that fails or is cut short leaves the lock too, and the daemon deletes
 what it had written unless another process may be using it. A repository that
 borrows objects from another (`.git/objects/info/alternates`, as after
 `git clone --shared`) is never packed and keeps its lock, as packing could delete
-the last copy of an object once the other repository prunes. After a failure the
-daemon tries again when it next starts, or a day later at the earliest. If other
+the last copy of an object once the other repository prunes. The lock also stays
+if the clock was set by more than a day during the packing, as what was packed
+could then look old enough to delete. After a failure the daemon tries again when
+it next starts, or while it runs once its clock shows a day later. If other
 computers use the repository over the network, one of them may still hold a lock that the
 daemon removes. The file that was being written keeps its last whole contents.
 cagents leaves any other lock alone; when Git fails on a lock that is hours old,
