@@ -1,6 +1,6 @@
 //! Commit a user's claim to an automatic pane before applying its chat actions.
 //!
-//! Reading and answering a run under way leave the conversation with its
+//! Reading a run and answering what it asks leave the conversation with its
 //! automation, whose next run takes its place. Its pane stays for as long as
 //! it is in view, whatever the shared view says.
 
@@ -130,7 +130,10 @@ impl Pending {
     }
 }
 
-fn pane_view_revision(model: &crate::workspace_model::WorkspaceModel, card: CardId) -> Option<u64> {
+pub(super) fn pane_view_revision(
+    model: &crate::workspace_model::WorkspaceModel,
+    card: CardId,
+) -> Option<u64> {
     model.views.iter().find_map(|view| {
         view.panes
             .iter()
@@ -258,8 +261,7 @@ impl Cagents {
                 if client.workspace_registry_identity().ok()? != registry {
                     return None;
                 }
-                let agent = crate::model::AgentId::from_uuid(card.as_uuid());
-                client.automation_keeps_run(automation, agent).ok()
+                client.has_automation(automation).ok()
             })
             .await
             .ok()
@@ -414,9 +416,7 @@ impl Cagents {
                     // Without an answer, opening it for good loses nothing the
                     // person sees.
                     if let Some(automation) = read_of
-                        && client
-                            .automation_keeps_run(automation, agent)
-                            .unwrap_or(false)
+                        && client.has_automation(automation).unwrap_or(false)
                     {
                         return Ok((true, None));
                     }

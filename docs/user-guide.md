@@ -1708,12 +1708,12 @@ If the folder the automation works in is removed or replaced, it pauses until yo
 have looked at it.
 
 Every run is shown in that channel as it starts, in place of the last one's, and
-**Next decision** reaches one that waits for you. Reading it as it
-runs and answering what it asks leave the chat with the automation, and with
-**Continue in the same chat** so does reading it afterwards. Writing a message of
-your own in it, or opening a finished run otherwise, makes the chat yours: it stays,
-and the next run starts a new one. Closing the tab while the run waits only puts the
-tab away; **End chat** ends it.
+**Next decision** reaches one that waits for you. Reading it and answering what it
+asks leave the chat with the automation, and one you are looking at stays until you
+leave it. **Run history** has the earlier ones. Writing a message of your own in a
+run's chat, or opening an earlier run again, makes that chat yours: it stays, and
+the next run starts a new one. So does selecting a run that works in a terminal.
+Closing the tab while the run waits only puts the tab away; **End chat** ends it.
 
 ### When runs start, wait or are skipped
 
