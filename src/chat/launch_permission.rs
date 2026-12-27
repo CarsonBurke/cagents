@@ -12,7 +12,7 @@ pub enum PermissionPreview {
     /// They name it, or say it can't be known before the provider reports it.
     Known(Option<String>),
     /// It is the provider's configured choice, read from the files of the
-    /// machine that runs the agent (`draft_permission::configured`).
+    /// machine that runs the agent (`cagents_project_trust::draft_permission`).
     ReadConfig,
 }
 
@@ -145,7 +145,7 @@ pub fn codex_recipe_policy(recipe: &LaunchRecipe) -> CodexRecipePolicy<'_> {
 
 /// The mode a thread with this approval policy and sandbox reports: one of
 /// the named modes, or else the pair as a launch spells it.
-pub(super) fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<String> {
+pub fn codex_mode(approval: Option<&str>, sandbox: Option<&str>) -> Option<String> {
     match (approval?, sandbox?) {
         ("never", "danger-full-access") => Some("yolo".into()),
         ("on-request", "workspace-write") => Some("workspaceWrite".into()),

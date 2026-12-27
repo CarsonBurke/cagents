@@ -733,6 +733,77 @@ fn options_say_when_a_stricter_mode_stands_in_and_when_one_must_be_chosen() {
     assert!(said.contains("Choose its permissions to start"), "{said}");
 }
 
+/// Codex starts read-only where nothing sets a mode, and the phone says so by
+/// name. Where that isn't known, it leaves the mode to Codex as before.
+#[test]
+fn options_name_the_read_only_mode_codex_starts_in_when_nothing_sets_one() {
+    let mut computer = Computer::new();
+    let home = tempfile::tempdir().unwrap();
+    computer.accounts["system_homes"] = json!({"Codex": home.path()});
+    let codex = |computer: &Computer| {
+        let (done, _) = computer.ask("work.options", json!({"project": computer.project_id()}));
+        let Done::Options(options) = done.unwrap() else {
+            panic!("options");
+        };
+        let codex = options.providers.into_iter().find(|p| p.id == "codex");
+        codex.unwrap().offer
+    };
+    let offer = codex(&computer);
+    assert_eq!(offer.default_permission_mode.as_deref(), Some("readOnly"));
+    assert_eq!(offer.permission_mode_replaced, None);
+    assert!(!offer.must_choose_permission_mode);
+
+    // Codex's own settings, and its record of a project it was told to
+    // trust, start it with more.
+    let config = home.path().join("config.toml");
+    let main = computer.checkout.main.canonicalize().unwrap();
+    for settings in [
+        "sandbox_mode = 'workspace-write'".to_owned(),
+        "approval_policy = 'never'".to_owned(),
+        "sandbox_mode = ".to_owned(),
+        format!("[projects.{main:?}]\ntrust_level = 'trusted'\n"),
+    ] {
+        std::fs::write(&config, &settings).unwrap();
+        assert_eq!(codex(&computer).default_permission_mode, None, "{settings}");
+    }
+    std::fs::remove_file(&config).unwrap();
+
+    // A default the person made stands.
+    computer
+        .settings
+        .make_default_permission_mode(Provider::Codex, "workspaceWrite");
+    assert_eq!(
+        codex(&computer).default_permission_mode.as_deref(),
+        Some("workspaceWrite")
+    );
+}
+
+/// An account whose home a launch can't record may start with anything, so
+/// Codex isn't said to be read-only for it by some other home's settings.
+#[test]
+fn an_account_that_cannot_be_read_names_no_read_only_mode() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let homes = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let account = |path| Account {
+        provider: Provider::Codex,
+        home: AccountHome::Linked {
+            key: uuid::Uuid::new_v4(),
+            path,
+        },
+    };
+    let read = account(homes.path().to_owned());
+    let unreadable = account(homes.path().join(std::ffi::OsString::from_vec(vec![0xff])));
+    let starts = |runs_as: RunsAs| runs_as.starts_codex_read_only(project.path());
+    assert!(starts(RunsAs::Fixed(read.clone())));
+    assert!(starts(RunsAs::Switched(vec![read.clone()])));
+    assert!(!starts(RunsAs::Fixed(unreadable.clone())));
+    assert!(!starts(RunsAs::Switched(vec![read, unreadable])));
+    assert!(!starts(RunsAs::Switched(Vec::new())));
+    assert!(!starts(RunsAs::Unknown));
+}
+
 #[test]
 fn a_project_is_named_only_by_an_open_projects_id_never_opened_by_path() {
     let computer = Computer::new();
