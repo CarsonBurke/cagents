@@ -9,7 +9,7 @@ use crate::{
     automations::{
         Automation, CommandChoice, Definition, Firing, HistoryCursor, PromptScope, Request,
         Response, RunDetail, Schedule, SchedulePattern, SessionMode, StartProblem, Summary,
-        Visibility, WEEKDAYS, When, builtin,
+        WEEKDAYS, When, builtin,
         prompts::{Decision, Outcome},
         reuse_time_label,
     },
@@ -5886,7 +5886,7 @@ pub mod test_support {
                     timezone: "UTC".into(),
                 }),
                 builtin: None,
-                visibility: Some(Visibility::Headless),
+                visibility: None,
                 session_mode: SessionMode::Fresh,
                 reuse_minutes: None,
                 account_chosen: false,

@@ -64,7 +64,7 @@ impl Draft {
             minute: self.minute.clone(),
             cron: self.cron.clone(),
             weekday: self.weekday,
-            visibility: Visibility::default(),
+            visibility: Default::default(),
             reuse: self.reuse,
             reuse_minutes: self.reuse_minutes,
             precheck: self.precheck,
