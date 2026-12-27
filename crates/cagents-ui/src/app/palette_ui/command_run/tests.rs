@@ -1,5 +1,6 @@
 use super::super::tests::press_in_palette;
 use super::*;
+use crate::agent_execution;
 use crate::github_identity::GitHubRepoKey;
 
 fn summary(name: &str, accepts: Accepts, input_label: Option<&str>) -> Summary {
@@ -1417,6 +1418,8 @@ fn an_argument_is_kept_until_its_run_starts() {
             routing: None,
             accepted_ms: 1,
             state: crate::agent_execution::State::Accepted,
+            waits: None,
+            slots: None,
         })))
     };
     let mut app = app_with(vec![ask.clone()]);
@@ -1617,4 +1620,244 @@ fn empty_loaded_command_catalog_says_so_above_new_command() {
             .any(|text| text == "No saved commands yet."),
         "{loading_texts:?}"
     );
+}
+
+#[test]
+fn palette_run_reports_waiting_for_slot_busy_agent_or_immediate_start() {
+    use crate::agent_execution::concurrency::SlotOccupancy;
+    let command = Uuid::new_v4();
+    let base = |session, waits, slots| crate::commands::RunSummary {
+        id: crate::model::RunId::new(),
+        agent: AgentId::new(),
+        provenance: crate::commands::CommandRun {
+            command,
+            revision: 1,
+            hook: None,
+            cause_chain: Default::default(),
+        },
+        origin: crate::agent_execution::Origin::User,
+        subject: None,
+        input: None,
+        project: "/work/app".into(),
+        session,
+        routing: None,
+        accepted_ms: 1,
+        state: crate::agent_execution::State::Accepted,
+        waits,
+        slots,
+    };
+
+    // Immediate start when a slot is free keeps the existing copy.
+    let immediate = RunOutcome::Started(base(Session::Foreground, None, None));
+    assert_eq!(done_headline(&immediate, None), "Started.");
+    assert_eq!(
+        done_headline(&immediate, Some("pull request #42")),
+        "Started on pull request #42."
+    );
+    assert_eq!(slot_caption(&immediate), None);
+    assert_eq!(
+        closed_palette_notice(&immediate).message,
+        "Command started."
+    );
+
+    let bg_immediate = RunOutcome::Started(base(Session::Background, None, None));
+    assert_eq!(
+        done_headline(&bg_immediate, None),
+        "Started in the background. You'll be notified when it finishes."
+    );
+
+    // Waiting for an agent slot with interrupted runs holding slots.
+    let occupancy = SlotOccupancy {
+        running: 4,
+        limit: 4,
+        interrupted: 3,
+        your_interrupted: 0,
+    };
+    let slot_wait = RunOutcome::Started(base(
+        Session::Foreground,
+        Some(RunWait::Slot),
+        Some(occupancy),
+    ));
+    assert_eq!(
+        done_headline(&slot_wait, None),
+        "Waiting for an agent slot. It starts once one is free."
+    );
+    assert_eq!(
+        done_headline(&slot_wait, Some("pull request #42")),
+        "Waiting for an agent slot. It starts on pull request #42 once one is free."
+    );
+    let caption = slot_caption(&slot_wait).expect("names interrupted slot holders");
+    assert!(
+        caption.contains("3 of 4 agent slots are held by interrupted runs"),
+        "{caption}"
+    );
+    let closed_notice = closed_palette_notice(&slot_wait);
+    assert_eq!(closed_notice.message, "Command waiting for an agent slot.");
+    assert!(
+        closed_notice.details.as_deref().is_some_and(
+            |detail| detail.contains("3 of 4 agent slots are held by interrupted runs")
+        )
+    );
+
+    let bg_slot_wait =
+        RunOutcome::ContinuedInBackground(base(Session::Background, Some(RunWait::Slot), None));
+    assert_eq!(
+        done_headline(&bg_slot_wait, None),
+        "Waiting for an agent slot. It runs in the background once one is free, and you'll be notified when it finishes."
+    );
+
+    // Waiting for a busy agent's current turn.
+    let agent_wait = RunOutcome::Started(base(Session::Foreground, Some(RunWait::Agent), None));
+    assert_eq!(
+        done_headline(&agent_wait, None),
+        "Waiting for the agent to finish its current turn."
+    );
+    assert_eq!(slot_caption(&agent_wait), None);
+    assert_eq!(
+        closed_palette_notice(&agent_wait).message,
+        "Command waiting for the agent to finish its current turn."
+    );
+
+    // Already running / queued reports when it is still waiting for a slot.
+    let already_waiting =
+        RunOutcome::AlreadyRunning(base(Session::Foreground, Some(RunWait::Slot), None));
+    assert_eq!(
+        done_headline(&already_waiting, None),
+        "Already queued, waiting for an agent slot."
+    );
+}
+
+/// A run that waits is asked about until it has its slot, and only while the
+/// palette shows it waiting.
+#[test]
+fn a_run_that_waited_for_a_slot_stops_saying_so_once_it_starts() {
+    use crate::app::terminal_output_tests::projections;
+    let tidy = summary("Tidy up", Accepts::Nothing, None);
+    let waiting = RunSummary {
+        id: RunId::new(),
+        agent: AgentId::new(),
+        provenance: crate::commands::CommandRun {
+            command: tidy.id,
+            revision: 1,
+            hook: None,
+            cause_chain: Default::default(),
+        },
+        origin: agent_execution::Origin::User,
+        subject: None,
+        input: None,
+        project: "/work/app".into(),
+        session: Session::Foreground,
+        routing: None,
+        accepted_ms: 1,
+        state: RunState::Accepted,
+        waits: Some(RunWait::Slot),
+        slots: None,
+    };
+    let run = waiting.id;
+    let now = |state, waits| RunSummary {
+        state,
+        waits,
+        ..waiting.clone()
+    };
+    let read = |summary: RunSummary| {
+        let execution = agent_execution::Run {
+            id: summary.id,
+            agent: summary.agent,
+            state: summary.state,
+            revision: 1,
+            accepted_ms: 1,
+            started_ms: None,
+            finished_ms: None,
+            provider_key: None,
+            result: Default::default(),
+        };
+        Ok(Response::RunStatus(Box::new(crate::commands::Run {
+            summary,
+            execution,
+        })))
+    };
+    let answer = |app: &mut Cagents, result| {
+        app.update_command_run(Action::WaitRead {
+            run,
+            result: Arc::new(result),
+        })
+        .units()
+    };
+    let headline = |app: &Cagents| match &flow(app).stage {
+        Stage::Done(outcome, _) => done_headline(outcome, None),
+        stage => panic!("{stage:?}"),
+    };
+    let start = || {
+        let mut app = app_with(vec![tidy.clone()]);
+        let _ = app.update_palette(super::super::Action::OpenCommands);
+        let _ = app.update_command_run(Action::Choose(tidy.id));
+        finish(
+            &mut app,
+            Response::Run(Box::new(RunOutcome::Started(waiting.clone()))),
+        );
+        app
+    };
+    const WAITING: &str = "Waiting for an agent slot. It starts once one is free.";
+
+    let mut app = start();
+    assert_eq!(headline(&app), WAITING);
+    assert!(flow(&app).wait_read.is_some());
+    assert_ne!(app.update_command_run(Action::WaitDue(run)).units(), 0);
+
+    // Still waiting, or nobody could say: it asks again.
+    assert_ne!(
+        answer(&mut app, read(now(RunState::Accepted, Some(RunWait::Slot)))),
+        0
+    );
+    assert_ne!(answer(&mut app, Err("the service is away".into())), 0);
+    let unread = || RunError::Unavailable("the store is busy".into());
+    assert_ne!(answer(&mut app, Ok(Response::Refused(unread()))), 0);
+    assert_eq!(headline(&app), WAITING);
+
+    // It has its slot. Following it moves nothing but the palette.
+    let before = projections();
+    drop(
+        app.update(Message::Palette(super::super::Action::SavedCommand(
+            Action::WaitRead {
+                run,
+                result: Arc::new(read(now(RunState::Running, None))),
+            },
+        ))),
+    );
+    assert_eq!(projections(), before);
+    assert_eq!(headline(&app), "Started.");
+    assert!(flow(&app).wait_read.is_none(), "nothing left to ask");
+    let _ = app.update_command_run(Action::WaitDue(run));
+    assert!(flow(&app).wait_read.is_none());
+
+    // One cancelled while it waited never started.
+    let mut app = start();
+    let _ = answer(&mut app, read(now(RunState::Cancelled, None)));
+    assert_eq!(headline(&app), "The run was cancelled.");
+
+    // One that it may not read is not asked about again.
+    let mut app = start();
+    let denied = RunError::PermissionDenied("not yours".into());
+    assert_eq!(answer(&mut app, Ok(Response::Refused(denied))), 0);
+
+    // Another run's reply is not about this one.
+    let mut app = start();
+    let _ = app.update_command_run(Action::WaitRead {
+        run: RunId::new(),
+        result: Arc::new(read(now(RunState::Running, None))),
+    });
+    assert_eq!(headline(&app), WAITING);
+
+    // While an update is prepared, it waits without asking the service.
+    app.window_exit.update_prepared = true;
+    let _ = app.update_palette(super::super::Action::SavedCommand(Action::WaitDue(run)));
+    assert!(flow(&app).wait_read.is_some());
+    app.window_exit.update_prepared = false;
+
+    // Closing the palette ends it, whatever was still on its way.
+    let _ = app.update_command_run(Action::Done);
+    assert!(app.palette.command_run.is_none());
+    let _ = app.update_command_run(Action::WaitDue(run));
+    let _ = answer(&mut app, read(now(RunState::Accepted, Some(RunWait::Slot))));
+    assert!(app.palette.command_run.is_none());
 }

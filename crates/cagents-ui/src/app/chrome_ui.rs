@@ -3617,6 +3617,8 @@ impl Cagents {
                 Some(Message::Landing(
                     super::keyboard_focus::LandingEvent::Typed(id),
                 ))
+            } else if let Some(message) = self.candidate_tab_key(id, event) {
+                Some(message)
             } else {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
             }

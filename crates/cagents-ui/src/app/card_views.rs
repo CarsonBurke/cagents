@@ -10,6 +10,13 @@ impl Cagents {
         id: CardId,
         pane: &'a PullRequestPane,
     ) -> Element<'a, Message> {
+        if let Some(branch) = &pane.branch {
+            let visit = branch.visit();
+            return self
+                .candidates_ui
+                .view_branch(branch, self.modal_is_open(), &self.daemon_health_ui.health)
+                .map(move |action| Message::BranchPage(visit, action));
+        }
         self.pull_request_card_layout(id, pane, self.pull_request_card_width(id))
     }
 
@@ -34,7 +41,8 @@ impl Cagents {
     /// the review asks its questions and from which its popover hangs: in
     /// the side panel, or else above the description.
     pub(super) fn review_summary_shown(&self, id: CardId, pane: &PullRequestPane) -> bool {
-        pane.review.shows_description() || self.pull_request_side_shown(id, pane)
+        pane.branch.is_none()
+            && (pane.review.shows_description() || self.pull_request_side_shown(id, pane))
     }
 
     pub(super) fn pull_request_card_layout<'a>(
@@ -174,7 +182,10 @@ impl Cagents {
             } else {
                 (None, width - panel_width)
             };
-            main.push(review.description_page(above, page_width).map(in_review));
+            let answering = self.answering(pane);
+            let files = collapsed && answering.list.is_some();
+            let page = review.description_page(above, page_width, answering, files);
+            main.push(page.map(in_review));
         } else if review.selected().is_some() {
             main.push(
                 repository_widget::view_with_review(
@@ -967,7 +978,10 @@ impl Cagents {
                                 crate::ui_controls::button::secondary(retry_label)
                                     .id(card_control_id(id, "retry"))
                                     .name(format!("{retry_label} {}", labels.type_label))
-                                    .disabled_reason(terminal_failure::RETRY_UNAVAILABLE)
+                                    .disabled_reason(
+                                        self.terminal_retry_refusal(id)
+                                            .unwrap_or(terminal_failure::RETRY_UNAVAILABLE),
+                                    )
                                     .into(),
                             ] } else {
                                 let mut controls = Vec::new();

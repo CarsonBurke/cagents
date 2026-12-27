@@ -387,6 +387,7 @@ impl Cagents {
         for card in restoring {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
                 runtime.set_disconnected(true);
+                runtime.abandon_waiting_commands();
                 runtime.connect = Connect::Restoring;
             } else {
                 self.show_page_while_starting(card, Connect::Restoring);

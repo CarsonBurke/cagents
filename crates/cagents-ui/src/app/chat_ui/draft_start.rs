@@ -1,7 +1,37 @@
 use super::*;
 
 impl Cagents {
+    #[cfg(test)]
     pub(super) fn connect_chat_actor(
+        admission: super::super::workspace_model_sync::WorkspaceWriteAdmission,
+        endpoint: super::super::device_keys::PaneEndpoint,
+        session: chat::Session,
+        intent: chat::Intent,
+        source: Option<HostSessionProof>,
+        terminate_source: bool,
+        shared_attachment: Option<SharedChatAttachment>,
+        pane_start: Option<crate::terminal_ipc::PaneChatStart>,
+        resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
+        attach_history_resume: Option<bool>,
+        wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
+    ) -> Result<ClientHandle, chat::StartFailure> {
+        Self::connect_chat_actor_with_environment(
+            admission,
+            endpoint,
+            session,
+            intent,
+            source,
+            terminate_source,
+            shared_attachment,
+            pane_start,
+            resume_origin,
+            attach_history_resume,
+            false,
+            wake,
+        )
+    }
+
+    pub(super) fn connect_chat_actor_with_environment(
         _admission: super::super::workspace_model_sync::WorkspaceWriteAdmission,
         endpoint: super::super::device_keys::PaneEndpoint,
         session: chat::Session,
@@ -12,6 +42,7 @@ impl Cagents {
         pane_start: Option<crate::terminal_ipc::PaneChatStart>,
         resume_origin: Option<crate::terminal_ipc::PaneResumeOrigin>,
         attach_history_resume: Option<bool>,
+        withhold_window_environment: bool,
         wake: impl Fn(Wake) + Clone + Send + Sync + 'static,
     ) -> Result<ClientHandle, chat::StartFailure> {
         let endpoint = endpoint?;
@@ -35,9 +66,17 @@ impl Cagents {
         } else if let Some(pane) = pane_start {
             ClientHandle::connect_in_pane(endpoint, pane, session, wake)
         } else if let Some(origin) = resume_origin {
-            ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
+            if withhold_window_environment {
+                ClientHandle::resume_in_pane_without_window_environment(
+                    endpoint, origin, session, intent, wake,
+                )
+            } else {
+                ClientHandle::resume_in_pane(endpoint, origin, session, intent, wake)
+            }
         } else if let Some(recreate_reader) = attach_history_resume {
             history_resume::attach(endpoint, session, recreate_reader, wake)
+        } else if withhold_window_environment && source.is_none() && !terminate_source {
+            ClientHandle::connect_without_window_environment(endpoint, session, intent, wake)
         } else {
             ClientHandle::connect(endpoint, session, intent, source, terminate_source, wake)
         }
@@ -1762,9 +1801,14 @@ impl Cagents {
             }
             Some(CardRuntime::Chat(runtime)) => {
                 let readiness = runtime.readiness(false, fresh);
+                let crashed = runtime.resumes_after_stop();
                 runtime.hold_update_resume(held);
                 let target = runtime.target;
                 self.persist();
+                // It stopped by itself, so only the reader starts it again.
+                if crashed {
+                    return Some(Task::none());
+                }
                 Some(match readiness {
                     stopped::Readiness::Recovers(press) => {
                         if waiting_for_workspace {
@@ -1942,7 +1986,15 @@ impl Cagents {
             let readiness = self
                 .chat_card_runtime_mut(target)
                 .filter(|runtime| !runtime.followups.is_empty())
-                .map(|runtime| runtime.readiness(false, fresh));
+                .map(|runtime| {
+                    if runtime.resumes_after_stop() {
+                        // It stopped by itself, so only the reader starts
+                        // it again.
+                        stopped::Readiness::Cannot
+                    } else {
+                        runtime.readiness(false, fresh)
+                    }
+                });
             match readiness {
                 Some(stopped::Readiness::Cannot) => {}
                 Some(stopped::Readiness::Recovers(press)) => {
@@ -3524,6 +3576,12 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
+        // Nothing goes to a chat that is on its way back.
+        if runtime.commands.awaits_chat()
+            || (runtime.reconnects_quietly() && !runtime.commands.only_reads_history())
+        {
+            return Task::none();
+        }
         // What the daemon last said is open, which may not be shown yet.
         let open = runtime
             .handle()
@@ -3680,8 +3738,8 @@ impl Cagents {
         })
     }
 
-    /// Asks the daemon what became of `target`'s messages that it has yet to
-    /// be asked about, instead of ever sending one again by itself.
+    /// Asks the daemon what became of `target`'s messages not confirmed that
+    /// it has yet to be asked about, none of which goes again by itself.
     pub(super) fn ask_unconfirmed(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();

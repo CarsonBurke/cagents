@@ -1187,7 +1187,7 @@ pub(super) mod tests {
     }
 
     /// Sends the answer to the question shown.
-    fn submit_answer(app: &mut Cagents, card: CardId) {
+    pub(in crate::app::chat_ui) fn submit_answer(app: &mut Cagents, card: CardId) {
         let target = chat_runtime(app, card).target;
         drop(app.enqueue_chat_command(
             target,

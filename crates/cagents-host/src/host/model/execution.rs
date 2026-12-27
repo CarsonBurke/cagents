@@ -5,10 +5,13 @@ pub(super) mod holds;
 pub(super) mod limits;
 pub(super) mod sandbox;
 pub(super) mod saved_conversation;
+pub(super) mod widening;
 
 pub(in crate::host) use admission::Selection;
 pub(crate) use admission::{EARLIER_MESSAGES, QUEUE_FULL};
-pub(super) use admission::{limit_reached, rehome_automation_agent};
+pub(super) use admission::{
+    awaits_slot, limit_reached, rehome_automation_agent, slot_occupancy_in,
+};
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun, PromptAtRisk};
 
 use super::super::chat::{CodexListenerRoots, replays};
@@ -4005,6 +4008,30 @@ impl Registry {
         };
         tracing::debug!(target: "cagents::pane_open", stage = "authority_written", terminal = %id, reserved, elapsed_us = started.elapsed().as_micros());
         authority
+    }
+
+    /// Whether this daemon reserved `id` and nothing has started under it.
+    pub(crate) fn terminal_id_unused(&self, id: TerminalId) -> bool {
+        self.reserved_terminal_ids.contains(&id)
+    }
+
+    /// The authority for the only start `session` may ever have, or None if
+    /// its reservation is spent or another daemon's. It is spent before the
+    /// process starts, so a start that fails halfway isn't tried again.
+    pub(crate) fn only_start_authority(
+        &mut self,
+        session: crate::model::TerminalSession,
+    ) -> Result<Option<Authority>, String> {
+        let Some(index) = self
+            .reserved_terminal_ids
+            .iter()
+            .position(|id| *id == session.id)
+        else {
+            return Ok(None);
+        };
+        let authority = self.fresh_agent_authority(&HostedSession::Terminal(session))?;
+        self.reserved_terminal_ids.remove(index);
+        Ok(Some(authority))
     }
 
     /// An agent may claim only an unused ID. Recheck inside the writer

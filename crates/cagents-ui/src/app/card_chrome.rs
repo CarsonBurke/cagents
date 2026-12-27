@@ -1316,12 +1316,17 @@ impl Cagents {
             Some(CardKind::Terminal(session)) if account::login::is_codex_browser(&session.launch)
         ) && account::login::callback_failed(reason))
         .then(|| self.browser_sign_in_busy(card));
+        let setup = matches!(
+            self.card_state(card).map(|state| &state.kind),
+            Some(CardKind::Terminal(session))
+                if crate::upgrade::is_worktree_setup_recipe(&session.launch)
+        );
         let failure = if crate::workspace_model::refused_for_closed_project(reason)
             && self.closed_terminal_agent_project(card).is_some()
         {
             terminal_failure::project_closed_creation_failure()
         } else {
-            terminal_failure::creation_failure(reason, login_busy)
+            terminal_failure::creation_failure(reason, login_busy, setup)
         };
         self.sidebar_state.clear_agent_activity(card);
         self.mark_runtime_failed(card, failure.message().to_owned());

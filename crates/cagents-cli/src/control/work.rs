@@ -683,59 +683,23 @@ fn setup_with(
                     ),
                 });
             };
-            let mut command = std::process::Command::new("/bin/sh");
-            command.arg("-c").arg(recipe).current_dir(&worktree);
-            for key in [
-                "GIT_DIR",
-                "GIT_WORK_TREE",
-                "GIT_INDEX_FILE",
-                "GIT_COMMON_DIR",
-                "GIT_OBJECT_DIRECTORY",
-                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                "GIT_PREFIX",
-            ] {
-                command.env_remove(key);
-            }
-            let output = command.output().map_err(|error| {
-                AppError::new(
-                    "work_setup_failed",
-                    format!("Failed to launch worktree setup command: {error}"),
-                )
-            })?;
+            let output =
+                run_setup_commands(recipe, &worktree, !human_output()).map_err(|error| {
+                    AppError::new(
+                        "work_setup_failed",
+                        format!("Failed to launch worktree setup command: {error}"),
+                    )
+                })?;
             let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
             let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
             let exit_code = output.status.code();
             if !output.status.success() {
-                let mut message = format!(
-                    "Worktree setup command failed in {} ({}); worktree and completed copies were kept",
-                    worktree.display(),
-                    output.status
-                );
-                // Many tools report what went wrong on standard output.
-                for (stream, said) in [("stdout", &stdout), ("stderr", &stderr)] {
-                    if let Some(said) = last_lines(stream, said) {
-                        message.push_str(&said);
-                    }
-                }
-                return Err(AppError {
-                    kind: "work_setup_failed",
-                    message,
-                    details: Some(json!({
-                        "exit_code": exit_code,
-                        "stdout": stdout,
-                        "stderr": stderr,
-                    })),
-                });
-            }
-            let mut lines = vec![format!(
-                "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
-                worktree.display(),
-                prepared.copied.len(),
-                prepared.skipped_paths.len(),
-                prepared.missing_patterns.len()
-            )];
-            if !stdout.trim().is_empty() {
-                lines.push(stdout.trim_end().to_owned());
+                return Err(setup_command_failed(
+                    &worktree,
+                    output.status,
+                    &stdout,
+                    &stderr,
+                ));
             }
             Ok(CommandOutput {
                 command: "work.setup.run",
@@ -750,7 +714,13 @@ fn setup_with(
                     "stderr": stderr,
                     "prepared": prepared,
                 }),
-                human: lines.join("\n"),
+                human: format!(
+                    "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
+                    worktree.display(),
+                    prepared.copied.len(),
+                    prepared.skipped_paths.len(),
+                    prepared.missing_patterns.len()
+                ),
             })
         }
     }
@@ -774,6 +744,34 @@ fn last_lines(stream: &str, said: &str) -> Option<String> {
             None => format!("\n{stream}:\n{said}"),
         },
     )
+}
+
+/// A setup command's failure, with what it said if that was captured.
+fn setup_command_failed(
+    worktree: &Path,
+    status: std::process::ExitStatus,
+    stdout: &str,
+    stderr: &str,
+) -> AppError {
+    let mut message = format!(
+        "Worktree setup command failed in {} ({status}); worktree and completed copies were kept",
+        worktree.display(),
+    );
+    // Many tools report what went wrong on standard output.
+    for (stream, said) in [("stdout", stdout), ("stderr", stderr)] {
+        if let Some(said) = last_lines(stream, said) {
+            message.push_str(&said);
+        }
+    }
+    AppError {
+        kind: "work_setup_failed",
+        message,
+        details: Some(json!({
+            "exit_code": status.code(),
+            "stdout": stdout,
+            "stderr": stderr,
+        })),
+    }
 }
 
 enum PlanDecision {
@@ -895,6 +893,39 @@ fn decide_removal_for(
         ));
     }
     Ok(PlanDecision::Proceed { keep, token })
+}
+
+/// Runs the prepared setup `recipe` in `worktree`. Its output is the caller's
+/// own, and so is a terminal's input, as in the app's setup terminal, unless
+/// `captured` for `--json`, which prints one result at the end.
+fn run_setup_commands(
+    recipe: &str,
+    worktree: &Path,
+    captured: bool,
+) -> std::io::Result<std::process::Output> {
+    use std::{io::IsTerminal as _, process::Stdio};
+    let mut command = std::process::Command::new("/bin/sh");
+    command.arg("-c").arg(recipe).current_dir(worktree);
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+    ] {
+        command.env_remove(key);
+    }
+    if !captured {
+        // An agent's shell can hold an open input that never says anything, and
+        // a script's may be its own list: only somebody at a terminal answers.
+        if std::io::stdin().is_terminal() {
+            command.stdin(Stdio::inherit());
+        }
+        command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    }
+    command.output()
 }
 
 fn remove(

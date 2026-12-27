@@ -16,6 +16,7 @@ mod browser_menu;
 #[cfg(target_os = "linux")]
 mod browser_view;
 mod browser_window;
+mod candidate_comments;
 mod candidates_pane;
 mod card_index;
 #[cfg(test)]
@@ -196,6 +197,7 @@ pub use cagents_ui_settings::{SettingsCategory, SettingsField};
 use cagents_ui_settings::{
     SettingsDecision, SettingsDraft, SettingsFeedback, refusal, settings_update,
 };
+mod candidates_deletion;
 mod candidates_selection_ui;
 mod same_names;
 mod shared_views;
@@ -615,6 +617,7 @@ pub struct Cagents {
     work_ui: crate::work_ui::State,
     worktrees_ui: crate::worktrees_ui::State,
     candidates_ui: crate::candidates_ui::State,
+    comment_chats: candidate_comments::Chats,
     /// Whether this window opens again by itself once closed, with what it
     /// saved: see [`instance::window_comes_back`].
     window_comes_back: bool,
@@ -822,40 +825,6 @@ impl Cagents {
         let focus = self.focus_workspace_card(id);
         let read = self.note_chosen(id);
         Task::batch([focus, read])
-    }
-
-    /// Brings `card` into view as [`Self::choose_workspace_card`] does, and
-    /// leaves the keyboard in `list`, where it was opened from, unless that
-    /// takes some of `list` out of view.
-    fn show_beside(&mut self, card: CardId, list: CardId) -> Task<Message> {
-        if self.closes_out_of_sight(card) {
-            return Task::none();
-        }
-        let back = self.bring_back(card);
-        let opened = self.open_in_slot(card).unwrap_or_else(Task::none);
-        let update = match self.workspace.focus(card) {
-            Ok(update) => update,
-            Err(error) => {
-                self.report_strip_error(StripAttempt::Focus, Some(card), &error);
-                return Task::batch([back, opened]);
-            }
-        };
-        // The list has the focus again before the panes hear of the move, so
-        // the keyboard never leaves it.
-        let kept = self
-            .workspace
-            .rests_in_view(list)
-            .then(|| self.workspace.focus_without_scrolling(list).ok())
-            .flatten();
-        let shown = self.apply_viewport(update, true, DurableChange::None);
-        let kept = match kept {
-            Some(update) => Task::batch([
-                self.apply_viewport(update, false, DurableChange::None),
-                self.note_chosen(list),
-            ]),
-            None => self.note_chosen(card),
-        };
-        Task::batch([back, opened, shown, kept])
     }
 
     /// Whether the wheel over `id` reads or chooses anything, so only those
@@ -1626,7 +1595,7 @@ impl Application for Cagents {
         reconcile_restored_projects(&mut projects, &mut worktrees, &durable.project_order);
         let browser_agents =
             browser_agents::State::beside(session.as_ref().map(|session| session.database_path()));
-        let mut retired = worktree_ui::retire_missing_worktrees(&mut worktrees);
+        let mut retired = worktree_ui::retire_missing_worktrees(&projects, &mut worktrees);
         retired.extend(worktree_ui::retire_key_rows(&projects, &mut worktrees));
         let scope_project = durable.active_worktree.as_ref().and_then(|scope| {
             worktrees
@@ -1857,6 +1826,7 @@ impl Application for Cagents {
             work_ui: crate::work_ui::State::default(),
             worktrees_ui: crate::worktrees_ui::State::default(),
             candidates_ui: crate::candidates_ui::State::default(),
+            comment_chats: candidate_comments::Chats::new(),
             window_comes_back: instance::window_comes_back(),
             automation_approval: automation_approval::State::default(),
             chrome_ui: chrome_ui::State::default()

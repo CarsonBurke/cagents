@@ -60,7 +60,7 @@ pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
-pub(in crate::host) use crashed::{CrashResume, crash_resume};
+pub(in crate::host) use crashed::{CrashResume, crash_resume, resumes_after_stop};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -3606,6 +3606,17 @@ pub(super) fn stop_seen(
         unanswered.settle()?;
     }
     Ok(late)
+}
+
+/// Refuses `client` unless it has attached the conversation.
+pub(super) fn require_attached(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<(), ProtocolError> {
+    host.chat_presentation()
+        .command_target(client, chat_id, false)
+        .map(|_| ())
 }
 
 /// The conversation, if `client` can stop one task its agent left running.

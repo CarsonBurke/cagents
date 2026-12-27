@@ -327,7 +327,10 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Chat(_)) => workspace_widget::FocusedPane::Chat,
-            Some(CardRuntime::PullRequests(_)) => workspace_widget::FocusedPane::Review,
+            // The review beneath a branch is out of reach.
+            Some(CardRuntime::PullRequests(pane)) if pane.branch.is_none() => {
+                workspace_widget::FocusedPane::Review
+            }
             Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                 workspace_widget::FocusedPane::Review
             }
@@ -386,6 +389,7 @@ impl Cagents {
                 | pull_request_review::Action::Close
         ) {
             pane.pending_number = None;
+            pane.branch = None;
             // Opened again, it is seen again, and one the daemon couldn't
             // keep the last time is told once more.
             pane.read = None;
@@ -398,6 +402,24 @@ impl Cagents {
         if selects {
             pane.opened_file = None;
         }
+        let (returns, empties) = match &action {
+            pull_request_review::Action::Discussion(action) => {
+                use pull_request_review::discussion_ui::Action as Discussion;
+                let action = unfenced(action);
+                (
+                    matches!(action, Discussion::ToggleSteward),
+                    matches!(
+                        action,
+                        Discussion::CommentBox(_)
+                            | Discussion::Send
+                            | Discussion::HandedOver(_)
+                            | Discussion::Finished { .. }
+                            | Discussion::Settle { .. }
+                    ),
+                )
+            }
+            _ => (asked, false),
+        };
         let wanted = match &action {
             pull_request_review::Action::Open(target) => Some(target.pull_request.number),
             pull_request_review::Action::OpenNumber(number)
@@ -424,6 +446,9 @@ impl Cagents {
         // The description comes before the first file.
         let comment_left = file.is_some() && pane.review.selected() != file.as_ref();
         pane.keep_origin();
+        // The keyboard comes back to the box from a file, and from a button
+        // that marked the pull request.
+        pane.focus_answer |= pane.from_candidates.is_some() && returns;
         // A draft can keep the pane from opening another. The person asked
         // for that one, not for what is new in this.
         let refused = wanted.is_some_and(|wanted| {
@@ -484,6 +509,9 @@ impl Cagents {
         if let Some(quote) = applied.ask_about {
             tasks.push(self.ask_agent_about_quote(card, quote));
         }
+        if let Some(triage) = applied.triage {
+            tasks.push(self.triage_candidate(card, triage));
+        }
         if let Some(said) = applied.refused {
             self.status = Some(TransientNotice::warning(Raised::Asked, said));
         }
@@ -533,6 +561,7 @@ impl Cagents {
         if from_row || comment_left {
             tasks.push(self.read_opened_file(card));
         }
+        tasks.push(self.settle_candidate(card, empties));
         Task::batch(tasks)
     }
 
@@ -880,6 +909,16 @@ impl Cagents {
     }
 }
 
+/// What a control of the page asks for, without the revision it was drawn at.
+fn unfenced(
+    mut action: &pull_request_review::discussion_ui::Action,
+) -> &pull_request_review::discussion_ui::Action {
+    while let pull_request_review::discussion_ui::Action::Fenced { action: inner, .. } = action {
+        action = inner;
+    }
+    action
+}
+
 /// Whether the person is looking at the pull request as they do this, unlike
 /// a read that comes back or a refresh.
 fn attends(action: &pull_request_review::Action) -> bool {
@@ -890,16 +929,13 @@ fn attends(action: &pull_request_review::Action) -> bool {
         }
         Action::Description(action) => return !action.is_completion(),
         Action::Discussion(action) => {
-            let mut action = action;
-            while let Discussion::Fenced { action: inner, .. } = action {
-                action = inner;
-            }
             return !matches!(
-                action,
+                unfenced(action),
                 Discussion::Loaded { .. }
                     | Discussion::Finished { .. }
                     | Discussion::Reanchored { .. }
                     | Discussion::HandedOver(_)
+                    | Discussion::PutBack { comment: None, .. }
             );
         }
         _ => {}
@@ -1285,7 +1321,9 @@ mod tests {
     /// there, until the pane's own list is gone back to.
     #[test]
     fn a_step_goes_through_the_candidates_a_pull_request_was_opened_from() {
+        use crate::pull_request_review::discussion_ui::Action as Discussion;
         use crate::work::{Board, Column, Item, ItemKey, PullRequestState};
+        use iced::widget::text_editor;
         // GitHub's last answer didn't have 9, which is listed all the same.
         let (mut app, _) = pull_request_test_app(&[8, 7, 5]);
         app.settings.candidates_enabled = true;
@@ -1405,6 +1443,70 @@ mod tests {
         assert_eq!(step(&mut app, true), (Some(7), Some(last.into())));
         assert_eq!(step(&mut app, false), (Some(9), None));
 
+        // So does Enter in the box beneath, once with what was written there
+        // on its way to an agent. It comes back if it didn't arrive.
+        let answer = |app: &mut Cagents, action| {
+            // As the drawn box says it.
+            let action = pane(app, card).review.review_action(action);
+            drop(app.update(Message::PullRequestReview { card, action }));
+        };
+        let load = |app: &mut Cagents, number| {
+            let mut loaded = review::loaded(Vec::new(), Vec::new());
+            loaded.pull_request = review::pull_request(number);
+            loaded.range.number = number;
+            let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
+                panic!("a pull request pane");
+            };
+            review::finish_load(&mut open.review, loaded);
+        };
+        assert_eq!(step(&mut app, false), (Some(5), None));
+        // The box has the keyboard while the pull request loads.
+        let boxed = pane(&app, card).review.triage_id().cloned();
+        assert_eq!(boxed, Some(app.card_keyboard_focus(card)));
+        load(&mut app, 5);
+        answer(&mut app, Discussion::Send);
+        assert_eq!(shown(&app), Some(9));
+        assert!(app.candidates_ui.unsent_comments().is_empty());
+
+        assert_eq!(step(&mut app, false), (Some(5), None));
+        load(&mut app, 5);
+        let written = text_editor::Edit::Paste(Arc::new("Split this".to_owned()));
+        let written = text_editor::Action::Edit(written);
+        answer(&mut app, Discussion::CommentBox(written));
+        answer(&mut app, Discussion::Send);
+        assert_eq!(shown(&app), Some(9));
+        let sent = app.candidates_ui.unsent_comments();
+        assert_eq!(sent[0].text, "Split this");
+        drop(app.update(Message::CommentAnswered {
+            comment: sent[0].id,
+            result: Err(crate::candidates::CommentOutcome::NotSent(
+                "No agent.".into(),
+            )),
+        }));
+        assert_eq!(step(&mut app, false), (Some(5), None));
+        load(&mut app, 5);
+        answer(&mut app, Discussion::TurnPage { forward: true });
+        assert_eq!(pane(&app, card).review.answer_text(), "Split this");
+        assert_eq!(app.candidates_ui.unsent_comments().len(), 1);
+
+        // Taken out of the box, or sent again from there, it stays away.
+        let select = text_editor::Action::SelectAll;
+        answer(&mut app, Discussion::CommentBox(select));
+        let delete = text_editor::Action::Edit(text_editor::Edit::Delete);
+        answer(&mut app, Discussion::CommentBox(delete));
+        assert_eq!(pane(&app, card).review.answer_text(), "");
+        assert!(app.candidates_ui.unsent_comments().is_empty());
+        assert_eq!(step(&mut app, true), (Some(9), None));
+
+        // Come back to from anywhere else, it is still one of the candidates.
+        // One opened in its place from there isn't.
+        let project = app.sidebar_model.projects[0].id;
+        for (number, from_candidates) in [(9, Some(9)), (8, None), (9, None)] {
+            drop(app.review_pull_request(project, number, false));
+            assert_eq!(shown(&app), Some(number));
+            assert_eq!(pane(&app, card).from_candidates, from_candidates);
+        }
+
         // Back in the pane's own list, the next is that list's.
         let mut send = |action| drop(app.update(Message::PullRequestReview { card, action }));
         send(Action::Close);
@@ -1480,34 +1582,6 @@ mod tests {
             drop(app.review_pull_request(project, 7, changes));
             let selected = pane(&app, card).review.selected();
             assert_eq!(selected.map(|path| path.display()).as_deref(), file);
-        }
-    }
-
-    /// Opened with a key from a list still whole in view beside it, a pull
-    /// request leaves the keyboard there, so the next one is an arrow away.
-    #[test]
-    fn a_pull_request_opened_with_a_key_leaves_the_keyboard_in_its_list() {
-        for (fraction, stays) in [(0.4, true), (1.0, false)] {
-            let (mut app, project) = pull_request_test_app(&[7, 8]);
-            app.settings.default_column_fraction = fraction;
-            drop(app.workspace.resize_viewport(3000.0));
-            drop(app.open_utility_card(CardKind::Work));
-            let list = app.utility_card(&CardKind::Work).unwrap();
-            for number in [7, 8] {
-                drop(app.review_pull_request_from(Some(list), project, number, false));
-                let card = app
-                    .durable
-                    .cards
-                    .iter()
-                    .find(|card| matches!(card.kind, CardKind::PullRequests(_)))
-                    .unwrap()
-                    .id;
-                drop(app.update(Message::ShowBeside { card, list }));
-                assert!(app.workspace.rests_in_view(card));
-                let holds = if stays { list } else { card };
-                assert_eq!(app.workspace.focused(), Some(holds));
-                assert_eq!(app.durable.focused, Some(holds));
-            }
         }
     }
 
@@ -2667,11 +2741,11 @@ mod tests {
         assert!(pane(&app, step_card).review.is_on(7));
         assert!(app.workspace.card(review_card).is_none());
 
-        // Keyboard-opening PR #7 beside the Candidates list also stays in
+        // Opening PR #7 with a key in the Candidates list also stays in
         // Channel B instead of moving to Channel A.
         drop(app.step_pull_request(step_card, true));
         assert!(pane(&app, step_card).review.is_on(9));
-        drop(app.review_pull_request_from(Some(list), project, 7, false));
+        drop(app.review_pull_request_in_current_strip(project, 7, false));
         assert_eq!(app.durable.active_channel, Some(candidates_channel));
         assert!(app.workspace.card(list).is_some());
         assert!(app.workspace.card(step_card).is_some());

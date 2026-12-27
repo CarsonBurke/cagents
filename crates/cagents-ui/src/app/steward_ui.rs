@@ -16,6 +16,7 @@ use crate::{
     },
     candidates_ui, design,
     steward_ui::Command,
+    work_ui::CardRef,
 };
 
 #[derive(Debug, Default)]
@@ -60,9 +61,10 @@ impl State {
 }
 
 /// Where a change was asked for, which is told when it fails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
-    Candidates,
+    /// The list, for these of the rows selected there.
+    Candidates(Vec<CardRef>),
     /// The candidate's page opened as this visit.
     Candidate(u64),
     PullRequest(CardId),
@@ -74,6 +76,7 @@ pub enum Action {
     Changed {
         ticket: u64,
         place: Place,
+        asked: Request,
         result: Result<Option<Queue>, String>,
     },
     /// The work of the worktree at `path`, called `label`, was marked from its
@@ -120,9 +123,11 @@ impl Cagents {
         match command {
             Command::Ask(change) => {
                 let ticket = self.steward.ask();
+                let asked = change.clone();
                 request(change, move |result| Action::Changed {
                     ticket,
                     place,
+                    asked,
                     result,
                 })
             }
@@ -206,9 +211,15 @@ impl Cagents {
             Action::Changed {
                 ticket,
                 place,
+                asked,
                 result,
             } => match result {
-                Ok(queue) => self.steward_queue_changed(ticket, queue),
+                Ok(queue) => {
+                    if let (Place::Candidates(rows), Some(queue)) = (&place, &queue) {
+                        self.candidates_ui.steward_answered(rows, &asked, queue);
+                    }
+                    self.steward_queue_changed(ticket, queue)
+                }
                 Err(error) => self.steward_change_failed(
                     place,
                     "The steward queue couldn’t be changed.",
@@ -464,13 +475,13 @@ impl Cagents {
                     )))
                 });
                 let done = cosmic::task::message(Message::Steward(Action::OpenedRun {
-                    place,
+                    place: place.clone(),
                     result: Ok(opened),
                 }));
                 labels.chain(model).chain(done)
             }
             Err(error) => cosmic::task::message(Message::Steward(Action::OpenedRun {
-                place,
+                place: place.clone(),
                 result: Err(error),
             })),
         })
@@ -508,7 +519,7 @@ impl Cagents {
         error: String,
     ) -> Task<Message> {
         match place {
-            Place::Candidates => {
+            Place::Candidates(_) => {
                 self.status = Some(
                     TransientNotice::warning(Raised::Asked, what)
                         .with_details(design::failure_cause(&error)),
@@ -750,11 +761,74 @@ mod tests {
         assert!(app.steward.queue.is_some());
         drop(app.update_steward_ui(Action::Changed {
             ticket: 3,
-            place: Place::Candidates,
+            place: Place::Candidates(Vec::new()),
+            asked: Request::Read,
             result: Err("Couldn't change the steward queue.".into()),
         }));
         assert!(app.steward.queue.is_some());
         assert!(app.status.is_some(), "the person is told");
+    }
+
+    /// Rows that were stewarded together are let go of once the queue has
+    /// them, and stay selected where nothing came of it.
+    #[test]
+    fn the_rows_marked_together_are_let_go_of_once_the_queue_has_them() {
+        use crate::{
+            candidates::steward::{Entry, State as At},
+            candidates_ui::test_support as list,
+            work::ItemKey,
+        };
+        let name = |number: usize| ItemRef {
+            project: "/atlas/.git".into(),
+            key: ItemKey::Branch(format!("fix/{number}")),
+            pull_request: None,
+        };
+        let entry = |number, mode, firing| Entry {
+            id: uuid::Uuid::new_v4(),
+            item: name(number),
+            mode,
+            state: At::Queued,
+            queued_at_unix_ms: 1,
+            queued_by: None,
+            finished_at_unix_ms: None,
+            automation: None,
+            firing,
+            agent: None,
+            note: None,
+        };
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let items: Vec<_> = (0..3).map(name).collect();
+        let listed = (0..3)
+            .map(|number| list::branch("atlas", &format!("fix/{number}"), "Zoom", 1))
+            .collect();
+        app.candidates_ui = list::viewing(list::board(&["atlas"], listed), Vec::new());
+        let selected = |app: &Cagents| app.candidates_ui.selected().len();
+        drop(app.candidates_ui.update(candidates_ui::Action::SelectAll));
+        assert_eq!(selected(&app), 3);
+        let rows = app.candidates_ui.selected();
+        let answered = |ticket, result| Action::Changed {
+            ticket,
+            place: Place::Candidates(rows.clone()),
+            asked: Request::Mark {
+                items: items.clone(),
+                mode: Mode::Merge,
+            },
+            result,
+        };
+        drop(app.update_steward_ui(answered(1, Err("The daemon is restarting.".into()))));
+        assert_eq!(selected(&app), 3, "a lost request leaves them all");
+        drop(app.update_steward_ui(answered(2, Ok(None))));
+        assert_eq!(selected(&app), 3, "a daemon without a queue took none");
+        // A run already works on the last, leaving its merge to the person.
+        let entries = vec![
+            entry(0, Mode::Merge, None),
+            entry(1, Mode::Merge, None),
+            entry(2, Mode::Soft, Some(uuid::Uuid::new_v4())),
+        ];
+        drop(app.update_steward_ui(answered(3, Ok(Some(Queue { entries })))));
+        let left = app.candidates_ui.selected();
+        let keys: Vec<_> = left.iter().map(|row| &row.key).collect();
+        assert_eq!(keys, [&ItemKey::Branch("fix/2".into())]);
     }
 
     #[test]
@@ -882,7 +956,7 @@ mod tests {
         let agent = crate::model::AgentId::from_uuid(failed.id.as_uuid());
         Arc::make_mut(&mut app.durable).cards.push(failed);
 
-        drop(app.steward_command(Command::OpenAgent(agent), Place::Candidates));
+        drop(app.steward_command(Command::OpenAgent(agent), Place::Candidates(Vec::new())));
         let notice = app.status.take().expect("the person is told");
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(
@@ -897,7 +971,7 @@ mod tests {
 
         drop(app.steward_command(
             Command::OpenAgent(crate::model::AgentId::new()),
-            Place::Candidates,
+            Place::Candidates(Vec::new()),
         ));
         let missing = app.status.take().expect("the person is told");
         assert_eq!(missing.severity, NoticeSeverity::Warning);
@@ -929,7 +1003,7 @@ mod tests {
             updated_at_unix_ms: 1,
         };
         drop(app.update_steward_ui(Action::OpenedRun {
-            place: Place::Candidates,
+            place: Place::Candidates(Vec::new()),
             result: Ok(OpenedRun::Saved(Box::new(saved))),
         }));
         assert!(app.status.is_none());
@@ -945,7 +1019,7 @@ mod tests {
         let unavailable =
             "This run ended before its chat started. Check Automations for its details.";
         drop(app.update_steward_ui(Action::OpenedRun {
-            place: Place::Candidates,
+            place: Place::Candidates(Vec::new()),
             result: Ok(OpenedRun::Unavailable(unavailable)),
         }));
         let notice = app.status.take().expect("unavailable run warns");
@@ -984,7 +1058,7 @@ mod tests {
         Arc::make_mut(&mut app.durable).cards.push(closed);
         assert_eq!(app.automation_for_card(card_id), Some(automation));
 
-        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
         assert!(app.status.is_none(), "{:?}", app.status);
         assert!(app.durable.cards.iter().any(|card| {
             card.existence.is_open()
@@ -1041,7 +1115,7 @@ mod tests {
         app.recently_closed.push((recent, None));
         assert!(app.closed_pane(card_id).is_none());
 
-        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
         assert!(app.status.is_none(), "{:?}", app.status);
         assert!(app.durable.cards.iter().any(|card| {
             card.existence.is_open()
@@ -1088,7 +1162,7 @@ mod tests {
             entries: vec![entry.clone()],
         }));
 
-        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
         let notice = app.status.take().expect("active closed run warns");
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(
@@ -1108,7 +1182,7 @@ mod tests {
             entries: vec![entry],
         }));
 
-        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
         assert!(app.status.is_none(), "{:?}", app.status);
         assert!(app.durable.cards.iter().any(|card| {
             card.existence.is_open()
@@ -1149,7 +1223,7 @@ mod tests {
             }],
         }));
 
-        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates));
+        drop(app.steward_command(Command::OpenAgent(agent_id), Place::Candidates(Vec::new())));
         let notice = app.status.take().expect("held run absent from model warns");
         assert_eq!(notice.severity, NoticeSeverity::Warning);
         assert_eq!(
@@ -1170,7 +1244,7 @@ mod tests {
         live_agent.closed = false;
         live_agent.session = Some(HostedSession::Chat(session));
         drop(app.update_steward_ui(Action::OpenedRun {
-            place: Place::Candidates,
+            place: Place::Candidates(Vec::new()),
             result: Ok(OpenedRun::Run {
                 agent: Box::new(live_agent),
                 active: true,

@@ -140,6 +140,13 @@ impl Runtime {
         {
             self.schedule_shown = None;
         }
+        if !snapshot.exited {
+            if std::mem::take(&mut self.after_stop) == AfterStop::Known(true) {
+                self.restarted_after_stop = true;
+            } else if self.snapshot.busy && !snapshot.busy {
+                self.restarted_after_stop = false;
+            }
+        }
         // cagents drops a stopped item from the schedule itself; only a
         // stop the agent was asked to carry out can end with it kept.
         if !snapshot.capabilities.stops_schedule

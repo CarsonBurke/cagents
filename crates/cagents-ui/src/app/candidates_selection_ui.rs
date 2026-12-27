@@ -1,8 +1,10 @@
-//! Confirming the dismissal of the candidates selected in the list: one
-//! question for the whole group, naming every candidate, and, when the
-//! person also deletes their worktrees, everything a worktree's own
-//! deletion would say first. The worktrees then go through the same checked
-//! deletion as a worktree deleted from the sidebar.
+//! Confirming what is asked of the work selected in Candidates.
+//!
+//! Dismissing candidates is one question for the whole group, naming every
+//! candidate, and, when the person also deletes their worktrees, everything a
+//! worktree's own deletion would say first. The worktrees then go through the
+//! same checked deletion as a worktree deleted from the sidebar. Deleting
+//! worktrees alone is [`super::candidates_deletion`].
 use super::*;
 use crate::candidates::{Candidate, CandidateId};
 use crate::model::WorktreeId;
@@ -25,6 +27,8 @@ pub enum Action {
     DeleteWorktrees(bool),
     /// Ask again what deleting the worktrees would lose.
     CheckAgain,
+    /// Go on without the worktrees still being checked.
+    StopChecking,
     Confirm,
     Dismiss,
 }
@@ -32,8 +36,15 @@ pub enum Action {
 /// A worktree as this window lists it.
 pub(super) type Listed = (ProjectId, WorktreeId, PathBuf);
 
+/// The question open about what is selected.
 #[derive(Debug)]
-pub(super) struct Dialog {
+pub(super) enum Dialog {
+    Dismissal(Dismissal),
+    Deletion(candidates_deletion::Deletion),
+}
+
+#[derive(Debug)]
+pub(super) struct Dismissal {
     members: Vec<Member>,
     delete_worktrees: bool,
     /// Whether the daemon was asked what deleting them would lose.
@@ -48,11 +59,12 @@ struct Member {
     title: String,
     /// The project and branch, which tell sibling attempts apart.
     detail: String,
-    /// The worktree this window lists for it, which can be deleted with it.
+    /// The worktree this window lists for it, which can be deleted with it
+    /// unless its project can't be read.
     worktree: Option<Listed>,
 }
 
-impl Dialog {
+impl Dismissal {
     /// The distinct worktrees the dismissal can delete: candidates sharing
     /// a checkout count it once.
     fn worktrees(&self) -> impl Iterator<Item = (ProjectId, WorktreeId, &Path)> {
@@ -80,7 +92,7 @@ fn candidates(count: usize) -> String {
     }
 }
 
-fn worktrees(count: usize) -> String {
+pub(super) fn worktrees(count: usize) -> String {
     match count {
         1 => "1 worktree".to_owned(),
         count => format!("{count} worktrees"),
@@ -100,6 +112,7 @@ impl Cagents {
                 let worktree = (!candidate.worktree_gone)
                     .then(|| self.listed_worktree(&candidate.worktree))
                     .flatten()
+                    .filter(|(project, _)| self.unreadable_deletion_blocker(*project).is_none())
                     .map(|(project, worktree)| (project, worktree, candidate.worktree.clone()));
                 Member {
                     id: candidate.id,
@@ -113,13 +126,13 @@ impl Cagents {
                 }
             })
             .collect();
-        let dialog = Dialog {
+        let dialog = Dismissal {
             members,
             delete_worktrees: false,
             checked: false,
             _checks: Vec::new(),
         };
-        self.candidates_selection_ui.dialog = Some(dialog);
+        self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
         self.focus_candidates_dismissal()
     }
 
@@ -140,7 +153,7 @@ impl Cagents {
     /// can't free it.
     fn going<'a>(
         &'a self,
-        dialog: &'a Dialog,
+        dialog: &'a Dismissal,
     ) -> impl Iterator<Item = (ProjectId, WorktreeId, &'a Path)> {
         dialog
             .worktrees()
@@ -148,12 +161,16 @@ impl Cagents {
     }
 
     /// Where the open dismissal question takes the keyboard: its action, or
-    /// Cancel while a worktree to delete can't go or would lose something.
+    /// Cancel while a worktree to delete can't go, or would lose something or
+    /// close a terminal.
     pub(super) fn candidates_dismissal_focus(&self) -> Option<widget::Id> {
-        let dialog = self.candidates_selection_ui.dialog.as_ref()?;
+        let dialog = match self.candidates_selection_ui.dialog.as_ref()? {
+            Dialog::Dismissal(dialog) => dialog,
+            Dialog::Deletion(deletion) => return Some(self.candidates_deletion_focus(deletion)),
+        };
         let ready = !dialog.delete_worktrees
             || self.dismissal_blockers(dialog).is_empty()
-                && self.worktree_deletion_expected(
+                && self.group_deletion_expected(
                     &self
                         .going(dialog)
                         .map(|(_, worktree, path)| (worktree, path))
@@ -166,7 +183,7 @@ impl Cagents {
         ))
     }
 
-    fn focus_candidates_dismissal(&self) -> Task<Message> {
+    pub(super) fn focus_candidates_dismissal(&self) -> Task<Message> {
         self.candidates_dismissal_focus()
             .map_or_else(Task::none, |focus| {
                 iced::widget::operation::focus(focus).map(cosmic::Action::App)
@@ -174,7 +191,7 @@ impl Cagents {
     }
 
     /// Why each worktree to delete can't go yet, as the sidebar says it.
-    fn dismissal_blockers(&self, dialog: &Dialog) -> HashMap<WorktreeId, String> {
+    fn dismissal_blockers(&self, dialog: &Dismissal) -> HashMap<WorktreeId, String> {
         if !dialog.delete_worktrees {
             return HashMap::new();
         }
@@ -186,7 +203,7 @@ impl Cagents {
             .collect()
     }
 
-    fn check_dismissal(&mut self, dialog: &mut Dialog) -> Task<Message> {
+    fn check_dismissal(&mut self, dialog: &mut Dismissal) -> Task<Message> {
         let worktrees = dialog
             .worktrees()
             .map(|(project, worktree, _)| (project, worktree))
@@ -204,7 +221,7 @@ impl Cagents {
 
     /// Whether a worktree's review is still due or refused, so there is
     /// nothing to confirm.
-    fn dismissal_waits(&self, dialog: &Dialog) -> bool {
+    fn dismissal_waits(&self, dialog: &Dismissal) -> bool {
         dialog.delete_worktrees
             && self
                 .going(dialog)
@@ -212,8 +229,12 @@ impl Cagents {
     }
 
     pub(super) fn update_candidates_selection(&mut self, action: Action) -> Task<Message> {
-        let Some(mut dialog) = self.candidates_selection_ui.dialog.take() else {
-            return Task::none();
+        let mut dialog = match self.candidates_selection_ui.dialog.take() {
+            Some(Dialog::Dismissal(dialog)) => dialog,
+            Some(Dialog::Deletion(deletion)) => {
+                return self.update_candidates_deletion(deletion, action);
+            }
+            None => return Task::none(),
         };
         match action {
             Action::Dismiss => self.focus_after_dialog(),
@@ -225,20 +246,25 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                self.candidates_selection_ui.dialog = Some(dialog);
+                self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
                 check
+            }
+            // Only a deletion of worktrees alone leaves some out.
+            Action::StopChecking => {
+                self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
+                Task::none()
             }
             Action::CheckAgain => {
                 let focus = iced::widget::operation::focus(close_focus_id());
                 let check = self.check_dismissal(&mut dialog);
-                self.candidates_selection_ui.dialog = Some(dialog);
+                self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
                 Task::batch([focus.map(cosmic::Action::App), check])
             }
             Action::Confirm => {
                 // Any blocker holds the whole group, so the confirmation
                 // never carries out a subset the person did not choose.
                 if self.dismissal_waits(&dialog) || !self.dismissal_blockers(&dialog).is_empty() {
-                    self.candidates_selection_ui.dialog = Some(dialog);
+                    self.candidates_selection_ui.dialog = Some(Dialog::Dismissal(dialog));
                     return self.focus_candidates_dismissal();
                 }
                 // What the dialog showed is what goes: a worktree that turns
@@ -311,18 +337,7 @@ impl Cagents {
             .filter_map(|id| confirmed.remove(id))
             .filter(|((_, worktree, _), _)| seen.insert(*worktree))
             .collect();
-        let paths: Vec<&Path> = targets
-            .iter()
-            .map(|((_, _, path), _)| path.as_path())
-            .collect();
-        // Deleting the worktree the window is in moves the window to its
-        // project, and the list the person was triaging from goes with the
-        // worktree's tabs. They asked to dismiss, not to leave, so the list
-        // comes back where the window lands.
         let before = self.active_workspace.clone();
-        let leaving = before
-            .as_deref()
-            .is_some_and(|active| paths.iter().any(|path| active.starts_with(path)));
         let mut tasks = Vec::new();
         for ((project, worktree, path), consent) in targets {
             // Only the checkout the person saw goes: the window must still
@@ -355,14 +370,26 @@ impl Cagents {
             Some(details) => notice.with_details(details),
             None => notice,
         });
-        if leaving && self.active_workspace != before {
-            tasks.push(self.open_candidates(None));
-        }
+        tasks.push(self.return_to_candidates(before));
         Task::batch(tasks)
     }
 
+    /// Brings the list back where the window landed. Deleting the worktree it
+    /// was in, `before`, moves it to its project, and the list the person was
+    /// going through goes with the worktree's tabs. They didn't ask to leave.
+    pub(super) fn return_to_candidates(&mut self, before: Option<PathBuf>) -> Task<Message> {
+        if before.is_some() && self.active_workspace != before {
+            self.open_candidates(None)
+        } else {
+            Task::none()
+        }
+    }
+
     pub(super) fn candidates_selection_dialog(&self) -> Option<Element<'_, Message>> {
-        let dialog = self.candidates_selection_ui.dialog.as_ref()?;
+        let dialog = match self.candidates_selection_ui.dialog.as_ref()? {
+            Dialog::Dismissal(dialog) => dialog,
+            Dialog::Deletion(deletion) => return Some(self.candidates_deletion_dialog(deletion)),
+        };
         let count = dialog.members.len();
         let deletable = dialog.worktrees().count();
         let going = if dialog.delete_worktrees {
@@ -383,8 +410,8 @@ impl Cagents {
                         .worktree
                         .as_ref()
                         .filter(|_| dialog.delete_worktrees)
-                        .map(|(_, worktree, _)| *worktree);
-                    let blocker = worktree.and_then(|worktree| {
+                        .map(|(_, worktree, path)| (*worktree, path.as_path()));
+                    let blocker = worktree.and_then(|(worktree, _)| {
                         blockers.get(&worktree).cloned().or_else(|| {
                             let reason = self.worktree_kept(worktree)?;
                             Some(format!("Its worktree stays. {reason}"))
@@ -429,7 +456,10 @@ impl Cagents {
                     }
                 )
             } else {
-                format!("Also delete the {} this window lists", worktrees(deletable))
+                format!(
+                    "Also delete the {} that can be deleted",
+                    worktrees(deletable)
+                )
             };
             rows.push(
                 crate::ui_controls::field::checkbox(dialog.delete_worktrees)

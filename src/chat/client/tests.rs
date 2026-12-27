@@ -4944,6 +4944,76 @@ fn a_restarted_daemon_still_resumes_the_conversation_a_card_was_showing() {
     );
 }
 
+/// #9751: a chat that took over an ended terminal clears `session.terminal`
+/// when placed, yet must still withhold this window's environment rather than
+/// sending the window's provider credentials over the daemon's.
+#[test]
+fn restore_with_withheld_window_environment_sends_empty_execution_environment() {
+    let live = host_proof("live");
+    let stale = host_proof("before-the-update");
+    let card = omp_card(Some(CONVERSATION), Some(stale));
+    assert!(card.terminal.is_none());
+
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    let live_reply = live.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let request: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(
+            request.request,
+            ClientRequest::ResolveUpgradeChat { .. }
+        ));
+        codec
+            .write(
+                &mut server,
+                &ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(request.request_id),
+                    proof: live_reply,
+                    message: ServerMessage::Error(crate::terminal_ipc::ProtocolError::new(
+                        crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable,
+                        "No durable upgrade replacement exists for this native chat",
+                        false,
+                    )),
+                },
+            )
+            .unwrap();
+    });
+    let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+    let mut request_id = 2;
+    let outcome = restore_with_environment(
+        &mut client,
+        &mut codec,
+        &mut request_id,
+        &live,
+        card.clone(),
+        &mut None,
+        &mut None,
+        Intent::Restore,
+        Capabilities::default(),
+        None,
+        &|_| {},
+        false,
+    );
+    peer.join().unwrap();
+    let ClientRequest::ChatStart {
+        execution_environment,
+        ..
+    } = outcome.expect("terminal-originated card resumes without window overrides")
+    else {
+        panic!("expected ChatStart");
+    };
+    assert!(
+        execution_environment.0.is_empty(),
+        "withholding window environment must send an empty execution environment"
+    );
+    assert!(
+        native_environment(&card, false, Capabilities::default())
+            .0
+            .is_empty()
+    );
+}
+
 /// A daemon that did upgrade itself can still map the saved descriptor onto
 /// the conversation it restarted under, and that attachment wins over
 /// starting a second provider on the same conversation.
@@ -8223,7 +8293,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
 /// one command, or as one that predates them all.
 fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
     use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatResumesAfterStop, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -8236,12 +8306,15 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
     assert!(offered.contains(ChatFind::CAPABILITY));
     assert!(offered.contains(ChatStop::CAPABILITY));
     assert!(offered.contains(ChatTaskStop::CAPABILITY));
+    assert!(offered.contains(ChatResumesAfterStop::CAPABILITY));
+    assert!(offered.contains(ipc::capabilities::Capability::DaemonLeaving));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
         answered = answered
             .with(ChatFind::CAPABILITY)
             .with(ChatStop::CAPABILITY)
-            .with(ChatTaskStop::CAPABILITY);
+            .with(ChatTaskStop::CAPABILITY)
+            .with(ChatResumesAfterStop::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -8577,7 +8650,8 @@ fn a_stop_says_what_was_on_screen() {
     assert_eq!(client.stop_from(client.place(), 6), Ok(false));
     assert_eq!(client.stop_from(client.place(), 7), Ok(true));
     let refused = client.stop_from(client.place(), 8).unwrap_err();
-    assert_eq!(refused.message, "The agent can't be stopped");
+    assert_eq!(refused.failure.message, "The agent can't be stopped");
+    assert_eq!(refused.fate, Fate::Settled);
     assert!(client.inner.pending.lock().unwrap().is_empty());
     peer.join().unwrap();
 }
@@ -8635,6 +8709,43 @@ fn stopping_one_command_says_how_it_went() {
 }
 
 #[test]
+fn only_a_daemon_that_can_tell_is_asked_whether_a_stopped_chat_resumes() {
+    use ipc::named::{ChatResumesAfterStop, ChatResumesAfterStopReply, Frame, NamedEnvelope};
+
+    let (older, peer) = attached_for_find(false, |_, _| {});
+    assert!(!older.tells_resumes_after_stop());
+    assert_eq!(older.resumes_after_stop(), None);
+    peer.join().unwrap();
+
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        for resumes in [true, false] {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatResumesAfterStop::CAPABILITY));
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                frame.request_id,
+                handoff_proof(),
+                ChatResumesAfterStop::CAPABILITY,
+                ChatResumesAfterStopReply { resumes },
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+    });
+    // Asked again after each stop: a chat that stops twice can differ.
+    assert_eq!(client.resumes_after_stop(), Some(true));
+    assert_eq!(client.resumes_after_stop(), Some(false));
+    peer.join().unwrap();
+    // The daemon hung up, so nothing says.
+    assert_eq!(client.resumes_after_stop(), None);
+}
+
+#[test]
 fn an_older_daemon_is_never_asked_to_stop_one_command() {
     let (client, peer) = attached_for_find(false, |_, _| {});
     assert!(!client.should_ask_stops_tasks());
@@ -8665,6 +8776,182 @@ fn an_older_daemon_is_sent_the_plain_stop() {
     });
     assert_eq!(client.stop_from(client.place(), 7), Ok(false));
     peer.join().unwrap();
+}
+
+/// How a scripted daemon ends a connection.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ending {
+    /// It says that it hasn't taken what it hasn't answered.
+    Leaving,
+    /// It says that it ends, and no more.
+    ShuttingDown,
+    WithoutAWord,
+}
+
+impl Ending {
+    const ALL: [Self; 3] = [Self::Leaving, Self::ShuttingDown, Self::WithoutAWord];
+
+    fn say(self, server: &mut UnixStream, codec: &mut FrameCodec) {
+        match self {
+            Self::Leaving => {
+                let word =
+                    ipc::named::Leaving::envelope(PROTOCOL_VERSION, handoff_proof()).unwrap();
+                ipc::write_frame(server, &word.wire()).unwrap();
+            }
+            Self::ShuttingDown => handoff_reply(
+                server,
+                codec,
+                None,
+                &handoff_proof(),
+                ServerMessage::HostShuttingDown,
+            ),
+            Self::WithoutAWord => {}
+        }
+    }
+
+    /// What it leaves known of a command that it was sent and didn't answer.
+    fn fate(self) -> Fate {
+        match self {
+            Self::Leaving => Fate::NotTaken,
+            Self::ShuttingDown | Self::WithoutAWord => Fate::Unknown,
+        }
+    }
+}
+
+type Give = fn(&ClientHandle) -> Result<(), CommandFailure>;
+
+fn prompt() -> Command {
+    Command::Prompt {
+        text: "go on".into(),
+        attachments: Vec::new(),
+        mode: crate::chat::PromptMode::Send,
+    }
+}
+
+/// A prompt, an answer, a Stop and a choice, as a window gives them.
+const GIVEN: [Give; 4] = [
+    |client| {
+        client.send_from(
+            client.place(),
+            prompt(),
+            Some(crate::chat::DeliveryKey::new_v4()),
+        )
+    },
+    |client| {
+        let answer = Command::Answer {
+            request_id: "question".into(),
+            action: "accept".into(),
+            answers: Vec::new(),
+        };
+        client.send_from(
+            client.place(),
+            answer,
+            Some(crate::chat::DeliveryKey::new_v4()),
+        )
+    },
+    |client| client.stop_from(client.place(), 7).map(|_| ()),
+    |client| {
+        let choice = Command::SetModel {
+            model: "model".into(),
+            reasoning: None,
+        };
+        client.send_from(client.place(), choice, None)
+    },
+];
+
+fn await_request(server: &UnixStream) {
+    use std::os::fd::AsFd as _;
+    let until = Instant::now() + Duration::from_secs(5);
+    assert!(
+        crate::descriptor::wait_for_activity(server.as_fd(), libc::POLLIN, Some(until)).unwrap()
+    );
+}
+
+#[test]
+fn only_a_leaving_daemon_proves_that_it_took_no_command() {
+    for (given, ending, reads) in GIVEN
+        .into_iter()
+        .flat_map(|given| Ending::ALL.map(|ending| (given, ending)))
+        .flat_map(|(given, ending)| [false, true].map(|reads| (given, ending, reads)))
+    {
+        let (client, peer) = attached_for_find(true, move |server, codec| {
+            await_request(server);
+            if reads {
+                codec
+                    .read_decoding(server, ipc::named::Frame::<ClientEnvelope>::decode)
+                    .unwrap()
+                    .unwrap();
+            }
+            ending.say(server, codec);
+        });
+        assert!(!client.daemon_left());
+        let failed = given(&client).unwrap_err();
+        assert_eq!(failed.fate, ending.fate(), "{ending:?}, read: {reads}");
+        peer.join().unwrap();
+        // One given to a connection that is gone goes nowhere.
+        assert!(!client.is_connected());
+        assert_eq!(given(&client).unwrap_err().fate, Fate::NotTaken);
+        assert_eq!(client.daemon_left(), ending == Ending::Leaving);
+    }
+}
+
+#[test]
+fn an_answer_right_before_the_last_word_counts() {
+    for ending in Ending::ALL {
+        let (client, peer) = attached_for_find(true, move |server, codec| {
+            let request: ClientEnvelope = codec.read(server).unwrap().unwrap();
+            let accepted = ServerMessage::Response {
+                response: ServerResponse::Accepted,
+            };
+            let taken = Some(request.request_id);
+            handoff_reply(server, codec, taken, &handoff_proof(), accepted);
+            ending.say(server, codec);
+        });
+        assert_eq!(GIVEN[0](&client), Ok(()), "{ending:?}");
+        peer.join().unwrap();
+    }
+}
+
+#[test]
+fn a_command_that_did_not_arrive_whole_was_not_taken() {
+    let (stop, stopped) = crossbeam_channel::bounded::<()>(1);
+    let (closed, close) = crossbeam_channel::bounded(1);
+    let (client, peer) = attached_for_find(true, move |server, _| {
+        server.shutdown(Shutdown::Read).unwrap();
+        closed.send(()).unwrap();
+        stopped.recv().unwrap();
+    });
+    close.recv().unwrap();
+    let failed = GIVEN[0](&client).unwrap_err();
+    assert_eq!(failed.fate, Fate::NotTaken);
+    stop.send(()).unwrap();
+    peer.join().unwrap();
+}
+
+#[test]
+fn a_refusal_to_ask_again_is_told_from_one_that_stands() {
+    use crate::chat::failure::{SETTINGS_ON_THE_WAY, delivery};
+    use ipc::{ProtocolError, ProtocolErrorCode::TerminalUnavailable};
+
+    let refused = |message: &str, retryable| {
+        CommandFailure::from(ProtocolError::new(TerminalUnavailable, message, retryable)).fate
+    };
+    assert_eq!(
+        CommandFailure::from(ProtocolError::daemon_shutdown_committed()).fate,
+        Fate::NotTaken
+    );
+    for message in [
+        ipc::DAEMON_STOPPING,
+        ipc::DAEMON_TAKING_OVER,
+        delivery::HANDOVER_INPUT,
+        delivery::RECONNECTING_INPUT,
+        SETTINGS_ON_THE_WAY,
+    ] {
+        assert_eq!(refused(message, true), Fate::NotTaken, "{message}");
+    }
+    for message in [delivery::CLOSING_INPUT, delivery::LOST_DELIVERY_OUTCOME, ""] {
+        assert_eq!(refused(message, true), Fate::Settled, "{message}");
+    }
 }
 
 #[test]
@@ -10519,7 +10806,9 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
         .with(ChatTaskStop::CAPABILITY)
-        .with(Capability::ChatClaudeSettings);
+        .with(Capability::ChatClaudeSettings)
+        .with(Capability::ChatResumesAfterStop)
+        .with(Capability::DaemonLeaving);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

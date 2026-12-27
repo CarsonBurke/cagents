@@ -1,6 +1,81 @@
 use super::*;
 
 #[test]
+fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
+    for name in PortablePermission::NAMES {
+        let level = PortablePermission::parse(name).expect(name);
+        assert_eq!(level.name(), name);
+        for provider in Provider::ALL {
+            match level.resolve(provider) {
+                Ok(mode) => {
+                    assert!(
+                        provider.check_permission_mode(mode).is_ok(),
+                        "{provider:?} rejected {mode:?} for {name}"
+                    );
+                    let parsed = Mode::parse(provider, mode)
+                        .unwrap_or_else(|| panic!("{provider:?} mode {mode:?} not rankable"));
+                    assert_eq!(
+                        parsed.tier(),
+                        level.tier(),
+                        "{provider:?} {name} -> {mode:?} changed tier"
+                    );
+                }
+                Err(message) => {
+                    assert!(
+                        matches!(
+                            (level, provider),
+                            (PortablePermission::ReadOnly, Provider::Muse | Provider::Omp)
+                                | (PortablePermission::Edit, Provider::Muse)
+                        ),
+                        "unexpected refusal for {provider:?} {name}: {message}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(
+        PortablePermission::parse("FULL"),
+        Some(PortablePermission::Full)
+    );
+    assert_eq!(PortablePermission::parse("unknown"), None);
+
+    // Every agent that only reads can start another that does.
+    for (provider, mode) in [
+        (Provider::Claude, READ_ONLY),
+        (Provider::Claude, "plan"),
+        (Provider::Codex, "untrusted/read-only"),
+        (Provider::Codex, "on-request/read-only"),
+    ] {
+        let ceiling = Ceiling::confirmed(provider, Some(mode));
+        for child in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let named = PortablePermission::ReadOnly.resolve(child).unwrap();
+            assert_eq!(
+                ceiling.child(child, Some(named)).as_deref(),
+                Ok(named),
+                "{provider:?} {mode} starting {child:?}"
+            );
+        }
+    }
+
+    // Translated modes remain bound by the caller's ceiling.
+    let ask_ceiling = Ceiling::confirmed(Provider::Claude, Some("default"));
+    let codex_full = PortablePermission::Full.resolve(Provider::Codex).unwrap();
+    assert!(
+        ask_ceiling
+            .child(Provider::Codex, Some(codex_full))
+            .is_err()
+    );
+
+    let full_ceiling = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    assert_eq!(
+        full_ceiling
+            .child(Provider::Codex, Some(codex_full))
+            .unwrap(),
+        "never/danger-full-access"
+    );
+}
+
+#[test]
 fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
     let providers = [
         Provider::Omp,

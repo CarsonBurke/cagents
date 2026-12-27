@@ -60,7 +60,7 @@ impl State {
         );
     }
 
-    fn queue_item(&self) -> Option<ItemRef> {
+    pub(super) fn queue_item(&self) -> Option<ItemRef> {
         let target = self.target.as_ref()?;
         let pull_request = &target.pull_request;
         let mut item =
@@ -83,6 +83,10 @@ impl State {
     fn stewarded(&self) -> Option<(&Queue, &Entry)> {
         let queue = self.steward.as_deref()?;
         Some((queue, queue.of(&self.queue_item()?)?))
+    }
+
+    pub(super) fn is_stewarded(&self) -> bool {
+        self.stewarded().is_some()
     }
 
     fn landing(&self) -> Option<Landing> {

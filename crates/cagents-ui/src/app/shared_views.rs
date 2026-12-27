@@ -1407,11 +1407,21 @@ impl State {
     }
 
     pub(super) fn for_workspace(workspace: &WorkspaceState) -> Self {
+        // A channel's order lists this window's utility panes among its shared
+        // ones, but no view ever holds one: counted as shared, it could never
+        // be closed.
+        let utility: HashSet<CardId> = workspace
+            .cards
+            .iter()
+            .filter(|card| card.kind.is_utility())
+            .map(|card| card.id)
+            .collect();
         let attached: HashSet<CardId> = workspace
             .channels
             .iter()
             .filter(|scope| scope.shared)
             .flat_map(|scope| scope.cards.iter().copied())
+            .filter(|card| !utility.contains(card))
             .chain(
                 workspace
                     .cards

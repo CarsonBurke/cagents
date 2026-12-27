@@ -122,7 +122,7 @@ pane JSON, in `pending_chat_admissions`, and in `.final` receipts.
 | Pane membership, order, width, titles, worktree filing, descriptor | daemon | yes | `workspace-model.sqlite3` |
 | Closed-pane history (resume, reopen, identity fences) | daemon | yes | `workspace-model.sqlite3` |
 | Chat drafts and draft attachments | daemon | yes | `workspace-model.sqlite3` |
-| Feedback on candidates, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
+| Feedback on candidates, comments to the agents of pull requests that didn’t surely arrive, what was typed for saved commands and commit messages, until sent (`unsent_text`) | window | no | window store |
 | Filed candidates, comments on the Work board's items, and when the person last looked at them | daemon | yes | `candidates.sqlite3` |
 | What every conversation used: counts by quarter of an hour, model, directory and account | daemon | yes | `usage.sqlite3` |
 | What was said in every conversation the providers keep, for searching | daemon | yes | `messages.sqlite3`, in the cache directory |
@@ -819,6 +819,12 @@ stores, so an old copy can never feed a later upgrade or seed.
     an agent marked itself either, but one that already runs goes on.
   - `last_opened` names the build that opened the store last, so that one that
     finds another there can look again at what may have changed since.
+  - `agent_widenings` keeps what an agent was given by one that isn't its owner:
+    in `mode`, the permission mode a plan was approved into, or `NULL` for an
+    answer that lasts. No row means nothing is known of. A daemon that doesn't
+    know the table takes the owner's prompts as before and adds no row. It
+    doesn't clear one when the person chooses the agent's mode either, so after
+    the next update they choose it again.
   - `schema/published.txt` records every definition. A test refuses one that
     changed or went, since the release before needs it.
 - Raise the number only for a step that changes, drops or rewrites what earlier

@@ -288,12 +288,6 @@ pub enum Message {
     /// The person chose this pane: its tab, its row, a command or a link
     /// to it. See [`Cagents::placement_anchor`].
     FocusCard(CardId),
-    /// The person opened this pane with a key pressed in `list`, which keeps
-    /// the keyboard if all of it is still in view beside what it opened.
-    ShowBeside {
-        card: CardId,
-        list: CardId,
-    },
     /// A pane's own widget took the keyboard, which a hover handoff does
     /// too, so this focuses the pane without choosing it.
     PaneWidgetFocused(CardId),
@@ -781,6 +775,12 @@ pub enum Message {
         worktree: PathBuf,
         result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
     },
+    /// The daemon that will run a worktree's setup commands reserved the ID
+    /// of their terminal, or couldn't.
+    SetupTerminalReserved {
+        recipe: Box<LaunchRecipe>,
+        id: Result<TerminalId, String>,
+    },
     WorktreeInputResolved {
         project_id: ProjectId,
         operation_id: crate::model::OperationId,
@@ -924,6 +924,11 @@ pub enum Message {
         card: CardId,
         action: pull_request_review::Action,
     },
+    /// What came of a comment sent to the agent that made a pull request.
+    CommentAnswered {
+        comment: uuid::Uuid,
+        result: Result<candidate_comments::Arrival, crate::candidates::CommentOutcome>,
+    },
     /// Whose work the pull request an agent is asked about on `card` is, the
     /// session that has it now first, and its checked-out worktree when known.
     AgentAsked {
@@ -1014,6 +1019,11 @@ pub enum Message {
     DeviceLoadTransition,
     WorktreesUi(crate::worktrees_ui::Action),
     CandidatesUi(crate::candidates_ui::Action),
+    /// Something done on the page of a branch opened from the candidates, or
+    /// the answer to one of its reads. The number names the page.
+    BranchPage(u64, crate::candidates_ui::page::Action),
+    /// A key pressed on the tab of a pane that shows such a branch.
+    BranchKey(CardId, crate::candidates_ui::BranchKey),
     DecisionInbox(decision_inbox::Way),
     AutomationApproval(automation_approval::Action),
     /// The shell's light or dark mode changed, so a rendered document page no

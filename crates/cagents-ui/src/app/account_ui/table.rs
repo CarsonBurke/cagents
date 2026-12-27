@@ -33,13 +33,14 @@ impl Sort {
 }
 
 /// What is known of the saved chats of an account being removed.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::app) enum SavedChats {
     #[default]
     Counting,
     Counted(usize),
-    /// They couldn't be read, so none can be offered for copying.
-    Unknown,
+    /// They couldn't be read, so none can be offered for copying; carries the
+    /// reason why counting failed.
+    Unavailable(String),
 }
 
 /// The pane's own interface state.

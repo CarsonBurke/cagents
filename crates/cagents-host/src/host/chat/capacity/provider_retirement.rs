@@ -1459,7 +1459,7 @@ mod tests {
     #[test]
     fn a_crashed_codex_reopens_once_its_owner_is_gone_with_the_same_permissions() {
         use crate::daemon::holder_registry::{self as registry, Kind};
-        use crate::host::chat::{CrashResume, crash_resume};
+        use crate::host::chat::{CrashResume, crash_resume, resumes_after_stop};
 
         struct Stopped(i32);
         impl Drop for Stopped {
@@ -1511,6 +1511,7 @@ mod tests {
         );
         handle.settle_lost_native_owner();
         assert_eq!(crash_resume(&host, &current()), None);
+        assert_eq!(resumes_after_stop(&host, source.id), None);
         assert!(resume().is_err());
         assert_eq!(resumed(), "");
         assert!(!owner.holder.exited());
@@ -1523,6 +1524,7 @@ mod tests {
             },
             "the crashed chat never became ready to reopen",
         );
+        assert_eq!(resumes_after_stop(&host, source.id), Some(true));
 
         // The next server doesn't open the thread.
         let refused = home.join("fixture-refuse-thread-resume");

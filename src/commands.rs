@@ -470,7 +470,21 @@ pub struct Run {
     pub execution: agent_execution::Run,
 }
 
+/// Why an accepted saved-command run has not started yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunWait {
+    /// Every agent slot is taken; it starts once one is free.
+    Slot,
+    /// Its agent is already at work; it starts once that turn ends.
+    Agent,
+    /// A wait reason a newer daemon names.
+    #[serde(other)]
+    Other,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct RunSummary {
     pub id: RunId,
     pub agent: AgentId,
@@ -483,6 +497,58 @@ pub struct RunSummary {
     pub routing: Option<RoutingDecision>,
     pub accepted_ms: u64,
     pub state: agent_execution::State,
+    /// Why an accepted run has not started yet. Carried in JSON (such as
+    /// [`crate::terminal_ipc::named::CommandJson`]); omitted in the positional
+    /// postcard layout older peers read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits: Option<RunWait>,
+    /// When [`Self::waits`] is [`Some(RunWait::Slot)`], what holds the agent
+    /// slots right now. Carried in JSON only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slots: Option<agent_execution::concurrency::SlotOccupancy>,
+}
+
+/// The layout the numbered protocol recorded. Postcard is positional, so
+/// fields added since travel only as JSON (such as
+/// [`crate::terminal_ipc::named::CommandJson`]).
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "RunSummary", rename = "RunSummary")]
+struct BaselineRunSummary {
+    id: RunId,
+    agent: AgentId,
+    provenance: CommandRun,
+    origin: agent_execution::Origin,
+    subject: Option<Subject>,
+    input: Option<String>,
+    project: PathBuf,
+    session: Session,
+    routing: Option<RoutingDecision>,
+    accepted_ms: u64,
+    state: agent_execution::State,
+    #[serde(skip)]
+    waits: Option<RunWait>,
+    #[serde(skip)]
+    slots: Option<agent_execution::concurrency::SlotOccupancy>,
+}
+
+impl Serialize for RunSummary {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            RunSummary::serialize(self, serializer)
+        } else {
+            BaselineRunSummary::serialize(self, serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RunSummary {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if deserializer.is_human_readable() {
+            RunSummary::deserialize(deserializer)
+        } else {
+            BaselineRunSummary::deserialize(deserializer)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -807,5 +873,59 @@ mod tests {
             command: Uuid::new_v4(),
         };
         assert_eq!(error.to_string(), "This command was removed");
+    }
+
+    #[test]
+    fn run_summary_carries_wait_reason_and_slots_in_json_only() {
+        let occupancy = agent_execution::concurrency::SlotOccupancy {
+            running: 4,
+            limit: 4,
+            interrupted: 3,
+            your_interrupted: 1,
+        };
+        let summary = RunSummary {
+            id: RunId::from(Uuid::from_u128(1)),
+            agent: AgentId::from(Uuid::from_u128(2)),
+            provenance: CommandRun {
+                command: Uuid::from_u128(3),
+                revision: 1,
+                hook: None,
+                cause_chain: Default::default(),
+            },
+            origin: agent_execution::Origin::User,
+            subject: None,
+            input: None,
+            project: PathBuf::from("/work/app"),
+            session: Session::Foreground,
+            routing: None,
+            accepted_ms: 42,
+            state: agent_execution::State::Accepted,
+            waits: Some(RunWait::Slot),
+            slots: Some(occupancy),
+        };
+        let json = serde_json::to_string(&summary).unwrap();
+        assert_eq!(serde_json::from_str::<RunSummary>(&json).unwrap(), summary);
+
+        // Older JSON without `waits` or `slots` deserializes cleanly.
+        let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+        legacy.as_object_mut().unwrap().remove("waits");
+        legacy.as_object_mut().unwrap().remove("slots");
+        let parsed: RunSummary = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.waits, None);
+        assert_eq!(parsed.slots, None);
+
+        // Unknown wait reasons from a newer daemon decode as `RunWait::Other`.
+        let mut future: serde_json::Value = serde_json::from_str(&json).unwrap();
+        future["waits"] = serde_json::json!("update");
+        let parsed: RunSummary = serde_json::from_value(future).unwrap();
+        assert_eq!(parsed.waits, Some(RunWait::Other));
+
+        // Postcard keeps the 11-field baseline layout.
+        let bytes = postcard::to_stdvec(&summary).unwrap();
+        let decoded: RunSummary = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded.waits, None);
+        assert_eq!(decoded.slots, None);
+        assert_eq!(decoded.id, summary.id);
+        assert_eq!(decoded.state, summary.state);
     }
 }

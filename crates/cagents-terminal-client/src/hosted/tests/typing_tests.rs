@@ -4,7 +4,9 @@
 use std::collections::BTreeSet;
 
 use cagents::terminal::{
-    KeyModifiers, MouseAction, MouseButton, TerminalKey, ipc::WireTerminalEvent, typing::Known,
+    KeyModifiers, MouseAction, MouseButton, TerminalKey,
+    ipc::{DAEMON_TAKING_OVER, WireTerminalEvent},
+    typing::Known,
 };
 
 use super::{

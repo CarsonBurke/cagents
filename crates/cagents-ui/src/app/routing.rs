@@ -191,7 +191,6 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
-        | Message::ShowBeside { .. }
         | Message::PaneWidgetFocused(_)
         | Message::MovePaneToChannel { .. }
         | Message::MovePaneBack { .. }
@@ -289,7 +288,8 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                     crate::candidates_ui::Action::Refresh | crate::candidates_ui::Action::Tick
                 )
         }
-        Message::DecisionInbox(_) => true,
+        Message::BranchPage(_, action) => !action.is_reply(),
+        Message::BranchKey(..) | Message::DecisionInbox(_) => true,
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),
@@ -525,7 +525,6 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
             | Message::FocusCard(_)
-            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::TerminalReviewMode { .. }
             | Message::FocusAdjacent(_)
@@ -583,7 +582,6 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
     !matches!(
         message,
         Message::FocusCard(_)
-            | Message::ShowBeside { .. }
             | Message::PaneWidgetFocused(_)
             | Message::FocusAdjacent(_)
             | Message::Viewport { .. }
@@ -597,10 +595,7 @@ pub(super) fn command_answers_save_refusal(message: &Message) -> bool {
 pub(super) fn moves_focus(message: &Message, focused: Option<CardId>) -> bool {
     matches!(
         message,
-        Message::FocusCard(_)
-            | Message::ShowBeside { .. }
-            | Message::PaneWidgetFocused(_)
-            | Message::FocusAdjacent(_)
+        Message::FocusCard(_) | Message::PaneWidgetFocused(_) | Message::FocusAdjacent(_)
     ) || matches!(
         message,
         Message::Viewport {
@@ -660,6 +655,7 @@ pub(super) fn completion_navigates(message: &Message) -> bool {
         message,
         Message::PullRequestCheckoutReady { .. }
             | Message::AgentAsked { .. }
+            | Message::CommentAnswered { .. }
             | Message::LinesAsked { .. }
             | Message::DiffLinesAsked { .. }
             | Message::RepositoryLoaded {

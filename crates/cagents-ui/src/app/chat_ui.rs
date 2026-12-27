@@ -145,7 +145,7 @@ use cagents_ui_transcript::chat_ui::{
 };
 use draft_images::TrayPlace;
 mod ask_about_lines;
-mod ask_about_pull_request;
+pub(super) mod ask_about_pull_request;
 mod asked_steps;
 pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
@@ -636,6 +636,9 @@ pub(super) struct ProjectionInputs {
     activity: Option<crate::agent::Activity>,
     /// What the pane's agent is doing, which also follows its connection.
     standing: Option<(Provider, crate::agent::standing::Standing)>,
+    /// Whether its turn was asked to stop, which the standing leaves out of an
+    /// agent that isn't reported at work.
+    stopping: bool,
     attention: sidebar::AttentionSummary,
     decisions: sidebar::DecisionSummary,
     /// The revision of what panes' agents will run by themselves and left
@@ -679,6 +682,8 @@ impl ProjectionInputs {
             }),
             activity: card.and_then(|card| app.sidebar_state.card_activity(card)),
             standing: scope.card(app).and_then(|state| app.card_agent(state)),
+            stopping: card
+                .is_some_and(|card| app.cards.get(&card).is_some_and(super::standing::stopping)),
             attention: card.map_or_else(Default::default, |card| {
                 app.sidebar_state.card_attention(card)
             }),
@@ -1202,6 +1207,9 @@ pub(super) struct State {
     /// Transient user intent, never an execution proof. Automatic restoration
     /// cannot acquire this permission; an exact failed History start can retry.
     explicit_starts: HashMap<CardId, (chat::Session, chat::Intent)>,
+    /// Chat cards taking over a terminal's conversation, which start with the
+    /// terminal/daemon environment rather than this window's overrides.
+    pub(in crate::app) terminal_origin_cards: HashSet<CardId>,
     /// Starts and restart closes still in flight for a card that has since
     /// been closed, with the conversation each one concerns.
     ///
@@ -1408,6 +1416,7 @@ impl Default for State {
             admission_holds: HashSet::new(),
             view_refusals: HashSet::new(),
             explicit_starts: HashMap::new(),
+            terminal_origin_cards: HashSet::new(),
             abandoned: HashMap::new(),
             rebinding: HashSet::new(),
             retiring: HashSet::new(),
@@ -1554,6 +1563,7 @@ impl State {
             choosing_continue,
             pull_request_chats,
             agent_attach_fallbacks,
+            terminal_origin_cards,
             // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
             // phase/abandonment transition in `chat_discard`:
             phases: _,
@@ -1650,6 +1660,7 @@ impl State {
         choosing_continue.remove(&card);
         pull_request_chats.retain(|_, remembered| *remembered != card);
         agent_attach_fallbacks.retain(|target, _| target.card != card);
+        terminal_origin_cards.remove(&card);
     }
 
     #[cfg(test)]
@@ -3752,10 +3763,14 @@ fn run_chat_command(
                     })
                 })
             }
-            None => Err("The chat disconnected before this was sent.".into()),
+            None => Err(chat::client::CommandFailure {
+                failure: "The chat disconnected before this was sent.".into(),
+                fate: chat::client::Fate::NotTaken,
+            }),
         };
         let action = if prompt
-            && result.as_ref().err().is_some_and(|failure| {
+            && result.as_ref().err().is_some_and(|error| {
+                let failure = &error.failure;
                 failure.recovery == chat::Recovery::NotAdmitted
                     && failure.message == chat::failure::PARKED_BEFORE_INPUT
             }) {
@@ -3763,8 +3778,7 @@ fn run_chat_command(
         } else if matches!(result, Ok(true)) {
             Action::StopCameLate(target, id)
         } else {
-            let result = result.map(|_| ()).map_err(|failure| failure.message);
-            Action::CommandFinished(target, id, result)
+            Action::CommandFinished(target, id, result.map(|_| ()))
         };
         Message::ChatUi(action)
     })
@@ -4549,6 +4563,17 @@ fn last_turn_user_item(snapshot: &chat::Snapshot) -> Option<String> {
         .map(|item| item.id.clone())
 }
 
+/// What the daemon says of a provider that stopped by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum AfterStop {
+    /// Nothing yet, or its provider runs.
+    #[default]
+    Unasked,
+    Asked,
+    /// Whether it can start again in this chat.
+    Known(bool),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
@@ -4723,6 +4748,11 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// Whether this conversation's provider stopped by itself and was started
+    /// again, and hasn't finished a turn since.
+    pub(super) restarted_after_stop: bool,
+    /// Whether it can start again here, now that it stopped by itself.
+    pub(super) after_stop: AfterStop,
     /// The turn on screen as the last Stop said what it was for, and whether
     /// that Stop came late: see [`Self::name_seen_turn`].
     pub(super) stop_named: Option<(u64, bool)>,

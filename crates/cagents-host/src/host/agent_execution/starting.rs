@@ -170,10 +170,6 @@ pub(super) fn keeps_mode(spec: &Spec, account: &Account) -> Result<bool, String>
     }))
 }
 
-/// Names Claude Code always takes, for whichever model each means now. Its
-/// list can have one of them only as its default's label.
-const CLAUDE_ALIASES: [&str; 6] = ["opus", "sonnet", "haiku", "fable", "best", "opusplan"];
-
 /// What to say of the model or effort that `asked`, a new agent's spec once
 /// its defaults are settled, names where the account's list, `catalog`,
 /// lacks it. It is passed on all the same: a provider can run what it doesn't
@@ -199,8 +195,7 @@ pub(super) fn unlisted(asked: &Spec, catalog: Option<&CatalogObservation>) -> Op
                 .flatten()
         });
     let Some(listed) = listed else {
-        let bare = model.split_once('[').map_or(model, |(bare, _)| bare);
-        if claude && (model.contains("claude") || CLAUDE_ALIASES.contains(&bare)) {
+        if claude && draft_model::claude_takes_unlisted(model) {
             return None;
         }
         let ids: Vec<_> = catalog
