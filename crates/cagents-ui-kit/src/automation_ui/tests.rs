@@ -3317,8 +3317,7 @@ fn background_new_runs_join_the_top_and_keep_the_older_pages_beneath() {
         PAGE,
         "failed refresh retains the history shown"
     );
-    Outline::of(&state, 900.0, 700.0)
-        .text("Couldn't read run history just now; trying again. These runs may be out of date.");
+    Outline::of(&state, 900.0, 700.0).text("These runs may be out of date. Trying again.");
 }
 
 #[test]

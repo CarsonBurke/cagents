@@ -823,6 +823,7 @@ fn every_inspector_opens_and_closes_at_once_as_each_panes_choice() {
     let mut restored = PaneInspectors::restore_choices(Choices {
         opened: vec![docked],
         closed: Vec::new(),
+        every: None,
     });
     assert!(restored.set_all_open([(docked, false)], false, None, now));
     restored.sync(

@@ -2327,7 +2327,7 @@ impl State {
             )
         } else if automation.active_firing.is_some() {
             Some(
-                "It had a run under way when this was last read. Until that run ends or is cancelled, only its name, whether its runs show in the window and when its chat starts over can be changed.",
+                "It has a run under way. Until that ends or is cancelled, only its name, whether its runs show in the window and when its chat starts over can be changed.",
             )
         } else {
             None
@@ -5213,14 +5213,7 @@ impl State {
                         && (!self.rows.is_empty()
                             || (!self.proposals.is_empty() && proposal_entries == 0))
                     {
-                        listing.push(
-                            crate::design::caption(if self.more {
-                                "No loaded automations match."
-                            } else {
-                                "No automations match."
-                            })
-                            .into(),
-                        );
+                        listing.push(crate::design::caption("No automations match.").into());
                     }
                     if self.more {
                         listing.push(button("Load more automations", Action::More, !busy));
@@ -5525,7 +5518,7 @@ impl State {
                         ),
                         HistoryStatus::Failed(_) => {
                             content = content.push(crate::design::caption(
-                                "Couldn't read run history just now; trying again. These runs may be out of date.",
+                                "These runs may be out of date. Trying again.",
                             ));
                             None
                         }
