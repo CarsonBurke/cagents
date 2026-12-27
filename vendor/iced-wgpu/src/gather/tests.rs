@@ -242,10 +242,15 @@ fn a_mesh_is_clipped_to_the_same_pixels_in_a_larger_layer() {
 
     assert!(drawn.is_some());
     assert_eq!(drawn, pixels.within(window.snap().unwrap()));
-    assert_eq!(
-        Pixels::rounded(Rectangle::INFINITE).within(own.snap().unwrap()),
-        own.snap()
-    );
+
+    // Without a clip it covers any layer, also once transformed.
+    for clip in [
+        Rectangle::INFINITE,
+        Rectangle::INFINITE * Transformation::scale(1.5),
+    ] {
+        let region = own.snap();
+        assert_eq!(Pixels::rounded(clip).within(region.unwrap()), region);
+    }
 }
 
 #[test]
@@ -444,7 +449,8 @@ impl Random {
 #[derive(Debug, Clone)]
 enum Draw {
     Quad(renderer::Quad, Background),
-    Mesh(Rectangle, Color),
+    /// A mesh, and whether it is clipped to its bounds.
+    Mesh(Rectangle, Color, bool),
     Svg(Rectangle, Rectangle, Color, f32),
     Image(Rectangle, image::FilterMethod, bool),
     Text(Rectangle, Rectangle, Color, f32),
@@ -484,7 +490,7 @@ fn scene(random: &mut Random, bounds: Rectangle, depth: usize) -> Vec<Draw> {
                         color.into()
                     },
                 ),
-                1 => Draw::Mesh(at, color),
+                1 => Draw::Mesh(at, color, random.below(4) > 0),
                 2 => {
                     let side = at.width.min(at.height).min(16.0);
                     let at = rectangle(at.x, at.y, side, side);
@@ -529,7 +535,7 @@ fn draw(renderer: &mut crate::Renderer, scene: &[Draw]) {
             Draw::Quad(quad, background) => {
                 renderer.fill_quad(*quad, *background);
             }
-            Draw::Mesh(at, color) => renderer.draw_mesh(Mesh::Solid {
+            Draw::Mesh(at, color, clipped) => renderer.draw_mesh(Mesh::Solid {
                 buffers: Indexed {
                     vertices: [(0.0, 0.0), (1.0, 0.2), (0.3, 1.0)]
                         .map(|(x, y)| SolidVertex2D {
@@ -543,7 +549,7 @@ fn draw(renderer: &mut crate::Renderer, scene: &[Draw]) {
                     indices: vec![0, 1, 2],
                 },
                 transformation: Transformation::IDENTITY,
-                clip_bounds: *at,
+                clip_bounds: if *clipped { *at } else { Rectangle::INFINITE },
             }),
             Draw::Svg(at, clip, color, rotation) => renderer.draw_svg(
                 svg::Svg::new(svg::Handle::from_memory(ICON))
@@ -620,14 +626,15 @@ fn smaller(scene: &[Draw]) -> Vec<Vec<Draw>> {
 }
 
 /// Draws a scene with its layers apart and gathered. Returns how many layers
-/// each drew, and the first pixel that differs.
+/// each drew, the first pixel that differs, and whether the layers apart drew
+/// something else the first time.
 fn compare(
     renderer: &mut crate::Renderer,
     scene: &[Draw],
     window: Size<u32>,
     scale: f64,
     limit: Comparisons,
-) -> ([usize; 2], Option<String>) {
+) -> ([usize; 2], Option<String>, bool) {
     use crate::core::Renderer as _;
 
     let viewport = Viewport::with_physical_size(window, scale);
@@ -648,6 +655,9 @@ fn compare(
         pixels
     };
 
+    // Drawing new images may grow their atlas midway, which regroups the rest
+    // of the layer's images. That comes with a first frame, gathered or not.
+    let first = frame(APART);
     let (apart, together) = (frame(APART), frame(limit));
     let difference = apart
         .chunks(4)
@@ -664,7 +674,7 @@ fn compare(
             )
         });
 
-    (layers, difference)
+    (layers, difference, first != apart)
 }
 
 #[test]
@@ -675,7 +685,7 @@ fn gathering_layers_changes_no_pixel() {
         return;
     };
 
-    let (mut apart, mut together) = (0, 0);
+    let (mut apart, mut together, mut first) = (0, 0, 0);
 
     for seed in 1..=440_u64 {
         let scale = [1.0, 1.25, 1.5, 1.75, 2.0][seed as usize % 5];
@@ -715,10 +725,11 @@ fn gathering_layers_changes_no_pixel() {
             COMPARISONS
         };
 
-        let (layers, difference) =
+        let (layers, difference, unsteady) =
             compare(&mut renderer, &drawn, size, scale, limit);
         apart += layers[0];
         together += layers[1];
+        first += usize::from(unsteady);
 
         let Some(mut difference) = difference else {
             continue;
@@ -726,7 +737,7 @@ fn gathering_layers_changes_no_pixel() {
 
         while let Some((scene, found)) =
             smaller(&drawn).into_iter().find_map(|scene| {
-                let (_, difference) =
+                let (_, difference, _) =
                     compare(&mut renderer, &scene, size, scale, limit);
                 difference.map(|difference| (scene, difference))
             })
@@ -738,7 +749,10 @@ fn gathering_layers_changes_no_pixel() {
         panic!("seed {seed} at {scale}: {difference} in {drawn:#?}");
     }
 
-    eprintln!("{apart} layers drawn as {together}");
+    eprintln!(
+        "{apart} layers drawn as {together}; {first} scenes drew something \
+         else in their first frame"
+    );
     assert!(together < apart, "the scenes have layers to gather");
 }
 

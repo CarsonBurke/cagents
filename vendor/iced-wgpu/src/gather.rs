@@ -106,18 +106,28 @@ impl Pixels {
     /// The pixels between the rounded edges of `bounds`, which is how a layer
     /// is scissored and text is clipped.
     pub fn rounded(bounds: Rectangle) -> Self {
-        // Bounds without a clip start at minus infinity, and have no sum.
+        // Infinite bounds have edges that are infinite or, once transformed,
+        // not a number. They reach everywhere.
+        let start = |start: f32| {
+            if start.is_nan() {
+                i32::MIN
+            } else {
+                start.round() as i32
+            }
+        };
         let end = |start: f32, length: f32| {
-            if length == f32::INFINITY {
+            let end = start + length;
+
+            if end.is_nan() {
                 i32::MAX
             } else {
-                (start + length).round() as i32
+                end.round() as i32
             }
         };
 
         Self {
-            left: bounds.x.round() as i32,
-            top: bounds.y.round() as i32,
+            left: start(bounds.x),
+            top: start(bounds.y),
             right: end(bounds.x, bounds.width),
             bottom: end(bounds.y, bounds.height),
         }
