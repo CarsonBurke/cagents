@@ -321,11 +321,11 @@ another's graph, such as Ghostty in a UI lane or libcosmic or CEF in the
 daemon's, or the application in ceditor or in the transcript crate's lane
 (a dev-dependency back on `cagents-ui` would compile the application for the
 transcript's tests). It first fetches,
-without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
-builds run on the build host and this one may never have downloaded a new
-crate; then it resolves offline in seconds, though Cargo first waits for its
-package cache while another build on the host holds it. `mise run check` runs
-it before its lanes, so a leak fails before anything compiles, and the
+without rewriting `Cargo.lock`, every package it names, for any target, that
+this host has not downloaded, since builds run on the build host and Cargo's
+test graph wants packages this one never builds; then it resolves offline in
+seconds, though Cargo first waits for its package cache while another build on
+the host holds it. `mise run check` runs it before its lanes, so a leak fails before anything compiles, and the
 [main build sentinel](#watching-main-after-merges) after its lanes on every
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.

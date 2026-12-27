@@ -5,9 +5,9 @@ Every lane in mise.toml's [vars] is one Cargo selection. Splitting a crate, or a
 dependency added to the wrong one, can quietly pull another lane's graph into
 it: Ghostty into the UI, libcosmic or CEF into the daemon. Cargo resolves the
 whole graph for `cargo tree` without compiling, so this takes seconds. It
-first fetches what Cargo.lock names for this host and has not been downloaded
-here, which is nothing on a host that has built or analyzed the checkout; the
-builds themselves run on the build host, so this one may lack a new dependency.
+first fetches whatever Cargo.lock names, for any target, that has not been
+downloaded here: builds run on the build host, so this one may lack a new
+dependency, and Cargo's test graph wants packages this host never builds.
 See docs/development.md#feature-boundaries.
 
 It also checks that the commands of one graph compile one shared library.
