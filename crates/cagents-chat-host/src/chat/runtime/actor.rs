@@ -356,17 +356,8 @@ impl Actor {
                 let unstopped = !interrupt_sent
                     || self.adapter.unstopped_turn_runs() && !self.only_a_later_turn_runs();
                 if busy && !courier_only && unstopped && self.pending.is_empty() {
-                    match self.adapter.interrupt_for_close() {
+                    match self.begin_close_interrupt() {
                         Ok(step) => {
-                            // Whoever closed the chat stopped its turn, and a
-                            // later one it stops too. A close no one was
-                            // named for says no one did.
-                            self.pending_stop = self
-                                .close_cause
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .clone()
-                                .map(super::PendingStop::new);
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
                             // as it drains.
@@ -1873,9 +1864,11 @@ impl Actor {
                     // turn this starts isn't the turn an earlier stop was
                     // for, even one that ended without a marker.
                     if stops_turn {
-                        self.pending_stop = stop_by.map(super::PendingStop::new);
+                        let currently_busy =
+                            self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+                        self.stops.note_stop(stop_by, currently_busy);
                     } else if starts_turn {
-                        self.pending_stop = None;
+                        self.stops.note_turn_started();
                     }
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
@@ -2684,6 +2677,23 @@ impl Actor {
         self.receipt_retries.observe_lookup(lookup, Instant::now());
     }
 
+    /// Starts a close-time interrupt on the adapter and records `close_cause`
+    /// in stop attribution so both pipe and WebSocket transports attribute
+    /// close stops identically.
+    pub(super) fn begin_close_interrupt(&mut self) -> Result<Step, String> {
+        let step = self.adapter.interrupt_for_close()?;
+        // Whoever closed the chat stopped its turn, and a later one it stops
+        // too. A close no one was named for says no one did.
+        let cause = self
+            .close_cause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        self.stops.note_stop(cause, busy);
+        Ok(step)
+    }
+
     /// Says who stopped the turn on the stop marker the provider draws, which
     /// knows only that it stopped: the one who asked for the stop under way,
     /// or the one already found for a marker drawn again. The adapter keeps
@@ -2691,43 +2701,9 @@ impl Actor {
     /// too. A stop no one here asked for, such as one in the provider's own
     /// window, stays no one's.
     pub(super) fn attribute_stops(&mut self, events: &mut [Event]) {
-        for event in events {
-            let item = match event {
-                Event::Item(item) => item,
-                Event::TurnSettled
-                | Event::TurnFinished { .. }
-                | Event::Status { busy: false, .. } => {
-                    if let Some(pending) = &mut self.pending_stop {
-                        pending.turn_ended = true;
-                    }
-                    continue;
-                }
-                // A stop asked for an earlier turn, which ended without a
-                // marker, isn't a later one's. One asked before the provider
-                // said its turn started is still that turn's.
-                Event::TurnStarted | Event::TurnAdopted => {
-                    if self
-                        .pending_stop
-                        .as_ref()
-                        .is_some_and(|pending| pending.turn_ended)
-                    {
-                        self.pending_stop = None;
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            if !crate::chat::is_unattributed_stop(item) {
-                continue;
-            }
-            if let Some(cause) = self.stop_causes.get(&item.id) {
-                crate::chat::attribute_stop(item, cause);
-            } else if let Some(super::PendingStop { by: cause, .. }) = self.pending_stop.take() {
-                crate::chat::attribute_stop(item, &cause);
-                self.adapter.remember_stop(&item.id, &cause);
-                self.stop_causes.insert(item.id.clone(), cause);
-            }
-        }
+        let adapter = &mut self.adapter;
+        self.stops
+            .attribute_events(events, |marker, cause| adapter.remember_stop(marker, cause));
     }
 
     pub(super) fn settle_execution(

@@ -769,16 +769,16 @@ impl AssistantError {
     }
 }
 
-pub(super) fn blocks_omp_queue(reason: &str) -> bool {
-    matches!(
-        chat::failure::Failure::parse(crate::agent::Provider::Omp, reason)
-            .map(|failure| failure.kind),
+pub(super) fn omp_queue_hold(reason: &str) -> Option<super::QueueHold> {
+    match chat::failure::Failure::parse(crate::agent::Provider::Omp, reason)
+        .map(|failure| failure.kind)
+    {
+        Some(chat::failure::FailureKind::Authentication) => Some(super::QueueHold::SignIn),
         Some(
-            chat::failure::FailureKind::Authentication
-                | chat::failure::FailureKind::AccountLimit
-                | chat::failure::FailureKind::NoAllowance
-        )
-    )
+            chat::failure::FailureKind::AccountLimit | chat::failure::FailureKind::NoAllowance,
+        ) => Some(super::QueueHold::Other),
+        _ => None,
+    }
 }
 
 pub(super) fn assistant_error_reason(message: &Value) -> Option<&str> {

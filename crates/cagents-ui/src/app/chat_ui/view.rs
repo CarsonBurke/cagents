@@ -1828,8 +1828,9 @@ enum QueueTiming {
     /// At the turn's next step, which waits for the provider to finish
     /// compacting the conversation.
     AfterCompaction,
-    /// Sent into the running turn, which the agent reads at its next step;
-    /// it can no longer be taken back.
+    /// Already handed to the running turn or provider process, which the agent
+    /// reads at its next step; it renders under the unified `"Next step"`
+    /// timing label while explaining that it can no longer be taken back.
     WithAgent,
     NextTurn,
     /// Held here while an update waits to be installed.
@@ -1887,7 +1888,7 @@ impl QueueTiming {
         after_stop: Option<Self>,
     ) -> Self {
         match (delivery, send_now, after_stop) {
-            // Already sent, it goes nowhere else, whatever else is asked.
+            // Already handed to the agent, it goes nowhere else, whatever else is asked.
             (chat::QueueDelivery::WithAgent, _, _) => Self::WithAgent,
             _ if recalling => Self::Returning,
             (_, _, Some(after_stop)) => after_stop,
@@ -1980,9 +1981,8 @@ impl QueueTiming {
     /// When the message goes, in the few words its row ends with.
     fn words(self) -> &'static str {
         match self {
-            Self::NextStep => "Next step",
+            Self::NextStep | Self::WithAgent => "Next step",
             Self::AfterCompaction => "After compaction",
-            Self::WithAgent => "Sent",
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
@@ -2013,7 +2013,7 @@ impl QueueTiming {
     /// `None` for one already on its way somewhere, or asked to be.
     fn turn(self) -> Option<u8> {
         match self {
-            Self::NextStep | Self::AfterCompaction => Some(0),
+            Self::NextStep | Self::AfterCompaction | Self::WithAgent => Some(0),
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
@@ -2028,11 +2028,7 @@ impl QueueTiming {
             | Self::AfterStop
             | Self::HeldByStop
             | Self::Check => Some(1),
-            Self::WithAgent
-            | Self::Leaving
-            | Self::Overdue
-            | Self::Returning
-            | Self::Unconfirmed(_) => None,
+            Self::Leaving | Self::Overdue | Self::Returning | Self::Unconfirmed(_) => None,
         }
     }
 }

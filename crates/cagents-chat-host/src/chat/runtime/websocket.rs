@@ -521,7 +521,7 @@ impl Actor {
                 && busy
                 && (!interrupt_sent || self.adapter.unstopped_turn_runs())
             {
-                match self.adapter.interrupt_for_close() {
+                match self.begin_close_interrupt() {
                     Ok(step) => {
                         self.step(step)?;
                         interrupt_sent = true;
@@ -1571,6 +1571,102 @@ mod tests {
         ));
         assert_eq!(handle.failure(), None);
         handle.close().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn websocket_close_stop_attributes_close_cause() {
+        use crate::chat::{StopCause, stopped_notice};
+        use std::collections::BTreeMap;
+
+        type Kept = Arc<Mutex<Vec<(String, StopCause)>>>;
+        struct BusyClose {
+            kept: Kept,
+        }
+        impl Adapter for BusyClose {
+            fn initialize(&mut self) -> Result<Step, String> {
+                Ok(Step {
+                    events: vec![
+                        Event::Ready(true),
+                        Event::TurnStarted,
+                        Event::Status {
+                            busy: true,
+                            detail: "Working".into(),
+                        },
+                    ],
+                    ..Step::default()
+                })
+            }
+
+            fn command(&mut self, command: Command) -> Result<Step, String> {
+                match command {
+                    Command::Interrupt => Ok(Step {
+                        events: vec![
+                            Event::Item(stopped_notice("ws-close-stop".into())),
+                            Event::Status {
+                                busy: false,
+                                detail: "Ready".into(),
+                            },
+                        ],
+                        ..Step::default()
+                    }),
+                    other => Err(format!("unexpected command: {other:?}")),
+                }
+            }
+
+            fn remember_stop(&mut self, marker: &str, by: &StopCause) {
+                self.kept
+                    .lock()
+                    .unwrap()
+                    .push((marker.to_owned(), by.clone()));
+            }
+
+            fn receive(&mut self, _: serde_json::Value) -> Result<Step, String> {
+                Ok(Step::default())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("codex-close-stop.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = crate::descriptor::accept(&listener).unwrap();
+            if let Ok(mut socket) = tungstenite::accept(stream) {
+                while socket.read().is_ok() {}
+            }
+        });
+        let spec = ProcessSpec {
+            execution: None,
+            messages: None,
+            stdout_noise: None,
+            followed: false,
+            transport: TransportSpec::UnixWebSocket {
+                socket: path,
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            },
+            program: "/nonexistent/close-stop-fixture".into(),
+            arguments: Vec::new(),
+            working_directory: directory.path().into(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let kept = Kept::default();
+        let mut adapter: Box<dyn Adapter> = Box::new(BusyClose { kept: kept.clone() });
+        let mut initial = adapter.initialize().unwrap();
+        let store = preflight(&spec, &mut initial).unwrap();
+        let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.snapshot(None).unwrap().busy {
+            assert_eq!(handle.failure(), None);
+            assert!(Instant::now() < deadline, "the chat never became busy");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let lead = StopCause::agent("lead");
+        handle.decide_close_cause(lead.clone());
+        handle.close().unwrap();
+        assert_eq!(*kept.lock().unwrap(), [("ws-close-stop".into(), lead)]);
         server.join().unwrap();
     }
 }

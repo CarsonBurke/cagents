@@ -1229,18 +1229,15 @@ impl Runtime {
     /// it has finished, which the heading says when the provider reports it. A
     /// stop under way comes first, since it decides what happens to them.
     pub(in crate::app::chat_ui) fn queue_title(&self, count: usize) -> String {
-        match self.queue_heading(count) {
+        match self.queue_heading() {
             (label, Some(status)) => format!("{label} · {count} · {status}"),
             (label, None) => format!("{label} · {count}"),
         }
     }
 
-    /// [`Self::queue_title`] in its parts: whether the messages are queued or
-    /// sent, and what is happening to them, if anything.
-    pub(in crate::app::chat_ui) fn queue_heading(
-        &self,
-        count: usize,
-    ) -> (&'static str, Option<String>) {
+    /// [`Self::queue_title`] in its parts: the queue label, and what is
+    /// happening to the queued messages, if anything.
+    pub(in crate::app::chat_ui) fn queue_heading(&self) -> (&'static str, Option<String>) {
         let send_now = self.send_now_count();
         let provider = self.session.launch.provider.label();
         let queued = |status: &str| ("Queued", Some(status.to_owned()));
@@ -1306,23 +1303,6 @@ impl Runtime {
             }
             _ if self.provider_stopped() && !self.followups.is_empty() => {
                 queued("waiting for the agent to run again")
-            }
-            // Everything listed has gone to the agent, which has yet to read it.
-            _ if self
-                .snapshot
-                .queued_messages
-                .iter()
-                .filter(|queued| queued.delivery == chat::QueueDelivery::WithAgent)
-                .count()
-                == count =>
-            {
-                (
-                    "Sent",
-                    Some(format!(
-                        "{provider} reads {} at its next step",
-                        if count == 1 { "it" } else { "them" }
-                    )),
-                )
             }
             _ => ("Queued", None),
         }

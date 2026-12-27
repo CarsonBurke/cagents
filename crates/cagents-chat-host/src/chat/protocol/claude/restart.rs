@@ -456,7 +456,7 @@ impl Claude {
                 .values()
                 .all(|submission| submission.released)
             && self.hand_over.is_none()
-            && self.courier_steer.is_none()
+            && !self.courier.has_outcome()
             && self.deferred_attention.is_empty()
             && self.tracked_compaction.is_none()
             && self.restart_holders() == 0
@@ -637,8 +637,7 @@ impl Claude {
                 held_for_restart,
                 bypass_refused_as_root,
                 launch_mode,
-                courier_steer,
-                courier_refused_turn,
+                courier,
                 held_stop_notice,
                 attention_generation,
                 retired_prompts,

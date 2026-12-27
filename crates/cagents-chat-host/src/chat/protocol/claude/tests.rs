@@ -5298,9 +5298,10 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
         adapter.take_courier_steer(),
         Some(Err(Rejection::Unacknowledged(_)))
     ));
-    assert_ne!(
-        adapter.courier_refused_turn,
-        Some(adapter.attention_generation)
+    assert!(
+        adapter
+            .courier
+            .can_steer(Some(&adapter.attention_generation))
     );
 
     // Let go of at a Stop, it stays delivered: it is answered at once, and

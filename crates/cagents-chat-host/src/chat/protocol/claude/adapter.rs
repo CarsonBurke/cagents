@@ -1009,9 +1009,7 @@ impl Adapter for Claude {
             && self.send_now_request.is_none()
             && self.hand_over.is_none()
             && self.tracked_compaction.is_none()
-            && self.courier_steer.is_none()
-            && !self.courier_steer_pending()
-            && self.courier_refused_turn != Some(self.attention_generation)
+            && self.courier.can_steer(Some(&self.attention_generation))
     }
 
     fn takes_courier_steers(&self) -> bool {
@@ -1037,17 +1035,15 @@ impl Adapter for Claude {
     /// run or not. Claude Code holds what it took for the turn's next step,
     /// or the next turn, which can be minutes away.
     fn courier_steer_pending(&self) -> bool {
-        self.submissions
-            .values()
-            .any(|submission| submission.courier && !submission.released)
+        self.courier.is_in_flight()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer.take()
+        self.courier.take_outcome()
     }
 
     fn courier_steer_unrun_at_close(&self) -> bool {
-        self.courier_steer_pending()
+        self.courier.unrun_at_close()
     }
 
     fn unkept_change_at_exit(&self) -> Option<Item> {

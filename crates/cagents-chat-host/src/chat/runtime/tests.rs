@@ -3799,7 +3799,86 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     handle.command(Command::Refresh).unwrap();
     let snapshot = until(&handle, |snapshot| says(snapshot, "held").is_some());
     assert_eq!(says(&snapshot, "held"), Some(Some(lead.clone())));
-    assert_eq!(*kept.lock().unwrap(), [("held".into(), lead)]);
+    assert_eq!(*kept.lock().unwrap(), [("held".into(), lead.clone())]);
+    handle.close().unwrap();
+
+    // #11513: a late stop accepted after the turn already settled must not
+    // stay armed and leak onto a later provider-started turn's external stop.
+    struct LateStop {
+        kept: Kept,
+        refreshes: usize,
+    }
+    impl Adapter for LateStop {
+        fn initialize(&mut self) -> Result<Step, String> {
+            Ok(Step {
+                events: vec![
+                    Event::Ready(true),
+                    Event::Status {
+                        busy: false,
+                        detail: "Ready".into(),
+                    },
+                ],
+                ..Step::default()
+            })
+        }
+        fn command(&mut self, command: Command) -> Result<Step, String> {
+            let events = match command {
+                Command::Interrupt => Vec::new(),
+                Command::Refresh if self.refreshes == 0 => {
+                    self.refreshes += 1;
+                    working()
+                }
+                Command::Refresh => {
+                    self.refreshes += 1;
+                    vec![
+                        Event::Item(stopped_notice("external-later".into())),
+                        Event::Status {
+                            busy: false,
+                            detail: "Ready".into(),
+                        },
+                    ]
+                }
+                other => panic!("{other:?}"),
+            };
+            Ok(Step {
+                events,
+                ..Step::default()
+            })
+        }
+        fn remember_stop(&mut self, marker: &str, by: &StopCause) {
+            self.kept
+                .lock()
+                .unwrap()
+                .push((marker.to_owned(), by.clone()));
+        }
+        fn receive(&mut self, _: Value) -> Result<Step, String> {
+            Ok(Step::default())
+        }
+    }
+    let directory = tempfile::tempdir().unwrap();
+    let spec = spec_in(&directory);
+    let kept = Kept::default();
+    let mut adapter = Box::new(LateStop {
+        kept: kept.clone(),
+        refreshes: 0,
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.ready && !snapshot.busy);
+    // Accepted after turn already settled (not busy).
+    handle
+        .interrupt_owned(None, false, true, Some(lead))
+        .unwrap();
+    // Provider later starts a new turn on its own and stops it externally.
+    handle.command(Command::Refresh).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle.command(Command::Refresh).unwrap();
+    let snapshot = until(&handle, |snapshot| {
+        says(snapshot, "external-later").is_some()
+    });
+    assert_eq!(says(&snapshot, "external-later"), Some(None));
+    assert!(kept.lock().unwrap().is_empty());
     handle.close().unwrap();
 }
 
