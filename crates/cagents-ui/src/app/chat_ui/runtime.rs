@@ -3191,6 +3191,25 @@ impl Runtime {
             && self.queued.is_none()
     }
 
+    /// Whether this chat, on screen, waits for its provider's first start,
+    /// also with a message queued for it. Read from what the window presents
+    /// and not from the client, whose newer publication only shows once its
+    /// wake is handled: what the rows say has to change with that wake. A
+    /// hidden chat isn't told when its provider is up.
+    pub(in crate::app) fn first_start_unfinished(&self) -> bool {
+        self.is_visible()
+            && !self.presentation_evicted
+            && !self.is_draft()
+            && self.connected()
+            && !self.provider_stopped()
+            && !self.snapshot.ready
+            && !self.snapshot.provider_parked
+            && self.snapshot.turn_generation == 0
+            && self.snapshot.items.is_empty()
+            && self.snapshot.error.is_none()
+            && self.snapshot.read_only_reason.is_none()
+    }
+
     /// Whether the composer takes a message now. A first or queued message
     /// still waiting goes before anything else is sent. A command on its way
     /// never closes it: what is given meanwhile waits behind that command.

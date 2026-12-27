@@ -2414,6 +2414,44 @@ fn streaming_wakes_skip_the_workspace_projection() {
     );
 }
 
+/// The client publishes that a slow provider came up, or gave up, before its
+/// wake is handled, and nothing else tells the chat's row to change.
+#[test]
+fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
+    use crate::agent::{Activity, standing::Standing};
+    use crate::app::terminal_output_tests::projections;
+    for gave_up in [false, true] {
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+        app.sidebar_state
+            .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+        show_chat_snapshot_for_test(
+            &mut app,
+            card,
+            Snapshot {
+                session_id: Some(KNOWN_THREAD.into()),
+                ..Snapshot::default()
+            },
+        );
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+        assert_eq!(standing(&app), Standing::Starting);
+
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| {
+            if gave_up {
+                snapshot.error = Some("fixture: it could not sign in".into());
+            } else {
+                snapshot.ready = true;
+            }
+        });
+        assert_eq!(standing(&app), Standing::Starting, "until its wake");
+        let before = projections();
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert_ne!(standing(&app), Standing::Starting);
+        assert_eq!(projections(), before + 1, "gave up: {gave_up}");
+    }
+}
+
 #[test]
 fn chat_actions_name_their_variant_without_their_payload() {
     let action = Action::OpenUrl("https://example.com/?token=secret".into());
