@@ -39,6 +39,24 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
     );
     assert_eq!(PortablePermission::parse("unknown"), None);
 
+    // Every agent that only reads can start another that does.
+    for (provider, mode) in [
+        (Provider::Claude, READ_ONLY),
+        (Provider::Claude, "plan"),
+        (Provider::Codex, "untrusted/read-only"),
+        (Provider::Codex, "on-request/read-only"),
+    ] {
+        let ceiling = Ceiling::confirmed(provider, Some(mode));
+        for child in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+            let named = PortablePermission::ReadOnly.resolve(child).unwrap();
+            assert_eq!(
+                ceiling.child(child, Some(named)).as_deref(),
+                Ok(named),
+                "{provider:?} {mode} starting {child:?}"
+            );
+        }
+    }
+
     // Translated modes remain bound by the caller's ceiling.
     let ask_ceiling = Ceiling::confirmed(Provider::Claude, Some("default"));
     let codex_full = PortablePermission::Full.resolve(Provider::Codex).unwrap();

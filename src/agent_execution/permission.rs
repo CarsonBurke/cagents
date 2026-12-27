@@ -43,7 +43,8 @@ pub enum Tier {
 /// then passes through [`Ceiling::child`] unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PortablePermission {
-    /// Read/explore only (`plan` or read-only sandbox).
+    /// Read/explore only, whatever the person's settings allow where the
+    /// provider can say so, and within any read-only agent's own mode.
     ReadOnly,
     /// Ask before edits and commands.
     Ask,
@@ -91,8 +92,9 @@ impl PortablePermission {
     /// escalating to a looser one.
     pub fn resolve(self, provider: Provider) -> Result<&'static str, String> {
         match (self, provider) {
-            (Self::ReadOnly, Provider::Claude | Provider::Antigravity) => Ok("plan"),
-            (Self::ReadOnly, Provider::Codex) => Ok("on-request/read-only"),
+            (Self::ReadOnly, Provider::Claude) => Ok(READ_ONLY),
+            (Self::ReadOnly, Provider::Antigravity) => Ok("plan"),
+            (Self::ReadOnly, Provider::Codex) => Ok("untrusted/read-only"),
             (Self::ReadOnly, Provider::Muse | Provider::Omp) => Err(format!(
                 "{} has no read-only permission mode; choose {}",
                 provider.label(),

@@ -26,7 +26,7 @@ Scheduled callers can retain an approved directory descriptor. Provider startup 
 
 | Level | Claude | Codex | Antigravity | Muse | Oh My Pi |
 | --- | --- | --- | --- | --- | --- |
-| `read-only` | `plan` | `on-request/read-only` | `plan` | refused | refused |
+| `read-only` | `dontAsk/read-only` | `untrusted/read-only` | `plan` | refused | refused |
 | `ask` | `default` | `untrusted/workspace-write` | `default` | `manual` | `always-ask` |
 | `edit` | `acceptEdits` | `on-request/workspace-write` | `acceptEdits` | refused | `write` |
 | `full` | `bypassPermissions` | `never/danger-full-access` | `bypassPermissions` | `bypassPermissions` | `yolo` |

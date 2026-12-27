@@ -82,7 +82,7 @@ pub enum AgentCommand {
         model: Option<String>,
         #[arg(long, visible_alias = "permissions", value_name = "MODE")]
         #[arg(
-            help = "Permissions: portable level (read-only, ask, edit, full) or a provider mode (such as acceptEdits, on-request/workspace-write, always-ask, or bypassPermissions). An agent's child gets no more than the agent's own mode; omitted, it inherits that level. Your own command uses your default for new chats",
+            help = "Permissions: portable level (read-only, ask, edit, full) or a provider mode (such as acceptEdits, dontAsk/read-only, on-request/workspace-write, always-ask, or bypassPermissions). An agent's child gets no more than the agent's own mode; omitted, it inherits that level. Your own command uses your default for new chats",
             value_parser = permission_mode
         )]
         permission_mode: Option<String>,
