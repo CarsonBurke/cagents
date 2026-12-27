@@ -579,8 +579,16 @@ fn folder(path: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// What a listed match's line shows before the match: its last few
+/// characters, and whether the line goes on before them, where they fade in.
+#[derive(Debug, PartialEq, Eq)]
+struct Lead {
+    text: String,
+    cut: bool,
+}
+
 /// A match's line as it is listed: what comes before it, itself, and after.
-fn listed(found: &Match) -> (String, String, String) {
+fn listed(found: &Match) -> (Lead, String, String) {
     // The line may start past the snippet's own start, and the match may end
     // past its end.
     let clamp = |at: usize| {
@@ -600,7 +608,10 @@ fn listed(found: &Match) -> (String, String, String) {
     // One space for a tab: an indent is not what a match is picked by.
     let plain = |text: &str| text.replace('\t', " ");
     (
-        format!("{}{}", if cut { "…" } else { "" }, plain(&lead[kept..])),
+        Lead {
+            text: plain(&lead[kept..]),
+            cut,
+        },
         plain(&found.snippet[start..end]),
         plain(found.snippet[end..].trim_end()),
     )
@@ -878,7 +889,7 @@ impl State {
         let found = &self.matches[index];
         let selected = self.chosen == Some(index);
         let (before, text, after) = listed(found);
-        let name = format!("Line {}: {before}{text}{after}", found.line + 1);
+        let name = format!("Line {}: {}{text}{after}", found.line + 1, before.text);
         let code = |text: String| {
             widget::text(text)
                 .font(view.font)
@@ -892,7 +903,14 @@ impl State {
                 .class(cosmic::theme::Text::Custom(design::muted_text))
                 .into(),
             widget::container(widget::row::with_children(vec![
-                code(before).into(),
+                // A line that goes on before what it shows fades in.
+                crate::ui_controls::fade_text(before.text)
+                    .font(view.font)
+                    .size(design::TEXT_DESCRIPTION)
+                    .line_height(iced::widget::text::LineHeight::default())
+                    .edge(crate::ui_controls::FadeEdge::Start)
+                    .continues(before.cut)
+                    .into(),
                 widget::container(code(text))
                     .class(cosmic::theme::Container::custom(|theme| {
                         widget::container::Style {
@@ -1139,7 +1157,13 @@ mod tests {
             to_line_end: true,
             neighbours: 0,
         });
-        assert_eq!(before, format!("…{}", "x".repeat(LEAD)));
+        assert_eq!(
+            before,
+            Lead {
+                text: "x".repeat(LEAD),
+                cut: true
+            }
+        );
         assert_eq!((text.as_str(), after.as_str()), ("needle", ";"));
         let near = listed(&Match {
             path: "a.rs".into(),
@@ -1150,7 +1174,11 @@ mod tests {
             to_line_end: true,
             neighbours: 0,
         });
-        assert_eq!(near, (String::new(), "needle".into(), "( )".into()));
+        let lead = |text: &str, cut| Lead {
+            text: text.into(),
+            cut,
+        };
+        assert_eq!(near, (lead("", false), "needle".into(), "( )".into()));
         // A match longer than the snippet, or one part-way through a line.
         let cut = listed(&Match {
             path: "a.rs".into(),
@@ -1161,7 +1189,7 @@ mod tests {
             to_line_end: true,
             neighbours: 0,
         });
-        assert_eq!(cut, ("…é ".into(), "needle".into(), String::new()));
+        assert_eq!(cut, (lead("é ", true), "needle".into(), String::new()));
     }
 
     #[test]

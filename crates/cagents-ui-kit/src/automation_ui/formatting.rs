@@ -264,9 +264,9 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
 ///
 /// A level with a press message is a way back to it, drawn unavailable while
 /// `busy`; one without cannot be returned to and is plain text. The level at
-/// `name` names an automation. It alone gives up width, ending in an
-/// ellipsis with its full text in a tooltip, so the views and the current
-/// page around it always keep their whole labels.
+/// `name` names an automation. It alone gives up width, fading at its end
+/// with its full text in a tooltip, so the views and the current page around
+/// it always keep their whole labels.
 pub(super) fn breadcrumb<'a>(
     parents: impl IntoIterator<Item = (Cow<'a, str>, Option<Action>)>,
     current: &'a str,

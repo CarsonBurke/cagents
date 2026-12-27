@@ -26094,16 +26094,17 @@ fn choosing_a_listed_pull_request_in_the_pane_opens_it() {
     let _ = project;
 }
 
-/// A notice's details are held to their lines by the text engine's own
-/// ellipsis, which the vendored patch makes keep ordinary word wrapping up to
-/// the last line. Exercise the engine the UI reexports, so removing or
-/// bypassing that patch fails here.
+/// The vendored text engine patch makes a wrapped ellipsis keep ordinary
+/// word wrapping up to its last line. The UI fades what overflows rather than
+/// ellipsizing it, but exercise the engine it reexports, so removing or
+/// bypassing that patch still fails here.
 #[test]
-fn notice_detail_ellipsis_preserves_ordinary_word_wrap_geometry() {
+fn wrapped_ellipsis_preserves_ordinary_word_wrap_geometry() {
     use cosmic::iced::advanced::graphics::text::cosmic_text::{
         Attrs, AttrsList, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Hinting,
         ShapeBuffer, ShapeLine, Shaping, Wrap, fontdb,
     };
+    const LINES: usize = 4;
 
     let mut db = fontdb::Database::new();
     db.load_font_data(
@@ -26130,13 +26131,11 @@ fn notice_detail_ellipsis_preserves_ordinary_word_wrap_geometry() {
         lines
     };
     let ordinary = layout(Ellipsize::None);
-    let limited = layout(Ellipsize::End(EllipsizeHeightLimit::Lines(
-        NOTICE_DETAIL_LINES,
-    )));
-    assert!(ordinary.len() > NOTICE_DETAIL_LINES);
-    assert_eq!(limited.len(), NOTICE_DETAIL_LINES);
-    let expected = &ordinary[NOTICE_DETAIL_LINES - 1].glyphs[0];
-    let actual = &limited[NOTICE_DETAIL_LINES - 1].glyphs[0];
+    let limited = layout(Ellipsize::End(EllipsizeHeightLimit::Lines(LINES)));
+    assert!(ordinary.len() > LINES);
+    assert_eq!(limited.len(), LINES);
+    let expected = &ordinary[LINES - 1].glyphs[0];
+    let actual = &limited[LINES - 1].glyphs[0];
     assert_eq!(actual.start, expected.start);
     assert_eq!(actual.x, expected.x);
     assert!(!text[actual.start..actual.end].starts_with(' '));

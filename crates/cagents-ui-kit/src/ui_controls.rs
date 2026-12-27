@@ -22,6 +22,7 @@ pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label, file_nam
 pub mod field;
 mod find_options;
 mod first_fit;
+pub(crate) use fade_text::fill_faded;
 pub use first_fit::first_fit;
 mod shedding;
 pub use shedding::{Shedding, at_level, shedding, shown_at};

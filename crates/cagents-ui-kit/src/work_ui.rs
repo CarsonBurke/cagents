@@ -1702,11 +1702,8 @@ impl State {
         let card = CardRef::of(item);
         let destination = primary_destination(item);
         let mut top = vec![
-            design::heading(title(item))
-                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .ellipsize(iced::widget::text::Ellipsize::End(
-                    iced::advanced::text::EllipsizeHeightLimit::Lines(2),
-                ))
+            crate::ui_controls::FadeText::heading(title(item))
+                .lines(2)
                 .width(Length::Fill)
                 .into(),
         ];

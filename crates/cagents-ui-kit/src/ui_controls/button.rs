@@ -55,6 +55,9 @@ pub struct Button<'a, Message> {
     focus_stop: bool,
     width: Length,
     id: Option<widget::Id>,
+    /// The most characters of its label it shows, fading out the last of
+    /// them where there are more.
+    limit: Option<usize>,
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -82,6 +85,24 @@ pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message>
 /// beside it.
 pub fn soft<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
     Button::new(label, Weight::Soft)
+}
+
+/// A link as [`widget::button::link`] draws one, at its size and with its
+/// room around the words, whose `label` fades where it runs out of room or
+/// past a [`FadeText::limit`](super::FadeText::limit) instead of being cut:
+/// for one that names something of any length, such as an agent. Name it
+/// whole, as a label held to a budget does not say all of itself.
+pub fn link<'a, Message: Clone + 'a>(label: super::FadeText<'a>) -> widget::Button<'a, Message> {
+    widget::button::custom(
+        widget::container(
+            label
+                .size(14.0)
+                .line_height(iced::widget::text::LineHeight::Absolute(20.0.into())),
+        )
+        .padding(4),
+    )
+    .padding(0)
+    .class(cosmic::theme::Button::Link)
 }
 
 /// A quiet control that shows or hides the section below it: led by a
@@ -117,7 +138,16 @@ impl<'a, Message> Button<'a, Message> {
             focus_stop: false,
             width: Length::Shrink,
             id: None,
+            limit: None,
         }
+    }
+
+    /// Shows at most `chars` characters of the label, fading out the last
+    /// of them where it goes on, for a label that names something of any
+    /// length, such as a branch; it is still named whole.
+    pub fn limit(mut self, chars: usize) -> Self {
+        self.limit = Some(chars);
+        self
     }
 
     /// A button without a press message is drawn and announced as disabled.
@@ -248,6 +278,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             focus_stop,
             width,
             id,
+            limit,
         } = button;
         // A button given a reason keeps the reason's tooltip wrapper while
         // it can be pressed too, so turning disabled doesn't rebuild it and
@@ -276,7 +307,14 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 content = content.push(widget::icon(icon.clone()).size(icon_size));
             }
             content
-                .push(design::heading(label).wrapping(iced::widget::text::Wrapping::None))
+                // A label longer than the button is wide fades at its end.
+                .push({
+                    let label = super::FadeText::heading(label);
+                    match limit {
+                        Some(limit) => label.limit(limit),
+                        None => label,
+                    }
+                })
                 .push_maybe(
                     count
                         .clone()

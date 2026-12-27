@@ -1025,6 +1025,7 @@ pub(super) fn conflict_strip<'a>(
         let named = upper != lower;
         let choice = |label: String, description: String, keep| -> Element<'a, RepositoryAction> {
             button::secondary(label)
+                .limit("Keep ".len() + SIDE_NAME)
                 .compact()
                 .description(description)
                 .on_press(RepositoryAction::KeepLines {
@@ -1037,7 +1038,7 @@ pub(super) fn conflict_strip<'a>(
         };
         let side = |name: &str, place: &str, keep| {
             let label = if named && !name.is_empty() {
-                format!("Keep {}", short_name(name))
+                format!("Keep {name}")
             } else {
                 format!("Keep {place}")
             };
@@ -1128,13 +1129,6 @@ pub(super) fn conflict_strip<'a>(
         .width(Length::Fill)
         .into(),
     )
-}
-
-fn short_name(name: &str) -> String {
-    match name.char_indices().nth(SIDE_NAME) {
-        Some((end, _)) => format!("{}…", name[..end].trim_end()),
-        None => name.to_owned(),
-    }
 }
 
 fn header_has_standalone_staging(runtime: &RepositoryRuntime) -> bool {

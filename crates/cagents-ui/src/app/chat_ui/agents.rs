@@ -222,7 +222,25 @@ const BAR_ROOMY_WIDTH: f32 = 600.0;
 /// to say: a few words of it, enough to tell which subagent it is.
 const NAME_KEEPS: f32 = 96.0;
 
-/// How many characters of what a waiting subagent waits on its bar shows.
+/// A subagent's `name` on one line set as `line` sets it, then the number it
+/// goes by among agents of that name, `ordinal`, where that is not 1. The
+/// name fades where the line runs short, or past [`CHILD_LABEL_CHARS`]
+/// characters; the number, which is what tells the agent apart, always
+/// shows.
+fn numbered_name<'a>(
+    line: fn(Cow<'a, str>) -> crate::ui_controls::FadeText<'a>,
+    name: Cow<'a, str>,
+    ordinal: usize,
+) -> Element<'a, Message> {
+    let name = line(name).limit(CHILD_LABEL_CHARS);
+    match ordinal {
+        1 => name.into(),
+        ordinal => crate::ui_controls::trailing(name, line(ordinal.to_string().into()), space::XS),
+    }
+}
+
+/// How many characters of how a subagent stands, such as what it waits on,
+/// its bar shows before the rest fades.
 const STATE_CHARS: usize = 60;
 
 /// What a name shows of `name` before any number: the name itself, or its
@@ -1019,23 +1037,22 @@ impl Runtime {
     fn agent_name<'a>(
         &self,
         provider: Provider,
-        name: impl Into<Cow<'a, str>>,
+        name: Element<'a, Message>,
         tip: String,
     ) -> Element<'a, Message> {
-        let name = crate::ui_controls::fade_text(name);
         let named: Element<'a, Message> = if self.marks_providers() {
             widget::row::with_children(vec![
                 crate::ui_controls::passive_icon(
                     crate::ui_controls::provider_icon(provider),
                     design::LEADING_ICON_SIZE,
                 ),
-                name.into(),
+                name,
             ])
             .spacing(space::XS)
             .align_y(Alignment::Center)
             .into()
         } else {
-            name.into()
+            name
         };
         crate::interaction::tooltip(named, tip)
     }
@@ -1049,7 +1066,12 @@ impl Runtime {
         let selected = self.selected_subagent.as_deref();
         let label = self.child_label(child, CHILD_LABEL_CHARS);
         let description = self.child_description(child, &label);
-        let name = self.agent_name(self.session.launch.provider, label, description.clone());
+        let name = numbered_name(
+            crate::ui_controls::fade_text,
+            self.child_name(child),
+            self.child_ordinal(child),
+        );
+        let name = self.agent_name(self.session.launch.provider, name, description.clone());
         let model = self.other_model(child.model.as_deref());
         let label = with_model(name, model.as_deref());
         let mut row = crate::ui_controls::list_row(None, "")
@@ -1143,7 +1165,6 @@ impl Runtime {
             child.name.as_deref().unwrap_or_default(),
             child.task.as_deref(),
         );
-        let label = Self::short_description(&label, CHILD_LABEL_CHARS);
         let state = coordination::state_phrase(child.run.state);
         let elsewhere = child.provider != self.session.launch.provider;
         // Another provider's agent is not on the conversation's model, even
@@ -1161,7 +1182,10 @@ impl Runtime {
         // The mark says it to the eye; the tooltip and a screen reader need
         // the provider's name.
         let provider = elsewhere.then(|| child.provider.label());
-        let mut description = format!("{label} · {state}");
+        let mut description = format!(
+            "{} · {state}",
+            Self::short_description(&label, CHILD_LABEL_CHARS)
+        );
         if child.closed {
             description.push_str(" · closed");
         }
@@ -1193,7 +1217,10 @@ impl Runtime {
             tip.push_str("\nOpens its ");
             tip.push_str(shown);
         }
-        let name = self.agent_name(child.provider, label, tip);
+        let name = crate::ui_controls::fade_text(label)
+            .limit(CHILD_LABEL_CHARS)
+            .into();
+        let name = self.agent_name(child.provider, name, tip);
         let label = with_model(name, model.as_deref());
         let row = crate::ui_controls::list_row(None, "")
             .label(label)
@@ -1323,7 +1350,7 @@ impl Runtime {
             let detail = child.detail.trim();
             let words = match chat::failure::Failure::parse(self.session.launch.provider, detail) {
                 Some(_) if !detail.is_empty() => self.child_failure_words(child, detail),
-                _ if !detail.is_empty() => Self::short_description(detail, STATE_CHARS),
+                _ if !detail.is_empty() => Self::shown_whole(detail),
                 _ => self.native_child_status(child).to_owned(),
             };
             return (words, true);
@@ -1451,13 +1478,13 @@ impl Runtime {
         // Whose transcript it is: that it is a subagent's, its state's glyph,
         // its name, which fades where the bar runs short, then how it
         // stands, which stays whole beside it.
-        let state = crate::ui_controls::FadeText::caption(state).class(
-            cosmic::theme::Text::Custom(if asks {
+        let state = crate::ui_controls::FadeText::caption(state)
+            .limit(STATE_CHARS)
+            .class(cosmic::theme::Text::Custom(if asks {
                 design::warning_text
             } else {
                 design::timeline_text
-            }),
-        );
+            }));
         // The time stays whole; what the state says gives way before it.
         let status: Element<'_, Message> = match elapsed {
             Some(elapsed) => crate::ui_controls::trailing(
@@ -1475,7 +1502,11 @@ impl Runtime {
         let named = widget::row![
             crate::sidebar::status_glyph(child_glyph, design::COMPACT_ICON_SIZE),
             crate::ui_controls::trailing_keeping(
-                crate::ui_controls::FadeText::heading(label.clone()),
+                numbered_name(
+                    crate::ui_controls::FadeText::heading,
+                    self.child_name(child),
+                    self.child_ordinal(child),
+                ),
                 status,
                 space::S,
                 NAME_KEEPS,

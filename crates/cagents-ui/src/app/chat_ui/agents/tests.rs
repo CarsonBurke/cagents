@@ -1667,3 +1667,39 @@ fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
         "normal transcript card should not repeat main-conversation label: {main_transcript:?}"
     );
 }
+
+/// A long name fades where its row runs short, and the number that tells
+/// the agent from its namesakes stays whole beside it.
+#[test]
+fn a_long_name_fades_before_its_number() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    let renderer = crate::app::tests::headless_renderer();
+    let room = 120.0;
+    let name = "A very long agent name that runs well past its row";
+    for ordinal in [2, 12] {
+        let mut element = numbered_name(crate::ui_controls::fade_text, name.into(), ordinal);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(room, 100.0),
+            ),
+        );
+        let mut parts = Layout::new(&node).children();
+        let (lead, number) = (
+            parts.next().unwrap().bounds(),
+            parts.next().unwrap().bounds(),
+        );
+        assert!(number.width > 0.0, "{ordinal}: {number:?}");
+        assert!(
+            number.x + number.width <= room + 0.5,
+            "{ordinal}: {number:?}"
+        );
+        assert!(
+            lead.x + lead.width <= number.x,
+            "{ordinal}: {lead:?} {number:?}"
+        );
+    }
+}

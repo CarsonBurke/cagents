@@ -229,6 +229,16 @@ impl Runtime {
         }
     }
 
+    /// The most of one line of words a row or bar carries to draw: more than
+    /// any has the room to show, so its fade ends the words, not a cut.
+    pub(in crate::app) const SHOWN_CHARS: usize = 240;
+
+    /// `raw` as a row or bar that fades draws it: whole, or as much as
+    /// [`Self::SHOWN_CHARS`] bounds.
+    pub(in crate::app) fn shown_whole(raw: &str) -> String {
+        raw.chars().take(Self::SHOWN_CHARS).collect()
+    }
+
     /// What the agent goes by: the name its provider reports for it, else
     /// the first line of the task it was given, which tells apart agents of
     /// one type better than the type does. Claude and OMP report a name, then
@@ -273,10 +283,7 @@ impl Runtime {
         // Several are counted: a list would be cut where the row runs short,
         // and the count is what the reader needs from it.
         Some(match running.count() {
-            0 => format!(
-                "{WAITING_ON}{}",
-                Self::short_description(first.trim(), BACKGROUND_WORK_CHARS)
-            ),
+            0 => format!("{WAITING_ON}{}", Self::shown_whole(first.trim())),
             more => format!("Waiting on {} commands", more + 1),
         })
     }
@@ -4457,7 +4464,7 @@ impl Runtime {
                 crate::interaction::TipBody::from("Resolve blocked permissions")
             } else {
                 crate::interaction::RichTip::new("Resolve blocked permissions")
-                    .note(notice.clone())
+                    .note(notice.to_string())
                     .into()
             };
             let control = widget::button::custom(
@@ -4467,10 +4474,25 @@ impl Runtime {
                         design::COMPACT_ICON_SIZE,
                     ))
                     .chain((fit == FooterFit::Wide).then(|| {
-                        design::caption(notice)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .into()
+                        let warning = cosmic::theme::Text::Custom(design::warning_text);
+                        match notice {
+                            // A long tool name fades and "blocked" stays.
+                            permissions::Notice::One(tool) => crate::ui_controls::trailing(
+                                crate::ui_controls::FadeText::caption(tool)
+                                    .limit(permissions::Notice::TOOL_CHARS)
+                                    .class(warning),
+                                design::caption("blocked")
+                                    .class(warning)
+                                    .wrapping(iced::widget::text::Wrapping::None),
+                                space::XS,
+                            ),
+                            many @ permissions::Notice::Many(_) => {
+                                design::caption(many.to_string())
+                                    .class(warning)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .into()
+                            }
+                        }
                     })),
                 )
                 .spacing(step::GAP_XS)

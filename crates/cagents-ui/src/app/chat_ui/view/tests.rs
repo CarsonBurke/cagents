@@ -1305,9 +1305,10 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             "file:///producing/worktree/literal%2A%3F%5Bone%5D.rs?revision=7:3#L12:3",
         ),
         (
-            // Only the button label is shortened; the URI is unchanged.
+            // Only the drawn label gives way, fading; its name says all of
+            // it, and the URI is unchanged.
             "Compare tree-real-*.png and [Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file](docs/tree.png).",
-            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the…",
+            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file",
             "docs/tree.png",
         ),
     ] {

@@ -3112,13 +3112,12 @@ impl Runtime {
                 rows.push(
                     widget::row::with_children([
                         widget::Space::new().width(Length::Fill).into(),
-                        widget::button::link(format!(
-                            "Open {}",
-                            Self::short_description(
-                                name,
-                                super::super::coordination::OPEN_LABEL_CHARS
-                            )
-                        ))
+                        crate::ui_controls::button::link(
+                            crate::ui_controls::fade_text(format!("Open {name}")).limit(
+                                "Open ".len() + super::super::coordination::OPEN_LABEL_CHARS,
+                            ),
+                        )
+                        .name(super::super::coordination::open_name(name))
                         .on_press(action(Action::OpenSession(session.to_owned())))
                         .into(),
                     ])
