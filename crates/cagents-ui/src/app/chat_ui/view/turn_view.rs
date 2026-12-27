@@ -2088,8 +2088,7 @@ impl Runtime {
                 _ => send_now.is_some_and(chat::SendNow::in_flight),
             };
             let mut place = 0;
-            let mut list: Vec<([u8; 32], Element<'a, Message>)> =
-                Vec::with_capacity(rows.len() + 1);
+            let mut list: Vec<([u8; 32], Element<'a, Message>)> = Vec::with_capacity(rows.len());
             for (index, row) in rows.into_iter().enumerate() {
                 let theirs = index >= own;
                 let waits = row.timing.waits();
@@ -2110,14 +2109,6 @@ impl Runtime {
                     width,
                 };
                 list.push((row.key, queue_row(row, ends)));
-            }
-            if self.snapshot.queued_messages.len() == chat::QueuedMessage::LIMIT {
-                list.push((
-                    queue_row_key("limit", &[]),
-                    widget::container(design::caption("Showing the first 128 queued messages"))
-                        .padding([step::GAP_XS, step::GAP_S])
-                        .into(),
-                ));
             }
             // A row passing the list's foot fades out rather than being cut.
             // The rows keep the scrollbar's rail clear inside their own fill,
