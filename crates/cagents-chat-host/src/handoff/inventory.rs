@@ -483,8 +483,10 @@ mod tests {
     #[test]
     fn codex_counts_compressed_and_archived_rollouts_preserving_paths_and_plain_precedence() {
         let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let target = root.path().join("target");
+        // The index names real paths, and macOS links its temporary folder.
+        let accounts = root.path().canonicalize().unwrap();
+        let source = accounts.join("source");
+        let target = accounts.join("target");
         let day = Path::new("sessions/2026/11/27");
         let archive = Path::new("archived_sessions");
         for home in [&source, &target] {
@@ -596,8 +598,10 @@ mod tests {
     #[test]
     fn codex_refuses_revision_lineage_and_index_conflicts_before_publication() {
         let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let target = root.path().join("target");
+        // The index names real paths, and macOS links its temporary folder.
+        let accounts = root.path().canonicalize().unwrap();
+        let source = accounts.join("source");
+        let target = accounts.join("target");
         let day = Path::new("sessions/2026/11/27");
         fs::create_dir_all(source.join(day)).unwrap();
         fs::create_dir(&target).unwrap();
