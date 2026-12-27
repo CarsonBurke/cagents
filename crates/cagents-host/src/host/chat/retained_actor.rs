@@ -4619,6 +4619,17 @@ fn finish_close_inner(
     let notifications = host.services().notifications();
     match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
         RetirementInspection::Verified(verified) => {
+            // The helper retired before this run was settled, so what the
+            // handle kept of the conversation's end is all there is to save.
+            if expected_run.is_some() {
+                persist_automation_transcript(
+                    &super::super::agent_execution::registry(host)?,
+                    handle,
+                    requested,
+                    expected_run,
+                    HelperState::Retired,
+                )?;
+            }
             return publish_verified_retirement(host, handle, requested, verified);
         }
         RetirementInspection::ExitedUnproved => {
@@ -4843,7 +4854,13 @@ fn finish_close_inner(
     // outcome. Its marker must survive retirement even with an empty outbox.
     acknowledge_retained_turn(host, &target, None, deadline)?;
     if !failed_upgrade_restart {
-        persist_automation_transcript(&registry, handle, &source, expected_run)?;
+        persist_automation_transcript(
+            &registry,
+            handle,
+            &source,
+            expected_run,
+            HelperState::Retained,
+        )?;
     }
     #[cfg(test)]
     if let Some(action) = BEFORE_RETIREMENT.with(|slot| slot.borrow_mut().take()) {
@@ -4863,16 +4880,27 @@ fn finish_close_inner(
     }
 }
 
+/// Whether the helper that holds the conversation can still be asked for it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HelperState {
+    Retained,
+    Retired,
+}
+
 /// Persist the bounded stopped transcript for an automation whose provider does
 /// not keep reopenable history by session ID. Runs strictly after
 /// `persist_confirmed_identity` (so `saved.source.launch` matches the
 /// registry's bound session) and strictly before `publish_retirement` (so a
 /// crash or compaction after helper retirement never loses the transcript).
+///
+/// A missing snapshot keeps a retained helper for another try. Nothing can
+/// bring it back from a retired one, whose run then settles without it.
 fn persist_automation_transcript(
     registry: &super::super::agent_execution::SharedRegistry,
     handle: &Handle,
     source: &Session,
     expected_run: Option<crate::model::RunId>,
+    helper: HelperState,
 ) -> Result<(), String> {
     use crate::agent_execution::{HostedSession, Origin, Surface, same_chat_process};
 
@@ -4919,8 +4947,14 @@ fn persist_automation_transcript(
     let Some((agent_id, bound)) = target else {
         return Ok(());
     };
-    let snapshot = super::ended_page(handle)
-        .ok_or_else(|| "The automation's stopped transcript is unavailable".to_string())?;
+    let snapshot = match super::ended_page(handle) {
+        Some(snapshot) => snapshot,
+        None if helper == HelperState::Retired => {
+            tracing::warn!(chat = %source.id, "an automation's helper retired without leaving its transcript");
+            return Ok(());
+        }
+        None => return Err("The automation's stopped transcript is unavailable".into()),
+    };
     let saved = super::floor_history::bounded_automation_transcript(&bound, snapshot)?;
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let current = registry.agent_for_session(source.id)?;

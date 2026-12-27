@@ -5,7 +5,9 @@ use crate::{
     automations::{SessionMode, Visibility},
     chat::runtime::{Handle, IdleCloseOutcome, RetirementInspection},
     daemon::owned_children::DetachedWork,
-    host::chat::retained_actor,
+    host::chat::{retained_actor, upgrade_resolution},
+    model::CardKind,
+    terminal_ipc::ProtocolErrorCode,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -87,6 +89,8 @@ while IFS= read -r frame; do
       n=$((n + 1))
       printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
       printf '{"type":"agent_start"}\n'
+      asked=$(printf '{"id":"prompt-%s","role":"user","content":[{"type":"text","text":"Report what changed"}],"timestamp":%s}' "$n" "$n")
+      printf '{"type":"message_start","message":%s}\n{"type":"message_end","message":%s}\n' "$asked" "$asked"
       reply=$(printf '{"id":"message-%s","role":"assistant","content":[{"type":"text","text":"OMP_RESULT_%s"}],"stopReason":"stop","timestamp":%s,"usage":{"input":7,"output":3,"cost":{"total":0.0001}}}' "$n" "$n" "$n")
       printf '{"type":"message_end","message":%s}\n' "$reply"
       printf '{"type":"agent_end","isTerminal":true,"yielded":true,"messages":[%s]}\n' "$reply"
@@ -213,6 +217,69 @@ fn run_fresh_turn(host: &SharedHost, request: &Submit, provider: Provider) -> Fr
     }
 }
 
+/// Stops the idle provider and leaves its helper for the daemon to retire.
+fn close_idle(handle: &Handle) {
+    wait_until(
+        || {
+            let Some(snapshot) = handle.snapshot(None) else {
+                return false;
+            };
+            if !snapshot.ready || snapshot.busy || snapshot.waiting || !snapshot.requests.is_empty()
+            {
+                return false;
+            }
+            matches!(
+                handle
+                    .try_close_if_idle_for_resume(snapshot.generation, DetachedWork::Stop)
+                    .unwrap(),
+                IdleCloseOutcome::Granted
+            )
+        },
+        "retained provider did not grant idle close for resume",
+    );
+    assert!(handle.is_completed());
+}
+
+/// Retires the helper of a run that finished but was not settled yet.
+fn retire_before_settlement(host: &SharedHost, run: &FreshRun, proof: &HostSessionProof) {
+    let store = registry(host).unwrap();
+    let agent = run.accepted.agent.id;
+    wait_until(
+        || bound_chat(&store, agent).launch.session_id.as_ref() == Some(&run.confirmed),
+        "the run's conversation was not recorded",
+    );
+    close_idle(&run.handle);
+    // It retires once the daemon has recorded all it reported.
+    wait_until(
+        || run.handle.finish_retained_close().is_ok(),
+        "the closed helper did not retire",
+    );
+    assert!(matches!(
+        Handle::inspect_retained_retirement(&run.identity.record, proof).unwrap(),
+        RetirementInspection::Verified(_)
+    ));
+    let store = store.lock().unwrap();
+    assert!(
+        store
+            .native_actor_retirement(run.identity.instance)
+            .unwrap()
+            .is_none()
+    );
+    let HostedSession::Chat(bound) = store.agent(agent).unwrap().session.unwrap() else {
+        panic!("expected a hosted chat");
+    };
+    assert!(store.automation_transcript(&bound).unwrap().is_none());
+}
+
+fn settle(host: &SharedHost, done: &Run) {
+    let control = host.lock().unwrap().control_gate.clone();
+    let _admission = control.shared();
+    assert_eq!(
+        reconcile_agent_run_under_control(host, done, AutomationRelease::Fresh).unwrap(),
+        Reconciliation::Idle
+    );
+}
+
 fn bound_chat(store: &SharedRegistry, agent_id: AgentId) -> chat::Session {
     match store.lock().unwrap().agent(agent_id).unwrap().session {
         Some(HostedSession::Chat(bound)) => bound,
@@ -220,6 +287,11 @@ fn bound_chat(store: &SharedRegistry, agent_id: AgentId) -> chat::Session {
     }
 }
 
+const WINDOW: u64 = 17;
+
+/// Opens the finished run as a window does after a restart. Its pane still
+/// names the daemon that ran it, so the window first asks this daemon what
+/// became of the conversation, then attaches to the answer.
 fn assert_reopens_saved_history(
     host: &SharedHost,
     agent_id: AgentId,
@@ -229,7 +301,7 @@ fn assert_reopens_saved_history(
     provider: Provider,
 ) {
     let store = registry(host).unwrap();
-    let bound = {
+    let (bound, shown) = {
         let mut store = store.lock().unwrap();
         let firing = store
             .reconcile_automation_run(run_id, now())
@@ -242,11 +314,11 @@ fn assert_reopens_saved_history(
             .finish_automation_release(firing.id, &agent, now())
             .unwrap();
         let session = agent.session.unwrap();
-        store.open_automation_pane(agent.id, &session).unwrap();
-        let HostedSession::Chat(bound) = session else {
-            panic!("expected chat session for {provider:?}");
+        let pane = store.open_automation_pane(agent.id, &session).unwrap();
+        let (HostedSession::Chat(bound), CardKind::Chat(shown)) = (session, pane.kind) else {
+            panic!("expected a chat and its pane for {provider:?}");
         };
-        bound
+        (bound, shown)
     };
     assert_eq!(
         bound.launch.session_id.as_deref(),
@@ -272,19 +344,37 @@ fn assert_reopens_saved_history(
         "{provider:?}"
     );
 
+    let proof = host.lock().unwrap().proof().clone();
+    assert_ne!(shown.proof.as_ref(), Some(&proof), "{provider:?}");
+    host.lock().unwrap().register_client(WINDOW);
+    let resolved = upgrade_resolution::resolve(host, WINDOW, &shown)
+        .unwrap_or_else(|error| panic!("{provider:?} did not reopen: {error:?}"));
+    assert_eq!(resolved.proof.as_ref(), Some(&proof), "{provider:?}");
+    assert!(
+        resolved.is_saved_history_projection_of(&shown),
+        "{provider:?}"
+    );
     let attached = crate::host::chat::process(
         host,
-        17,
+        WINDOW,
         ClientRequest::ChatAttach {
-            session: bound.clone(),
+            session: resolved.clone(),
         },
     )
     .unwrap();
     let ServerResponse::ChatAttached { session, snapshot } = attached else {
         panic!("expected ChatAttached from saved automation history for {provider:?}");
     };
-    assert_eq!(session.id, bound.id, "{provider:?}");
-    assert!(snapshot.exited, "{provider:?}");
+    // What a window checks before it shows the conversation as stopped.
+    assert_eq!(session, resolved, "{provider:?}");
+    assert_eq!(
+        snapshot.session_id, resolved.launch.session_id,
+        "{provider:?}"
+    );
+    assert!(
+        snapshot.exited && snapshot.read_only_reason.is_some(),
+        "{provider:?}"
+    );
     assert!(!snapshot.items.is_empty(), "{provider:?}");
     assert_eq!(
         snapshot.items.last().unwrap().id,
@@ -494,28 +584,7 @@ fn interrupted_exit_recovery_saves_automation_transcript_before_retirement() {
         let _cleanup = HelperCleanup(run.identity.record.clone());
         let store = registry(&host).unwrap();
 
-        wait_until(
-            || {
-                let Some(snapshot) = run.handle.snapshot(None) else {
-                    return false;
-                };
-                if !snapshot.ready
-                    || snapshot.busy
-                    || snapshot.waiting
-                    || !snapshot.requests.is_empty()
-                {
-                    return false;
-                }
-                matches!(
-                    run.handle
-                        .try_close_if_idle_for_resume(snapshot.generation, DetachedWork::Stop)
-                        .unwrap(),
-                    IdleCloseOutcome::Granted
-                )
-            },
-            "retained provider did not grant idle close for resume",
-        );
-        assert!(run.handle.is_completed(), "{provider:?}");
+        close_idle(&run.handle);
         assert!(run.identity.record.holder.is_current(), "{provider:?}");
         let bound_before_crash = bound_chat(&store, run.accepted.agent.id);
         assert!(
@@ -787,24 +856,29 @@ fn late_confirmed_identity_is_persisted_before_saving_automation_transcript() {
                         && snapshot.requests.is_empty()
                         && snapshot.items.len() >= 2
                 })
-                && handle
-                    .uncommitted_outcomes_until(Instant::now() + Duration::from_secs(5))
-                    .is_ok_and(|outcomes| {
-                        outcomes.iter().any(|entry| {
-                            matches!(
-                                &entry.update,
-                                crate::chat::runtime::Update::Execution {
-                                    run,
-                                    update: crate::agent_execution::Update::Finished {
-                                        state: State::Succeeded,
-                                        ..
-                                    },
-                                } if *run == accepted.run.id
-                            )
-                        })
-                    })
         },
-        "Omp automation did not confirm identity and publish terminal outcome",
+        "Omp automation did not confirm its identity and settle idle",
+    );
+    wait_until(
+        || {
+            handle
+                .uncommitted_outcomes_until(Instant::now() + Duration::from_secs(5))
+                .is_ok_and(|outcomes| {
+                    outcomes.iter().any(|entry| {
+                        matches!(
+                            &entry.update,
+                            crate::chat::runtime::Update::Execution {
+                                run,
+                                update: crate::agent_execution::Update::Finished {
+                                    state: State::Succeeded,
+                                    ..
+                                },
+                            } if *run == accepted.run.id
+                        )
+                    })
+                })
+        },
+        "Omp automation did not publish its terminal outcome",
     );
     let confirmed = handle.confirmed_session_id().unwrap();
     let expected_last_id = handle
@@ -1012,6 +1086,112 @@ fn transcript_db_write_failure_fails_closed_before_helper_retirement_and_recover
         &expected_last_id,
         Provider::Antigravity,
     );
+    crate::host::finish_chat_shutdown(&successor).unwrap();
+    drop((successor, successor_lease));
+}
+
+/// The helper can retire before the run is settled, as when it died once its
+/// proof was published. The end this daemon read is then the only copy left.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_run_whose_helper_already_retired_settles_with_its_transcript() {
+    if isolated_retained() {
+        return;
+    }
+    let (initial_host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    install_providers(&root);
+    drop(initial_host);
+
+    for (index, provider) in NON_HISTORY_PROVIDERS.into_iter().enumerate() {
+        let (host, lease, proof) = start_leased_host(&path, &format!("c15-retired-live-{index}"));
+        let run = run_fresh_turn(&host, &request, provider);
+        let _cleanup = HelperCleanup(run.identity.record.clone());
+        retire_before_settlement(&host, &run, &proof);
+        settle(&host, &run.done);
+        let store = registry(&host).unwrap();
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .native_actor_retirement(run.identity.instance)
+                .unwrap()
+                .is_some(),
+            "{provider:?}"
+        );
+        drop((run.handle, store, host, lease));
+
+        let (successor, successor_lease, _) =
+            start_leased_host(&path, &format!("c15-retired-restarted-{index}"));
+        retained_actor::compact_retired_receipts(&successor).unwrap();
+        assert_reopens_saved_history(
+            &successor,
+            run.accepted.agent.id,
+            run.done.id,
+            &run.confirmed,
+            &run.expected_last_id,
+            provider,
+        );
+        crate::host::finish_chat_shutdown(&successor).unwrap();
+        drop((successor, successor_lease));
+    }
+}
+
+/// A retired helper that left no transcript has none to wait for. Its run
+/// settles, and opening it says so rather than starting its provider.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_transcript_lost_with_its_retired_helper_does_not_hold_up_the_run() {
+    if isolated_retained() {
+        return;
+    }
+    let (initial_host, request, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    install_providers(&root);
+    drop(initial_host);
+
+    let (host, lease, proof) = start_leased_host(&path, "c15-lost-live");
+    let run = run_fresh_turn(&host, &request, Provider::Omp);
+    let _cleanup = HelperCleanup(run.identity.record.clone());
+    retire_before_settlement(&host, &run, &proof);
+    run.handle.fixture_forget_end();
+    assert!(run.handle.snapshot(None).is_none());
+    settle(&host, &run.done);
+
+    let store = registry(&host).unwrap();
+    let agent = run.accepted.agent.id;
+    let bound = bound_chat(&store, agent);
+    {
+        let mut store = store.lock().unwrap();
+        assert!(
+            store
+                .native_actor_retirement(run.identity.instance)
+                .unwrap()
+                .is_some()
+        );
+        assert!(store.agent_process_ended(agent).unwrap());
+        assert!(store.automation_transcript(&bound).unwrap().is_none());
+        store
+            .open_automation_pane(agent, &HostedSession::Chat(bound.clone()))
+            .unwrap();
+    }
+    drop((run.handle, store, host, lease));
+
+    let (successor, successor_lease, _) = start_leased_host(&path, "c15-lost-restarted");
+    successor.lock().unwrap().register_client(WINDOW);
+    let refused = upgrade_resolution::resolve(&successor, WINDOW, &bound).unwrap_err();
+    assert_eq!(
+        refused.code,
+        ProtocolErrorCode::TerminalNotFound,
+        "{refused:?}"
+    );
+    assert!(successor.lock().unwrap().chats.is_empty());
     crate::host::finish_chat_shutdown(&successor).unwrap();
     drop((successor, successor_lease));
 }
