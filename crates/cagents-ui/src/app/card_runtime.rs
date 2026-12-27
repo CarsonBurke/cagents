@@ -194,6 +194,18 @@ impl CardRuntime {
         }
     }
 
+    /// Applies surface visibility, and answers whether that changes that the
+    /// card's row says a chat is starting, which it does only on screen.
+    pub(super) fn show_changes_start(&mut self, visible: bool) -> bool {
+        let starting = self.first_start_unfinished();
+        let _ = self.set_visible(visible);
+        starting != self.first_start_unfinished()
+    }
+
+    fn first_start_unfinished(&self) -> bool {
+        matches!(self, Self::Chat(runtime) if runtime.first_start_unfinished())
+    }
+
     /// Applies surface visibility to this pane runtime.
     ///
     /// Exhaustive across all [`CardRuntime`] variants so any new surface-backed

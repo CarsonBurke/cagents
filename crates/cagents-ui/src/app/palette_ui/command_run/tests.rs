@@ -1804,12 +1804,14 @@ fn a_run_that_waited_for_a_slot_stops_saying_so_once_it_starts() {
     assert!(flow(&app).wait_read.is_some());
     assert_ne!(app.update_command_run(Action::WaitDue(run)).units(), 0);
 
-    // Still waiting, or nobody answered: it asks again.
+    // Still waiting, or nobody could say: it asks again.
     assert_ne!(
         answer(&mut app, read(now(RunState::Accepted, Some(RunWait::Slot)))),
         0
     );
     assert_ne!(answer(&mut app, Err("the service is away".into())), 0);
+    let unread = || RunError::Unavailable("the store is busy".into());
+    assert_ne!(answer(&mut app, Ok(Response::Refused(unread()))), 0);
     assert_eq!(headline(&app), WAITING);
 
     // It has its slot. Following it moves nothing but the palette.
@@ -1832,6 +1834,11 @@ fn a_run_that_waited_for_a_slot_stops_saying_so_once_it_starts() {
     let mut app = start();
     let _ = answer(&mut app, read(now(RunState::Cancelled, None)));
     assert_eq!(headline(&app), "The run was cancelled.");
+
+    // One that it may not read is not asked about again.
+    let mut app = start();
+    let denied = RunError::PermissionDenied("not yours".into());
+    assert_eq!(answer(&mut app, Ok(Response::Refused(denied))), 0);
 
     // Another run's reply is not about this one.
     let mut app = start();

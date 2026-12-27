@@ -1465,10 +1465,11 @@ impl Cagents {
                             *waiting = read.summary.clone();
                         }
                     }
+                    // What it last heard stands until the service can read
+                    // the run.
+                    Err(_) | Ok(Response::Refused(RunError::Unavailable(_))) => {}
                     // It can't be told about this run, now or later.
                     Ok(_) => return Task::none(),
-                    // What it last heard stands until the service answers.
-                    Err(_) => {}
                 }
                 flow.read_wait_soon()
             }
