@@ -3626,14 +3626,15 @@ pub(super) mod tests {
                     .unwrap_or_else(|| panic!("{label}: missing {needle:?} in {labels:?}"))
             };
             let search = pos("Search in files");
-            let changes = pos("Uncommitted changes in this worktree");
+            // The tab shown, Changes, does nothing, so the keyboard passes it.
+            let branch = pos("Everything this branch changed");
             let history = pos("Commit history");
             let files = pos("Files in this worktree");
             let subject = pos("Commit subject");
             let phone = pos("Phone");
             assert!(
-                search < changes
-                    && changes < history
+                search < branch
+                    && branch < history
                     && history < files
                     && files < subject
                     && subject < phone,

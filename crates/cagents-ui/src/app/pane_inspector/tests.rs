@@ -2165,8 +2165,8 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
 
 /// The actions on the pane's folder have a line of their own beneath the
 /// title at every width, from its leading edge, with their menu under the
-/// toggle. A narrow inspector's section controls take one more line rather
-/// than losing any of them, or the branch's room to them.
+/// toggle. A narrow inspector loses none of them, nor another line to them,
+/// nor the branch its room.
 #[test]
 fn a_narrow_inspectors_header_keeps_every_control() {
     use super::super::inspector_toolbar::{Kind, ORDER, action_id, menu_id};
@@ -2247,17 +2247,13 @@ fn a_narrow_inspectors_header_keeps_every_control() {
             .collect();
         (controls.len(), actions.len(), lines.len(), panel.width)
     };
-    let (wide, all, one, _) = drawn(1600.0);
+    let (wide, all, lines, _) = drawn(1600.0);
     // A terminal's inspector lists its changes itself, so it has every
     // action but View changes.
     assert_eq!(all, ORDER.len() - 1);
-    let (narrow, still, more, room) = drawn(800.0);
-    assert!(
-        room < 250.0,
-        "narrow enough for the section's controls to need their own line: {room}"
-    );
-    assert_eq!((narrow, still), (wide, all));
-    assert_eq!(more, one + 1);
+    let (narrow, still, narrow_lines, room) = drawn(800.0);
+    assert!(room < 250.0, "a narrow inspector: {room}");
+    assert_eq!((narrow, still, narrow_lines), (wide, all, lines));
 }
 
 #[test]
@@ -2707,8 +2703,7 @@ fn the_shortcut_opens_an_inspector_that_started_closed() {
     }
 }
 
-/// The view switch fits the header's line, so the toggle doesn't move as the
-/// inspector opens.
+/// Nothing in the header moves the toggle as the inspector opens.
 #[test]
 fn the_toggle_stays_put_as_the_inspector_opens() {
     let (mut app, terminal) = worktree_app();
@@ -2723,16 +2718,6 @@ fn the_toggle_stays_put_as_the_inspector_opens() {
         (open.y - closed.y).abs() <= 0.01,
         "from {closed:?} to {open:?}"
     );
-    let (panel, controls) = panel_and_controls(&app, terminal, size);
-    let switch = controls
-        .iter()
-        .filter(|(_, bounds)| {
-            bounds.x > panel.x
-                && bounds.y < open.y + open.height
-                && (bounds.height - design::DENSE_ROW_HEIGHT).abs() <= 0.01
-        })
-        .count();
-    assert!(switch >= 2, "the switch keeps its size: {controls:?}");
 }
 
 /// A menu left open in a pane that leaves the screen closes, rather than
