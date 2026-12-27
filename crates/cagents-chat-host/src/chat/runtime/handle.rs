@@ -2074,6 +2074,15 @@ impl Handle {
             Owner::Local(_) => panic!("only a retained actor has a helper"),
         }
     }
+    /// Forget what the closed conversation left here, as if its helper had
+    /// retired without publishing it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fixture_forget_end(&self) {
+        match &self.0 {
+            Owner::Remote(remote) => remote.forget_end_fixture(),
+            Owner::Local(_) => panic!("only a retained actor has a helper"),
+        }
+    }
     /// See [`chat::Snapshot::latest`]. A helper that predates it knows none.
     pub fn latest(&self) -> Arc<chat::latest::Latest> {
         match &self.0 {

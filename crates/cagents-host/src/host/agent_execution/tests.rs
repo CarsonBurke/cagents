@@ -1,6 +1,7 @@
 pub(in crate::host) mod acp_mode;
 mod arrange;
 mod automation_removal;
+mod automation_transcript_durability;
 mod browser_panes;
 mod file_opens;
 mod full_access;
