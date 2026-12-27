@@ -497,7 +497,53 @@ fn project_agnostic_bot_working_directory_opens_without_open_project_and_rejects
     );
     opened.started(&registry).unwrap();
 
-    // Symlink replacement is still refused.
+    // `for_launch` admits subdirectories inside the bot workspace, but refuses
+    // outside directories, `..` traversal, and symlink escapes.
+    let subdir = bot_dir.join("nested");
+    std::fs::create_dir(&subdir).unwrap();
+    let outside = root.join("outside-secret");
+    std::fs::create_dir(&outside).unwrap();
+    let link_escape = bot_dir.join("escape");
+    std::os::unix::fs::symlink(&outside, &link_escape).unwrap();
+
+    let session_id = crate::model::TerminalId::new();
+    let session = crate::chat::fresh_session(
+        agent.spec.provider,
+        session_id,
+        bot_dir.clone(),
+        &crate::account::Account::system(agent.spec.provider),
+    )
+    .unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .bind_agent(agent.id, None, HostedSession::Chat(session))
+        .unwrap();
+
+    assert!(
+        super::super::working_directory::for_launch(&registry, session_id, &subdir)
+            .unwrap()
+            .is_some(),
+        "subdirectory inside bot workspace must be admitted"
+    );
+    let err = super::super::working_directory::for_launch(&registry, session_id, &outside)
+        .err()
+        .expect("directory outside bot workspace must be refused");
+    assert!(err.contains("outside this bot's workspace"), "{err}");
+    let err = super::super::working_directory::for_launch(
+        &registry,
+        session_id,
+        &bot_dir.join("..").join("outside-secret"),
+    )
+    .err()
+    .expect("parent-dir traversal out of bot workspace must be refused");
+    assert!(err.contains("outside this bot's workspace"), "{err}");
+    let err = super::super::working_directory::for_launch(&registry, session_id, &link_escape)
+        .err()
+        .expect("symlink escape inside bot workspace must be refused");
+    assert!(err.contains("symbolic link"), "{err}");
+
+    // Symlink replacement of the bot root itself is still refused.
     let _kept = swap_for_a_link_out(&root, &bot_dir);
     let err = super::super::working_directory::open_for_start(&registry, &agent)
         .err()

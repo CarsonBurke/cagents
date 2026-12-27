@@ -362,6 +362,18 @@ pub(in crate::host) fn for_launch(
         _ => false,
     };
     let directory = if project_agnostic {
+        let has_parent = path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir));
+        if !path.is_absolute() || has_parent || !path.starts_with(&agent.spec.target.directory) {
+            return Err(format!(
+                "{} is outside this bot's workspace {}",
+                path.display(),
+                agent.spec.target.directory.display()
+            ));
+        }
+        // Verify the bot's approved workspace root itself has not been replaced.
+        let _ = open_for_start(registry, &agent)?;
         let directory = open(path)?;
         let judged = identity(&directory)?;
         reopen(path, judged)?
