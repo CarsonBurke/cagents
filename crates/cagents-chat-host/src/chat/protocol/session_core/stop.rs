@@ -10,8 +10,9 @@ struct PendingStop {
     by: StopCause,
     /// Whether the turn under way when it was asked has since ended (or had
     /// already settled when the stop arrived). A provider can stop a turn
-    /// before it says the turn started, so only a turn that starts after this
-    /// one ended isn't the stop's.
+    /// before it says the turn started, so a turn that starts after this one
+    /// ended isn't the stop's, unless the provider had begun it before the
+    /// stop reached it.
     turn_ended: bool,
 }
 
@@ -29,7 +30,8 @@ impl StopAttribution {
     /// When `currently_busy` is `false` (the turn had already settled before
     /// the stop arrived), `turn_ended` is marked immediately so the pending
     /// attribution can still match an immediate marker for the settled turn
-    /// without staying armed across a later provider-started turn (#11513).
+    /// without staying armed across a later provider-started turn it can't
+    /// reach (#11513).
     /// A stop with no attributed cause (`None`) clears any earlier pending
     /// stop so it cannot bleed into a later marker.
     pub(crate) fn note_stop(&mut self, by: Option<StopCause>, currently_busy: bool) {
@@ -47,9 +49,15 @@ impl StopAttribution {
     /// Attributes unattributed stop markers in `events` using remembered
     /// causes or the pending stop, calling `remember` once when a pending stop
     /// is bound to a marker so the adapter can persist it.
+    ///
+    /// `reaches_turn` is the adapter's `stop_unconfirmed` once it has taken
+    /// these events in: whether the stop can still end the turn they start.
+    /// Between two turns of a Codex goal, the next can begin before the stop
+    /// reaches the goal, and the stop then ends that one.
     pub(crate) fn attribute_events(
         &mut self,
         events: &mut [Event],
+        reaches_turn: bool,
         mut remember: impl FnMut(&str, &StopCause),
     ) {
         for event in events {
@@ -65,13 +73,14 @@ impl StopAttribution {
                 }
                 // A stop asked for an earlier turn, which ended without a
                 // marker (or had already settled when asked), isn't a later
-                // one's. One asked while busy before the provider said its
-                // turn started is still that turn's.
+                // one's it can't reach. One asked while busy before the
+                // provider said its turn started is still that turn's.
                 Event::TurnStarted | Event::TurnAdopted => {
-                    if self
-                        .pending
-                        .as_ref()
-                        .is_some_and(|pending| pending.turn_ended)
+                    if !reaches_turn
+                        && self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|pending| pending.turn_ended)
                     {
                         self.pending = None;
                     }
@@ -158,7 +167,7 @@ mod tests {
             Event::Item(stopped_notice("later-stop".into())),
         ];
         let mut remembered = Vec::new();
-        stops.attribute_events(&mut events, |marker, cause| {
+        stops.attribute_events(&mut events, false, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
 
@@ -174,7 +183,7 @@ mod tests {
             Event::TurnAdopted,
             Event::Item(stopped_notice("adopted-stop".into())),
         ];
-        stops.attribute_events(&mut adopted_events, |marker, cause| {
+        stops.attribute_events(&mut adopted_events, false, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
         let Event::Item(item) = &adopted_events[1] else {
@@ -195,7 +204,7 @@ mod tests {
             Event::Item(stopped_notice("held-stop".into())),
         ];
         let mut remembered = Vec::new();
-        stops.attribute_events(&mut events, |marker, cause| {
+        stops.attribute_events(&mut events, false, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
 
@@ -207,7 +216,7 @@ mod tests {
 
         // Re-emitting the same marker attributes it again from cache without re-persisting.
         let mut reread = vec![Event::Item(stopped_notice("held-stop".into()))];
-        stops.attribute_events(&mut reread, |marker, cause| {
+        stops.attribute_events(&mut reread, false, |marker, cause| {
             remembered.push((marker.to_owned(), cause.clone()));
         });
         let Event::Item(item) = &reread[0] else {
@@ -215,6 +224,28 @@ mod tests {
         };
         assert_eq!(stop_cause(&item.content), Some(lead));
         assert_eq!(remembered.len(), 1);
+    }
+
+    #[test]
+    fn stop_after_its_turn_ended_names_the_next_only_while_it_can_reach_it() {
+        let lead = StopCause::agent("lead");
+        for (busy, reaches_turn) in [(false, true), (false, false), (true, true), (true, false)] {
+            let mut stops = StopAttribution::default();
+            stops.note_stop(Some(lead.clone()), busy);
+            stops.attribute_events(&mut [Event::TurnSettled], false, |_, _| {});
+            stops.attribute_events(&mut [Event::TurnStarted], reaches_turn, |_, _| {});
+            // The adapter has sent the stop by now, so nothing waits on it.
+            let mut stopped = [Event::Item(stopped_notice("next".into()))];
+            stops.attribute_events(&mut stopped, false, |_, _| {});
+            let [Event::Item(item)] = &stopped else {
+                panic!("expected stop item");
+            };
+            assert_eq!(
+                stop_cause(&item.content),
+                reaches_turn.then(|| lead.clone()),
+                "busy {busy}, reaches {reaches_turn}"
+            );
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use super::super::tests::adapter;
 use super::*;
+use crate::chat::StopCause;
+use crate::chat::protocol::session_core::StopAttribution;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
 
@@ -1101,6 +1103,90 @@ fn a_stop_ends_a_goals_turn_announced_only_after_its_answer() {
         .receive(turn("turn/started", "two", "inProgress"))
         .unwrap();
     assert!(!codex.stop_unconfirmed());
+}
+
+/// Who the marker of `ended`, a turn that ended interrupted, says stopped it,
+/// after `frames`. `busy` follows what the chat is told, as the actor's does.
+fn stopper(
+    codex: &mut Codex,
+    stops: &mut StopAttribution,
+    busy: &mut bool,
+    frames: &[Value],
+    ended: &str,
+) -> Option<StopCause> {
+    let marker = stopped_id(ended);
+    let end = turn("turn/completed", ended, "interrupted");
+    let mut said = None;
+    for frame in frames.iter().chain([&end]) {
+        let mut step = codex.receive(frame.clone()).unwrap();
+        stops.attribute_events(&mut step.events, codex.stop_unconfirmed(), |_, _| {});
+        for event in &step.events {
+            match event {
+                Event::Status { busy: now, .. } => *busy = *now,
+                Event::Item(item) if item.id == marker => {
+                    said = Some(crate::chat::stop_cause(&item.content));
+                }
+                _ => {}
+            }
+        }
+    }
+    said.expect("the interrupted turn has a marker")
+}
+
+/// A goal can have begun its next turn before the stop reached it. That turn is
+/// the stop's too, and says who asked. No later one does.
+#[test]
+fn a_goals_turn_begun_before_the_stop_reached_it_says_who_stopped_it() {
+    let lead = StopCause::agent("lead");
+    for (runs, begun) in [(false, true), (true, true), (false, false)] {
+        let mut codex = adapter();
+        let mut stops = StopAttribution::default();
+        let mut busy = false;
+        codex.receive(updated("Fix the build", "active")).unwrap();
+        if runs {
+            let started = codex
+                .receive(turn("turn/started", "one", "inProgress"))
+                .unwrap();
+            busy = started
+                .events
+                .iter()
+                .any(|event| matches!(event, Event::Status { busy: true, .. }));
+        }
+        assert_eq!(busy, runs);
+        let stop = codex.interrupt_by_reader().unwrap();
+        stops.note_stop(Some(lead.clone()), busy);
+        let mut frames = vec![json!({"id":stop.writes[0]["id"],
+            "result":{"goal":goal_of("Fix the build", "paused")}})];
+        if runs {
+            frames.push(turn("turn/completed", "one", "completed"));
+        }
+        if begun {
+            frames.extend([
+                turn("turn/started", "two", "inProgress"),
+                item("reasoning", "two"),
+            ]);
+            assert_eq!(
+                stopper(&mut codex, &mut stops, &mut busy, &frames, "two"),
+                Some(lead.clone()),
+                "one runs: {runs}"
+            );
+            frames.clear();
+        }
+        // The goal goes on, and Codex's own window stops it.
+        for frame in frames {
+            codex.receive(frame).unwrap();
+        }
+        slash(&mut codex, "/goal resume").unwrap();
+        let later = [
+            turn("turn/started", "three", "inProgress"),
+            item("reasoning", "three"),
+        ];
+        assert_eq!(
+            stopper(&mut codex, &mut stops, &mut busy, &later, "three"),
+            None,
+            "one runs: {runs}, two begun: {begun}"
+        );
+    }
 }
 
 /// Stopped between two turns, a goal can still have begun one, but the reader's
