@@ -1933,7 +1933,7 @@ mod tests {
             (|command| command.timeout(Duration::ZERO), true, 3, 4),
         ];
         for (limit, halves, together, alone) in cases {
-            let commands = Mutex::new(Vec::new());
+            let commands = Mutex::new(Vec::<Vec<String>>::new());
             let service = RepositoryService::new(
                 "git",
                 Arc::new(Limited(|command: CommandSpec| {
