@@ -35,8 +35,8 @@ pub struct Row {
     pub namesake: bool,
     /// Whether it has an open pull request, rather than being only here.
     pub pull_request: bool,
-    /// Untouched for so long that the list folds it away.
-    pub old: bool,
+    /// Why the list folds it away, if it does.
+    pub fold: Option<Fold>,
     /// An agent is at work on it, or waits there for the person.
     pub worked_on: bool,
     /// When it last changed, or zero when nothing says.
@@ -47,7 +47,25 @@ pub struct Row {
     search: String,
 }
 
+/// Why the list folds a row away, in the order those lines come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Fold {
+    /// Nobody touched it for long.
+    Old,
+    /// A worktree with nothing left to go through, which is listed only to
+    /// be cleared away.
+    Finished,
+}
+
+impl Fold {
+    pub const ALL: [Self; 2] = [Self::Old, Self::Finished];
+}
+
 impl Row {
+    pub fn is_finished(&self) -> bool {
+        self.fold == Some(Fold::Finished)
+    }
+
     /// The row's identity among the list's widgets.
     pub fn widget_key(&self) -> u64 {
         self.card.widget_key()
@@ -107,16 +125,22 @@ pub fn rows(board: &Board, candidates: &[Candidate], summaries: &[Option<String>
         let is_candidate = projects
             .get(item.project.as_path())
             .is_some_and(|project| item.is_candidate(project));
-        if !listed(item, is_candidate, filed.map(|filed| &candidates[filed])) {
+        let finished = !listed(item, is_candidate, filed.map(|filed| &candidates[filed]));
+        if finished && !can_be_cleared(item) {
             continue;
         }
         let summary = filed.and_then(|filed| summaries.get(filed)?.as_deref());
-        rows.push(of_item(
+        let mut row = of_item(
             index,
             item,
             filed.map(|index| (index, &candidates[index])),
             summary,
-        ));
+        );
+        if finished {
+            row.fold = Some(Fold::Finished);
+            row.size = Size::default();
+        }
+        rows.push(row);
     }
     let old_before = board
         .generated_at_unix_ms
@@ -180,6 +204,38 @@ fn listed(item: &Item, is_candidate: bool, filed: Option<&Candidate>) -> bool {
     }
 }
 
+/// Whether `item`, which isn't work to go through, is a worktree the person may
+/// want gone: not the project's own checkout, nor one an agent is busy in.
+fn can_be_cleared(item: &Item) -> bool {
+    has_linked_worktree(item) && !item.has_live_agent()
+}
+
+/// Whether `item` is checked out in a worktree of its own.
+pub fn has_linked_worktree(item: &Item) -> bool {
+    item.worktree
+        .as_ref()
+        .is_some_and(|worktree| !worktree.primary)
+}
+
+/// Why there is nothing left to go through in a finished worktree, where that
+/// is known.
+pub fn finished_because(item: &Item) -> Option<String> {
+    if let Some(pull_request) = &item.pull_request {
+        let number = pull_request.number;
+        return match pull_request.state {
+            PullRequestState::Merged => Some(format!("Merged as #{number}")),
+            PullRequestState::Closed => Some(format!("Pull request #{number} was closed")),
+            PullRequestState::Open => None,
+        };
+    }
+    let changeless = item
+        .comparison
+        .as_ref()
+        .is_some_and(|comparison| comparison.ahead == 0)
+        && item.dirty.as_ref().is_some_and(|dirty| dirty.paths == 0);
+    changeless.then(|| "No changes of its own".to_owned())
+}
+
 fn open_pull_request(item: &Item) -> bool {
     item.pull_request
         .as_ref()
@@ -223,7 +279,7 @@ fn of_item(
         title,
         namesake: false,
         pull_request,
-        old: item.column == Column::Stale,
+        fold: (item.column == Column::Stale).then_some(Fold::Old),
         worked_on: item.has_live_agent(),
         touched_ms: item.touched_at_unix_ms().unwrap_or_default(),
         size,
@@ -246,7 +302,7 @@ fn of_candidate(
         title: candidate.title.clone(),
         namesake: false,
         pull_request: false,
-        old: candidate.updated_ms < old_before,
+        fold: (candidate.updated_ms < old_before).then_some(Fold::Old),
         worked_on: false,
         touched_ms: candidate.updated_ms,
         size: Size::default(),
@@ -309,18 +365,18 @@ fn in_words(branch: &str) -> String {
     }
 }
 
-/// Marks the rows of one project that go by the same words.
+/// Marks the rows of one project that go by the same words. A finished one
+/// is apart from the work that goes on.
 fn tell_namesakes_apart(rows: &mut [Row]) {
-    let mut count: HashMap<(&Path, &str), u32> = HashMap::with_capacity(rows.len());
-    for row in &*rows {
-        *count
-            .entry((row.card.project.as_path(), row.title.as_str()))
-            .or_default() += 1;
+    fn words(row: &Row) -> (&Path, bool, &str) {
+        let project = row.card.project.as_path();
+        (project, row.is_finished(), row.title.as_str())
     }
-    let shared: Vec<bool> = rows
-        .iter()
-        .map(|row| count[&(row.card.project.as_path(), row.title.as_str())] > 1)
-        .collect();
+    let mut count: HashMap<_, u32> = HashMap::with_capacity(rows.len());
+    for row in &*rows {
+        *count.entry(words(row)).or_default() += 1;
+    }
+    let shared: Vec<bool> = rows.iter().map(|row| count[&words(row)] > 1).collect();
     for (row, shared) in rows.iter_mut().zip(shared) {
         row.namesake = shared;
     }
@@ -364,14 +420,14 @@ impl Filter {
             || !self.query.trim().is_empty()
     }
 
-    /// How many of these rows it lets through: the old ones, which no count
-    /// has among the others, only where there is nothing else.
+    /// How much work it lets through: the old rows, which no count has among
+    /// the others, only where there is nothing else.
     pub fn finds(&self, rows: &[Row]) -> usize {
         let (old, current): (Vec<_>, Vec<_>) = rows
             .iter()
             .zip(self.matches(rows))
-            .filter(|(_, found)| *found)
-            .partition(|(row, _)| row.old);
+            .filter(|(row, found)| *found && !row.is_finished())
+            .partition(|(row, _)| row.fold.is_some());
         if current.is_empty() {
             old.len()
         } else {
@@ -414,15 +470,16 @@ pub struct Group {
 pub struct Listing {
     /// Those someone touched lately, by project.
     pub groups: Vec<Group>,
-    /// The rest, which one line at the end folds away.
-    pub old: Vec<usize>,
+    /// The rest, which a line for each kind at the end folds away.
+    old: Vec<usize>,
+    finished: Vec<usize>,
 }
 
 /// Where each listed row stood, by its card.
 #[derive(Debug, Clone, Default)]
 pub struct Standing {
     recent: Vec<CardRef>,
-    old: HashSet<CardRef>,
+    folded: HashSet<CardRef>,
 }
 
 impl Listing {
@@ -443,16 +500,17 @@ impl Listing {
         let matches = filter.matches(rows);
         let mut recent = Vec::with_capacity(rows.len());
         let mut old = Vec::new();
+        let mut finished = Vec::new();
         for (index, row) in rows.iter().enumerate() {
-            if let Some(place) = places.get(&row.card) {
-                recent.push((index, *place));
-            } else if matches[index] && !row.old {
-                recent.push((index, usize::MAX));
-            } else if row.old
-                && (matches[index]
-                    || standing.is_some_and(|standing| standing.old.contains(&row.card)))
-            {
-                old.push(index);
+            let stood = || standing.is_some_and(|standing| standing.folded.contains(&row.card));
+            match (row.fold, places.get(&row.card)) {
+                // Work that is done with leaves the rest at once.
+                (Some(Fold::Finished), _) if matches[index] => finished.push(index),
+                (Some(Fold::Finished), _) => {}
+                (_, Some(place)) => recent.push((index, *place)),
+                (None, None) if matches[index] => recent.push((index, usize::MAX)),
+                (Some(Fold::Old), None) if matches[index] || stood() => old.push(index),
+                (None | Some(Fold::Old), None) => {}
             }
         }
         // The projects as the sidebar has them, then those not open here.
@@ -481,7 +539,9 @@ impl Listing {
                 latest(b),
             ))
         });
-        old.sort_by(|a, b| latest(a).cmp(&latest(b)));
+        for folded in [&mut old, &mut finished] {
+            folded.sort_by(|a, b| latest(a).cmp(&latest(b)));
+        }
         let groups = recent
             .chunk_by(|(a, _), (b, _)| rows[*a].card.project == rows[*b].card.project)
             .map(|group| Group {
@@ -489,7 +549,19 @@ impl Listing {
                 rows: group.iter().map(|(index, _)| *index).collect(),
             })
             .collect();
-        Self { groups, old }
+        Self {
+            groups,
+            old,
+            finished,
+        }
+    }
+
+    /// The rows the line for `fold` folds away, in order.
+    pub fn folded(&self, fold: Fold) -> &[usize] {
+        match fold {
+            Fold::Old => &self.old,
+            Fold::Finished => &self.finished,
+        }
     }
 
     /// Where each row stands now, for the next listing to keep.
@@ -497,7 +569,7 @@ impl Listing {
         let card = |index: &usize| rows[*index].card.clone();
         Standing {
             recent: self.recent().map(|index| card(&index)).collect(),
-            old: self.old.iter().map(card).collect(),
+            folded: self.old.iter().map(card).collect(),
         }
     }
 
@@ -506,7 +578,7 @@ impl Listing {
     pub fn several_projects(&self, rows: &[Row]) -> bool {
         let mut projects = self
             .recent()
-            .chain(self.old.iter().copied())
+            .chain(self.old.iter().chain(&self.finished).copied())
             .map(|row| &rows[row].card.project);
         let first = projects.next();
         self.groups.len() > 1 || projects.any(|project| Some(project) != first)
@@ -524,13 +596,13 @@ pub enum Line {
     /// The name of a project, over its rows, by position among the groups.
     Project(usize),
     Row(usize),
-    /// How many old rows there are, folding them away or listing them below.
-    Old,
+    /// How many rows it folds away, or lists below.
+    Fold(Fold),
 }
 
 /// The list's lines from top to bottom. A project is named only among
-/// others, and the old rows follow their line while `unfolded`.
-pub fn lines(listing: &Listing, unfolded: bool) -> Vec<Line> {
+/// others, and what is folded away follows its line where that `unfolds`.
+pub fn lines(listing: &Listing, unfolds: impl Fn(Fold) -> bool) -> Vec<Line> {
     let mut lines = Vec::new();
     let named = listing.groups.len() > 1;
     for (index, group) in listing.groups.iter().enumerate() {
@@ -539,10 +611,13 @@ pub fn lines(listing: &Listing, unfolded: bool) -> Vec<Line> {
         }
         lines.extend(group.rows.iter().copied().map(Line::Row));
     }
-    if !listing.old.is_empty() {
-        lines.push(Line::Old);
-        if unfolded {
-            lines.extend(listing.old.iter().copied().map(Line::Row));
+    for fold in Fold::ALL {
+        let folded = listing.folded(fold);
+        if !folded.is_empty() {
+            lines.push(Line::Fold(fold));
+            if unfolds(fold) {
+                lines.extend(folded.iter().copied().map(Line::Row));
+            }
         }
     }
     lines
@@ -563,7 +638,7 @@ impl Counts {
         let mut counts = Self::default();
         for row in rows
             .iter()
-            .filter(|row| !row.old && filter.has_project(row))
+            .filter(|row| row.fold.is_none() && filter.has_project(row))
         {
             counts.all += 1;
             counts.worked_on += usize::from(row.worked_on);
@@ -739,7 +814,7 @@ pub(super) mod tests {
                 .iter()
                 .map(|group| group.rows.iter().map(title).collect())
                 .collect(),
-            listing.old.iter().map(title).collect(),
+            listing.folded(Fold::Old).iter().map(title).collect(),
         )
     }
 
@@ -768,10 +843,79 @@ pub(super) mod tests {
                 remote,
             ],
         );
-        let rows = rows(&board, &[], &[]);
+        let all = rows(&board, &[], &[]);
+        let (finished, rows): (Vec<_>, Vec<_>) = all.into_iter().partition(Row::is_finished);
         assert_eq!(titles(&rows), ["Close the seam", "Only on GitHub"]);
         assert!(!rows[0].pull_request);
         assert!(rows[1].pull_request);
+        assert_eq!(titles(&finished), ["Never started", "Done"]);
+    }
+
+    /// Worktrees with nothing left to go through are listed after the
+    /// branches, to be cleared away, and count as no work.
+    #[test]
+    fn finished_worktrees_are_among_the_branches_and_no_work() {
+        let changeless = |name: &str| {
+            let mut item = branch("atlas", name, name, 1);
+            item.comparison.as_mut().unwrap().ahead = 0;
+            item.dirty = Some(Dirty::default());
+            item
+        };
+        let mut merged = branch("atlas", "fix/done", "Done", 2);
+        merged.pull_request = Some(PullRequest {
+            state: PullRequestState::Merged,
+            ..pull_request(4, "Done")
+        });
+        let mut primary = changeless("on/primary");
+        primary.worktree.as_mut().unwrap().primary = true;
+        let mut bare = changeless("no/checkout");
+        bare.worktree = None;
+        let mut busy = changeless("agent/busy");
+        busy.sessions = vec![Session {
+            id: TerminalId::new(),
+            provider: Some(Provider::Claude),
+            title: None,
+            state: ActivityState::Working,
+            background: None,
+            standing: None,
+        }];
+        let board = board(
+            &["atlas"],
+            vec![merged, primary, bare, busy, changeless("idea")],
+        );
+        let rows = rows(&board, &[], &[]);
+        let because: Vec<_> = rows
+            .iter()
+            .map(|row| finished_because(&board.items[row.item.unwrap()]))
+            .collect();
+        assert_eq!(titles(&rows), ["Done", "idea"]);
+        assert_eq!(
+            because,
+            [
+                Some("Merged as #4".to_owned()),
+                Some("No changes of its own".to_owned())
+            ]
+        );
+
+        let under = |pull_requests| Filter {
+            pull_requests,
+            ..Filter::default()
+        };
+        let branches = under(PullRequestFilter::Without);
+        let listing = Listing::of(&rows, &board, &branches, None);
+        assert_eq!(listing.folded(Fold::Finished), [1, 0]);
+        assert_eq!(
+            lines(&listing, |_| false),
+            [Line::Fold(Fold::Finished)],
+            "folded away until asked for"
+        );
+        assert_eq!(branches.finds(&rows), 0);
+        assert_eq!(Counts::of(&rows, &branches), Counts::default());
+        let pull_requests = under(PullRequestFilter::With);
+        assert_eq!(
+            Listing::of(&rows, &board, &pull_requests, None),
+            Listing::default()
+        );
     }
 
     #[test]
@@ -830,6 +974,7 @@ pub(super) mod tests {
         let rows = rows(&board, &candidates, &vec![None; candidates.len()]);
         let mut found: Vec<_> = rows
             .iter()
+            .filter(|row| !row.is_finished())
             .map(|row| (row.title.as_str(), row.item, row.filed))
             .collect();
         found.sort_unstable();
@@ -843,6 +988,10 @@ pub(super) mod tests {
                 ("Wanted after all", Some(3), Some(4)),
             ]
         );
+        // What was dismissed is no work any more, but a worktree to clear away.
+        let finished: Vec<_> = rows.iter().filter(|row| row.is_finished()).collect();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].title, "Not wanted");
     }
 
     #[test]
@@ -907,11 +1056,11 @@ pub(super) mod tests {
                 vec!["Left alone".to_owned()],
             )
         );
-        let folded = lines(&listing, false);
+        let folded = lines(&listing, |_| false);
         assert_eq!(folded.len(), 7);
         assert_eq!(folded[0], Line::Project(0));
-        assert_eq!(folded[6], Line::Old);
-        assert_eq!(lines(&listing, true).len(), 8);
+        assert_eq!(folded[6], Line::Fold(Fold::Old));
+        assert_eq!(lines(&listing, |_| true).len(), 8);
 
         let one = Filter {
             project: Some("/atlas/.git".into()),
@@ -919,7 +1068,7 @@ pub(super) mod tests {
         };
         let listing = Listing::of(&rows, &board, &one, None);
         assert_eq!(
-            lines(&listing, false).first(),
+            lines(&listing, |_| false).first(),
             Some(&Line::Row(3)),
             "a single project needs no name over its rows"
         );

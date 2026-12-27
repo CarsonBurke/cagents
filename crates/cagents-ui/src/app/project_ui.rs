@@ -16,6 +16,8 @@ use std::{
     collections::{BTreeSet, hash_map::Entry},
 };
 
+mod batch;
+
 const AVATAR_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Captured before the effect; an old path result cannot acquire new editor owners.
@@ -156,6 +158,8 @@ pub struct State {
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
     deletion_checks: Checks,
+    /// Those deleted on one confirmation, until all are done.
+    batch: batch::Batch,
     /// The finished deletions, for the notice that reports them, since the
     /// last time none was running.
     pub(super) deleted: Vec<worktree_deletion::Gone>,
@@ -455,6 +459,16 @@ impl State {
                     review: failure.reconfirm,
                 },
             })
+    }
+
+    /// What the daemon said deleting `worktree` would lose.
+    pub(super) fn deletion_answer(&self, worktree: WorktreeId) -> Option<&Answer> {
+        self.deletion_checks.answer(worktree)
+    }
+
+    /// Whether it said that something would be lost for good.
+    pub(super) fn deletion_loses(&self, worktree: WorktreeId) -> bool {
+        self.deletion_checks.loses(worktree)
     }
 
     /// Whether the deletion of `worktree` is under way.
@@ -1838,13 +1852,14 @@ impl Cagents {
                     if let Some(reason) = stopped {
                         let failure = Failure::retry(reason);
                         self.status = Some(deletion_notice(&target, &failure));
+                        self.project_ui.batch.finish(&target, Err(&failure));
                         if let Some(id) = target.worktree
                             && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
                         {
                             deletion.failure = Some(failure);
                         }
                         self.sync_worktree_operation_rows();
-                        return Task::none();
+                        return self.settle_worktree_batch();
                     }
                     return self.run_worktree_deletion(target, capture);
                 }
@@ -2442,6 +2457,8 @@ impl Cagents {
                 result,
             } => {
                 let capture = *capture;
+                // The one report on all of those tells what became of it.
+                let batched = self.project_ui.batch.holds(target.worktree);
                 match result {
                     Err(failure) => {
                         // What changed since the confirmation needs a new one,
@@ -2455,10 +2472,14 @@ impl Cagents {
                             _ => failure,
                         };
                         let reconfirm = failure.reconfirm;
-                        self.status = Some(worktree_deletion::with_retrieval(
-                            deletion_notice(&target, &failure),
-                            &worktree_restore::saved(&self.project_ui.saved_work),
-                        ));
+                        self.project_ui.batch.finish(&target, Err(&failure));
+                        // Where its work went is told whatever else is.
+                        if !batched || failure.reason.contains(SNAPSHOT_REFS) {
+                            self.status = Some(worktree_deletion::with_retrieval(
+                                deletion_notice(&target, &failure),
+                                &worktree_restore::saved(&self.project_ui.saved_work),
+                            ));
+                        }
                         if let Some(deletion) = target
                             .worktree
                             .and_then(|id| self.project_ui.deletions.get_mut(&id))
@@ -2484,6 +2505,7 @@ impl Cagents {
                             self.lifecycle_sweep(),
                             self.attach_next_restored_agent(),
                             refresh,
+                            self.settle_worktree_batch(),
                         ];
                         // Its language servers closed for the deletion; an
                         // editor still open wants its own back.
@@ -2520,6 +2542,7 @@ impl Cagents {
                         if let Some(id) = target.worktree {
                             self.project_ui.deletions.remove(&id);
                         }
+                        self.project_ui.batch.finish(&target, Ok(()));
                         // The daemon has already closed every terminal and chat in
                         // the directory, so their cards are tombstoned here without
                         // a second close request: dropping a runtime only detaches.
@@ -2628,6 +2651,13 @@ impl Cagents {
                             };
                         self.persist();
                         let snapshot = done.saved.as_ref().and_then(|saved| saved.refname.clone());
+                        let untold = batched
+                            && done.saved.is_none()
+                            && matches!(
+                                done.branch,
+                                worktree_deletion::BranchOutcome::Kept
+                                    | worktree_deletion::BranchOutcome::Unstated
+                            );
                         self.project_ui.saved_work.extend(done.saved.map(|saved| {
                             worktree_restore::Deleted {
                                 project: target.project,
@@ -2636,29 +2666,37 @@ impl Cagents {
                                 saved,
                             }
                         }));
-                        let latest = worktree_deletion::Gone {
-                            project: target.project,
-                            label: target.label.clone(),
-                            branch: done.branch,
-                            snapshot,
-                        };
-                        let saved = self.project_ui.saved_work.clone();
-                        let notice = worktree_deletion::report(
-                            &self.project_ui.deleted,
-                            &latest,
-                            &worktree_restore::saved(&saved),
-                        );
-                        self.project_ui.deleted.push(latest);
-                        if notice.severity == NoticeSeverity::Success {
-                            self.resolve_notice(NoticeKey::WorktreesDeleted);
+                        if !untold {
+                            let latest = worktree_deletion::Gone {
+                                project: target.project,
+                                label: target.label.clone(),
+                                branch: done.branch,
+                                snapshot,
+                            };
+                            let saved = self.project_ui.saved_work.clone();
+                            let notice = worktree_deletion::report(
+                                &self.project_ui.deleted,
+                                &latest,
+                                &worktree_restore::saved(&saved),
+                            );
+                            self.project_ui.deleted.push(latest);
+                            if notice.severity == NoticeSeverity::Success {
+                                self.resolve_notice(NoticeKey::WorktreesDeleted);
+                            }
+                            self.status = Some(self.offer_worktree_restore(notice, saved));
                         }
-                        self.status = Some(self.offer_worktree_restore(notice, saved));
                         self.report_kept_chat_work(&kept);
-                        let refresh = self.repository_load_task(
-                            target.repository,
-                            Some(target.project),
-                            false,
-                        );
+                        // Reading a repository lists all its worktrees, so
+                        // one that many leave is read once they are gone.
+                        let refresh = if batched {
+                            self.settle_worktree_batch()
+                        } else {
+                            self.repository_load_task(
+                                target.repository,
+                                Some(target.project),
+                                false,
+                            )
+                        };
                         return Task::batch([
                             select,
                             emptied,
@@ -2810,16 +2848,29 @@ impl Cagents {
         consent: Consent,
         cause: Cause,
     ) -> Task<Message> {
-        let Some(id) = target.worktree else {
+        let Some(capture) = self.register_worktree_deletion(&target, consent, cause) else {
             return Task::none();
         };
+        self.sync_worktree_operation_rows();
+        self.leave_and_delete_worktree(target, capture)
+    }
+
+    /// Registers a confirmed deletion, unless it is refused, and says so.
+    fn register_worktree_deletion(
+        &mut self,
+        target: &Target,
+        consent: Consent,
+        cause: Cause,
+    ) -> Option<WorktreeRemovalCapture> {
+        let id = target.worktree?;
         // Git here would remove this computer's checkout at that path; every
         // route to a deletion, a selection's included, meets this.
         if self.refuse_project_elsewhere(target.project) {
-            return Task::none();
+            return None;
         }
         self.resolve_notice(NoticeKey::WorktreeDelete(id));
-        let capture = self.capture_worktree_removal(&target);
+        self.project_ui.batch.retried(id);
+        let capture = self.capture_worktree_removal(target);
         if !self.project_ui.deletion_running() {
             self.project_ui.deleted.clear();
             self.project_ui.saved_work.clear();
@@ -2834,7 +2885,16 @@ impl Cagents {
                 failure: None,
             },
         );
-        self.sync_worktree_operation_rows();
+        Some(capture)
+    }
+
+    /// Moves the window out of a worktree whose deletion is registered, and
+    /// runs that.
+    fn leave_and_delete_worktree(
+        &mut self,
+        target: Target,
+        capture: WorktreeRemovalCapture,
+    ) -> Task<Message> {
         let on_target_workspace = self
             .active_workspace
             .as_deref()
@@ -3033,8 +3093,10 @@ impl Cagents {
             let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
             if let Some(failure) = refusal {
                 self.status = Some(deletion_notice(&held.target, &failure));
+                (self.project_ui.batch).finish(&held.target, Err(&failure));
                 deletion.failure = Some(failure);
                 self.sync_worktree_operation_rows();
+                tasks.push(self.settle_worktree_batch());
                 continue;
             }
             deletion.started_at = Instant::now();
@@ -3401,6 +3463,16 @@ impl Cagents {
         {
             worktree.deletion = self.project_ui.row_deletion(worktree.id);
         }
+        let deletions = &self.project_ui.deletions;
+        self.candidates_ui.set_deletions(
+            deletions
+                .iter()
+                .filter_map(|(id, deletion)| {
+                    let shown = self.project_ui.row_deletion(*id)?;
+                    Some((deletion.target.path.clone(), shown))
+                })
+                .collect(),
+        );
         for id in gone {
             self.resolve_notice(NoticeKey::WorktreeDelete(id));
         }
@@ -3431,16 +3503,20 @@ impl Cagents {
         else {
             return Some("The worktree changed. Try again once the project updates.".into());
         };
-        if project.is_primary_worktree(&worktree.path) {
-            return Some("The main checkout cannot be deleted.".into());
-        }
-        if self.cards.values().any(|runtime| {
-            matches!(runtime, CardRuntime::Repository(runtime)
-            if runtime.descriptor.worktree.starts_with(&target.path) && runtime.is_saving())
-        }) {
-            return Some("Wait for this worktree’s pending file saves before deleting it.".into());
-        }
-        None
+        listed_worktree_blocker(project, worktree, &self.saving_worktrees())
+    }
+
+    /// The worktrees of the editors that are saving a file.
+    fn saving_worktrees(&self) -> Vec<&Path> {
+        self.cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Repository(runtime) if runtime.is_saving() => {
+                    Some(runtime.descriptor.worktree.as_path())
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// What a deletion of `worktrees` means for the work open editors in them
@@ -3448,15 +3524,13 @@ impl Cagents {
     /// their channel if they are in one. Outside every channel, a worktree
     /// that is gone has no row to show them from.
     fn unsaved_editors_in(&self, worktrees: &[&Path]) -> impl Iterator<Item = &'static str> {
+        let worktrees: HashSet<_> = worktrees.iter().copied().collect();
         let (mut edits, mut saves, mut unlisted) = (false, false, false);
         for (id, runtime) in &self.cards {
             let CardRuntime::Repository(runtime) = runtime else {
                 continue;
             };
-            if !runtime.blocks_navigation()
-                || !worktrees
-                    .iter()
-                    .any(|path| runtime.descriptor.worktree.starts_with(path))
+            if !runtime.blocks_navigation() || !is_within(&worktrees, &runtime.descriptor.worktree)
             {
                 continue;
             }
@@ -3490,11 +3564,13 @@ impl Cagents {
         worktrees: &[&Path],
     ) -> HashMap<crate::model::TerminalId, crate::worktree_deletion::SessionKind> {
         use crate::worktree_deletion::SessionKind;
+        let worktrees: HashSet<_> = worktrees.iter().copied().collect();
         self.durable
             .cards
             .iter()
             .filter(|card| {
-                card.existence.is_open() && worktrees.iter().any(|path| card_belongs_to(card, path))
+                card.existence.is_open()
+                    && card_directory(card).is_some_and(|path| is_within(&worktrees, path))
             })
             .filter_map(|card| match &card.kind {
                 CardKind::Terminal(session) => Some((session.id, SessionKind::Terminal)),
@@ -4235,12 +4311,39 @@ fn card_in_scope(card: &CardState, filed: Option<&PathBuf>, scope: &ProjectSessi
 }
 
 fn card_belongs_to(card: &CardState, path: &Path) -> bool {
+    card_directory(card).is_some_and(|directory| directory.starts_with(path))
+}
+
+/// Where `card` works, for one that works in a directory.
+fn card_directory(card: &CardState) -> Option<&Path> {
     match &card.kind {
-        CardKind::Terminal(session) => session.launch.working_directory.starts_with(path),
-        CardKind::Chat(session) => session.launch.recipe.working_directory.starts_with(path),
-        CardKind::Repository(view) => view.worktree.starts_with(path),
-        _ => false,
+        CardKind::Terminal(session) => Some(&session.launch.working_directory),
+        CardKind::Chat(session) => Some(&session.launch.recipe.working_directory),
+        CardKind::Repository(view) => Some(&view.worktree),
+        _ => None,
     }
+}
+
+/// Whether `path` is one of `directories` or inside one.
+fn is_within(directories: &HashSet<&Path>, path: &Path) -> bool {
+    path.ancestors()
+        .any(|directory| directories.contains(directory))
+}
+
+/// What keeps a listed `worktree` from being deleted, while the editors of
+/// the worktrees `saving` write their files.
+fn listed_worktree_blocker(
+    project: &SidebarProject,
+    worktree: &SidebarWorktree,
+    saving: &[&Path],
+) -> Option<String> {
+    if project.is_primary_worktree(&worktree.path) {
+        return Some("The main checkout cannot be deleted.".into());
+    }
+    saving
+        .iter()
+        .any(|editor| editor.starts_with(&worktree.path))
+        .then(|| "Wait for this worktree’s pending file saves before deleting it.".into())
 }
 
 fn close_sessions_in_scope(

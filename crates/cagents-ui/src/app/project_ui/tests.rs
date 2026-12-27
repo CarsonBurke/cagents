@@ -6152,6 +6152,256 @@ fn a_candidate_keeps_its_worktree_from_a_dismissal_and_not_from_its_row() {
     assert_eq!(app.project_ui.deletions[&shared.id].cause, Cause::Chosen);
 }
 
+/// Clearing out many worktrees at once leaves those with work that is nowhere
+/// else, and neither they nor one still being checked is deleted.
+#[test]
+fn deleting_many_worktrees_leaves_out_those_with_work_only_they_have() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [first, second] = worktrees.each_ref().map(|worktree| worktree.id);
+    let running = |app: &Cagents| [first, second].map(|id| app.project_ui.is_deleting(id));
+    let unlisted = PathBuf::from("/elsewhere/third");
+    let asked = (worktrees.iter().map(|worktree| worktree.path.clone()))
+        .chain([unlisted])
+        .map(|worktree| crate::candidates_ui::Clearable {
+            title: "Fix".into(),
+            detail: "repo · feature".into(),
+            worktree,
+        })
+        .collect();
+    drop(app.ask_candidates_deletion(asked));
+    let confirm = |app: &mut Cagents| drop(app.update_candidates_selection(Group::Confirm));
+    let review = |change: &dyn Fn(&mut crate::worktree_deletion::Review)| {
+        let Answer::Reviewed(review) = Answer::clean() else {
+            unreachable!()
+        };
+        let mut review = Arc::unwrap_or_clone(review);
+        change(&mut review);
+        Answer::Reviewed(Arc::new(review))
+    };
+    let pushed = review(&|review| review.unpushed = Some(0));
+
+    app.project_ui.answer_deletion_check(first, pushed.clone());
+    confirm(&mut app);
+    assert_eq!(running(&app), [false; 2], "the second is still checked");
+    assert!(app.candidates_selection_dialog().is_some());
+
+    let unpushed = review(&|review| review.unpushed = Some(2));
+    app.project_ui.answer_deletion_check(second, unpushed);
+    assert!(app.candidates_selection_dialog().is_some());
+    confirm(&mut app);
+    assert_eq!(running(&app), [true, false]);
+    assert!(app.candidates_selection_ui.dialog.is_none());
+    let said = |app: &Cagents| app.status.as_ref().unwrap().message.clone();
+    assert_eq!(said(&app), "Deleting 1 worktree…");
+
+    // With nothing that can go, there is nothing to confirm.
+    let asked = vec![crate::candidates_ui::Clearable {
+        title: "Fix".into(),
+        detail: "repo · feature".into(),
+        worktree: worktrees[1].path.clone(),
+    }];
+    drop(app.ask_candidates_deletion(asked));
+    app.project_ui
+        .answer_deletion_check(second, losing_a_nested_repository());
+    confirm(&mut app);
+    assert_eq!(running(&app), [true, false]);
+    assert!(app.candidates_selection_ui.dialog.is_some());
+}
+
+/// One review that doesn't come keeps only its own worktree, once the person
+/// goes on without it.
+#[test]
+fn a_review_that_does_not_come_keeps_only_its_own_worktree() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [first, second] = worktrees.each_ref().map(|worktree| worktree.id);
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    app.project_ui.answer_deletion_check(first, pushed());
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(!app.project_ui.is_deleting(first));
+    drop(app.update_candidates_selection(Group::StopChecking));
+    assert!(app.candidates_selection_dialog().is_some());
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.project_ui.is_deleting(first));
+    assert!(!app.project_ui.is_deleting(second));
+}
+
+/// What became of many deleted together is told once, when the last is done.
+#[test]
+fn worktrees_deleted_together_are_reported_once() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let ids = worktrees.each_ref().map(|worktree| worktree.id);
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    for id in ids {
+        app.project_ui.answer_deletion_check(id, pushed());
+    }
+    drop(app.update_candidates_selection(Group::Confirm));
+    let said = |app: &Cagents| app.status.as_ref().unwrap().message.clone();
+    assert_eq!(said(&app), "Deleting 2 worktrees…");
+    let targets = ids.map(|id| app.project_ui.deletions[&id].target.clone());
+    let mut finish = |target: &Target, result| {
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(target)),
+            target: target.clone(),
+            result,
+        }));
+        said(&app)
+    };
+    let [first, second] = &targets;
+    let failed = Err(Failure::retry("Git is busy."));
+    assert_eq!(finish(first, failed), "Deleting 2 worktrees…");
+    assert_eq!(
+        finish(second, Ok(Box::default())),
+        "Deleted 1 worktree. Kept 1 worktree. first: Git is busy."
+    );
+    assert!(app.project_ui.deletions[&ids[0]].failure.is_some());
+}
+
+/// An open candidate keeps the worktree it was filed from when many are
+/// deleted, and the daemon is told to look again as it deletes the others.
+#[test]
+fn an_open_candidate_keeps_its_worktree_from_a_deletion_of_many() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let [first, second] = worktrees.each_ref().map(|worktree| worktree.id);
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    app.project_ui.answer_deletion_check(first, pushed());
+    let kept = crate::candidates::keeping(&["Drop the cache".to_owned()]).unwrap();
+    app.project_ui
+        .answer_deletion_check(second, Answer::Kept(kept));
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.project_ui.is_deleting(first));
+    assert!(!app.project_ui.is_deleting(second));
+    let cause = &app.project_ui.deletions[&first].cause;
+    assert_eq!(*cause, Cause::Dismissal(Vec::new()));
+}
+
+/// What only one of many deleted together has to tell is still told beside the
+/// report on all of them, also when it is the last.
+#[test]
+fn a_report_on_many_keeps_what_was_told_of_the_last() {
+    use candidates_selection_ui::Action as Group;
+    use worktree_deletion::{BranchOutcome, Done};
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let ids = worktrees.each_ref().map(|worktree| worktree.id);
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    for id in ids {
+        app.project_ui.answer_deletion_check(id, pushed());
+    }
+    drop(app.update_candidates_selection(Group::Confirm));
+    // Each update hands what it said to the log.
+    app.status = None;
+    let targets = ids.map(|id| app.project_ui.deletions[&id].target.clone());
+    let outcomes = [
+        BranchOutcome::Unstated,
+        BranchOutcome::DeletionFailed("it moved".into()),
+    ];
+    for (target, branch) in targets.into_iter().zip(outcomes) {
+        assert!(app.status.is_none(), "{:?}", app.status);
+        let done = Done {
+            branch,
+            ..Done::default()
+        };
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Ok(Box::new(done)),
+        }));
+    }
+    assert_eq!(app.status.as_ref().unwrap().message, "Deleted 2 worktrees");
+    let logged: Vec<_> = (app.notices.recent())
+        .map(|entry| entry.notice.message.as_str())
+        .collect();
+    assert!(
+        logged.iter().any(|told| told.contains("it moved")),
+        "{logged:?}"
+    );
+}
+
+/// A worktree kept while its project closes is not told as deleted, though its
+/// row has gone with the project.
+#[test]
+fn a_worktree_kept_as_its_project_closes_is_not_told_as_deleted() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    // Two rows of one checkout are one deletion.
+    let twice = [clearable(&worktrees), clearable(&worktrees[..1])].concat();
+    drop(app.ask_candidates_deletion(twice));
+    let ids = worktrees.each_ref().map(|worktree| worktree.id);
+    for id in ids {
+        app.project_ui.answer_deletion_check(id, pushed());
+    }
+    drop(app.update_candidates_selection(Group::Confirm));
+    let said = |app: &Cagents| app.status.as_ref().unwrap().message.clone();
+    assert_eq!(said(&app), "Deleting 2 worktrees…");
+    let targets = ids.map(|id| app.project_ui.deletions[&id].target.clone());
+    app.sidebar_model.projects.clear();
+    for target in targets {
+        drop(app.handle_project_action(Action::Deleted {
+            capture: Box::new(app.capture_worktree_removal(&target)),
+            target,
+            result: Err(Failure::retry("Git is busy.")),
+        }));
+    }
+    let said = said(&app);
+    assert!(
+        said.starts_with("Kept 2 worktrees. first: Git is busy."),
+        "{said}"
+    );
+}
+
+/// Worktrees of a project that can't be read stay, also when it stops being
+/// readable while the question is open.
+#[test]
+fn worktrees_of_an_unreadable_project_stay_when_deleted_together() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    for worktree in &worktrees {
+        app.project_ui.answer_deletion_check(worktree.id, pushed());
+    }
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+    let said = super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    );
+    assert!(
+        said.iter().any(|text| text.contains("couldn't be read")),
+        "{said:?}"
+    );
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.project_ui.deletions.is_empty());
+
+    // It can be read again, and they go.
+    app.sidebar_model.projects[0].unreachable = None;
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!((worktrees.iter()).all(|worktree| app.project_ui.is_deleting(worktree.id)));
+}
+
+/// These worktrees, as the person selects them in Candidates.
+fn clearable(worktrees: &[SidebarWorktree]) -> Vec<crate::candidates_ui::Clearable> {
+    worktrees
+        .iter()
+        .map(|worktree| crate::candidates_ui::Clearable {
+            title: "Fix".into(),
+            detail: "repo · feature".into(),
+            worktree: worktree.path.clone(),
+        })
+        .collect()
+}
+
+/// The review of a worktree that holds nothing only it has.
+fn pushed() -> Answer {
+    let Answer::Reviewed(review) = Answer::clean() else {
+        unreachable!()
+    };
+    let mut review = Arc::unwrap_or_clone(review);
+    review.unpushed = Some(0);
+    Answer::Reviewed(Arc::new(review))
+}
+
 /// The daemon can fail after it saved work and dropped Git's record, when the
 /// row's own reason would otherwise be all the person reads.
 #[test]
