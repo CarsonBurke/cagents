@@ -1809,7 +1809,22 @@ exec /usr/bin/git "$@"
                       "v0.2.4. To stop that too: scripts/release withhold 0.2.5", still.stderr)
         self.leads("0.2.5", generation_1="0.2.3", generation_2="0.2.5")
         self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
-        self.assertEqual(self.named_nightly(), "0.2.5")
+        # Computers can still have it ready, so the app has to know.
+        self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()),
+                         {"version": "0.2.5", "withheld": "0.2.4"})
+        before = uploads()
+        self.assertEqual((self.release("withhold", "0.2.4").returncode, uploads()), (0, before))
+
+    def test_a_nightly_stays_withheld_when_a_newer_one_is_offered(self):
+        _, digest = self.shippable()
+        self.canaries(digest, 501)
+        (self.root / "nightly").mkdir()
+        named = self.root / "nightly/cagents-nightly.json"
+        named.write_text('{"version": "0.2.2", "withheld": "0.2.3"}')
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Those who get nightlies are offered v0.2.4.\n", result.stdout)
+        self.assertEqual(json.loads(named.read_text()), {"version": "0.2.4", "withheld": "0.2.3"})
 
     def test_ship_does_not_offer_a_withheld_nightly_again_but_nightly_does(self):
         _, digest = self.shippable()

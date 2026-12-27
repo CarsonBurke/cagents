@@ -558,7 +558,8 @@ offer_nightly() {
         printf 'Those who get nightlies are not offered %s, as it was withheld. To offer it to them again: scripts/release nightly %s\n' "$TAG" "$VERSION"
         return 0
     fi
-    if up_to "$WITHHELD" "$VERSION"; then WITHHELD=''; fi
+    # One before it stays withheld, as computers can still have that ready.
+    [[ $WITHHELD != "$VERSION" ]] || WITHHELD=''
     [[ $NAMED == "$VERSION" ]] || write_nightly "$VERSION" "$WITHHELD" || return 1
     NAMED=$VERSION
     printf 'Those who get nightlies are offered %s.\n' "$TAG"
@@ -579,6 +580,9 @@ withhold_nightly() {
         # A newer one that is withheld stays so.
         withheld=$(printf '%s\n' "$VERSION" "$WITHHELD" | sort -V | tail -n1)
         [[ $NAMED == "$instead" && $WITHHELD == "$withheld" ]] || write_nightly "$instead" "$withheld" || return 1
+    elif ! up_to "$VERSION" "$WITHHELD"; then
+        # They are offered a newer one, but can still have this one ready.
+        write_nightly "$NAMED" "$VERSION" || return 1
     fi
     printf 'Those who get nightlies are not offered %s. Computers that have it keep it.\n' "$TAG"
 }

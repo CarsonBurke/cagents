@@ -824,7 +824,10 @@ mise run release -- withhold VERSION
 ```
 
 They are offered the stable release until the next nightly. Computers that have
-VERSION keep it. `ship` doesn't offer it to them again; `nightly VERSION` does.
+VERSION keep it, but one that only has it ready lets go of it, also if a newer
+nightly is out and not ready there yet. The same goes for every nightly before
+VERSION, unless it is the one named. `ship` doesn't offer VERSION to them again;
+`nightly VERSION` does.
 
 If a stable release turns out to need more time, make it a nightly again:
 
