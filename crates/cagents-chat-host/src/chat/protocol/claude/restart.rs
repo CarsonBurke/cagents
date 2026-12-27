@@ -647,7 +647,6 @@ impl Claude {
                 held,
                 held_state,
                 next_held_turn,
-                unanswered_sign_in_turn,
                 bypass_refused_as_root,
                 launch_mode,
                 courier,

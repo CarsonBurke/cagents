@@ -441,7 +441,6 @@ impl Claude {
                 staged_queue,
                 turn_prompt_queued,
                 turn_is_user_prompt,
-                unanswered_sign_in_turn,
                 turn_sign_in_failed,
                 capabilities_dirty,
                 autonomous_turn,
@@ -1442,7 +1441,6 @@ impl Claude {
                 match blocking_failure {
                     Some(chat::failure::FailureKind::Authentication) => {
                         self.hold_queue_for_sign_in(&mut step)?;
-                        self.unanswered_sign_in_turn |= turn_was_user_prompt;
                     }
                     Some(
                         chat::failure::FailureKind::AccountLimit
@@ -1459,7 +1457,6 @@ impl Claude {
                     && blocking_failure != Some(chat::failure::FailureKind::Authentication)
                 {
                     self.hold_queue_for_sign_in(&mut step)?;
-                    self.unanswered_sign_in_turn |= turn_was_user_prompt;
                 }
                 if !autonomous_before_prompt
                     && self.compaction.requested().is_some_and(|compaction| {
@@ -1591,7 +1588,6 @@ impl Claude {
                         && turn_was_user_prompt
                         && self.deferred_attention.is_empty()
                     {
-                        self.unanswered_sign_in_turn = false;
                         if self.held_state == BufferedState::ForSignIn
                             || self
                                 .submissions

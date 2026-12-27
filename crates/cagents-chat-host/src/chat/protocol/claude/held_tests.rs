@@ -970,7 +970,6 @@ fn replayed_user_turn_releases_for_sign_in_and_runs_queue_once_each() {
     queue(&mut adapter, "P2", PromptMode::Queue, true);
     fail_auth(&mut adapter, "t1");
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
     assert!(adapter.capabilities().queue_holds);
     assert!(!adapter.queued_turn_pending());
 
@@ -984,7 +983,6 @@ fn replayed_user_turn_releases_for_sign_in_and_runs_queue_once_each() {
     // auto-advance once each in order.
     let ended = end_turn(&mut adapter);
     assert_eq!(adapter.held_state, BufferedState::NextTurn);
-    assert!(!adapter.unanswered_sign_in_turn);
     assert!(!adapter.capabilities().queue_holds);
     assert!(adapter.queued_turn_pending());
     assert!(ended.events.iter().any(|event| matches!(
@@ -1029,7 +1027,6 @@ fn rejected_failed_or_idle_expired_replay_keeps_for_sign_in_held() {
     let refused = lifecycle(&mut adapter, &replay_id, "refused");
     assert!(refused.writes.is_empty());
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
     assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
     assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
@@ -1038,7 +1035,6 @@ fn rejected_failed_or_idle_expired_replay_keeps_for_sign_in_held() {
     send(&mut adapter, "Turn 1 replay 2");
     fail_auth(&mut adapter, "again");
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
     assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
     assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
@@ -1053,7 +1049,6 @@ fn rejected_failed_or_idle_expired_replay_keeps_for_sign_in_held() {
     let expired = adapter.expire_idle_prompt().unwrap();
     assert!(expired.writes.is_empty());
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
     assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
     assert_eq!(recovery_texts(&adapter), ["P1", "P2"]);
@@ -1118,60 +1113,46 @@ fn non_user_turns_do_not_release_for_sign_in_or_for_reader() {
     assert_eq!(recovery_texts(&stopped_adapter), ["first", "second"]);
 }
 
+/// Signing in while the chat is idle sends what waits, in order, whatever the
+/// turn that failed was. That turn's own prompt is not sent again.
 #[test]
-fn login_recovered_releases_for_sign_in_only_without_unanswered_user_prompt() {
-    // Non-user turn (`/compact`) failed sign-in -> unanswered_sign_in_turn is
-    // false -> login_recovered() releases ForSignIn and reserves P1.
-    let mut adapter = ready_idle();
-    adapter.command(Command::Compact).unwrap();
-    queue(&mut adapter, "P1", PromptMode::Queue, true);
-    queue(&mut adapter, "P2", PromptMode::Queue, true);
-    fail_auth(&mut adapter, "compact");
-    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(!adapter.unanswered_sign_in_turn);
+fn login_recovered_releases_the_queue_whichever_turn_failed() {
+    for own_prompt in [false, true] {
+        let mut adapter = ready_idle();
+        if own_prompt {
+            send(&mut adapter, "User prompt");
+        } else {
+            adapter.command(Command::Compact).unwrap();
+        }
+        queue(&mut adapter, "P1", PromptMode::Queue, true);
+        queue(&mut adapter, "P2", PromptMode::Queue, true);
+        fail_auth(&mut adapter, "failed");
+        assert_eq!(adapter.held_state, BufferedState::ForSignIn);
 
-    adapter.login_recovered();
-    assert_eq!(adapter.held_state, BufferedState::NextTurn);
-    assert!(adapter.queued_turn_pending());
-    assert!(adapter.activity.is_busy());
-    let prepared = adapter.prepare_queued_turn().unwrap();
-    assert!(matches!(
-        prepared.events.first(),
-        Some(Event::QueueChanged(messages)) if messages.len() == 1 && messages[0].text == "P2"
-    ));
-    assert!(prepared.events.iter().any(|event| matches!(
-        event,
-        Event::Capabilities(capabilities) if !capabilities.queue_holds
-    )));
-    assert_eq!(written(&prepared), ["P1"]);
-    assert!(matches!(
-        prepared.held_prompt,
-        Some(crate::chat::protocol::HeldPrompt::Turn(_))
-    ));
-
-    // User prompt failed sign-in -> unanswered_sign_in_turn is true ->
-    // login_recovered() keeps ForSignIn held until replay or SendQueuedNow.
-    let mut adapter = ready_idle();
-    send(&mut adapter, "User prompt");
-    queue(&mut adapter, "P1", PromptMode::Queue, true);
-    queue(&mut adapter, "P2", PromptMode::Queue, true);
-    fail_auth(&mut adapter, "user");
-    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
-
-    adapter.login_recovered();
-    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(!adapter.queued_turn_pending());
-    assert!(!adapter.activity.is_busy());
-    assert!(adapter.capabilities().queue_holds);
-
-    // Explicit SendQueuedNow starts P1, clears unanswered_sign_in_turn, and
-    // releases P2 to NextTurn.
-    let sent = adapter.command(Command::SendQueuedNow).unwrap();
-    assert_eq!(written(&sent), ["P1"]);
-    assert!(!adapter.unanswered_sign_in_turn);
-    assert_eq!(adapter.held_state, BufferedState::NextTurn);
-    assert!(!adapter.capabilities().queue_holds);
+        adapter.login_recovered();
+        assert_eq!(adapter.held_state, BufferedState::NextTurn);
+        assert!(adapter.queued_turn_pending());
+        assert!(adapter.activity.is_busy());
+        // Hearing of it again starts nothing more.
+        adapter.login_recovered();
+        let prepared = adapter.prepare_queued_turn().unwrap();
+        assert!(!adapter.queued_turn_pending());
+        assert!(matches!(
+            prepared.events.first(),
+            Some(Event::QueueChanged(messages)) if messages.len() == 1 && messages[0].text == "P2"
+        ));
+        assert!(prepared.events.iter().any(|event| matches!(
+            event,
+            Event::Capabilities(capabilities) if !capabilities.queue_holds
+        )));
+        assert_eq!(written(&prepared), ["P1"]);
+        let Some(crate::chat::protocol::HeldPrompt::Turn(first)) = prepared.held_prompt else {
+            panic!("expected HeldPrompt::Turn for P1");
+        };
+        adapter.queued_turn_written(first);
+        end_turn(&mut adapter);
+        assert_eq!(written(&adapter.prepare_queued_turn().unwrap()), ["P2"]);
+    }
 }
 
 #[test]
@@ -1429,7 +1410,7 @@ fn untagged_autonomous_result_preserves_unreceived_p1_and_waits_for_p1_before_p2
 }
 
 #[test]
-fn handed_over_user_prompt_failing_sign_in_keeps_unanswered_sign_in_turn() {
+fn handed_over_user_prompt_failing_sign_in_holds_the_rest_until_sign_in() {
     let mut adapter = ready_idle();
     send(&mut adapter, "Turn 1");
     let p1 = queue(&mut adapter, "P1", PromptMode::Queue, true);
@@ -1458,19 +1439,19 @@ fn handed_over_user_prompt_failing_sign_in_keeps_unanswered_sign_in_turn() {
     assert_eq!(adapter.turn_prompt.as_deref(), Some(p1.as_str()));
     assert!(adapter.turn_is_user_prompt);
 
-    // P1 fails with a sign-in error -> unanswered_sign_in_turn becomes true
-    // and P2 is withdrawn and held in ForSignIn.
+    // P1 fails with a sign-in error -> P2 is withdrawn and held in ForSignIn.
     fail_auth(&mut adapter, "handover");
     lifecycle(&mut adapter, &p2, "cancelled");
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
 
-    // LoginRecovered must NOT auto-advance P2 while handed-over P1 is unanswered.
-    adapter.login_recovered();
-    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
     assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
     assert_eq!(recovery_texts(&adapter), ["P2"]);
+
+    // Signing in sends P2, and not P1 again.
+    adapter.login_recovered();
+    assert!(adapter.queued_turn_pending());
+    assert_eq!(written(&adapter.prepare_queued_turn().unwrap()), ["P2"]);
 }
 
 #[test]
@@ -1478,7 +1459,7 @@ fn idle_expiry_after_assistant_auth_error_and_native_stop_on_steer_preserve_inva
     const AUTH: &str = "Not logged in · Please run /login";
 
     // Assistant auth error on a user prompt followed by idle expiry without a
-    // result sets unanswered_sign_in_turn so LoginRecovered cannot skip it.
+    // result keeps what waits until the sign-in works again.
     let mut adapter = ready_idle();
     let step = send(&mut adapter, "User prompt");
     let id = string(&step.writes[0], "uuid").to_owned();
@@ -1493,16 +1474,15 @@ fn idle_expiry_after_assistant_auth_error_and_native_stop_on_steer_preserve_inva
         }))
         .unwrap();
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(!adapter.unanswered_sign_in_turn);
     adapter
         .receive(json!({"type":"system","subtype":"session_state_changed","state":"idle"}))
         .unwrap();
     adapter.expire_idle_prompt().unwrap();
     assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-    assert!(adapter.unanswered_sign_in_turn);
-    adapter.login_recovered();
-    assert_eq!(adapter.held_state, BufferedState::ForSignIn);
     assert!(!adapter.queued_turn_pending());
+    adapter.login_recovered();
+    assert!(adapter.queued_turn_pending());
+    assert_eq!(written(&adapter.prepare_queued_turn().unwrap()), ["P1"]);
 
     // Native stop upgrades an in-flight steer's Hold::ForSignIn to Hold::ForReader
     // even when self.held is empty.
@@ -1612,7 +1592,6 @@ fn assistant_auth_error_is_not_undone_by_non_error_or_generic_closing_result() {
         let ended = adapter.receive(closing).unwrap();
         assert!(ended.writes.is_empty());
         assert_eq!(adapter.held_state, BufferedState::ForSignIn);
-        assert!(adapter.unanswered_sign_in_turn);
         assert!(adapter.capabilities().queue_holds);
         assert!(!adapter.queued_turn_pending());
         assert!(!adapter.activity.is_busy());

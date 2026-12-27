@@ -1264,9 +1264,9 @@ enum BufferedState {
     /// sends a new message, chooses Send now, or removes it. Outranks
     /// `ForSignIn` and is strictly outranked by `ForReader`.
     ForUsageLimit,
-    /// Held after a sign-in failure. Stays idle until either a replayed user
-    /// turn ends without a sign-in failure, or sign-in recovery is confirmed
-    /// while idle with no unanswered user prompt ahead of the queue.
+    /// Held after a sign-in failure. Stays idle until either a user turn ends
+    /// without a sign-in failure, or sign-in recovery is confirmed while idle.
+    /// The prompt that failed is in the conversation and is never sent again.
     ForSignIn,
     /// Waiting for a bypassPermissions process restart; auto-starts once the
     /// restarted process is ready.
@@ -1773,9 +1773,6 @@ struct Claude {
     /// Whether the current turn was started by a non-slash user prompt
     /// (composer prompt, Send now, or buffered next-turn auto-advance).
     turn_is_user_prompt: bool,
-    /// Whether a user prompt turn ended with a sign-in failure and has not yet
-    /// been answered by a succeeding user turn, `SendQueuedNow`, or reset.
-    unanswered_sign_in_turn: bool,
     /// Whether the current turn reported an `assistant` authentication failure
     /// so its closing `result` cannot undo `ForSignIn` even if untagged or
     /// non-error.

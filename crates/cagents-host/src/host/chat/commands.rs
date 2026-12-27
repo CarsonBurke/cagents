@@ -739,11 +739,7 @@ pub(super) fn prepare_resume(
         retirement
     };
     if let Some(queue) = queue {
-        *queue = if host.exited_queue_archive().has_receipt_for(&ended) {
-            // The durable exited-queue archive already owns the authoritative
-            // remainder for this conversation; attaching announces it once.
-            None
-        } else if unconfirmed
+        let left = if unconfirmed
             && ended
                 .proof
                 .as_ref()
@@ -759,6 +755,9 @@ pub(super) fn prepare_resume(
         } else {
             retirement.final_queue(&ended)
         };
+        // The conversation's receipt can hold other messages than its last
+        // helper did, such as those a move could not hand over.
+        *queue = left.and_then(|left| host.exited_queue_archive().without_archived(&ended, left));
     }
     // An orphaned Codex holder whose app-server already exited cannot be
     // restored. Release it (retaining its close receipt) so `has_native_owner`
@@ -999,13 +998,9 @@ pub(super) fn archive_completed_queue(
     else {
         return Ok(());
     };
-    if archive.is_held_for_move(execution) {
-        return archive.retain_after_earlier(original.clone(), current, execution, queue);
-    }
-    let bytes = queue_transfer::encode(&queue)?;
-    let identity =
-        chat::exited_queue_fingerprint(queue.messages.iter().map(|message| message.id.as_str()));
-    archive.retain(original.clone(), current, execution, identity, &bytes)
+    // An earlier receipt of the conversation, such as what a move could not
+    // hand over, holds other messages and must not keep these from being saved.
+    archive.retain_after_earlier(original.clone(), current, execution, queue)
 }
 
 /// Saves what a provider ended holding before its exit is announced, so a

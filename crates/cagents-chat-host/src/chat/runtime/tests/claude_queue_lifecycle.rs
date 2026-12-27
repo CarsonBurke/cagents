@@ -342,7 +342,7 @@ fn send_prompt(handle: &LocalHandle, text: &str, mode: PromptMode) {
 }
 
 #[test]
-fn claude_login_recovered_stages_queue_only_without_unanswered_user_prompt() {
+fn claude_login_recovered_sends_the_queue_once_in_order() {
     // Case A: non-user turn (`/compact`) fails sign-in -> LoginRecovered
     // releases ForSignIn and stages [P1, P2] in order once each.
     let fixture = start_fixture(None, |_| {});
@@ -386,8 +386,8 @@ fn claude_login_recovered_stages_queue_only_without_unanswered_user_prompt() {
     );
     fixture.handle.close().unwrap();
 
-    // Case B: user prompt fails sign-in -> LoginRecovered clears error while
-    // keeping [P1, P2] held until Turn 1 is replayed and succeeds.
+    // Case B: the person's own prompt fails sign-in -> LoginRecovered sends
+    // [P1, P2] just the same, and Turn 1 not again.
     let fixture = start_fixture(None, |_| {});
     send_prompt(&fixture.handle, "Turn 1", PromptMode::Send);
     until(&fixture.handle, |snapshot| {
@@ -413,21 +413,6 @@ fn claude_login_recovered_stages_queue_only_without_unanswered_user_prompt() {
             expected: None,
         })
         .unwrap();
-    let recovered = until(&fixture.handle, |snapshot| snapshot.error.is_none());
-    assert!(!recovered.busy);
-    assert!(recovered.capabilities.queue_holds);
-    assert_eq!(
-        recovered
-            .queued_messages
-            .iter()
-            .map(|message| message.text.as_str())
-            .collect::<Vec<_>>(),
-        ["P1", "P2"]
-    );
-    assert_eq!(logged_prompts(&fixture.prompts_log), ["Turn 1"]);
-
-    // Replay Turn 1 -> once it succeeds, [P1, P2] run once each in order.
-    send_prompt(&fixture.handle, "Turn 1 again", PromptMode::Send);
     until(&fixture.handle, |snapshot| {
         !snapshot.busy
             && snapshot.queued_messages.is_empty()
@@ -436,10 +421,7 @@ fn claude_login_recovered_stages_queue_only_without_unanswered_user_prompt() {
                 matches!(&item.content, ItemContent::Text { text, .. } if text == "Reply to P2")
             })
     });
-    assert_eq!(
-        logged_prompts(&fixture.prompts_log),
-        ["Turn 1", "Turn 1 again", "P1", "P2"]
-    );
+    assert_eq!(logged_prompts(&fixture.prompts_log), ["Turn 1", "P1", "P2"]);
     fixture.handle.close().unwrap();
 }
 

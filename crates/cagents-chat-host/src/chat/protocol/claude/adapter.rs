@@ -313,7 +313,6 @@ impl Adapter for Claude {
         if self.held_state != BufferedState::ForSignIn
             || self.activity.is_busy()
             || self.turn_start.is_started()
-            || self.unanswered_sign_in_turn
         {
             return;
         }

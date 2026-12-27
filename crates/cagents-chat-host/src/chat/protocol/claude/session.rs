@@ -880,7 +880,6 @@ impl Claude {
             if !self.send_now_advertised {
                 if self.holds_for_reader() {
                     let mut step = Step::default();
-                    self.unanswered_sign_in_turn = false;
                     self.release_held(&mut step);
                     return Ok(step);
                 }
@@ -890,7 +889,6 @@ impl Claude {
                 return Ok(Step::default());
             }
             let mut step = Step::default();
-            self.unanswered_sign_in_turn = false;
             self.flush_buffered_to_wire(&mut step);
             let now = self.request_send_now()?;
             step.writes.extend(now.writes);
@@ -913,7 +911,6 @@ impl Claude {
         if is_user_prompt {
             self.turn_is_user_prompt = true;
         }
-        self.unanswered_sign_in_turn = false;
         for submission in self.submissions.values_mut() {
             if submission.hold.is_some() {
                 submission.hold = Some(Hold::Released);
@@ -1428,16 +1425,6 @@ impl Claude {
             return Some(step);
         }
         let turn_sign_in_failed = self.turn_sign_in_failed;
-        if self.turn_is_user_prompt
-            && (turn_sign_in_failed
-                || self.held_state == BufferedState::ForSignIn
-                || self
-                    .submissions
-                    .values()
-                    .any(|submission| submission.hold == Some(Hold::ForSignIn)))
-        {
-            self.unanswered_sign_in_turn = true;
-        }
         self.finish_without_result(
             &id,
             crate::notifications::Kind::Interrupted,

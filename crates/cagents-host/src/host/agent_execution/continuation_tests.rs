@@ -16884,6 +16884,78 @@ fn retained_carried_queue_mid_failure_clears_retired_receipt_and_surfaces_on_suc
     );
 }
 
+/// A move left [P3] in the conversation's receipt, and no window has taken it
+/// when the conversation's helper ends with [P2] queued. Reopening the chat
+/// brings back both.
+#[test]
+fn a_reopened_chat_gets_its_helpers_queue_beside_an_untaken_receipt() {
+    if isolated_retained() {
+        return;
+    }
+    let chat = Limited::held("0", |_, root| {
+        std::fs::write(root.join("takes-steers"), "").unwrap();
+    });
+    chat.install_exited_queue_archive();
+    let (ended, _) = chat.open_claude_limit_turn_with_queue(&["P2"]);
+    assert!(ended.actor_identity().is_some(), "the chat is retained");
+    std::fs::write(chat.root.join("limit-release"), "").unwrap();
+    eventually("the usage limit with [P2] held", || {
+        ran_out(&ended) && ended.limit_held_queue()
+    });
+    chat.settled();
+
+    let source = chat.session(chat.chat.id);
+    let mut moved_from = source.clone();
+    moved_from.id = TerminalId::new();
+    chat.host
+        .exited_queue_archive()
+        .retain_for_test(
+            moved_from.clone(),
+            moved_from,
+            uuid::Uuid::new_v4(),
+            chat::ExitedQueue {
+                messages: vec![chat::QueuedMessage::new("refused-p3".into(), "P3".into())],
+                confirmed_session: source.launch.session_id.clone(),
+                account_scope: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        process_request(
+            &chat.host,
+            WINDOW,
+            ClientRequest::ChatClose { chat_id: source.id },
+        )
+        .unwrap(),
+        (ServerResponse::ChatClosed { .. }, _, _)
+    ));
+
+    let (ServerResponse::ChatResumePreparedWithQueue { queued, .. }, _, _) = process_request(
+        &chat.host,
+        WINDOW,
+        ClientRequest::ChatPrepareResumeWithQueue {
+            source: source.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("expected ChatResumePreparedWithQueue response");
+    };
+    let texts = |queue: chat::ExitedQueue| {
+        queue
+            .messages
+            .into_iter()
+            .map(|message| message.text)
+            .collect::<Vec<_>>()
+    };
+    let queued = queued.expect("the helper's own queue must come back");
+    assert_eq!(texts(postcard::from_bytes(&queued.bytes).unwrap()), ["P2"]);
+    // Attaching announces the receipt, which still holds the other one.
+    assert_eq!(
+        chat.read_exited_queue(&source).map(texts),
+        Some(vec!["P3".to_owned()])
+    );
+}
+
 /// Deleting or corrupting a retained helper's `.final-queue` makes
 /// `recover_account` return `Err(AccountSwitchSourceClosed)`, starts zero
 /// successors, sends zero `CONTINUE_ON_ACCOUNT`, and leaves `.final` untouched.

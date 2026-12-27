@@ -734,6 +734,7 @@ impl Archive {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn retain(
         &self,
         original: Session,
@@ -755,9 +756,10 @@ impl Archive {
         )
     }
 
-    /// Retains what a crashed Codex still had queued, behind what the same
-    /// conversation left at an earlier crash and no window has taken since.
-    /// One receipt then holds all of it, as a window reads only a few.
+    /// Retains what an ended provider still had queued, behind what the same
+    /// conversation left earlier and no window has taken since. One receipt
+    /// then holds all of it, as a window reads only a few. What a move is still
+    /// sending stays in that move's own receipt.
     pub(super) fn retain_after_earlier(
         &self,
         original: Session,
@@ -807,12 +809,12 @@ impl Archive {
             if state.returned.contains(&execution) {
                 return Ok(Vec::new());
             }
-            // Oldest first. This crash can have a receipt already, from an
+            // Oldest first. This execution can have a receipt already, from an
             // attempt that did not start.
             for entry in state.entries.iter().filter(|entry| {
                 entry.receipt.execution == execution
-                    || entry.receipt.names(&original)
-                    || entry.receipt.names(&current)
+                    || !state.held_for_move.contains(&entry.receipt.execution)
+                        && (entry.receipt.names(&original) || entry.receipt.names(&current))
             }) {
                 merged.push(entry.receipt.execution);
                 if !state.returned.contains(&entry.receipt.execution) {
@@ -835,7 +837,7 @@ impl Archive {
             error(if kept.is_empty() {
                 "They are more than cagents can keep for a draft"
             } else {
-                "With those kept from an earlier crash, they are more than cagents can keep for a draft. Show the chat in a window to get the earlier ones back, then try again"
+                "With those kept from earlier, they are more than cagents can keep for a draft. Show the chat in a window to get the earlier ones back, then try again"
             })
         };
         if queue.messages.len() > QueuedMessage::LIMIT {
@@ -915,7 +917,8 @@ impl Archive {
                 } else if entry.receipt.execution == execution {
                     entry.receipt.queue_identity != queue_identity
                 } else {
-                    entry.receipt.names(&original) || entry.receipt.names(&current)
+                    !state.held_for_move.contains(&entry.receipt.execution)
+                        && (entry.receipt.names(&original) || entry.receipt.names(&current))
                 }
             }) {
                 return Err(retryable_unavailable(
@@ -1104,18 +1107,54 @@ impl Archive {
             .contains(&execution)
     }
 
-    pub(super) fn has_receipt_for(&self, source: &Session) -> bool {
+    /// Leaves in `queue`, which the ended actor of `source` left, only what no
+    /// receipt of the conversation holds: attaching returns those messages,
+    /// and a move under way is sending them. A receipt that can't be read
+    /// takes nothing out, as a window skips a message it already has.
+    pub(super) fn without_archived(
+        &self,
+        source: &Session,
+        mut queue: ExitedQueue,
+    ) -> Option<ExitedQueue> {
         if !self.is_loaded() {
             let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(error) = self.load() {
                 tracing::warn!(%error, "could not inspect archived queued input");
-                return false;
             }
         }
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.entries.iter().any(|entry| {
-            entry.receipt.names(source) && !state.returned.contains(&entry.receipt.execution)
-        })
+        let receipts: Vec<_> = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry.receipt.names(source)
+                        && !state.returned.contains(&entry.receipt.execution)
+                })
+                .map(|entry| (entry.file.try_clone(), entry.offset, entry.receipt.size))
+                .collect()
+        };
+        for (file, offset, size) in receipts {
+            let archived = file
+                .map_err(unavailable)
+                .and_then(|file| read_queue(&file, offset, size))
+                .and_then(|bytes| {
+                    postcard::from_bytes::<ExitedQueue>(&bytes)
+                        .map_err(|_| retryable_unavailable("Could not read earlier queued input"))
+                });
+            match archived {
+                Ok(archived) => queue.messages.retain(|message| {
+                    !archived
+                        .messages
+                        .iter()
+                        .any(|archived| archived.id == message.id)
+                }),
+                Err(error) => {
+                    tracing::warn!(error = %error.message, "could not compare archived queued input");
+                }
+            }
+        }
+        (!queue.messages.is_empty()).then_some(queue)
     }
 
     pub(super) fn has_execution_receipt(&self, execution: Uuid) -> bool {
