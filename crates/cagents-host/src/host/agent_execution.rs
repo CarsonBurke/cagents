@@ -3859,9 +3859,10 @@ fn lost_its_prompt(
 /// as that session's message; `None` keeps the prompt as it came.
 ///
 /// Which session asked was decided when the run was accepted, where the
-/// caller is known, and kept in its key ([`owner_run_key`]): console input,
-/// a sign-in retry, a saved command's run and the person's own follow-ups
-/// carry no session and keep their words as they are. A conversation whose
+/// caller is known, and kept in its key ([`owner_run_key`]), which a
+/// sign-in retry of the agent's first task keeps too. Console input, a saved
+/// command's run and the person's own tasks and follow-ups carry no session
+/// and keep their words as they are. A conversation whose
 /// helper predates the frame would show it whole, as the person's message,
 /// so it is given the words alone, unless they are a linked computer's
 /// session's: those are refused instead, before anything is sent.
@@ -3873,7 +3874,6 @@ fn owner_run_prompt(
     request: &Submit,
     handle: &chat::runtime::Handle,
 ) -> Result<Option<String>, String> {
-    // A new agent's first task is one too, where an agent session asked.
     let Some(session) = crate::agent_execution::owner_run_session(&request.idempotency_key) else {
         return Ok(None);
     };
