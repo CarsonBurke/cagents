@@ -19,7 +19,6 @@ use cagents_ui_kit::{
         self, AttachmentState, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
     },
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
-    pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, ClosingSave, CompletionTarget, HunkStaging, LspIntent, RepositoryAction,
         RepositoryFile, RepositoryRuntime, UnsavedText,
@@ -33,6 +32,7 @@ use cagents_ui_kit::{
     ui_controls::{self, Icon, icon_button, popover, toolbar_actions},
     workspace_widget,
 };
+use cagents_ui_review::pull_request_review::{self, ReviewSource};
 use cosmic::app::ApplicationExt;
 use cosmic::{
     Application, Core, Element,

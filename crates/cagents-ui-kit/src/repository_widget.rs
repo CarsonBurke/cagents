@@ -36,7 +36,7 @@ mod view;
 pub use conflicts::KeptLines;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
 pub use diff_selection::{DiffKeyboard, LinesRef};
-pub(crate) use diff_viewport::DiffMoves;
+pub use diff_viewport::DiffMoves;
 pub use file_host::{DeviceFiles, FileHost};
 pub use match_target::{MatchMiss, MatchTarget};
 use refactor::{Done, RefactorNotice, RefactorPopup, Refactors};
@@ -45,24 +45,24 @@ pub use runtime::ClosingSave;
 pub use trail::Travel;
 pub use typing::LineEdit;
 pub use view::{
-    ComparisonNote, DiffReview, FileStepper, ReviewAction, diff_focus_id, editor_focus_id,
-    find_focus_id, focus_restore_id, no_text_summary, preview_focus_id, replace_focus_id,
-    selected_file_chrome_mapped_with, selected_file_toolbar, selected_file_toolbar_mapped_with,
-    selected_file_toolbar_with, toolbar_overflow_content_id, toolbar_overflow_id, view,
-    view_with_review,
+    ComparisonNote, DiffReview, DiffReviewHost, DiffShownPart, DiffViewAction, FileStepper,
+    ReviewAction, ReviewLineFence, diff_focus_id, editor_focus_id, find_focus_id, focus_restore_id,
+    no_text_summary, preview_focus_id, replace_focus_id, selected_file_chrome_mapped_with,
+    selected_file_toolbar, selected_file_toolbar_mapped_with, selected_file_toolbar_with,
+    toolbar_overflow_content_id, toolbar_overflow_id, view, view_with_review, view_with_tab_focus,
 };
 #[cfg(test)]
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
-    completion_row, diff_fold_row, diff_model_view, diff_surface, disk_comparison_view,
-    editable_document_view, editor_surface, find_strip, inline_diff_row,
-    inline_diff_row_with_review, pdf_document_view, replace_field_key, split_diff_row,
-    split_diff_row_with_review, staging_choices,
+    completion_row, diff_fold_row, diff_model_view, diff_model_view_with_review, diff_surface,
+    diff_surface_with_review, disk_comparison_view, editable_document_view, editor_surface,
+    find_strip, inline_diff_row, inline_diff_row_with_review, pdf_document_view, replace_field_key,
+    split_diff_row, split_diff_row_with_review, staging_choices,
 };
 use view::{
     DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
-    local_file_error_detail, read_only_detail, review_begin_anchor,
+    local_file_error_detail, read_only_detail,
 };
 #[cfg(test)]
 mod live_tests;
@@ -733,14 +733,18 @@ impl TabFocus<'_> {
 
 #[derive(Debug, Clone)]
 pub enum RepositoryAction {
-    Review {
+    /// Begins a pull-request line-comment composer after `RepositoryRuntime`
+    /// has verified the diff basis and applied any Shift-click range extension.
+    BeginReviewLine {
         card: CardId,
-        action: crate::pull_request_review::Action,
+        fence: ReviewLineFence,
+        anchor: cagents::review_cache::Anchor,
     },
     ReviewLine {
         identity: AsyncIdentity,
         basis: DiffBasis,
-        action: Box<crate::pull_request_review::Action>,
+        fence: ReviewLineFence,
+        anchor: cagents::review_cache::Anchor,
         extend: bool,
     },
     DiffAnnotations {
@@ -1397,7 +1401,7 @@ impl RepositoryAction {
     }
     pub fn card(&self) -> CardId {
         match self {
-            Self::Review { card, .. }
+            Self::BeginReviewLine { card, .. }
             | Self::RefreshFiles { card }
             | Self::ListDirectory { card, .. }
             | Self::SearchDirectory { card, .. }
@@ -3222,10 +3226,10 @@ struct ReviewLineAnchor {
     /// Non-extending anchor the comment started from: a single line for a
     /// gutter click, or the full span for "Comment on selected lines" or a
     /// restored multi-line draft.
-    origin: crate::pull_request_review::discussion::Anchor,
+    origin: cagents::review_cache::Anchor,
     /// Latest range requested for the open composer, matched against the live
     /// composer on sync so a closed or refused draft cannot stay anchored.
-    active: crate::pull_request_review::discussion::Anchor,
+    active: cagents::review_cache::Anchor,
 }
 
 /// Scroll coordinates only: the selected document remains the sole live buffer.
@@ -3339,10 +3343,10 @@ fn same_retained_basis(saved: &DiffBasis, next: &DiffBasis) -> bool {
 
 /// The files of a pull request that have a discussion or an open draft.
 #[derive(Debug, Default)]
-pub(crate) struct DiscussedFiles {
-    pub(crate) paths: HashSet<String>,
+pub struct DiscussedFiles {
+    pub paths: HashSet<String>,
     /// A draft whose line is gone stands above every file.
-    pub(crate) everywhere: bool,
+    pub everywhere: bool,
 }
 
 impl DiscussedFiles {

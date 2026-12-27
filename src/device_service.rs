@@ -54,6 +54,8 @@ pub mod file_replace;
 pub mod file_upload;
 pub mod image_upload;
 pub mod project_trust;
+#[cfg(feature = "ui")]
+pub mod shared_read;
 pub mod stored_image;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -11,6 +11,7 @@
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use cagents::*;
+pub use cagents_project_trust as project_trust;
 
 pub mod daemon {
     pub use cagents::daemon::*;

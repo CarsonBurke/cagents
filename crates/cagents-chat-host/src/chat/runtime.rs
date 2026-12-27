@@ -1337,23 +1337,6 @@ impl super::protocol::LaunchCleanup for LocalHandle {
     }
 }
 
-/// A stop asked for, whose marker the provider has yet to draw.
-struct PendingStop {
-    by: crate::chat::StopCause,
-    /// Whether the turn under way when it was asked has since ended. A
-    /// provider can stop a turn before it says the turn started, so only a
-    /// turn that starts after this one ended isn't the stop's.
-    turn_ended: bool,
-}
-
-impl PendingStop {
-    fn new(by: crate::chat::StopCause) -> Self {
-        Self {
-            by,
-            turn_ended: false,
-        }
-    }
-}
 struct Actor {
     /// See [`Inner::mode_refused`].
     mode_refused: Arc<AtomicBool>,
@@ -1404,12 +1387,8 @@ struct Actor {
     detached_work: Arc<DetachedDecision>,
     /// Who closes the conversation, as its handle was told.
     close_cause: Arc<Mutex<Option<crate::chat::StopCause>>>,
-    /// Who asked for the stop of the turn under way, until its marker is
-    /// seen: the provider's own record of the stop doesn't say.
-    pending_stop: Option<PendingStop>,
-    /// Who stopped the turns this actor saw stopped, by their markers, which
-    /// the adapter can draw again as it first did.
-    stop_causes: std::collections::HashMap<String, crate::chat::StopCause>,
+    /// Stop attribution for pending and remembered stop markers.
+    stops: super::protocol::session_core::StopAttribution,
     retain_cleanup_receipt: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,

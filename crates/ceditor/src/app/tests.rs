@@ -109,7 +109,7 @@ fn init_git_fixture(root: &Path) {
 
 #[test]
 fn pr_checkout_confirms_a_pinned_commit_and_keeps_the_original_worktree() {
-    use cagents_ui_kit::pull_request_review::CheckoutTarget;
+    use cagents_ui_review::pull_request_review::CheckoutTarget;
     let repository = git_fixture();
     let root = repository.path();
     let data = tempfile::tempdir().unwrap();
@@ -676,7 +676,7 @@ fn checkout_journal_failure_remains_visible_in_the_dialog() {
         )))),
     );
     app.begin_checkout(
-        cagents_ui_kit::pull_request_review::CheckoutTarget::read_only(
+        cagents_ui_review::pull_request_review::CheckoutTarget::read_only(
             PathBuf::from("/review"),
             1,
             cagents::repository::Oid::parse("a".repeat(40)).unwrap(),

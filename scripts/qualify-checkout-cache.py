@@ -476,6 +476,8 @@ def main():
     for source in (
         "src/modules.rs", "crates/cagents-build-meta/src/lib.rs",
         "crates/cagents-cli/build.rs", "crates/cagents-cli/src/lib.rs",
+        "crates/cagents-project-trust/src/lib.rs",
+        "crates/cagents-pull-request-signals/src/lib.rs",
         "crates/cagents-daemon-process/src/lib.rs",
         "crates/cagents-chat-host/src/lib.rs",
         "crates/cagents-terminal-host/src/lib.rs",
@@ -483,7 +485,7 @@ def main():
         "crates/cagents-ui/build.rs", "crates/cagents-ui/src/modules.rs",
         "crates/cagents-ui-automation/src/lib.rs",
         "crates/cagents-ui-composer/src/lib.rs",
-        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
+        "crates/cagents-ui-kit/src/lib.rs", "crates/cagents-ui-review/src/lib.rs", "crates/cagents-ui-settings/src/lib.rs",
         "crates/cagents-ui-transcript/src/lib.rs",
         "crates/cagents-ui-work/src/lib.rs",
         "crates/browser-import/src/lib.rs", "crates/ceditor/src/main.rs",

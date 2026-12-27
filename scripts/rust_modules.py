@@ -178,6 +178,8 @@ class Module:
     parent: "Module | None" = None
     # Its own source, blanked, each file or block of it apart.
     bodies: list[str] = field(default_factory=list)
+    # The same source as written: each file's text, and where the module's part starts and ends.
+    spans: list[tuple[Path, str, int, int]] = field(default_factory=list)
     # The attributes of the declaration alone, and where the last of them sits.
     outer: tuple[str, ...] = ()
     site: tuple[Path, int] | None = None
@@ -194,6 +196,17 @@ class Module:
         """Whether an attribute on the module could change what is in it."""
         return any(name not in PLAIN_ATTRIBUTES for attribute in self.declaration
                    for name in attribute_names(blank(attribute)))
+
+    def own_source(self) -> str:
+        """Its source as written, without that of the modules declared inside it."""
+        pieces = []
+        for file, text, start, end in self.spans:
+            for inner in sorted((from_, to) for child in self.children for path, _, from_, to in child.spans
+                                if path == file and start <= from_ and to <= end):
+                pieces.append(text[start:inner[0]])
+                start = inner[1]
+            pieces.append(text[start:end])
+        return "".join(pieces)
 
     def has_function(self, name: str) -> bool:
         return any(re.search(rf"\bfn\s+(?:r#)?{re.escape(name)}\b", body) for body in self.bodies)
@@ -245,6 +258,7 @@ class Tree:
 
     def scan(self, module, file, text, structure, start, end, directory) -> None:
         module.bodies.append(structure[start:end])
+        module.spans.append((file, text, start, end))
         position = start
         while True:
             declaration = ITEM.search(structure, position, end)
