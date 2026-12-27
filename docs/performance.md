@@ -1281,8 +1281,10 @@ the files of the worktrees a session runs in and of the primary checkout,
 then those with uncommitted changes or work in the last three hours. A scan
 follows an event and reads only what it moved: the worktree list after a
 topology change, the refs after a ref or configuration change, and the
-status of each worktree the event named or whose branch moved. A worktree
-whose files are not watched is read every 15 s only while an agent works
+status of each worktree the event named or whose branch moved. Where a new
+registration may have missed events, it also reads the worktrees whose index
+changed since their last read, or whose own branch's or shared settings did. A
+worktree whose files are not watched is read every 15 s only while an agent works
 there or its files changed in the last four minutes, and once when a window
 starts watching the board with its status more than 15 minutes old. A
 request for a fresh board re-reads every worktree. A project whose
