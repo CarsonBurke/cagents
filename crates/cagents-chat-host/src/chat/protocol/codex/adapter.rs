@@ -1,6 +1,10 @@
 use super::*;
 
 impl Adapter for Codex {
+    fn provider(&self) -> Option<crate::agent::Provider> {
+        Some(crate::agent::Provider::Codex)
+    }
+
     fn trust_project(&mut self, trust: crate::project_trust::CodexTrust) {
         // What the launch names stands, except where the project's limits come
         // first. A resumed thread keeps its own.
