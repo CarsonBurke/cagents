@@ -677,7 +677,7 @@ pub(super) fn spawn_reserved(
     if let Some(mut endpoint) = report_endpoint.take() {
         endpoint.disarm_retirement();
     }
-    let freeze_scope = residence.take().map(|mut residence| {
+    let freeze_scope = residence.as_mut().map(|residence| {
         residence.retire_on_drop = false;
         let scope = super::close_processes::FreezeScope::from_record(
             residence.directory.clone(),
@@ -690,6 +690,10 @@ pub(super) fn spawn_reserved(
     });
     let (report, mut descriptors) = receive_start(&holder.control)
         .map_err(|error| format!("start terminal holder: {error}"))?;
+    // The holder answers only once it has taken its listener off the socket.
+    // Until then Darwin can find no process that has the listener open, and
+    // may shut it down: every daemon that connects later is then hung up on.
+    drop(residence);
     let (pid, launch_directory, root_started, adopts_orphans, report_token) = match report {
         Report::Started {
             protocol,
