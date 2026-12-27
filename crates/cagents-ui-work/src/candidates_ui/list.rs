@@ -7,17 +7,17 @@
 //! that costs more than a lookup was worked out in [`super::rows`] when the
 //! work changed.
 
-use std::{borrow::Cow, path::PathBuf};
+use std::{borrow::Cow, collections::HashMap, path::PathBuf};
 
 use cosmic::{
     Element, Theme,
     iced::{self, Alignment, Length, Padding},
-    widget,
+    widget::{self, menu},
 };
 
 use super::{
-    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, State, author,
-    candidates, files, fold_id,
+    Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, RowCommand, State,
+    author, candidates, files, fold_id,
     outbox::{self, Standing},
     row_id,
     rows::{self, Fold, Group, Line, Row},
@@ -39,7 +39,7 @@ use crate::{
         trailing_keeping,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _},
-    work_ui::{self, Layout, Toned, sized_glyph},
+    work_ui::{self, CardRef, Layout, Toned, sized_glyph},
 };
 
 /// The narrowest the filter field may be before the controls after it wrap
@@ -803,10 +803,24 @@ impl<'a> View<'a> {
         .height(ROW_HEIGHT)
         .on_press_maybe(self.gated(Action::Click(row.card.clone())));
         let mut button = owned(row.card.clone(), hover_reveal::region(button, &hover));
-        if let Some((queue, item)) = steward.zip(entry.item).filter(|_| !row.is_finished()) {
+        let queue = steward.filter(|_| !row.is_finished());
+        if let Some(item) = entry.item
+            && (queue.is_some()
+                || RowCommand::ALL
+                    .into_iter()
+                    .any(|command| state.row_effect(row, command).is_some()))
+        {
             button = context_menu_lazy(button, move || {
-                let choices = state.steward_choices(queue, item, selected);
-                steward_ui::menu_choices(&choices, Action::Steward)
+                let mut choices = row_choices(state, row);
+                if queue.is_some() && !choices.is_empty() {
+                    choices.push(menu::Item::Divider);
+                }
+                let mut entries = menu::items(&HashMap::new(), choices);
+                if let Some(queue) = queue {
+                    let choices = state.steward_choices(queue, item, selected);
+                    entries.extend(steward_ui::menu_choices(&choices, Action::Steward));
+                }
+                entries
             });
         }
         // Space selects the row, as it does wherever the keyboard is in the
@@ -965,10 +979,11 @@ impl<'a> View<'a> {
             let filed = row
                 .filed
                 .and_then(|filed| state.summaries.get(filed)?.as_deref());
-            (
-                rows::summary(entry.item, filed).unwrap_or_default().into(),
-                design::muted_text,
-            )
+            let words = rows::summary(entry.item, filed)
+                .filter(|summary| !summary.is_empty())
+                .map(Cow::from)
+                .or_else(|| entry.distance().map(Cow::from));
+            (words.unwrap_or_default(), design::muted_text)
         };
         // An agent that waits or stopped, or what blocks the work, still says
         // so beside that, unless the work is about to go.
@@ -1327,6 +1342,13 @@ struct Entry<'a> {
 }
 
 impl<'a> Entry<'a> {
+    /// How far a branch without a pull request is from its base. GitHub says
+    /// it of one with.
+    fn distance(&self) -> Option<String> {
+        let item = (self.item).filter(|_| !self.row.pull_request && !self.row.is_finished())?;
+        work_ui::ahead_and_behind(item.comparison.as_ref()?)
+    }
+
     /// The agent on it that most needs a look. A terminal without one is
     /// nobody.
     fn agent(&self) -> Option<&'a crate::work::Session> {
@@ -1597,6 +1619,36 @@ struct Words<'a> {
 }
 
 type Also<'a> = Option<(Cow<'a, str>, TextClass)>;
+
+/// Where a row's own menu leads, without the places its work doesn't have or
+/// is losing.
+fn row_choices<'a>(state: &State, row: &'a Row) -> Vec<menu::Item<OnRow<'a>, &'static str>> {
+    RowCommand::ALL
+        .into_iter()
+        .filter(|command| state.row_effect(row, *command).is_some())
+        .map(|command| {
+            let (label, icon) = match command {
+                RowCommand::OpenWorktree => ("Open worktree", Icon::OpenFolder),
+                RowCommand::OpenOnGitHub => ("Open on GitHub", Icon::Browser),
+                RowCommand::OpenLinearIssue => ("Open Linear issue", Icon::Browser),
+                RowCommand::CopyBranch => ("Copy branch name", Icon::Copy),
+            };
+            menu::Item::Button(label, Some(icon.handle()), OnRow(&row.card, command))
+        })
+        .collect()
+}
+
+/// A choice of a row's menu, as the native menu takes one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OnRow<'a>(&'a CardRef, RowCommand);
+
+impl menu::Action for OnRow<'_> {
+    type Message = Action;
+
+    fn message(&self) -> Action {
+        Action::OnRow(self.0.clone(), self.1)
+    }
+}
 
 /// How a run of text is drawn, read from the drawing theme.
 type TextClass = fn(&Theme) -> iced::widget::text::Style;

@@ -1369,6 +1369,9 @@ To have an automation look after work, press `S` on its row, or right-click it;
 `S` again takes it back while it still waits. The row then says where it is in
 the [steward queue](#automations-that-work-through-the-steward-queue).
 
+Right-click a row, or press `Shift+F10` on it, to open its worktree, its pull
+request on GitHub or its Linear issue, or to copy the name of its branch.
+
 A **dot** beside a title marks work you haven't opened since it last changed.
 To clear it without opening the work, select it and press **Mark as read**.
 
