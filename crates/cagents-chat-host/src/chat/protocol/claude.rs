@@ -1215,6 +1215,10 @@ struct Submission {
     /// Code's queue, which would otherwise start it once the turn ends. It is
     /// then [held](Held) here.
     hold: Option<Hold>,
+    /// Claude Code answered that this message isn't in its queue, without
+    /// having said that it started. It may have run, so it never goes again
+    /// by itself.
+    missing: bool,
 }
 
 /// What becomes of a message being taken out of Claude Code's queue.
@@ -1234,6 +1238,24 @@ enum Hold {
 struct Held {
     input: QueuedInput,
     bytes: usize,
+}
+
+/// A turn that made way for a Send now, until a message it made way for
+/// starts.
+struct HandOver {
+    /// The turn's notification key.
+    key: String,
+    /// How the work ends should nothing carry it on.
+    outcome: crate::notifications::Kind,
+}
+
+impl HandOver {
+    fn new(key: String) -> Self {
+        Self {
+            key,
+            outcome: crate::notifications::Kind::Succeeded,
+        }
+    }
 }
 
 /// A written request to send what is queued now.
@@ -1669,11 +1691,15 @@ struct Claude {
     send_now_request: Option<SendNowRequest>,
     /// When a Send now still only asked for can be asked for again.
     send_now_ask_again: Option<Instant>,
-    /// The notification key of a turn that made way for a Send now, while
-    /// the messages it made way for have yet to start. Their turn carries on
-    /// its run and settles it; should none start, this one settles then.
-    hand_over: Option<String>,
+    /// A turn that made way for a Send now, while the messages it made way
+    /// for have yet to start. Their turn carries on its run and settles it;
+    /// should none start, this one settles then.
+    hand_over: Option<HandOver>,
     submissions: HashMap<String, Submission>,
+    /// The `missing` submissions the conversation shows as ones that may not
+    /// have gone, oldest first. An ended chat gives them back for the reader
+    /// to decide on.
+    shown_missing: Vec<String>,
     queued: Vec<chat::QueuedMessage>,
     /// What a Stop or a restart took out of `queued`, in the order it waited.
     held: Vec<Held>,
@@ -3386,6 +3412,8 @@ const COMPACTING: &str = "Claude is compacting the conversation";
 /// The status once Claude Code says a compaction failed, until the turn
 /// goes on to something else.
 const COMPACTION_FAILED: &str = "Claude couldn't compact the conversation";
+/// The notice under a message Claude Code lost without saying it started.
+const MAY_NOT_HAVE_GONE: &str = "This message may not have gone";
 /// The status of a turn at work, with nothing more particular to say.
 const WORKING: &str = "Claude is working";
 
@@ -3719,8 +3747,20 @@ impl Claude {
                 if frame["parent_tool_use_id"]
                     .as_str()
                     .is_some_and(|parent| !parent.is_empty())
-                    || !self.matches_turn_command(frame)
                 {
+                    return Ok(());
+                }
+                if state == "idle" && self.hand_over.is_some() {
+                    // It can trail the turn that made way, whichever command
+                    // it names. Should nothing follow, Claude Code is asked
+                    // what it still holds. A compaction is the next turn at
+                    // work, whatever trails in meanwhile.
+                    if !self.activity.is_compacting() {
+                        self.arm_idle_result_grace();
+                    }
+                    return Ok(());
+                }
+                if !self.matches_turn_command(frame) {
                     return Ok(());
                 }
                 let exact_command = self.is_turn_prompt(frame["command_uuid"].as_str());
@@ -3732,7 +3772,6 @@ impl Claude {
                         || self.turn_prompt.is_some()
                         || self.execution.is_active()
                         || self.awaiting_courier
-                        || self.hand_over.is_some()
                         || !self.pending.is_empty())
                 {
                     // An untagged idle can trail the previous result while
