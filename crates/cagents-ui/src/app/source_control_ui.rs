@@ -445,7 +445,7 @@ impl Cagents {
         self.reset_device_source_poll();
         self.refresh_ui
             .source_reload
-            .settle(Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE);
+            .settle(Instant::now() + DEVICE_SEARCH_SETTLE);
     }
 
     pub(super) fn reset_device_source_poll(&mut self) {
@@ -1105,9 +1105,9 @@ impl Cagents {
     }
 }
 
-/// How long typing in a device folder's filter must pause before the device
-/// is searched.
-const DEVICE_FOLDER_SEARCH_SETTLE: Duration = Duration::from_millis(300);
+/// How long typing in a device folder's filter, or in the sidebar's search of
+/// a device's projects, must pause before the device is asked about it.
+pub(super) const DEVICE_SEARCH_SETTLE: Duration = Duration::from_millis(300);
 
 /// Reads a folder project's panel on a worker, from this computer or the
 /// window's device: the top folder and each expanded one or, with a filter,

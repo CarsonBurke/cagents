@@ -340,12 +340,6 @@ fn settle(
     let provider = chat.launch.provider;
     let path =
         crate::agent::native_history_path(&chat.launch).and_then(|path| path.canonicalize().ok());
-    let transcript = path.as_deref().and_then(|path| {
-        roots
-            .iter()
-            .find(|root| root.provider == provider && path.starts_with(&root.path))
-            .map(|root| (root, path))
-    });
     counter.settle(
         &Turn {
             provider,
@@ -360,7 +354,8 @@ fn settle(
             }),
             now: chat.now,
         },
-        transcript,
+        path.as_deref(),
+        roots,
         cancel,
     )
 }
@@ -526,9 +521,7 @@ mod tests {
                 ..Live::default()
             },
         };
-        counter
-            .settle(&turn, Some((&roots[0], &path)), &cancel)
-            .unwrap();
+        counter.settle(&turn, Some(&path), &roots, &cancel).unwrap();
         while counter.step(now_ms, &cancel).unwrap().is_some() {}
         let recorded = counter
             .store()

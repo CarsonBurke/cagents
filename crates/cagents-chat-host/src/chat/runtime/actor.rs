@@ -3437,7 +3437,8 @@ impl Actor {
             .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
         let shared_state = self.state.clone();
         let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
-        let count_stands = self.retained <= STATE_LIMIT && lengthens_child_item(&state, &event);
+        let count_stands = self.retained <= STATE_LIMIT
+            && (lengthens_child_item(&state, &event) || repeats_identity(&state, &event));
         if let Some(detail) = flushed_idle {
             self.project_resident_event(
                 &mut state,
@@ -3894,6 +3895,14 @@ fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
         .is_some_and(|agent| agent.items.iter().any(|item| item.id == *item_id))
 }
 
+/// Whether `event` only names the conversation the chat already has, as Claude
+/// does before the content of every frame, and so for every word it streams.
+/// It leaves what [`presentation_bytes`] counts as it was.
+fn repeats_identity(state: &Snapshot, event: &Event) -> bool {
+    matches!(event, Event::Session { id, title: None }
+        if state.session_id.as_deref() == Some(id.as_str()))
+}
+
 /// How much a chat keeps in memory besides its transcript, which is on disk.
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
@@ -4007,6 +4016,26 @@ mod trim_tests {
         assert_eq!(apply(output), (true, 0));
         // An item it has whole also says how long it is: 1, then 10001.
         assert_eq!(apply(text("child", "whole", 10_000)), (true, 4));
+    }
+
+    #[test]
+    fn only_a_repeat_of_the_conversations_name_is_not_counted() {
+        let named = |id: &str, title: Option<&str>| Event::Session {
+            id: id.into(),
+            title: title.map(str::to_owned),
+        };
+        let mut state = Snapshot::default();
+        let mut apply = |event: Event| {
+            let before = presentation_bytes(&mut state);
+            let skipped = repeats_identity(&state, &event);
+            apply_event(&mut state, &mut BTreeMap::new(), event);
+            (skipped, presentation_bytes(&mut state) != before)
+        };
+        assert_eq!(apply(named("first", None)), (false, true));
+        assert_eq!(apply(named("first", None)), (true, false));
+        assert_eq!(apply(named("first", Some("A title"))), (false, true));
+        assert_eq!(apply(named("first", None)), (true, false));
+        assert_eq!(apply(named("another", None)), (false, true));
     }
 
     #[test]

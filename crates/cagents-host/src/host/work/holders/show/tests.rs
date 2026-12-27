@@ -13,7 +13,7 @@ use crate::{
     github::polling,
     model::ProjectKind,
     repository::{CancellationToken, CommandSpec, ProcessFailure, ProcessOutput},
-    work::{PullRequestState, Relation},
+    work::{PullRequestState, Relation, Review},
     workspace_model::ModelEdit,
 };
 use serde_json::{Value, json};
@@ -250,6 +250,45 @@ fn an_open_pull_request_says_whether_it_merges() {
         let shown = show(&daemon, &github, "#7").unwrap();
         assert_eq!(shown.pull_request.unwrap().merges, Some(expected), "{now}");
         assert_eq!(github.asked(), ["me/repo#7"]);
+    }
+}
+
+/// What it said of the pull request alone can be from long before the listing.
+#[test]
+fn the_newer_answer_is_shown_while_github_is_failing() {
+    let reviewed = |mergeable, decision| {
+        let state = json!({"state": "OPEN", "mergeable": mergeable, "reviewDecision": decision});
+        printed(7, "me", "fix/login", state)
+    };
+    for (asked_ago, expected) in [
+        (
+            LISTED_FOR_MS + 1000,
+            (Merges::WithConflicts, Review::ChangesRequested),
+        ),
+        (10 * LISTED_FOR_MS, (Merges::Cleanly, Review::Approved)),
+    ] {
+        let daemon = Daemon::new();
+        listed(&daemon, 2 * LISTED_FOR_MS);
+        let on_board = serde_json::from_value(reviewed("MERGEABLE", "APPROVED")).unwrap();
+        list(&daemon.work, &daemon.repository(), vec![on_board]);
+        let github = GitHub::with(vec![reviewed("CONFLICTING", "CHANGES_REQUESTED")]);
+        show(&daemon, &github, "#7").unwrap();
+        assert_eq!(github.asked(), ["me/repo#7"]);
+
+        daemon
+            .work
+            .age_observations(Duration::from_millis(asked_ago));
+        let down = Arc::new(GitHub {
+            down: true,
+            ..GitHub::default()
+        });
+        let shown = show(&daemon, &down, "#7").unwrap();
+        assert_eq!(down.asked(), ["me/repo#7"]);
+        let pull_request = shown.pull_request.unwrap();
+        let said = pull_request.merges.zip(pull_request.review);
+        assert_eq!(said, Some(expected), "asked {asked_ago} ms ago");
+        // Either way GitHub could not say what it is now.
+        assert!(shown.forge_error.is_some());
     }
 }
 

@@ -54,7 +54,7 @@ class LaneReads(unittest.TestCase):
                       for relative, joined in MANIFEST_PATH.findall(text) if joined or relative.strip("/./")]
             reads += [(directories[owner], path, kind) for kind, paths in (("built", built), ("tested", tested))
                       for path in paths if not path.startswith(owner + "/")]
-        self.assertTrue(any(path.startswith("build/") for _, path, _ in reads))
+        self.assertIn(("cagents-iced-contracts", "tests/support/iced_tree.rs", "built"), reads)
         self.assertIn(("cagents-cli", "install.sh", "tested"), reads)
         for reader, path, kind in reads:
             if (reader, path) in UNTESTED_READS:

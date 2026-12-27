@@ -5243,11 +5243,18 @@ fn a_saved_definition_that_can_no_longer_start_pauses_its_automation() {
     }
 }
 
-include!("history_tests.rs");
-include!("slot_wait_tests.rs");
-include!("placement_tests.rs");
-include!("steward_tests.rs");
-include!("stopped_tests.rs");
+#[path = "history_tests.rs"]
+mod history_tests;
+#[path = "placement_tests.rs"]
+mod placement_tests;
+#[path = "slot_wait_tests.rs"]
+mod slot_wait_tests;
+#[path = "steward_tests.rs"]
+mod steward;
+#[path = "stopped_tests.rs"]
+mod stopped_tests;
+
+use history_tests::{history_claim_manual, history_occurrence, history_precheck_definition};
 
 /// While subagents of a finished run are at work, it says so, and what its
 /// agent said once they were done then stands as its result.

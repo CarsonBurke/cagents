@@ -23,6 +23,9 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
 cagents-mobile-api = { path = "../mobile-api" }
 cagents-terminal-client = { path = "../cagents-terminal-client" }

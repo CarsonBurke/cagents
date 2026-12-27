@@ -5,6 +5,10 @@
 // the checkout when Cargo shares path-package artifacts across worktrees.
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
+use std::path::PathBuf;
+
+use cagents_build_meta::checkout_metadata::stamp_checkout_metadata;
+
 fn main() {
     // The UI trace says when the application's own crates are unoptimized,
     // as `dev-runtime` leaves them, since its timings are inflated then.
@@ -22,5 +26,3 @@ fn main() {
     );
     stamp_checkout_metadata(&manifest.join("../.."));
 }
-
-include!("../../build/checkout_metadata.rs");

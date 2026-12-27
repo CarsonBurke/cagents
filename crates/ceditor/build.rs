@@ -2,6 +2,10 @@
 
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
+use std::path::PathBuf;
+
+use cagents_build_meta::checkout_metadata::stamp_checkout_metadata;
+
 fn main() {
     println!("cargo:rerun-if-env-changed=CAGENTS_CHECKOUT_ROOT");
     println!("cargo:rerun-if-env-changed=CAGENTS_BUILD_METADATA_SUPPLIED");
@@ -13,5 +17,3 @@ fn main() {
     );
     stamp_checkout_metadata(&manifest.join("../.."));
 }
-
-include!("../../build/checkout_metadata.rs");

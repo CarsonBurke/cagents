@@ -1,4 +1,13 @@
-include!("bounded_input_tests.rs");
+#[path = "bounded_input_tests.rs"]
+mod bounded_input_tests;
+
+use bounded_input_tests::{
+    finish_captured_input_worker, input_handoff_worker, observe_worker_marker,
+};
+
+fn isolated_input_case(name: &str) -> bool {
+    bounded_input_tests::isolated_input_case_in("terminal::worker::tests", name)
+}
 
 use std::{
     collections::BTreeMap,

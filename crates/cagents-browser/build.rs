@@ -21,6 +21,10 @@
 // scripts/qualify-checkout-cache.py.
 const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
+use std::path::PathBuf;
+
+use cagents_build_meta::checkout_metadata::stamp_checkout_metadata;
+
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     if std::env::var_os("CARGO_FEATURE_ENGINE").is_none() {
@@ -54,5 +58,3 @@ fn main() {
     );
     stamp_checkout_metadata(&manifest.join("../.."));
 }
-
-include!("../../build/checkout_metadata.rs");
