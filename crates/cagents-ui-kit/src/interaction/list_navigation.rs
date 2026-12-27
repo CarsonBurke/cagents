@@ -1601,7 +1601,11 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             && before_offset.is_some_and(|before| before != offset)
             && matches!(
                 event,
-                iced::Event::Mouse(_) | iced::Event::Keyboard(_) | iced::Event::Touch(_)
+                iced::Event::Mouse(_)
+                    | iced::Event::Keyboard(_)
+                    | iced::Event::Touch(_)
+                    // A selection dragged past the edge scrolls by the frame.
+                    | iced::Event::Window(iced::window::Event::RedrawRequested(_))
             )
         {
             user_scrolled.set(true);
