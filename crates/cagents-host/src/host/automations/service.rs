@@ -253,13 +253,16 @@ fn process_user(
             request,
             confirmed,
             shown_command,
-        } => Response::Firing(Box::new(handle()?.run_now(
-            id,
-            execution_revision,
-            request,
-            confirmed,
-            shown_command,
-        )?)),
+        } => match super::prompts::answer_waiting(host, id, execution_revision, confirmed)? {
+            Some(status) => Response::PromptAnswering(status),
+            None => Response::Firing(Box::new(handle()?.run_now(
+                id,
+                execution_revision,
+                request,
+                confirmed,
+                shown_command,
+            )?)),
+        },
         Request::Cancel { id, firing } => {
             handle()?.cancel(id, firing)?;
             Response::CancellationRequested
