@@ -52,7 +52,9 @@ const AGAIN: Duration = Duration::from_secs(60);
 /// ago, and nothing tells what the first run after a long pause will do: Git's
 /// default strategy repacks as soon as a few packs are worth merging, whatever
 /// `gc.auto` says. Packing writes it all anew, but for packs marked to be kept,
-/// which Git never deletes from, and so starts those weeks again.
+/// which Git never deletes from, and so starts those weeks again. That is
+/// checked rather than taken from Git's word: older versions can succeed and
+/// leave loose objects as they were, and the lock then stays.
 const MAINTENANCE_LOCK: &str = "objects/maintenance.lock";
 
 /// How long a repository isn't packed again for the same maintenance lock,
@@ -556,27 +558,35 @@ fn remove_packed(computer: &Computer<'_>, pending: &PendingMaintenance) -> Maint
 
 /// Packs `common` with `repack`, which keeps the unreachable objects, if it has
 /// all its objects itself and the disk has the room for the second copy that
-/// writes. One that fails or is cancelled leaves none of it behind.
+/// writes. One that fails or is cancelled leaves none of it behind. It succeeds
+/// only once no loose object is older than the packing.
 fn pack_without_pruning(
     computer: &Computer<'_>,
     common: &Path,
     cancellation: &CancellationToken,
-    repack: impl FnOnce(&Path, &CancellationToken) -> io::Result<()>,
+    repack: impl Fn(&Path, &CancellationToken) -> io::Result<()>,
 ) -> io::Result<()> {
     let objects = common.join("objects");
     refuse_borrowed(&objects)?;
     let packs = objects.join("pack");
-    let needed = size_of(&objects, cancellation)?.saturating_add(RESERVE);
-    let free = (computer.free_space)(&packs)?;
-    if free < needed {
-        return Err(io::Error::other(format!(
-            "the disk has too little room: it takes {} MB and {} MB are free",
-            needed.div_ceil(1_000_000),
-            free / 1_000_000
-        )));
-    }
     let before = partial_packs(&packs)?;
-    let result = repack(common, cancellation);
+    let began = SystemTime::now();
+    let pack = || {
+        require_room(computer, &objects, &packs, cancellation)?;
+        repack(common, cancellation)?;
+        older_loose_object(&objects, began)
+    };
+    // Git before 2.50 packs loose objects that nothing names only where there
+    // is a pack already, which the first run makes.
+    let result = pack()
+        .and_then(|left| left.map_or(Ok(None), |_| pack()))
+        .and_then(|left| match left {
+            None => Ok(()),
+            Some(object) => Err(io::Error::other(format!(
+                "Git left {} out of the pack, and may delete it",
+                object.display()
+            ))),
+        });
     if result.is_err() {
         for attempt in 1..=CLEANUPS {
             match remove_partial_packs(computer, common, &packs, &before) {
@@ -594,6 +604,60 @@ fn pack_without_pruning(
         }
     }
     result
+}
+
+/// Refuses a disk without the room for a second copy of `objects`.
+fn require_room(
+    computer: &Computer<'_>,
+    objects: &Path,
+    packs: &Path,
+    cancellation: &CancellationToken,
+) -> io::Result<()> {
+    let needed = size_of(objects, cancellation)?.saturating_add(RESERVE);
+    let free = (computer.free_space)(packs)?;
+    if free < needed {
+        return Err(io::Error::other(format!(
+            "the disk has too little room: it takes {} MB and {} MB are free",
+            needed.div_ceil(1_000_000),
+            free / 1_000_000
+        )));
+    }
+    Ok(())
+}
+
+/// A loose object last written before `began`, if there is one. What a crash
+/// left half-written beside them has another name and is no object.
+fn older_loose_object(objects: &Path, began: SystemTime) -> io::Result<Option<PathBuf>> {
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
+    let hex = |name: &OsStr| {
+        name.as_encoded_bytes()
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    for first in 0..=u8::MAX {
+        let directory = objects.join(format!("{first:02x}"));
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            // The rest of a SHA-1 or a SHA-256 name.
+            if !matches!(name.len(), 38 | 62) || !hex(&name) {
+                continue;
+            }
+            match entry.metadata().and_then(|metadata| metadata.modified()) {
+                Ok(written) if written < began => return Ok(Some(entry.path())),
+                Ok(_) => {}
+                // Another Git command packed it meanwhile.
+                Err(error) if gone(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Refuses a repository that borrows objects from another. Packing would leave
@@ -715,7 +779,9 @@ fn remove_partial_packs(
 /// Writes the objects of `common` into one new pack, unreachable ones included,
 /// so that Git takes them for just written. It leaves out those in packs marked
 /// to be kept, which stay, and any that `common` borrows, which is why
-/// [`refuse_borrowed`] comes first.
+/// [`refuse_borrowed`] comes first. Git before 2.50 also leaves out unreachable
+/// loose objects where every pack is marked to be kept, or there is none, and
+/// succeeds all the same: [`older_loose_object`] finds those.
 fn repack(common: &Path, cancellation: &CancellationToken) -> io::Result<()> {
     let mut command = CommandSpec::new("git")
         .args([OsStr::new("-C"), common.as_os_str()])

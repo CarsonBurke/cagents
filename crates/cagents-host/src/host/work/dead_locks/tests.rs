@@ -254,6 +254,76 @@ fn a_lost_commit_outlives_the_maintenance_that_a_dead_lock_held_off() {
     }
 }
 
+/// Git before 2.50 can succeed without packing what nothing names, and leave
+/// it loose and as old as it was.
+#[test]
+fn a_repack_that_leaves_old_loose_objects_is_tried_again_and_then_keeps_the_lock() {
+    let (fixture, lost, lock) = lost_commit(Kept::Loose);
+    let computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let objects = fixture.common.join("objects");
+    let runs = std::cell::Cell::new(0);
+    let finish = |packs_on: usize| {
+        runs.set(0);
+        let pending = pending(&computer, &fixture);
+        finish_maintenance(&computer, &Packed::default(), &pending, |common| {
+            pack_without_pruning(&computer, common, &CancellationToken::new(), |_, _| {
+                runs.set(runs.get() + 1);
+                if runs.get() == packs_on {
+                    // As if they were in a pack now.
+                    for first in 0..=u8::MAX {
+                        let _ = fs::remove_dir_all(objects.join(format!("{first:02x}")));
+                    }
+                }
+                Ok(())
+            })
+        })
+    };
+    assert_eq!(finish(3), MaintenanceOutcome::Kept);
+    assert_eq!(runs.get(), 2);
+    assert!(lock.exists() && has(&fixture, &lost));
+
+    assert_eq!(finish(2), MaintenanceOutcome::Removed);
+    assert_eq!(runs.get(), 2);
+    assert!(!lock.exists());
+
+    // One written meanwhile is new, and what a crash cut short is no object.
+    fixture.empty_lock(lock.clone());
+    let directory = objects.join("ab");
+    fs::create_dir_all(&directory).unwrap();
+    let write = |name: &str, at: SystemTime| {
+        let file = fs::File::create(directory.join(name)).unwrap();
+        file.set_modified(at).unwrap();
+    };
+    write("tmp_obj_cut", SystemTime::UNIX_EPOCH);
+    write(&"c".repeat(38), SystemTime::now() + Duration::from_secs(60));
+    assert_eq!(finish(3), MaintenanceOutcome::Removed);
+    assert_eq!(runs.get(), 1);
+}
+
+/// Where every pack is marked to be kept, Git before 2.50 never packs what
+/// nothing names. Its lock then stays; newer ones pack it.
+#[test]
+fn a_lost_commit_beside_a_kept_pack_is_never_pruned() {
+    let (fixture, lost, lock) = lost_commit(Kept::Loose);
+    git(&fixture.root, &["repack", "-q", "-d"]);
+    let mut kept = 0;
+    for file in fs::read_dir(fixture.common.join("objects/pack")).unwrap() {
+        let path = file.unwrap().path();
+        if path.extension() == Some(OsStr::new("pack")) {
+            fs::write(path.with_extension("keep"), "").unwrap();
+            kept += 1;
+        }
+    }
+    assert_eq!(kept, 1);
+    if fixture.clear() == NOTHING {
+        assert!(lock.exists());
+    } else {
+        assert!(!lock.exists());
+        prune(&fixture);
+    }
+    assert!(has(&fixture, &lost));
+}
+
 fn pending(computer: &Computer<'_>, fixture: &Fixture) -> PendingMaintenance {
     let step = clear_step(computer, &fixture.root);
     assert_eq!(step.outcome, NOTHING);
@@ -434,9 +504,9 @@ fn a_repository_the_disk_has_no_room_to_pack_keeps_its_lock() {
             computer,
             &fixture.common,
             &CancellationToken::new(),
-            |_, _| {
+            |common, cancellation| {
                 repacks.store(true, Ordering::SeqCst);
-                Ok(())
+                repack(common, cancellation)
             },
         )
     };

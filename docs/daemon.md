@@ -1187,7 +1187,10 @@ hold it, the daemon looks again later. The daemon's log names each one. Before i
 removes an empty `.git/objects/maintenance.lock`, the daemon packs the whole
 repository in the background without pruning unreachable commits
 (`git repack -a -d -l -k`). Git's maintenance then keeps commits held only by a
-lost branch for at least two more weeks instead of deleting them at once. That
+lost branch for at least two more weeks instead of deleting them at once. Git
+before 2.50 can report success and still leave such objects loose, so the daemon
+checks that none older than the packing is, packs once more if one is, and keeps
+the lock if that didn't help, as where every pack has a `.keep` file. Packing
 writes a second copy of the repository's objects for a while: where the disk
 hasn't the room for it and 1 GiB more, the lock stays and the log says why. A
 repack that fails or is cut short leaves the lock too, and the daemon deletes
