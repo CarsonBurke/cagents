@@ -527,8 +527,9 @@ available here until it is saved or discarded.
 ## Agents on a device
 
 An agent running in cagents on this computer can start and drive agents on a
-saved device, once you allow it. Link the device and allow agents yourself, from
-a system terminal outside cagents or, on Linux, a shell you opened in cagents:
+saved device, once it is allowed. Link the device and allow agents from a system
+terminal outside cagents or, on Linux, a shell you opened in cagents, or ask an
+agent with **Full approvals** to:
 
 ```console
 cagents device link build-host --allow-agents
@@ -659,14 +660,13 @@ relays mail, and the listing says to update it.
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
-Only a person may link, allow, deny or unlink: in cagents, the CLI takes these
-commands only from a shell where [your own commands](#agents-on-a-device) act as
-you, and refuses them from anything else there, so an agent cannot grant itself
-a device through cagents.
-Like every session scope, this is cagents' own interface, not an
-operating-system sandbox: an agent with a shell and your SSH keys can already
-act as you on the device. A session that tries a device it may not use is told
-so, with the command a person can run, rather than a connection error.
+In cagents, the CLI takes `link`, `allow-agents`, `deny-agents`, `unlink` and
+`update` from a shell where [your own commands](#agents-on-a-device) act as you,
+and from an agent with **Full approvals** on this computer, which runs as you
+with your SSH keys and nothing asking it. An agent whose approvals are limited is
+refused them, except `update --check`, which changes nothing, and so is a
+session of a linked computer. A session that tries a device it may not use is
+told so, with the command that allows it, rather than a connection error.
 
 Linking stores a random key in `device-trust.json`, readable only by you, in
 each daemon's data directory. A session's own capability never leaves this

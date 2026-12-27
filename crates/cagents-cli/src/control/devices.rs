@@ -39,7 +39,7 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     }
     // This computer's daemon first: selecting the device routes every later
     // connection there.
-    let mut local = control_daemon_client()?;
+    let mut local = authenticated_daemon_client()?;
     let mut trust = |request| local.device_trust(request).map_err(protocol_error);
     match command {
         DeviceCommand::List => {
@@ -464,14 +464,17 @@ fn saved(name: &str) -> Result<cagents::device::Device, AppError> {
         })
 }
 
-/// Runs `request` as the user on the device `name`, over its SSH bridge.
+/// Runs `request` as the user on the device `name`, over its SSH bridge. An
+/// agent with Full approvals here does so too: the device knows this
+/// computer's sessions only by the link this makes or ends.
 fn on_device<T>(
     name: &str,
     request: impl FnOnce(&mut ControlClient) -> Result<T, ControlError>,
 ) -> Result<(), AppError> {
     cagents::device::select(Some(name)).map_err(|error| AppError::new("device", error))?;
-    cagents::device::prepare_with(effective_authority()).map_err(super::device_app_error)?;
-    let mut remote = control_daemon_client()?;
+    let person = Authority::default();
+    cagents::device::prepare_with(person.clone()).map_err(super::device_app_error)?;
+    let mut remote = control_daemon_client_as(&person)?;
     request(&mut remote).map_err(protocol_error)?;
     Ok(())
 }

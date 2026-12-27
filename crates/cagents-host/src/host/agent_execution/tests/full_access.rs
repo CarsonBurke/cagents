@@ -250,7 +250,29 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             delete_branch: false,
         },
     )));
-    for request in [&retitle, &rename, &resize, &close, &interrupt, &remove] {
+    // It links a computer, says whether agents may use it, and manages the
+    // person's accounts: it could do all of that outside cagents.
+    let device = |operation| ClientRequest::DeviceOperation { operation };
+    let links = ClientRequest::DeviceTrust {
+        request: crate::device_trust::Request::Links,
+    };
+    let allow = ClientRequest::DeviceTrust {
+        request: crate::device_trust::Request::SetAgentsAllowed {
+            device: "build-host".into(),
+            allowed: true,
+        },
+    };
+    let accounts = device(crate::device_service::Operation::AccountsRead);
+    let default = device(crate::device_service::Operation::AccountDefault {
+        expected_revision: 0,
+        provider: crate::agent::Provider::Claude,
+        selection: crate::account::preferences::DefaultSelection::Automatic,
+    });
+    let test = ClientRequest::SendTestMobileNotification;
+    for request in [
+        &retitle, &rename, &resize, &close, &interrupt, &remove, &links, &allow, &accounts,
+        &default, &test,
+    ] {
         admit(FULL, request).unwrap();
         admit(USER, request).unwrap();
         let message = refusal(admit(LIMITED, request));
@@ -269,8 +291,8 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
         bytes: b"y\n".to_vec(),
     };
     // Nor answers for the person, changes what a conversation may do without
-    // asking, speaks in the person's name, uses their accounts, links a
-    // computer or says where the person is looking.
+    // asking, speaks in the person's name or says where the person is
+    // looking.
     let chat = |command| ClientRequest::ChatCommand {
         chat_id: worker.id,
         command,
@@ -330,12 +352,6 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             },
             delivery: uuid::Uuid::new_v4(),
         },
-        ClientRequest::DeviceOperation {
-            operation: crate::device_service::Operation::AccountsRead,
-        },
-        ClientRequest::DeviceTrust {
-            request: crate::device_trust::Request::Links,
-        },
         ClientRequest::AcknowledgeNotification {
             id: uuid::Uuid::new_v4(),
         },
@@ -362,6 +378,32 @@ fn a_full_agent_arranges_other_sessions_but_a_limited_one_and_consent_stay_bound
             )));
         }
         super::terminals::admit_person_only(&host, USER, guardrail).unwrap();
+    }
+    // It says which phones may act for the person, though it is never one.
+    let phones = |client, request| crate::host::phone_access::process(&host, client, request);
+    let named = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".to_owned();
+    for request in [
+        crate::mobile::access::Request::List,
+        crate::mobile::access::Request::Remove {
+            phone: named.clone(),
+        },
+    ] {
+        for client in [FULL, USER] {
+            // This host keeps no record of phones to read or change.
+            let error = phones(client, request.clone()).unwrap_err();
+            assert_eq!(error.code, ProtocolErrorCode::Internal, "{}", error.message);
+        }
+        let message = refusal(phones(LIMITED, request).map(|_| ()));
+        assert!(
+            message.contains("because its approvals are limited"),
+            "{message}"
+        );
+    }
+    for client in [FULL, LIMITED] {
+        let bridge = crate::mobile::access::Request::Connect {
+            claim: crate::mobile::access::Claim::Phone(named.clone()),
+        };
+        consent(refusal(phones(client, bridge).map(|_| ())));
     }
     // It may merge a pull request, ask about that, bring a removed worktree
     // back and approve a project's setup commands, as the person may.

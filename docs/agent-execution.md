@@ -591,8 +591,6 @@ from taking the person's decision or voice. They are:
 - answering a session's permission requests and questions, and changing its
   permission mode, permission settings or whether automations answer its
   prompts;
-- signing in to, choosing or changing provider accounts;
-- linking another computer;
 - prompts, slash commands and side questions in another session's
   conversation, sending or starting the person's queued messages there, and
   typing into a terminal the agent doesn't control, any of which would read
@@ -608,8 +606,14 @@ from taking the person's decision or voice. They are:
   closing panes stays open);
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement or having viewed a candidate,
-  which decides whether a request for their decision reaches them, and
-  sending them test notifications.
+  which decides whether a request for their decision reaches them.
+
+A session with Full permission links devices and says whether agents may use
+them, manages provider accounts, says which phones may act for the person,
+cleans up provider storage, and removes saved pages and images, as the person
+can. The daemon's log names it for what goes through the daemon. It can't stop,
+restart or replace the daemon that runs it, except with `cagents update`, and
+says with `--yes` that it was asked to spend a usage reset.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,

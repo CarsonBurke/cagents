@@ -39,6 +39,104 @@ echo $? >"$out/legacy.status.tmp" && mv "$out/legacy.status.tmp" "$out/legacy.st
 setsid -f /bin/sh -c "$probe" detached
 "#;
 
+/// An agent CLI, which is whatever its file name says it is, that says what
+/// became of what only the person and an agent with Full approvals may do.
+const AGENT: &str = r#"#!/bin/sh
+run() {
+  name="$1"; shift
+  "$CAGENTS" --json "$@" >"$OUT/$name.reply" 2>&1
+  echo $? >"$OUT/$name.status.tmp" && mv "$OUT/$name.status.tmp" "$OUT/$name.status"
+}
+run allow device allow-agents not-linked
+run notify mobile notify status
+run phones mobile phones
+run account account default claude automatic
+run stop daemon stop
+exec cat
+"#;
+
+/// An agent with Full approvals could link a computer or change an account
+/// without cagents, so cagents lets it; one that asks first may not.
+#[test]
+fn an_agent_with_full_approvals_does_what_the_person_may() {
+    let environment = PrivateEnvironment {
+        inherit_authority: false,
+        adopted_path: true,
+        ..DEFAULT_CLI_ENVIRONMENT
+    };
+    let mut fixture = PrivateHostFixture::new_unstarted(Options {
+        daemon_environment: environment,
+        cli_environment: PrivateEnvironment {
+            inherit_authority: false,
+            ..DEFAULT_CLI_ENVIRONMENT
+        },
+        readiness_timeout: Duration::from_secs(30),
+        command_timeout: Duration::from_secs(30),
+        close_timeout: Duration::from_secs(20),
+    });
+    let root = fixture.root.path().to_owned();
+    fixture.start_daemon();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for (case, flags) in [
+        ("full", &["--dangerously-skip-permissions"][..]),
+        ("limited", &[]),
+    ] {
+        let out = root.join(case);
+        fs::create_dir(&out).unwrap();
+        let agent = out.join("claude");
+        let script = AGENT
+            .replace("$CAGENTS", cli::cagents().to_str().unwrap())
+            .replace("$OUT", out.to_str().unwrap());
+        fs::write(&agent, script).unwrap();
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut spawn = vec!["terminal", "spawn", "--", agent.to_str().unwrap()];
+        spawn.extend_from_slice(flags);
+        fixture.cli(&spawn);
+        let result = |name: &str| -> (bool, serde_json::Value) {
+            loop {
+                if let Ok(status) = fs::read_to_string(out.join(format!("{name}.status"))) {
+                    let reply = fs::read_to_string(out.join(format!("{name}.reply"))).unwrap();
+                    return (
+                        status.trim() == "0",
+                        serde_json::from_str(&reply)
+                            .unwrap_or_else(|error| panic!("{case} {name}: {error}: {reply}")),
+                    );
+                }
+                assert!(Instant::now() < deadline, "{case} {name} never finished");
+                thread::sleep(Duration::from_millis(50));
+            }
+        };
+        for name in ["allow", "notify", "phones", "account"] {
+            let (done, reply) = result(name);
+            if case == "limited" {
+                assert!(!done, "{name}: {reply}");
+                assert_eq!(reply["error"]["kind"], "permission_denied", "{reply}");
+                assert!(
+                    reply["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("an agent with Full approvals on this computer, can"),
+                    "{reply}"
+                );
+            } else if name == "allow" {
+                // The daemon looked for the link, which nobody made.
+                assert!(!done, "{reply}");
+                let message = reply["error"]["message"].as_str().unwrap();
+                assert!(
+                    message.contains("not-linked is not linked to this computer"),
+                    "{reply}"
+                );
+            } else {
+                assert!(done, "{name}: {reply}");
+            }
+        }
+        // Either would end itself with the service that runs it.
+        let (done, reply) = result("stop");
+        assert!(!done, "{reply}");
+        assert_eq!(reply["error"]["kind"], "permission_denied", "{reply}");
+    }
+}
+
 #[test]
 fn the_persons_shell_acts_for_them_but_an_agent_in_it_does_not() {
     let environment = PrivateEnvironment {

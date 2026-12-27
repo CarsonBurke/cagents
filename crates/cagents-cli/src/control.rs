@@ -382,10 +382,26 @@ fn existing_daemon_client(
 
 /// Connect to the daemon, starting it when allowed and needed.
 fn control_daemon_client() -> Result<ControlClient, AppError> {
+    control_daemon_client_as(&effective_authority())
+}
+
+/// [`control_daemon_client`], taking the connection that
+/// [`cagents::device::prepare_with`] opened for `authority`.
+fn control_daemon_client_as(authority: &Authority) -> Result<ControlClient, AppError> {
     if daemon_autostart_disabled() {
-        return connect_existing_daemon_client();
+        return connect_existing_daemon_client(authority);
     }
-    connect_ready_daemon_client()
+    connect_ready_daemon_client(authority)
+}
+
+/// [`control_daemon_client`], authenticated as whoever runs this command,
+/// for what the daemon lets the person and an agent with Full approvals do.
+fn authenticated_daemon_client() -> Result<ControlClient, AppError> {
+    let mut client = control_daemon_client()?;
+    client
+        .authenticate(effective_authority())
+        .map_err(protocol_error)?;
+    Ok(client)
 }
 
 /// `state`, which says that the background service is older than this command,
@@ -417,9 +433,9 @@ fn daemon_connection_error(error: ControlError) -> AppError {
     }
 }
 
-fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
+fn connect_existing_daemon_client(authority: &Authority) -> Result<ControlClient, AppError> {
     let socket = daemon_socket_path().map_err(|error| AppError::new("socket_path", error))?;
-    if let Some(client) = cagents::device::take_prepared_client(&socket, &effective_authority()) {
+    if let Some(client) = cagents::device::take_prepared_client(&socket, authority) {
         return Ok(client);
     }
     existing_daemon_client(
@@ -431,10 +447,10 @@ fn connect_existing_daemon_client() -> Result<ControlClient, AppError> {
 
 /// [`terminal::connect_ready_daemon`], failing as a CLI command reports a
 /// daemon that would not start or could not be reached.
-fn connect_ready_daemon_client() -> Result<ControlClient, AppError> {
+fn connect_ready_daemon_client(authority: &Authority) -> Result<ControlClient, AppError> {
     if cagents::device::is_remote()
         && let Ok(socket) = daemon_socket_path()
-        && let Some(client) = cagents::device::take_prepared_client(&socket, &effective_authority())
+        && let Some(client) = cagents::device::take_prepared_client(&socket, authority)
     {
         return Ok(client.outlasting(&socket));
     }
@@ -644,10 +660,10 @@ where
     // authority must never silently become a User connection.
     //
     // When the local daemon confirms from kernel ancestry that this process
-    // runs directly in an interactive shell the person opened (#7871), lift
-    // user-only CLI refusals — while keeping daemon-lifecycle commands refused
-    // so a hosted shell cannot stop or upgrade the daemon hosting it. The saved
-    // Linear key is also open to an agent the daemon says has Full approvals.
+    // runs directly in an interactive shell the person opened (#7871), or for
+    // an agent with Full approvals, which could do the same outside cagents,
+    // lift user-only CLI refusals — while keeping daemon-lifecycle commands
+    // refused so a hosted shell cannot stop or upgrade the daemon hosting it.
     let hosted = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some();
     let local = cli
         .global
@@ -671,8 +687,17 @@ where
             TopCommand::Linear(command) => linear::hosted_refusal(command),
             _ => None,
         }
-        && !caller_is_person_in_shell()
-        && !(matches!(cli.command, TopCommand::Linear(_)) && caller_has_full_approvals())
+        && !(if matches!(
+            &cli.command,
+            TopCommand::Account {
+                command: AccountCommand::Reset { .. }
+            }
+        ) {
+            // A reset can't be taken back, so an agent says that it was asked to.
+            caller_is_person_in_shell()
+        } else {
+            caller_acts_for_person()
+        })
     {
         emit_error(cli.global.json, &error);
         return ExitCode::FAILURE;
@@ -712,24 +737,19 @@ where
         TopCommand::CoordinateInstall { .. }
         | TopCommand::SelectInstall { .. }
         | TopCommand::SettleEditorInstall { .. }
-        | TopCommand::RestartWindows { .. } => {
-            Some("Installation and window restart commands require your own terminal")
-        }
+        | TopCommand::RestartWindows { .. } => Some("install cagents or restart its windows"),
         TopCommand::Provider {
             command: ProviderCommand::Storage { clean: true, .. },
-        } => Some("Provider storage cleanup requires your own terminal"),
+        } => Some("clean up provider storage"),
         TopCommand::Artifact {
             command: ArtifactCommand::Remove { .. },
-        } => Some("Removing saved pages requires your own terminal"),
-        TopCommand::Mobile { .. } => {
-            Some("Phones and their notifications are set up in your own terminal")
-        }
+        } => Some("remove saved pages"),
+        TopCommand::Mobile { .. } => Some("set up phones and their notifications"),
         TopCommand::Device {
             command: cagents::control::grammar::devices::DeviceCommand::RetireWindow { .. },
-        } => Some("Device-window retirement requires your own terminal"),
-        // An agent must never link a device or grant itself access to one.
+        } => Some("retire a device window"),
         TopCommand::Device { command } if command.changes_access() => {
-            Some("Device links, grants and updates require your own terminal")
+            Some("link or update devices")
         }
         _ => None,
     };
@@ -749,26 +769,27 @@ where
         .iter()
         .any(|name| std::env::var_os(name).is_some());
     let refusal_message = if hosted && let Some(message) = daemon_lifecycle_refusal {
-        Some(message)
-    } else if let Some(message) = liftable_user_only_message
-        && (legacy_caller
-            || (matches!(&cli.command, TopCommand::RestartWindows { .. })
-                && window_would_end_with_session())
-            || (hosted && !caller_is_person_in_shell()))
-    {
-        Some(std::borrow::Cow::Borrowed(message))
+        Some(format!("{message}. {OUTSIDE_ONLY}"))
+    } else if let Some(what) = liftable_user_only_message {
+        // The windows would end with the session, whoever asks.
+        if matches!(&cli.command, TopCommand::RestartWindows { .. })
+            && window_would_end_with_session()
+        {
+            Some(format!(
+                "Restarting windows requires your own terminal. {OUTSIDE_ONLY}"
+            ))
+        } else if legacy_caller || (hosted && !caller_acts_for_person()) {
+            Some(needs_full_approvals(what))
+        } else {
+            None
+        }
     } else {
         None
     };
     if let Some(message) = refusal_message {
         emit_error(
             cli.global.json,
-            &AppError::new(
-                "permission_denied",
-                format!(
-                    "{message}. A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents."
-                ),
-            ),
+            &AppError::new("permission_denied", message),
         );
         return ExitCode::FAILURE;
     }
@@ -884,7 +905,7 @@ where
             .any(|name| std::env::var_os(name).is_some());
         let hosted = legacy
             || (std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_some()
-                && !caller_is_person_in_shell());
+                && !caller_acts_for_person());
         return match chat::image_assets::execute(
             command,
             cli.global.device.as_deref(),
@@ -3463,10 +3484,32 @@ fn local_daemon_confirms_person() -> bool {
 /// Asks the local daemon, as [`caller_is_person_in_shell`] does, whether the
 /// agent this process belongs to has Full approvals on this computer. Only the
 /// daemon knows: it resolves the session's authority and reads its approvals.
-/// Any failure is a no.
+/// Any failure is a no. Asked once per process, as that is.
 fn caller_has_full_approvals() -> bool {
-    local_daemon_for_hosted_caller()
-        .is_some_and(|client| has_full_approvals(client, Authority::from_environment()))
+    static FULL: OnceLock<bool> = OnceLock::new();
+    *FULL.get_or_init(|| {
+        local_daemon_for_hosted_caller()
+            .is_some_and(|client| has_full_approvals(client, Authority::from_environment()))
+    })
+}
+
+/// Whether this process, which carries a session's authority, may do here
+/// what the person may: they typed the command in a shell they opened, or its
+/// agent has Full approvals. Such an agent runs as the person's user with
+/// nothing asking it, so refusing it protects nothing.
+fn caller_acts_for_person() -> bool {
+    caller_is_person_in_shell() || caller_has_full_approvals()
+}
+
+/// What only a terminal outside cagents can do adds this to its refusal.
+const OUTSIDE_ONLY: &str = "A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents.";
+
+/// The refusal of a command that neither the person nor an agent with Full
+/// approvals is known to have run. `what` is what it does, as a verb.
+fn needs_full_approvals(what: &str) -> String {
+    format!(
+        "Only the person, or an agent with Full approvals on this computer, can {what}. Ask the person to run this command in a system terminal outside cagents, or to give this agent Full approvals, such as YOLO in its chat's permissions menu."
+    )
 }
 
 fn has_full_approvals(mut client: ControlClient, authority: Authority) -> bool {
@@ -3586,7 +3629,7 @@ impl ProjectChannelContext {
         self.connect_with(
             mutation,
             || daemon_socket_path().map_err(|error| AppError::new("socket_path", error)),
-            connect_ready_daemon_client,
+            || connect_ready_daemon_client(&self.authority),
             |socket| ControlClient::connect_through_takeover(socket, None),
         )
     }
@@ -4075,7 +4118,7 @@ fn execute_channel_as(
 ) -> Result<CommandOutput, AppError> {
     execute_channel_with(command, |mutation, existing_only| {
         if existing_only {
-            connect_existing_daemon_client()
+            connect_existing_daemon_client(&effective_authority())
         } else {
             context.connect(mutation)
         }

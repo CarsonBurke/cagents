@@ -9,7 +9,7 @@ use std::{
 
 use serde_json::json;
 
-use super::{AppError, CommandOutput, control_daemon_client};
+use super::{AppError, CommandOutput, authenticated_daemon_client};
 use cagents::{
     control::{ControlClient, grammar::mobile_notify::MobileCommand},
     device::{DeviceId, resolve_local_device_id},
@@ -30,7 +30,7 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
     let introduced = introductions::path();
     match command {
         MobileCommand::Phones => {
-            let mut daemon = control_daemon_client()?;
+            let mut daemon = authenticated_daemon_client()?;
             let recorded = phones::recorded(&mut daemon).map_err(error)?;
             let paired = phones::paired(&mut daemon, phones).map_err(error)?;
             Ok(list(&paired, &recorded))
@@ -38,7 +38,7 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
         MobileCommand::Allow { phone, follow_only } => {
             let cli = pairing::installed_cli().map_err(error)?;
             allow(
-                &mut control_daemon_client()?,
+                &mut authenticated_daemon_client()?,
                 &keys,
                 &phones,
                 &phone,
@@ -48,14 +48,14 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
             )
         }
         MobileCommand::Remove { phone } => {
-            let daemon = control_daemon_client().map_err(|error| error.message);
+            let daemon = authenticated_daemon_client().map_err(|error| error.message);
             remove(daemon, &keys, &phones, &phone, introduced.as_deref())
         }
         MobileCommand::Introduce => {
             let introduced = introduced.ok_or_else(nowhere)?;
             let received = introductions::receive(
                 &introduced,
-                &mut control_daemon_client()?,
+                &mut authenticated_daemon_client()?,
                 own_id(),
                 &keys,
                 &pairing::installed_cli().map_err(error)?,
@@ -78,7 +78,7 @@ pub(super) fn execute(command: MobileCommand) -> Result<CommandOutput, AppError>
             let introduced = introduced.ok_or_else(nowhere)?;
             let (key, withdrawn) = introductions::give_up(
                 &introduced,
-                &mut control_daemon_client()?,
+                &mut authenticated_daemon_client()?,
                 own_id(),
                 &keys,
                 &request()?,

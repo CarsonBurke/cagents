@@ -151,8 +151,9 @@ daemon records the authenticated agent lineage and, when local, its session
 with the reset attempt. A provider can take a few minutes to show a refill it
 has confirmed; the result then says so, with the command that reads the account
 again. The reset you used is no longer listed until the provider reports one
-again. Account linking, default changes, and removal require
-your own system terminal.
+again. An agent with **Full approvals** can also link, restore, archive and
+remove accounts and change the default, as you can from a system terminal; one
+whose approvals are limited can't.
 
 Each attempt has an idempotency key. If the result is uncertain, cagents reads
 the account again and shows the reported state. It never automatically retries

@@ -14,7 +14,8 @@
 //!   channels. It may also change other sessions and the shared workspace,
 //!   and each such change is logged with the agent's lineage, while a
 //!   request that carries an authority must carry its own, so the services
-//!   that record who acted record the agent.
+//!   that record who acted record the agent. What it may do so includes
+//!   linking devices, managing provider accounts and allowing phones.
 //! - Some requests stay the person's whatever the agent's approvals:
 //!   [`Guardrail`] lists them. They are consent guardrails, not security
 //!   boundaries: a request there is the person's own decision, speaks for
@@ -83,12 +84,6 @@ pub(in crate::host) enum Guardrail {
     /// Changing what a conversation may do without asking: its permission
     /// mode, settings and reviewer.
     Modes,
-    /// Signing in, choosing, changing or recovering with provider accounts.
-    Accounts,
-    /// Linking another computer, which gives it authority here.
-    DeviceLinks,
-    /// Allowing a phone to act for the person here, and how much.
-    Phones,
     /// Words a conversation would record as the person's own.
     Voice,
     /// Input to a terminal the agent doesn't control, which could answer
@@ -123,18 +118,6 @@ impl Guardrail {
             Self::Modes => (
                 "Only the person changes what a conversation may do without asking",
                 "Ask the person to change it in cagents.",
-            ),
-            Self::Accounts => (
-                "Only the person signs in to, chooses or changes provider accounts",
-                "Ask the person to do it in cagents.",
-            ),
-            Self::DeviceLinks => (
-                "Only the person links other computers to this one",
-                "Ask the person to link it in cagents.",
-            ),
-            Self::Phones => (
-                "Only the person says which phones may act for them on this computer, and how much",
-                "Ask the person to do it from the phone menu in cagents.",
             ),
             Self::Voice => (
                 "Only the person speaks in their own name in a conversation: it would record this as theirs",
@@ -279,15 +262,14 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatReadExitedQueuePage { .. }
         | R::ChatReadExitedQueue { .. }
         | R::ChatReadRetiredQueueAttestation { .. }
-        | R::ChatCommitExitedQueue { .. } => Access::Person(G::WindowSessions),
-        R::ChatRecoverAccount { .. } => Access::Person(G::Accounts),
-        R::DeviceTrust { .. } => Access::Person(G::DeviceLinks),
+        | R::ChatCommitExitedQueue { .. }
+        | R::ChatRecoverAccount { .. } => Access::Person(G::WindowSessions),
+        R::DeviceTrust { request: crate::device_trust::Request::Links } => Access::SharedUnlogged,
+        R::DeviceTrust { .. } => Access::Shared,
         // Retired: the automations that answer prompts are managed as
         // automations.
         R::RetiredPermissionReviewer => Access::Person(G::Modes),
         R::WatchNotifications { .. }
-        | R::SendTestNotification
-        | R::SendTestMobileNotification
         | R::NotificationPresence { .. }
         | R::NotificationPreferencesChanged { .. }
         | R::AcknowledgeNotification { .. }
@@ -309,6 +291,8 @@ fn access(request: &ClientRequest) -> Access<'_> {
 
         | R::RefreshAgentActivity { .. }
         | R::ReadNotifications
+        | R::SendTestNotification
+        | R::SendTestMobileNotification
         | R::ChatAttach { .. }
         | R::ChatDetach { .. }
         | R::ChatRead { .. }
@@ -434,16 +418,15 @@ fn device_operation(operation: &crate::device_service::Operation) -> Access<'_> 
     use crate::device_service::Operation as O;
     match operation {
         O::AccountReset { .. } => Access::AccountReset,
-        O::AccountsRead
-        | O::AccountLifecycle { .. }
+        O::AccountsRead | O::AccountsRefresh => Access::SharedUnlogged,
+        O::AccountLifecycle { .. }
         | O::AccountsCache { .. }
         | O::AccountsUpdate { .. }
         | O::AccountLogin { .. }
         | O::AccountProbe { .. }
         | O::AccountDefault { .. }
         | O::AccountProbeAfterLogin { .. }
-        | O::AccountsRefresh => Access::Person(Guardrail::Accounts),
-        O::Home
+        | O::Home
         | O::Discover { .. }
         | O::RemoveMergedWorktree { .. }
         | O::ProjectNavigation { .. }
@@ -490,8 +473,10 @@ fn chat_command(command: &crate::chat::Command) -> Access<'static> {
         | C::SendQueuedNow => Access::Person(Guardrail::Voice),
         // Only the daemon shows and runs a schedule; refused for any client.
         C::ShowSchedule(_) | C::RunScheduled { .. } => Access::Person(Guardrail::Voice),
-        C::ResumeAfterLogin { .. } => Access::Person(Guardrail::Accounts),
         C::Interrupt
+        // Goes on with the turn that its provider refused for want of a
+        // sign-in, saying nothing new.
+        | C::ResumeAfterLogin { .. }
         | C::StopSubagent { .. }
         | C::StopScheduled(_)
         // What the agent scheduled for itself, run late at the word of the
