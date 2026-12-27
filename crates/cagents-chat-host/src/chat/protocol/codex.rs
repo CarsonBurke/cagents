@@ -2176,6 +2176,14 @@ fn settings_notice(text: String) -> Event {
     notice
 }
 
+/// Whether a deprecation notice is about a setting Codex no longer honours,
+/// which Codex words as "`[features].transcript_v2` is deprecated and
+/// ignored." Its other notices name a setting that still works under its
+/// old name, or an API cagents is to move off.
+fn ignores_setting(notice: &str) -> bool {
+    notice.contains("is deprecated and ignored")
+}
+
 /// Only the provider's explicit error notification/turn field grants this
 /// provenance. Client-generated disconnect or RPC diagnostics remain notices.
 fn provider_error_notice(text: String) -> Event {

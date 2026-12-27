@@ -5311,6 +5311,35 @@ fn a_deprecated_setting_is_not_said_in_the_conversation() {
     assert_eq!(codex.noted_deprecations.len(), 1);
 }
 
+/// What Codex 0.177 says where the person's `config.toml` still sets a
+/// feature it has removed.
+const IGNORED_SETTING_DEPRECATION: &[u8] = br#"{"jsonrpc":"2.0","method":"deprecationNotice","params":{"summary":"`[features].shell_zsh_fork` is deprecated and ignored.","details":"The patched zsh backend has been removed. Shell commands now use the standard shell executor. Remove `shell_zsh_fork` from [features] in config.toml or profile configuration files."}}"#;
+
+#[test]
+fn a_setting_codex_now_ignores_is_said_once() {
+    let mut codex = adapter();
+    let ids: Vec<_> = (0..2)
+        .map(|_| {
+            let step = codex
+                .receive(serde_json::from_slice(IGNORED_SETTING_DEPRECATION).unwrap())
+                .unwrap();
+            let [Event::Item(Item { id, role: Role::System, content: ItemContent::Text { text, .. }, .. })] =
+                step.events.as_slice()
+            else {
+                panic!("{:?}", step.events)
+            };
+            assert!(
+                text.starts_with("`[features].shell_zsh_fork` is deprecated and ignored.\n\nThe patched zsh backend"),
+                "{text}"
+            );
+            id.clone()
+        })
+        .collect();
+    // Codex says it again at the next thread, which takes the first's place.
+    assert_eq!(ids[0], ids[1]);
+    assert!(codex.noted_deprecations.is_empty());
+}
+
 #[test]
 fn a_settings_warning_codex_repeats_is_shown_once() {
     let frame: &[u8] = br#"{"jsonrpc":"2.0","method":"configWarning","params":{"summary":"Ignored unknown value for model_reasoning_effort","details":"Expected one of: low, medium, high","path":"/home/person/.codex/config.toml","range":null}}"#;
