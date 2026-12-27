@@ -415,13 +415,27 @@ elif arguments[0] in ("test", "t"):
             {"args": ["test", "--no-run", "--features=host"], "helper": str(self.product)},
             {"args": ["test", "--features=host"], "helper": str(self.product)}])
 
-    def test_a_caller_whose_tests_start_no_daemon_builds_none(self):
-        result, events = self.invoke(["test", "--features=host"], gate=True,
+    def test_a_caller_whose_library_tests_start_no_daemon_builds_none(self):
+        result, events = self.invoke(["test", "--features=host", "--lib"], gate=True,
                                      extra={"CAGENTS_TEST_HELPER": "0", "FIXTURE_NO_HELPER": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(compiled(events), [
-            {"args": ["test", "--no-run", "--features=host"], "helper": None},
-            {"args": ["test", "--features=host"], "helper": None}])
+            {"args": ["test", "--no-run", "--features=host", "--lib"], "helper": None},
+            {"args": ["test", "--features=host", "--lib"], "helper": None}])
+
+    def test_tests_beyond_the_library_get_their_programs_whatever_the_caller_says(self):
+        # Integration tests run the `cagents` beside the daemon Cargo gives
+        # them, and one left there by an earlier build would pass for it.
+        for selection in ([], ["--test", "host_contracts"], ["--test=host_contracts"], ["--tests"],
+                          ["--all-targets"], ["--lib", "--test", "host_contracts"], ["--lib", "--bins"]):
+            with self.subTest(selection=selection):
+                self.events.unlink(missing_ok=True)
+                result, events = self.invoke(["test", "-p", "cagents-host", *selection], extra={
+                    "CAGENTS_TEST_HELPER": "0", "FIXTURE_LAYOUT": "cli-split"})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([event["args"][-1] for event in compiled(events) if event["args"][0] == "build"],
+                                 ["--message-format=json-render-diagnostics"] * 2)
+                self.assertEqual(result.stdout.strip(), str(self.product))
 
     def test_failed_or_missing_helper_stops_before_test_execution(self):
         for mode, status, diagnostic in (("failure", 101, "fixture helper build failed"),

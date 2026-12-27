@@ -18,7 +18,7 @@ use crate::sticky_tree::RevealInset;
 
 /// What a row is, which decides where the keyboard goes when it leaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RowKind {
+pub enum RowKind {
     /// What the list is of, such as a file.
     Item,
     /// Holds items, such as a folder.
@@ -30,21 +30,21 @@ pub(crate) enum RowKind {
 /// Names one control of a row, for as long as the list shows it. The control
 /// reports it through [`Operation::custom`] right before itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct RowMark {
+pub struct RowMark {
     /// What the lists are about. The keyboard is not handed to another scope.
-    pub(crate) scope: u64,
-    pub(crate) list: u8,
+    pub scope: u64,
+    pub list: u8,
     /// Lists whose items a key does the same to, so that the keyboard can go
     /// on from one to the next.
-    pub(crate) group: u8,
-    pub(crate) kind: RowKind,
-    pub(crate) key: u64,
+    pub group: u8,
+    pub kind: RowKind,
+    pub key: u64,
     /// The row's own button is 0; its commands follow.
-    pub(crate) control: u8,
+    pub control: u8,
 }
 
 impl RowMark {
-    pub(crate) fn control(self, control: u8) -> Self {
+    pub fn control(self, control: u8) -> Self {
         Self { control, ..self }
     }
 }
@@ -82,7 +82,7 @@ pub(crate) fn passing_control<'a, Message: 'a>(
 }
 
 /// Names `control`, such as a checkbox in a row, for [`retain_row_focus`].
-pub(crate) fn marked_control<'a, Message: 'a>(
+pub fn marked_control<'a, Message: 'a>(
     control: impl Into<Element<'a, Message>>,
     mark: RowMark,
 ) -> Element<'a, Message> {
@@ -99,7 +99,7 @@ pub(crate) fn marked_control<'a, Message: 'a>(
 /// in a [`keyboard_list`](super::keyboard_list) and is the control `mark`
 /// names. An operation visits the controls inside a button before the button,
 /// so marking the button itself would name the first of those.
-pub(crate) fn row_content<'a, Message: 'a>(
+pub fn row_content<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     mark: RowMark,
 ) -> Element<'a, Message> {
@@ -113,7 +113,7 @@ pub(crate) fn row_content<'a, Message: 'a>(
 }
 
 /// What a [`RowMark`] or a [`Passing`] control keeps of a value to know it by.
-pub(crate) fn mark_hash(value: impl std::hash::Hash) -> u64 {
+pub fn mark_hash(value: impl std::hash::Hash) -> u64 {
     use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
     BuildHasherDefault::<DefaultHasher>::default().hash_one(value)
 }
@@ -359,7 +359,7 @@ impl Operation for ScrollTo {
 /// Moves the keyboard to the first of `wanted` that is drawn in the
 /// scrollable named `within`, or without a name anywhere, and scrolls it into
 /// view. With none of them there the keyboard stays where it is.
-pub(crate) fn focus_row<T: Send + 'static>(
+pub fn focus_row<T: Send + 'static>(
     within: Option<Id>,
     wanted: Vec<RowMark>,
 ) -> cosmic::iced::Task<T> {

@@ -3,11 +3,11 @@ use crate::github::ReviewDiffSide;
 
 /// How often a comparison has moved, by what moved it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DiffMoves {
+pub struct DiffMoves {
     /// Measurements of its comments, each of which may have.
-    pub(crate) measures: u64,
+    pub measures: u64,
     /// The person scrolling it up or down.
-    pub(crate) by_hand: u64,
+    pub by_hand: u64,
 }
 
 impl RepositoryRuntime {
@@ -1597,7 +1597,7 @@ impl RepositoryRuntime {
 
     /// Whether the rows on screen are still those of the comparison before
     /// this one, whose line numbers may name other lines here.
-    pub(crate) fn shows_earlier_rows(&self) -> bool {
+    pub fn shows_earlier_rows(&self) -> bool {
         !matches!(
             self.diff_state(&self.diff_basis),
             Some(DiffState::Ready(..))
@@ -1649,7 +1649,7 @@ impl RepositoryRuntime {
     }
 
     /// Tells whether the comparison has moved under its comments since.
-    pub(crate) fn diff_moves(&self) -> DiffMoves {
+    pub fn diff_moves(&self) -> DiffMoves {
         DiffMoves {
             measures: self.annotation_measures,
             by_hand: self.diff_scrolls.get(),
@@ -1657,13 +1657,13 @@ impl RepositoryRuntime {
     }
 
     /// How high the comparison was when it was last drawn.
-    pub(crate) fn diff_height(&self) -> f32 {
+    pub fn diff_height(&self) -> f32 {
         self.live_diff_viewport().height
     }
 
     /// Counts a scroll as the comparison's own widget does.
-    #[cfg(test)]
-    pub(crate) fn scrolled_by_hand(&self) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn scrolled_by_hand(&self) {
         self.diff_scrolls.set(self.diff_scrolls.get() + 1);
     }
 

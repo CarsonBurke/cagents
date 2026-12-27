@@ -321,7 +321,8 @@ counts each connection the window opens to it: the lines between two latencies
 say how many a step needed. To compare two revisions over a slow link, set
 [the fixture device's delay](fixtures.md#a-device), take the same steps
 with `--ui-trace`, and read the lines of both logs; run once without the delay
-too, to see that nothing got slower nearby.
+too, to see that nothing got slower nearby. `scripts/device-traffic` says what
+those connections were for.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
 these and the ordinary debug lines, so no timed step includes waiting for a busy
@@ -1280,8 +1281,10 @@ the files of the worktrees a session runs in and of the primary checkout,
 then those with uncommitted changes or work in the last three hours. A scan
 follows an event and reads only what it moved: the worktree list after a
 topology change, the refs after a ref or configuration change, and the
-status of each worktree the event named or whose branch moved. A worktree
-whose files are not watched is read every 15 s only while an agent works
+status of each worktree the event named or whose branch moved. Where a new
+registration may have missed events, it also reads the worktrees whose index
+changed since their last read, or whose own branch's or shared settings did. A
+worktree whose files are not watched is read every 15 s only while an agent works
 there or its files changed in the last four minutes, and once when a window
 starts watching the board with its status more than 15 minutes old. A
 request for a fresh board re-reads every worktree. A project whose
@@ -1296,9 +1299,11 @@ starts with a conditional REST request for the user's latest changes there; a
 `304` costs none of the account's rate limit. The user's pull requests are read
 again only when that shows a change, while checks run or GitHub works out a
 merge, or once the last read is old: 5 minutes while watched, 30 minutes
-otherwise or with nothing open. That read is one GraphQL request, which counts
-the checks of up to 50 open pull requests by state, and one more per 10 whose
-counts, commit or date moved, which lists theirs. Every check is listed again,
+otherwise or with nothing open. That read is one GraphQL request per 25 open
+pull requests, up to 50, which counts their checks by state, and one more per 10
+whose counts, commit or date moved, which lists theirs. If GitHub fails to
+answer it, or takes too long, every check is listed at once instead, and for the
+next 30 minutes. Every check is listed again,
 10 pull requests to a request and one request per further hundred checks of any
 of them, when someone asks for a refresh, when the last read is over 10 minutes
 old, and every 15 minutes: two checks run again can trade places without

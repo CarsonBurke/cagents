@@ -1344,7 +1344,7 @@ impl<'a> View<'a> {
                     popover_item(
                         Icon::Browser.handle(),
                         "Open repository on GitHub",
-                        "In the browser",
+                        "",
                         command(ProjectCommand::RepositoryUrl),
                     )
                     .into(),
@@ -1356,8 +1356,8 @@ impl<'a> View<'a> {
                     Icon::Delete.handle(),
                     "Remove project…",
                     match self.device {
-                        Some(device) => format!("Asks first; its files stay on {device}"),
-                        None => "Asks first; its files stay on disk".to_owned(),
+                        Some(device) => format!("Its files stay on {device}"),
+                        None => "Its files stay on disk".to_owned(),
                     },
                     command(ProjectCommand::Remove),
                 )
@@ -1390,13 +1390,13 @@ impl<'a> View<'a> {
             Some(device) => popover_item(
                 Icon::OpenFolder.handle(),
                 format!("Browse files on {device}"),
-                "In cagents",
+                "",
                 action,
             ),
             None => popover_item(
                 Icon::OpenFolder.handle(),
                 "Show in file manager",
-                "Outside cagents",
+                "",
                 action,
             ),
         }
@@ -1413,7 +1413,7 @@ impl<'a> View<'a> {
             popover_item(
                 crate::external_editor::icon(editor),
                 editor.open_label(),
-                "Outside cagents",
+                "",
                 command(ProjectCommand::OpenEditor(editor.id.clone())),
             )
             .into()
@@ -2124,9 +2124,9 @@ impl<'a> View<'a> {
             None => title.to_owned(),
         };
         let pressable = blocked.is_none();
-        let detail = blocked.map(str::to_owned).unwrap_or_else(|| {
-            known.map_or_else(|| "On GitHub".to_owned(), |pr| format!("#{}", pr.number))
-        });
+        let detail = blocked
+            .map(str::to_owned)
+            .unwrap_or_else(|| known.map_or_else(String::new, |pr| format!("#{}", pr.number)));
         let press = Action::Sidebar(SidebarAction::ProjectCommand {
             project_id: project.id,
             worktree_id: Some(worktree.id),
@@ -2171,7 +2171,7 @@ impl<'a> View<'a> {
                 popover_item(
                     Icon::Open.handle(),
                     "Open",
-                    "Show its panes",
+                    "",
                     Action::Sidebar(SidebarAction::ActivateRow(Activation::open(
                         Current::Worktree(project, worktree),
                     ))),
@@ -2180,14 +2180,14 @@ impl<'a> View<'a> {
                 popover_item(
                     Icon::Chat.handle(),
                     "New chat here",
-                    "A chat working in this worktree",
+                    "",
                     command(ProjectCommand::NewChannel),
                 )
                 .into(),
                 popover_item(
                     Icon::Terminal.handle(),
                     "New terminal here",
-                    "A shell in this worktree",
+                    "",
                     command(ProjectCommand::NewTerminal),
                 )
                 .into(),
@@ -2249,7 +2249,7 @@ impl<'a> View<'a> {
                         refusal.unwrap_or(if merged {
                             "Its pull request is merged"
                         } else {
-                            "Asks first, and checks for unsaved work"
+                            ""
                         }),
                         command(ProjectCommand::Delete),
                     )

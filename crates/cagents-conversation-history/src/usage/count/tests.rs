@@ -15,11 +15,13 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let folder = tempfile::tempdir().unwrap();
+        // It is reached through a link on macOS.
+        let path = folder.path().canonicalize().unwrap();
         let roots = ["a", "b"]
             .map(|name| Root {
                 provider: Provider::Claude,
                 account: format!("claude:{name}").into(),
-                path: folder.path().join(name),
+                path: path.join(name),
             })
             .to_vec();
         for root in &roots {
@@ -294,7 +296,8 @@ fn a_turn_that_moved_to_another_account_counts_for_both() {
 fn a_copy_written_at_the_same_time_counts_for_the_account_it_was_made_from() {
     let fixture = Fixture::new();
     let name = format!("{CHAT}/subagents/agent-a.jsonl");
-    for account in [0, 1] {
+    // The account with the copy is looked through first.
+    for account in [1, 0] {
         fixture.respond(account, &name, "one", 1);
         fixture.modified(account, &name, 1_000);
         // File systems tell apart when files were made by some milliseconds.
@@ -302,7 +305,51 @@ fn a_copy_written_at_the_same_time_counts_for_the_account_it_was_made_from() {
     }
     let mut counter = fixture.counter();
     fixture.sweep(&mut counter, &[], LATER);
-    assert_eq!(by_account(&mut counter), [("claude:a".to_owned(), 1)]);
+    assert_eq!(by_account(&mut counter), [("claude:b".to_owned(), 1)]);
+}
+
+#[test]
+fn copies_restored_in_another_order_count_for_the_account_that_was_first() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    fixture.respond(1, &name, "one", 1);
+    fixture.respond(1, &name, "two", 2);
+    fixture.modified(1, &name, 2_000);
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    fixture.respond(0, &name, "one", 1);
+    fixture.modified(0, &name, 1_000);
+    let mut counter = fixture.counter();
+    fixture.sweep(&mut counter, &[], LATER);
+    let each = [("claude:a".to_owned(), 1), ("claude:b".to_owned(), 1)];
+    assert_eq!(by_account(&mut counter), each);
+}
+
+#[test]
+fn the_copy_that_was_there_first_is_read_first() {
+    // When the original and its copy were made and last written.
+    for (case, original, copy) in [
+        ("went on in the copy", (10, 20), (30, 40)),
+        ("went on in the original as well", (10, 50), (30, 40)),
+        ("a helper's", (10, 20), (30, 20)),
+        ("a helper's, written at once", (20, 20), (30, 20)),
+        ("a helper's, whose original went on", (10, 50), (30, 20)),
+        ("restored, the copy first", (70, 20), (60, 40)),
+        ("restored, then went on in the copy", (70, 20), (60, 80)),
+    ] {
+        let transcript = |account: &str, (created_ms, modified_ms)| Transcript {
+            provider: Provider::Claude,
+            account: account.into(),
+            path: Path::new(account).join("chat.jsonl"),
+            created_ms,
+            modified_ms,
+            len: 1,
+        };
+        let (original, copy) = (transcript("original", original), transcript("copy", copy));
+        for found in [[&original, &copy], [&copy, &original]] {
+            let ordered = find::order(found.map(Clone::clone).to_vec());
+            assert_eq!(ordered, [original.clone(), copy.clone()], "{case}");
+        }
+    }
 }
 
 #[test]
@@ -390,6 +437,64 @@ fn a_running_chat_is_counted_when_its_turn_ends() {
     // Once it no longer runs, what it used is counted as it is.
     fixture.sweep(&mut counter, &[], LATER);
     assert_eq!(responses(&mut counter), 3);
+}
+
+#[test]
+fn a_turn_is_read_when_it_ends_also_through_a_link() {
+    for folder in [None, Some("projects")] {
+        let fixture = Fixture::new();
+        let mut linked = fixture.roots[0].path.clone();
+        linked.extend(folder);
+        let kept = fixture.folder.path().join("kept");
+        std::fs::rename(&linked, &kept).unwrap();
+        std::os::unix::fs::symlink(&kept, &linked).unwrap();
+
+        fixture.respond(0, &format!("{CHAT}.jsonl"), "one", 1);
+        let mut counter = fixture.counter();
+        fixture.sweep(&mut counter, &[(CHAT, START)], LATER);
+        assert_eq!(responses(&mut counter), 0);
+        fixture.settle(&mut counter, 0);
+        read(&mut counter, LATER);
+        assert_eq!(responses(&mut counter), 1, "{folder:?}");
+    }
+}
+
+#[test]
+fn helpers_behind_a_link_count_only_where_they_are_kept() {
+    let fixture = Fixture::new();
+    fixture.respond(0, &format!("{CHAT}.jsonl"), "one", 1);
+    fixture.respond(1, &format!("{CHAT}/subagents/agent-a.jsonl"), "two", 2);
+    let [linked, kept] = [0, 1].map(|account| fixture.transcript(account, CHAT));
+    std::os::unix::fs::symlink(kept, linked).unwrap();
+    let mut counter = fixture.counter();
+    fixture.look(&mut counter, &[(CHAT, START)], LATER);
+    fixture.settle(&mut counter, 0);
+    read(&mut counter, LATER);
+    let each = [("claude:a".to_owned(), 1), ("claude:b".to_owned(), 1)];
+    assert_eq!(by_account(&mut counter), each);
+}
+
+#[test]
+fn a_folder_that_accounts_share_counts_for_the_first() {
+    let fixture = Fixture::new();
+    let [linked, kept] = [0, 1].map(|account| fixture.roots[account].path.join("projects"));
+    std::fs::remove_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(kept, linked).unwrap();
+    fixture.respond(1, &format!("{CHAT}.jsonl"), "one", 1);
+    for ended in [false, true] {
+        let path = fixture.folder.path().join(format!("{ended}.sqlite3"));
+        let mut counter = Counter::open(&path).unwrap();
+        if ended {
+            fixture.sweep(&mut counter, &[(CHAT, START)], LATER);
+            assert_eq!(responses(&mut counter), 0);
+            fixture.settle(&mut counter, 1);
+            read(&mut counter, LATER);
+        } else {
+            fixture.sweep(&mut counter, &[], LATER);
+        }
+        let first = [("claude:a".to_owned(), 1)];
+        assert_eq!(by_account(&mut counter), first, "{ended}");
+    }
 }
 
 #[test]

@@ -95,6 +95,19 @@ class Exceptions(unittest.TestCase):
             with self.subTest(file=file, source=source):
                 self.assertIn(host, guard.permitted(file, source, []))
 
+    def test_claude_address_exception_allows_only_the_settings_constant(self):
+        host = "".join(("anthropic", ".com"))
+        settings = Path("src/account/claude_settings.rs")
+        constant = f'pub const CLAUDE_ADDRESS: &str = "https://api.{host}";'
+        self.assertNotIn(host, guard.permitted(settings, constant, []))
+        for file, source in [
+            (Path("src/account.rs"), constant),
+            (settings, f'"https://api.{host}"'),
+            (settings, f'pub const CLAUDE_ADDRESS: &str = "https://api.{host}/v1";'),
+        ]:
+            with self.subTest(file=file, source=source):
+                self.assertIn(host, guard.permitted(file, source, []))
+
     def test_muse_sign_in_exception_allows_only_its_named_mentions(self):
         probe = Path("src/account/probe/inputs.rs")
         fixture = Path("tests/fixtures/fixture-acp.sh")

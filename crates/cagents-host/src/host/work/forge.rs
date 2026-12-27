@@ -544,9 +544,9 @@ struct Listing {
     read_at: jiff::Timestamp,
     /// When every check was last listed rather than compared, by this process.
     checks_listed_at: Option<Instant>,
-    /// When comparing last failed. GitHub may take too long to count this
-    /// repository's checks together, so they are listed a page at a time for
-    /// a while.
+    /// When GitHub last failed to answer a comparison. It may take too long
+    /// to count this repository's checks together, so they are listed a few
+    /// pull requests at a time for a while.
     compare_failed_at: Option<Instant>,
     pull_requests: Vec<PullRequest>,
     /// Page failures inform refresh cadence only and are never persisted.
@@ -791,6 +791,8 @@ pub(super) struct Failure {
     /// Whether GitHub answered for another repository than the one asked
     /// about, as it does once that has been renamed.
     pub renamed: bool,
+    /// Whether GitHub failed, or took too long, to answer what was asked.
+    pub unanswered: bool,
 }
 
 impl Failure {
@@ -805,6 +807,7 @@ impl From<GitHubError> for Failure {
         Self {
             retry_at: error.rate_limit().map(|limit| limit.retry_at),
             renamed: error.answers_another_repository(),
+            unanswered: error.is_unanswered(),
             message: error.reported_detail(),
         }
     }
@@ -816,6 +819,7 @@ impl From<String> for Failure {
             message,
             retry_at: None,
             renamed: false,
+            unanswered: false,
         }
     }
 }
@@ -1470,9 +1474,22 @@ fn listing<E: crate::repository::ProcessExecutor>(
         Answer::Changed { probe, recent } => (probe, Some(recent)),
     };
     // Someone who asks for a refresh gets every check as it is.
-    let known = (freshness != Freshness::Fresh && previous.comparable()).then_some(&previous);
-    let compared = known.is_some();
-    match read_listing(gh, repository, probe, known, cancellation) {
+    let compares = freshness != Freshness::Fresh && previous.comparable();
+    let mut result = read_listing(
+        gh,
+        repository,
+        probe.clone(),
+        compares.then_some(&previous),
+        cancellation,
+    );
+    if compares
+        && !cancellation.is_cancelled()
+        && result.as_ref().is_err_and(|error| error.unanswered)
+    {
+        previous.compare_failed_at = Some(Instant::now());
+        result = read_listing(gh, repository, probe, None, cancellation);
+    }
+    match result {
         // Read as another account than it would be kept for.
         Ok(read) if !credential_fingerprint().is_ok_and(|current| current == key.credential) => {
             Ok((read.pull_requests, None, None))
@@ -1503,9 +1520,6 @@ fn listing<E: crate::repository::ProcessExecutor>(
                 // relist returns, even if it ran longer than a poll interval.
                 previous.probed_at = Some(Instant::now());
                 previous.failed = Some(error.clone());
-                if compared && error.retry_at.is_none() {
-                    previous.compare_failed_at = Some(Instant::now());
-                }
                 memory
                     .listings
                     .put(&key, CachedListing::Ready(Box::new(previous)));
@@ -2854,6 +2868,8 @@ mod tests {
         /// How the probe fails, if it does: a status line.
         probe_fails: std::sync::Mutex<Option<&'static str>>,
         listing_fails: std::sync::atomic::AtomicBool,
+        /// What gh prints and what it says when a comparison is to fail.
+        comparison_fails: Mutex<Option<(&'static str, &'static str)>>,
         cancel_after_listing: std::sync::atomic::AtomicBool,
         check_page_fails: std::sync::atomic::AtomicBool,
         listing_failed_at: std::sync::Mutex<Option<Instant>>,
@@ -2877,6 +2893,7 @@ mod tests {
                 mergeable: std::sync::Mutex::new("MERGEABLE"),
                 probe_fails: Default::default(),
                 listing_fails: false.into(),
+                comparison_fails: Mutex::default(),
                 cancel_after_listing: false.into(),
                 check_page_fails: false.into(),
                 listing_failed_at: Default::default(),
@@ -2940,6 +2957,11 @@ mod tests {
                 } else {
                     "listing"
                 });
+                if compares && let Some((printed, said)) = *self.comparison_fails.lock().unwrap() {
+                    let mut failed = output(false, printed.into())?;
+                    failed.stderr = said.into();
+                    return Ok(failed);
+                }
                 if self.listing_fails.load(Ordering::SeqCst) {
                     *self.listing_failed_at.lock().unwrap() = Some(Instant::now());
                     return output(false, "HTTP/2.0 502 Bad Gateway\r\n\r\n".into()).map(
@@ -3379,12 +3401,12 @@ mod tests {
 
         // A repository GitHub refuses to probe is read every poll, and
         // asked again only after a while, even when that read failed. What
-        // failed to compare is listed.
+        // GitHub fails to compare is listed at once, and for a while.
         *forge.probe_fails.lock().unwrap() = Some("410 Gone");
         forge.listing_fails.store(true, Ordering::SeqCst);
         assert_eq!(
             poll(&mut memory, Freshness::Watched),
-            (false, vec!["probe", "comparison"])
+            (false, vec!["probe", "comparison", "listing"])
         );
         forge.listing_fails.store(false, Ordering::SeqCst);
         assert_eq!(
@@ -3443,6 +3465,69 @@ mod tests {
         assert_eq!(
             poll(&|listing| listing.checks_listed_at = None),
             ["probe", "listing"]
+        );
+    }
+
+    #[test]
+    fn a_comparison_github_fails_to_answer_is_a_listing_at_once() {
+        use std::sync::atomic::Ordering;
+        // What the poll that failed to compare did, and the next one.
+        let polls = |fails| {
+            let forge = Forge::new();
+            forge.pending.store(true, Ordering::SeqCst);
+            let gh = GitHubService::new("gh", forge.clone());
+            let repository = key("me");
+            let cache_key = ListingKey {
+                repository: repository.clone(),
+                credential: crate::github_status::credential_fingerprint().unwrap(),
+            };
+            let mut memory = Memory::default();
+            let mut poll = || {
+                memory
+                    .listings
+                    .listing_mut(&cache_key, |listing| listing.probed_at = None);
+                let read = listing(
+                    &gh,
+                    &repository,
+                    &mut memory,
+                    Freshness::Watched,
+                    &CancellationToken::new(),
+                );
+                (read.is_ok(), forge.take())
+            };
+            assert_eq!(poll(), (true, vec!["listing"]));
+            *forge.comparison_fails.lock().unwrap() = Some(fails);
+            let failed = poll();
+            *forge.comparison_fails.lock().unwrap() = None;
+            [failed, poll()]
+        };
+        for fails in [
+            ("HTTP/2.0 504 Gateway Timeout\r\n\r\n", "gh: HTTP 504"),
+            (
+                "HTTP/2.0 200 OK\r\n\r\n{}",
+                "gh: Something went wrong while executing your query.",
+            ),
+            (
+                "HTTP/2.0 200 OK\r\n\r\n{\"data\":{\"open\":null},\"errors\":[{\"message\":\"Resource limits for this query exceeded.\"}]}",
+                "gh: Resource limits for this query exceeded.",
+            ),
+        ] {
+            assert_eq!(
+                polls(fails),
+                [
+                    (true, vec!["probe", "comparison", "listing"]),
+                    (true, vec!["probe", "listing"]),
+                ],
+                "{fails:?}"
+            );
+        }
+        // Listing everything would fare no better, now or later.
+        assert_eq!(
+            polls(("", "error connecting to api.github.com")),
+            [
+                (false, vec!["probe", "comparison"]),
+                (true, vec!["probe", "comparison"]),
+            ]
         );
     }
 
@@ -3630,7 +3715,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         due(&listings);
         assert!(poll(&mut first).is_err());
-        assert_eq!(forge.take(), ["probe", "comparison"]);
+        assert_eq!(forge.take(), ["probe", "comparison", "listing"]);
         let failed_at = forge.listing_failed_at.lock().unwrap().unwrap();
         let Some(CachedListing::Ready(cached)) = listings.get(&cache_key) else {
             panic!("the failure should retain the previous listing");

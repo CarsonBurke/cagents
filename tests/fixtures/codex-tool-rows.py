@@ -82,7 +82,9 @@ An optional "running" object keeps the turn working instead: its items are
 reported completed at once, then its "plan" steps ({"step", "status"}), if
 any, and its own "items" as started, and the turn holds for its "seconds"
 (at most 3600) before they complete and it answers, so a capture shows an
-agent mid-task, such as a test run still going.
+agent mid-task, such as a test run still going. Its optional "thinking" text
+streams word by word across those seconds, as a reasoning summary does: an item
+started empty, a delta for each word, then the whole item.
 CODEX_HOME/fixture-permissions.json may hold the "approvalPolicy" and
 "sandbox" a started or resumed thread reports, such as on-request with
 {"type": "dangerFullAccess"}, instead of on-request in a read-only sandbox.
@@ -323,9 +325,10 @@ def scripted_turn(codex_home):
             and isinstance(running.get("seconds"), (int, float)) and 0 <= running["seconds"] <= 3600
             and all(isinstance(step, dict) and isinstance(step.get("step"), str)
                     and step.get("status") in ("pending", "in_progress", "completed")
-                    for step in running.get("plan", []))):
+                    for step in running.get("plan", []))
+            and isinstance(running.get("thinking", ""), str)):
         raise ValueError('fixture-turn.json\'s "running" needs "items" with ids and types, "seconds" '
-                         'from 0 to 3600, and "plan" steps with a "step" and a status')
+                         'from 0 to 3600, "plan" steps with a "step" and a status, and "thinking" as text')
     return turn
 
 
@@ -949,18 +952,30 @@ class Scenario:
         settled = [{**item, "status": "completed"} for item in running["items"]]
         answer = {"id": "answer", "type": "agentMessage", "text": script["answer"], "phase": None}
         plan = running.get("plan", [])
+        words = running.get("thinking", "").split()
+        held = [{"_sleep": running["seconds"]}]
+        thought = []
+        if words:
+            thinking = {"id": f"{turn}-thought", "type": "reasoning", "summary": [], "content": []}
+            thought = [{**thinking, "summary": [" ".join(words)]}]
+            held = [notify("item/started", turnId=turn, item=thinking)]
+            for index, word in enumerate(words):
+                held += [notify("item/reasoning/summaryTextDelta", turnId=turn, itemId=thinking["id"],
+                                summaryIndex=0, delta=f" {word}" if index else word),
+                         {"_sleep": running["seconds"] / len(words)}]
+            held.append(notify("item/completed", turnId=turn, item=thought[0]))
         def planned(steps):
             return notify("turn/plan/updated", turnId=turn, plan={"explanation": None, "plan": steps})
         return [notify("turn/started", turn={"id": turn, "status": "inProgress", "items": []}),
                 *(notify("item/completed", turnId=turn, item=item) for item in done),
                 *([planned(plan)] if plan else []),
                 *(notify("item/started", turnId=turn, item=item) for item in live),
-                {"_sleep": running["seconds"]},
+                *held,
                 *(notify("item/completed", turnId=turn, item=item) for item in settled),
                 *([planned([{**step, "status": "completed"} for step in plan])] if plan else []),
                 notify("item/completed", turnId=turn, item=answer),
                 notify("turn/completed", turn={"id": turn, "status": "completed",
-                                               "items": [*done, *settled, answer]})]
+                                               "items": [*done, *settled, *thought, answer]})]
 
     def v2_notifications(self, turn, *, pause=PAUSE, user=None):
         """A turn of the second multi-agent version, in the order Codex 0.172

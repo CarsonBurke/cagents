@@ -2416,11 +2416,7 @@ pub(super) fn file_row_page<'a>(
 
 /// Whether a row of folders from `outermost` to `innermost` is folded: any of
 /// them may be the one that was, while each had a row of its own.
-pub(crate) fn is_folded(
-    folded: &BTreeSet<RepoPath>,
-    outermost: &RepoPath,
-    innermost: &RepoPath,
-) -> bool {
+pub fn is_folded(folded: &BTreeSet<RepoPath>, outermost: &RepoPath, innermost: &RepoPath) -> bool {
     // A path sorts after those it begins with, so the run lies between its ends.
     folded
         .range::<RepoPath, _>(outermost..=innermost)
@@ -2429,11 +2425,7 @@ pub(crate) fn is_folded(
 
 /// Unfolds the row, or folds its innermost folder: should the others get more
 /// changes, those show.
-pub(crate) fn toggle_folded(
-    folded: &mut BTreeSet<RepoPath>,
-    outermost: &RepoPath,
-    innermost: &RepoPath,
-) {
+pub fn toggle_folded(folded: &mut BTreeSet<RepoPath>, outermost: &RepoPath, innermost: &RepoPath) {
     let before = folded.len();
     folded.retain(|folder| !in_run(folder, outermost, innermost));
     if folded.len() == before {

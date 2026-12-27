@@ -1020,7 +1020,7 @@ impl Cagents {
         cosmic::task::future(async move {
             let resolution = tokio::task::spawn_blocking(move || {
                 cagents_conversation_history::remote::remembered_draft_permission(
-                    launch, preference,
+                    launch, preference, true,
                 )
             })
             .await

@@ -1,137 +1,14 @@
 //! Retained, selectable read-only tool content. Copy always uses the snapshot.
 use super::*;
-use std::borrow::Cow;
+pub(super) use cagents_ui_transcript::chat_ui::tool_text_source::{
+    Language, PreparedSources, PreparedText, tool_input, tool_output,
+};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Language {
-    Plain,
-    Shell,
-    Json,
-    Diff,
-}
-
-impl Language {
-    pub(super) fn structured(text: &str) -> Self {
-        if text.len() <= CachedItem::HIGHLIGHT_LIMIT
-            && matches!(text.trim_start().as_bytes().first(), Some(b'{' | b'['))
-            && serde_json::from_str::<serde_json::Value>(text).is_ok()
-        {
-            Self::Json
-        } else {
-            Self::Plain
-        }
-    }
-
-    /// The highlighter's name for the language, where it is highlighted.
-    fn token(self) -> Option<&'static str> {
-        match self {
-            Self::Plain => None,
-            Self::Shell => Some("sh"),
-            Self::Json => Some("json"),
-            Self::Diff => Some("diff"),
-        }
-    }
-}
-
-/// A tool call's input as its detail shows, finds and copies it: readable
-/// lines in place of the JSON a provider sent ([`chat::readable`]), or the
-/// input as it came when it is not one whole JSON value.
-pub(super) fn tool_input(input: &str) -> (Cow<'_, str>, Language) {
-    readable(input)
-}
-
-/// What a tool returned, read the way its input is: an MCP server's or a
-/// coordination tool's JSON result reads as its values. Output that is not
-/// one whole JSON value, such as an excerpt of a long one, is shown as it
-/// came.
-pub(super) fn tool_output(output: &str) -> (Cow<'_, str>, Language) {
-    match chat::readable::result(output) {
-        Some(readable) => (Cow::Owned(readable), Language::Plain),
-        None => (Cow::Borrowed(output), Language::structured(output)),
-    }
-}
-
-fn readable(input: &str) -> (Cow<'_, str>, Language) {
-    match chat::readable::readable(input) {
-        Some(readable) => (
-            Cow::Owned(readable.text),
-            if readable.command {
-                Language::Shell
-            } else {
-                Language::Plain
-            },
-        ),
-        None => (Cow::Borrowed(input), Language::structured(input)),
-    }
-}
-
-/// Immutable reader allocations can be built by a worker and shared through
-/// disclosure changes. Native interaction state remains on the event thread.
-#[derive(Clone)]
-pub(super) struct PreparedText {
-    key: u64,
-    language: Language,
-    pub(super) text: Arc<str>,
-    source: reader_source::Source,
-}
-impl PreparedText {
-    fn new(text: &str, language: Language) -> Self {
-        let language = if text.len() > CachedItem::HIGHLIGHT_LIMIT {
-            Language::Plain
-        } else {
-            language
-        };
-        Self {
-            key: tail_digest(language as u64, text),
-            language,
-            text: Arc::from(text),
-            source: reader_source::Source::new(text),
-        }
-    }
-}
-#[derive(Clone, Default)]
-pub(super) struct PreparedSources {
-    pub(super) input: Option<PreparedText>,
-    pub(super) output: Option<PreparedText>,
-    pub(super) patches: Vec<PreparedText>,
-}
-impl PreparedSources {
-    pub(super) fn new(content: &ItemContent) -> Self {
-        match content {
-            ItemContent::Command {
-                command, output, ..
-            } => Self {
-                input: Some(PreparedText::new(command, Language::Shell)),
-                output: Some(PreparedText::new(output, Language::structured(output))),
-                ..Self::default()
-            },
-            ItemContent::Tool { input, output, .. } => Self {
-                input: Some({
-                    let (input, language) = tool_input(input);
-                    PreparedText::new(&input, language)
-                }),
-                output: Some({
-                    let (output, language) = tool_output(output);
-                    PreparedText::new(&output, language)
-                }),
-                ..Self::default()
-            },
-            ItemContent::Changes { changes, .. } => Self {
-                patches: changes
-                    .iter()
-                    .map(|change| PreparedText::new(&change.diff, Language::Diff))
-                    .collect(),
-                ..Self::default()
-            },
-            _ => Self::default(),
-        }
-    }
-    pub(super) fn retained(cached: &CachedItem) -> Self {
-        Self {
-            input: cached.tool_input.as_ref().map(ToolText::prepared),
-            output: cached.tool_output.as_ref().map(ToolText::prepared),
-            patches: cached.patches.iter().map(ToolText::prepared).collect(),
-        }
+pub(super) fn retained_sources(cached: &CachedItem) -> PreparedSources {
+    PreparedSources {
+        input: cached.tool_input.as_ref().map(ToolText::prepared),
+        output: cached.tool_output.as_ref().map(ToolText::prepared),
+        patches: cached.patches.iter().map(ToolText::prepared).collect(),
     }
 }
 

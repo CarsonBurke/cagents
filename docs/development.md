@@ -321,11 +321,11 @@ another's graph, such as Ghostty in a UI lane or libcosmic or CEF in the
 daemon's, or the application in ceditor or in the transcript crate's lane
 (a dev-dependency back on `cagents-ui` would compile the application for the
 transcript's tests). It first fetches,
-without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
-builds run on the build host and this one may never have downloaded a new
-crate; then it resolves offline in seconds, though Cargo first waits for its
-package cache while another build on the host holds it. `mise run check` runs
-it before its lanes, so a leak fails before anything compiles, and the
+without rewriting `Cargo.lock`, every package it names, for any target, that
+this host has not downloaded, since builds run on the build host and Cargo's
+test graph wants packages this one never builds; then it resolves offline in
+seconds, though Cargo first waits for its package cache while another build on
+the host holds it. `mise run check` runs it before its lanes, so a leak fails before anything compiles, and the
 [main build sentinel](#watching-main-after-merges) after its lanes on every
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
@@ -2593,8 +2593,9 @@ by default. This applies even to a run narrowed to one test, except that
 none of the selected tests as starting either program. Add a test's module there
 when it starts one: until then it fails when selected by itself, for want of the
 helper. `CAGENTS_TEST_HELPER=1` builds the helpers anyway, and `0` skips
-them for any command. A failed helper build stops the command before the tests
-run.
+them for a command that selects only library tests, with `--lib`; any other
+builds them whatever it is set to. A failed helper build stops the command
+before the tests run.
 
 The build host gives each offload slot a short, private `TMPDIR` such as
 `/run/user/1000/cof/cagents-0`, which the slot's next command clears.
