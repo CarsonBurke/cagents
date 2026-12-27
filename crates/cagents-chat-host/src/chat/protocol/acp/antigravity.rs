@@ -13,6 +13,7 @@ use crate::agent::antigravity::{
 use crate::agent_execution::permission::Restriction;
 use crate::chat::{self, Launch, failure::permission, protocol::RecordedMode};
 use crate::instance::{OwnedLock, owned_file_lock};
+use serde_json::Value;
 use std::{
     fs::OpenOptions,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
@@ -344,9 +345,10 @@ pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<
 }
 
 /// The settings of a conversation started with the bypass switch: the
-/// `previous` ones, or the account's as they are now, unchanged. Its process
-/// reads a copy, so that it can be started again under the same sandbox and
-/// permission rules. None where the account's can't be read: the process then
+/// account's as they are now, unchanged, or the `previous` ones with what the
+/// account's restrict since. Its process reads a copy, so that it can be
+/// started again under the sandbox and permission rules it had. None where the
+/// account's can't be read and there are no previous ones: the process then
 /// makes of them what it can, as it did before it had a copy.
 pub(super) fn bypass_settings(
     launch: &Launch,
@@ -354,13 +356,13 @@ pub(super) fn bypass_settings(
     previous: Option<Arc<SettingsDocument>>,
 ) -> Option<PermissionSettings> {
     let root = settings_root(launch)?;
-    let document = match previous {
-        Some(previous) => previous,
-        None => Arc::new(
-            read_settings(&root.join(SETTINGS_FILE))
-                .ok()?
-                .unwrap_or_default(),
-        ),
+    let account = read_settings(&root.join(SETTINGS_FILE)).map(Option::unwrap_or_default);
+    let document = match (previous, account) {
+        (Some(previous), Ok(account)) => {
+            Arc::new(tightened(Arc::unwrap_or_clone(previous), &account))
+        }
+        (Some(previous), Err(_)) => previous,
+        (None, account) => Arc::new(account.ok()?),
     };
     Some(PermissionSettings {
         delegation_restrictions: crate::agent::antigravity::restrictions(
@@ -370,6 +372,57 @@ pub(super) fn bypass_settings(
         root,
         directory: None,
     })
+}
+
+/// `kept` with whatever `account` restricts beyond it: its sandbox, its `ask`
+/// and `deny` rules, and what it doesn't allow. Antigravity 1.6.4 reads its
+/// settings once, as it starts, so a rule added since would have counted from
+/// the next process on. Nothing the account allows since is taken.
+fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> SettingsDocument {
+    const SANDBOX: &str = "enableTerminalSandbox";
+    const OUTSIDE: &str = "allowNonWorkspaceAccess";
+    fn rules<'a>(settings: &'a SettingsDocument, kind: &str) -> &'a [Value] {
+        settings
+            .get("permissions")
+            .and_then(|rules| rules.get(kind))
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+    let is_on = |settings: &SettingsDocument, key: &str| {
+        settings.get(key).and_then(Value::as_bool) == Some(true)
+    };
+    if is_on(account, SANDBOX) {
+        kept.insert(SANDBOX.into(), true.into());
+    }
+    if is_on(&kept, OUTSIDE) && !is_on(account, OUTSIDE) {
+        kept.insert(OUTSIDE.into(), false.into());
+    }
+    let mut changed = Vec::new();
+    for kind in ["ask", "deny"] {
+        let had = rules(&kept, kind);
+        let added: Vec<_> = rules(account, kind)
+            .iter()
+            .filter(|rule| !had.contains(rule))
+            .collect();
+        if !added.is_empty() {
+            changed.push((kind, had.iter().chain(added).cloned().collect::<Vec<_>>()));
+        }
+    }
+    let (allowed, allows) = (rules(&kept, "allow"), rules(account, "allow"));
+    if allowed.iter().any(|rule| !allows.contains(rule)) {
+        let still = allowed.iter().filter(|rule| allows.contains(rule));
+        changed.push(("allow", still.cloned().collect()));
+    }
+    if !changed.is_empty() {
+        let permissions = kept.entry("permissions").or_insert(Value::Null);
+        if !permissions.is_object() {
+            *permissions = Value::Object(SettingsDocument::new());
+        }
+        for (kind, rules) in changed {
+            permissions[kind] = rules.into();
+        }
+    }
+    kept
 }
 
 /// The directory `launch`'s process has its account's settings in.
@@ -477,6 +530,53 @@ fn settings_directory_argument(account_root: &Path, directory: &Path) -> PathBuf
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_conversation_started_again_takes_only_what_its_account_restricts_since() {
+        let tightened = |kept: Value, account: Value| {
+            let (Value::Object(kept), Value::Object(account)) = (kept, account) else {
+                unreachable!();
+            };
+            Value::Object(super::tightened(kept, &account))
+        };
+        let had = json!({
+            "model": "one",
+            "enableTerminalSandbox": true,
+            "allowNonWorkspaceAccess": true,
+            "permissions": {"allow": ["read_file(/a)", "read_file(/b)"], "deny": ["command(a)"]},
+        });
+        assert_eq!(tightened(had.clone(), had.clone()), had);
+        // What the account lost or allows since changes nothing but what it
+        // allowed before.
+        let looser = json!({
+            "model": "two",
+            "enableTerminalSandbox": false,
+            "allowNonWorkspaceAccess": true,
+            "permissions": {"allow": ["read_file(/a)", "read_file(/b)", "command(*)"]},
+        });
+        assert_eq!(tightened(had.clone(), looser), had);
+        assert_eq!(
+            tightened(
+                had,
+                json!({"permissions": {"allow": ["read_file(/b)"], "ask": ["command(c)"],
+                    "deny": ["command(b)", "command(a)"]}})
+            ),
+            json!({
+                "model": "one",
+                "enableTerminalSandbox": true,
+                "allowNonWorkspaceAccess": false,
+                "permissions": {"allow": ["read_file(/b)"], "ask": ["command(c)"],
+                    "deny": ["command(a)", "command(b)"]},
+            })
+        );
+        // One that had no restrictions, or none that Antigravity can read.
+        let strict =
+            json!({"enableTerminalSandbox": true, "permissions": {"deny": ["command(a)"]}});
+        for had in [json!({}), json!({"permissions": null})] {
+            assert_eq!(tightened(had, strict.clone()), strict);
+        }
+    }
 
     fn launch_of(arguments: &[&str], session: Option<&str>) -> Launch {
         Launch {
@@ -627,7 +727,6 @@ mod tests {
 
     #[test]
     fn a_narrower_chat_pins_its_settings_without_changing_the_account() {
-        use serde_json::json;
         use std::os::unix::fs::symlink;
 
         let home = tempfile::tempdir().unwrap();
@@ -698,8 +797,6 @@ mod tests {
     /// starts must not escape them; strict review no longer applies.
     #[test]
     fn a_bypassed_chat_is_still_restricted_by_its_account_settings() {
-        use serde_json::json;
-
         let home = tempfile::tempdir().unwrap();
         let root = home.path().join("antigravity-cli");
         std::fs::create_dir_all(&root).unwrap();

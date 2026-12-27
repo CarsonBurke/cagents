@@ -407,8 +407,8 @@ fn a_process_that_keeps_a_job_is_not_parked() {
 }
 
 /// One that bypasses permissions comes back in that mode under the sandbox and
-/// rules it had, whatever the account's settings lost since, and asks under
-/// those it last asked under.
+/// rules it had, whatever the account's settings lost since, and under the
+/// rules they gained. It asks under those it last asked under.
 #[test]
 fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
     if isolated() {
@@ -454,7 +454,11 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
                 .unwrap()
         });
         owner.finish();
-        fs::write(&account, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let changed = json!({
+            "toolPermission": "always-proceed",
+            "permissions": {"deny": ["command(added)"]},
+        });
+        fs::write(&account, changed.to_string()).unwrap();
         let inspection =
             RemoteActor::inspect_retained_retirement(&owner.0.0.identity.record, &owner.0.0.proof)
                 .unwrap();
@@ -489,7 +493,9 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
                 .any(|argument| argument == crate::agent::antigravity::BYPASS_SWITCH)
         );
         let private = private_settings(&started[before], &next.launch).expect("its own copy");
-        assert_eq!(settings_in(&private), restricted);
+        let mut kept = restricted.clone();
+        kept["permissions"]["deny"] = json!(["command(other)", "command(added)"]);
+        assert_eq!(settings_in(&private), kept);
         assert_eq!(
             owner.0.snapshot(None).unwrap().permission_mode.as_deref(),
             Some(chat::ANTIGRAVITY_BYPASS)

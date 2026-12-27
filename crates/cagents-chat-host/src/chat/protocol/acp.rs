@@ -1341,8 +1341,8 @@ impl Acp {
     }
 
     /// Gives a conversation started with the bypass switch a copy of its
-    /// account's settings, or the `previous` one it had. Without either, the
-    /// account's own bind it.
+    /// account's settings, or the `previous` one it had with what the account
+    /// restricts since. Without either, the account's own bind it.
     fn pin_bypass_settings(
         &mut self,
         launch: &Launch,
