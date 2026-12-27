@@ -1255,7 +1255,11 @@ fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
     let name = thread::current().name().unwrap().to_owned();
     let Some(caller) = std::env::var_os(CHILD) else {
         for caller in ["typed", "app", "menu"] {
-            let directory = tempfile::Builder::new().prefix("wt-").tempdir().unwrap();
+            // Sockets go here, whose paths must stay short.
+            let directory = tempfile::Builder::new()
+                .prefix("wt-")
+                .tempdir_in("/var/tmp")
+                .unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .env_clear()
