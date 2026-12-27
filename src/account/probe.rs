@@ -1965,7 +1965,8 @@ fn observed_json(bytes: &[u8], now: impl FnOnce() -> u64) -> Result<Observed<Val
 /// Signs out a managed home through the provider CLI, including when its login
 /// lives in the system keyring. A failed or unknown result cannot settle an archive.
 #[cfg(feature = "host")]
-pub(crate) async fn logout(account: Account) -> Result<(), String> {
+#[doc(hidden)]
+pub async fn logout(account: Account) -> Result<(), String> {
     let super::AccountHome::Managed { key, .. } = account.home else {
         return Err("Only managed accounts can be signed out by cagents".into());
     };

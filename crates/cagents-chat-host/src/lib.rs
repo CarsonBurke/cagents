@@ -12,6 +12,9 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 
 use cagents::*;
 
+pub mod handoff;
+pub mod stopped_turns;
+
 pub mod chat {
     pub use cagents::chat::*;
 

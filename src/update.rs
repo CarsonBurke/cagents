@@ -38,7 +38,7 @@ mod installed;
 mod linux_handoff;
 #[cfg(all(target_os = "linux", feature = "host"))]
 #[doc(hidden)]
-pub use linux_handoff::accept as accept_linux_update_handoff;
+pub use linux_handoff::{accept as accept_linux_update_handoff, recorded_outcomes};
 
 #[cfg(target_os = "linux")]
 pub use linux_handoff::run_finisher as finish_linux_update_handoff;
@@ -102,7 +102,11 @@ mod no_package_upgrade {
 pub use no_package_upgrade::*;
 pub mod source;
 #[cfg(feature = "host")]
-pub mod stopped_turns;
+#[doc(hidden)]
+pub use file_io::{read_job, read_private, write_state_file};
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use resume_point::{latest_records, open_native_history};
 mod stuck;
 pub use confirmation::{
     Choice as UpdateChoice, Confirmation as UpdateConfirmation, REVIEW_READY, cancel, decide,
@@ -496,6 +500,12 @@ impl InstallLayout {
             .strip_prefix(&self.prefix)
             .map_err(|_| unsupported_install())
     }
+}
+
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub fn locate_prefix(executable: &Path) -> Result<PathBuf, UpdateError> {
+    locate(executable).map(|layout| layout.prefix)
 }
 
 pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {

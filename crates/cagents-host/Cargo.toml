@@ -78,9 +78,13 @@ unicode-casefold.workspace = true
 ureq = { workspace = true, features = ["rustls"] }
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4", "v7"] }
+yaml-rust.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { workspace = true, features = ["tokio", "notification"] }
+image = { workspace = true, features = ["png"] }
+# System tray over D-Bus. macOS has no tray yet.
+ksni = "0.3.6"
 
 [dev-dependencies]
 cagents-terminal-client = { path = "../cagents-terminal-client", features = ["host", "test-support"] }

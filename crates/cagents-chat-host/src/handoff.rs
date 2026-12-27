@@ -75,7 +75,7 @@ enum Publication {
 
 impl Staged {
     /// Publish and sync before an account removal can proceed.
-    pub(crate) fn commit(self, home: &fs_safety::Root) -> Result<(), String> {
+    pub fn commit(self, home: &fs_safety::Root) -> Result<(), String> {
         self.commit_with(home, fs_safety::sync_directory)
     }
 
@@ -806,11 +806,8 @@ use sidecar::Sidecar;
 mod sweep;
 pub use sweep::sweep_interrupted;
 
-#[cfg(feature = "host")]
 mod inventory;
-#[cfg(feature = "host")]
-pub(crate) use inventory::Inventory;
-#[cfg(feature = "host")]
+pub use inventory::Inventory;
 pub use inventory::codex::{histories as codex_histories, history as codex_history};
 
 #[cfg(test)]

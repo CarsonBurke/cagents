@@ -105,9 +105,7 @@ fn refuses_for_good(error: &Value) -> bool {
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
-    saved::root().map_or_else(HashSet::new, |root| {
-        crate::update::stopped_turns::load(&root)
-    })
+    saved::root().map_or_else(HashSet::new, |root| crate::stopped_turns::load(&root))
 }
 
 /// The step that shows context a hook added for the model, whichever

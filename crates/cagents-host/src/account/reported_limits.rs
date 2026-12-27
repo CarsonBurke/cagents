@@ -214,6 +214,20 @@ impl ReportedLimits {
         changed
     }
 
+    /// Keeps these limits in `cache` for a daemon that starts later.
+    pub fn keep_in_cache(self, cache: &super::cache::Cache) -> io::Result<()> {
+        cache.with_exclusive_dir(|directory| {
+            let now = crate::chat::now_ms()
+                .ok_or_else(|| io::Error::other("The system clock is before the Unix epoch"))?;
+            self.keep(directory, now)
+        })
+    }
+
+    /// The limits that conversations of earlier daemons ran into.
+    pub fn kept_in_cache(cache: &super::cache::Cache) -> Self {
+        Self::kept(cache.directory(), crate::chat::now_ms().unwrap_or_default())
+    }
+
     /// Adds these to the ones kept in `directory`, as far as they still say
     /// something at `now`. The caller holds the lock on that file.
     pub(super) fn keep(mut self, directory: &Path, now: u64) -> io::Result<()> {
@@ -286,11 +300,11 @@ impl Reading for RoutingEntry {
     }
 
     fn snapshot(&self) -> &UsageSnapshot {
-        &self.entry.snapshot
+        RoutingEntry::snapshot(self)
     }
 
     fn snapshot_mut(&mut self) -> &mut UsageSnapshot {
-        &mut self.entry.snapshot
+        RoutingEntry::snapshot_mut(self)
     }
 }
 

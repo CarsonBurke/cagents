@@ -4,14 +4,14 @@
 //! person's own stop. The update's records tell which conversations it
 //! interrupted and when, but later ones replace them, so the stops made then
 //! are kept here for as long as the conversations may be read.
-use super::{
-    InstallLayout, UpdateError,
-    in_flight::Fate,
-    locate, read_job, read_private, recovery,
-    resume_point::{latest_records, open_native_history},
-    write_state_file,
+use crate::{
+    agent::Provider,
+    chat::Launch,
+    update::{
+        UpdateError, in_flight::Fate, latest_records, locate_prefix, open_native_history, read_job,
+        read_private, recovery, write_state_file,
+    },
 };
-use crate::{agent::Provider, chat::Launch};
 use std::{
     collections::HashSet,
     fs, io,
@@ -28,8 +28,8 @@ const MAX_STOPS: usize = 1024;
 /// this before it opens any conversation again. The version that started the
 /// update has saved its record by then, whichever version that was.
 pub fn keep() -> Result<(), UpdateError> {
-    let InstallLayout { prefix, .. } = match locate(&crate::process::current_executable()?) {
-        Ok(layout) => layout,
+    let prefix = match locate_prefix(&crate::process::current_executable()?) {
+        Ok(prefix) => prefix,
         Err(UpdateError::UnsupportedInstallation) => return Ok(()),
         Err(error) => return Err(error),
     };
@@ -47,7 +47,7 @@ fn keep_from(state: &Path, root: &Path) -> Result<(), UpdateError> {
     // which on Linux is after they are open again. Its worker recorded the
     // same before it let the replacement service start.
     #[cfg(target_os = "linux")]
-    let recorded = super::linux_handoff::recorded_outcomes(state, &job.id)?;
+    let recorded = crate::update::recorded_outcomes(state, &job.id)?;
     #[cfg(not(target_os = "linux"))]
     let recorded: Option<(SystemTime, Vec<_>)> = None;
     let (ended, recorded) = recorded.unzip();

@@ -1228,7 +1228,8 @@ impl Registry {
 
     /// Retains the registration after the managed home has been signed out.
     #[cfg(feature = "host")]
-    pub(crate) fn archive_signed_out(&mut self, key: Uuid) {
+    #[doc(hidden)]
+    pub fn archive_signed_out(&mut self, key: Uuid) {
         self.sign_out_pending.retain(|pending| *pending != key);
         if !self.is_signed_out(key) {
             self.signed_out.push(key);
@@ -1405,7 +1406,8 @@ fn restore_probe_active(provider: Provider, key: Uuid) -> bool {
 
 /// Authorizes the identity probe of one unregistered home until dropped.
 #[cfg(any(feature = "host", test))]
-pub(crate) struct RestoreProbe {
+#[doc(hidden)]
+pub struct RestoreProbe {
     provider: Provider,
     key: Uuid,
 }
@@ -1414,7 +1416,7 @@ pub(crate) struct RestoreProbe {
 impl RestoreProbe {
     /// `None` while another restoration in this process is probing the
     /// same home.
-    pub(crate) fn begin(provider: Provider, key: Uuid) -> Option<Self> {
+    pub fn begin(provider: Provider, key: Uuid) -> Option<Self> {
         let mut probes = RESTORE_PROBES
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1867,7 +1869,8 @@ impl Store {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn try_register_pending_reserved(
+    #[doc(hidden)]
+    pub fn try_register_pending_reserved(
         &self,
         reservation: &impl super::remote::Reservation,
         homes: &Homes,
@@ -2052,7 +2055,8 @@ impl Store {
     /// Runs `after_write` with the saved registry while its lock is still
     /// held, after a successful write or when `change` left it unchanged.
     #[cfg(feature = "host")]
-    pub(crate) fn try_update_reserved_then<T>(
+    #[doc(hidden)]
+    pub fn try_update_reserved_then<T>(
         &self,
         reservation: &impl super::remote::Reservation,
         change: impl FnOnce(&mut Registry) -> T,

@@ -12,7 +12,7 @@ const COMPRESSED: &str = ".zst";
 const METADATA_LIMIT: u64 = 1024 * 1024;
 
 // Codex appends an underscore and the immutable rollout ID on revert.
-pub(in crate::account::handoff) fn identity(path: &Path) -> Option<(Uuid, bool)> {
+pub(in crate::handoff) fn identity(path: &Path) -> Option<(Uuid, bool)> {
     let plain = plain_sibling(path);
     if plain.extension()? != "jsonl" {
         return None;
@@ -21,7 +21,7 @@ pub(in crate::account::handoff) fn identity(path: &Path) -> Option<(Uuid, bool)>
     Some((Uuid::parse_str(thread).ok()?, rollout.is_some()))
 }
 
-pub(in crate::account::handoff) fn plain_sibling(path: &Path) -> PathBuf {
+pub(in crate::handoff) fn plain_sibling(path: &Path) -> PathBuf {
     match path
         .file_name()
         .and_then(|name| name.to_str())
@@ -41,7 +41,7 @@ pub(super) fn check_metadata(path: &Path, id: Uuid) -> Result<(), String> {
 }
 
 /// What the rollout at `path` says of itself, which is thread `id`'s.
-pub(in crate::account::handoff) fn metadata(path: &Path, id: Uuid) -> io::Result<RolloutHead> {
+pub(in crate::handoff) fn metadata(path: &Path, id: Uuid) -> io::Result<RolloutHead> {
     let file = open_transcript(path)?;
     require_regular(&file)?;
     let head = if path.extension().is_some_and(|ext| ext == "zst") {

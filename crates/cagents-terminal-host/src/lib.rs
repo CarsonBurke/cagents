@@ -14,6 +14,8 @@ use cagents::*;
 #[cfg(test)]
 use cagents_window_store as persistence;
 
+pub mod session_environment;
+
 pub mod terminal {
     pub use cagents::terminal::*;
 

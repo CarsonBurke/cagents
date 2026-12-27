@@ -15,7 +15,9 @@ use cagents_git_watch as git_watch;
 use cagents_window_store as persistence;
 
 /// The shared library's terminal module with the terminal host's worker.
-pub use cagents_terminal_host::terminal;
+pub use cagents_terminal_host::{session_environment, terminal};
+
+pub use cagents_chat_host::stopped_turns;
 
 /// The shared library's chat modules, with the native conversations the
 /// daemon runs beside them.
@@ -27,12 +29,16 @@ pub mod chat {
 /// Shared accounts with lifecycle execution owned by the daemon.
 pub(crate) mod account {
     pub use cagents::account::*;
+    pub use cagents_chat_host::handoff;
 
+    pub(crate) mod omp_policy;
     pub(crate) mod remote;
+    pub(crate) mod reported_limits;
 }
 
 pub mod host;
 pub mod supervisor;
+pub mod tray;
 
 cagents::test_binary_setup!();
 

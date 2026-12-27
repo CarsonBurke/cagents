@@ -1662,7 +1662,8 @@ pub fn named_limit(summary: &str) -> Option<&str> {
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
 /// The summary may go on with when it resets.
-pub(crate) fn reached_limit_name(summary: &str) -> Option<&str> {
+#[doc(hidden)]
+pub fn reached_limit_name(summary: &str) -> Option<&str> {
     let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
     reached
         .split_once(' ')

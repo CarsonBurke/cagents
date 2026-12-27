@@ -1453,7 +1453,8 @@ fn editor_ready_path(runtime: &Path, pid: u32) -> PathBuf {
 
 /// A shared launch fence for operations that must exclude an update or daemon
 /// admission and report contention immediately.
-pub(crate) fn try_shared_launch_fence() -> io::Result<OwnedLock> {
+#[doc(hidden)]
+pub fn try_shared_launch_fence() -> io::Result<OwnedLock> {
     daemon_admission::shared_launch_fence(&runtime_directory()?, Duration::ZERO, &mut |_| {})
 }
 

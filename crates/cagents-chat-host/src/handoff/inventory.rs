@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 const ENTRY_LIMIT: usize = 262_144;
 
-pub(crate) struct Inventory {
+pub struct Inventory {
     provider: Provider,
     home: Root,
     transcripts: BTreeMap<(Option<PathBuf>, Uuid), Transcript>,
@@ -41,7 +41,7 @@ impl Transcript {
 }
 
 impl Inventory {
-    pub(crate) fn read(provider: Provider, home: &Path) -> Result<Self, String> {
+    pub fn read(provider: Provider, home: &Path) -> Result<Self, String> {
         let home = home.canonicalize().map_err(|error| error.to_string())?;
         crate::secure_file::validate_owned_directory(&home).map_err(|error| error.to_string())?;
         let home = open_directory(&home).map_err(|error| error.to_string())?;
@@ -160,17 +160,17 @@ impl Inventory {
         Ok(())
     }
 
-    pub(crate) fn count(&self) -> usize {
+    pub fn count(&self) -> usize {
         self.transcripts.len()
     }
 
-    pub(crate) fn home(&self) -> &Root {
+    pub fn home(&self) -> &Root {
         &self.home
     }
 
     /// Prepares copies of every transcript for `target`. One that already has
     /// all of a conversation, and maybe went on with it, keeps its own.
-    pub(crate) fn stage_to(&self, target: &Self) -> Result<Vec<Staged>, String> {
+    pub fn stage_to(&self, target: &Self) -> Result<Vec<Staged>, String> {
         fn uncopied(error: impl std::fmt::Display) -> String {
             let error = error.to_string();
             let error = error.trim_end_matches('.');
@@ -268,7 +268,7 @@ impl Inventory {
     }
 
     /// Checks what was published against `target` as it was read before.
-    pub(crate) fn verify_published(&self, target: &Self) -> Result<(), String> {
+    pub fn verify_published(&self, target: &Self) -> Result<(), String> {
         if self.provider != Provider::Codex {
             return Ok(());
         }
