@@ -1559,8 +1559,15 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         records.retain(|record| {
-            (!stopped.blocks_terminal(record.terminal) || preserved.contains(&record.terminal))
-                && !state.terminals.contains_key(&record.terminal)
+            if state.terminals.contains_key(&record.terminal) {
+                return false;
+            }
+            let blocked = stopped.blocks_terminal(record.terminal)
+                && !preserved.contains(&record.terminal);
+            if blocked {
+                tracing::warn!(terminal = %record.terminal, "an update stopped this terminal, so its holder is not taken up");
+            }
+            !blocked
         });
     }
     // A holder answers within its own deadline or is left as it is, and

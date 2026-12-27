@@ -1339,9 +1339,15 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         records.retain(|record| {
-            (!stopped.blocks_id(record.terminal) || preserved.contains(&record.terminal))
-                && !refused.contains(&record.terminal)
-                && !state.chats.contains_key(&record.terminal)
+            if refused.contains(&record.terminal) || state.chats.contains_key(&record.terminal) {
+                return false;
+            }
+            let blocked =
+                stopped.blocks_id(record.terminal) && !preserved.contains(&record.terminal);
+            if blocked {
+                tracing::warn!(terminal = %record.terminal, "an update stopped this chat, so its holder is not taken up");
+            }
+            !blocked
         });
     }
     let taking_up = host.lifecycle().taking_up();
