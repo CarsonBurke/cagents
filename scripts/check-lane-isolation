@@ -229,10 +229,9 @@ def main():
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     arguments = parser.parse_args()
     variables = lanes(arguments.root)
-    # Only this host's target, which is all `cargo tree` resolves by default;
-    # locked, so it never rewrites Cargo.lock.
-    fetched = subprocess.run([arguments.cargo, "fetch", "--locked", "--target", "host-tuple"],
-                             cwd=arguments.root, stdout=subprocess.DEVNULL)
+    # Every target's, as `cargo test --unit-graph` wants packages this host never
+    # builds; locked, so it never rewrites Cargo.lock.
+    fetched = subprocess.run([arguments.cargo, "fetch", "--locked"], cwd=arguments.root, stdout=subprocess.DEVNULL)
     if fetched.returncode:
         print("check-lane-isolation: could not fetch the dependencies Cargo.lock names, above", file=sys.stderr)
         return 1
