@@ -773,8 +773,12 @@ fn send_refused_initial_prompt(
         };
         refused_initial_prompt(&store, &agent)?
     };
-    if let Some((original, prompt)) = retry {
-        let retry = InitialLoginRetry { original, session };
+    if let Some((original, owner, prompt)) = retry {
+        let retry = InitialLoginRetry {
+            original,
+            owner,
+            session,
+        };
         let (accepted, decision) = match super::accept_with_acknowledgment(
             host,
             authority,
@@ -1048,7 +1052,7 @@ pub(in crate::host) fn stage_stopped_login_prompt(
     let Some(agent) = bound_agent(store, stopped, origin)? else {
         return Ok(None);
     };
-    let Some((_, request)) = refused_initial_prompt(store, &agent)? else {
+    let Some((_, _, request)) = refused_initial_prompt(store, &agent)? else {
         return Ok(None);
     };
     if !tool_rules_proven {
@@ -1073,10 +1077,18 @@ pub(in crate::host) fn stage_stopped_login_prompt(
 
 pub(super) struct InitialLoginRetry {
     original: RunId,
+    /// The agent session whose message the first task was, if one asked for
+    /// the agent: given again, it is still that session's.
+    owner: Option<crate::model::TerminalId>,
     session: Session,
 }
 
 impl InitialLoginRetry {
+    /// The agent session whose message the first task given again is.
+    pub(super) fn owner(&self) -> Option<crate::model::TerminalId> {
+        self.owner
+    }
+
     /// Recheck the exact actor, authorization, and run ordering under the
     /// same registry lock that accepts the recovered input.
     pub(super) fn require_current(
@@ -1138,7 +1150,7 @@ fn bound_agent(
 fn refused_initial_prompt(
     store: &crate::host::model::Registry,
     agent: &Agent,
-) -> Result<Option<(RunId, Submit)>, String> {
+) -> Result<Option<(RunId, Option<crate::model::TerminalId>, Submit)>, String> {
     let Some((run, original)) =
         store.initial_run_before_dispatch_of_later_work(agent.id, &agent.origin)?
     else {
@@ -1164,6 +1176,7 @@ fn refused_initial_prompt(
     }
     Ok(Some((
         run.id,
+        crate::agent_execution::owner_run_session(&original.idempotency_key),
         Submit {
             name: None,
             destination: Destination::Existing(agent.id),

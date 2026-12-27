@@ -590,9 +590,10 @@ there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
 
-A prompt it gives one of those agents later, with `agent send`, reaches the
-agent and its chat as that session's message, `sent from` this computer, never
-as something you wrote. The device calls this computer what the link does, and
+The task it starts one of those agents with, and a prompt it gives one later
+with `agent send`, reach the agent and its chat as that session's message,
+`sent from` this computer, never as something you wrote. A device whose own
+cagents predates this shows the first task as yours. The device calls this computer what the link does, and
 **another computer** once it has forgotten the link. A chat still run by a
 background process from an earlier version of cagents, which could not show
 that, does not get the prompt: the run fails and says so. `cagents send` still

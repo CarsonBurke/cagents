@@ -45,7 +45,9 @@ fn spawn_child(host: &SharedHost, parent_authority: &Authority, mut request: Sub
 
 fn busy_parent(host: &SharedHost, mut request: Submit, root: &Path) -> (Accepted, Release) {
     let release = Release(root.join("cleanup-release"));
-    request.prompt = "HOLD_CLEANUP_BUSY".into();
+    // Titled by its first line, which the frame of its child's task names:
+    // the marker must hold only the parent's own turn.
+    request.prompt = "Keep busy\nHOLD_CLEANUP_BUSY".into();
     let parent = submit(host, &Authority::default(), request).unwrap();
     eventually(
         || root.join("cleanup-busy").exists(),

@@ -796,8 +796,8 @@ pub(super) fn already_spawned(
     authority: &Authority,
     request: &Submit,
 ) -> Result<bool, AcceptanceError> {
-    let owner = origin(host, authority)?;
-    Ok(previous_spawn(&registry(host)?, &owner, request)?.is_some())
+    let (owner, request) = spawn_request(host, authority, request)?;
+    Ok(previous_spawn(&registry(host)?, &owner, &request)?.is_some())
 }
 
 /// A new agent, and what it started with in place of the person's choices or
@@ -838,7 +838,8 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
 ) -> Result<Started, E> {
     let invalid = |message| E::from(AcceptanceError::Invalid(message));
     request.validate_client().map_err(invalid)?;
-    let owner = origin(host, authority).map_err(invalid)?;
+    let (owner, request) = spawn_request(host, authority, request).map_err(invalid)?;
+    let request = &request;
     if matches!(request.destination, Destination::Saved(..)) && owner != Origin::User {
         return Err(invalid(
             "Only the person can go on with a saved conversation".into(),
@@ -1064,17 +1065,59 @@ fn accept(
     accept_with_acknowledgment(host, authority, request, interrupt, None, None)
 }
 
+/// The agent session whose words a request `authority` makes are, given the
+/// caller's `origin` and the live `session` its authority was issued to, or
+/// `None` for the person's own.
+fn asking_session(
+    authority: &Authority,
+    origin: &Origin,
+    session: Option<TerminalId>,
+) -> Option<TerminalId> {
+    // The person typing in a shell they opened acts under its authority, but
+    // writes their own words, as on their own connection.
+    let session = session.filter(|session| !presenter::person_in(authority, *session));
+    // A linked computer's session has none here, and is named by the lineage
+    // its connection proved. It is no more the person than one here is.
+    session.or(match origin {
+        Origin::Child { parent } if super::device_trust::is_peer_capability(authority) => {
+            Some(parent.0)
+        }
+        _ => None,
+    })
+}
+
+/// `request` as the run of a new agent is kept: under the key of the agent
+/// session that asked for it ([`crate::agent_execution::owner_run_key`]), so
+/// that its first task is delivered as that session's message rather than
+/// as words the person typed, as a follow-up of the session's is. The
+/// person's own request keeps its key. Only a new agent's: a saved
+/// conversation goes on only as the person asks.
+fn spawn_request(
+    host: &SharedHost,
+    authority: &Authority,
+    request: &Submit,
+) -> Result<(Origin, Submit), String> {
+    let (origin, session) = caller(host, authority)?;
+    let mut request = request.clone();
+    if matches!(request.destination, Destination::New(_))
+        && let Some(asker) = asking_session(authority, &origin, session)
+    {
+        request.idempotency_key =
+            crate::agent_execution::owner_run_key(asker, &request.idempotency_key);
+    }
+    Ok((origin, request))
+}
+
 /// The key a follow-up's run is kept under. One an agent session wrote is
 /// that session's message, so its run keeps which session, and is delivered
 /// as one ([`crate::agent_execution::owner_run_key`]); a linked computer's
 /// session is given as its peer lineage's ID. The person, on their
-/// own connection or in a shell they opened, has no session, and a sign-in
-/// retry gives the agent's first task again, not new words: their keys stay
+/// own connection or in a shell they opened, has no session: their keys stay
 /// as they came.
-fn follow_up_key(session: Option<TerminalId>, login_retry: bool, key: String) -> String {
+fn follow_up_key(session: Option<TerminalId>, key: String) -> String {
     match session {
-        Some(session) if !login_retry => crate::agent_execution::owner_run_key(session, &key),
-        _ => key,
+        Some(session) => crate::agent_execution::owner_run_key(session, &key),
+        None => key,
     }
 }
 
@@ -1096,20 +1139,13 @@ fn accept_with_acknowledgment(
         return Err("Only an existing agent takes a follow-up prompt".into());
     };
     let (origin, session) = caller(host, authority)?;
-    // The person typing in a shell they opened acts under its authority, but
-    // writes their own words, as on their own connection.
-    let session = session.filter(|session| !presenter::person_in(authority, *session));
-    // A linked computer's session has none here, and is named by the lineage
-    // its connection proved. It is no more the person than one here is.
-    let asker = session.or(match &origin {
-        Origin::Child { parent } if super::device_trust::is_peer_capability(authority) => {
-            Some(parent.0)
-        }
-        _ => None,
-    });
+    let asker = asking_session(authority, &origin, session);
     let by_person = asker.is_none();
+    // A sign-in retry gives the agent's first task again, not new words: it
+    // stays whoever's that task was, whoever retries it.
+    let author = login_retry.map_or(asker, resume::InitialLoginRetry::owner);
     let stops = super::unfinished::stops(host);
-    request.idempotency_key = follow_up_key(asker, login_retry.is_some(), request.idempotency_key);
+    request.idempotency_key = follow_up_key(author, request.idempotency_key);
     // While a confirmed update holds new turns, a prompt for an existing
     // agent waits for it like any queued prompt. Once it installs, refuse it,
     // but not one accepted before: whoever lost the first answer would
@@ -3837,12 +3873,10 @@ fn owner_run_prompt(
     request: &Submit,
     handle: &chat::runtime::Handle,
 ) -> Result<Option<String>, String> {
+    // A new agent's first task is one too, where an agent session asked.
     let Some(session) = crate::agent_execution::owner_run_session(&request.idempotency_key) else {
         return Ok(None);
     };
-    if !matches!(request.destination, Destination::Existing(_)) {
-        return Ok(None);
-    }
     let lineage = match accepted.agent.origin {
         Origin::Child { parent } => Some(parent),
         _ => None,
