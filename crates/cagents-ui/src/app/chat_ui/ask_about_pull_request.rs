@@ -10,10 +10,7 @@ use crate::{
     chat::quotation::Quoted,
     pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
     repository_widget::AskedLines,
-    work::{
-        holders::Contributor,
-        show::{Asked, Shown, Subject},
-    },
+    work::show::{Asked, Shown, Subject},
 };
 
 /// How long a question waits to hear whose work it is about before it goes
@@ -377,7 +374,7 @@ struct PullRequestWork {
 /// The sessions that made the changes of `subject` and still remember them,
 /// or none if that isn't known soon.
 pub(super) fn workers_on(subject: Subject) -> impl Future<Output = Vec<TerminalId>> + Send {
-    lookup_work(subject, |shown| contributors(shown.holder, shown.others))
+    lookup_work(subject, |shown| makers(&shown).collect())
 }
 
 /// Whose work a pull request is and which worktree holds it, or neither if
@@ -413,8 +410,9 @@ where
     }
 }
 
-/// Asks the daemon who worked on `asked` and where it is checked out.
-fn show_work(context: &Context, asked: Asked) -> Result<Shown, String> {
+/// Asks the daemon who worked on `asked` and where it is checked out: nothing
+/// where it predates being asked.
+pub(in crate::app) fn show_work(context: &Context, asked: Asked) -> Result<Shown, String> {
     // With no daemon running there is no agent to ask either.
     let mut client = context.connect_for(false, Purpose::Read, Activity::ViewWork)?;
     Ok(client
@@ -423,37 +421,25 @@ fn show_work(context: &Context, asked: Asked) -> Result<Shown, String> {
         .unwrap_or_default())
 }
 
-/// [`contributors`] to the work `asked` about.
-pub(in crate::app) fn makers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
-    show_work(context, asked).map(|shown| contributors(shown.holder, shown.others))
-}
-
-/// The sessions that made the changes asked about and still remember them,
-/// the one that has the work now first.
-fn contributors(holder: Option<Contributor>, others: Vec<Contributor>) -> Vec<TerminalId> {
-    holder
-        .into_iter()
+/// The sessions that made the changes `shown` and still remember them, the
+/// one that has the work now first.
+pub(in crate::app) fn makers(shown: &Shown) -> impl Iterator<Item = TerminalId> + '_ {
+    shown
+        .holder
+        .iter()
         // One that only reviewed or merged it knows less than its maker.
-        .chain(others.into_iter().filter(|worker| worker.relation.holds()))
+        .chain(shown.others.iter().filter(|worker| worker.relation.holds()))
         .filter(|worker| !worker.moved_on)
         .map(|worker| worker.session)
-        .collect()
 }
 
 /// The sessions working on or occupying a pull request's worktree, together
 /// with that worktree when it can host a new chat.
 fn work_from_shown(shown: Shown, remote: bool) -> PullRequestWork {
-    let Shown {
-        worktree,
-        holder,
-        others,
-        present,
-        ..
-    } = shown;
-    let mut workers = contributors(holder, others);
-    workers.extend(present.into_iter().map(|occupant| occupant.session));
+    let mut workers: Vec<_> = makers(&shown).collect();
+    workers.extend(shown.present.into_iter().map(|occupant| occupant.session));
     let worktree =
-        worktree.filter(|path| !path.as_os_str().is_empty() && (remote || path.is_dir()));
+        (shown.worktree).filter(|path| !path.as_os_str().is_empty() && (remote || path.is_dir()));
     PullRequestWork { workers, worktree }
 }
 
@@ -465,6 +451,7 @@ mod tests {
     use crate::pull_request_review::test_support as review;
     use crate::work::{
         ConversationPullRequest, ConversationPullRequests, Relation, TranscriptCoverage,
+        holders::Contributor,
     };
     use cosmic::iced::keyboard;
 
