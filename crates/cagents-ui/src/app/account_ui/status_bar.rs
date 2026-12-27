@@ -1327,11 +1327,8 @@ impl Cagents {
                     .into(),
             );
         }
-        // A long login gives way in the middle, keeping the domain that
-        // often tells two addresses apart.
         line.push(
             crate::ui_controls::fade_text(name.clone())
-                .edge(crate::ui_controls::FadeEdge::Middle)
                 .width(Length::Fill)
                 .into(),
         );

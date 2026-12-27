@@ -683,11 +683,9 @@ impl Headline {
             // row's resting, hovered, pressed and focused paint alike.
             Self::Text(text) | Self::Line { text, .. } => line(text).width(Length::Fill).into(),
             Self::Path { verb, path, .. } => {
-                // Uniform middle elision across every path-bearing tool row
-                // and edit card: keeps both the leading path prefix (`~/`,
-                // `/`, `.worktrees/...`) and the trailing file name intact,
-                // eliding the middle at whole glyphs with `…` rather than
-                // cutting a letter in half right next to the verb.
+                // Every path-bearing tool row and edit card fades a path at
+                // its start, keeping the file it names; the verb is laid out
+                // apart from it, so it stays whole.
                 let path = line(path)
                     .edge(super::edit_card::PATH_FADE_EDGE)
                     .width(Length::Fill);
@@ -1521,10 +1519,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn path_headlines_use_the_shared_middle_elision_edge() {
+    fn path_headlines_fade_at_their_start() {
         assert_eq!(
             super::edit_card::PATH_FADE_EDGE,
-            crate::ui_controls::FadeEdge::Middle
+            crate::ui_controls::FadeEdge::Start
         );
     }
 

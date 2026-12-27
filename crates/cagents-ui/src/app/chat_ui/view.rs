@@ -2735,13 +2735,13 @@ fn completion_row<'a>(
         match full_label.rsplit_once('/') {
             Some((dir, file)) if !dir.is_empty() && !file.is_empty() => (
                 Cow::Owned(file.to_owned()),
-                crate::ui_controls::FadeEdge::Middle,
+                crate::ui_controls::FadeEdge::End,
                 Cow::Owned(dir.to_owned()),
                 crate::ui_controls::FadeEdge::Start,
             ),
             _ => (
                 full_label,
-                crate::ui_controls::FadeEdge::Middle,
+                crate::ui_controls::FadeEdge::End,
                 Cow::Borrowed(row.description),
                 crate::ui_controls::FadeEdge::End,
             ),

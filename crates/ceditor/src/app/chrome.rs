@@ -369,13 +369,13 @@ impl Editor {
                 |path| cagents_ui_kit::file_icon::icon(path),
             );
         // The suffix is what tells the tab from its namesake, so a narrow
-        // tab shortens the title's middle before it cuts the suffix.
+        // tab fades the title before it cuts the suffix.
         let (text, name): (Element<'_, Message>, String) = match label.suffix {
             Some(suffix) => {
                 let suffix = format!("{SUFFIX_SEPARATOR}{suffix}");
                 let name = format!("{}{suffix}", label.name);
                 let line = ui_controls::split_line(
-                    ui_controls::fade_text(label.name).edge(ui_controls::FadeEdge::Middle),
+                    ui_controls::fade_text(label.name),
                     ui_controls::fade_text(suffix)
                         .class(cosmic::theme::Text::Custom(design::muted_text)),
                 );

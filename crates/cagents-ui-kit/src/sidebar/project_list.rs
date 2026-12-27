@@ -1176,7 +1176,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     );
     for project in &mut projects {
         if props.names_alike.contains(&project.project.id) {
-            project.name_edge = crate::ui_controls::FadeEdge::Middle;
+            project.name_edge = crate::ui_controls::FadeEdge::Start;
         }
     }
     let query = project_filter_query(nav, compact);
@@ -1913,8 +1913,9 @@ pub(super) fn project_heading_action(
 /// The project's name, on one line, fading rather than wrapping so a long
 /// name cannot change a header's height.
 ///
-/// Where that would leave two projects reading the same, `edge` keeps both
-/// ends of the name instead; see [`names_alike_at_the_start`].
+/// Where that would leave two projects reading the same, `edge` fades its
+/// start instead, keeping the end that tells them apart; see
+/// [`names_alike_at_the_start`].
 fn project_name_label(
     project: &SidebarProject,
     query: &str,
@@ -1945,8 +1946,8 @@ fn name_label(
 /// narrow one: fading the end off either would leave them reading alike.
 ///
 /// An estimate, since the names are not laid out yet. It errs towards
-/// keeping both ends, which costs a name that would have read apart little,
-/// and a name that fits is drawn whole either way.
+/// keeping the end, as names alike at their start differ at it, and a name
+/// that fits is drawn whole either way.
 pub(super) fn names_alike_at_the_start(
     projects: &[SidebarProject],
     width: f32,
