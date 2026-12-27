@@ -43,8 +43,8 @@ pub enum FadeEdge {
     /// that share their start with a neighbour's.
     ///
     /// No edge gives way in the middle: two halves fading into each other
-    /// read as a smudge in a word, and an ellipsis there is a cut. What the
-    /// fade hides is in the line's tooltip or accessible name.
+    /// read as a smudge in a word, and an ellipsis there is a cut. The
+    /// accessible name holds what the fade hides.
     Start,
 }
 
@@ -1566,10 +1566,10 @@ mod tests {
             let (whole, natural) = shown(file_label(name).width(Length::Fill), 2000.0);
             assert_eq!(whole, name);
             let room = (natural * 0.6).round();
-            let (cut, width) = shown(file_label(name).width(Length::Fill), room);
+            let (held, width) = shown(file_label(name).width(Length::Fill), room);
             // The slot is held to the room while the line keeps every glyph,
             // so what overflows is faded, and nothing stands in for it.
-            assert_eq!(cut, name, "in {room}");
+            assert_eq!(held, name, "in {room}");
             assert!(width > room, "measured {width} in {room}");
         }
     }

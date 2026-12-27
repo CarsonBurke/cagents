@@ -1946,8 +1946,8 @@ fn name_label(
 /// narrow one: fading the end off either would leave them reading alike.
 ///
 /// An estimate, since the names are not laid out yet. It errs towards
-/// keeping the end, which costs a name that would have read apart little,
-/// and a name that fits is drawn whole either way.
+/// keeping the end, as names alike at their start differ at it, and a name
+/// that fits is drawn whole either way.
 pub(super) fn names_alike_at_the_start(
     projects: &[SidebarProject],
     width: f32,

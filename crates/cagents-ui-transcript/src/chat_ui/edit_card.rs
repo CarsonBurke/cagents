@@ -508,26 +508,35 @@ fn split(path: &str) -> (&str, &str) {
 }
 
 impl Change {
-    /// The heading's note of what happened to the file now at `path`. A
-    /// move names only what changed of the path, so the note does not
-    /// crowd out the path itself.
-    fn label(&self, path: &str) -> Option<String> {
+    /// The heading's note of what happened to the file now at `path`: what
+    /// was done, and for a rename or move where it was. A move names only
+    /// what changed of the path, so the note does not crowd out the path
+    /// itself.
+    fn note(&self, path: &str) -> Option<(&'static str, Option<String>)> {
         match self {
             Self::Edited => None,
-            Self::Added => Some("New file".into()),
-            Self::Deleted => Some("Deleted".into()),
-            Self::Discarded => Some("Added and deleted".into()),
+            Self::Added => Some(("New file", None)),
+            Self::Deleted => Some(("Deleted", None)),
+            Self::Discarded => Some(("Added and deleted", None)),
             Self::Renamed(from) => {
                 let ((from_directory, from_name), (directory, name)) = (split(from), split(path));
                 Some(if from_directory == directory {
-                    format!("Renamed from {from_name}")
+                    ("Renamed from", Some(from_name.to_owned()))
                 } else if from_name == name && !from_directory.is_empty() {
-                    format!("Moved from {from_directory}/")
+                    ("Moved from", Some(format!("{from_directory}/")))
                 } else {
-                    format!("Moved from {from}")
+                    ("Moved from", Some(from.clone()))
                 })
             }
         }
+    }
+
+    /// [`Self::note`] as one phrase.
+    fn label(&self, path: &str) -> Option<String> {
+        self.note(path).map(|(done, from)| match from {
+            Some(from) => format!("{done} {from}"),
+            None => done.to_owned(),
+        })
     }
 
     /// Whether its card shows the lines that changed. A deleted file's are
@@ -630,18 +639,31 @@ impl File {
     pub fn view<M: Clone + 'static>(&self, open: Option<M>, id: widget::Id) -> Element<'static, M> {
         let path = path_label(self.path.clone());
         // A long note, such as the directory a file moved from, gives way
-        // to the path rather than crowding it out.
-        let named: Element<'static, M> = match self.change.label(&self.path) {
-            Some(label) => ui_controls::split_line(
-                path,
-                widget::container(
-                    ui_controls::fade_text(label)
+        // to the path rather than crowding it out. Within the note, what was
+        // done stays and where it was fades at its start, keeping the folder
+        // nearest the file.
+        let named: Element<'static, M> = match self.change.note(&self.path) {
+            Some((done, from)) => {
+                let note = |text: String| {
+                    ui_controls::fade_text(text)
                         .size(design::TEXT_CAPTION)
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                };
+                let note: Element<'static, M> = match from {
+                    Some(from) => widget::row::with_children(vec![
+                        note(done.to_owned()).into(),
+                        note(from).edge(FadeEdge::Start).into(),
+                    ])
+                    .spacing(space::XXS)
+                    .into(),
+                    None => note(done.to_owned()).into(),
+                };
+                ui_controls::split_line(
+                    path,
+                    widget::container(note).padding(iced::Padding::ZERO.left(space::S)),
                 )
-                .padding(iced::Padding::ZERO.left(space::S)),
-            )
-            .into(),
+                .into()
+            }
             None => path.width(Length::Fill).into(),
         };
         let mut head: Vec<Element<'static, M>> = vec![
