@@ -64,6 +64,12 @@ impl Fixture {
     }
 
     fn sweep(&self, counter: &mut Counter, running: &[(&str, i64)], now_ms: i64) -> u64 {
+        self.look(counter, running, now_ms);
+        read(counter, now_ms)
+    }
+
+    /// Looks for what is new, and reads none of it yet.
+    fn look(&self, counter: &mut Counter, running: &[(&str, i64)], now_ms: i64) {
         counter
             .sweep(
                 Sweep {
@@ -77,8 +83,51 @@ impl Fixture {
                 &AtomicBool::new(false),
             )
             .unwrap();
-        read(counter, now_ms)
     }
+
+    fn modified(&self, account: usize, name: &str, seconds: u64) {
+        std::fs::File::options()
+            .append(true)
+            .open(self.transcript(account, name))
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    /// Ends a turn of the chat, which goes on as `account`.
+    fn settle(&self, counter: &mut Counter, account: usize) {
+        let root = &self.roots[account];
+        let path = self.transcript(account, &format!("{CHAT}.jsonl"));
+        let turn = Turn {
+            provider: Provider::Claude,
+            session: CHAT,
+            account: &root.account,
+            directory: Path::new("/shop"),
+            model: "",
+            counted: true,
+            since: None,
+            now: Live {
+                cost: Some(1_000),
+                at_ms: START + 20_000,
+                ..Live::default()
+            },
+        };
+        counter
+            .settle(&turn, Some((root, &path)), &AtomicBool::new(false))
+            .unwrap();
+    }
+}
+
+/// How many responses each account made.
+fn by_account(counter: &mut Counter) -> Vec<(String, u64)> {
+    let recorded = counter.store().read(START - DAY, START + DAY).unwrap();
+    let mut accounts: Vec<_> = recorded
+        .rows
+        .iter()
+        .map(|row| (recorded.accounts[&row.account].clone(), row.responses))
+        .collect();
+    accounts.sort_unstable();
+    accounts
 }
 
 /// Reads all that waits, and answers how many bytes that took.
@@ -207,26 +256,36 @@ fn a_copy_counts_for_the_account_it_was_made_from() {
     // Continued on the second account.
     fixture.respond(1, &name, "one", 1);
     fixture.respond(1, &name, "two", 2);
-    let modified = |account: usize, seconds: u64| {
-        std::fs::File::options()
-            .append(true)
-            .open(fixture.transcript(account, &name))
-            .unwrap()
-            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
-            .unwrap();
-    };
-    modified(0, 1_000);
-    modified(1, 2_000);
+    fixture.modified(0, &name, 1_000);
+    fixture.modified(1, &name, 2_000);
+    let each = [("claude:a".to_owned(), 1), ("claude:b".to_owned(), 1)];
     let mut counter = fixture.counter();
     fixture.sweep(&mut counter, &[], LATER);
-    let recorded = counter.store().read(START - DAY, START + DAY).unwrap();
-    let mut accounts: Vec<_> = recorded
-        .rows
-        .iter()
-        .map(|row| (recorded.accounts[&row.account].as_str(), row.responses))
-        .collect();
-    accounts.sort_unstable();
-    assert_eq!(accounts, [("claude:a", 1), ("claude:b", 1)]);
+    assert_eq!(by_account(&mut counter), each);
+
+    // Also where the chat ends a turn before the first is read.
+    let path = fixture.folder.path().join("another.sqlite3");
+    let mut counter = Counter::open(&path).unwrap();
+    fixture.look(&mut counter, &[(CHAT, START)], LATER);
+    fixture.settle(&mut counter, 1);
+    read(&mut counter, LATER);
+    assert_eq!(by_account(&mut counter), each);
+}
+
+#[test]
+fn a_turn_is_saved_once_it_is_read_while_more_waits() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    fixture.respond(0, &name, "one", 1);
+    fixture.respond(0, "other.jsonl", "two", 2);
+    fixture.modified(0, &name, 1_000);
+    let mut counter = fixture.counter();
+    fixture.look(&mut counter, &[(CHAT, START)], LATER);
+    fixture.settle(&mut counter, 0);
+    counter.step(LATER, &AtomicBool::new(false)).unwrap();
+    assert!(!counter.idle());
+    let saved: Vec<_> = counter.store().places().unwrap().into_keys().collect();
+    assert_eq!(saved, [fixture.transcript(0, &name)]);
 }
 
 #[test]
