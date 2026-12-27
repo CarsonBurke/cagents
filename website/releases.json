@@ -6,7 +6,7 @@
     "new": [
       "The inspector's button stays in sight and opens or closes it in every pane at once, or in one pane if you prefer that in Settings. The inspector now lists commands an agent left running, each with its own Stop, and the actions for the pane's folder.",
       "The account picker says how long until each account's weekly limit resets, and each agent in the status bar opens its own accounts.",
-      "Claude Code can answer permission prompts for you in an automation, and can only read while it does. Run now has it answer the prompts already waiting.",
+      "Every automation run shows in its channel while it works, and reading it leaves it with the automation. Claude Code can now answer permission prompts for you too, and Run now has it answer those already waiting.",
       "Choose in Settings whether to get nightlies.",
       "From your phone, put finished work in the steward queue to have it reviewed and polished."
     ],
