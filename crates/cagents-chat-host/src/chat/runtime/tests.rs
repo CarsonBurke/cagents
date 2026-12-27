@@ -3582,6 +3582,8 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
         stops: usize,
         /// The provider ends a stopped turn without saying so.
         quiet: bool,
+        /// The provider holds the stop until it says its turn started.
+        held: bool,
         refreshes: usize,
     }
     fn working() -> Vec<Event> {
@@ -3604,6 +3606,10 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
         }
         fn command(&mut self, command: Command) -> Result<Step, String> {
             let events = match command {
+                Command::Interrupt if self.held => {
+                    self.stops += 1;
+                    Vec::new()
+                }
                 Command::Interrupt if self.quiet => {
                     self.stops += 1;
                     vec![Event::Status {
@@ -3623,6 +3629,16 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
                 }
                 // The first marker drawn again, as a reread does, and a stop
                 // made in the provider's own window.
+                Command::Refresh if self.held => {
+                    vec![
+                        Event::TurnStarted,
+                        Event::Item(stopped_notice("held".into())),
+                        Event::Status {
+                            busy: false,
+                            detail: "Ready".into(),
+                        },
+                    ]
+                }
                 // A stop made in the provider's own window, of the turn
                 // after the one stopped quietly.
                 Command::Refresh if self.quiet && self.refreshes == 1 => {
@@ -3655,7 +3671,7 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
         }
     }
 
-    let spec = |directory: &tempfile::TempDir| ProcessSpec {
+    let spec_in = |directory: &tempfile::TempDir| ProcessSpec {
         stdout_noise: None,
         followed: false,
         execution: None,
@@ -3668,12 +3684,13 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
         environment: BTreeMap::new(),
     };
     let directory = tempfile::tempdir().unwrap();
-    let spec_here = spec(&directory);
+    let spec_here = spec_in(&directory);
     let kept = Kept::default();
     let mut adapter = Box::new(Stops {
         kept: kept.clone(),
         stops: 0,
         quiet: false,
+        held: false,
         refreshes: 0,
     });
     let mut initial = adapter.initialize().unwrap();
@@ -3715,17 +3732,18 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
 
     // A close stops the turn under way as whoever closed the chat.
     let directory = tempfile::tempdir().unwrap();
-    let spec_closed = spec(&directory);
+    let spec = spec_in(&directory);
     let kept = Kept::default();
     let mut adapter = Box::new(Stops {
         kept: kept.clone(),
         stops: 0,
         quiet: false,
+        held: false,
         refreshes: 0,
     });
     let mut initial = adapter.initialize().unwrap();
-    let store = preflight(&spec_closed, &mut initial).unwrap();
-    let handle = LocalHandle::start(spec_closed, adapter, initial, store, None, |_| {}).unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
     until(&handle, |snapshot| snapshot.busy);
     handle.decide_close_cause(lead.clone());
     handle.close().unwrap();
@@ -3734,12 +3752,13 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     // A stop whose turn ended without a marker names no one in a later
     // turn's.
     let directory = tempfile::tempdir().unwrap();
-    let spec = spec(&directory);
+    let spec = spec_in(&directory);
     let kept = Kept::default();
     let mut adapter = Box::new(Stops {
         kept: kept.clone(),
         stops: 0,
         quiet: true,
+        held: false,
         refreshes: 0,
     });
     let mut initial = adapter.initialize().unwrap();
@@ -3756,6 +3775,31 @@ fn a_stop_marker_says_who_asked_for_the_stop() {
     let snapshot = until(&handle, |snapshot| says(snapshot, "theirs").is_some());
     assert_eq!(says(&snapshot, "theirs"), Some(None));
     assert!(kept.lock().unwrap().is_empty());
+    handle.close().unwrap();
+
+    // A stop the provider holds until it says the turn started is still
+    // that turn's.
+    let directory = tempfile::tempdir().unwrap();
+    let spec = spec_in(&directory);
+    let kept = Kept::default();
+    let mut adapter = Box::new(Stops {
+        kept: kept.clone(),
+        stops: 0,
+        quiet: false,
+        held: true,
+        refreshes: 0,
+    });
+    let mut initial = adapter.initialize().unwrap();
+    let store = preflight(&spec, &mut initial).unwrap();
+    let handle = LocalHandle::start(spec, adapter, initial, store, None, |_| {}).unwrap();
+    until(&handle, |snapshot| snapshot.busy);
+    handle
+        .interrupt_owned(None, false, true, Some(lead.clone()))
+        .unwrap();
+    handle.command(Command::Refresh).unwrap();
+    let snapshot = until(&handle, |snapshot| says(snapshot, "held").is_some());
+    assert_eq!(says(&snapshot, "held"), Some(Some(lead.clone())));
+    assert_eq!(*kept.lock().unwrap(), [("held".into(), lead)]);
     handle.close().unwrap();
 }
 

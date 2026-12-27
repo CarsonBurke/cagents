@@ -365,7 +365,8 @@ impl Actor {
                                 .close_cause
                                 .lock()
                                 .unwrap_or_else(|p| p.into_inner())
-                                .clone();
+                                .clone()
+                                .map(super::PendingStop::new);
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
                             // as it drains.
@@ -1872,7 +1873,7 @@ impl Actor {
                     // turn this starts isn't the turn an earlier stop was
                     // for, even one that ended without a marker.
                     if stops_turn {
-                        self.pending_stop = stop_by;
+                        self.pending_stop = stop_by.map(super::PendingStop::new);
                     } else if starts_turn {
                         self.pending_stop = None;
                     }
@@ -2693,10 +2694,25 @@ impl Actor {
         for event in events {
             let item = match event {
                 Event::Item(item) => item,
+                Event::TurnSettled
+                | Event::TurnFinished { .. }
+                | Event::Status { busy: false, .. } => {
+                    if let Some(pending) = &mut self.pending_stop {
+                        pending.turn_ended = true;
+                    }
+                    continue;
+                }
                 // A stop asked for an earlier turn, which ended without a
-                // marker, isn't this one's.
+                // marker, isn't a later one's. One asked before the provider
+                // said its turn started is still that turn's.
                 Event::TurnStarted | Event::TurnAdopted => {
-                    self.pending_stop = None;
+                    if self
+                        .pending_stop
+                        .as_ref()
+                        .is_some_and(|pending| pending.turn_ended)
+                    {
+                        self.pending_stop = None;
+                    }
                     continue;
                 }
                 _ => continue,
@@ -2706,7 +2722,7 @@ impl Actor {
             }
             if let Some(cause) = self.stop_causes.get(&item.id) {
                 crate::chat::attribute_stop(item, cause);
-            } else if let Some(cause) = self.pending_stop.take() {
+            } else if let Some(super::PendingStop { by: cause, .. }) = self.pending_stop.take() {
                 crate::chat::attribute_stop(item, &cause);
                 self.adapter.remember_stop(&item.id, &cause);
                 self.stop_causes.insert(item.id.clone(), cause);
