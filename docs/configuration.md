@@ -741,7 +741,8 @@ git config --local cagents.cleanupDisposableDirectories '["node_modules","target
 While a clone has no list of its own, the automatic
 [deletion of finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves)
 also wants to see that a tool made each `build`, `coverage`, `dist` and `target`
-folder. Once you set the list, the names in it are enough. It replaces the whole
+folder. `mise run prune:worktrees` asks the same of `build`, `coverage` and
+`dist`. Once you set the list, the names in it are enough. It replaces the whole
 default list: with only `dist` in it, `node_modules` counts as your own files and
 keeps the worktree.
 

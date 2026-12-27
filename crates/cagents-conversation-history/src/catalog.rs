@@ -39,7 +39,7 @@ const CACHE_LIMIT: usize = 131_072;
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
 /// is read again from the transcripts rather than misread.
-const STORE_FORMAT: u32 = 5;
+const STORE_FORMAT: u32 = 6;
 
 /// A transcript found by its file alone, before anything in it is read.
 pub struct Candidate {
@@ -82,8 +82,8 @@ pub struct Found {
     pub title: String,
     /// The transcript's size, as a measure of how long the conversation ran.
     pub bytes: u64,
-    /// Whether the transcript gives a title at all, its first message
-    /// included, rather than going by its provider.
+    /// Whether the transcript gives a title at all, its first message or the
+    /// task it was started with included, rather than going by its provider.
     pub titled: bool,
     /// Whether that title is a name or summary the provider or the reader
     /// gave the conversation, rather than its first message.
@@ -1974,6 +1974,53 @@ mod tests {
         let restored = restored();
         assert_eq!(restored.len(), 1);
         assert!(restored.contains_key(Path::new("/again")));
+    }
+
+    /// A catalog from before tasks were kept says "New chat" of an agent
+    /// another session started, and would go on to while its transcript
+    /// doesn't change.
+    #[test]
+    fn a_catalog_from_before_tasks_is_read_again_for_an_agents_title() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = directory.path().join("resume-catalog");
+        let id = "f0e49307-af96-4edd-b23f-60b185fe4fea";
+        let path = directory.path().join(format!("{id}.jsonl"));
+        let task = "[cagents message from session 1a2b3c4d \"coordinator\"; it started you as its agent]\nPort the config parser\n[Your final answer this turn is the result they read]";
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                json!({"type":"user","sessionId":id,"cwd":directory.path(),"message":{"content":task}}),
+                json!({"type":"assistant","sessionId":id,"cwd":directory.path(),"message":{"content":[{"type":"text","text":"Ported."}]}}),
+            ),
+        )
+        .unwrap();
+        let cache = Cache::default();
+        let found = cache.find(Provider::Claude, &candidate(0, &path)).unwrap();
+        assert_eq!(found.title, "Port the config parser");
+        assert!(found.titled && !found.named);
+        cache.save(&store, None).unwrap();
+
+        // The scan as version 7 kept it: without its last field, the task.
+        let db = rusqlite::Connection::open(&store).unwrap();
+        let mut scan: Vec<u8> = db
+            .query_row("SELECT scan FROM entries", [], |row| row.get(0))
+            .unwrap();
+        let task = postcard::to_stdvec(&found.summary.task).unwrap();
+        scan.truncate(scan.strip_suffix(task.as_slice()).unwrap().len());
+        db.execute("UPDATE entries SET scan = ?1", [scan]).unwrap();
+        db.pragma_update(None, "user_version", 7).unwrap();
+        drop(db);
+
+        let cache = Cache::default();
+        cache.restore(&store);
+        assert!(cache.entries.lock().unwrap().is_empty());
+        let found = cache.find(Provider::Claude, &candidate(0, &path)).unwrap();
+        assert_eq!(found.title, "Port the config parser");
+        cache.save(&store, None).unwrap();
+        let again = Cache::default();
+        again.restore(&store);
+        assert_eq!(again.entries.lock().unwrap().len(), 1);
     }
 
     #[test]

@@ -312,6 +312,7 @@ mod tests {
             started_at: None,
             state: RemoteValue(state.into()),
             workflow: "CI".into(),
+            workflow_id: None,
         }
     }
 

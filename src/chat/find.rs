@@ -694,6 +694,10 @@ impl Pattern {
     pub fn is_empty(&self) -> bool {
         self.needle.is_empty()
     }
+    /// How many folded characters this pattern holds.
+    fn chars(&self) -> usize {
+        self.needle.len()
+    }
 }
 
 /// How a body reads.

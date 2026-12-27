@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     cell::{Cell, RefCell},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -98,7 +99,9 @@ fn storage_error(message: String) -> StagingError {
 }
 
 /// What a staging worker reports while it works: in a device window, how
-/// many of the image's bytes have reached the device, of how many.
+/// many of the image's bytes have reached the device, of how many. It is
+/// called while a file is read too, before any have, so that a slow read
+/// that goes on isn't taken for a stalled one.
 pub type Progress<'a> = &'a mut dyn FnMut(u64, u64);
 
 #[cfg(test)]
@@ -289,6 +292,8 @@ fn publish(
     active: &dyn Fn() -> Result<(), String>,
     transfer: &crate::device_service::file_upload::Cancellation,
 ) -> Result<crate::chat::Attachment, StagingError> {
+    let total = bytes.len() as u64;
+    progress(0, total);
     if !crate::device::is_remote() {
         return crate::chat::attachment_assets::stage_validated_while(
             bytes,
@@ -299,8 +304,6 @@ fn publish(
         )
         .map_err(storage_error);
     }
-    let total = bytes.len() as u64;
-    progress(0, total);
     crate::device_service::image_upload::send(
         bytes,
         name,
@@ -330,6 +333,29 @@ fn extension(format: image::ImageFormat) -> Result<&'static str, String> {
         image::ImageFormat::Gif => Ok("gif"),
         image::ImageFormat::WebP => Ok("webp"),
         _ => Err("Unsupported attachment image type".into()),
+    }
+}
+
+/// How much of a file is read before saying that its read goes on.
+const READ_PART: u64 = 256 * 1024;
+
+/// Reads `source` as [`crate::fs_safety::read_bounded`] does, calling `moved`
+/// after each part. Once that says that nobody waits, the rest isn't read.
+fn read_in_parts(
+    source: &mut impl Read,
+    limit: u64,
+    mut moved: impl FnMut() -> bool,
+) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    loop {
+        let left = limit.saturating_add(1).saturating_sub(bytes.len() as u64);
+        let part = source
+            .by_ref()
+            .take(left.min(READ_PART))
+            .read_to_end(&mut bytes)?;
+        if part == 0 || !moved() {
+            return Ok(bytes);
+        }
     }
 }
 
@@ -381,8 +407,11 @@ pub fn stage_file_active(
         return by_path(&path, progress);
     }
     ticket.check().map_err(StagingError::Refused)?;
-    let bytes = crate::fs_safety::read_bounded(&mut file, MAX_CLIPBOARD_IMAGE_BYTES)
-        .map_err(|e| StagingError::Failed(format!("Cannot read image {}: {e}", path.display())))?;
+    let bytes = read_in_parts(&mut file, MAX_CLIPBOARD_IMAGE_BYTES, || {
+        progress(0, metadata.len());
+        ticket.check().is_ok()
+    })
+    .map_err(|e| StagingError::Failed(format!("Cannot read image {}: {e}", path.display())))?;
     drop(file);
     ticket.check().map_err(StagingError::Refused)?;
     let actual = match super::image_decode::validate_attachment(&bytes) {
@@ -535,6 +564,45 @@ fn prune_old_images(directory: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slow read of a large image says that it goes on, part by part, and
+    /// ends early once nobody waits for it.
+    #[test]
+    fn a_long_read_reports_each_part_and_stops_when_nobody_waits() {
+        let source = vec![7u8; READ_PART as usize * 2 + 1];
+        let mut parts = 0;
+        let read = read_in_parts(&mut source.as_slice(), u64::MAX, || {
+            parts += 1;
+            true
+        });
+        assert!(read.unwrap() == source);
+        assert_eq!(parts, 3);
+
+        let read = read_in_parts(&mut source.as_slice(), u64::MAX, || false);
+        assert_eq!(read.unwrap().len() as u64, READ_PART);
+
+        // One byte past the bound tells a file that is too large.
+        let read = read_in_parts(&mut source.as_slice(), READ_PART, || true);
+        assert_eq!(read.unwrap().len() as u64, READ_PART + 1);
+    }
+
+    #[test]
+    fn staging_an_image_here_reports_its_read_and_its_write() {
+        let _admission = super::super::attachment_draft::test_admission();
+        let (ticket, _lease) = super::super::attachment_draft::admit().unwrap();
+        crate::chat::attachment_assets::with_test_image(|existing| {
+            let total = std::fs::metadata(&existing.path).unwrap().len();
+            let mut reports = Vec::new();
+            stage_file_active(
+                existing.path,
+                crate::agent::Provider::Codex,
+                &mut |received, total| reports.push((received, total)),
+                &ticket,
+            )
+            .unwrap();
+            assert_eq!(reports, [(0, total); 2]);
+        });
+    }
 
     #[test]
     fn cancelled_staging_does_not_read_a_selected_file_or_allocate_a_receipt() {

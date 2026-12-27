@@ -328,8 +328,8 @@ pub fn run_daemon_stop_confirmation(
                 exit_on_close_request: false,
                 ..window::Settings::default()
             });
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core =
+                crate::window_system::starting_core(window, cagents::settings::AppTheme::System);
             let (shell, task) = Shell::init((
                 core,
                 (

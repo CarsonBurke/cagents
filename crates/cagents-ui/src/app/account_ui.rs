@@ -4310,6 +4310,16 @@ struct ProviderChoices {
     present: usize,
 }
 
+/// How long an account's leading limit has until it resets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ResetCountdown {
+    /// Such as `2d 16h`, or `resets in 2d 16h` where it follows the age of an
+    /// old figure, which a bare time would read as part of.
+    pub text: String,
+    /// Which limit it is of, such as `5-hour: resets in 2h 14m`.
+    pub tip: String,
+}
+
 #[derive(Debug)]
 struct Choice {
     id: AccountId,
@@ -4318,9 +4328,9 @@ struct Choice {
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
-    /// How long the leading window has until it resets, such as `2d 16h`,
-    /// unless `detail` says when already.
-    resets_in: Option<String>,
+    /// How long the leading window has until it resets, unless `detail` says
+    /// when already.
+    resets_in: Option<ResetCountdown>,
     usage_fraction: Option<f32>,
     tone: ChipTone,
     /// What a conversation running on the account shows of it.
@@ -4395,6 +4405,10 @@ impl ProviderChoices {
                     .and_then(|(snapshot, summary)| {
                         shorter_summary_from(account, snapshot, summary, state.now_ms, display)
                     });
+            // An old figure says its age, as the status bar's list does.
+            let age = snapshot
+                .zip(window)
+                .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms));
             let resets_in = window
                 .filter(|window| {
                     out.is_none()
@@ -4403,7 +4417,14 @@ impl ProviderChoices {
                             .resets_at
                             .is_some_and(|at| at > unix_seconds(state.now_ms))
                 })
-                .and_then(|window| reset_countdown(window, state.now_ms));
+                .and_then(|window| {
+                    let left = reset_countdown(window, state.now_ms)?;
+                    let sentence = format!("resets in {left}");
+                    Some(ResetCountdown {
+                        tip: format!("{}: {sentence}", account::summary_label(window)),
+                        text: if age.is_some() { sentence } else { left },
+                    })
+                });
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
                     detail.push("No usage available".into())
@@ -4422,12 +4443,7 @@ impl ProviderChoices {
                 }
                 _ => detail.extend(off_plan.map(|snapshot| snapshot.off_plan_label().to_owned())),
             }
-            // An old figure says its age, as the status bar's list does.
-            detail.extend(
-                snapshot
-                    .zip(window)
-                    .and_then(|(snapshot, window)| updated(snapshot, window, state.now_ms)),
-            );
+            detail.extend(age);
             let third_party_gauge = (provider == Provider::Antigravity
                 && snapshot.is_some_and(|snapshot| {
                     snapshot.windows.iter().any(account::is_special_allowance)
@@ -4483,7 +4499,7 @@ pub(super) struct ChatAccount<'a> {
     pub shorter: Option<&'a ShorterSummary>,
     /// How long its leading window has until it resets, where known and the
     /// reader wants it said.
-    pub resets_in: Option<&'a str>,
+    pub resets_in: Option<&'a ResetCountdown>,
     pub selected: bool,
     /// The displayed usage fraction of the leading window, for its ring.
     pub usage_fraction: Option<f32>,
@@ -4541,7 +4557,7 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 label: &choice.label,
                 detail: &choice.detail,
                 shorter: choice.shorter.as_ref(),
-                resets_in: choice.resets_in.as_deref().filter(|_| says_reset),
+                resets_in: choice.resets_in.as_ref().filter(|_| says_reset),
                 selected: current == Some(index),
                 usage_fraction: choice.usage_fraction,
                 tone: choice.tone,

@@ -523,7 +523,7 @@ fn quoted_lines(
         None => selectable_prose::text(highlight.all(quote.code()), size, font, target, None),
     };
     // The chip shortens it, and the message says it in full.
-    let heading = design::caption(quote.heading().to_owned())
+    let heading = design::caption(quote.heading())
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .into();
     let mut lines = vec![heading, code];
@@ -1572,14 +1572,27 @@ const PREFETCH_SCREENS: f32 = 2.0;
 /// together, the way a reader sees it. Letting the editor paint its own filled
 /// bordered box inside that surface is what produced a box inside a box, which
 /// is most of what made the old composer look like stacked slabs.
+///
+/// Only a high-contrast theme, which marks every focus, rings the draft while
+/// it holds keyboard focus, as it rings any text field.
 fn composer_editor_style(
     theme: &cosmic::Theme,
-    _status: iced::widget::text_editor::Status,
+    status: iced::widget::text_editor::Status,
 ) -> iced::widget::text_editor::Style {
     let cosmic = theme.cosmic();
+    let focused = matches!(status, iced::widget::text_editor::Status::Focused { .. });
+    let border = if focused && cosmic.is_high_contrast {
+        iced::Border {
+            radius: design::RADIUS_S.into(),
+            width: design::BORDER_WIDTH,
+            color: design::focused_edge(theme, design::hairline(theme)),
+        }
+    } else {
+        iced::Border::default()
+    };
     iced::widget::text_editor::Style {
         background: iced::Background::Color(iced::Color::TRANSPARENT),
-        border: iced::Border::default(),
+        border,
         placeholder: design::field_placeholder_color(theme),
         value: design::field_text_color(theme),
         selection: cosmic.accent.base.into(),
@@ -2641,22 +2654,6 @@ enum CompletionKey {
     /// Enter does.
     Confirm,
     Dismiss,
-}
-
-/// What the composer says of the skills a draft names that `reach` leaves
-/// unloaded, or `None` when it loads them all.
-fn unloaded_hint(unloaded: &[&str], reach: chat::SkillReach) -> Option<String> {
-    let rule = match reach {
-        _ if unloaded.is_empty() => return None,
-        chat::SkillReach::Leading => "only a skill that starts the message is loaded with it",
-        chat::SkillReach::First => "only the first skill a message names is loaded with it",
-        chat::SkillReach::Anywhere => return None,
-    };
-    let verb = if unloaded.len() == 1 { "goes" } else { "go" };
-    Some(format!(
-        "{} {verb} as plain text: {rule}",
-        unloaded.join(", ")
-    ))
 }
 
 /// The completion list as the keyboard sees it: the highlighted choice,

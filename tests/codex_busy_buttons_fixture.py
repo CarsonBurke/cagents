@@ -63,6 +63,41 @@ class BusyButtonsFixture(unittest.TestCase):
         self.assertFalse(any(frame.get("method") == "turn/completed"
                              and frame["params"]["threadId"] == scenario.parent for frame in replies))
 
+    def test_a_prompt_is_reported_as_its_turns_first_item(self):
+        asked = [{"type": "text", "text": "failed-turn"}]
+        for peer in ("Scenario", "SaturatedChildren"):
+            with self.subTest(peer=peer):
+                scenario = PEER[peer]()
+                replies = scenario.request({"id": 17, "method": "turn/start", "params": {
+                    "threadId": scenario.parent, "clientUserMessageId": "client-1", "input": asked,
+                }}, "/fixture/home/.codex")
+                turn = replies[0]["result"]["turn"]["id"]
+                message = {"id": f"{turn}-user", "type": "userMessage", "content": asked,
+                           "clientId": "client-1"}
+                started, reported = replies[1:3]
+                self.assertEqual((started["method"], started["params"]["turn"]["items"]),
+                                 ("turn/started", []))
+                self.assertEqual(reported, {"method": "item/completed", "params": {
+                    "threadId": scenario.parent, "turnId": turn, "item": message}})
+                self.assertEqual(sum(frame.get("params", {}).get("item", {}).get("type") == "userMessage"
+                                     for frame in replies), 1)
+
+    def test_a_reopened_conversation_still_has_its_prompt(self):
+        for prompt, status in (("failed-turn", "completed"), ("request-limit", "inProgress")):
+            with self.subTest(prompt=prompt):
+                scenario = PEER["Scenario"]()
+                asked = [{"type": "text", "text": prompt}]
+                scenario.request({"id": 17, "method": "turn/start", "params": {
+                    "threadId": scenario.parent, "input": asked,
+                }}, "/fixture/home/.codex")
+                [resumed] = scenario.request({"id": 18, "method": "thread/resume", "params": {
+                    "threadId": scenario.parent,
+                }}, "/fixture/home/.codex")
+                [turn] = resumed["result"]["initialTurnsPage"]["data"]
+                self.assertEqual(turn["status"], status)
+                self.assertEqual(turn["items"], [
+                    {"id": f"{turn['id']}-user", "type": "userMessage", "content": asked}])
+
     def test_authentication_refusal_is_a_parent_rpc_error_without_child_activity(self):
         scenario = PEER["Scenario"]()
         replies = scenario.request({"id": 17, "method": "turn/start", "params": {

@@ -3,11 +3,13 @@
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 import sys
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 import uuid
 from unittest import mock
@@ -473,6 +475,60 @@ class PermissionReviewerTests(unittest.TestCase):
             self.assertNotIn("item/commandExecution/requestApproval", [frame.get("method") for frame in frames])
             self.assertIsNone(scenario.approval)
 
+
+class RetainedServerTests(unittest.TestCase):
+    @staticmethod
+    def user_agent(path, version):
+        """What a client of `version` is told as it connects."""
+        deadline = time.monotonic() + HANG_GUARD
+        while not path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        frame = json.dumps({"id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": "cagents", "version": version}}}).encode()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(HANG_GUARD)
+            while True:
+                try:
+                    connection.connect(str(path))
+                    break
+                except ConnectionRefusedError:
+                    # Bound, and about to listen.
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
+            connection.sendall(b"GET / HTTP/1.1\r\nSec-WebSocket-Key: a2V5\r\n\r\n")
+            with connection.makefile("rb") as stream:
+                while stream.readline() != b"\r\n":
+                    pass
+                # Masked with zeros, as a client's frame has to be masked.
+                connection.sendall(b"\x81\xfe" + len(frame).to_bytes(2, "big") + bytes(4) + frame)
+                length = stream.read(2)[1]
+                if length == 126:
+                    length = int.from_bytes(stream.read(2), "big")
+                return json.loads(stream.read(length))["result"]["userAgent"]
+
+    def test_the_user_agent_names_the_client_that_asks(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            root = Path(directory)
+            home, runtime = root / "home", root / "rt"
+            home.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            (root / "codex-fixture.json").write_text(json.dumps({"retained": True}))
+            path = runtime / "control.sock"
+            server = subprocess.Popen(
+                [sys.executable, "-I", str(FIXTURES / "rehearsal-codex.py"),
+                 "app-server", "--listen", f"unix://{path}"],
+                env={"PATH": "/usr/bin:/bin", "HOME": str(home), "CODEX_HOME": str(home),
+                     "CAGENTS_TOOL_ROWS_FIXTURE_ROOT": str(root), "XDG_RUNTIME_DIR": str(runtime)})
+            try:
+                agents = [self.user_agent(path, version) for version in ("0.2.21", "0.2.22")]
+            finally:
+                server.kill()
+                server.wait(HANG_GUARD)
+            for agent, version in zip(agents, ("0.2.21", "0.2.22")):
+                self.assertTrue(agent.endswith(f"(cagents; {version})"), agent)
+            self.assertEqual(len({agent.split()[0] for agent in agents}), 1)
 
 class StdioProbeTests(unittest.TestCase):
     def test_account_probe_answers_without_stderr_or_persisted_conversation(self):

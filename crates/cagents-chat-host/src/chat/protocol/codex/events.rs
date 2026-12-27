@@ -667,14 +667,17 @@ impl Codex {
                             .expect("account identity was verified above")
                             .to_owned(),
                     });
-                    if self
-                        .retained_identity
-                        .as_ref()
-                        .is_some_and(|retained| Some(retained) != identity.as_ref())
-                    {
-                        return Err("Retained Codex server identity changed".into());
-                    }
-                    self.server_identity = identity;
+                    self.server_identity = match &self.retained_identity {
+                        // The holder goes on by the identity it confirmed, and
+                        // refuses any other. It can be of an earlier version.
+                        Some(retained) => {
+                            if !identity.is_some_and(|identity| identity.is_same_server(retained)) {
+                                return Err("Retained Codex server identity changed".into());
+                            }
+                            Some(retained.clone())
+                        }
+                        None => identity,
+                    };
                     step.writes
                         .push(json!({"method":"initialized","params":{}}));
                     if self.restore.is_some() {

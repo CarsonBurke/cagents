@@ -1010,7 +1010,7 @@ data class QueuedMessage(
     val text: String = "",
     /** The names of files that go with it; [text] names its images itself. */
     val files: List<String> = emptyList(),
-    /** Already sent into the running turn, for the agent to read at its next step: it can't be removed. */
+    /** Already with the agent, which reads it at its next step: it can't be removed. */
     @SerialName("with_agent") val withAgent: Boolean = false,
 )
 

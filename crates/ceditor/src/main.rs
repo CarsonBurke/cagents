@@ -11,7 +11,7 @@ mod notifications_ui;
 mod preferences;
 
 use clap::Parser;
-use cosmic::{Core, app::cosmic::Cosmic, iced};
+use cosmic::{app::cosmic::Cosmic, iced};
 use std::path::PathBuf;
 
 #[cfg(feature = "development")]
@@ -189,8 +189,10 @@ fn run(
             };
             window_settings.platform_specific.application_id = APPLICATION_ID.to_owned();
             let (window, open) = iced::window::open(window_settings);
-            let mut core = Core::default();
-            core.set_main_window_id(Some(window));
+            let core = cagents_ui_kit::window_system::starting_core(
+                window,
+                cagents::settings::AppTheme::System,
+            );
             let (shell, initialize) = Shell::init((core, flags.clone()));
             (
                 shell,

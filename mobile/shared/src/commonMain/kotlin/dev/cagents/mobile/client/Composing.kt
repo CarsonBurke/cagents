@@ -116,5 +116,22 @@ fun sendNowCaption(state: SendNow?): String? = when (state) {
     SendNow.Unknown, null -> null
 }
 
-/** The label of the control that hands every queued message to the running turn. */
-fun sendQueueNowLabel(queued: Int): String = if (queued == 1) "Send now" else "Send all $queued now"
+/**
+ * What the queue is, and when it goes: [withAgent] messages at the agent's next step, and [waiting] ones after this
+ * turn, or when the person sends them if none runs.
+ */
+fun queueTitle(waiting: Int, withAgent: Int, busy: Boolean): String = when {
+    waiting == 0 && withAgent == 1 -> "Queued for the agent's next step"
+    waiting == 0 -> "$withAgent queued for the agent's next step"
+    withAgent > 0 -> "$withAgent queued for the agent's next step, $waiting " + if (busy) "for after this turn" else "waiting for you"
+    !busy -> "$waiting queued, waiting for you"
+    waiting == 1 -> "Queued for after this turn"
+    else -> "$waiting queued for after this turn"
+}
+
+/** The label of the control that sends the [waiting] messages now, beside any [withAgent] ones it has nothing to do for. */
+fun sendQueueNowLabel(waiting: Int, withAgent: Int): String = when {
+    withAgent > 0 -> "Send $waiting now"
+    waiting == 1 -> "Send now"
+    else -> "Send all $waiting now"
+}

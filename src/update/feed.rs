@@ -198,8 +198,8 @@ impl Feed {
     }
 
     /// The version of the nightly offered to those who want them, if there is
-    /// one. As with the latest release, nobody signs which one it is, only the
-    /// release itself.
+    /// one and it was not withheld. As with the latest release, nobody signs
+    /// which one it is, only the release itself.
     pub(super) fn nightly(
         &self,
         cancellation: &CancellationToken,
@@ -207,6 +207,8 @@ impl Feed {
         #[derive(Deserialize)]
         struct Named {
             version: String,
+            #[serde(default)]
+            withheld: Option<String>,
         }
         let named = match self.fetch(
             NIGHTLY,
@@ -220,7 +222,14 @@ impl Feed {
             Err(error) => return Err(error),
         };
         match serde_json::from_slice(&named) {
-            Ok(Named { version }) if stable_version(&version).is_ok() => Ok(Some(version)),
+            Ok(Named { version, withheld })
+                if stable_version(&version).is_ok()
+                    && withheld
+                        .as_deref()
+                        .is_none_or(|it| stable_version(it).is_ok()) =>
+            {
+                Ok(Some(version).filter(|version| withheld.as_ref() != Some(version)))
+            }
             _ => {
                 tracing::warn!("ignored a name of the newest nightly that is no version");
                 Ok(None)
@@ -1222,8 +1231,19 @@ mod tests {
         // Also for somebody who has what everybody is offered already.
         assert_eq!(found(true, "0.2.21").as_deref(), Some("0.2.22"));
         assert_eq!(found(true, "0.2.22"), None);
-        // An older, unpublished or unreadable one leaves what everybody gets.
-        for named in [r#"{"version":"0.2.19"}"#, r#"{"version":"0.2.23"}"#, "{"] {
+        // One before it that was withheld makes no difference to it.
+        name(r#"{"version":"0.2.22","withheld":"0.2.21"}"#);
+        assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.22"));
+        // An older, withheld, unpublished or unreadable one leaves what everybody
+        // gets.
+        for named in [
+            r#"{"version":"0.2.19"}"#,
+            r#"{"version":"0.2.22","withheld":"0.2.22"}"#,
+            r#"{"version":"0.2.22","withheld":22}"#,
+            r#"{"version":"0.2.22","withheld":"all"}"#,
+            r#"{"version":"0.2.23"}"#,
+            "{",
+        ] {
             name(named);
             assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.21"), "{named}");
         }

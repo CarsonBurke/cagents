@@ -17,16 +17,18 @@ const PASTED_WITHOUT_IMAGES: &str =
     "Two attachments are already loading. Pasted the text without its images.";
 const PASTED_WITHOUT_IMAGES_SEND_AGAIN: &str =
     "Pasted text without its images. Send stopped. Send it again when ready.";
+// Attempts that timed out may be what keeps these workers busy, long after
+// the composer said so and stopped showing them as loading.
 const CHOOSER_WORKERS_BUSY: &str =
-    "Earlier file checks are still running. Try attaching again when they finish.";
+    "Earlier file checks haven't finished and may be stuck. Try attaching again in a moment.";
 const CLIPBOARD_WORKERS_BUSY: &str =
-    "Earlier image pastes are still loading. Try pasting again when they finish.";
+    "Earlier image pastes haven't finished and may be stuck. Try pasting again in a moment.";
 const CLIPBOARD_IMAGE_SKIPPED: &str =
     "Pasted the text without its image. Try pasting the image again once earlier pastes finish.";
 const CHOICE_TIMED_OUT: &str =
     "Timed out while loading the selected files. Try attaching them again.";
 const DROP_WORKERS_BUSY: &str =
-    "Earlier file checks are still running. Inserted the dropped paths as text.";
+    "Earlier file checks haven't finished and may be stuck. Inserted the dropped paths as text.";
 const DEVICE_DROP_WORKERS_BUSY: &str =
     "Earlier files are still being sent. Drop the files again when they finish.";
 
@@ -1067,6 +1069,10 @@ fn stage_files(
             path,
             provider,
             &mut |received, total| {
+                if !crate::device::is_remote() {
+                    activity.moved();
+                    return;
+                }
                 activity.progress(received, total);
                 file_total = total;
                 progress(
@@ -1168,6 +1174,12 @@ impl StagingActivity {
             file: Some(path.to_owned()),
             extra: Duration::ZERO,
         });
+    }
+
+    /// A file staged on this computer got further. Nothing is sent, so there
+    /// is no share to show, and no step may take longer than a stalled one.
+    fn moved(&self) {
+        self.0.send_modify(|step| step.extra = Duration::ZERO);
     }
 
     /// The device holds `received` bytes of `total`.
@@ -1496,22 +1508,17 @@ impl Runtime {
 
     fn report_attachment_error(&mut self, error: clipboard_image::StagingError) {
         match error {
-            clipboard_image::StagingError::TimedOut(notice) => {
-                // A successful retry clears the timeout. A Send stopped by
-                // it still needs a new, explicit Submit.
-                let note =
-                    if self.update_standing_note(composer_note::Standing::SendAgain, SEND_AGAIN) {
-                        format!("{notice} Send it again when ready.")
-                    } else {
-                        notice
-                    };
-                self.note_attempt(note);
+            // A successful retry clears the timeout. A Send stopped by it
+            // still needs a new, explicit Submit.
+            clipboard_image::StagingError::TimedOut(notice)
+                if self.update_standing_note(composer_note::Standing::SendAgain, SEND_AGAIN) =>
+            {
+                self.note_attempt(format!("{notice} Send it again when ready."));
             }
             // It is about the draft, so it is said there rather than as a
             // failure of the conversation, which goes on without it.
-            clipboard_image::StagingError::Refused(_)
-            | clipboard_image::StagingError::Failed(_) => {
-                let failed = matches!(error, clipboard_image::StagingError::Failed(_));
+            error => {
+                let failed = !matches!(error, clipboard_image::StagingError::Refused(_));
                 let notice = sentence(error.to_string());
                 // An empty draft has nothing to send again, which hides
                 // what is said of sending it.
@@ -2300,6 +2307,10 @@ impl Cagents {
                         image,
                         provider,
                         &mut |received, total| {
+                            if !crate::device::is_remote() {
+                                activity.moved();
+                                return;
+                            }
                             activity.progress(received, total);
                             progress(received, total);
                         },
@@ -2748,6 +2759,13 @@ impl Cagents {
                     runtime.note_attempt(
                         "Two attachments are already loading. Wait for them before attaching more.",
                     );
+                    return Task::none();
+                }
+                // Say so before anyone goes looking for files that can't be
+                // taken. The chooser holds no worker while it is open, so
+                // what is chosen is still checked for one.
+                if let Err(busy) = StagingLane::Paths.try_acquire(CHOOSER_WORKERS_BUSY) {
+                    runtime.note_attempt(busy.to_string());
                     return Task::none();
                 }
                 let Some(id) = runtime.begin_attachment_choice() else {
@@ -3614,6 +3632,61 @@ pub(super) mod tests {
         }
     }
 
+    /// With both path workers held, by checks that may have timed out, the
+    /// chooser doesn't open for files that couldn't be taken.
+    #[test]
+    fn the_chooser_stays_closed_while_no_path_worker_is_free() {
+        let _admission = attachment_draft::test_admission();
+        let held = [CHOOSER_WORKERS_BUSY; 2].map(|busy| StagingLane::Paths.try_acquire(busy));
+        assert!(held.iter().all(Result::is_ok));
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat_for_provider(&mut app, Provider::Claude, Some("held-chooser"));
+        let target = chat_runtime(&app, card).target;
+        Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot)
+            .capabilities
+            .attachments = true;
+
+        let task = app.handle_chat_ui(Action::Attach(target));
+        assert_eq!(task.units(), 0);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.choosing_attachments());
+        assert_eq!(runtime.composer_note(), Some(CHOOSER_WORKERS_BUSY));
+
+        drop(held);
+        drop(app.handle_chat_ui(Action::Attach(target)));
+        assert!(chat_runtime(&app, card).choosing_attachments());
+    }
+
+    /// An image read on this computer tells whoever waits for it that it goes
+    /// on, and shows no share, since nothing is sent.
+    #[test]
+    fn staging_an_image_here_goes_on_without_a_share_to_show() {
+        let _admission = attachment_draft::test_admission();
+        chat::attachment_assets::with_test_image(|image| {
+            let (worker, _lease) = attachment_draft::admit().unwrap();
+            let (steps, mut updates) = watch::channel(StagingStep::default());
+            let activity = StagingActivity(steps);
+            activity.progress(0, 1);
+            assert!(updates.borrow_and_update().extra > Duration::ZERO);
+            activity.moved();
+            assert!(updates.has_changed().unwrap());
+            assert_eq!(updates.borrow_and_update().extra, Duration::ZERO);
+
+            let mut attachments = Vec::new();
+            stage_files(
+                vec![(image.path.clone(), 0)],
+                Provider::Claude,
+                Box::new(|_, _| panic!("nothing is sent from this computer's window")),
+                &worker,
+                &activity,
+                &mut attachments,
+            )
+            .unwrap();
+            assert_eq!(attachments.len(), 1);
+            assert_eq!(updates.borrow().extra, Duration::ZERO);
+        });
+    }
+
     #[test]
     fn busy_clipboard_workers_fall_back_to_the_native_text_read() {
         let _admission = attachment_draft::test_admission();
@@ -4216,10 +4289,26 @@ pub(super) mod tests {
         }
     }
 
-    /// Pasting again answers a picture that couldn't be saved. One that was
-    /// already loading beside it doesn't.
+    /// Pasting again answers a picture that couldn't be saved, or took too
+    /// long. One that was already loading beside it doesn't.
     #[test]
     fn a_later_paste_that_lands_ends_what_was_said_of_a_failed_one() {
+        use clipboard_image::StagingError::{Failed, TimedOut};
+        for (error, note) in [
+            (
+                Failed("Cannot save the pasted image.".into()),
+                "Cannot save the pasted image.",
+            ),
+            (
+                TimedOut("Timed out while saving the pasted image. Try pasting it again.".into()),
+                "Timed out while saving the pasted image. Try pasting it again.",
+            ),
+        ] {
+            a_later_paste_that_lands_ends(error, note);
+        }
+    }
+
+    fn a_later_paste_that_lands_ends(error: clipboard_image::StagingError, note: &str) {
         let _admission = attachment_draft::test_admission();
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let card = live_chat_for_provider(&mut app, Provider::Claude, Some("picture-again"));
@@ -4234,14 +4323,8 @@ pub(super) mod tests {
         };
         let beside = paste(&mut app);
         let failed = paste(&mut app);
-        saved(
-            &mut app,
-            failed,
-            Err(clipboard_image::StagingError::Failed(
-                "Cannot save the pasted image.".into(),
-            )),
-        );
-        let note = Some("Cannot save the pasted image.");
+        saved(&mut app, failed, Err(error));
+        let note = Some(note);
         assert_eq!(chat_runtime(&app, card).composer_note(), note);
 
         saved(
@@ -4552,7 +4635,7 @@ pub(super) mod tests {
                     drop(app.update(file_answer(next).await));
                     assert_eq!(
                         chat_runtime(&app, card).composer_note(),
-                        Some("Earlier file checks are still running. Inserted the dropped paths as text. Send it again when ready.")
+                        Some("Earlier file checks haven't finished and may be stuck. Inserted the dropped paths as text. Send it again when ready.")
                     );
 
                     release_first.send(()).unwrap();
