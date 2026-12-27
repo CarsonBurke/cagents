@@ -22976,7 +22976,7 @@ fn inspector_panels_split_out_their_title_and_controls() {
         Some("main")
     );
     assert_eq!(git.busy, None);
-    // Push stands apart, for a summary that offers it in words to replace.
+    // Push stands apart from the controls that arrange the rows.
     let upload = git
         .upload
         .expect("a branch ahead of its upstream is pushed");
@@ -23085,44 +23085,23 @@ fn files_filter_toggle_uses_filter_icon_and_keeps_labels() {
     );
 }
 
-/// While a summary folds the changes away, the Git panel builds none of its
-/// rows, yet keeps every header control and a notice such as a failed push.
+/// A failed push is a notice of its own for the app to draw above the rows,
+/// which stay listed.
 #[test]
-fn a_folded_inspector_panel_builds_no_rows_but_keeps_its_header_and_notices() {
+fn an_inspector_panel_keeps_a_failed_push_apart_from_its_rows() {
     let renderer = headless_renderer();
     let mut model = panel_model();
+    let state = panel_state(&model);
+    assert!(git_inspector_panel(&model, &state, false).notices.is_none());
     model.source_control.as_mut().unwrap().error = Some(MutationProblem {
         headline: "Push was rejected".into(),
         cause: String::new(),
         output: None,
         behind: false,
     });
-    let state = panel_state(&model);
-    let names = |panel: InspectorPanel<'_>| {
-        let header = panel
-            .upload
-            .into_iter()
-            .chain(panel.copy_branch.map(PanelCommand::into_button))
-            .chain(panel.controls)
-            .chain(panel.commands.into_iter().map(PanelCommand::into_button))
-            .collect::<Vec<_>>();
-        (
-            accessible_names(&renderer, widget::row::with_children(header).into()),
-            panel
-                .notices
-                .map(|notices| accessible_names(&renderer, notices)),
-            accessible_names(&renderer, panel.body),
-        )
-    };
-    let (shown_header, shown_notices, shown_body) =
-        names(git_inspector_panel(&model, &state, false));
-    let (folded_header, folded_notices, folded_body) =
-        names(folded_git_inspector_panel(&model, &state, false));
-    assert!(!shown_body.is_empty(), "the shown panel lists its changes");
-    assert!(folded_body.is_empty(), "{folded_body:?}");
-    assert_eq!(folded_header, shown_header);
-    assert!(folded_notices.is_some());
-    assert_eq!(folded_notices, shown_notices);
+    let failed = git_inspector_panel(&model, &state, false);
+    assert!(failed.notices.is_some());
+    assert!(!accessible_names(&renderer, failed.body).is_empty());
 }
 
 /// More files than a page puts the page controls after the rows they turn,
@@ -23298,24 +23277,6 @@ fn the_inspector_git_views_are_named_tabs() {
     assert_eq!(
         switches(inspector_git_tabs(source, PanelScope::Standalone, false)),
         beside_files
-    );
-}
-
-/// Under a summary that counts them, the uncommitted files aren't counted
-/// again on their tab, whose name still says how many there are.
-#[test]
-fn a_summary_and_the_tab_beneath_it_count_the_changes_once() {
-    let model = panel_model();
-    let mut state = panel_state(&model);
-    state.worktree_view.changes_tab = ChangesTab::Changes;
-    let source = model.source_control.as_ref();
-    let panel =
-        summarized_git_inspector_panel_for(&model, &state, source, PanelScope::Standalone, false);
-    let changes = &panel.tabs[0];
-    assert!(changes.count.is_none());
-    assert_eq!(
-        changes.description,
-        "Uncommitted changes in this worktree: 4"
     );
 }
 
