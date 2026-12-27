@@ -32,6 +32,15 @@ pub struct Sweep<'a> {
     pub now_ms: i64,
 }
 
+/// The file name and conversation that the copies of a transcript share. Some
+/// helpers' files have the same name in every conversation.
+fn kept_as(transcript: &Transcript) -> (Option<OsString>, Option<String>) {
+    (
+        transcript.path.file_name().map(OsStr::to_owned),
+        find::claude_conversation(&transcript.path).map(str::to_owned),
+    )
+}
+
 /// Reads what is new in every transcript into a [`Store`].
 pub struct Counter {
     store: Store,
@@ -111,13 +120,13 @@ impl Counter {
             }
         }
         self.running = sweep.running;
-        self.pending = find::order(
-            found
-                .into_iter()
-                .filter(|transcript| self.wants(transcript))
-                .collect(),
-        );
-        self.ended.clear();
+        let ended = std::mem::take(&mut self.ended);
+        let (ended, rest): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .filter(|transcript| self.wants(transcript))
+            .partition(|transcript| ended.contains(&transcript.path));
+        self.pending = find::order(rest);
+        self.put_first(ended);
         self.before_ms = self.progress.at_ms;
         self.progress.at_ms = Some(sweep.now_ms);
         self.unsaved = true;
@@ -125,43 +134,42 @@ impl Counter {
     }
 
     /// Takes the totals a conversation reported at the end of a turn, and
-    /// puts its transcripts first.
+    /// puts its transcripts first, those under any of the `roots`.
     pub fn settle(
         &mut self,
         turn: &Turn<'_>,
-        transcript: Option<(&Root, &Path)>,
+        transcript: Option<&Path>,
+        roots: &[Root],
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         self.store.settle(turn)?;
         if turn.now.cost.is_some() {
             self.settled.insert(turn.session.to_owned(), turn.now.at_ms);
         }
-        if let Some((root, path)) = transcript {
-            let mut found = find::of_conversation(root, path, cancel);
+        if let Some(path) = transcript {
+            let mut found = find::of_conversation(roots, turn.provider, path, cancel);
             let paths: HashSet<PathBuf> = found.iter().map(|found| found.path.clone()).collect();
             found.retain(|transcript| self.wants(transcript));
-            // The copies it was continued from still count first.
-            let names: HashSet<OsString> = found
-                .iter()
-                .filter_map(|transcript| transcript.path.file_name())
-                .map(OsStr::to_owned)
-                .collect();
-            for transcript in std::mem::take(&mut self.pending) {
-                let copied = transcript.path.file_name();
-                if paths.contains(&transcript.path) {
-                    self.ended.remove(&transcript.path);
-                } else if copied.is_some_and(|name| names.contains(name)) {
-                    found.push(transcript);
-                } else {
-                    self.pending.push_back(transcript);
-                }
-            }
-            for transcript in find::order(found).into_iter().rev() {
-                self.ended.insert(transcript.path.clone());
-                self.pending.push_front(transcript);
-            }
+            // Copies of it kept elsewhere may have to count before it, too.
+            let kept: HashSet<_> = found.iter().map(kept_as).collect();
+            let (copies, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+                .into_iter()
+                .filter(|transcript| !paths.contains(&transcript.path))
+                .partition(|transcript| kept.contains(&kept_as(transcript)));
+            self.pending = rest.into();
+            self.ended.retain(|path| !paths.contains(path));
+            found.extend(copies);
+            self.put_first(found);
         }
         Ok(())
+    }
+
+    /// Has the transcripts of a turn that ended read before all others.
+    fn put_first(&mut self, transcripts: Vec<Transcript>) {
+        for transcript in find::order(transcripts).into_iter().rev() {
+            self.ended.insert(transcript.path.clone());
+            self.pending.push_front(transcript);
+        }
     }
 
     fn wants(&self, transcript: &Transcript) -> bool {

@@ -113,7 +113,7 @@ impl Fixture {
             },
         };
         counter
-            .settle(&turn, Some((root, &path)), &AtomicBool::new(false))
+            .settle(&turn, Some(&path), &self.roots, &AtomicBool::new(false))
             .unwrap();
     }
 }
@@ -273,19 +273,73 @@ fn a_copy_counts_for_the_account_it_was_made_from() {
 }
 
 #[test]
+fn a_turn_that_moved_to_another_account_counts_for_both() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}.jsonl");
+    fixture.respond(0, &name, "one", 1);
+    let mut counter = fixture.counter();
+    fixture.sweep(&mut counter, &[(CHAT, START)], LATER);
+    assert_eq!(responses(&mut counter), 0);
+    assert!(counter.idle());
+
+    fixture.respond(1, &name, "one", 1);
+    fixture.respond(1, &name, "two", 2);
+    fixture.settle(&mut counter, 1);
+    read(&mut counter, LATER);
+    let each = [("claude:a".to_owned(), 1), ("claude:b".to_owned(), 1)];
+    assert_eq!(by_account(&mut counter), each);
+}
+
+#[test]
+fn a_copy_written_at_the_same_time_counts_for_the_account_it_was_made_from() {
+    let fixture = Fixture::new();
+    let name = format!("{CHAT}/subagents/agent-a.jsonl");
+    for account in [0, 1] {
+        fixture.respond(account, &name, "one", 1);
+        fixture.modified(account, &name, 1_000);
+        // File systems tell apart when files were made by some milliseconds.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let mut counter = fixture.counter();
+    fixture.sweep(&mut counter, &[], LATER);
+    assert_eq!(by_account(&mut counter), [("claude:a".to_owned(), 1)]);
+}
+
+#[test]
 fn a_turn_is_saved_once_it_is_read_while_more_waits() {
     let fixture = Fixture::new();
     let name = format!("{CHAT}.jsonl");
     fixture.respond(0, &name, "one", 1);
     fixture.respond(0, "other.jsonl", "two", 2);
     fixture.modified(0, &name, 1_000);
+    for swept_since in [false, true] {
+        let path = fixture.folder.path().join(format!("{swept_since}.sqlite3"));
+        let mut counter = Counter::open(&path).unwrap();
+        fixture.look(&mut counter, &[(CHAT, START)], LATER);
+        fixture.settle(&mut counter, 0);
+        if swept_since {
+            fixture.look(&mut counter, &[(CHAT, START)], LATER);
+        }
+        counter.step(LATER, &AtomicBool::new(false)).unwrap();
+        assert!(!counter.idle());
+        let saved: Vec<_> = counter.store().places().unwrap().into_keys().collect();
+        assert_eq!(saved, [fixture.transcript(0, &name)], "{swept_since}");
+    }
+}
+
+#[test]
+fn a_turn_does_not_wait_for_another_chats_file_of_the_same_name() {
+    let fixture = Fixture::new();
+    let journal = |chat: &str| format!("{chat}/subagents/workflows/run/journal.jsonl");
+    fixture.respond(0, &format!("{CHAT}.jsonl"), "one", 1);
+    fixture.respond(0, &journal(CHAT), "two", 2);
+    fixture.respond(0, &journal("other"), "six", 3);
     let mut counter = fixture.counter();
     fixture.look(&mut counter, &[(CHAT, START)], LATER);
     fixture.settle(&mut counter, 0);
-    counter.step(LATER, &AtomicBool::new(false)).unwrap();
-    assert!(!counter.idle());
-    let saved: Vec<_> = counter.store().places().unwrap().into_keys().collect();
-    assert_eq!(saved, [fixture.transcript(0, &name)]);
+    let own = [format!("{CHAT}.jsonl"), journal(CHAT)];
+    let own = own.map(|name| fixture.transcript(0, &name));
+    assert_eq!(counter.ended, HashSet::from(own));
 }
 
 #[test]
@@ -318,7 +372,8 @@ fn a_running_chat_is_counted_when_its_turn_ends() {
                     ..Live::default()
                 },
             },
-            Some((&fixture.roots[0], &path)),
+            Some(&path),
+            &fixture.roots,
             &AtomicBool::new(false),
         )
         .unwrap();
