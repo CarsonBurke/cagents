@@ -472,8 +472,9 @@ Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- The header names the pane's branch and ends with the inspector toggle. Press
-  the name to fold the section beneath. For a pane on another computer the header
+- The header names the pane's branch and ends with the inspector toggle. In a
+  terminal or an editor, press the name to fold the section beneath; in a chat,
+  press it for the folder's details. For a pane on another computer the header
   names that computer instead. It names the pane's folder when the section beneath
   shows a different worktree, or when you moved another section above that one;
   press either for the folder's details.
