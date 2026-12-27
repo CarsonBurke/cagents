@@ -13,6 +13,7 @@ use cagents::*;
 use cagents_fixture_workspace as fixture_workspace;
 use cagents_git_watch as git_watch;
 use cagents_window_store as persistence;
+use cagents_window_store::damaged_database;
 
 pub mod daemon {
     pub use cagents::daemon::*;

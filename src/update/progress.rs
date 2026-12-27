@@ -21,7 +21,8 @@ use std::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Edge {
+#[doc(hidden)]
+pub enum Edge {
     Changed,
     Unavailable,
 }
@@ -342,7 +343,8 @@ fn watch_edge(
     }
 }
 
-pub(super) fn watch_paths(
+#[doc(hidden)]
+pub fn watch_paths(
     paths: Vec<PathBuf>,
     directories: &[PathBuf],
     report: impl Fn(Edge) + Send + 'static,
@@ -365,7 +367,8 @@ pub(super) fn watch_paths(
     Ok(watcher)
 }
 
-pub(super) fn watch_lease(
+#[doc(hidden)]
+pub fn watch_lease(
     path: &Path,
     report: impl FnOnce(Edge) + Send + 'static,
 ) -> Result<(), UpdateError> {

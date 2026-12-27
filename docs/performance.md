@@ -407,11 +407,11 @@ tests and headless `frame_cost::measurements` workloads do not replace native
 measurements, selection/Copy/accessibility validation, or complete history
 preservation.
 
-The focused recorder tests require the UI lane; include `development` for
-output-custody tests:
+The focused recorder tests live in `cagents-ui-transcript`; include
+`development` for output-custody tests:
 
 ```sh
-cargo test --locked --no-default-features --features development,ui --lib performance::chat_stage::recording::tests
+cargo test --locked --no-default-features -p cagents-ui-transcript --features development --lib chat_stage::recording::tests
 ```
 
 Run builds and tests only through the repository's serialized admission process.

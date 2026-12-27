@@ -4,10 +4,20 @@
 use super::*;
 use crate::{
     device_service::Unanswered,
-    repository::{WorktreeOperationState, WorktreeOperationStore},
+    model::OperationId,
+    pull_request_checkout::{self as pull_request, CheckoutTarget, PreparedCheckout},
+    repository::{
+        CancellationToken, CreateWorktreeRequest, ExistingPrCheckoutPlan, Oid,
+        PrWorktreeCreationConsent, VerifiedPrCheckout, WorktreeInput, WorktreeOperationReport,
+        WorktreeOperationState, WorktreeOperationStore, WorktreeProgressStage, WorktreeRefs,
+    },
     terminal_ipc::named,
+    worktree_setup::{SetupPlan, SetupPreparation},
 };
-use std::time::Duration;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Follows "NAME runs an older cagents that".
 const CANNOT_CREATE: &str = "can't set up and follow a new worktree for another computer";
@@ -355,7 +365,7 @@ fn not_created(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::repository::{BaseRevision, ValidatedBranchName};
+    use crate::repository::{BaseRevision, ValidatedBranchName, ValidationError};
     use std::collections::VecDeque;
 
     fn request() -> CreateWorktreeRequest {

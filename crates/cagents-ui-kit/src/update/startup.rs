@@ -1,10 +1,9 @@
 //! Read-only, capability-free projection for a window waiting on an update.
 //! Status is evidence, not admission: every reopen still uses normal UI fences.
 use super::{
-    UpdateError, UpdateJob, UpdatePhase,
+    PRIVATE_PATHS, UpdateError, UpdateJob, UpdatePhase,
     impact::Disposition,
     progress::{self, Edge},
-    windows::PRIVATE_PATHS,
 };
 use notify::{RecursiveMode, Watcher};
 use std::{
@@ -429,7 +428,7 @@ fn observe_installation(executable: &Path, installation_lock: LockState) -> Snap
 }
 
 fn state_path(executable: &Path) -> Option<PathBuf> {
-    Some(super::locate(executable).ok()?.prefix.join(".update"))
+    super::state_dir_for_executable(executable)
 }
 
 fn private_directory(path: &Path) -> Option<(u64, u64)> {
