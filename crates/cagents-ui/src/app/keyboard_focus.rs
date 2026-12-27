@@ -295,6 +295,25 @@ impl State {
     }
 }
 
+/// Whether `command` opens a pane beside the focused one, or the palette,
+/// from which one can be opened. Its shortcut chooses the focused pane, even
+/// one that only the pointer focused.
+fn opens_beside_focused(command: workspace_widget::GlobalShortcut) -> bool {
+    use workspace_widget::GlobalShortcut;
+    matches!(
+        command,
+        GlobalShortcut::NewThread
+            | GlobalShortcut::NewTerminal
+            | GlobalShortcut::NewEditor
+            | GlobalShortcut::ReopenPane
+            | GlobalShortcut::OpenSettings
+            | GlobalShortcut::OpenWorktrees
+            | GlobalShortcut::OpenCandidates
+            | GlobalShortcut::CommandPalette
+            | GlobalShortcut::RunSavedCommand
+    )
+}
+
 impl Cagents {
     /// What Tab does in the file editors, and the chord that switches it.
     pub(super) fn tab_focus(&self) -> repository_widget::TabFocus<'_> {
@@ -1382,9 +1401,9 @@ impl Cagents {
     }
 
     /// Typing in the pane the pointer focused chooses it: from then on it is
-    /// where a new pane opens, and its update is read. A shortcut, or a
-    /// modifier pressed on its way to one, chooses nothing. Returns whether
-    /// this key chose the pane.
+    /// where a new pane opens, and its update is read. A modifier alone
+    /// chooses nothing, and a shortcut only as [`opens_beside_focused`]
+    /// says, once it runs. Returns whether this key chose the pane.
     pub(super) fn note_typing(&mut self, event: &keyboard::Event) -> bool {
         let keyboard::Event::KeyPressed { key, .. } = event else {
             return false;
@@ -1488,8 +1507,9 @@ impl Cagents {
     }
 
     /// The pane a new pane opens after when nothing more specific opened it:
-    /// the pane last clicked, typed in or focused by a command, never one
-    /// the pointer only passed over.
+    /// the pane last clicked, typed in, focused by a command or in front when
+    /// a shortcut that opens panes was pressed, never one the pointer only
+    /// passed over.
     pub(super) fn placement_anchor(&self) -> Option<CardId> {
         let focused = self.workspace.focused();
         match self.input_focus.hover_focus {
@@ -2030,9 +2050,18 @@ impl Cagents {
         }
         let focused = self.pressed_pane(&event);
         let keyboard = self.input_focus.input_trace.keyboard(&event);
-        match self.offered_global_shortcut(&event).filter(|_| {
+        let shortcut = self.offered_global_shortcut(&event).filter(|_| {
             !workspace_widget::deferred_shortcut_taken(&event, captured, focused, keyboard)
-        }) {
+        });
+        // Pressed over a pane the pointer focused, it is aimed at that pane:
+        // unlike a click on the sidebar or a menu, no pointer had to cross
+        // the pane to get here.
+        let chosen = shortcut
+            .filter(|command| opens_beside_focused(*command))
+            .and(self.workspace.focused())
+            .filter(|card| self.hover_focused(*card))
+            .map(|card| self.note_chosen(card));
+        let (task, projection) = match shortcut {
             // Find looks in what has the keyboard, not the pane behind it.
             Some(workspace_widget::GlobalShortcut::FindInPane)
                 if keyboard.in_field() && !self.workspace_inputs_blocked() =>
@@ -2100,6 +2129,10 @@ impl Cagents {
                 // Typing comes this way at input rate.
                 None => (Task::none(), Projection::Unchanged),
             },
+        };
+        match chosen {
+            Some(read) => (Task::batch([read, task]), Projection::Full),
+            None => (task, projection),
         }
     }
 

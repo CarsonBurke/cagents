@@ -582,7 +582,8 @@ impl Cagents {
 
     /// The slot what is opened next goes into: the one last clicked or
     /// typed in, which its tab marks "Opens here". A pane the pointer only
-    /// crossed on its way elsewhere does not take the mark.
+    /// crossed on its way elsewhere does not take the mark, until a shortcut
+    /// that opens panes is pressed over it.
     pub(super) fn slots_target(&self) -> Option<CardId> {
         if !self.slots_ui.installed {
             return None;
@@ -1588,10 +1589,15 @@ impl Cagents {
     pub(super) fn slots_tab_note(&self, card: CardId) -> Option<String> {
         let (slot, target) = self.slots_tab_slot(card)?;
         let slot = slot + 1;
-        Some(if target {
+        Some(if !target {
+            format!("Slot {slot}")
+        } else if self.workspace.focused() == Some(card) {
             format!("Slot {slot} \u{b7} What you open next replaces this pane")
         } else {
-            format!("Slot {slot}")
+            // A shortcut opens in the slot the pointer focused instead.
+            format!(
+                "Slot {slot} \u{b7} What you open from the sidebar or a menu replaces this pane"
+            )
         })
     }
 
