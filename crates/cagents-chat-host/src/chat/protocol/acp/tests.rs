@@ -9434,6 +9434,8 @@ fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
         r#"{"enableTerminalSandbox": true}"#,
         r#"{"permissions": {"ask": ["write_file(*)"]}}"#,
         r#"{"permissions": {"deny": ["command(rm)"]}}"#,
+        // Antigravity takes the name in any case.
+        r#"{"permissions": {"Deny": ["command(rm)"]}}"#,
         "{",
     ] {
         let home = tempfile::tempdir().unwrap();
