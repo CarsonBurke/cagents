@@ -17,12 +17,9 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, Read, Seek, Write},
-    os::{
-        fd::AsRawFd,
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        },
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     },
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -332,7 +329,7 @@ fn sync_file_system(directory: &Path) -> io::Result<()> {
     let directory = File::open(directory)?;
     #[cfg(target_os = "linux")]
     // SAFETY: the descriptor is open for the whole call.
-    if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+    if unsafe { libc::syncfs(std::os::fd::AsRawFd::as_raw_fd(&directory)) } != 0 {
         return synced(Err(io::Error::last_os_error()));
     }
     #[cfg(not(target_os = "linux"))]
