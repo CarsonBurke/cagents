@@ -2661,19 +2661,23 @@ pub(super) fn member_is_grouped(primary: Option<WorktreeId>, row: SelectionRow) 
     matches!(row, SelectionRow::Worktree(_, id) if Some(id) != primary)
 }
 
+/// Puts the rows drawn under a project's heading in order. The compact rail
+/// has no order of the user's own.
 pub(super) fn ordered_members<T>(
     members: &mut [T],
     project: &SidebarProject,
     nav: &NavigationListState,
+    compact: bool,
     row: impl Fn(&T) -> SelectionRow,
 ) {
-    if nav.query.trim().is_empty() {
+    let query = project_filter_query(nav, compact);
+    if !query.is_empty() {
+        let ranks = navigation_search_ranks(project, &query);
+        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
+    } else if !compact {
         apply_partial_navigation_order(members, &project.navigation_order, |entry| {
             navigation_item(project, row(entry))
         });
-    } else {
-        let ranks = navigation_search_ranks(project, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
@@ -3033,7 +3037,7 @@ pub(super) fn project_view<'a>(
                 ),
             ));
         }
-        ordered_members(&mut members, entity, nav, |(row, _)| *row);
+        ordered_members(&mut members, entity, nav, false, |(row, _)| *row);
         if has_worktree_group(entity, nav) {
             let primary = primary_worktree_id(entity);
             let (grouped, top): (Vec<_>, Vec<_>) = members
@@ -3337,10 +3341,7 @@ fn compact_project<'a>(
             ),
         ));
     }
-    if !nav.query.trim().is_empty() {
-        let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
-    }
+    ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
     let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
@@ -3383,9 +3384,6 @@ fn compact_project<'a>(
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
     let primary = primary_worktree_id(entity);
-    if nav.worktree_display(entity.id) != crate::settings::SidebarWorktrees::Expanded {
-        members.sort_by_key(|(row, _)| member_is_grouped(primary, *row));
-    }
     let mut group_pending = expanded && has_worktree_group(entity, nav);
     for (row, member) in members {
         if group_pending && member_is_grouped(primary, row) {

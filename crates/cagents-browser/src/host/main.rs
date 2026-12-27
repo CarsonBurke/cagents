@@ -327,15 +327,13 @@ fn create_private_directory(directory: &Path) -> std::io::Result<()> {
 fn version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-        resolve(
+        cagents_build_meta::stated_version::resolve(
             env!("CARGO_PKG_VERSION"),
             option_env!("CAGENTS_BUILD_METADATA"),
             option_env!("CAGENTS_CHECKOUT_METADATA"),
         )
     })
 }
-
-include!("../../../../build/stated_version.rs");
 
 /// Where CEF's resources and locales are: beside the executable in a package,
 /// or, for a development build, the distribution directory it linked.
