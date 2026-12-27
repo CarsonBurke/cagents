@@ -246,6 +246,14 @@ impl<'a> Query<'a> {
 pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
     match message {
         Message::RunCommand(command) => command_names(*command),
+        Message::InspectorToolbar(inspector_toolbar::Action::ViewChanges(_)) => &[
+            "diff",
+            "review",
+            "changes",
+            "git diff",
+            "source control",
+            "commit",
+        ],
         Message::ContextSection(context_sections::Action::Commit(_)) => &[
             "commit",
             "git commit",

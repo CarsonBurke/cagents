@@ -1440,7 +1440,7 @@ mod tests {
         let (mut app, card, _) = unconnected(Provider::Claude);
         assert!(chat_runtime(&app, card).connection_failure().is_some());
         chat_runtime_mut(&mut app, card).closed_elsewhere = true;
-        app.reconcile_chat_failure_presentations();
+        app.reconcile_shown_chats();
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.failure_ui.incidents.len(), 1);
         assert!(!runtime.failure_ui.incidents[0].active_recovery);

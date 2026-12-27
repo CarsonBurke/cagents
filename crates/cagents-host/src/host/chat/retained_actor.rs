@@ -2446,7 +2446,7 @@ pub(in crate::host) fn finish_retired_cleanup(
         )
     };
     if !matches!(
-        Handle::inspect_retained_retirement(&owner, &proof)?,
+        inspect_or_retire_dead_discovery(&owner, &proof)?,
         RetirementInspection::Verified(_)
     ) {
         return Ok(false);
@@ -3926,7 +3926,7 @@ fn close_with_target_inner(
         .actor_identity()
         .ok_or("Retained cleanup lost its actor identity")?;
     let (issued, lineage, scope, pair_holder, retired) =
-        match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+        match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
             RetirementInspection::Running => {
                 let inspection = Handle::inspect_remote(&identity.record, proof.clone())?;
                 if inspection.identity != identity {
@@ -4341,7 +4341,7 @@ fn cleanup_retirement(
             {
                 continue;
             }
-            match Handle::inspect_retained_retirement(owner.owner(), proof)? {
+            match inspect_or_retire_dead_discovery(owner.owner(), proof)? {
                 RetirementInspection::Running => {}
                 RetirementInspection::ExitedUnproved => {
                     return Ok(CleanupRetirement::ExitedUnproved);
@@ -4571,7 +4571,7 @@ pub(in crate::host) fn defer_proved_shutdown(
         }
         state.proof().clone()
     };
-    match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+    match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
         RetirementInspection::Verified(verified) => {
             require_retirement_matches(handle, requested, &verified)?;
         }
@@ -4605,7 +4605,7 @@ fn finish_close_inner(
     };
     let proof = host.proof().clone();
     let notifications = host.services().notifications();
-    match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+    match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
         RetirementInspection::Verified(verified) => {
             return publish_verified_retirement(host, handle, requested, verified);
         }
@@ -4833,6 +4833,22 @@ fn finish_close_inner(
     publish_retirement(host, handle, &source)
 }
 
+/// Inspect a retained retirement receipt, retiring a provably dead helper's
+/// stale discovery record if it died after publishing `.retired` and before
+/// removing `{terminal}.json`.
+pub(super) fn inspect_or_retire_dead_discovery(
+    record: &crate::daemon::holder_registry::Record,
+    proof: &HostSessionProof,
+) -> Result<RetirementInspection, String> {
+    let inspection = Handle::inspect_retained_retirement(record, proof)?;
+    if matches!(inspection, RetirementInspection::ExitedUnproved)
+        && Handle::retire_dead_retained_discovery(record, proof)?
+    {
+        return Handle::inspect_retained_retirement(record, proof);
+    }
+    Ok(inspection)
+}
+
 /// Transfer the exact final proof before native cleanup consumes its temporary
 /// file. Unknown account/confirmed identity remains explicit in this actor-only
 /// proof and never creates session read/delete authority.
@@ -4849,11 +4865,11 @@ pub(super) fn publish_retirement(
         .unwrap_or_else(|p| p.into_inner())
         .proof()
         .clone();
-    let verified = match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+    let verified = match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
         RetirementInspection::Verified(verified) => verified,
         RetirementInspection::Running => {
             handle.finish_retained_close()?;
-            match Handle::inspect_retained_retirement(&identity.record, &proof)? {
+            match inspect_or_retire_dead_discovery(&identity.record, &proof)? {
                 RetirementInspection::Verified(verified) => verified,
                 RetirementInspection::Running | RetirementInspection::ExitedUnproved => {
                     return Err(

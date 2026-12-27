@@ -140,12 +140,13 @@ pub enum SettingsField {
     PanesSideBySide,
     ShowStatusBar,
     AccountUsageDisplay,
+    ShowResetCountdown,
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
-    SidebarTitles,
     ShowMentionedPullRequests,
     PullRequestCopyFormat,
     InspectorOpenByDefault,
+    InspectorToggleEveryPane,
     InspectorShowWork,
     InspectorWidth,
     RelaunchAgentsOnUpgrade,
@@ -154,6 +155,7 @@ pub enum SettingsField {
     SendProblemsBack,
     TrustProjectsInChats,
     CheckForUpdates,
+    EarlyUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
     /// Whether a provider is in use, as `AppSettings::uses_provider` reads it.
@@ -464,12 +466,13 @@ impl SettingsField {
             Self::DictationSends => "Send when dictation stops",
             Self::ShowStatusBar => "Bar at the bottom of the window",
             Self::AccountUsageDisplay => "Usage limits show",
+            Self::ShowResetCountdown => "Show time until the weekly reset",
             Self::ContextUsageDisplay => "The context meter shows",
             Self::ShowWorktreeChangesIcons => "Mark worktrees with uncommitted changes",
-            Self::SidebarTitles => "Long titles in the sidebar",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
             Self::PullRequestCopyFormat => "Copy pull requests as",
             Self::InspectorOpenByDefault => "Show it with each pane",
+            Self::InspectorToggleEveryPane => "Show or hide it in every pane at once",
             Self::InspectorShowWork => "Work",
             Self::InspectorWidth => "Width",
             Self::NotifyMergedWorktrees => "Tell me when a merged worktree still has my files",
@@ -480,6 +483,7 @@ impl SettingsField {
             Self::SendProblemsBack => "Send problems back to the agent",
             Self::TrustProjectsInChats => "Trust your projects in chats",
             Self::CheckForUpdates => "Check for updates automatically",
+            Self::EarlyUpdates => "Get nightly versions",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
                 "Closing a chat that is working"
@@ -522,12 +526,13 @@ impl SettingsField {
     pub(crate) const fn category(self) -> SettingsCategory {
         match self {
             Self::Notifications(_) | Self::NotifyMergedWorktrees => SettingsCategory::Notifications,
-            Self::AccountUsageDisplay | Self::UseProvider(_) => SettingsCategory::Accounts,
+            Self::AccountUsageDisplay | Self::ShowResetCountdown | Self::UseProvider(_) => {
+                SettingsCategory::Accounts
+            }
             Self::AppTheme
             | Self::UiScale
             | Self::ShowStatusBar
             | Self::ShowWorktreeChangesIcons
-            | Self::SidebarTitles
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
             | Self::FocusFollowsMouse => SettingsCategory::Appearance,
@@ -565,6 +570,7 @@ impl SettingsField {
             | Self::DictationModel
             | Self::DictationSends => SettingsCategory::NativeChat,
             Self::InspectorOpenByDefault
+            | Self::InspectorToggleEveryPane
             | Self::InspectorShowWork
             | Self::InspectorWidth
             | Self::ShowMentionedPullRequests
@@ -578,7 +584,9 @@ impl SettingsField {
             | Self::EditorFontSize
             | Self::DiffHideUnchanged
             | Self::DiffIgnoreWhitespace => SettingsCategory::Editor,
-            Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
+            Self::CheckForUpdates | Self::EarlyUpdates | Self::RelaunchAgentsOnUpgrade => {
+                SettingsCategory::About
+            }
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
             | Self::LinkOpenGesture
@@ -877,12 +885,13 @@ pub struct SettingsDraft {
     pub(crate) panes_side_by_side: String,
     pub(crate) show_status_bar: bool,
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
+    pub(crate) show_reset_countdown: bool,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
-    pub(crate) sidebar_titles: settings::SidebarTitles,
     pub(crate) show_mentioned_pull_requests: bool,
     pub(crate) pull_request_copy_format: settings::PullRequestCopyFormat,
     pub(crate) inspector_open_by_default: bool,
+    pub(crate) inspector_toggle_every_pane: bool,
     pub(crate) inspector_show_work: bool,
     pub(crate) inspector_width: String,
     pub(crate) relaunch_agents_on_upgrade: bool,
@@ -891,6 +900,7 @@ pub struct SettingsDraft {
     pub(crate) send_problems_back: bool,
     pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
+    pub(crate) early_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
     pub(crate) focus_follows_mouse: bool,
@@ -1057,12 +1067,13 @@ impl SettingsDraft {
             panes_side_by_side: settings.panes_side_by_side.to_string(),
             show_status_bar: settings.show_status_bar,
             account_usage_display: settings.account_usage_display,
+            show_reset_countdown: settings.show_reset_countdown,
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
-            sidebar_titles: settings.sidebar_titles,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
             pull_request_copy_format: settings.pull_request_copy_format,
             inspector_open_by_default: settings.inspector_open_by_default,
+            inspector_toggle_every_pane: settings.inspector_toggle_every_pane,
             inspector_show_work: settings.inspector_show_work,
             inspector_width: settings.inspector_width.to_string(),
             relaunch_agents_on_upgrade: settings.relaunch_agents_on_upgrade,
@@ -1071,6 +1082,7 @@ impl SettingsDraft {
             send_problems_back: settings.send_problems_back,
             trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
+            early_updates: settings.early_updates,
             candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
             editor_syntax_theme: settings.editor_syntax_theme,
@@ -1163,6 +1175,7 @@ impl SettingsDraft {
                     self.account_usage_display = display;
                 }
             }
+            SettingsField::ShowResetCountdown => self.show_reset_countdown = value == "true",
             SettingsField::ContextUsageDisplay => {
                 if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
                     self.context_usage_display = display;
@@ -1170,11 +1183,6 @@ impl SettingsDraft {
             }
             SettingsField::ShowWorktreeChangesIcons => {
                 self.show_worktree_changes_icons = value == "true"
-            }
-            SettingsField::SidebarTitles => {
-                if let Some(titles) = settings::SidebarTitles::from_key(&value) {
-                    self.sidebar_titles = titles;
-                }
             }
             SettingsField::ShowMentionedPullRequests => {
                 self.show_mentioned_pull_requests = value == "true"
@@ -1186,6 +1194,9 @@ impl SettingsDraft {
             }
             SettingsField::InspectorOpenByDefault => {
                 self.inspector_open_by_default = value == "true"
+            }
+            SettingsField::InspectorToggleEveryPane => {
+                self.inspector_toggle_every_pane = value == "true"
             }
             SettingsField::InspectorShowWork => self.inspector_show_work = value == "true",
             SettingsField::InspectorWidth => self.inspector_width = value,
@@ -1201,6 +1212,7 @@ impl SettingsDraft {
                 self.credit_cagents_in_commits = value == "true"
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
+            SettingsField::EarlyUpdates => self.early_updates = value == "true",
             SettingsField::CandidatesEnabled => self.candidates_enabled = value == "true",
             SettingsField::TerminalKeepsShellKeys => {
                 self.terminal_keeps_shell_keys = value == "true"
@@ -1666,6 +1678,10 @@ pub fn settings_update(
         SettingsField::AccountUsageDisplay => settings::AccountUsageDisplay::from_key(value)
             .map(|display| next.account_usage_display = display)
             .ok_or_else(|| "Choose Left or Used.".to_owned()),
+        SettingsField::ShowResetCountdown => value
+            .parse::<bool>()
+            .map(|enabled| next.show_reset_countdown = enabled)
+            .map_err(|_| "Choose whether accounts show when they reset.".to_owned()),
         SettingsField::ContextUsageDisplay => settings::AccountUsageDisplay::from_key(value)
             .map(|display| next.context_usage_display = display)
             .ok_or_else(|| "Choose Left or Used.".to_owned()),
@@ -1673,9 +1689,6 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.show_worktree_changes_icons = enabled)
             .map_err(|_| "Choose whether worktree changes icons are shown.".to_owned()),
-        SettingsField::SidebarTitles => settings::SidebarTitles::from_key(value)
-            .map(|titles| next.sidebar_titles = titles)
-            .ok_or_else(|| "Choose two lines or one line.".to_owned()),
         SettingsField::ShowMentionedPullRequests => value
             .parse::<bool>()
             .map(|enabled| next.show_mentioned_pull_requests = enabled)
@@ -1687,6 +1700,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.inspector_open_by_default = enabled)
             .map_err(|_| "Choose whether inspectors open with each pane.".to_owned()),
+        SettingsField::InspectorToggleEveryPane => value
+            .parse::<bool>()
+            .map(|enabled| next.inspector_toggle_every_pane = enabled)
+            .map_err(|_| "Choose whether the inspector button is every pane's.".to_owned()),
         SettingsField::InspectorShowWork => value
             .parse::<bool>()
             .map(|enabled| next.inspector_show_work = enabled)
@@ -1738,6 +1755,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.check_for_updates = enabled)
             .map_err(|_| "Choose whether to check for updates automatically.".to_owned()),
+        SettingsField::EarlyUpdates => value
+            .parse::<bool>()
+            .map(|enabled| next.early_updates = enabled)
+            .map_err(|_| "Choose whether to get nightly versions.".to_owned()),
         SettingsField::CandidatesEnabled => value
             .parse::<bool>()
             .map(|enabled| next.set_candidates_enabled(enabled))

@@ -1,8 +1,8 @@
 //! Copy authority for complete text already held by the bounded child view.
 //! This module owns metadata only; trimming never leaves another body owner.
-use super::{Event, Snapshot};
+use super::{Event, Snapshot, Subagent};
 use crate::chat::{TEXT_COPY_PAGE_BYTES, TextCopyPage, TextCopyScope, TextCopySource};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 const MAX_BYTES: usize = 64 * 1024;
 
@@ -146,8 +146,16 @@ pub(super) fn finish(state: &mut Snapshot, update: Update) {
             .collect();
         state.text_copy_sources.children.insert(child, aligned);
     }
+    // Every word a child streams comes here, and a long conversation lists
+    // hundreds of children, so each is looked up rather than searched for.
+    // No two subagents of a chat share an ID.
+    let listed: HashMap<&str, &Subagent> = state
+        .subagents
+        .iter()
+        .map(|agent| (agent.id.as_str(), agent))
+        .collect();
     state.text_copy_sources.children.retain(|child, sources| {
-        let Some(agent) = state.subagents.iter().find(|agent| agent.id == *child) else {
+        let Some(agent) = listed.get(child.as_str()) else {
             return false;
         };
         if agent.items.is_empty() {

@@ -2155,7 +2155,9 @@ impl ChannelColumns {
         // nothing to name it "Conversation", which is no name.
         let unnamed = title_source == ChannelTitleSource::Prompt
             && self.title == crate::workspace_model::UNNAMED_CONVERSATION;
-        let title = if unnamed { String::new() } else { self.title };
+        let mut title = if unnamed { String::new() } else { self.title };
+        // Nor did they shorten a prompt as it is shortened now.
+        crate::workspace_model::tidy_channel_title(&mut title, title_source);
         let named_by_person = title_source == ChannelTitleSource::Manual && !title.is_empty();
         let (title, title_source) = match &self.agent_title {
             Some(agent) if !named_by_person => (agent.clone(), ChannelTitleSource::Agent),
@@ -3093,6 +3095,37 @@ mod tests {
             peer.model().unwrap().navigation_orders,
             moved.model.navigation_orders
         );
+    }
+
+    /// A title an earlier version cut from a prompt, ellipsis and all, is
+    /// read as it would be cut now; a name someone gave keeps its own.
+    #[test]
+    fn a_prompt_title_saved_with_its_cut_mark_reads_without_it() {
+        let (mut registry, _) = registry();
+        registry.apply(&open("/project")).unwrap();
+        for (title, title_source) in [
+            ("Work out why the first paint…", ChannelTitleSource::Prompt),
+            ("To be continued…", ChannelTitleSource::Manual),
+        ] {
+            registry
+                .apply(&ModelEdit::CreateChannel {
+                    id: ChannelId::new(),
+                    repository: "/project".into(),
+                    title: title.into(),
+                    title_source,
+                    checkout: None,
+                })
+                .unwrap();
+        }
+        let mut titles: Vec<_> = registry
+            .model()
+            .unwrap()
+            .channels
+            .into_iter()
+            .map(|channel| channel.title)
+            .collect();
+        titles.sort();
+        assert_eq!(titles, ["To be continued…", "Work out why the first paint"]);
     }
 
     #[test]

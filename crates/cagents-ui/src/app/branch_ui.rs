@@ -25,16 +25,15 @@ pub(super) struct StageAfterSave {
     next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
 }
 
-/// How a diff's header names the list it steps through: briefly, as in
-/// "2 of 5 unstaged", and in full, for its tooltip.
-fn review_scope_words(scope: &ReviewScope) -> (&'static str, &'static str) {
+/// What the list a diff's header steps through holds, for its tooltip.
+fn review_scope_words(scope: &ReviewScope) -> &'static str {
     match scope {
-        ReviewScope::Changes(ChangeArea::Staged) => ("staged", "staged changes"),
-        ReviewScope::Changes(ChangeArea::Unstaged) => ("unstaged", "unstaged changes"),
-        ReviewScope::Changes(ChangeArea::Untracked) => ("untracked", "untracked files"),
-        ReviewScope::Changes(ChangeArea::Conflict) => ("conflicted", "conflicted files"),
-        ReviewScope::Branch => ("on branch", "files the branch changes"),
-        ReviewScope::Commit(_) => ("in commit", "files the commit changes"),
+        ReviewScope::Changes(ChangeArea::Staged) => "staged changes",
+        ReviewScope::Changes(ChangeArea::Unstaged) => "unstaged changes",
+        ReviewScope::Changes(ChangeArea::Untracked) => "untracked files",
+        ReviewScope::Changes(ChangeArea::Conflict) => "conflicted files",
+        ReviewScope::Branch => "files the branch changes",
+        ReviewScope::Commit(_) => "files the commit changes",
     }
 }
 
@@ -473,11 +472,14 @@ impl Cagents {
                     source.branch_changes = BranchChanges::Ready(Arc::clone(&model));
                 }
                 let follow = self.follow_branch(&identity, &model);
+                let key = identity.key.clone();
                 self.branch_ui
                     .cached
                     .insert(identity.key.clone(), (identity, model));
                 self.leave_empty_branch();
-                follow
+                // Changes asked for while only the branch had any wait for it.
+                let reviewed = self.review_read_changes(&key);
+                Task::batch([follow, reviewed])
             }
             Ok(_) => {
                 // A ref moved between status and the independent Git request.
@@ -494,7 +496,7 @@ impl Cagents {
                         message,
                     };
                 }
-                Task::none()
+                self.review_read_changes(&identity.key)
             }
         }
     }
@@ -753,7 +755,7 @@ impl Cagents {
     /// The branch's changes, or those last read while they are read again
     /// after a commit or can't be. A worktree the panel isn't on is compared
     /// again only once it is, so its branch keeps those until then.
-    fn listed_branch<'a>(
+    pub(super) fn listed_branch<'a>(
         &'a self,
         source: &'a SourceControlModel,
     ) -> Option<&'a BranchChangesModel> {
@@ -772,9 +774,12 @@ impl Cagents {
 
     /// Notes that the row of `path` in the panel in `opener` has just opened
     /// its comparison, now in the focused pane. One opened with the pointer
-    /// leaves nothing to go back to: the keyboard was not on the row.
+    /// leaves nothing to go back to: the keyboard was not on the row. Nor
+    /// does one a chat's View changes opened, whose inspector has no rows.
     pub(super) fn note_review_opener(&mut self, opener: Option<CardId>, path: &RepoPath) {
-        let opener = opener.filter(|_| !crate::interaction::pointer_pressed_last());
+        let opener = opener.filter(|opener| {
+            !crate::interaction::pointer_pressed_last() && self.inspects_checkout(*opener)
+        });
         self.set_review_opener(opener, path);
     }
 
@@ -1274,30 +1279,26 @@ impl Cagents {
         chords: &crate::shortcut_hints::EditorChords,
     ) -> repository_widget::DiffReview<Message> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
-            return repository_widget::DiffReview {
-                stepper: None,
-                action: None,
-                files: [false; 2],
-            };
+            return repository_widget::DiffReview::default();
         };
         let review = self.review_position(card);
         let modal_open = self.modal_is_open();
-        let mut stepper = review.as_ref().and_then(|(key, scope, position)| {
+        let stepper = review.as_ref().and_then(|(key, scope, position)| {
             let count = position.files.len();
             let [previous, next] =
                 [false, true].map(|forward| self.review_neighbor(key, scope, position, forward));
             if count == 0 && previous.is_none() && next.is_none() {
                 return None;
             }
-            let (short, long) = review_scope_words(scope);
+            let list = review_scope_words(scope);
             let (label, mut description) = match position.at {
                 Ok(index) => (
-                    format!("{} of {count} {short}", index + 1),
-                    format!("File {} of {count} {long}", index + 1),
+                    format!("{}/{count}", index + 1),
+                    format!("File {} of {count} {list}", index + 1),
                 ),
                 Err(_) => (
-                    format!("{count} {short}"),
-                    format!("This file is no longer among the {count} {long}"),
+                    format!("{count} left"),
+                    format!("This file is no longer among the {count} {list}"),
                 ),
             };
             let blocked = runtime.blocks_navigation();
@@ -1318,23 +1319,8 @@ impl Cagents {
             })
         });
         let source = self.source_control_for_worktree(&runtime.descriptor.worktree);
-        if let Some((state, sentence)) = comparison_state(runtime, source) {
-            let stepper = stepper.get_or_insert_with(|| repository_widget::FileStepper {
-                position: String::new(),
-                description: String::new(),
-                previous: None,
-                next: None,
-                previous_chord: chords.previous_file.clone(),
-                next_chord: chords.next_file.clone(),
-            });
-            if stepper.position.is_empty() {
-                stepper.position = state.into();
-                stepper.description = sentence.into();
-            } else {
-                stepper.position = format!("{state} · {}", stepper.position);
-                stepper.description = format!("{sentence}. {}", stepper.description);
-            }
-        }
+        let note = comparison_state(runtime, source)
+            .map(|(label, description)| repository_widget::ComparisonNote { label, description });
         let source = source.filter(|_| !runtime.resolves_comparison());
         // An agent that staged the file being read leaves the button as it
         // was, with nothing to do: a press meant to stage must not unstage.
@@ -1351,6 +1337,7 @@ impl Cagents {
                 return repository_widget::DiffReview {
                     stepper,
                     action: None,
+                    note,
                     files: [false; 2],
                 };
             }
@@ -1360,14 +1347,16 @@ impl Cagents {
             Some((_, ReviewScope::Changes(ChangeArea::Conflict), _))
         );
         let save_first = stage && runtime.is_dirty();
-        let label = if !stage {
-            "Unstage file"
+        let (label, short) = if !stage {
+            ("Unstage file", "Unstage")
         } else if save_first {
-            "Save and stage"
+            // The button stays as wide as it was: its tooltip says that
+            // staging saves the edits first.
+            ("Save and stage", "Stage")
         } else if conflict {
-            "Mark resolved"
+            ("Mark resolved", "Mark resolved")
         } else {
-            "Stage file"
+            ("Stage file", "Stage")
         };
         let disabled_reason = if source.is_some_and(|source| !source.accepts_index_changes()) {
             Some("Waiting for Git to finish the last change")
@@ -1400,16 +1389,12 @@ impl Cagents {
             stepper,
             action: Some(repository_widget::ReviewAction {
                 label,
-                labels: &[
-                    "Stage file",
-                    "Save and stage",
-                    "Mark resolved",
-                    "Unstage file",
-                ],
+                short,
                 message,
                 disabled_reason: disabled_reason.map(str::to_owned),
                 chord: crate::shortcut_hints::fixed_chord(STAGE_SHORTCUT).map(str::to_owned),
             }),
+            note,
             files: [false; 2],
         }
     }

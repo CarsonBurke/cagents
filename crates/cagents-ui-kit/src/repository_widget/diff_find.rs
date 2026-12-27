@@ -282,7 +282,7 @@ impl RepositoryRuntime {
 
     /// Takes the files the review now has discussions in. Lines on screen for
     /// one that has just ended stay until the reader leaves them.
-    pub(crate) fn set_discussed_files(&mut self, files: DiscussedFiles) {
+    pub fn set_discussed_files(&mut self, files: DiscussedFiles) {
         let shown = self.diff_model().is_some_and(|model| {
             model.is_empty() && model.hidden_whitespace() > 0 && self.shows_unchanged_lines(model)
         });
@@ -296,10 +296,10 @@ impl RepositoryRuntime {
     /// Keeps the gutter Shift-click anchor aligned with the review's open line
     /// composer so a posted, cancelled, or refused comment cannot later be
     /// extended by Shift-click.
-    pub(crate) fn sync_review_line_anchor(
+    pub fn sync_review_line_anchor(
         &mut self,
         card: CardId,
-        composer: Option<&crate::pull_request_review::discussion::Anchor>,
+        composer: Option<&cagents::review_cache::Anchor>,
     ) {
         let Some(composer) = composer else {
             self.review_line_anchor = None;
@@ -638,7 +638,7 @@ impl RepositoryRuntime {
     /// and scrolling to it where it isn't on screen. While the comparison is
     /// still loading (or showing an earlier revision's rows), holds the line
     /// until the new rows arrive.
-    pub(crate) fn reveal_reviewed_line(
+    pub fn reveal_reviewed_line(
         &mut self,
         side: crate::github::ReviewDiffSide,
         line: u64,

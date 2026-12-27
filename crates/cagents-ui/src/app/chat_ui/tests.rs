@@ -3636,7 +3636,8 @@ fn a_take_back_this_version_cannot_do_is_not_called_a_failed_try() {
 
 /// A message already with the agent, as Antigravity lists one steered into
 /// its turn until it reads it, cannot be taken back, moved, removed or sent
-/// again, and only the rest of the queue goes early.
+/// again, and only the rest of the queue goes early — while still rendering
+/// under the unified `"Queued"` heading instead of a bespoke `"Sent"` banner.
 #[test]
 fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -3653,10 +3654,7 @@ fn a_message_with_the_agent_has_nothing_to_take_back_or_send() {
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.newest_take_back(), None);
     assert_eq!(runtime.send_now_count(), 0);
-    assert_eq!(
-        runtime.queue_title(1),
-        "Sent · 1 · Antigravity reads it at its next step"
-    );
+    assert_eq!(runtime.queue_title(1), "Queued · 1");
     publish(&mut app, target, &handle, |snapshot| {
         snapshot
             .queued_messages
@@ -29692,6 +29690,44 @@ fn an_antigravity_first_send_pins_the_rendered_permission_through_settings_edits
     );
 }
 
+#[test]
+fn a_refresh_replaces_a_drafts_first_permission_read_and_not_another_refresh() {
+    let home = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    open_session(&mut app, home.path());
+    let provider = Provider::Antigravity;
+    let card = draft_chat_in(&mut app, provider, home.path());
+    let runtime = chat_runtime_mut(&mut app, card);
+    let target = runtime.target;
+    runtime.session.launch.recipe = antigravity_recipe(home.path(), &[]);
+    let source = runtime.session.clone();
+    app.replace_chat_conversation(card, source);
+    let pending = |app: &Cagents| chat_runtime(app, card).draft_permission.pending;
+
+    // What the first read is told may be older than the refresh.
+    let _first = app.load_draft_permission(target);
+    let first = pending(&app).unwrap();
+    assert!(app.read_draft_permission(target, true).units() > 0);
+    let refresh = pending(&app).unwrap();
+    assert_ne!(refresh, first);
+    assert_eq!(app.read_draft_permission(target, true).units(), 0);
+    assert_eq!(pending(&app), Some(refresh));
+
+    let bypass = || Some(chat::ANTIGRAVITY_BYPASS.to_owned()).into();
+    drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, first, bypass())));
+    assert_eq!(pending(&app), Some(refresh));
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some(ANTIGRAVITY_ASK)
+    );
+    drop(app.handle_chat_ui(Action::DraftPermissionResolved(target, refresh, bypass())));
+    assert_eq!(pending(&app), None);
+    assert_eq!(
+        chat_runtime(&app, card).chosen_permission_mode(),
+        Some(chat::ANTIGRAVITY_BYPASS)
+    );
+}
+
 /// A device window uses the device request for its own account preview. The
 /// local reader remains safe even if the two computers have the same path.
 #[test]
@@ -38928,7 +38964,7 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
         "/release-notes summarize\nthe change."
     );
     // A message opening with a command stays one: the skill goes at the
-    // caret, where the hint says it is sent as words.
+    // caret, where it is sent as words.
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.replace_draft(text_editor::Content::with_text("/review the change"));
     runtime.composer_action(text_editor::Action::Move(text_editor::Motion::DocumentEnd));

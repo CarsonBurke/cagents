@@ -28,6 +28,9 @@ pub(super) fn chat_attachment_extras(
     super::super::chat::agent_addresses(host, session.id)
         .into_iter()
         .chain(super::super::chat::active_model(host, session.id))
+        .chain(super::super::chat::retained_attachment_reports(
+            host, session.id,
+        ))
         .collect()
 }
 
@@ -98,7 +101,7 @@ pub(super) fn process_admitted_request(
         ClientRequest::Authenticate { authority } => {
             agents::authenticate(host, client_id, authority)
         }
-        ClientRequest::DeviceTrust { request } => device::trust(host, shared, request),
+        ClientRequest::DeviceTrust { request } => device::trust(host, client_id, shared, request),
         ClientRequest::PeerChallenge => device::peer_challenge(host, client_id),
         ClientRequest::PeerAuthenticate { peer, claim, proof } => {
             device::peer_authenticate(host, client_id, shared, peer, claim, proof)

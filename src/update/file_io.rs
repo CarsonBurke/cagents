@@ -11,7 +11,7 @@ pub(super) fn private_create(path: &Path) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
 }
-pub(super) fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateError> {
+pub fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateError> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -31,7 +31,7 @@ pub(super) fn read_private(path: &Path, limit: u64) -> Result<Vec<u8>, UpdateErr
     }
     Ok(bytes)
 }
-pub(super) fn read_job(state: &Path) -> Result<Option<UpdateJob>, UpdateError> {
+pub fn read_job(state: &Path) -> Result<Option<UpdateJob>, UpdateError> {
     match read_private(&state.join("status.json"), JOB_STATE_LIMIT) {
         Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
         Err(UpdateError::Io(error)) if error.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -39,7 +39,7 @@ pub(super) fn read_job(state: &Path) -> Result<Option<UpdateJob>, UpdateError> {
     }
 }
 
-pub(super) fn write_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
+pub fn write_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateError> {
     write_state_file(state, "status.json", job)
 }
 
@@ -53,7 +53,7 @@ pub(super) fn write_new_job(state: &Path, job: &UpdateJob) -> Result<(), UpdateE
     Ok(())
 }
 
-pub(super) fn write_state_file(
+pub fn write_state_file(
     state: &Path,
     name: &str,
     value: &impl Serialize,
@@ -100,7 +100,7 @@ fn replace_state_file(
     }
     result
 }
-pub(super) fn acquire_lock(state: &Path) -> Result<crate::instance::OwnedLock, UpdateError> {
+pub fn acquire_lock(state: &Path) -> Result<crate::instance::OwnedLock, UpdateError> {
     lock_file(open_worker_lock(state)?)
 }
 

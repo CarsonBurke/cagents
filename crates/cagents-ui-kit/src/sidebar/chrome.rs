@@ -412,7 +412,7 @@ pub(super) fn toned_icon<'a, Message: 'a>(
     toned_icon_sized(icon_name, tone, ROW_ICON_SIZE)
 }
 
-pub(crate) fn toned_icon_sized<'a, Message: 'a>(
+pub fn toned_icon_sized<'a, Message: 'a>(
     icon_name: Icon,
     tone: BadgeTone,
     size: u16,
@@ -695,21 +695,9 @@ pub fn visible_selection_rows(
                     .map(|worktree| SelectionRow::Worktree(project.project.id, worktree.id)),
             );
             rows.extend(project.cards.iter().map(|card| SelectionRow::Card(card.id)));
-            if compact {
-                if searching {
-                    let ranks = navigation_search_ranks(project.project, &fold(nav.query.trim()));
-                    rows[first..]
-                        .sort_by_cached_key(|row| ranks.get(row).copied().unwrap_or(usize::MAX));
-                }
-                if nav.worktree_display(project.project.id)
-                    != crate::settings::SidebarWorktrees::Expanded
-                {
-                    let primary = primary_worktree_id(project.project);
-                    rows[first..].sort_by_key(|row| member_is_grouped(primary, *row));
-                }
-            } else {
-                ordered_members(&mut rows[first..], project.project, nav, |row| *row);
-            }
+            ordered_members(&mut rows[first..], project.project, nav, compact, |row| {
+                *row
+            });
         }
     }
     if nav.in_progress_open {
@@ -796,9 +784,10 @@ pub(super) fn filtered_projects<'a>(
                 Vec::new()
             };
             let shows_checkouts = nav.shows_checkouts(project.id);
-            let mut worktrees = worktrees_in_display_order(
+            let worktrees = listed_worktrees(
                 project,
-                nav.worktree_sort,
+                nav,
+                &query,
                 project
                     .worktrees
                     .iter()
@@ -813,8 +802,6 @@ pub(super) fn filtered_projects<'a>(
                 channels.sort_by_key(|channel| {
                     search_score(&channel.folded_title, &query).unwrap_or(usize::MAX)
                 });
-                worktrees
-                    .sort_by_key(|worktree| worktree.search_rank(&query).unwrap_or(usize::MAX));
                 cards.sort_by_key(|card| card.search_rank(project, &query).unwrap_or(usize::MAX));
             }
             let visible = match nav.filter {
@@ -880,6 +867,21 @@ pub(super) fn filtered_projects<'a>(
         });
     }
     filtered
+}
+
+/// Those of a project's worktrees a list draws, `rows`, in the order
+/// [`ordered_members`] takes them in: as sorted, a search's best matches first.
+pub(super) fn listed_worktrees<'a>(
+    project: &SidebarProject,
+    nav: &NavigationListState,
+    query: &str,
+    rows: impl IntoIterator<Item = &'a SidebarWorktree>,
+) -> Vec<&'a SidebarWorktree> {
+    let mut worktrees = worktrees_in_display_order(project, nav.worktree_sort, rows);
+    if !query.is_empty() {
+        worktrees.sort_by_key(|worktree| worktree.search_rank(query).unwrap_or(usize::MAX));
+    }
+    worktrees
 }
 
 /// The one place a project's worktree rows are ordered for display.
@@ -1343,7 +1345,7 @@ pub fn workspace_rows<'a>(
 }
 
 /// A search query in the form row matchers compare it in.
-pub(crate) fn fold_query(query: &str) -> Box<str> {
+pub fn fold_query(query: &str) -> Box<str> {
     fold(query.trim())
 }
 
@@ -1442,28 +1444,8 @@ pub(super) fn search_label(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TitleWeight {
     Row,
-    /// A row with something in it nobody read yet: told by its title, so it
-    /// shows whatever mark the row's end has.
-    Unread,
     /// A project's name.
     Heading,
-}
-
-impl TitleWeight {
-    pub(super) fn news(unread: bool) -> Self {
-        if unread { Self::Unread } else { Self::Row }
-    }
-}
-
-/// A pane's title in a tab, told apart as a row's is while it has news
-/// nobody read.
-pub fn news_title(title: &str, unread: bool) -> crate::ui_controls::FadeText<'_> {
-    let title = crate::ui_controls::fade_text(title);
-    if unread {
-        title.font(search_label_font(TitleWeight::Unread))
-    } else {
-        title
-    }
 }
 
 /// A search label's font; its matches are set in its bold.
@@ -1472,7 +1454,6 @@ pub(super) fn search_label_font(weight: TitleWeight) -> cosmic::iced::Font {
     cosmic::font::Font {
         weight: match weight {
             TitleWeight::Row => Weight::Normal,
-            TitleWeight::Unread => Weight::Bold,
             TitleWeight::Heading => Weight::Medium,
         },
         ..cosmic::font::default()

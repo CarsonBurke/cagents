@@ -38,7 +38,7 @@ mod installed;
 mod linux_handoff;
 #[cfg(all(target_os = "linux", feature = "host"))]
 #[doc(hidden)]
-pub use linux_handoff::accept as accept_linux_update_handoff;
+pub use linux_handoff::{accept as accept_linux_update_handoff, recorded_outcomes};
 
 #[cfg(target_os = "linux")]
 pub use linux_handoff::run_finisher as finish_linux_update_handoff;
@@ -102,7 +102,11 @@ mod no_package_upgrade {
 pub use no_package_upgrade::*;
 pub mod source;
 #[cfg(feature = "host")]
-pub mod stopped_turns;
+#[doc(hidden)]
+pub use file_io::{read_job, read_private, write_state_file};
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use resume_point::{latest_records, open_native_history};
 mod stuck;
 pub use confirmation::{
     Choice as UpdateChoice, Confirmation as UpdateConfirmation, REVIEW_READY, cancel, decide,
@@ -120,25 +124,9 @@ mod terminal_review;
 mod windows;
 mod worker;
 use file_io::*;
-use terminal_review::*;
-pub use windows::reopen as reopen_update_windows;
-pub(crate) use windows::slots_to_reopen;
-#[cfg(feature = "ui")]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use windows::{
-    PROBE_ARGUMENT as UI_FIRST_FRAME_PROBE, PROBE_RECEIPT as UI_FIRST_FRAME_RECEIPT,
-};
-pub use worker::run_worker;
-#[allow(unused_imports)]
-use worker::*;
-pub(crate) use worker::{
-    companion_identity, companion_protocol, inspect_source_panes, owned_cli_protocol,
-};
-#[cfg(feature = "ui")]
-pub mod startup;
-#[cfg(feature = "ui")]
-#[doc(hidden)]
-pub use startup::validate_probe_environment;
+pub use file_io::{acquire_lock, write_job};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -157,6 +145,23 @@ use std::{
     },
     thread,
     time::{Duration, Instant},
+};
+use terminal_review::*;
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub use windows::PRIVATE_PATHS;
+pub use windows::reopen as reopen_update_windows;
+pub(crate) use windows::slots_to_reopen;
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub use windows::{
+    PROBE_ARGUMENT as UI_FIRST_FRAME_PROBE, PROBE_RECEIPT as UI_FIRST_FRAME_RECEIPT,
+};
+pub use worker::run_worker;
+#[allow(unused_imports)]
+use worker::*;
+pub(crate) use worker::{
+    companion_identity, companion_protocol, inspect_source_panes, owned_cli_protocol,
 };
 
 use semver::Version;
@@ -498,6 +503,12 @@ impl InstallLayout {
     }
 }
 
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub fn locate_prefix(executable: &Path) -> Result<PathBuf, UpdateError> {
+    locate(executable).map(|layout| layout.prefix)
+}
+
 pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {
     use crate::install::{Error, Install};
 
@@ -517,6 +528,13 @@ pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {
         version_root: tree.root().to_owned(),
         version: tree.version().to_owned(),
     })
+}
+
+/// The updater state directory for the installation that holds `executable`.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn state_dir_for_executable(executable: &Path) -> Option<PathBuf> {
+    Some(locate(executable).ok()?.prefix.join(".update"))
 }
 
 /// The stable launch bundle can resolve only the currently selected build.
@@ -798,8 +816,12 @@ fn installed_version(text: &str) -> Result<Version, UpdateError> {
 }
 
 /// Blocking, bounded network discovery. Run on an async runtime's blocking pool.
-/// No installation or updater files are created by this call.
-pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateError> {
+/// No installation or updater files are created by this call. With `nightlies`
+/// it also finds a version that is not offered to everybody yet.
+pub fn check(
+    nightlies: bool,
+    cancellation: &CancellationToken,
+) -> Result<UpdateState, UpdateError> {
     #[cfg(all(feature = "ui", feature = "development"))]
     if let Some(root) = std::env::var_os("CAGENTS_EVIDENCE_FIXTURE") {
         let root = Path::new(&root);
@@ -825,10 +847,8 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
         Ok(feed) => feed,
         Err(reason) => return Ok(UpdateState::Unsupported { reason }),
     };
-    let release = match feed.latest(
-        |version| offers_release(&installation, version),
-        cancellation,
-    ) {
+    let newer = |version: &str| offers_release(&installation, version);
+    let release = match newest(&feed, nightlies, newer, cancellation) {
         Err(error @ UpdateError::NoPublishedRelease) => {
             return Ok(UpdateState::Unsupported {
                 reason: error.to_string(),
@@ -844,6 +864,47 @@ pub fn check(cancellation: &CancellationToken) -> Result<UpdateState, UpdateErro
             version: installation.version,
         },
     })
+}
+
+/// The newest release on `feed` that `newer` says is an update, verified: the
+/// one everybody is offered, or with `nightlies` a later nightly.
+fn newest(
+    feed: &feed::Feed,
+    nightlies: bool,
+    newer: impl Fn(&str) -> Result<bool, UpdateError>,
+    cancellation: &CancellationToken,
+) -> Result<Option<Release>, UpdateError> {
+    let latest = feed.latest(&newer, cancellation)?;
+    if !nightlies {
+        return Ok(latest);
+    }
+    let nightly = match (feed.nightly(cancellation), &latest) {
+        (Ok(nightly), _) => nightly,
+        // It must not keep anybody from the release that was found.
+        (Err(error), Some(_)) if !matches!(error, UpdateError::Cancelled) => {
+            tracing::warn!(%error, "could not read the name of the newest nightly");
+            None
+        }
+        (Err(error), _) => return Err(error),
+    };
+    let Some(nightly) = nightly else {
+        return Ok(latest);
+    };
+    let later = match &latest {
+        Some(latest) => stable_version(&nightly)? > stable_version(&latest.version)?,
+        None => true,
+    };
+    if !later || !newer(&nightly)? {
+        return Ok(latest);
+    }
+    match (feed.release(&nightly, cancellation), latest) {
+        (Ok(release), _) => Ok(Some(release)),
+        (Err(error), Some(latest)) if !matches!(error, UpdateError::Cancelled) => {
+            tracing::warn!(%error, nightly, "the newest nightly is unusable");
+            Ok(Some(latest))
+        }
+        (Err(error), _) => Err(error),
+    }
 }
 
 /// Whether the published `release` is an upgrade from the `installed`

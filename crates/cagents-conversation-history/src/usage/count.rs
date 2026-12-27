@@ -4,6 +4,7 @@ use super::read::{self, Place};
 use super::store::{Progress, Store, Turn};
 use crate::agent::Provider;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -12,8 +13,13 @@ const BUDGET: u64 = 4 << 20;
 /// How long after it was made a response is counted. A conversation cagents
 /// started moments ago may not be known yet to be one whose cost is reported.
 pub const SETTLING_MS: i64 = 60_000;
-/// How often the progress is saved while transcripts are read.
-const PROGRESS_MS: i64 = 1_000;
+/// How often what was read is saved while more waits. A save writes a page of
+/// the file once however much on it changed, so fewer of them write less; a
+/// restart reads again what was read since the last.
+const SAVE_MS: i64 = 60_000;
+/// How many new responses are held before they are saved, which take about
+/// 4 MB of memory besides the rows they add to.
+const HELD: usize = 200_000;
 
 /// What a look over the transcripts goes by.
 #[derive(Debug, Default)]
@@ -24,6 +30,15 @@ pub struct Sweep<'a> {
     /// counted a turn at a time, together with its cost.
     pub running: HashMap<String, i64>,
     pub now_ms: i64,
+}
+
+/// The file name and conversation that the copies of a transcript share. Some
+/// helpers' files have the same name in every conversation.
+fn kept_as(transcript: &Transcript) -> (Option<OsString>, Option<String>) {
+    (
+        transcript.path.file_name().map(OsStr::to_owned),
+        find::claude_conversation(&transcript.path).map(str::to_owned),
+    )
 }
 
 /// Reads what is new in every transcript into a [`Store`].
@@ -37,10 +52,15 @@ pub struct Counter {
     /// its last record may be cut off, or it can't be opened.
     done: HashMap<PathBuf, u64>,
     pending: VecDeque<Transcript>,
+    /// Those of `pending` that a turn which ended waits for. Its cost is saved
+    /// already, so what it used is saved as soon as they are read.
+    ended: HashSet<PathBuf>,
     progress: Progress,
     /// When the transcripts were looked over the time before.
     before_ms: Option<i64>,
     saved_ms: i64,
+    /// Whether anything was read or found unreadable since the last save.
+    unsaved: bool,
 }
 
 impl Counter {
@@ -54,8 +74,10 @@ impl Counter {
             running: HashMap::new(),
             done: HashMap::new(),
             pending: VecDeque::new(),
+            ended: HashSet::new(),
             before_ms: None,
             saved_ms: 0,
+            unsaved: false,
         })
     }
 
@@ -98,38 +120,56 @@ impl Counter {
             }
         }
         self.running = sweep.running;
-        self.pending = find::order(
-            found
-                .into_iter()
-                .filter(|transcript| self.wants(transcript))
-                .collect(),
-        );
+        let ended = std::mem::take(&mut self.ended);
+        let (ended, rest): (Vec<_>, Vec<_>) = found
+            .into_iter()
+            .filter(|transcript| self.wants(transcript))
+            .partition(|transcript| ended.contains(&transcript.path));
+        self.pending = find::order(rest);
+        self.put_first(ended);
         self.before_ms = self.progress.at_ms;
         self.progress.at_ms = Some(sweep.now_ms);
+        self.unsaved = true;
         self.save(sweep.now_ms)
     }
 
     /// Takes the totals a conversation reported at the end of a turn, and
-    /// puts its transcripts first.
+    /// puts its transcripts first, those under any of the `roots`.
     pub fn settle(
         &mut self,
         turn: &Turn<'_>,
-        transcript: Option<(&Root, &Path)>,
+        transcript: Option<&Path>,
+        roots: &[Root],
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         self.store.settle(turn)?;
         if turn.now.cost.is_some() {
             self.settled.insert(turn.session.to_owned(), turn.now.at_ms);
         }
-        if let Some((root, path)) = transcript {
-            for transcript in find::of_conversation(root, path, cancel) {
-                self.pending.retain(|other| other.path != transcript.path);
-                if self.wants(&transcript) {
-                    self.pending.push_front(transcript);
-                }
-            }
+        if let Some(path) = transcript {
+            let mut found = find::of_conversation(roots, turn.provider, path, cancel);
+            let paths: HashSet<PathBuf> = found.iter().map(|found| found.path.clone()).collect();
+            found.retain(|transcript| self.wants(transcript));
+            // Copies of it kept elsewhere may have to count before it, too.
+            let kept: HashSet<_> = found.iter().map(kept_as).collect();
+            let (copies, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+                .into_iter()
+                .filter(|transcript| !paths.contains(&transcript.path))
+                .partition(|transcript| kept.contains(&kept_as(transcript)));
+            self.pending = rest.into();
+            self.ended.retain(|path| !paths.contains(path));
+            found.extend(copies);
+            self.put_first(found);
         }
         Ok(())
+    }
+
+    /// Has the transcripts of a turn that ended read before all others.
+    fn put_first(&mut self, transcripts: Vec<Transcript>) {
+        for transcript in find::order(transcripts).into_iter().rev() {
+            self.ended.insert(transcript.path.clone());
+            self.pending.push_front(transcript);
+        }
     }
 
     fn wants(&self, transcript: &Transcript) -> bool {
@@ -161,6 +201,9 @@ impl Counter {
     /// Reads one step, and answers how many bytes it took: `None` once
     /// nothing waits.
     pub fn step(&mut self, now_ms: i64, cancel: &AtomicBool) -> Result<Option<u64>, String> {
+        // Where the last save failed and one is still due, it comes before
+        // more is read.
+        self.save_if_due(now_ms)?;
         let Some(transcript) = self.pending.front().cloned() else {
             return Ok(None);
         };
@@ -176,8 +219,7 @@ impl Counter {
             // It is gone, or can't be read as it is.
             if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
                 self.done.insert(transcript.path, transcript.len);
-                self.pending.pop_front();
-                self.progressed(now_ms)?;
+                self.passed(now_ms)?;
             }
             return Ok(Some(0));
         };
@@ -195,14 +237,32 @@ impl Counter {
             if !step.held {
                 self.done.insert(transcript.path, transcript.len);
             }
-            self.pending.pop_front();
+            self.passed(now_ms)?;
+        } else {
+            self.unsaved = true;
+            self.save_if_due(now_ms)?;
         }
-        self.progressed(now_ms)?;
         Ok(Some(step.bytes))
     }
 
-    fn progressed(&mut self, now_ms: i64) -> Result<(), String> {
-        if self.pending.is_empty() || now_ms - self.saved_ms >= PROGRESS_MS {
+    /// Goes on to the next transcript.
+    fn passed(&mut self, now_ms: i64) -> Result<(), String> {
+        self.unsaved = true;
+        let ended = self
+            .pending
+            .pop_front()
+            .is_some_and(|transcript| self.ended.remove(&transcript.path));
+        if ended && self.ended.is_empty() {
+            return self.save(now_ms);
+        }
+        self.save_if_due(now_ms)
+    }
+
+    /// Saves what was read, once nothing more waits or enough is held.
+    fn save_if_due(&mut self, now_ms: i64) -> Result<(), String> {
+        // The clock can be set back.
+        let recent = (0..SAVE_MS).contains(&(now_ms - self.saved_ms));
+        if self.unsaved && (self.pending.is_empty() || !recent || self.store.waiting() >= HELD) {
             self.save(now_ms)?;
         }
         Ok(())
@@ -231,9 +291,11 @@ impl Counter {
             progress.since_ms = progress.since_ms.max(Some(modified_ms));
             progress.left += 1;
         }
+        self.store.save(progress)?;
         self.saved_ms = now_ms;
         self.progress = progress;
-        self.store.set_progress(progress)
+        self.unsaved = false;
+        Ok(())
     }
 }
 

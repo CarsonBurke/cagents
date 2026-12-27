@@ -445,7 +445,7 @@ impl Cagents {
         self.reset_device_source_poll();
         self.refresh_ui
             .source_reload
-            .settle(Instant::now() + DEVICE_FOLDER_SEARCH_SETTLE);
+            .settle(Instant::now() + DEVICE_SEARCH_SETTLE);
     }
 
     pub(super) fn reset_device_source_poll(&mut self) {
@@ -840,14 +840,16 @@ impl Cagents {
     }
 
     /// Deduplicated set of worktree keys required by open, visible inspectors
-    /// and diffs, and by an edit waiting to open as one, other than the
-    /// window's primary bound worktree.
+    /// and diffs, by an edit waiting to open as one, and by changes waiting
+    /// to be read to open, other than the window's primary bound worktree.
     pub(super) fn needed_secondary_inspector_keys(&self) -> HashSet<ActiveWorktreeKey> {
         let primary = self.sidebar_state.active_worktree();
         let held = self.input_focus.held_edit.as_ref();
+        let awaited = self.pull_request_inspector.awaited_review().cloned();
         let mut keys: HashSet<_> = self
             .visible_diff_worktrees()
             .chain(held.map(|held| held.worktree.clone()))
+            .chain(awaited)
             .filter(|key| primary != Some(key))
             .collect();
         for (card, _) in self.workspace.mounted_visibility() {
@@ -1103,9 +1105,9 @@ impl Cagents {
     }
 }
 
-/// How long typing in a device folder's filter must pause before the device
-/// is searched.
-const DEVICE_FOLDER_SEARCH_SETTLE: Duration = Duration::from_millis(300);
+/// How long typing in a device folder's filter, or in the sidebar's search of
+/// a device's projects, must pause before the device is asked about it.
+pub(super) const DEVICE_SEARCH_SETTLE: Duration = Duration::from_millis(300);
 
 /// Reads a folder project's panel on a worker, from this computer or the
 /// window's device: the top folder and each expanded one or, with a filter,

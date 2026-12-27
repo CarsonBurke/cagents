@@ -211,6 +211,17 @@ pub enum RepositoryRequest {
         worktree: PathBuf,
         path: RepoPath,
     },
+    /// What earlier discards still keep, for a window that wasn't open when
+    /// they were made. Appended.
+    KeptDiscards {
+        worktree: PathBuf,
+    },
+    /// Leaves the discard `recovery` names out of [`Self::KeptDiscards`] from
+    /// now on. Its copies stay as long as they would have. Appended.
+    DismissDiscard {
+        worktree: PathBuf,
+        recovery: String,
+    },
 }
 
 /// Work put aside in the stash, which all worktrees of a repository share.
@@ -277,6 +288,8 @@ pub enum RepositoryReply {
     Statuses(Vec<(PathBuf, StatusSnapshot)>),
     /// `None` for a commit the repository doesn't have.
     InHistory(Option<bool>),
+    KeptDiscards(KeptDiscards),
+    DiscardDismissed,
 }
 
 /// One discard whose files can be put back.
@@ -288,6 +301,24 @@ pub struct SavedDiscard {
     /// It chose a side of a conflict, which putting it back opens again.
     #[serde(default)]
     pub conflict: bool,
+}
+
+/// The discards nobody has undone or dismissed, latest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptDiscards {
+    pub undoable: Vec<SavedDiscard>,
+    pub stranded: Vec<StrandedDiscard>,
+}
+
+/// A discard that can't be undone in the worktree it seems to belong to: it
+/// was made in another folder at the same path, or in this one at another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StrandedDiscard {
+    pub saved: SavedDiscard,
+    /// The folder that holds its copies.
+    pub folder: PathBuf,
+    /// What the copy of each of the saved paths is called there.
+    pub copies: Vec<String>,
 }
 
 /// What a discard or its undo did, and the copies still kept.
@@ -357,7 +388,9 @@ impl RepositoryRequest {
             | Self::DropStash { worktree, .. }
             | Self::Statuses { worktree, .. }
             | Self::InHistory { worktree, .. }
-            | Self::AddToGitignore { worktree, .. } => worktree,
+            | Self::AddToGitignore { worktree, .. }
+            | Self::KeptDiscards { worktree }
+            | Self::DismissDiscard { worktree, .. } => worktree,
             Self::ReadFile(request) => &request.worktree,
             Self::WriteFile(request) => &request.worktree,
             Self::History(request) => &request.worktree,
@@ -403,6 +436,7 @@ impl RepositoryRequest {
                 | Self::Stashes { .. }
                 | Self::Statuses { .. }
                 | Self::InHistory { .. }
+                | Self::KeptDiscards { .. }
         )
     }
 
@@ -433,6 +467,7 @@ impl RepositoryRequest {
             | Self::RestoreStash { worktree, .. }
             | Self::DropStash { worktree, .. }
             | Self::AddToGitignore { worktree, .. }
+            | Self::DismissDiscard { worktree, .. }
             // Its Git and gh run in the checkout the lock is taken for.
             | Self::Review { worktree, .. } => worktree,
             Self::Discard(_)
@@ -454,7 +489,8 @@ impl RepositoryRequest {
             | Self::PushPreview { .. }
             | Self::Stashes { .. }
             | Self::Statuses { .. }
-            | Self::InHistory { .. } => return,
+            | Self::InHistory { .. }
+            | Self::KeptDiscards { .. } => return,
         };
         *worktree = selected.to_path_buf();
     }
@@ -630,6 +666,13 @@ impl RepositoryReply {
         match self {
             Self::SavedDiscards(saved) => Ok(saved),
             _ => Err(unexpected("the saved discards")),
+        }
+    }
+
+    pub fn into_kept_discards(self) -> Result<KeptDiscards, String> {
+        match self {
+            Self::KeptDiscards(kept) => Ok(kept),
+            _ => Err(unexpected("the kept discards")),
         }
     }
 
@@ -847,6 +890,23 @@ mod tests {
                 },
             )]),
             RepositoryReply::InHistory(Some(true)),
+            RepositoryReply::KeptDiscards(KeptDiscards {
+                undoable: vec![SavedDiscard {
+                    recovery: "discard-1".into(),
+                    paths: vec![path.clone()],
+                    conflict: false,
+                }],
+                stranded: vec![StrandedDiscard {
+                    saved: SavedDiscard {
+                        recovery: "discard-2".into(),
+                        paths: vec![path.clone()],
+                        conflict: false,
+                    },
+                    folder: "/srv/.saved/discard-2".into(),
+                    copies: vec!["0".into()],
+                }],
+            }),
+            RepositoryReply::DiscardDismissed,
         ]);
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();
@@ -934,6 +994,13 @@ mod tests {
             RepositoryRequest::AddToGitignore {
                 worktree: "/srv/demo".into(),
                 path: RepoPath::from_bytes(b"out/\xff.log").unwrap(),
+            },
+            RepositoryRequest::KeptDiscards {
+                worktree: "/srv/demo".into(),
+            },
+            RepositoryRequest::DismissDiscard {
+                worktree: "/srv/demo".into(),
+                recovery: "discard-1".into(),
             },
         ]);
         for request in requests {

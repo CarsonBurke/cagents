@@ -119,7 +119,7 @@ impl Runtime {
             // written meanwhile waits for it to stop.
             match self.snapshot.capabilities.steer
                 && !self.snapshot.stopping()
-                && !self.stop_on_return
+                && self.stop_on_return.is_none()
             {
                 // A message taken back from the queue goes back the way it
                 // was queued unless the other chord says otherwise.
@@ -231,8 +231,12 @@ impl Runtime {
         // Disabled while the stop is on its way, or when the chat cannot be
         // stopped right now, it still says why on hover and to assistive tools.
         if stopping {
-            let provider = self.session.launch.provider.label();
-            control = control.disabled_reason(format!("{provider} is stopping this turn."));
+            if self.stop_on_return.is_some() && self.disconnected && !self.reconnects_quietly() {
+                control = control.disabled_reason("Will stop this turn once reconnected.");
+            } else {
+                let provider = self.session.launch.provider.label();
+                control = control.disabled_reason(format!("{provider} is stopping this turn."));
+            }
         } else if !available {
             control = control.disabled_reason(self.stop_disabled_reason());
         }
@@ -859,20 +863,18 @@ impl Runtime {
                 }
                 for point in &snapshot.branch_points {
                     choices.push(crate::interaction::tooltip(
-                        crate::ui_controls::button::secondary(Self::short_description(
-                            &point.label,
-                            36,
-                        ))
-                        .name(point.label.as_str())
-                        .width(Length::Fill)
-                        .on_press_maybe(enabled.then(|| {
-                            action(Action::Command(
-                                target,
-                                Command::Branch {
-                                    id: Some(point.id.clone()),
-                                },
-                            ))
-                        })),
+                        crate::ui_controls::button::secondary(point.label.as_str())
+                            .limit(36)
+                            .name(point.label.as_str())
+                            .width(Length::Fill)
+                            .on_press_maybe(enabled.then(|| {
+                                action(Action::Command(
+                                    target,
+                                    Command::Branch {
+                                        id: Some(point.id.clone()),
+                                    },
+                                ))
+                            })),
                         point.label.as_str(),
                     ));
                 }
@@ -1516,6 +1518,13 @@ impl Runtime {
                         captions.push(
                             design::caption(choice.detail)
                                 .class(choice.tone.text_class())
+                                .into(),
+                        );
+                    }
+                    if let Some(resets_in) = choice.resets_in {
+                        captions.push(
+                            design::caption(resets_in)
+                                .class(cosmic::theme::Text::Custom(design::muted_text))
                                 .into(),
                         );
                     }

@@ -281,15 +281,18 @@ impl LimitsUpdate {
 pub struct PartialObservations {
     /// The complete reading on which these updates are based.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) baseline: Option<u64>,
+    #[doc(hidden)]
+    pub baseline: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) windows: BTreeMap<String, u64>,
+    #[doc(hidden)]
+    pub windows: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credits: Option<u64>,
 }
 
 impl PartialObservations {
-    pub(super) fn is_empty(&self) -> bool {
+    #[doc(hidden)]
+    pub fn is_empty(&self) -> bool {
         self.baseline.is_none() && self.windows.is_empty() && self.credits.is_none()
     }
 

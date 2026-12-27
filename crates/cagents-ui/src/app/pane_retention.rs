@@ -78,7 +78,7 @@ pub(super) struct GlobalPaneEnv {
     modal_open: bool,
     pub(super) slots_shown: bool,
     pub(super) has_multiple_panes: bool,
-    toggle_inspector_shortcut: Option<String>,
+    inspector_toggle: pane_inspector::ToggleReach,
     review_input: ReviewBarrierProp,
     any_terminal_in_review: bool,
     terminal_review_revision: u64,
@@ -113,7 +113,7 @@ pub(super) struct TerminalContentProps {
     pub(super) select_all_request: u64,
     pub(super) find: Option<terminal_ui::TerminalFindProps>,
     /// Trailing clearance for the active terminal Find bar so its right-edge
-    /// controls stay clear of the hover-revealed corner pill (`0.0` at rest).
+    /// controls stay clear of the pane's corner controls (`0.0` without one).
     pub(super) find_bar_clearance_bits: u32,
     pub(super) context_menu: Option<terminal_ui::TerminalContextMenuProps>,
     pub(super) save_notice: Option<terminal_save::TerminalSaveNoticeProps>,
@@ -152,8 +152,6 @@ pub(super) enum CardEdgeProps {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct CardChromeProps {
-    pub(super) attention: bool,
-    pub(super) show_resize_splitter: bool,
     pub(super) edge: CardEdgeProps,
 }
 
@@ -404,15 +402,6 @@ pub(super) fn wrap_card_chrome_view<'a>(
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
-    // The attention frame goes around the whole pane, its inspector
-    // included, and over both, so the inspector's surface cannot hide
-    // it. It stops short of the trailing rule layered over it, which
-    // would otherwise hide its right side. It is always mounted, so
-    // attention coming and going never remounts the pane.
-    let surface = crate::interaction::layer(
-        surface,
-        design::attention_frame(props.attention, props.show_resize_splitter),
-    );
     let edge: Element<'a, Message> = match &props.edge {
         CardEdgeProps::Splitter {
             id: resize_id,
@@ -477,7 +466,7 @@ fn build_terminal_pane(props: &TerminalPaneProps) -> Element<'static, Message> {
             surface,
             inspector,
             props.slot_corner.as_ref(),
-            env.toggle_inspector_shortcut.as_deref(),
+            &env.inspector_toggle,
             env.modal_open,
         ),
         None => match &props.slot_corner {
@@ -524,10 +513,7 @@ impl Cagents {
             modal_open: self.modal_is_open(),
             slots_shown: self.slots_shown(),
             has_multiple_panes,
-            toggle_inspector_shortcut: workspace_widget::primary_shortcut(
-                workspace_widget::GlobalShortcut::ToggleInspector,
-                &self.settings.keyboard_shortcuts,
-            ),
+            inspector_toggle: pane_inspector::ToggleReach::of(&self.settings),
             review_input: ReviewBarrierProp(self.terminal_ui.review_input.clone()),
             any_terminal_in_review: self.terminal_ui.review_card.is_some(),
             terminal_review_revision: self.terminal_ui.review_revision,
@@ -548,7 +534,6 @@ impl Cagents {
         id: CardId,
         card: Option<&CardState>,
         chrome: Option<&CardChrome>,
-        attention: bool,
         show_resize_splitter: bool,
         default_splitter_width: FloatBits,
     ) -> CardChromeProps {
@@ -587,11 +572,7 @@ impl Cagents {
         } else {
             CardEdgeProps::None
         };
-        CardChromeProps {
-            attention,
-            show_resize_splitter,
-            edge,
-        }
+        CardChromeProps { edge }
     }
 
     pub(super) fn terminal_content_props(
@@ -710,7 +691,6 @@ impl Cagents {
     ) -> TerminalPaneProps {
         let card = self.card_state(id);
         let chrome = self.card_chrome.get(&id);
-        let attention = self.pane_needs_you(id, focused);
         let card_focused = self.pane_takes_keys(id, focused);
         let closing_terminal =
             self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
@@ -726,7 +706,6 @@ impl Cagents {
             id,
             card,
             chrome,
-            attention,
             env.has_multiple_panes,
             default_splitter_width,
         );
@@ -980,7 +959,8 @@ mod tests {
         step(&app, &mut tree);
         assert_eq!(terminal_pane_builds() - before, 0);
 
-        // Its failure frames it, which invalidates ONLY `first`.
+        // Failure marks the sidebar and tab without framing the pane itself,
+        // so it rebuilds no retained terminal subtree.
         let before = terminal_pane_builds();
         app.sidebar_state
             .set_failures(std::collections::BTreeMap::from([(
@@ -988,7 +968,7 @@ mod tests {
                 crate::agent::standing::Failure::Failed,
             )]));
         step(&app, &mut tree);
-        assert_eq!(terminal_pane_builds() - before, 1);
+        assert_eq!(terminal_pane_builds() - before, 0);
 
         // Blurring the window invalidates ONLY the focused pane (`second`),
         // not the unfocused pane (`first`).

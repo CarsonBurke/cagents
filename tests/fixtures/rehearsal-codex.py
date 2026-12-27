@@ -212,8 +212,17 @@ def scenario_class(peer, storage, listener):
                 try:
                     with os.fdopen(descriptor, "w") as stream:
                         stream.write(state)
+                        stream.flush()
+                        # Codex goes on from a rollout alone, which the daemon
+                        # flushes. This stands in for what is read from that.
+                        os.fsync(stream.fileno())
                     temporary.replace(path)
                     self.saved[path] = state
+                    folder = os.open(storage, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(folder)
+                    finally:
+                        os.close(folder)
                 finally:
                     temporary.unlink(missing_ok=True)
 
@@ -362,9 +371,14 @@ def main():
             def request(self, frame, codex_home):
                 responses = super().request(frame, codex_home)
                 if retained and frame.get("method") == "initialize":
+                    # As Codex does, name the client that asks. It is another
+                    # version of cagents once an update takes the chat over.
+                    client = (frame.get("params") or {}).get("clientInfo") or {}
                     for response in responses:
                         if "result" in response:
-                            response["result"]["userAgent"] = f"cagents/{FIXTURE_VERSION} offline rehearsal"
+                            response["result"]["userAgent"] = (
+                                f"cagents/{FIXTURE_VERSION} (offline rehearsal) unknown "
+                                f"({client.get('name')}; {client.get('version')})")
                 params = frame.get("params") or {}
                 record("request", method=frame.get("method"), request_id=frame.get("id"),
                        socket=str(path), parent=params.get("threadId") == self.thread,

@@ -713,6 +713,7 @@ impl Cagents {
                 ) && snapshot.read_only_reason.is_none()
                     && (!snapshot.exited || snapshot.provider_parked)
                     && session.launch.session_id == attempt.session.launch.session_id;
+                let same_chat_id = session.id == attempt.session.id;
                 self.chat_ui.explicit_starts.remove(&target.card);
                 self.resolve_notice(NoticeKey::ChatAttach(target.card));
                 if account_source.is_some()
@@ -800,6 +801,12 @@ impl Cagents {
                 // the handle and any complete queue receipts, before
                 // trying to send the draft on that handle.
                 let disconnected = disconnect.is_some() || reattach;
+                let pending_stop = disconnected
+                    .then(|| {
+                        self.chat_card_runtime_mut(target)
+                            .and_then(Runtime::take_stop_on_return)
+                    })
+                    .flatten();
                 let disconnect_task = disconnect.map_or_else(Task::none, |error| {
                     self.handle_chat_ui_inner(Action::Wake(target, Wake::Disconnected(error)))
                 });
@@ -811,13 +818,24 @@ impl Cagents {
                     self.note_cancelled_account_send(target);
                 }
                 let confirmed = (confirmed_idle_resume || confirmed_reconnect) && !disconnected;
-                let wants_stop = self.chat_card_runtime_mut(target).is_some_and(|runtime| {
-                    let wants = std::mem::take(&mut runtime.stop_on_return);
-                    if wants {
-                        let _ = runtime.present();
+                let stop_confirmed = confirmed
+                    || (!disconnected
+                        && !snapshot.exited
+                        && snapshot.read_only_reason.is_none()
+                        && same_chat_id
+                        && attempt.session.launch.session_id.is_none());
+                let stop_target = if disconnected {
+                    if let Some(stop) = pending_stop
+                        && let Some(runtime) = self.chat_card_runtime_mut(target)
+                        && stop.matches(&runtime.session, &snapshot)
+                    {
+                        runtime.stop_on_return = Some(stop);
                     }
-                    wants
-                });
+                    None
+                } else {
+                    self.chat_card_runtime_mut(target)
+                        .and_then(Runtime::take_stop_on_return)
+                };
                 if !confirmed {
                     self.end_idle_resume(target);
                 } else if let Some(runtime) = self.chat_card_runtime_mut(target) {
@@ -836,12 +854,19 @@ impl Cagents {
                     // Otherwise it waits for the resumed provider's first
                     // ready Wake::Changed.
                 }
-                let stop_returned = if wants_stop
-                    && confirmed
+                let stop_returned = if let Some(stop_target) = stop_target
+                    && stop_confirmed
                     && self.chat_runtime(target).is_some_and(|runtime| {
+                        let check_snapshot = if runtime.snapshot.items.is_empty()
+                            && runtime.snapshot.generation == snapshot.generation
+                        {
+                            &snapshot
+                        } else {
+                            &runtime.snapshot
+                        };
                         !runtime.disconnected
                             && !runtime.provider_stopped()
-                            && runtime.snapshot.busy
+                            && stop_target.matches(&runtime.session, check_snapshot)
                     }) {
                     self.interrupt_live_turn(target)
                 } else {
@@ -1227,12 +1252,21 @@ impl Cagents {
                     }
                     runtime.retry_saved_view();
                     let quiet = runtime.reconnects_quietly();
-                    if !quiet
-                        || runtime.start_blocked.is_some()
+                    if runtime
+                        .start_blocked
+                        .is_some_and(|reopen| reopen != blocked_recovery::Reopen::UpdateRecovery)
                         || runtime.resume_failed
                         || runtime.capacity_refusal.is_some()
                         || runtime.missing_cli_failure.is_some()
-                        || failure.recovery == chat::Recovery::Fresh
+                        || matches!(
+                            failure.recovery,
+                            chat::Recovery::Fresh
+                                | chat::Recovery::Blocked
+                                | chat::Recovery::AfterRestart
+                                | chat::Recovery::Account(_)
+                                | chat::Recovery::AccountSwitchSourceClosed
+                                | chat::Recovery::TerminalHandoffSourceClosed
+                        )
                     {
                         runtime.clear_stop_on_return();
                     }

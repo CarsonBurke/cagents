@@ -245,6 +245,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `inspector_width` | float | `380.0` | `200.0` through `480.0`. The widest an inspector gets, in a pane with room for it; see [Inspector width](#inspector-width) |
 | `inspector_fit` | table | empty | Widths chosen by dragging an inspector in a narrower pane; see [Inspector width](#inspector-width) |
 | `inspector_open_by_default` | boolean | `true` | Opens each new pane's inspector with it, except beside a pane whose open inspector shows the same worktree |
+| `inspector_toggle_every_pane` | boolean | `true` | The inspector button in a pane's corner opens or closes every pane's inspector. `false`: that pane's only, with one for every pane in the window's header |
 | `inspector_show_work` | boolean | `true` | Lists the pull requests and worktrees a chat worked on in its inspector |
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
@@ -262,7 +263,6 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `sidebar_worktree_overrides.<project>` | string | absent | One project's own mode in place of `sidebar_worktrees`, by the project's ID. Set from the project's menu |
 | `worktree_branch_prefixes.<project>` | string | absent | What the names of a project's new branches start with, such as `"agent/"`, by the project's ID. Up to 128 bytes that Git accepts at the start of a branch name. Set it under **Prefix, base & destination** when you create a worktree |
 | `show_worktree_changes_icons` | boolean | `true` | Marks worktrees with uncommitted changes in the sidebar |
-| `sidebar_titles` | string | `"two_lines"` | How the sidebar shows a chat's title that is longer than its row: over a second line (`"two_lines"`), or on one line that fades at its end (`"one_line"`) |
 | `default_worktree_pane` | string | `"native_chat"` | What an empty worktree opens with: `"native_chat"` or `"terminal"` |
 | `default_channel_pane` | string | `"native_chat"` | What an empty channel opens with: `"native_chat"` or `"terminal"` |
 | `editor_auto_save` | boolean | `true` | Saves edited files after a pause. Auto-save stops when there is a conflict or a save error |
@@ -270,7 +270,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_wrap_lines` | boolean | `false` | Wraps long lines in the native editor and its diffs. When it is off, you scroll sideways. A diff's own **Wrap long lines** button changes it for that pane |
 | `editor_wrap_prose` | boolean | `true` | Wraps Markdown and plain-text (`.txt`, `.text`) files and their diffs even when `editor_wrap_lines` is off. Code files follow `editor_wrap_lines` only |
 | `diff_hide_unchanged` | boolean | `true` | Folds the unchanged lines between changes in diffs |
-| `diff_ignore_whitespace` | boolean | `false` | Leaves changes in spaces, tabs and line endings alone out of diffs. A diff's **Ignore whitespace** button sets it for every open diff |
+| `diff_ignore_whitespace` | boolean | `false` | Leaves changes in spaces, tabs and line endings alone out of diffs. **Ignore whitespace** in a diff's **⋯** menu sets it for every open diff |
 | `expand_description_sections` | boolean | `false` | Whether the sections of a pull request's description start open instead of folded to a line each. The description's **Expand all sections** and **Collapse all sections** button sets it |
 | `editor_find_options` | table | all options `false` | Persisted Find matching options; see the three fields below |
 | `editor_find_options.case_sensitive` | boolean | `false` | Match case in the native editor Find strip |
@@ -288,6 +288,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `dictation_sends` | boolean | `false` | When on, stopping dictation with the microphone button or `dictate` shortcut sends the message once final words arrive. **Done** and **Escape** always leave the text in the draft. Set under **Settings → Chats → Dictation** |
 | `show_status_bar` | boolean | `true` | Shows the bar at the bottom of the window: what is left on the account the agent in front runs on, any other account in use that is nearly out, and how loaded the device is. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
 | `account_usage_display` | string | `"left"` | Whether an account's allowances show what is `"left"` or `"used"` |
+| `show_reset_countdown` | boolean | `true` | Shows how long until each account's weekly limit resets, such as `2d 16h`, in a chat's account picker |
 | `context_usage_display` | string | `"used"` | Whether a chat's context shows what is `"used"` or `"left"` |
 | `usage_preview_rows.<provider>` | array of strings | absent | Which of a provider's usage rows the status bar previews. Set from the bar's own menu |
 | `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; absent, it shows once there is some |
@@ -306,7 +307,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `candidates_pull_request_filter` | string | `"with"` | The same for the Candidates view. With `"with"`, a project that has branches and no pull request lists its branches |
 | `terminal_keeps_shell_keys` | boolean | `true` | While a terminal has focus, gives the program in it the default shortcuts that shells and terminal programs use too. When `false`, those shortcuts act in cagents. Set it under **Settings → Keyboard**; see [Keys a terminal keeps](#keys-a-terminal-keeps) |
 | `check_for_updates` | boolean | `true` | Looks for a new release at startup, every six hours, and on opening **Settings → About** when the last check is over 15 minutes old. A check that cannot reach the release server is retried with backoff, and About offers **Try again**. The daemon looks every hour, also without a window, and gets a new release ready in the background: it fetches what changed and tries it out on a copy of what is stored. With this off, cagents looks only when asked: by About's **Check for updates**, or when somebody chose to have a version here |
-| `early_updates` | boolean | `false` | Also gets new versions of cagents ready that are still being tried out and that nobody else is offered yet. For the computers a release is tried on first |
+| `early_updates` | boolean | `false` | Also offers nightly versions of cagents, which are newer than the one everyone is offered and which few people have used yet. Set it with **Get nightly versions** under **Settings → About**, on each computer that is to have them: linked computers don't follow to a nightly. Turned off again, cagents keeps the version it has until a newer one is out for everyone |
 | `update_providers_automatically` | boolean | `true` | Lets the daemon check enrolled provider CLIs at startup and every four hours. Run `cagents provider status` for the last result |
 | `provider_cli_storage_limit_mib` | integer | `8192` | Capacity in MiB for published managed provider executables. An update that would exceed the limit is deferred. Lowering the limit preserves existing versions |
 | `lsp_idle_timeout_seconds` | integer | `600` | Idle language-server lifetime after its final document closes (1 second to 7 days) |

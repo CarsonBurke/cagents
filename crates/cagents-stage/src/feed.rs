@@ -21,6 +21,9 @@ const SCHEMA: u32 = 2;
 const STATUS_SCHEMA: u32 = 1;
 /// The one address of the status, whichever version is the newest.
 const STATUS: &str = "download/update-status/cagents-update-status.json";
+/// The one address of the newest nightly's name.
+const NIGHTLY: &str = "download/nightly/cagents-nightly.json";
+const NIGHTLY_LIMIT: u64 = 4 << 10;
 
 /// Where new versions come from, and whose signature makes them trusted.
 pub struct Feed {
@@ -78,9 +81,8 @@ struct StatusKey {
     key: String,
 }
 
-/// Which versions their publisher took back, and which one is offered early.
-/// Every newer status has a higher number, so that an old one cannot be passed
-/// off as the newest.
+/// Which versions their publisher took back. Every newer status has a higher
+/// number, so that an old one cannot be passed off as the newest.
 #[derive(Debug, Deserialize)]
 pub(crate) struct Status {
     product: String,
@@ -90,8 +92,6 @@ pub(crate) struct Status {
     #[serde(default)]
     turn: u64,
     number: u64,
-    #[serde(default)]
-    pub(crate) candidate: Option<String>,
     #[serde(default)]
     withdrawn: Vec<TakenBack>,
 }
@@ -147,6 +147,32 @@ impl Feed {
 
     pub(crate) fn latest(&self) -> Result<Option<String>, FetchError> {
         self.fetch.latest(self.metadata)
+    }
+
+    /// The nightly that is offered to those who want them. As with the latest
+    /// release, nobody signs which one it is, only the release itself. A name
+    /// that is not there, as while it is replaced, or cannot be read now is none,
+    /// and keeps nobody from what everybody is offered.
+    pub(crate) fn nightly(&self, patience: &mut Patience) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Named {
+            version: String,
+        }
+        let bytes = match patience.persist(|| self.fetch.small(NIGHTLY, NIGHTLY_LIMIT)) {
+            Ok(bytes) => bytes,
+            Err(Error::Fetch(FetchError::Missing(_))) => return None,
+            Err(error) => {
+                tracing::warn!(%error, "could not read the name of the newest nightly");
+                return None;
+            }
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(Named { version }) if crate::is_version(&version) => Some(version),
+            _ => {
+                tracing::warn!("ignored a name of the newest nightly that is no version");
+                None
+            }
+        }
     }
 
     /// The release `version`, or the one it sends this build to first: when

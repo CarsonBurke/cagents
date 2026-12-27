@@ -57,6 +57,12 @@ struct Link {
     /// What it last said of itself, and when.
     there: Option<(Status, Instant)>,
     standing: Option<Standing>,
+    /// Under which of its names it is called.
+    way: usize,
+    /// What came of those names that didn't reach it, one after the other.
+    missed: Vec<Standing>,
+    /// It wasn't there under one of them when all were last tried.
+    away: bool,
     /// How many conversations in a row led to nothing.
     tries: usize,
     /// How far the last one got.
@@ -131,15 +137,15 @@ impl Links {
                     None => now.duration_since(talking.begun) > FIRST_WORD,
                     Some(heard) => now.duration_since(heard) > SILENCE,
                 };
-                if late {
-                    link.ended(Ended::Away, now);
+                if !late {
+                    continue;
                 }
-                continue;
+                link.ended(Ended::Away, now);
             }
             let Some(next) = link.next else {
                 continue;
             };
-            let reached = reached(&link.linked.device);
+            let reached = link.names().filter_map(&reached).max();
             let is_back = reached > link.reached && link.is_away();
             link.reached = reached.max(link.reached);
             if next > now && !is_back {
@@ -147,7 +153,7 @@ impl Links {
             }
             self.last += 1;
             let talk = Talk::new(&self.by, link.aims.clone());
-            match (self.dial)(self.last, &link.linked.device) {
+            match (self.dial)(self.last, link.called()) {
                 Ok(mut line) => {
                     // One that can't be asked any more says so itself.
                     let _ = line.ask(&talk.begin());
@@ -246,12 +252,26 @@ impl Link {
             talking: None,
             there: None,
             standing: None,
+            way: 0,
+            missed: Vec::new(),
+            away: false,
             tries: 0,
             got: (None, None),
             next: None,
             finished: false,
             reached: None,
         }
+    }
+
+    /// The device under each name it is saved under.
+    fn names(&self) -> impl Iterator<Item = &Device> {
+        std::iter::once(&self.linked.device).chain(&self.linked.also)
+    }
+
+    /// The device under the name it is called by. That stays the one it last
+    /// answered to.
+    fn called(&self) -> &Device {
+        self.names().nth(self.way).unwrap_or(&self.linked.device)
     }
 
     fn aim(&mut self, aims: Vec<Target>, now: Instant) {
@@ -272,6 +292,7 @@ impl Link {
             self.standing.take_if(|it| !stays(it));
         }
         self.aims = aims;
+        self.missed.clear();
         self.tries = 0;
         self.finished = false;
         if self.aims.is_empty() {
@@ -292,6 +313,8 @@ impl Link {
         match heard {
             Heard::Answer(answer) => {
                 talking.heard = Some(now);
+                self.missed.clear();
+                self.away = false;
                 if let Some(there) = &answer.status {
                     self.there = Some((there.clone(), now));
                 }
@@ -332,11 +355,12 @@ impl Link {
         let Some(talking) = self.talking.take() else {
             return;
         };
-        match ended {
+        let answered = talking.heard.is_some();
+        let standing = match ended {
             // It went away in the middle, as when its service is replaced. How
             // far it was is as good as known.
-            Ended::Away if talking.heard.is_some() => {}
-            Ended::Away => self.standing = Some(Standing::new(computer::ASLEEP, None)),
+            Ended::Away if answered => return self.again(now),
+            Ended::Away => Standing::new(computer::ASLEEP, None),
             Ended::Older => {
                 let says = "Its cagents is from before 0.2.20. Update it there once, and from \
                             then on it is updated together with this computer";
@@ -344,10 +368,23 @@ impl Link {
                 self.finish(false, now);
                 return;
             }
-            Ended::Failed(why) => {
-                self.standing = Some(Standing::new(computer::CANT, Some(why)));
+            Ended::Failed(why) => Standing::new(computer::CANT, Some(why)),
+        };
+        self.missed.push(standing);
+        // Another name leads to the same computer, so it is only of use where
+        // this one didn't.
+        if !answered {
+            let names = self.names().count();
+            self.way = (self.way + 1) % names;
+            if self.missed.len() < names {
+                self.next = Some(now);
+                return;
             }
         }
+        // One that says why tells more than one that is merely away.
+        let missed = std::mem::take(&mut self.missed);
+        self.away = missed.iter().any(|it| it.state == computer::ASLEEP);
+        self.standing = missed.into_iter().max_by_key(|it| it.says.is_some());
         self.again(now);
     }
 
@@ -368,6 +405,8 @@ impl Link {
     /// or, unless `done`, it can't yet.
     fn finish(&mut self, done: bool, now: Instant) {
         self.talking = None;
+        self.missed.clear();
+        self.away = false;
         self.finished = done;
         self.tries = 0;
         // This computer may still follow what it runs.
@@ -381,9 +420,8 @@ impl Link {
 
     /// Whether it wasn't there when it was last called.
     fn is_away(&self) -> bool {
-        self.standing
-            .as_ref()
-            .is_some_and(|it| it.state == computer::ASLEEP)
+        let asleep = |it: &Standing| it.state == computer::ASLEEP;
+        self.away || self.standing.as_ref().is_some_and(asleep)
     }
 }
 

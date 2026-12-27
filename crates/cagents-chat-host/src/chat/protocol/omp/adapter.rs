@@ -57,24 +57,24 @@ impl Adapter for Omp {
     }
 
     fn queued_turn_pending(&self) -> bool {
-        self.queued_turn_reserved
+        self.queue.is_reserved()
     }
 
     fn defer_queued_turn(&mut self) {
         debug_assert!(self.queued_turn_pending());
-        self.queued_turn_reserved = false;
+        self.queue.defer();
         self.activity.set_reserved(false);
     }
 
     fn prepare_queued_turn(&mut self) -> Result<Step, String> {
-        if !self.queued_turn_pending() || self.queued.is_empty() {
+        if !self.queued_turn_pending() || self.queue.is_empty() {
             return Err("OMP has no reserved queued turn to prepare".into());
         }
-        self.queued_turn_reserved = false;
+        self.queue.defer();
         let mut step = Step::default();
         if let Err(message) = self.fence_previous_outcome() {
             self.activity.set_reserved(false);
-            self.queue_held = true;
+            self.queue.hold(QueueHold::Other);
             step.events.push(Event::Error {
                 message,
                 fatal: false,
@@ -84,23 +84,17 @@ impl Adapter for Omp {
             step.events.push(self.activity_status());
             return Ok(step);
         }
-        let queued = self.queued.pop_front().expect("checked non-empty");
+        let queued = self.queue.pop_front().expect("checked non-empty");
         self.begin_held_queued_turn(queued, &mut step);
         Ok(step)
     }
 
     fn queued_turn_written(&mut self, request: u64) {
-        self.staged_queue.remove(&request);
+        self.queue.mark_written(request);
     }
 
     fn recovery_queue(&self) -> Option<Vec<chat::QueuedMessage>> {
-        Some(
-            self.staged_queue
-                .values()
-                .chain(&self.queued)
-                .map(|queued| queued.input.recovery())
-                .collect(),
-        )
+        Some(self.queue.recovery_queue(std::iter::empty()))
     }
 
     fn maintain_turn_outcome(&mut self, unknown: Option<chat::UnknownTurnOutcome>) {
@@ -111,7 +105,9 @@ impl Adapter for Omp {
 
     fn tracked_compaction(&mut self) -> Result<Step, String> {
         let step = self.command(Command::Compact)?;
-        self.track_compaction = true;
+        if let Some(compaction) = self.compaction.requested_mut() {
+            compaction.tracked = true;
+        }
         Ok(step)
     }
 
@@ -123,7 +119,7 @@ impl Adapter for Omp {
         offered.then_some(false)
     }
     fn compaction_pending(&self) -> bool {
-        self.compact_request.is_some()
+        self.compaction.pending()
     }
 
     fn compacting(&self) -> bool {
@@ -145,19 +141,12 @@ impl Adapter for Omp {
         if self.unresolved_legacy_slash.is_some() {
             return Err("Oh My Pi hasn't reported the previous slash command's result. It takes more work from other agents once the result shows in its chat. To go on meanwhile, start a new Oh My Pi agent.".into());
         }
-        if self.activity.is_busy()
-            || self.execution.is_some()
-            || !self.queued.is_empty()
-            || !matches!(
-                &command,
-                Command::Prompt {
-                    mode: PromptMode::Send,
-                    ..
-                }
-            )
-        {
-            return Err("A correlated OMP run requires one idle direct prompt".into());
-        }
+        run_execution::admit_run(
+            "OMP",
+            &command,
+            self.activity.is_busy() || self.execution.is_active(),
+            !self.queue.is_empty(),
+        )?;
         if !self.supports_prompt_results
             && let Command::Prompt { text, .. } = &command
             && let Some(name) = slash_name(text)
@@ -191,27 +180,26 @@ impl Adapter for Omp {
         let key = format!("omp-request:{request}");
         self.take_interactive_prompt(&request);
         self.turn_error = TurnError::default();
-        self.execution = Some(Execution {
+        self.execution.start(
             run,
-            phase: ExecutionPhase::Submitted,
-            usage_before: self.usage.clone(),
-            session: self.session_id.clone(),
-            request,
-            slash_receipt_pending,
-            catalogued_extension,
-        });
+            Execution {
+                phase: ExecutionPhase::Submitted,
+                usage_before: self.usage.clone(),
+                session: self.session_id.clone(),
+                request,
+                slash_receipt_pending,
+                catalogued_extension,
+            },
+        );
         if slash_receipt_pending {
             step.execution_capture = Some(ExecutionCapture::Provisional);
         }
-        step.events
-            .insert(0, RunActivity::Started { key }.event(run));
+        run_execution::publish_started(run, key, &mut step.events);
         Ok(step)
     }
     fn execution_without_usage_at_exit(&self) -> Option<crate::model::RunId> {
         self.execution
-            .as_ref()
-            .filter(|execution| !execution.capturing() && !execution.settled())
-            .map(|execution| execution.run)
+            .without_usage_at_exit(|execution| !execution.capturing() && !execution.settled())
     }
 
     fn initialize(&mut self) -> Result<Step, String> {
@@ -316,7 +304,7 @@ impl Adapter for Omp {
                     return Err(chat::failure::delivery::TURN_BEGAN.into());
                 }
                 if mode == PromptMode::Queue
-                    && (self.activity.is_busy() || self.queue_held || !self.queued.is_empty())
+                    && (self.activity.is_busy() || self.queue.is_held() || !self.queue.is_empty())
                 {
                     let queued = self.build_queued_prompt(message, attachments)?;
                     let typed = queued
@@ -325,7 +313,7 @@ impl Adapter for Omp {
                         .as_deref()
                         .unwrap_or(&queued.input.preview.text)
                         .to_owned();
-                    self.queued.push_back(queued);
+                    self.queue.enqueue(queued);
                     self.use_draft_offers(&typed, &mut step);
                     self.queue_changed(&mut step);
                     step.prompt_queued = true;
@@ -339,7 +327,7 @@ impl Adapter for Omp {
                     PromptMode::Send
                 };
                 if mode == PromptMode::Send
-                    && !self.queued.is_empty()
+                    && !self.queue.is_empty()
                     && slash_name(&message).is_none()
                 {
                     let new_prompt = self.build_queued_prompt(message, attachments)?;
@@ -350,9 +338,9 @@ impl Adapter for Omp {
                         .as_deref()
                         .unwrap_or(&new_prompt.input.preview.text)
                         .to_owned();
-                    self.queue_held = false;
-                    self.queued.push_back(new_prompt);
-                    let next = self.queued.pop_front().expect("checked non-empty");
+                    self.queue.clear_hold();
+                    self.queue.enqueue(new_prompt);
+                    let next = self.queue.pop_front().expect("checked non-empty");
                     self.begin_held_queued_turn(next, &mut step);
                     self.use_draft_offers(&typed, &mut step);
                     return Ok(step);
@@ -375,7 +363,7 @@ impl Adapter for Omp {
                 }
                 if mode == PromptMode::Send {
                     if slash_name(&message).is_none() {
-                        self.queue_held = false;
+                        self.queue.clear_hold();
                     }
                     let id = text(&request, "id").to_owned();
                     self.direct_prompt = Some(DirectPrompt {
@@ -431,8 +419,8 @@ impl Adapter for Omp {
                 });
                 self.overtake_unsettled();
                 self.stop_requested = self.activity.turn_started();
-                if !self.stop_requested && !self.queued.is_empty() {
-                    self.queue_held = true;
+                if !self.stop_requested && !self.queue.is_empty() {
+                    self.queue.hold(QueueHold::Other);
                 }
                 if let Some(prompt) = &mut self.direct_prompt {
                     prompt.later.clear();
@@ -477,21 +465,12 @@ impl Adapter for Omp {
                         "Oh My Pi cannot remove messages queued directly in Oh My Pi.".into(),
                     );
                 }
-                if !self.queued_here(&id) {
+                if !self.queue.owns_id(&id) {
                     return Err("That message is no longer queued with Oh My Pi.".into());
                 }
-                let removed = if let Some(position) = self
-                    .queued
-                    .iter()
-                    .position(|queued| queued.input.preview.id == id)
-                {
-                    self.queued.remove(position);
-                    true
-                } else {
-                    false
-                };
-                if self.queued.is_empty() {
-                    self.queue_held = false;
+                let removed = self.queue.remove(&id).is_some();
+                if self.queue.is_empty() {
+                    self.queue.clear_hold();
                 }
                 step.events
                     .push(Event::QueueRemoval(chat::QueueRemoval { id, removed }));
@@ -503,20 +482,18 @@ impl Adapter for Omp {
                         "Oh My Pi cannot start messages queued directly in Oh My Pi early.".into(),
                     );
                 }
-                let position = self
-                    .queued
-                    .iter()
-                    .position(|queued| queued.input.preview.id == id)
-                    .ok_or("That message is no longer queued with Oh My Pi.")?;
+                if !self.queue.contains_id(&id) {
+                    return Err("That message is no longer queued with Oh My Pi.".into());
+                }
                 if !self.activity.is_busy() {
                     self.fence_previous_outcome()?;
-                    let queued = self.queued.remove(position).expect("checked position");
-                    self.queue_held = false;
+                    let queued = self.queue.remove(&id).expect("checked present");
+                    self.queue.clear_hold();
                     self.begin_held_queued_turn(queued, &mut step);
                 } else {
-                    let queued = self.queued.remove(position).expect("checked position");
-                    self.queue_held = false;
-                    self.queued.push_front(queued);
+                    let queued = self.queue.remove(&id).expect("checked present");
+                    self.queue.clear_hold();
+                    self.queue.push_front(queued);
                     self.queue_changed(&mut step);
                 }
             }
@@ -527,13 +504,13 @@ impl Adapter for Omp {
                             .into(),
                     );
                 }
-                if !self.queued.is_empty() {
+                if !self.queue.is_empty() {
                     self.fence_previous_outcome()?;
-                    self.queue_held = false;
-                    let queued = self.queued.pop_front().expect("checked non-empty");
+                    self.queue.clear_hold();
+                    let queued = self.queue.pop_front().expect("checked non-empty");
                     self.begin_held_queued_turn(queued, &mut step);
                 } else {
-                    self.queue_held = false;
+                    self.queue.clear_hold();
                 }
             }
             Command::ListBranches => step.writes.push(self.request("get_branch_messages")),
@@ -609,9 +586,9 @@ impl Adapter for Omp {
         let mut step = Step::default();
         let mut execution_scope = self
             .execution
-            .as_ref()
-            .filter(|execution| execution.capturing())
-            .map(|execution| execution.run);
+            .active()
+            .filter(|active| active.meta.capturing())
+            .map(|active| active.run);
         match text(&frame, "type") {
             "ready" => {
                 let mut request = self.request("negotiate_protocol");
@@ -670,7 +647,7 @@ impl Adapter for Omp {
                             self.unresolved_legacy_slash = Some(slash);
                         }
                     }
-                    let exact_result = self.execution.as_ref().is_some_and(|execution| {
+                    let exact_result = self.execution.meta().is_some_and(|execution| {
                         execution.request == id && execution.observed_result().is_some()
                     });
                     if exact_result {
@@ -730,7 +707,6 @@ impl Adapter for Omp {
                 let pending = match command {
                     "set_subagent_subscription" => Some(&mut self.subscription_request),
                     "get_branch_messages" => Some(&mut self.branch_request),
-                    "compact" => Some(&mut self.compact_request),
                     _ => None,
                 };
                 if let Some(pending) = pending {
@@ -739,8 +715,17 @@ impl Adapter for Omp {
                     }
                     *pending = None;
                 }
-                let tracked_compaction =
-                    command == "compact" && std::mem::take(&mut self.track_compaction);
+                let tracked_compaction = if command == "compact" {
+                    if self.compaction.requested().map(|c| c.request.as_str())
+                        != frame["id"].as_str()
+                        || !self.compaction.pending()
+                    {
+                        return Ok(step);
+                    }
+                    self.compaction.take_requested().is_some_and(|c| c.tracked)
+                } else {
+                    false
+                };
                 let parent_abort = command == "abort"
                     && self
                         .parent_abort
@@ -862,10 +847,13 @@ impl Adapter for Omp {
                     self.follow_stopped_prompt(text(&frame, "id"), &mut step);
                 }
                 if command == "prompt"
-                    && let Some(execution) = self.execution.as_mut().filter(|execution| {
-                        frame["id"].as_str() == Some(execution.request.as_str())
-                    })
+                    && let Some(active) = self
+                        .execution
+                        .active_mut()
+                        .filter(|active| frame["id"].as_str() == Some(active.meta.request.as_str()))
                 {
+                    let run = active.run;
+                    let execution = &mut active.meta;
                     execution.accept();
                     if data["agentInvoked"] == true
                         && execution.slash_receipt_pending
@@ -873,7 +861,7 @@ impl Adapter for Omp {
                             || matches!(execution.phase, ExecutionPhase::Accepted))
                     {
                         let probe = execution.settled();
-                        execution.confirm_slash_command(&mut step);
+                        execution.confirm_slash_command(run, &mut step);
                         if probe && !step.writes.iter().any(|frame| frame["type"] == "get_state") {
                             step.writes.push(self.request("get_state"));
                         }
@@ -883,22 +871,22 @@ impl Adapter for Omp {
                     "negotiate_protocol" => step = self.refresh(),
                     "abort" if direct_abort => {
                         self.stop_direct_prompt(reader_abort, &mut step);
-                        if !self.queued.is_empty() {
-                            self.queue_held = true;
+                        if !self.queue.is_empty() {
+                            self.queue.hold(QueueHold::Other);
                         }
                         step.events.push(self.activity_status());
                     }
                     "abort" if parent_abort && self.legacy_pause => {
-                        let run = match &self.execution {
+                        let run = match self.execution.active() {
                             None => None,
                             // The exact prompt ACK can arrive after the loop
                             // starts. It allows Stop to release that prompt
                             // without giving it custody of the loop's output.
-                            Some(execution)
-                                if execution.session.is_some()
-                                    && execution.session == self.session_id
+                            Some(active)
+                                if active.meta.session.is_some()
+                                    && active.meta.session == self.session_id
                                     && matches!(
-                                        execution.phase,
+                                        active.meta.phase,
                                         ExecutionPhase::Observing {
                                             start: ObservedStart::Acknowledged
                                                 | ObservedStart::AcceptedDuringLoop,
@@ -906,7 +894,7 @@ impl Adapter for Omp {
                                         }
                                     ) =>
                             {
-                                Some(execution.run)
+                                Some(active.run)
                             }
                             Some(_) => return Ok(step),
                         };
@@ -1028,13 +1016,13 @@ impl Adapter for Omp {
                                 if let Some(Execution {
                                     phase: ExecutionPhase::Settled { yielded, .. },
                                     ..
-                                }) = &mut self.execution
+                                }) = self.execution.meta_mut()
                                 {
                                     *yielded = None;
                                 }
                                 let retired = self.retire_parent_turn();
-                                if !self.queued.is_empty() {
-                                    self.queue_held = true;
+                                if !self.queue.is_empty() {
+                                    self.queue.hold(QueueHold::Other);
                                 }
                                 if retired {
                                     TurnBoundary::Settled.publish(&mut step.events);
@@ -1043,14 +1031,14 @@ impl Adapter for Omp {
                                 // pause. Stop ends the parent turn and leaves
                                 // the prompt's outcome unknown.
                                 if let Some(run) = run
-                                    && let Some(execution) = self.execution.take_if(|execution| {
-                                        execution.run == run
-                                            && execution.session.as_deref() == Some(id)
+                                    && let Some(active) = self.execution.take_if(|active| {
+                                        active.run == run
+                                            && active.meta.session.as_deref() == Some(id)
                                     })
                                 {
-                                    step.execution_without_usage = Some(execution.run);
+                                    step.execution_without_usage = Some(active.run);
                                     self.finish_legacy_execution(
-                                        execution,
+                                        active,
                                         crate::notifications::Kind::Interrupted,
                                         &mut step,
                                     );
@@ -1092,12 +1080,13 @@ impl Adapter for Omp {
                             // The exact prompt has an ACK and no remaining
                             // activity. A legacy peer supplies no outcome for
                             // the uncorrelated terminal frame.
-                            if let Some(execution) = self.execution.take_if(|run| {
-                                run.request == prompt.id && run.legacy_outcome(id).is_none()
+                            if let Some(active) = self.execution.take_if(|active| {
+                                active.meta.request == prompt.id
+                                    && active.meta.legacy_outcome(id).is_none()
                             }) {
-                                step.execution_without_usage = Some(execution.run);
+                                step.execution_without_usage = Some(active.run);
                                 self.finish_legacy_execution(
-                                    execution,
+                                    active,
                                     crate::notifications::Kind::Interrupted,
                                     &mut step,
                                 );
@@ -1185,17 +1174,17 @@ impl Adapter for Omp {
                             && !self.activity.is_busy()
                             && let Some(outcome) = self
                                 .execution
-                                .as_ref()
+                                .meta()
                                 .and_then(|execution| execution.legacy_outcome(id))
-                            && let Some(execution) = self.execution.take()
+                            && let Some(active) = self.execution.take()
                         {
-                            self.finish_legacy_execution(execution, outcome, &mut step);
+                            self.finish_legacy_execution(active, outcome, &mut step);
                             legacy_settled = true;
                         }
                         if legacy_settled
                             && !self.activity.is_busy()
-                            && !self.queue_held
-                            && !self.queued.is_empty()
+                            && !self.queue.is_held()
+                            && !self.queue.is_empty()
                         {
                             self.reserve_queued_turn();
                             if self.ready {
@@ -1372,10 +1361,10 @@ impl Adapter for Omp {
                         let id = text(&frame, "id");
                         let direct_stopped = self.direct_prompt_stopped(id);
                         let resolved = self.observe_direct_prompt(DirectEvidence::Resolved(id));
-                        if resolved && !self.queued.is_empty() {
+                        if resolved && !self.queue.is_empty() {
                             if direct_stopped {
-                                self.queue_held = true;
-                            } else if !self.activity.is_busy() && !self.queue_held {
+                                self.queue.hold(QueueHold::Other);
+                            } else if !self.activity.is_busy() && !self.queue.is_held() {
                                 self.reserve_queued_turn();
                             }
                         }
@@ -1611,13 +1600,13 @@ impl Adapter for Omp {
                     self.observe_direct_prompt(DirectEvidence::Started);
                     TurnBoundary::Started.publish(&mut step.events);
                     TurnBoundary::StartConfirmed.publish(&mut step.events);
-                    if let Some(execution) = &mut self.execution {
+                    if let Some(execution) = self.execution.meta_mut() {
                         execution.observe_start();
                     }
                     if let Some(stopped) = stopped {
                         self.stop_late_loop(&stopped, &mut step);
                     }
-                } else if resumed && let Some(execution) = &mut self.execution {
+                } else if resumed && let Some(execution) = self.execution.meta_mut() {
                     execution.observe_resume();
                 }
                 step.events.push(self.activity_status());
@@ -1635,8 +1624,8 @@ impl Adapter for Omp {
             "auto_compaction_end" => {
                 self.activity.set_compacting(false);
                 if !self.activity.is_busy()
-                    && !self.queue_held
-                    && !self.queued.is_empty()
+                    && !self.queue.is_held()
+                    && !self.queue.is_empty()
                     && !self.has_pending_legacy_execution()
                 {
                     self.reserve_queued_turn();
@@ -1664,7 +1653,7 @@ impl Adapter for Omp {
                     self.freeze_yielded_execution(&frame["messages"], &mut step);
                 } else if self
                     .execution
-                    .as_ref()
+                    .meta()
                     .and_then(Execution::observed_result)
                     .is_some_and(|result| result.session_settled)
                 {
@@ -1685,7 +1674,7 @@ impl Adapter for Omp {
             "session_settled"
                 if self.activity.turn_started()
                     && (self.activity.paused()
-                        || self.execution.as_ref().is_none_or(Execution::settled)) =>
+                        || self.execution.meta().is_none_or(Execution::settled)) =>
             {
                 self.check_session_settlement(&mut step);
             }
@@ -1711,7 +1700,7 @@ impl Adapter for Omp {
                 let direct_stopped = self.direct_prompt_stopped(request);
                 if !self
                     .execution
-                    .as_ref()
+                    .meta()
                     .is_some_and(|run| run.request == request)
                 {
                     execution_scope = None;
@@ -1733,14 +1722,17 @@ impl Adapter for Omp {
                         self.acknowledge_interactive_prompt(request, &mut step);
                         self.take_interactive_prompt(request);
                         if self.observe_direct_prompt(DirectEvidence::Resolved(request)) {
-                            if !self.queued.is_empty() {
-                                if direct_stopped
-                                    || frame["status"] == "aborted"
-                                    || (frame["status"] == "error"
-                                        && blocks_omp_queue(text(&frame["error"], "message")))
-                                {
-                                    self.queue_held = true;
-                                } else if !self.activity.is_busy() && !self.queue_held {
+                            if !self.queue.is_empty() {
+                                let hold = if direct_stopped || frame["status"] == "aborted" {
+                                    Some(QueueHold::Other)
+                                } else if frame["status"] == "error" {
+                                    omp_queue_hold(text(&frame["error"], "message"))
+                                } else {
+                                    None
+                                };
+                                if let Some(reason) = hold {
+                                    self.queue.hold(reason);
+                                } else if !self.activity.is_busy() && !self.queue.is_held() {
                                     self.reserve_queued_turn();
                                 }
                             }
@@ -1748,11 +1740,13 @@ impl Adapter for Omp {
                         }
                     }
                 }
-                if let Some(execution) = self.execution.as_mut().filter(|execution| {
-                    frame["id"].as_str() == Some(execution.request.as_str())
-                        && execution.observed_result().is_none()
+                if let Some(active) = self.execution.active_mut().filter(|active| {
+                    frame["id"].as_str() == Some(active.meta.request.as_str())
+                        && active.meta.observed_result().is_none()
                 }) {
                     use crate::notifications::Kind;
+                    let run = active.run;
+                    let execution = &mut active.meta;
                     let outcome = match frame["status"].as_str() {
                         Some("completed") => Kind::Succeeded,
                         Some("aborted") => Kind::Cancelled,
@@ -1773,14 +1767,14 @@ impl Adapter for Omp {
                             && (frame["agentInvoked"] != true
                                 || !(execution.observing() || execution.settled())));
                     if !discard {
-                        execution.confirm_slash_command(&mut step);
+                        execution.confirm_slash_command(run, &mut step);
                     }
                     if discard {
                         execution_scope = None;
                         if let Some(message) = reason
                             .filter(|message| outcome == Kind::Failed && has_diagnostic(message))
                         {
-                            execution_scope = Some(execution.run);
+                            execution_scope = Some(run);
                             step.events.push(Event::Error {
                                 message: message.into(),
                                 fatal: false,
@@ -1814,7 +1808,7 @@ impl Adapter for Omp {
                             {
                                 // This exact result owns its fallback diagnostic
                                 // and the assistant reason saved with the capture.
-                                RunActivity::Scope.publish(execution.run, &mut step.events);
+                                run_execution::publish_scope(run, &mut step.events);
                             }
                             check_settlement = session_settled
                                 && matches!(yielded, Some(PromptYield::ActiveParent));
@@ -1822,7 +1816,7 @@ impl Adapter for Omp {
                             // Before an acknowledged start, the exact receipt supplies
                             // the reason for this run rather than the live turn error.
                             if let Some(message) = reason {
-                                execution_scope = has_diagnostic(message).then_some(execution.run);
+                                execution_scope = has_diagnostic(message).then_some(run);
                                 step.events.push(Event::Error {
                                     message: message.into(),
                                     fatal: false,
@@ -1861,7 +1855,7 @@ impl Adapter for Omp {
                 "message_start" | "message_update" | "message_end" | "agent_end" | "prompt_result"
             )
         {
-            RunActivity::Scope.publish(run, &mut step.events);
+            run_execution::publish_scope(run, &mut step.events);
         }
         if step.events.contains(&Event::TurnSettled)
             && let Some(saved) = &mut self.saved_outcome

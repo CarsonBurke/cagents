@@ -10,7 +10,7 @@ use cagents::{
 };
 use cagents_ui_kit::{
     design::{self, space},
-    dictation, interaction,
+    interaction,
     settings_widgets::{self, Group, Setting, field as setting_field, group as settings_group},
     sidebar,
     ui_controls::{self, Icon, sentence},
@@ -496,8 +496,8 @@ fn side_by_side_detail(workspace_width: f32) -> String {
         cagents_ui_kit::workspace::WorkspaceConfig::default(),
         *settings::PANES_SIDE_BY_SIDE.end() as usize,
     ) {
-        1 => "Used by Fit panes to window and workspace slots. At this width, Fit panes shows 1 at a time.".to_owned(),
-        room => format!("Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to {room}."),
+        1 => "For Fit panes to window. At this width, only 1 fits.".to_owned(),
+        room => format!("For Fit panes to window. At this width, up to {room} fit."),
     }
 }
 
@@ -551,13 +551,13 @@ fn trust_settings<'a>(
             device_trust::detail("a chat asks first"),
             draft.trust_projects_in_chats,
         )
-        .keywords("trust folder workspace MCP hooks security trust_projects_in_chats"),
+        .keywords(device_trust::KEYWORDS),
     ];
     if !answers.is_empty() {
         settings.push(
             setting_field(
                 "Trusted projects",
-                "New chats leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it.",
+                "New chats leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it.",
                 project_rows(answers, true),
             )
             .stacked()
@@ -607,7 +607,7 @@ fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
             widget::column::with_children(vec![
                 design::body(answer.name.clone()).into(),
                 design::caption(
-                    "Not answered. Claude Code still runs its hooks, variables, helpers and most MCP servers.",
+                    "Not answered. Claude Code still runs its hooks and most MCP servers.",
                 )
                 .into(),
             ]),
@@ -856,7 +856,7 @@ fn settings_category_controls<'a>(
                     std::iter::once(
                         toggle(
                             SettingsField::Notifications(Field::Enabled),
-                            "Also while every cagents window is closed.",
+                            "Even while cagents is closed.",
                             on,
                         )
                         .keywords("system notifications desktop alerts"),
@@ -898,17 +898,17 @@ fn settings_category_controls<'a>(
                     vec![
                         toggle(
                             SettingsField::Notifications(Field::MessagePreviews),
-                            "The chat’s name and a few words of the message, on your phone too. Others may read them on a shared or locked screen.",
+                            "Also on your phone and on locked screens.",
                             draft.notifications.get(Field::MessagePreviews),
                         )
                         .keywords("show message previews message_previews"),
                         daemon_setting(
                             toggle(
                                 SettingsField::NotifyMergedWorktrees,
-                                "Such as uncommitted changes or an ignored .env file. Nothing is deleted.",
+                                "",
                                 draft.notify_merged_worktrees,
                             )
-                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete"),
+                            .keywords("notify about merged worktrees merged_worktrees notify_merged_worktrees delete uncommitted ignored .env"),
                             context.device,
                         ),
                     ],
@@ -919,7 +919,7 @@ fn settings_category_controls<'a>(
                     vec![
                         setting_field(
                             "Test notification",
-                            "If nothing appears, your desktop is hiding notifications from cagents.",
+                            "If nothing appears, your desktop is hiding it.",
                             ui_controls::button::secondary("Send")
                                 .name("Send test notification")
                                 .instead("Sending…", testing_notification)
@@ -1121,16 +1121,24 @@ fn settings_category_controls<'a>(
             fields.push(
                 toggle(
                     SettingsField::CheckForUpdates,
-                    "cagents looks in the background. A new version starts only when you ask for it, here or on a linked computer.",
+                    "cagents updates only when you ask.",
                     draft.check_for_updates,
                 )
                 .keywords("automatic checks check_for_updates"),
+            );
+            fields.push(
+                toggle(
+                    SettingsField::EarlyUpdates,
+                    "Newer, but less tested.",
+                    draft.early_updates,
+                )
+                .keywords("early prerelease beta channel stable early_updates"),
             );
             if updates.face.is_none() {
                 fields.push(
                     toggle(
                         SettingsField::RelaunchAgentsOnUpgrade,
-                        "cagents can’t always continue an agent in a terminal by itself. The update then stops it and shows a list of its past chats to pick yours from. When off, cagents won’t update while one is open.",
+                        "Some agents in terminals can’t continue by themselves. When off, cagents can’t update while one is open.",
                         draft.relaunch_agents_on_upgrade,
                     )
                     .keywords("general relaunch unresumable agents on upgrade upgrades unresumable_agents relaunch_agents_on_upgrade"),
@@ -1164,7 +1172,7 @@ vec![settings_group("", "", fields),            settings_group(
             // strictly, and where one is, shows nowhere else, and matters
             // once there are others to stand in for it.
             let explanation = if context.accounts.iter().any(|(_, choices)| choices.len() > 1) {
-                "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
+                "When the account you choose runs out, work moves to another. To prevent that, choose “Use for … only” in a project’s Accounts."
             } else {
                 ""
             };
@@ -1217,6 +1225,12 @@ vec![settings_group("", "", fields),            settings_group(
                             usage_choices(draft.account_usage_display),
                         )
                         .keywords("account usage account_usage_display remaining consumed"),
+                        toggle(
+                            SettingsField::ShowResetCountdown,
+                            "In a chat’s account picker.",
+                            draft.show_reset_countdown,
+                        )
+                        .keywords("account usage limit countdown days hours left show_reset_countdown"),
                     ],
                 ),
                 settings_group(
@@ -1244,7 +1258,7 @@ vec![settings_group("", "", fields),            settings_group(
             )
             .keywords("checkouts in sidebar sidebar_worktrees");
             let stale_after = setting_amount(
-                "Without a commit, a changed file or an agent working on it.",
+                "Without a commit, a change or an agent at work.",
                 &draft.work_stale_after_days,
                 "days",
                 SettingsField::WorkStaleAfterDays,
@@ -1265,12 +1279,12 @@ vec![settings_group("", "", fields),            settings_group(
                         .keywords("default worktree pane native chat default_worktree_pane"),
                         daemon_setting(
                             setting_input(
-                                "A folder inside the project, or a full path. Each worktree gets its own folder there.",
+                                "Inside the project, or a full path.",
                                 &draft.managed_worktree_directory,
                                 SettingsField::ManagedWorktreeDirectory,
                                 invalid,
                             )
-                            .keywords("managed worktree directory location managed_worktree_directory"),
+                            .keywords("managed worktree directory folder location managed_worktree_directory"),
                             context.device,
                         ),
                         settings_choice(
@@ -1313,10 +1327,10 @@ vec![settings_group("", "", fields),            settings_group(
                         },
                         toggle(
                             SettingsField::CandidatesEnabled,
-                            "Work that agents hand you to review before it becomes a pull request.",
+                            "Your open pull requests and unfinished branches, in one list.",
                             draft.candidates_enabled,
                         )
-                        .keywords("show candidates candidates_enabled draft"),
+                        .keywords("show candidates candidates_enabled draft review"),
                     ]
                     .into_iter()
                     // Only Linux can say that no other program uses a folder.
@@ -1324,7 +1338,7 @@ vec![settings_group("", "", fields),            settings_group(
                         daemon_setting(
                             toggle(
                                 SettingsField::DeleteFinishedWorktrees,
-                                "A day after its pull request merged, if it holds no unsaved work and nothing in cagents uses it. Its branch stays.",
+                                "A day after the pull request merges, if nothing is unsaved or in use. Branches stay.",
                                 draft.delete_finished_worktrees,
                             )
                             .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees"),
@@ -1340,7 +1354,7 @@ vec![settings_group("", "", fields),            settings_group(
                         daemon_setting(
                             toggle(
                                 SettingsField::CreditCagentsInCommits,
-                                "Adds a Co-authored-by line, from an agent’s next start. Your own commits don’t change. Needs Git 2.54.",
+                                "Adds a Co-authored-by line, from an agent’s next start. Needs Git 2.54.",
                                 draft.credit_cagents_in_commits,
                             )
                             .keywords("co-author coauthor attribution trailer git commit credit_cagents_in_commits"),
@@ -1355,7 +1369,7 @@ vec![settings_group("", "", fields),            settings_group(
                         daemon_setting(
                             toggle(
                                 SettingsField::SendProblemsBack,
-                                "When it conflicts, fails a check or is refused by a reviewer. Counts against your usage limit. Only for work started from the command line or your phone.",
+                                "Conflicts, failed checks and requested changes in work started from the command line or your phone. Uses your usage limit.",
                                 draft.send_problems_back,
                             )
                             .keywords("PR merge conflict failed check CI review changes requested send_problems_back"),
@@ -1390,7 +1404,7 @@ vec![settings_group("", "", fields),            settings_group(
                     daemon_setting(
                         toggle(
                             SettingsField::ResumeSessionsAfterReboot,
-                            "They wait for your next message. Agents cut off in a task from another agent, the command line or a phone go on by themselves, even when this is off. Agent apps in terminals, such as Claude Code, aren’t reopened.",
+                            "Tasks from another agent, the command line or a phone go on either way. Agents in terminals stay closed.",
                             draft.resume_sessions_after_reboot,
                         )
                         .keywords("resume sessions when this computer starts restarts reboot boot headless resume_sessions_after_reboot"),
@@ -1408,21 +1422,21 @@ vec![settings_group("", "", fields),            settings_group(
                     toggle(
                         SettingsField::ChatEnterSends,
                         if cfg!(target_os = "macos") {
-                            "Shift+Enter starts a new line. When off, Cmd+Enter sends."
+                            "When off, Cmd+Enter sends."
                         } else {
-                            "Shift+Enter starts a new line. When off, Ctrl+Enter sends."
+                            "When off, Ctrl+Enter sends."
                         },
                         draft.chat_enter_sends,
                     )
-                    .keywords("chat send key chat_send_key"),
+                    .keywords("chat send key chat_send_key shift new line"),
                     toggle(
                         SettingsField::ChatExpandToolGroups,
-                        "When off, they fold into one line you can open, such as “Ran 3 commands”.",
+                        "When off, they fold into one line.",
                         draft.chat_expand_tool_groups,
                     )
                     .keywords("expand tool groups by default tool_groups"),
                     settings_choice(
-                        "What’s left counts down to when the agent shortens the chat to make room.",
+                        "",
                         SettingsField::ContextUsageDisplay,
                         usage_choices(draft.context_usage_display),
                     )
@@ -1470,8 +1484,14 @@ vec![settings_group("", "", fields),            settings_group(
                         draft.inspector_open_by_default,
                     )
                     .keywords("open default closed panel new panes hide all inspectors show inspectors by default inspector_open_by_default"),
+                    toggle(
+                        SettingsField::InspectorToggleEveryPane,
+                        "Off, the button at a pane’s top right is for that pane only.",
+                        draft.inspector_toggle_every_pane,
+                    )
+                    .keywords("inspector button toggle all panes global every pane one pane only per pane inspector_toggle_every_pane"),
                     setting_stepper(
-                        "In a wide pane. A narrower one gives it less. You can also drag its edge.",
+                        "Narrow panes give it less.",
                         &draft.inspector_width,
                         SettingsField::InspectorWidth,
                         Steps {
@@ -1566,7 +1586,7 @@ vec![settings_group("", "", fields),            settings_group(
                 options.push(
                     toggle(
                         SettingsField::DiffHideUnchanged,
-                        "When off, the whole file shows.",
+                        "",
                         draft.diff_hide_unchanged,
                     )
                     .keywords("hide unchanged diff lines diff_hide_unchanged"),
@@ -1574,7 +1594,7 @@ vec![settings_group("", "", fields),            settings_group(
                 options.push(
                     toggle(
                         SettingsField::DiffIgnoreWhitespace,
-                        "Re-indented lines read as unchanged.",
+                        "",
                         draft.diff_ignore_whitespace,
                     )
                     .keywords("diff whitespace indent spaces diff_ignore_whitespace"),
@@ -1618,28 +1638,16 @@ vec![settings_group("", "", fields),            settings_group(
                     .keywords("interface scale zoom text ui_scale"),
                     toggle(
                         SettingsField::ShowStatusBar,
-                        "What your accounts have left, how busy this computer is, and your phone and other computers.",
+                        "Usage limits, this computer’s load and your devices.",
                         draft.show_status_bar,
                     )
-                    .keywords("show the status bar usage limits show_status_bar"),
+                    .keywords("show the status bar usage limits accounts cpu memory phone computers show_status_bar"),
                     toggle(
                         SettingsField::ShowWorktreeChangesIcons,
                         "",
                         draft.show_worktree_changes_icons,
                     )
                     .keywords("show worktree change badges changes icons show_worktree_changes_icons"),
-                    settings_choice(
-                        "",
-                        SettingsField::SidebarTitles,
-                        settings::SidebarTitles::ALL.map(|titles| {
-                            (
-                                titles.label(),
-                                titles.key(),
-                                draft.sidebar_titles == titles,
-                            )
-                        }),
-                    )
-                    .keywords("sidebar titles names wrap long two lines one line row height sidebar_titles"),
                 ],
             ),
             settings_group(
@@ -1659,10 +1667,10 @@ vec![settings_group("", "", fields),            settings_group(
                         },
                         step_value,
                     )
-                    .keywords("fit panes to window cycle pane width narrowest columns panes_side_by_side"),
+                    .keywords("fit panes to window cycle pane width narrowest columns workspace slots panes_side_by_side"),
                     toggle(
                         SettingsField::FocusFollowsMouse,
-                        "What you type goes there without a click.",
+                        "",
                         draft.focus_follows_mouse,
                     )
                     .keywords("focus follows mouse pane focus pane_focus focus_follows_mouse hover"),
@@ -1730,7 +1738,7 @@ vec![settings_group("", "", fields),            settings_group(
                 vec![
                     terminal_theme_choice(&draft.terminal_theme, draft.has_custom_terminal_theme),
                     settings_choice(
-                        "Off shows the exact colors programs choose.",
+                        "Off keeps programs’ own colors.",
                         SettingsField::TerminalMinimumContrast,
                         terminal::TerminalMinimumContrast::ALL.map(|level| {
                             (
@@ -1758,7 +1766,7 @@ vec![settings_group("", "", fields),            settings_group(
                 "",
                 vec![
                     settings_choice(
-                        "A shape you pick is used even when a program asks for another.",
+                        "",
                         SettingsField::TerminalCursorStyle,
                         [
                             (
@@ -1790,7 +1798,7 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .keywords("scroll size mouse terminal_scroll_size"),
                     setting_stepper(
-                        "For the wheel and the trackpad.",
+                        "",
                         &draft.terminal_scroll_speed,
                         SettingsField::TerminalScrollSpeed,
                         Steps {
@@ -1801,22 +1809,22 @@ vec![settings_group("", "", fields),            settings_group(
                         },
                         percent,
                     )
-                    .keywords("terminal_scroll_speed"),
+                    .keywords("wheel trackpad terminal_scroll_speed"),
                     toggle(
                         SettingsField::TerminalScrollOnInput,
-                        "When you’ve scrolled up.",
+                        "",
                         draft.terminal_scroll_on_input,
                     )
                     .keywords("scroll to bottom on keystroke typing terminal_scroll_on_input"),
                     toggle(
                         SettingsField::TerminalClipboardWrite,
-                        "Only the focused terminal can. Programs can never read the clipboard.",
+                        "Only in the focused terminal. They can never read it.",
                         draft.terminal_clipboard_write,
                     )
                     .keywords("osc 52 tmux vim yank copy ssh terminal_clipboard_write"),
                     toggle(
                         SettingsField::ConfirmMultilinePaste,
-                        "Only where each line would run as it arrives.",
+                        "Only where each line would run as soon as it’s pasted.",
                         draft.confirm_multiline_paste,
                     )
                     .keywords("confirm multiline paste multiline_paste bracketed"),
@@ -1827,7 +1835,7 @@ vec![settings_group("", "", fields),            settings_group(
                 "",
                 vec![
                     setting_amount(
-                        "For each new terminal. Open ones keep what they have.",
+                        "For new terminals.",
                         &draft.terminal_scrollback_mib,
                         "MB",
                         SettingsField::TerminalScrollbackMib,
@@ -1861,7 +1869,21 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .keywords("in-app browser system default link_open_destination"),
                     settings_choice(
-                        "The other of the two opens it in cagents. This works for files an agent names too.",
+                        // The gesture that isn't chosen.
+                        match (draft.link_open_gesture, cfg!(target_os = "macos")) {
+                            (LinkOpenGesture::ControlClick, false) => {
+                                "Ctrl+Shift+click opens it in cagents."
+                            }
+                            (LinkOpenGesture::ControlClick, true) => {
+                                "Cmd+Shift+click opens it in cagents."
+                            }
+                            (LinkOpenGesture::ControlShiftClick, false) => {
+                                "Ctrl+click opens it in cagents."
+                            }
+                            (LinkOpenGesture::ControlShiftClick, true) => {
+                                "Cmd+click opens it in cagents."
+                            }
+                        },
                         SettingsField::LinkOpenGesture,
                         [
                             (
@@ -1884,7 +1906,7 @@ vec![settings_group("", "", fields),            settings_group(
                             ),
                         ],
                     )
-                    .keywords("system default gesture modifier link_open_gesture"),
+                    .keywords("system default gesture modifier files link_open_gesture"),
                     settings_choice(
                         "",
                         SettingsField::PullRequestOpenTarget,
@@ -1931,7 +1953,7 @@ vec![settings_group("", "", fields),            settings_group(
         ],
         SettingsCategory::Experimental => vec![settings_group(
             "Experimental",
-            "Not finished: these may change or go away in a later version.",
+            "These may change or go away.",
             settings::Experiment::ALL
                 .iter()
                 .map(|&experiment| experiment_setting(experiment, draft))
@@ -2428,6 +2450,16 @@ fn terminal_theme_choice<'a>(selected: &str, has_custom: bool) -> Setting<'a, Ac
     .keywords("color theme colors terminal_theme custom_terminal_theme")
 }
 
+fn chosen_dictation_model(id: &str) -> &'static cagents_dictate::catalog::Model {
+    cagents_dictate::catalog::find(id)
+        .or_else(|| cagents_dictate::catalog::find(cagents_dictate::catalog::DEFAULT))
+        .expect("the default model is in the catalog")
+}
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
 /// Dictation: which speech model, downloading or removing it, and whether
 /// stopping sends. None where this copy of cagents cannot dictate.
 fn dictation_group<'a>(
@@ -2439,7 +2471,7 @@ fn dictation_group<'a>(
     if !dictation.available {
         return None;
     }
-    let chosen = dictation::chosen_model(&draft.dictation_model);
+    let chosen = chosen_dictation_model(&draft.dictation_model);
     let rows: Vec<Element<'a, Action>> = catalog::MODELS
         .iter()
         .map(|model| {
@@ -2449,13 +2481,11 @@ fn dictation_group<'a>(
                 .downloading
                 .filter(|(id, _, _)| *id == model.id)
                 .map(|(_, done, total)| (done, total));
-            let size = dictation::megabytes(model.size());
+            let size = megabytes(model.size());
             let status = match downloading {
-                Some((done, total)) if total > 0 => format!(
-                    "Downloading {} of {} MB",
-                    dictation::megabytes(done),
-                    dictation::megabytes(total)
-                ),
+                Some((done, total)) if total > 0 => {
+                    format!("Downloading {} of {} MB", megabytes(done), megabytes(total))
+                }
                 Some(_) => "Downloading…".to_owned(),
                 None if installed => format!("Downloaded, {size} MB"),
                 None => format!("{size} MB to download"),
@@ -2562,7 +2592,7 @@ fn dictation_group<'a>(
     .keywords("dictation speech voice microphone parakeet dictation_model");
     let sends = toggle(
         SettingsField::DictationSends,
-        "When you stop with the microphone or its shortcut. Done and Escape never send.",
+        "Done and Escape never send.",
         draft.dictation_sends,
     )
     .keywords("dictation speech voice dictation_sends");
@@ -2581,10 +2611,10 @@ fn inspector_default_detail(draft: &SettingsDraft) -> String {
                 .find(|chord| settings::parse_shortcut(chord).is_ok())
         });
     let all = match chord {
-        Some(chord) => format!("{chord} shows or hides it in all of them."),
-        None => "The button at the top right shows or hides it in all of them.".to_owned(),
+        Some(chord) => format!("{chord} shows or hides all, new ones too."),
+        None => "The button at the top right shows or hides all, new ones too.".to_owned(),
     };
-    format!("Panes where you showed or hid it yourself stay that way. {all}")
+    format!("Panes where you changed it stay as they are. {all}")
 }
 
 fn shortcut_group(field: SettingsField) -> &'static str {
@@ -2754,20 +2784,13 @@ fn keyboard_groups<'a>(
         controls.push(
             toggle(
                 SettingsField::TerminalKeepsShellKeys,
-                "In a terminal, default shortcuts that shells and terminal programs also use go to the program in it. Shortcuts you changed still go to cagents.",
+                "Shortcuts you changed still go to cagents.",
                 draft.terminal_keeps_shell_keys,
             )
             .keywords("shell readline vim terminal_keeps_shell_keys"),
         );
     }
-    let mut groups = vec![
-        settings_group(
-            "Keyboard shortcuts",
-            "Actions marked required need at least one shortcut. Fixed ones can’t change.",
-            controls,
-        )
-        .compact(),
-    ];
+    let mut groups = vec![settings_group("Keyboard shortcuts", "", controls).compact()];
     for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
         let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
             .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
@@ -3066,17 +3089,17 @@ mod keyboard_table_tests {
         assert_eq!(side_by_side_detail(f32::NAN), "", "unmeasured");
         assert_eq!(
             side_by_side_detail(700.0),
-            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows 1 at a time."
+            "For Fit panes to window. At this width, only 1 fits."
         );
         // A 2560 px window less the sidebar, whatever the setting says.
         assert_eq!(
             side_by_side_detail(2_300.0),
-            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to 4."
+            "For Fit panes to window. At this width, up to 4 fit."
         );
         // Wider than the largest setting still names that most.
         assert_eq!(
             side_by_side_detail(8_000.0),
-            "Used by Fit panes to window and workspace slots. At this width, Fit panes shows up to 8."
+            "For Fit panes to window. At this width, up to 8 fit."
         );
     }
 
@@ -3895,7 +3918,8 @@ mod keyboard_table_tests {
     /// whose hooks still run.
     #[test]
     fn a_project_without_an_answer_offers_both_and_one_with_an_answer_a_switch() {
-        const NOT_ANSWERED: &str = "Not answered. Claude Code still runs its hooks, variables, helpers and most MCP servers.";
+        const NOT_ANSWERED: &str =
+            "Not answered. Claude Code still runs its hooks and most MCP servers.";
         let row = |trusted, width| {
             use iced::advanced::{Layout, layout, mouse, widget::Tree};
             let renderer = ui_controls::accessibility_probe::headless_renderer();
@@ -4249,15 +4273,14 @@ mod keyboard_table_tests {
         }
     }
 
-    /// Reopened chats wait, while an agent cut off in a task it was given goes
-    /// on whether they are reopened or not.
+    /// An agent cut off in a task it was given goes on whether chats are
+    /// reopened or not.
     #[test]
     fn reopening_says_which_agents_go_on_and_which_stay_closed() {
         let said = laid_out(SettingsCategory::General, 900.0).1;
         for words in [
-            "wait for your next message",
-            "go on by themselves, even when this is off",
-            "Agent apps in terminals, such as Claude Code, aren’t reopened",
+            "Tasks from another agent, the command line or a phone go on either way.",
+            "Agents in terminals stay closed.",
         ] {
             assert!(
                 said.iter().any(|(text, _)| text.contains(words)),
@@ -4356,7 +4379,7 @@ mod keyboard_table_tests {
             assert_eq!(sections, 0, "section titled like its page at {width}");
             let description = texts
                 .iter()
-                .filter(|(text, _)| text.starts_with("Not finished"))
+                .filter(|(text, _)| text.starts_with("These may change"))
                 .count();
             assert_eq!(description, 1, "page description at {width}");
         }
@@ -4458,6 +4481,10 @@ mod keyboard_table_tests {
                 "Show inspectors by default",
                 SettingsField::InspectorOpenByDefault,
             ),
+            (
+                "Inspector button for every pane",
+                SettingsField::InspectorToggleEveryPane,
+            ),
             ("Inspector width", SettingsField::InspectorWidth),
             ("Work section", SettingsField::InspectorShowWork),
             (
@@ -4531,19 +4558,6 @@ mod keyboard_table_tests {
                     .any(|control| control.name.contains(field.label())),
                 "{earlier:?} no longer finds {:?}",
                 field.label()
-            );
-        }
-    }
-
-    #[test]
-    fn long_sidebar_titles_are_found_by_what_they_do() {
-        for query in ["Long titles", "sidebar titles", "wrap", "one line"] {
-            let found = announced(SettingsCategory::About, query, DictationSettings::default());
-            assert!(
-                found
-                    .iter()
-                    .any(|control| control.name.contains("Long titles in the sidebar")),
-                "{query:?} finds {found:#?}"
             );
         }
     }
@@ -4625,6 +4639,7 @@ mod keyboard_table_tests {
         let settings = AppSettings::default();
         for field in [
             SettingsField::ContextUsageDisplay,
+            SettingsField::ShowResetCountdown,
             SettingsField::NotifyMergedWorktrees,
             SettingsField::FocusFollowsMouse,
             SettingsField::WorkStaleAfterDays,
@@ -4706,7 +4721,7 @@ mod keyboard_table_tests {
         context.accounts = vec![(agent::Provider::Claude, choices(2))];
         assert_eq!(
             detail(&context),
-            "When the account you choose runs out, work moves to another. To keep a project on one account, open the project, then Accounts, and choose “Use for … only” in the account’s menu."
+            "When the account you choose runs out, work moves to another. To prevent that, choose “Use for … only” in a project’s Accounts."
         );
         for query in [
             "automatic",
@@ -4833,9 +4848,9 @@ mod keyboard_table_tests {
     fn the_inspector_default_names_the_bulk_toggles_chord_as_drafted() {
         let mut draft = SettingsDraft::from_settings(&AppSettings::default());
         let detail = inspector_default_detail(&draft);
-        assert!(detail.starts_with("Panes where you showed or hid it yourself stay that way."));
+        assert!(detail.starts_with("Panes where you changed it stay as they are."));
         assert!(
-            detail.contains("Alt+Shift+I shows or hides it in all of them."),
+            detail.contains("Alt+Shift+I shows or hides all, new ones too."),
             "{detail}"
         );
 
@@ -4848,7 +4863,7 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutToggleAllInspectors, String::new());
         let detail = inspector_default_detail(&draft);
         assert!(
-            detail.contains("The button at the top right shows or hides it in all of them."),
+            detail.contains("The button at the top right shows or hides all, new ones too."),
             "{detail}"
         );
     }
@@ -5986,18 +6001,14 @@ mod keyboard_table_tests {
         .1;
         for said in [
             "unless you already trusted the project in the agent.",
-            "In a terminal, the agent asks you itself.",
+            "Claude Code still runs some of it, such as hooks and most MCP servers, until you turn the project off.",
+            "leave out what a project you turn off brings.",
         ] {
             assert!(
                 here.iter().any(|(text, _)| text.contains(said)),
                 "{said:?} in {here:?}"
             );
         }
-        assert!(
-            here.iter()
-                .any(|(text, _)| text.contains("even if you trusted it in the agent.")),
-            "{here:?}"
-        );
         assert!(
             !here
                 .iter()
@@ -6015,7 +6026,8 @@ mod keyboard_table_tests {
         .1;
         for said in [
             "unless you already trusted the project in the agent.",
-            "In a terminal, the agent asks you itself.",
+            "Claude Code still runs some of it, such as hooks and most MCP servers, until you turn the project off.",
+            "leave out what a project you turn off brings.",
         ] {
             assert!(
                 remote.iter().any(|(text, _)| text.contains(said)),
@@ -6023,9 +6035,8 @@ mod keyboard_table_tests {
             );
         }
         assert!(
-            remote.iter().any(|(text, _)| text.contains(
-                "New chats on amd leave out what a project you turn off brings, even if you trusted it in the agent."
-            )),
+            remote.iter().any(|(text, _)| text
+                .contains("New chats on amd leave out what a project you turn off brings.")),
             "{remote:?}"
         );
         assert!(

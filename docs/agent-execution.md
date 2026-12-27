@@ -12,7 +12,7 @@ The prompt is the positional argument (pass `--` before text beginning with `-`)
 
 Scheduled callers can retain an approved directory descriptor. Provider startup uses that descriptor as its working directory, and execution-authorizing commands check that the configured path still identifies the approved directory. This is a dispatch-boundary identity check, not a filesystem sandbox: provider RPCs may resolve paths themselves. Replacing or removing the directory prevents new prompts and approvals but does not prevent interruption, denial, or cleanup.
 
-`--account` names an account as `cagents account list` shows it: by its email or label, or by the part of its email before `@`, such as `--account plan1` for `plan1@example.com`, ignoring case. Within the agent's provider, the name must match exactly one account. When two providers share a name, the spawn's provider decides, and elsewhere `claude/plan1` names the provider. Stable IDs (`PROVIDER/system`, `PROVIDER/UUID`) still work and are used without a lookup. A name that matches nothing or more than one account is refused, listing the accounts it could mean, each with a reference that names it alone. The name is resolved among the selected daemon's accounts, so with `--device` it names that device's account. Omitting the flag settles the account at acceptance and records it: the project's own account if it has one; otherwise the provider's default while that is signed in and has usage left; otherwise the account cagents picks, which is one that lists the `--model` asked for while any with usage left does. Later default changes do not change that accepted request's account. Model, permission, and reasoning-effort options are passed through the existing native launch policy before the first prompt:
+`--account` names an account as `cagents account list` shows it: by its email or label, or by the part of its email before `@`, such as `--account plan1` for `plan1@example.com`, ignoring case. Within the agent's provider, the name must match exactly one account. When two providers share a name, the spawn's provider decides, and elsewhere `claude/plan1` names the provider. Stable IDs (`PROVIDER/system`, `PROVIDER/UUID`) still work and are used without a lookup. A name that matches nothing or more than one account is refused, listing the accounts it could mean, each with a reference that names it alone. The name is resolved among the selected daemon's accounts, so with `--device` it names that device's account. Omitting the flag settles the account at acceptance and records it: the project's own account if it has one; otherwise the provider's default while that is signed in and has usage left; otherwise the account cagents picks, which is one that lists the `--model` asked for while any with usage left does. Later default changes do not change that accepted request's account. If the agent waits for a free slot and its project is given another account of the same provider meanwhile, it starts on the account the project has when its turn comes. It keeps the model, permission mode and effort it was accepted with, and a new agent that whoever started it asked for then, in the same mode, must be admitted there. It starts on the account it was accepted with instead if that isn't so or can't be told, or if the project's account is signed out, at its limit, being removed, or known not to list the agent's model, or the effort named with it. A person's own agent that names no mode, while they have set no default, takes the mode the project's account chooses by its own settings, which can allow more or less than the accepted account's; `--permission-mode` keeps it the same. An agent started from another agent also keeps its account once that one no longer runs, and so usually does one started from a cagents shell: cagents can't confirm that it keeps its permissions on the other account. The agent's first run says which of the two it was, and why it wasn't the project's. That is settled once: a restart or another change before the agent has started doesn't move it again. An agent whose account was named, one that has started, and an automation's are left where they are. If the account it was accepted with is gone, it starts on the project's even at that one's limit or signed out; if it can't start there either, its run fails without starting and says why, and whoever waits for it is answered. In the app, pressing such an agent in the list of the chat that started it opens its whole prompt in a new chat, unsent, followed by any prompts that waited behind it. That holds for any agent whose prompts all ended without being sent, but not for one whose launch had begun, which may have reached its provider. Model, permission, and reasoning-effort options are passed through the existing native launch policy before the first prompt:
 
 | Option | Claude | Codex | Antigravity | Muse | Oh My Pi |
 | --- | --- | --- | --- | --- | --- |
@@ -48,7 +48,7 @@ A native conversation's mode is the one its provider confirmed most recently. Un
 
 On Linux, the daemon reads the process tree of a command run in one of its terminals, from the command up to the terminal's first process, to see which agent CLIs it runs under. A command the person types in an interactive shell they opened, with no agent CLI between them, acts as the person, as in a terminal outside cagents: it starts terminals, opens browser panes and names that terminal's own pane as the person. An agent CLI started in a shell, such as `claude --dangerously-skip-permissions` typed by hand, is held to its own mode, and agent CLIs nested inside one another to the strictest of them. A shell an agent started stands where that agent's live session does, held to the mode of any agent CLI run in it. For a shell started from a terminal, that is the agent CLI in the terminal's foreground, since cagents doesn't record which process in it started the shell. A command whose process tree can't be read completely, or that left the terminal's process tree, as a daemonized process or a `tmux` server does, keeps the mode the terminal launched in, so a plain shell's counts as Ask. No agent types into the person's shell, even one running in it. A terminal the person opened to run a command rather than a shell keeps the mode it launched in. Only agent CLIs cagents recognizes are seen; another program run in the person's shell acts for the person, as it would outside cagents. On macOS every command in a terminal keeps the mode the terminal launched in.
 
-`--name reviewer` gives a new agent a durable handle unique among your open agents. Names start with a lowercase letter and contain up to 64 lowercase letters, digits, hyphens or underscores; whole UUIDs are reserved for IDs. Another owner may use the same name. Closing the agent releases its name for reuse. For example, spawn with `cagents agent spawn --name reviewer 'Review this change'`, then continue with `cagents agent send reviewer 'Check the tests too'`. List and JSON output include the name. The agent's tab combines that name with the first line of its original task, such as `reviewer · Review this change`. It keeps that label before and after the conversation opens; explicit pane and channel names keep their existing precedence. Pressing the parent's spawn row opens the child. Its hover arrow uses the shared compact Open glyph; the context menu copies the prompt or shows launch details.
+`--name reviewer` gives a new agent a durable handle unique among your open agents. Names start with a lowercase letter and contain up to 64 lowercase letters, digits, hyphens or underscores; whole UUIDs are reserved for IDs. Another owner may use the same name. Closing the agent releases its name for reuse. For example, spawn with `cagents agent spawn --name reviewer 'Review this change'`, then continue with `cagents agent send reviewer 'Check the tests too'`. List and JSON output include the name. The agent's tab combines that name with the first line of its original task, such as `reviewer · Review this change`. It keeps that label before and after the conversation opens; explicit pane and channel names keep their existing precedence. Pressing the parent's spawn row opens the child. Its hover arrow uses the shared compact Open glyph; the context menu copies the prompt or shows launch details. The task an agent session starts an agent with reaches the agent, and shows in its chat, as that session's message, as what it sends later with `cagents agent send` does: the agent is told the session wrote it, and the person never sees it as their own words. What the person starts from the app stays theirs, and so does what they start from an interactive shell they opened where the daemon can read its process tree, as described above. On macOS, under `tmux`, or wherever that tree can't be read, such a shell counts as its terminal's session, and what the person starts there shows as that terminal's message. A daemon from before this change doesn't recognize the key this one keeps a session's new agent under: if cagents goes back to such a version, `agent spawn` repeated with the same `--idempotency-key` for an agent this version started starts a second agent, and a first task given again after sign-in is sent as plain words, which show as the person's.
 
 A session can also start and drive agents on a linked device with `--device NAME`, once a person has allowed it; see [Agents on a device](devices.md#agents-on-a-device).
 
@@ -129,7 +129,19 @@ hint: `cagents agent status AGENT` shows its latest result
 ```
 
 A prompt sent while the agent works waits, unsent, and starts once that work
-ends, in the order things were sent. `agent send --interrupt` stops the work
+ends, in the order things were sent. For something the agent should read during
+its turn, use `cagents send` instead; the same text sent both ways is done
+twice. If the head run stops because the provider
+requires sign-in, hit a usage or allowance limit, or its executable could not
+start, cagents holds that run and keeps later queued prompts behind it instead
+of draining them into the same failure (a brand-new agent whose initial launch
+fails with nothing else queued behind it fails immediately as before).
+`cagents agent status` says why it
+waits (including when later prompts are queued behind the held head),
+`cagents agent interrupt` withdraws waiting prompts, and the held run goes on
+by itself once sign-in, usage, or the provider executable is available again.
+Ordinary failures, crashes, and Stop continue to advance the queue behind them.
+`agent send --interrupt` stops the work
 instead, and its prompt is what the agent reads next: prompts and messages
 already waiting keep their order behind it. Of two sent this way, the later
 goes first. A run that already began and goes on by itself, such as one a
@@ -272,6 +284,14 @@ cagents reopens its conversation with the permission mode it had, or a narrower
 one you chose since, even if the provider hadn't confirmed it. It tells the
 agent that it was cut off, and asks it to find out what it had already done
 before it does anything again. Prompts queued behind the run still follow it.
+
+Claude Code, Codex, Oh My Pi and Antigravity leave it to the operating system
+when the disk gets what they write of a conversation, which can take half a
+minute. cagents has it written within a few seconds of each prompt and each
+message in a chat, so that a power cut takes little of what was said. What an
+agent does between two messages can still take longer. If the prompt was lost
+all the same, the agent is given it again. Oh My Pi, Antigravity and Muse don't
+let cagents check that, so after a power cut their agents get it again.
 
 cagents never prompts an idle or finished agent, or a chat of your own, by
 itself. Only a run that was handed over with `cagents agent` or an automation
@@ -571,8 +591,6 @@ from taking the person's decision or voice. They are:
 - answering a session's permission requests and questions, and changing its
   permission mode, permission settings or whether automations answer its
   prompts;
-- signing in to, choosing or changing provider accounts;
-- linking another computer;
 - prompts, slash commands and side questions in another session's
   conversation, sending or starting the person's queued messages there, and
   typing into a terminal the agent doesn't control, any of which would read
@@ -588,8 +606,14 @@ from taking the person's decision or voice. They are:
   closing panes stays open);
 - reporting where the person is watching or what they have seen, such as
   notification presence and acknowledgement or having viewed a candidate,
-  which decides whether a request for their decision reaches them, and
-  sending them test notifications.
+  which decides whether a request for their decision reaches them.
+
+A session with Full permission links devices and says whether agents may use
+them, manages provider accounts, says which phones may act for the person,
+cleans up provider storage, and removes saved pages and images, as the person
+can. The daemon's log names it for what goes through the daemon. It can't stop,
+restart or replace the daemon that runs it, except with `cagents update`, and
+says with `--yes` that it was asked to spend a usage reset.
 
 Each refusal says which, and what to do instead. Browser panes keep their own
 rules: an agent moves one only while its lineage controls it. It closes one,
@@ -774,10 +798,10 @@ access, and the daemon keeps an unchanged copy in a private directory,
 `ID.json`, which names the session it was shown in. The store holds at most
 2,048 pages and 256 MiB. The daemon refuses new pages at those limits and
 clears temporary files left by interrupted writes the next time it opens the
-store. From your own shell on the computer holding the page, run
-`cagents artifact remove ID` with the full ID of a page you have verified no
-conversation needs. The command removes the saved copy and its record even
-when the daemon is stopped. Conversation history may still contain the card.
+store. On the computer holding the page, you or an agent with Full approvals
+can run `cagents artifact remove ID` with the full ID of a page you have
+verified no conversation needs. The command removes the saved copy and its
+record even when the daemon is stopped. Conversation history may still contain the card.
 
 A native chat draws the command as a card with the page's title and an Open
 button, wherever its provider ran it, including in a transcript read back
@@ -1161,7 +1185,10 @@ skipped, and exits 4 (with `data.outcome: "failed"` in `--json`) when the firing
 is already `failed`, `interrupted`, or `cancelled`: it could not start, or a retry
 with the same `--request-id` finds it ended so. A firing that fails later still
 exits 0; `cagents automation run FIRING_ID`, with `data.firing.id`, shows how it
-ended.
+ended. For an automation that answers permission prompts there is no firing to
+name yet: it takes the prompts waiting now, and `data.answering` says, as for
+`automation session`, what each session's prompts are waiting for. It fails while
+the automation is paused or no prompt it can answer waits.
 
 A proposal's defaults are resolved when the request is prepared, and approval
 verifies the account, where one is named, the directory and the channel again.

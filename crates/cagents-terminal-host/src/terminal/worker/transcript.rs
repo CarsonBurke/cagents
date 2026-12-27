@@ -8,8 +8,13 @@ use std::{
     path::Path,
 };
 
-/// Between writes once a transcript has outgrown its size, so a program that
-/// never stops printing doesn't keep the disk busy.
+/// Between writes, so a program that redraws a line ten times a second, as
+/// agents do for as long as they work, costs one a second. A terminal that was
+/// quiet for as long is written at once. If this process is killed, the next
+/// one has what was still to be written from the terminal's history.
+pub(super) const INTERVAL: Duration = Duration::from_secs(1);
+/// The same once a transcript has outgrown its size, so a program that never
+/// stops printing doesn't keep the disk busy.
 const FULL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How much of a transcript's end is looked up in what its terminal printed.
@@ -121,6 +126,9 @@ pub(super) struct TranscriptWriter {
     max_bytes: usize,
     /// Holds a wake for as long as there is something the writer has not taken.
     wake: Sender<()>,
+    /// Never sent on. Closes with the terminal, which is all that wakes a
+    /// writer between two writes: `wake` would for each piece of output.
+    open: Sender<()>,
     worker: JoinHandle<()>,
 }
 
@@ -378,6 +386,7 @@ impl TranscriptWriter {
         }
         let pending = Arc::new(Mutex::new(Pending::default()));
         let (wake, woken) = crossbeam_channel::bounded(1);
+        let (open, closed) = crossbeam_channel::bounded::<()>(0);
         let given = Arc::clone(&pending);
         let keep = usize::try_from(max_bytes).unwrap_or(usize::MAX);
         let worker = thread::Builder::new()
@@ -394,7 +403,7 @@ impl TranscriptWriter {
                     #[cfg(test)]
                     fail_phase2_once: false,
                 };
-                let mut spaced = false;
+                let mut interval = INTERVAL;
                 let mut failed = false;
                 let mut unwritten = false;
                 let mut next = Instant::now();
@@ -404,26 +413,23 @@ impl TranscriptWriter {
                     if !unwritten && woken.recv().is_err() {
                         break;
                     }
-                    // What wakes it meanwhile is written along, and at once
+                    // What is printed meanwhile is written along, and at once
                     // when the terminal lets go.
-                    let ended = spaced
-                        && loop {
-                            match woken.recv_deadline(next) {
-                                Ok(()) => {}
-                                Err(error) => break error == RecvTimeoutError::Disconnected,
-                            }
-                        };
+                    let ended = closed.recv_deadline(next) == Err(RecvTimeoutError::Disconnected);
+                    // The output taken below covers the wake it left.
+                    let _ = woken.try_recv();
                     // Never held during a write, which would stall the PTY.
                     let Pending { bytes, skipped } =
                         std::mem::take(&mut *given.lock().unwrap_or_else(|p| p.into_inner()));
                     let added = log.add(&bytes, skipped);
                     unwritten = added.is_err();
                     match added {
-                        Ok(full) => spaced |= full,
+                        Ok(true) => interval = FULL_INTERVAL,
+                        Ok(false) => {}
                         // Such as a full disk. It is written once there is
                         // room.
                         Err(error) => {
-                            spaced = true;
+                            interval = FULL_INTERVAL;
                             if !std::mem::replace(&mut failed, true) {
                                 tracing::warn!(%error, %terminal, "could not record terminal output");
                             }
@@ -436,7 +442,7 @@ impl TranscriptWriter {
                             pending.skipped |= since.skipped;
                         }
                     }
-                    next = Instant::now() + FULL_INTERVAL;
+                    next = Instant::now() + interval;
                     if ended {
                         break;
                     }
@@ -448,6 +454,7 @@ impl TranscriptWriter {
             pending,
             max_bytes: keep,
             wake,
+            open,
             worker,
         })
     }
@@ -473,7 +480,7 @@ impl TranscriptWriter {
     }
 
     pub(super) fn finish(self) {
-        drop(self.wake);
+        drop((self.wake, self.open));
         let _ = self.worker.join();
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "ceditor"
-version = "0.2.20"
+version = "0.2.23"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -13,15 +13,20 @@ workspace = true
 default = []
 development = ["cagents/development", "cagents-ui-kit/development"]
 
+[build-dependencies]
+cagents-build-meta = { path = "../cagents-build-meta" }
+
 [dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+cagents-ui-review = { path = "../cagents-ui-review" }
 # Carries a later launch's request to the running editor's event loop; already
 # in the resolved graph through cagents-ui-kit.
 async-channel.workspace = true
 clap = { workspace = true, features = ["derive"] }
+crossbeam-channel.workspace = true
 directories.workspace = true
 libc.workspace = true
 libcosmic = { workspace = true, features = ["tokio", "wgpu", "winit", "xdg-portal"] }
@@ -30,11 +35,13 @@ toml.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tracing.workspace = true
+uuid = { workspace = true, features = ["serde", "v4"] }
 
 tempfile.workspace = true
 
 [dev-dependencies]
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+cagents-ui-review = { path = "../cagents-ui-review", features = ["test-support"] }
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 # Writes and reads back the pictures Copy image tests copy; already in the
 # resolved graph through cagents-ui-kit.

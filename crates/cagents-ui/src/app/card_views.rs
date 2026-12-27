@@ -117,9 +117,8 @@ impl Cagents {
         if let Some(comment) =
             review.file_comment_control(modal_open, pane.runtime.can_show_file_discussion())
         {
-            review_controls.push(comment.map(move |action| {
-                Message::Repository(RepositoryAction::Review { card: id, action })
-            }));
+            review_controls
+                .push(comment.map(move |action| Message::PullRequestReview { card: id, action }));
         }
         review_controls.push(file_panel_toggle().into());
         if review.shows_description() {
@@ -133,10 +132,9 @@ impl Cagents {
             pane.runtime
                 .shows_diff()
                 .then(|| repository_widget::DiffReview {
-                    stepper: None,
-                    action: None,
                     files: [false, true]
                         .map(|forward| review.goes_past_changes(&pane.runtime, forward)),
+                    ..Default::default()
                 }),
             Message::Repository,
         ) {
@@ -185,7 +183,12 @@ impl Cagents {
                     Some(review),
                     self.tab_focus(),
                 )
-                .map(Message::Repository),
+                .map(move |action| match action {
+                    repository_widget::DiffViewAction::Repository(action) => {
+                        Message::Repository(*action)
+                    }
+                    repository_widget::DiffViewAction::Review(action) => in_review(action),
+                }),
             );
         } else {
             let explain = self.review_explained_in_main_area(id, collapsed);
@@ -346,7 +349,6 @@ impl Cagents {
         id: CardId,
         card: Option<&CardState>,
         chrome: Option<&CardChrome>,
-        attention: bool,
         show_resize_splitter: bool,
         surface: Element<'a, Message>,
     ) -> Element<'a, Message> {
@@ -357,26 +359,10 @@ impl Cagents {
             id,
             card,
             chrome,
-            attention,
             show_resize_splitter,
             default_splitter_width,
         );
         pane_retention::wrap_card_chrome_view(id, &props, surface)
-    }
-
-    /// Whether `card` is framed as needing the person: its agent waits for
-    /// them or failed, as its row and tab say. Plain news is only their dot.
-    /// The chosen pane does not mark itself; one the pointer only passed over
-    /// was not chosen and keeps its mark.
-    pub(super) fn pane_needs_you(&self, card: CardId, focused: bool) -> bool {
-        (!focused || self.hover_focused(card))
-            && self
-                .sidebar_state
-                .card_attention(card)
-                .state()
-                .is_some_and(|state| {
-                    state.waits_on_user() || state == crate::sidebar::AttentionState::Failed
-                })
     }
 
     pub(super) fn card_view<'a>(
@@ -386,7 +372,6 @@ impl Cagents {
         show_resize_splitter: bool,
     ) -> Element<'a, Message> {
         let card = self.card_state(id);
-        let attention = self.pane_needs_you(id, focused);
         let labels = self.card_labels(card.map(|card| &card.kind));
         // `sync_chrome` keeps an entry for every durable card the strip can
         // show; a miss can only be a card that is not durable, which renders
@@ -731,7 +716,7 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
-                let body = repository_widget::view_with_review(id, runtime, None, self.tab_focus())
+                let body = repository_widget::view_with_tab_focus(id, runtime, self.tab_focus())
                     .map(Message::Repository);
                 widget::container(body)
                     .width(Length::Fill)
@@ -1270,6 +1255,6 @@ impl Cagents {
         } else {
             surface
         };
-        self.wrap_card_chrome(id, card, chrome, attention, show_resize_splitter, surface)
+        self.wrap_card_chrome(id, card, chrome, show_resize_splitter, surface)
     }
 }

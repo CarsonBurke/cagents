@@ -353,9 +353,12 @@ enum ActorCommand {
         /// Someone asked for it, rather than the daemon for its own ends;
         /// see [`super::protocol::Adapter::interrupt_by_owner`].
         by_owner: bool,
+        /// Who asked for it, which the turn's marker says.
+        by: Option<crate::chat::StopCause>,
     },
     InterruptTurn {
         generation: u64,
+        by: Option<crate::chat::StopCause>,
     },
     /// Stops one task left running, by its `item`; see
     /// [`super::protocol::Adapter::stop_task`].
@@ -1017,6 +1020,9 @@ struct Inner {
     /// What closing does with the work the provider already detached, once
     /// its owner decides. See [`DetachedDecision`].
     detached_work: Arc<DetachedDecision>,
+    /// Who closes the conversation, where someone does; see
+    /// [`Handle::decide_close_cause`].
+    close_cause: Arc<Mutex<Option<crate::chat::StopCause>>>,
     #[cfg(target_os = "macos")]
     completed_descendants: Arc<Mutex<Option<crate::daemon::descendants::Tracker>>>,
     /// The answer to an update review's release question, until read.
@@ -1379,6 +1385,10 @@ struct Actor {
     release_native: Arc<AtomicBool>,
     /// What teardown leaves running; see [`CommandRequest::CloseIfIdle`].
     detached_work: Arc<DetachedDecision>,
+    /// Who closes the conversation, as its handle was told.
+    close_cause: Arc<Mutex<Option<crate::chat::StopCause>>>,
+    /// Stop attribution for pending and remembered stop markers.
+    stops: super::protocol::session_core::StopAttribution,
     retain_cleanup_receipt: Arc<AtomicBool>,
     provider_parked: Arc<AtomicBool>,
     incoming: crossbeam_channel::Receiver<CommandRequest>,

@@ -781,7 +781,7 @@ async fn claude_non_remembered_automatic_routing_refuses_unsettled_preview_and_p
     );
     observe_usage(&mut app, &source_account.id(), account::UsageStatus::Ok);
 
-    let opened = app.new_native_chat(provider, Some(root.clone()));
+    let _opened = app.new_native_chat(provider, Some(root.clone()));
     let card = app.workspace.focused().unwrap();
     let target = chat_runtime(&app, card).target;
     assert_eq!(
@@ -828,25 +828,27 @@ async fn claude_non_remembered_automatic_routing_refuses_unsettled_preview_and_p
     );
 
     // Sending before read_draft_permission settles must refuse rather than
-    // spawning Account B in its own bypassPermissions default.
+    // spawning Account B in its own bypassPermissions default. The refused
+    // Send reads Account A's settings again, in place of the first read.
+    let mut checked = Task::none();
     assert_send_refusal(target, SendRefusal::PermissionModeChanged, prompt, || {
         drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
         let receipt = Arc::clone(&app.chat_ui.capacity_routes[&target].receipt);
-        drop(app.handle_chat_ui(Action::CapacityRouted(
+        checked = app.handle_chat_ui(Action::CapacityRouted(
             target,
             receipt,
             CapacityRouteOutcome::Routed(crate::terminal_ipc::named::ChatAccountRouteReply {
                 account: backup_account.id(),
                 reason: crate::commands::RoutingReason::SelectedAccount,
             }),
-        )));
+        ));
     });
     assert!(!app.chat_ui.draft_checkpoints.contains_key(&card));
 
     // Once Account A's preview settles to acceptEdits, Send routes through the
     // daemon and verifies/pins acceptEdits onto Account B off-thread even when
     // the window's own cached reading for Account B is still stale.
-    for message in collect_messages(opened).await {
+    for message in collect_messages(checked).await {
         if matches!(
             message,
             Message::ChatUi(Action::DraftPermissionResolved(..))

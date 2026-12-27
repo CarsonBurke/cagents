@@ -119,12 +119,12 @@ fn tile_button_style() -> cosmic::theme::Button {
     }
 }
 
-/// The line under a tile that names its picture's file. It gives way in the
-/// middle, as names such as `settings-page-before.png` and
-/// `settings-page-after.png` differ at their end.
+/// The line under a tile that names its picture's file. It fades at its
+/// start, as pictures side by side are often named alike up to their end,
+/// such as `settings-page-before.png` and `settings-page-after.png`.
 fn caption(name: String) -> crate::ui_controls::FadeText<'static> {
     crate::ui_controls::FadeText::caption(name)
-        .edge(crate::ui_controls::FadeEdge::Middle)
+        .edge(crate::ui_controls::FadeEdge::Start)
         .width(Length::Fill)
 }
 
@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caption_too_long_for_its_tile_keeps_both_ends_of_the_name() {
+    fn a_caption_too_long_for_its_tile_is_shaped_whole_to_fade() {
         use iced::advanced::{layout, widget::Tree};
         type TextState = iced::advanced::widget::text::State<
             <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
@@ -476,11 +476,12 @@ mod tests {
         let shown = |name: &str| {
             let mut line: Element<'_, Message> = caption(name.to_owned()).into();
             let mut tree = Tree::new(line.as_widget());
-            line.as_widget_mut().layout(
+            let node = line.as_widget_mut().layout(
                 &mut tree,
                 &crate::app::tests::headless_renderer(),
                 &layout::Limits::new(iced::Size::ZERO, iced::Size::new(TILE_WIDTH / 2.0, 100.0)),
             );
+            assert!(node.size().width <= TILE_WIDTH / 2.0 + 0.5, "{node:?}");
             let buffer = tree.children[0]
                 .state
                 .downcast_ref::<TextState>()
@@ -493,17 +494,14 @@ mod tests {
                 .map(|glyph| &run.text[glyph.start..glyph.end])
                 .collect::<String>()
         };
-        let before = shown("dashboard-settings-page-narrow-before.png");
-        let after = shown("dashboard-settings-page-narrow-after.png");
-        assert!(
-            before.starts_with("dash") && before.ends_with("re.png"),
-            "{before}"
-        );
-        assert!(
-            after.starts_with("dash") && after.ends_with("er.png"),
-            "{after}"
-        );
-        assert!(before.len() < "dashboard-settings-page-narrow-before.png".len());
+        // Held to the tile, the name keeps every glyph, so what overflows
+        // fades and no ellipsis stands in for it.
+        for name in [
+            "dashboard-settings-page-narrow-before.png",
+            "dashboard-settings-page-narrow-after.png",
+        ] {
+            assert_eq!(shown(name), name);
+        }
     }
 
     #[test]

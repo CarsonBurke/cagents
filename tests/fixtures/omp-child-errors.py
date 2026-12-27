@@ -203,7 +203,7 @@ class Peer:
                       "firstKeptEntryId": f"entry-{len(saved) - 6}", "tokensBefore": 100000})
         sessions = self.home / ".omp/agent/sessions/fixture"
         sessions.mkdir(parents=True, exist_ok=True)
-        self.session_file = sessions / f"{self.session}.jsonl"
+        self.session_file = sessions / f"2026-01-01T00-00-00-000Z_{self.session}.jsonl"
         self.session_file.write_text("".join(json.dumps(line) + "\n" for line in lines))
         self.history = [{"role": "compactionSummary", "timestamp": self.clock, "summary": summary},
                         *saved[-6:]]

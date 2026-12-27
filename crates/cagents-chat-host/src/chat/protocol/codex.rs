@@ -4,12 +4,13 @@
 //! Pending requests are replayed to joining connections with the original ID;
 //! the first answer wins (app-server/src/outgoing_message.rs). Never auto-answer.
 use super::change_description::{file_change_description, may_replace};
+use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{
     Adapter, EmbeddedFrame, HeldStop, ProcessSpec, PromptAcknowledgement, ServerIdentity, Step,
-    TransportSpec,
+    StopReach, TransportSpec,
 };
 use crate::account::{self, LiveReport};
-use crate::chat::activity::{NamedTurnBoundary, ParentActivity, RunActivity, TurnBoundary};
+use crate::chat::activity::{NamedTurnBoundary, ParentActivity, TurnBoundary};
 use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::json_size::encoded_len;
 use crate::chat::{
@@ -829,6 +830,8 @@ fn create_inner(
             cwd: launch.recipe.working_directory.clone(),
             expected_home,
             stopped_by_updates: super::turns_stopped_by_updates(),
+            stop_causes: Default::default(),
+            noted_deprecations: HashSet::new(),
             next_id: 0,
             pending: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -868,8 +871,7 @@ fn create_inner(
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
-            compaction_starting: false,
-            compaction_item: None,
+            compaction: CompactionGate::default(),
             tracked_compaction: None,
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
@@ -889,8 +891,7 @@ fn create_inner(
             ready: false,
             attached: false,
             direct_input: false,
-            courier_steer: None,
-            courier_refused_turn: None,
+            courier: Default::default(),
             interrupted_turn: None,
             closing: false,
             cursor: None,
@@ -909,7 +910,7 @@ fn create_inner(
             skills_stale: false,
             skill_paths: Vec::new(),
             materialized: launch.session_id.is_some(),
-            execution: None,
+            execution: RunSlot::default(),
             children: BTreeMap::new(),
             deleted_children: VecDeque::new(),
             unconfirmed_child_deletions: VecDeque::new(),
@@ -1543,13 +1544,7 @@ struct PendingRequest {
     for_a_person: bool,
 }
 fn execution_end(run: crate::model::RunId, outcome: crate::notifications::Kind, step: &mut Step) {
-    for evidence in [
-        RunActivity::Scope,
-        RunActivity::Settled,
-        RunActivity::Finished { outcome },
-    ] {
-        evidence.publish(run, &mut step.events);
-    }
+    run_execution::publish_end(run, outcome, &mut step.events);
 }
 
 enum RequestKind {
@@ -1822,6 +1817,12 @@ struct Codex {
     expected_home: PathBuf,
     /// The turns updates interrupted, in any conversation.
     stopped_by_updates: HashSet<String>,
+    /// Who stopped the thread's turns, as cagents kept it, cached per thread
+    /// ID; see [`Codex::stop_causes`].
+    stop_causes: super::session_core::StopCauseCache,
+    /// The deprecation notices already logged, which Codex repeats at every
+    /// thread it starts or resumes.
+    noted_deprecations: HashSet<String>,
     next_id: u64,
     pending: BTreeMap<String, Pending>,
     requests: BTreeMap<String, PendingRequest>,
@@ -1876,13 +1877,9 @@ struct Codex {
     turn_boundary: NamedTurnBoundary,
     notification_revision: u64,
     activity: ParentActivity,
-    /// The server acknowledges submission before its turn starts. Keep
-    /// admission closed until the turn is visible or the request is refused.
-    compaction_starting: bool,
-    /// The turn and item of the context compaction Codex last started in
-    /// this conversation, by itself or for a compact request, until it
-    /// completes the item. It counts only while that turn runs.
-    compaction_item: Option<(String, String)>,
+    /// Tracks manual compaction start admission (`Requested`) and the active
+    /// `contextCompaction` turn/item (`Running((turn, item))`).
+    compaction: CompactionGate<(), (String, String)>,
     tracked_compaction: Option<TrackedCompaction>,
     /// Separate starts with empty RPC replies cannot be re-associated after
     /// an ambiguous retry. The thread remains writable without attribution.
@@ -1911,12 +1908,9 @@ struct Codex {
     ready: bool,
     attached: bool,
     direct_input: bool,
-    /// What became of the courier's last steer, until the actor takes it.
-    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
-    /// The turn that last refused a courier's steer, which is not asked
-    /// again: Codex refuses a review or compaction turn for as long as it
-    /// runs.
-    courier_refused_turn: Option<String>,
+    /// Single-flight courier steer tracking: in-flight state, outcome waiting
+    /// for the actor, and the turn that last refused steering.
+    courier: super::session_core::CourierSteerSlot<String>,
     /// The turn last sent a `turn/interrupt`, answered or not.
     interrupted_turn: Option<String>,
     /// The chat is closing, which interrupts every turn that still starts.
@@ -1949,7 +1943,7 @@ struct Codex {
     /// which is how a message's input names one exactly.
     skill_paths: Vec<(String, String)>,
     materialized: bool,
-    execution: Option<Execution>,
+    execution: RunSlot<Execution>,
     children: BTreeMap<String, Box<Codex>>,
     /// Recently deleted child IDs, oldest first. Their transcripts remain
     /// in the roster, while this connection refuses late requests by ID.
@@ -2117,7 +2111,6 @@ struct EarlyNotification {
 }
 
 struct Execution {
-    run: crate::model::RunId,
     request: String,
     turn: Option<String>,
     /// A shared server may deliver completion before its turn/start response.
@@ -2154,6 +2147,26 @@ fn session_notice(text: String) -> Event {
         started_at: None,
         at: None,
     })
+}
+
+/// A notice about the person's Codex settings rather than this conversation.
+/// Its words name it, so one Codex repeats, at each thread it starts or
+/// resumes, takes the place of the first rather than adding another.
+fn settings_notice(text: String) -> Event {
+    let id = format!("codex-settings:{}", crate::digest::sha256_hex(&text));
+    let mut notice = session_notice(text);
+    if let Event::Item(item) = &mut notice {
+        item.id = id;
+    }
+    notice
+}
+
+/// Whether a deprecation notice is about a setting Codex no longer honours,
+/// which Codex words as "`[features].transcript_v2` is deprecated and
+/// ignored." Its other notices name a setting that still works under its
+/// old name, or an API cagents is to move off.
+fn ignores_setting(notice: &str) -> bool {
+    notice.contains("is deprecated and ignored")
 }
 
 /// Only the provider's explicit error notification/turn field grants this
@@ -2414,13 +2427,38 @@ fn status_detail(status: &Value) -> String {
     }
 }
 
-/// Where the person stopped turn `turn`: one marker, whether the turn is
-/// seen ending or read back from history.
+/// Where turn `turn` was stopped: one marker, whether the turn is seen
+/// ending or read back from history.
 fn stopped_marker(turn: &str) -> Item {
     crate::chat::stopped_notice(stopped_id(turn))
 }
 
-fn stopped_id(turn: &str) -> String {
+impl Codex {
+    /// Who stopped the turns of the thread, as cagents kept it.
+    fn stop_causes(&mut self) -> &super::stop_causes::Causes {
+        let root = self.terminals.saved_root.as_deref();
+        self.stop_causes
+            .get_or_load(self.thread.as_deref(), |thread| {
+                super::stop_causes::load_codex(root, Some(thread))
+            })
+    }
+
+    /// See [`super::Adapter::remember_stop`].
+    fn keep_stop_cause(&mut self, marker: &str, by: &crate::chat::StopCause) {
+        let root = self.terminals.saved_root.as_deref();
+        let home = &self.expected_home;
+        self.stop_causes
+            .remember(self.thread.as_deref(), marker, by, "Codex", |thread| {
+                if let Some(root) = root {
+                    super::stop_causes::save_codex(root, thread, marker, by, home)?;
+                }
+                Ok(())
+            });
+    }
+}
+
+/// The ID of the marker [`stopped_marker`] leaves for turn `turn`.
+pub(super) fn stopped_id(turn: &str) -> String {
     format!("codex-stopped:{turn}")
 }
 

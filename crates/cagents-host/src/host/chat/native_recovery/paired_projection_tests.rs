@@ -2307,7 +2307,15 @@ fn isolated(name: &str) -> bool {
             provider();
             return true;
         }
-        Ok("fixture") => return false,
+        Ok("fixture") => {
+            // A failure shows what the daemon logged on its way there.
+            let _ = tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .try_init();
+            return false;
+        }
         _ => {}
     }
     use crate::{
@@ -2385,6 +2393,7 @@ fn provider() {
     let listener = crate::descriptor::bind(std::env::var_os(SOCKET).unwrap()).unwrap();
     listener.set_nonblocking(true).unwrap();
     let deadline = Instant::now() + Duration::from_secs(75);
+    let mut connections = 0;
     while Instant::now() < deadline {
         let (stream, _) = match crate::descriptor::accept(&listener) {
             Ok(accepted) => accepted,
@@ -2401,6 +2410,7 @@ fn provider() {
             .set_write_timeout(Some(Duration::from_secs(3)))
             .unwrap();
         let mut websocket = tungstenite::accept(stream).unwrap();
+        connections += 1;
         while Instant::now() < deadline {
             let message = match websocket.read() {
                 Ok(message) => message,
@@ -2446,7 +2456,15 @@ fn provider() {
             }
             let result = match method {
                 "initialize" => {
-                    json!({"userAgent":"cagents/0.157.1 (Linux)", "codexHome":std::env::var("CODEX_HOME").unwrap()})
+                    // Codex ends its user agent with the client that asks. Each
+                    // connection here is as if from another version of cagents.
+                    let client = &frame["params"]["clientInfo"];
+                    let user_agent = format!(
+                        "cagents/0.157.1 (Linux; x86_64) unknown ({}; {}.{connections})",
+                        client["name"].as_str().unwrap(),
+                        client["version"].as_str().unwrap(),
+                    );
+                    json!({"userAgent":user_agent, "codexHome":std::env::var("CODEX_HOME").unwrap()})
                 }
                 "thread/start" | "thread/resume" => {
                     let status = if method == "thread/start" {

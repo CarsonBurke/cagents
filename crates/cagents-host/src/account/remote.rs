@@ -1,10 +1,14 @@
 //! Daemon execution of account lifecycle requests under an admitted reservation.
+mod removal;
+pub(crate) mod transactions;
+
 use crate::agent::Provider;
-use cagents::account::remote::transactions::{
+use transactions::{
     forget_account, launch_fence, register_pending, release_pending, with_restore_probe,
 };
 
 pub use cagents::account::remote::*;
+pub use removal::{archive, archive_accounts, removal_plan};
 
 const NO_HOME: &str = "This account's files are no longer on this device";
 /// A home the sign-in left behind - it duplicated a listed account, or was

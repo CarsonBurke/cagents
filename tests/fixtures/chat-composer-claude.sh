@@ -539,7 +539,7 @@ plan_answered() {
         current_mode=$mode
         jq -cn --arg session "$session" --arg mode "$mode" '{type:"system",subtype:"status",status:null,permissionMode:$mode,session_id:$session}'
         emit_record "$(jq -cn --arg id "$id" --arg tool "$tool" --arg path "$plan_path" --rawfile plan "$plan_path" '{type:"user",uuid:("fixture-plan-result-"+$id),tool_use_result:{plan:$plan,isAgent:false,filePath:$path},message:{role:"user",content:[{type:"tool_result",tool_use_id:$tool,content:("User has approved your plan. You can now start coding. Start with updating your todo list if applicable\n\nYour plan has been saved to: "+$path+"\nYou can refer back to it if needed during implementation.\n\n## Approved Plan:\n"+$plan)}]}}')"
-        emit_record "$(jq -cn --arg id "$id" '{type:"assistant",uuid:("fixture-plan-reply-"+$id),message:{id:("fixture-plan-reply-"+$id),role:"assistant",content:[{type:"text",text:"Plan approved. Starting with the first step."}],usage:{input_tokens:4200,output_tokens:60}}}')"
+        emit_record "$(jq -cn --arg id "$id" '{type:"assistant",uuid:("fixture-plan-reply-"+$id),message:{id:("fixture-plan-reply-"+$id),role:"assistant",content:[{type:"text",text:"Plan approved. Starting with the first step."}],usage:{input_tokens:4200,cache_read_input_tokens:53800,output_tokens:60}}}')"
         end_turn
         jq -cn --arg session "$session" --arg turn "$turn" --argjson denials "$plan_denials" \
             '{type:"result",uuid:("fixture-result-"+$turn),subtype:"success",is_error:false,permission_denials:$denials,session_id:$session}'
@@ -1052,8 +1052,9 @@ resolved_model() {
         printf '%s\n' "$model"
     fi
 }
-# Optional usage report: fixture-usage.json is the get_usage control
-# response's inner response, as Claude Code answers the account check. While
+# fixture-usage.json is the get_usage control response's inner response, as
+# Claude Code answers the account check. Without it the account has used part
+# of its five hours and of its week, both well ahead of their resets. While
 # fixture-usage-refused has a line, the check is refused in that line's words
 # and prompts still work, so an earlier reading grows old.
 usage_file=$config/fixture-usage.json
@@ -1186,9 +1187,9 @@ handle_control() {
             fi
         fi
     elif [ "$subtype" = initialize ]; then
-        metadata=$(jq -cn --arg version "$claude_version" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude"}]}')
+        metadata=$(jq -cn --arg version "$claude_version" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,models:[{value:"haiku",displayName:"Fixture Claude",supportsEffort:true,supportedEffortLevels:["low","medium","high","xhigh","max"]}]}')
         if [ "$fast_fixture" = 1 ]; then
-            metadata=$(jq -cn --arg version "$claude_version" --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportedEffortLevels:["high"]}]}')
+            metadata=$(jq -cn --arg version "$claude_version" --arg fast "$fast" --arg mode "$launch_mode" '{claude_code_version:$version,current_permission_mode:$mode,model:"opus",fast_mode_state:$fast,models:[{value:"opus",displayName:"Fixture Claude",supportsEffort:true,supportedEffortLevels:["high"]}]}')
         fi
         if [ -f "$models_file" ]; then
             metadata=$(jq -cn --argjson metadata "$metadata" --slurpfile listed "$models_file" '$metadata + {models: $listed[0].models}')
@@ -1220,7 +1221,7 @@ handle_control() {
         else
             metadata='{"effective":{},"sources":[]}'
         fi
-    elif [ "$subtype" = get_usage ] && [ -f "$usage_file" ]; then
+    elif [ "$subtype" = get_usage ]; then
         # fixture-usage-seconds holds the answer back that long, as a slow
         # account check does, so the app's state while it runs can be seen.
         if [ -f "$config/fixture-usage-seconds" ]; then
@@ -1231,13 +1232,26 @@ handle_control() {
             fi
             sleep "$usage_seconds"
         fi
-        metadata=$(jq -c . "$usage_file")
-    elif [ "$subtype" = get_context_usage ] && [ -f "$config/fixture-context-usage.json" ]; then
-        # Optional context report, as Claude Code 2.1 answers it: totalTokens,
+        if [ -f "$usage_file" ]; then
+            metadata=$(jq -c . "$usage_file")
+        else
+            metadata=$(jq -cn '
+                def ahead($seconds): now + $seconds | floor | todate;
+                {subscription_type: "pro", rate_limits_available: true, rate_limits: {
+                    five_hour: {utilization: 25, resets_at: ahead(3 * 3600)},
+                    seven_day: {utilization: 40, resets_at: ahead(4 * 86400)}}}')
+        fi
+    elif [ "$subtype" = get_context_usage ]; then
+        # The context report, as Claude Code 2.1 answers it: totalTokens,
         # isAutoCompactEnabled, maxTokens (the auto-compaction window while
         # that is on) and autoCompactThreshold, where compaction starts. The
-        # model's whole window comes from a result's modelUsage.
-        metadata=$(jq -c . "$config/fixture-context-usage.json")
+        # model's whole window comes from a result's modelUsage. By default
+        # the total is what a reply's own usage comes to.
+        if [ -f "$config/fixture-context-usage.json" ]; then
+            metadata=$(jq -c . "$config/fixture-context-usage.json")
+        else
+            metadata='{"totalTokens":58000,"maxTokens":200000,"isAutoCompactEnabled":true,"autoCompactThreshold":167000}'
+        fi
     elif [ "$subtype" = set_permission_mode ]; then
         requested_mode=$(printf '%s' "$frame" | jq -r '.request.mode // "default"')
         [ "$requested_mode/$allows_bypass" = bypassPermissions/false ] || current_mode=$requested_mode
@@ -1439,7 +1453,7 @@ deliver_queued() {
     done
     queued_frames=()
     assistant=$(jq -cn --arg turn "$turn" \
-        '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:"Got it. Your note reached me while the last step was still running, so I\u2019m picking it up now."}],usage:{input_tokens:4200,output_tokens:40}}}')
+        '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:"Got it. Your note reached me while the last step was still running, so I\u2019m picking it up now."}],usage:{input_tokens:4200,cache_read_input_tokens:53800,output_tokens:40}}}')
     persist_record "$assistant"
     printf '%s\n' "$assistant"
     if [ -e "$config/fixture-stop-before-queued-turn" ]; then
@@ -1779,7 +1793,7 @@ while next_frame; do
                 fi
                 assistant=$(jq -cn --arg turn "$turn" --rawfile text "$reply" \
                     --arg default "I’m checking the submission logs and comparing the failed run with the last successful version." \
-                    '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:(if $text == "" then $default else $text end)}],usage:{input_tokens:4200,output_tokens:180}}}')
+                    '{type:"assistant",uuid:("fixture-message-"+$turn),message:{id:("fixture-message-"+$turn),role:"assistant",content:[{type:"text",text:(if $text == "" then $default else $text end)}],usage:{input_tokens:4200,cache_read_input_tokens:53800,output_tokens:180}}}')
                 persist_record "$assistant"
                 printf '%s\n' "$assistant"
                 if [ -n "$turn_seconds" ]; then

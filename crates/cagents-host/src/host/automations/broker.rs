@@ -1051,23 +1051,19 @@ impl Handle {
         })
     }
 
-    /// Shows a background run that waits for the person, unless it already
-    /// is. The observation that it waits does so at once, but a run that
-    /// waited before this daemon adopted it sends none, and a failed one
-    /// isn't repeated, so each wake that finds the run waiting asks again.
-    fn show_waiting_run(&self, host: &SharedHost, run: crate::model::RunId) {
-        let shown = self
-            .0
-            .registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .show_waiting_automation_run(run);
-        match shown {
-            Ok(true) => agent_execution::announce(host, &self.0.registry),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(%error, %run, "cannot show the automation run that waits for an answer");
-            }
+    /// Shows a run that waits for the person, unless it already is. Each is
+    /// shown as it starts, but one an earlier version kept out of the window
+    /// wasn't, and has to be there to be answered.
+    fn show_waiting_run(
+        &self,
+        host: &SharedHost,
+        agent: crate::model::AgentId,
+        run: crate::model::RunId,
+    ) {
+        if let Err(error) =
+            agent_execution::publish_automation_pane(host, &self.0.registry, agent, run)
+        {
+            tracing::warn!(%error, %run, "cannot show the automation run that waits for an answer");
         }
     }
 
@@ -1183,9 +1179,11 @@ impl Handle {
                     Some(firing) if firing.release_pending => {
                         checking |= self.release_run(host, &firing, now)?;
                     }
-                    Some(firing) if firing.state == FiringState::Waiting => {
-                        self.show_waiting_run(host, run);
-                    }
+                    Some(Firing {
+                        state: FiringState::Waiting,
+                        agent: Some(agent),
+                        ..
+                    }) => self.show_waiting_run(host, agent, run),
                     _ => {}
                 }
             } else if matches!(
@@ -1717,8 +1715,14 @@ impl Handle {
             if taken_over {
                 Ok(agent_execution::Reconciliation::UserOwned)
             } else {
-                agent_execution::close_owned(host, &agent.origin, agent.id, None)
-                    .map(|_| agent_execution::Reconciliation::Closed)
+                agent_execution::close_owned(
+                    host,
+                    &agent.origin,
+                    agent.id,
+                    None,
+                    crate::chat::StopCause::Cagents,
+                )
+                .map(|_| agent_execution::Reconciliation::Closed)
             }
         } else {
             agent_execution::reconcile_agent_run_under_control(host, &run, release)

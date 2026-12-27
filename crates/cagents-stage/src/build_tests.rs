@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 const METADATA: &str = "release-metadata-2.json";
 const STATUS: &str = "download/update-status/cagents-update-status.json";
+const NIGHTLY: &str = "download/nightly/cagents-nightly.json";
 pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Publishes releases, and can be told to misbehave.
@@ -24,6 +25,8 @@ struct Server {
     latest: RefCell<Option<String>>,
     /// Whether nobody can reach it.
     away: Cell<bool>,
+    /// Whether it fails to say which nightly is the newest.
+    nightly_away: Cell<bool>,
     /// Bytes of pieces it sent.
     sent: Cell<u64>,
     requests: Cell<u32>,
@@ -52,7 +55,7 @@ impl Fetch for Rc<Server> {
     }
 
     fn small(&self, path: &str, _: u64) -> Result<Vec<u8>, FetchError> {
-        if self.away.get() {
+        if self.away.get() || (path == NIGHTLY && self.nightly_away.get()) {
             return Err(FetchError::Offline("nobody answers".into()));
         }
         if path == STATUS
@@ -174,6 +177,15 @@ impl World {
         self.publish_status(&envelope);
     }
 
+    /// Publishes `bytes` as the name of the newest nightly, or takes it away.
+    pub(crate) fn name_nightly(&self, bytes: Option<&str>) {
+        let mut files = self.server.files.borrow_mut();
+        match bytes {
+            Some(bytes) => files.insert(NIGHTLY.into(), bytes.into()),
+            None => files.remove(NIGHTLY),
+        };
+    }
+
     /// Makes a release that is published already the one for everybody.
     pub(crate) fn latest(&self, version: &str) {
         *self.server.latest.borrow_mut() = Some(version.to_owned());
@@ -228,6 +240,10 @@ impl World {
     pub(crate) fn pieces(&self, version: &str, change: impl FnOnce(&mut Vec<u8>)) {
         let path = format!("download/v{version}/cagents-{version}-{TARGET}.pieces");
         change(self.server.files.borrow_mut().get_mut(&path).unwrap());
+    }
+
+    pub(crate) fn nightly_offline(&self, away: bool) {
+        self.server.nightly_away.set(away);
     }
 
     pub(crate) fn offline(&self, away: bool) {

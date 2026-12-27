@@ -37,6 +37,8 @@ pub(super) fn close_attached(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
     }?;
+    // A window closes it at the person's word.
+    target.decide_close_cause(chat::StopCause::Person);
     if for_good {
         close_for_good(host, target)
     } else {
@@ -745,6 +747,12 @@ pub(super) fn prepare_resume(
         } else {
             retirement.final_queue(&ended)
         };
+    }
+    // An orphaned Codex holder whose app-server already exited cannot be
+    // restored. Release it (retaining its close receipt) so `has_native_owner`
+    // clears and resume proceeds from disk instead of looping forever.
+    if !retirement.is_classified() {
+        native_recovery::release_exited_codex_owner_for_start(host, &ended).map_err(setup_error)?;
     }
     // A present owner must be restored, not replaced. Missing evidence
     // is never proof of a completed close; a runtime record left by a

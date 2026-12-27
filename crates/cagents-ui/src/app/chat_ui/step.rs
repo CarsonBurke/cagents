@@ -1354,7 +1354,13 @@ impl Runtime {
         self.step_row(item, cached, settings, status)
     }
 
-    pub(super) fn stopped_turn_caption(&self, item: &chat::Item) -> Option<&'static str> {
+    /// What the marker of a stopped turn says: who or what stopped it, and
+    /// only that the person did where they did it here.
+    pub(super) fn stopped_turn_caption(
+        &self,
+        item: &chat::Item,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        use chat::StopCause;
         let ItemContent::Delivery { summary, .. } = &item.content else {
             return None;
         };
@@ -1364,14 +1370,28 @@ impl Runtime {
         // Compaction can start a new turn before it has a transcript row.
         let earlier = self.selected_subagent.is_none() && self.provider_compacting();
         Some(match (summary.as_str(), earlier) {
-            (chat::STOPPED_BY_UPDATE_NOTICE, false) => chat::STOPPED_BY_UPDATE_NOTICE,
-            (chat::STOPPED_BY_UPDATE_NOTICE, true) => "cagents stopped an earlier turn to update",
-            (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE,
-            (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off",
+            (chat::STOPPED_BY_UPDATE_NOTICE, false) => chat::STOPPED_BY_UPDATE_NOTICE.into(),
+            (chat::STOPPED_BY_UPDATE_NOTICE, true) => {
+                "cagents stopped an earlier turn to update".into()
+            }
+            (chat::CUT_OFF_NOTICE, false) => chat::CUT_OFF_NOTICE.into(),
+            (chat::CUT_OFF_NOTICE, true) => "An earlier turn was cut off".into(),
             // The reply just above it, whatever has started since.
-            (chat::CUT_SHORT_NOTICE, _) => chat::CUT_SHORT_NOTICE,
-            (_, false) => chat::STOPPED_NOTICE,
-            (_, true) => "You stopped an earlier turn",
+            (chat::CUT_SHORT_NOTICE, _) => chat::CUT_SHORT_NOTICE.into(),
+            _ => match (chat::stop_cause(&item.content), earlier) {
+                (Some(StopCause::Person), false) => chat::STOPPED_NOTICE.into(),
+                (Some(StopCause::Person), true) => "You stopped an earlier turn".into(),
+                (Some(StopCause::Agent { name }), false) => {
+                    format!("{name} stopped this turn").into()
+                }
+                (Some(StopCause::Agent { name }), true) => {
+                    format!("{name} stopped an earlier turn").into()
+                }
+                (Some(StopCause::Cagents), false) => chat::STOPPED_BY_CAGENTS_NOTICE.into(),
+                (Some(StopCause::Cagents), true) => "cagents stopped an earlier turn".into(),
+                (None, false) => chat::STOPPED_UNATTRIBUTED_NOTICE.into(),
+                (None, true) => "An earlier turn was stopped".into(),
+            },
         })
     }
 
@@ -1607,8 +1627,8 @@ impl Runtime {
         // no time of its own.
         if let Some(label) = self.stopped_turn_caption(item) {
             return disclosure::row(
-                label.to_owned(),
-                label.to_owned(),
+                label.to_string(),
+                label.into_owned(),
                 Icon::Ended,
                 None,
                 None,
@@ -2132,10 +2152,7 @@ impl Runtime {
                     );
                 } else if path.starts_with("data:") {
                     rows.push(
-                        design::caption(
-                            "Image could not be decoded or exceeds the display size bound.",
-                        )
-                        .into(),
+                        design::caption("This image is damaged or too large to show.").into(),
                     );
                 }
                 if let Some(description) =

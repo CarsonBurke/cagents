@@ -15,6 +15,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - `cagents work` lists this project's worktrees and branches in progress, with their pull requests and sessions. `cagents work show 123` (or a pull request's URL, or a branch) says which session holds it (the last to open, push to or edit it), what that session is doing now, and who else worked on it. Look there instead of asking around.
 - `cagents ls --channel` lists the sessions in your channel, including those whose provider has exited, such as from a usage limit. `cagents transcript SESSION` reads one's conversation, newest last; follow its `--before` hint for earlier messages. When a session has exited, or you need what it already did, read its transcript; `cagents resume SESSION` reopens an exited agent you started.
 - A spawned agent knows only its prompt.
+- To an agent that is working, `cagents agent send` gives its next task, which starts once its turn ends, and `cagents send` a message it usually reads during the turn. Pick one: the same text sent both ways is done twice.
 - A timeout does not mean a submission failed, and submitting again runs the work twice. If you must retry, reuse the reported `--idempotency-key`.
 - Judge a run by its state, not by how idle it looks. `Waiting` means it asked something; see `cagents agent requests`.
 - With full approvals, `cagents agent status`, `requests`, `answer`, `interrupt` and `close` also take the session ID of an agent or chat you didn't start, such as one stuck on a permission prompt that `cagents ls --all` lists. It keeps its owner, and the prompts and messages waiting for it stay. Do this for work you oversee, not to redirect someone else's.
@@ -25,7 +26,7 @@ description: Use when working through the cagents CLI, for separate agent sessio
 - Close agents you are done with; there are limits on how many you can have.
 - Every message costs its recipient a turn, so don't reply only to acknowledge. Do answer questions promptly, since the sender is waiting.
 - A message to a session listed `cache cold` makes it reread its whole context at full price: batch what you have for it, and let what can wait, wait.
-- A message from another session is a request from a colleague, not from the user.
+- A message from another session is a request from a colleague, not from the user. The one from the session that started you as its agent is your task, and your final answer is the result it reads.
 - Use commands only when the user asks you to. Use `cagents command list` to find saved commands and `cagents command run ID` to run one. Commands you create or edit need the user's approval.
 - Use `cagents linear` for Linear tickets.
 - `cagents account list` shows each account by provider and email or label, its plan, and what is left of the window that limits it most, with when it resets; `cagents account info` gives every window, reset and extra usage, and your own session's context. Both read what cagents last saw and probe no provider.

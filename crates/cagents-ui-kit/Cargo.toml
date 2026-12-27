@@ -27,7 +27,7 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
-cagents-dictate = { path = "../cagents-dictate" }
+cagents-pull-request-signals = { path = "../cagents-pull-request-signals" }
 yaml-rust.workspace = true
 regex.workspace = true
 unicode-casefold.workspace = true
@@ -78,6 +78,7 @@ resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 # 0.21.2 stopped recursing into each element, which overflowed the stack.
 roxmltree = "0.21.3"
 jiff.workspace = true
+semver.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -108,7 +109,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [dev-dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
-cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

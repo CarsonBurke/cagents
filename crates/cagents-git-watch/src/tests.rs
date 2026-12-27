@@ -211,6 +211,159 @@ fn status_read_dates_the_result_and_rejects_an_index_modified_during_the_read() 
     assert!(read.metadata_changed(directory.path()));
 }
 
+/// A checkout of `main` whose configuration is replaced as Git does it, by
+/// renaming its lock into place.
+struct Configured {
+    root: tempfile::TempDir,
+}
+
+const CONFIGURED: &str = "[core]\n\tfileMode = true\n[branch \"main\"]\n\tremote = origin\n";
+
+impl Configured {
+    fn new(config: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let checkout = Self { root };
+        checkout.write("HEAD", "ref: refs/heads/main\n");
+        checkout.write("index", "index");
+        checkout.write("config", config);
+        checkout
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.root.path().join(".git").join(name);
+        let lock = path.with_extension("lock");
+        std::fs::write(&lock, text).unwrap();
+        std::fs::rename(&lock, &path).unwrap();
+    }
+
+    fn read(&self, during: impl FnOnce()) -> StatusRead {
+        let ((), read) = StatusRead::read(self.root.path(), || {
+            during();
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        read
+    }
+
+    fn needs_rescan(&self, read: &StatusRead) -> bool {
+        StatusRead::needs_rescan(Some(read), self.root.path())
+    }
+
+    /// Whether this filesystem can keep a status read at all.
+    fn keeps_reads(&self) -> bool {
+        Filesystem::of(self.root.path()).unwrap().reports_rewrites()
+    }
+}
+
+/// `CONFIGURED` once another branch has been given an upstream.
+fn with_another_branch(config: &str) -> String {
+    format!("{config}[branch \"other\"]\n\tremote = origin\n")
+}
+
+#[test]
+fn a_rescan_rereads_a_checkout_only_for_settings_that_bear_on_it() {
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| {});
+    let other = with_another_branch(CONFIGURED);
+    checkout.write("config", &other);
+    assert_eq!(checkout.needs_rescan(&read), !checkout.keeps_reads());
+    for (what, config) in [
+        ("own", other.replacen("origin", "fork", 1)),
+        (
+            "own removed",
+            with_another_branch("[core]\n\tfileMode = true\n"),
+        ),
+        ("shared", other.replace("true", "false")),
+    ] {
+        checkout.write("config", &config);
+        assert!(checkout.needs_rescan(&read), "{what}");
+    }
+    // Back to what the status was read under.
+    checkout.write("config", CONFIGURED);
+    assert_eq!(checkout.needs_rescan(&read), !checkout.keeps_reads());
+
+    // The settings do not excuse the index or the worktree's own file.
+    checkout.write("config", &other);
+    checkout.write("config.worktree", "[core]\n\tfileMode = false\n");
+    assert!(checkout.needs_rescan(&read));
+    let read = checkout.read(|| {});
+    checkout.write("config", CONFIGURED);
+    assert_eq!(checkout.needs_rescan(&read), !checkout.keeps_reads());
+    checkout.write("index", "staged");
+    assert!(checkout.needs_rescan(&read));
+}
+
+#[test]
+fn a_rescan_rereads_a_checkout_whose_settings_it_cannot_tell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Another file may hold settings that nothing here compares.
+    for include in [
+        "[include]\n\tpath = extra\n",
+        "[includeIf \"onbranch:main\"]\n\tpath = extra\n",
+    ] {
+        let config = format!("{include}{CONFIGURED}");
+        let checkout = Configured::new(&config);
+        let read = checkout.read(|| {});
+        checkout.write("config", &with_another_branch(&config));
+        assert!(checkout.needs_rescan(&read), "{include}");
+
+        let checkout = Configured::new(CONFIGURED);
+        checkout.write("config.worktree", include);
+        let read = checkout.read(|| {});
+        checkout.write("config", &with_another_branch(CONFIGURED));
+        assert!(checkout.needs_rescan(&read), "{include}");
+    }
+
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| {});
+    let other = with_another_branch(CONFIGURED);
+    // Only another branch's settings differ, but the file is not whole.
+    checkout.write("config", other.trim_end());
+    assert!(checkout.needs_rescan(&read), "half-written");
+
+    checkout.write("config", &other);
+    let config = checkout.root.path().join(".git/config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it all the same.
+    if std::fs::read(&config).is_err() {
+        assert!(checkout.needs_rescan(&read), "unreadable");
+    }
+    std::fs::remove_file(&config).unwrap();
+    assert!(checkout.needs_rescan(&read), "missing");
+
+    // The new branch has the same settings, none, as the old one had.
+    let checkout = Configured::new("[core]\n\tfileMode = true\n");
+    let read = checkout.read(|| {});
+    checkout.write("HEAD", "ref: refs/heads/topic\n");
+    checkout.write(
+        "config",
+        &with_another_branch("[core]\n\tfileMode = true\n"),
+    );
+    assert!(checkout.needs_rescan(&read), "another branch checked out");
+}
+
+#[test]
+fn a_rescan_rereads_a_checkout_whose_settings_changed_during_its_read() {
+    let shared = CONFIGURED.replace("true", "false");
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| checkout.write("config", &shared));
+    assert!(checkout.needs_rescan(&read));
+    // Git may have read the settings that have gone again. Another branch's
+    // tell the file from the first one, which may have had the same inode.
+    let restored = with_another_branch(CONFIGURED);
+    checkout.write("config", &restored);
+    assert!(checkout.needs_rescan(&read));
+
+    checkout.write("config", CONFIGURED);
+    let read = checkout.read(|| {
+        checkout.write("config", &shared);
+        checkout.write("config", &restored);
+    });
+    assert!(checkout.needs_rescan(&read));
+}
+
 #[test]
 fn path_sets_hold_sorted_unique_relative_paths() {
     let census = census(&["src/b.rs", "README.md", "src/a/mod.rs", "src/b.rs"]);
@@ -1485,6 +1638,70 @@ fn a_branchs_settings_invalidate_only_the_worktree_it_is_checked_out_in() {
 }
 
 #[test]
+fn the_first_write_after_registration_is_told_from_shared_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = project(directory.path());
+    let [first, linked] = [&project.worktrees[0], &project.worktrees[1]];
+    for (worktree, branch) in [(first, "main"), (linked, "topic")] {
+        std::fs::create_dir_all(&worktree.root).unwrap();
+        std::fs::create_dir_all(&worktree.git_dir).unwrap();
+        std::fs::write(
+            worktree.git_dir.join("HEAD"),
+            format!("ref: refs/heads/{branch}\n"),
+        )
+        .unwrap();
+    }
+    let config = project.common_dir.join("config");
+    let text = "[core]\n\tbare = false\n";
+    std::fs::write(&config, text).unwrap();
+    // Git replaces the file by renaming its lock into place.
+    let write = |text: &str| {
+        let lock = config.with_extension("lock");
+        std::fs::write(&lock, text).unwrap();
+        std::fs::rename(&lock, &config).unwrap();
+    };
+    let start = || {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let monitor = Monitor::start(move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        monitor.configure(vec![Arc::new(project.clone())]);
+        let monitor = (monitor, woken);
+        wait_for(&monitor, project.id, "initial configuration", |change| {
+            change.coverage == Some(true) && change.rescan && change.configuration
+        });
+        // macOS can report the checkouts' creation only now.
+        while monitor.1.recv_timeout(Duration::from_millis(200)).is_ok() {
+            monitor.0.drain();
+        }
+        monitor
+    };
+
+    let monitor = start();
+    write(&format!(
+        "{text}[branch \"topic\"]\n\tcagents-base = main\n"
+    ));
+    wait_for(&monitor, project.id, "a branch's own setting", |change| {
+        assert!(!change.configuration, "{change:?}");
+        // Reported later still, their creation comes with the write and names
+        // both. The write alone is no change of topology.
+        assert!(
+            change.topology || !change.worktrees.contains(&first.id),
+            "{change:?}"
+        );
+        change.references && change.worktrees.contains(&linked.id)
+    });
+    drop(monitor);
+
+    let monitor = start();
+    write("[core]\n\tbare = false\n\tfileMode = false\n");
+    wait_for(&monitor, project.id, "a shared setting", |change| {
+        change.configuration && change.worktrees == BTreeSet::from([first.id, linked.id])
+    });
+}
+
+#[test]
 fn events_from_external_linked_administration_reach_its_worktree() {
     let mut project = project(Path::new("/repo"));
     let linked = &mut project.worktrees[1];
@@ -2132,12 +2349,34 @@ fn native_watcher_observes_atomic_replacement_and_recreated_directory() {
     });
     // The path set is unchanged, but the directory inode changed. Rearm
     // it instead of trusting a stale native registration for that path.
+    // On macOS FSEvents, a coalesced Remove event for the replaced directory
+    // can arrive right after the first configure and retire the watch again;
+    // re-configure once more as the host does whenever coverage drops to false.
     monitor.0.configure(vec![Arc::new(project.clone())]);
     // Configure completion must be acknowledged even when paths compare
     // equal, so edits cannot race the re-registration barrier.
-    wait_for(&monitor, project.id, "rearm acknowledgement", |change| {
-        change.coverage == Some(true) && change.error.is_none()
-    });
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut last_change = None;
+        loop {
+            if monitor.1.try_recv().is_ok()
+                && let Some(change) = monitor.0.drain().remove(&project.id)
+            {
+                if change.coverage == Some(true) && change.error.is_none() {
+                    break;
+                }
+                if change.coverage == Some(false) && change.recoverable {
+                    monitor.0.configure(vec![Arc::new(project.clone())]);
+                }
+                last_change = Some(change);
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watch event did not arrive during rearm acknowledgement; last change: {last_change:?}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
     std::fs::write(&file, "fourth").unwrap();
     wait_for(&monitor, project.id, "post-rearm tracked edit", |change| {
         change.worktrees.contains(&worktree.id)

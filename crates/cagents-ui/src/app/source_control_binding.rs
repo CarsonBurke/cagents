@@ -33,6 +33,8 @@ impl Cagents {
         // Rows offer opening in a new slot while the workspace shows.
         self.sidebar_state
             .show_workspace_slots(self.slots_ui.installed);
+        let closed_tabs = self.channels_with_closed_tabs();
+        self.sidebar_state.show_closed_tabs(closed_tabs);
         // Work that started under a resting pointer keeps the slot it
         // joined Working at.
         let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
@@ -1386,6 +1388,24 @@ impl Cagents {
         })
     }
 
+    /// Looks once for what discards from before this window kept in `key`,
+    /// so that they can still be undone.
+    pub(super) fn find_kept_discards(&mut self, key: &ActiveWorktreeKey) -> Task<Message> {
+        if self.folder_scope(key) || !self.kept_discards_asked.insert(key.clone()) {
+            return Task::none();
+        }
+        let key = key.clone();
+        cosmic::task::future(async move {
+            let request = RepositoryRequest::KeptDiscards {
+                worktree: key.canonical_path.clone(),
+            };
+            let result = ask_repository(request, CancellationToken::default())
+                .await
+                .and_then(RepositoryReply::into_kept_discards);
+            Message::KeptDiscardsRead { key, result }
+        })
+    }
+
     pub(super) fn undo_discard_task(
         &self,
         key: ActiveWorktreeKey,
@@ -1505,6 +1525,18 @@ async fn ask_repository(
     })
     .await
     .unwrap_or_else(|error| Err(format!("Git worker failed: {error}")))
+}
+
+/// Keeps the next window from offering a dismissed discard again. This one
+/// has already stopped, so a failure is nothing to interrupt anyone with.
+pub(super) fn dismiss_kept_discard(worktree: PathBuf, recovery: String) -> Task<Message> {
+    iced::Task::future(async move {
+        let request = RepositoryRequest::DismissDiscard { worktree, recovery };
+        if let Err(error) = ask_repository(request, CancellationToken::default()).await {
+            tracing::debug!(%error, "could not record that a discard was dismissed");
+        }
+    })
+    .discard()
 }
 
 fn read_stashes(key: ActiveWorktreeKey) -> Task<Message> {

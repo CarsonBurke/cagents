@@ -141,8 +141,8 @@ fn mounted_header(
 }
 
 #[test]
-fn narrow_header_mounts_four_complete_tabs() {
-    for width in [640.0, 900.0] {
+fn narrow_header_mounts_readable_complete_tabs() {
+    for (width, expected) in [(640.0, 3), (900.0, 4)] {
         let app = tab_fixture(30, width);
         let (bounds, viewport) = mounted_header(&app, width);
         let visible = app
@@ -150,12 +150,14 @@ fn narrow_header_mounts_four_complete_tabs() {
             .order()
             .filter(|id| {
                 let tab = bounds[&card_control_id(*id, "tab").to_string()];
-                tab.x >= viewport.x && tab.x + tab.width <= viewport.x + viewport.width + 0.1
+                tab.width >= crate::tab_strip::SHRUNK_TAB_WIDTH - 0.1
+                    && tab.x >= viewport.x
+                    && tab.x + tab.width <= viewport.x + viewport.width + 0.1
             })
             .count();
         assert!(
-            visible >= 4,
-            "only {visible} complete tabs fit in {viewport:?}"
+            visible >= expected,
+            "only {visible} readable tabs fit at {width}px in {viewport:?}"
         );
     }
 }
@@ -250,7 +252,7 @@ fn the_new_tab_control_stays_in_view_past_any_number_of_tabs() {
 }
 
 #[test]
-fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
+fn a_tab_keeps_its_provider_icon_and_shows_agent_state_at_its_end() {
     fn spinners(tree: &iced::advanced::widget::Tree) -> usize {
         let spinner = crate::ui_controls::activity_spinner::<Message>(16.0, design::activity_color);
         usize::from(tree.tag == spinner.as_widget().tag())
@@ -258,7 +260,6 @@ fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
     }
     for (count, compact) in [(30, true), (2, false)] {
         let mut app = tab_fixture(count, 1_200.0);
-        // Not the focused one, whose close control shares its room.
         let card = app.workspace.order().nth(1).unwrap();
         // One still starting shows that instead.
         app.cards.insert(card, CardRuntime::Completed);
@@ -283,11 +284,10 @@ fn a_compact_tab_shows_what_its_agent_is_up_to_in_place_of_its_mark() {
             ),
         );
         assert_eq!(drawn(&app), 1, "one mark, at {width} px");
-        if compact {
-            assert_eq!(title(&app), idle, "the title keeps its room");
-        } else {
-            assert!(title(&app) < idle, "a wide tab shows it after its title");
-        }
+        assert!(
+            title(&app) < idle,
+            "state appears at the trailing end while keeping the leading provider icon at {width} px"
+        );
     }
 }
 
@@ -556,92 +556,69 @@ fn measure_column_header_bounds(
 fn focused_narrow_tab_keeps_compact_close_control_and_readable_title() {
     let mut app = tab_fixture(2, 1_000.0);
     let id = app.durable.cards[0].id;
+    let unfocused = app.durable.cards[1].id;
     let title = "Automations";
     app.chrome_ui.user_titles.insert(id, title.into());
+    app.chrome_ui.user_titles.insert(unfocused, title.into());
     drop(app.sync_chrome());
 
     let tab_id = card_control_id(id, "tab").to_string();
     let title_id = app.card_header_widget_id(id).to_string();
     let close_id = card_control_id(id, "close").to_string();
-
-    // Below SHRUNK_TAB_WIDTH (e.g. 96px at 150% UI scale), the focused tab
-    // keeps a centered compact close button with readable title room.
-    let width = 96.0;
-    assert!(width < crate::tab_strip::SHRUNK_TAB_WIDTH);
-    let (widgets, text) = measure_column_header_bounds(&app, id, true, width, title);
-    let tab = widgets[&tab_id];
-    let title_control = widgets[&title_id];
-    let close = widgets
-        .get(&close_id)
-        .copied()
-        .expect("focused narrow tab keeps its close control");
-    let text = text.expect("mounted tab title");
-
-    assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
-    assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
-    assert!(
-        (close.y - (design::PRIMARY_CONTROL_SIZE - design::COMPACT_CONTROL_SIZE) / 2.0).abs() < 0.1,
-        "compact close control centers vertically in the tab: {close:?}"
-    );
-    assert!(title_control.x + title_control.width <= close.x + 0.1);
-    assert!(close.x + close.width <= tab.x + tab.width + 0.1);
-    assert!(
-        (text.width - 46.0).abs() < 0.5,
-        "expected ~46px title room at 96px, got {}",
-        text.width
-    );
-
-    // Even at the narrowest width (56px), a focused tab keeps its close control
-    // cleanly inside the tab bounds without overlapping the title target.
-    let (narrow_widgets, _) = measure_column_header_bounds(&app, id, true, 56.0, title);
-    let narrow_tab = narrow_widgets[&tab_id];
-    let narrow_title = narrow_widgets[&title_id];
-    let narrow_close = narrow_widgets
-        .get(&close_id)
-        .copied()
-        .expect("focused tab keeps close control at 56px");
-    assert!(narrow_title.x + narrow_title.width <= narrow_close.x + 0.1);
-    assert!(narrow_close.x + narrow_close.width <= narrow_tab.x + narrow_tab.width + 0.1);
-
-    // Unfocused hovered tabs show the compact close control down to
-    // COMPACT_HOVER_CLOSE_MIN_WIDTH (84px), and omit it below that floor so
-    // narrow hover clicks select the tab instead of crowding it.
-    let unfocused = app.durable.cards[1].id;
-    let unfocused_title = "Workspace";
     let unfocused_close_id = card_control_id(unfocused, "close").to_string();
-    app.chrome_ui
-        .user_titles
-        .insert(unfocused, unfocused_title.into());
-    drop(app.sync_chrome());
-    drop(app.update_chrome(Action::HoverTab(Some(unfocused))));
 
-    let (hover_at_floor, hover_text) = measure_column_header_bounds(
-        &app,
-        unfocused,
-        false,
-        COMPACT_HOVER_CLOSE_MIN_WIDTH,
-        unfocused_title,
-    );
+    // At rest the close control overlays on hover/focus via `row_end` and takes
+    // zero resting width, so the focused tab keeps the exact same title width
+    // as its unfocused neighbor while still exposing its compact close control
+    // inside the tab bounds.
+    for width in [96.0, 56.0] {
+        let (widgets, text) = measure_column_header_bounds(&app, id, true, width, title);
+        let (_, neighbor_text) = measure_column_header_bounds(&app, unfocused, false, width, title);
+        let tab = widgets[&tab_id];
+        let title_control = widgets[&title_id];
+        let close = widgets
+            .get(&close_id)
+            .copied()
+            .expect("focused narrow tab keeps its close control");
+        assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
+        assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
+        assert!(
+            (close.y - (design::PRIMARY_CONTROL_SIZE - design::COMPACT_CONTROL_SIZE) / 2.0).abs()
+                < 0.1,
+            "compact close control centers vertically in the tab: {close:?}"
+        );
+        assert!(close.x + close.width <= tab.x + tab.width + 0.1);
+        assert!(
+            (title_control.width - (tab.width - 2.0 * space::XS)).abs() < 0.5,
+            "focused tab title spans the resting tab width without reserving close room at {width}"
+        );
+        assert_eq!(
+            text.expect("focused title").width,
+            neighbor_text.expect("neighbor title").width,
+            "open tab's name is never truncated more than its neighbor at {width}"
+        );
+    }
+
+    // Unfocused tabs mount hover actions down to COMPACT_HOVER_CLOSE_MIN_WIDTH
+    // (84px) and omit them below that floor so narrow clicks select the tab.
+    let (hover_at_floor, _) =
+        measure_column_header_bounds(&app, unfocused, false, COMPACT_HOVER_CLOSE_MIN_WIDTH, title);
     let hover_close = hover_at_floor
         .get(&unfocused_close_id)
         .copied()
-        .expect("hovered unfocused tab shows close control at 84px");
+        .expect("unfocused tab mounts hover close control at 84px");
     assert_eq!(hover_close.width, design::COMPACT_CONTROL_SIZE);
-    assert!(
-        (hover_text.expect("mounted hovered title").width - 34.0).abs() < 0.5,
-        "expected ~34px title room at 84px"
-    );
 
     let (hover_below_floor, _) = measure_column_header_bounds(
         &app,
         unfocused,
         false,
         COMPACT_HOVER_CLOSE_MIN_WIDTH - 1.0,
-        unfocused_title,
+        title,
     );
     assert!(
         !hover_below_floor.contains_key(&unfocused_close_id),
-        "hovered unfocused tab hides close control below 84px"
+        "unfocused tab omits hover close control below 84px"
     );
 }
 
@@ -649,43 +626,52 @@ fn focused_narrow_tab_keeps_compact_close_control_and_readable_title() {
 fn compact_focused_tab_reclaims_title_room_without_overlapping_close() {
     let mut app = tab_fixture(2, 1_200.0);
     let id = app.durable.cards[0].id;
+    let unfocused = app.durable.cards[1].id;
     let title = "Automations";
     app.chrome_ui.user_titles.insert(id, title.into());
+    app.chrome_ui.user_titles.insert(unfocused, title.into());
     drop(app.sync_chrome());
 
     let tab_id = card_control_id(id, "tab").to_string();
-    let title_id = app.card_header_widget_id(id).to_string();
     let close_id = card_control_id(id, "close").to_string();
 
     let (widgets, text) =
         measure_column_header_bounds(&app, id, true, crate::tab_strip::SHRUNK_TAB_WIDTH, title);
+    let (_, neighbor_text) = measure_column_header_bounds(
+        &app,
+        unfocused,
+        false,
+        crate::tab_strip::SHRUNK_TAB_WIDTH,
+        title,
+    );
     let tab = widgets[&tab_id];
-    let title_control = widgets[&title_id];
     let close = widgets[&close_id];
     let text = text.expect("mounted compact title");
 
-    // Previously 112px spent 68px on chrome (leaving 44px for the title).
-    // Trimming duplicate horizontal padding and using the compact close target
-    // cuts chrome to 50px, leaving 62px for the title.
+    // Hover/focus actions overlay via `row_end` instead of reserving resting
+    // space, so both focused and unfocused 136px tabs give the title full room.
     assert_eq!(close.width, design::COMPACT_CONTROL_SIZE);
     assert_eq!(close.height, design::COMPACT_CONTROL_SIZE);
-    assert!(title_control.x + title_control.width <= close.x + 0.1);
     assert!(close.x + close.width <= tab.x + tab.width + 0.1);
+    assert_eq!(text.width, neighbor_text.expect("neighbor title").width);
     assert!(
-        (text.width - 62.0).abs() < 0.5,
-        "compact 112px tab should leave ~62px for title, got {}",
+        text.width >= 100.0,
+        "compact 136px tab should leave full resting room for title, got {}",
         text.width
     );
 
-    // Wide tabs (>= TAB_MIN_WIDTH) retain the regular primary close target.
+    // Wide tabs (>= TAB_MIN_WIDTH) use dense hover actions and still keep the
+    // exact same resting title width as unfocused tabs.
     let (wide_widgets, wide_text) =
         measure_column_header_bounds(&app, id, true, design::TAB_MIN_WIDTH, title);
+    let (_, wide_neighbor) =
+        measure_column_header_bounds(&app, unfocused, false, design::TAB_MIN_WIDTH, title);
     let wide_close = wide_widgets[&close_id];
-    assert_eq!(wide_close.width, design::PRIMARY_CONTROL_SIZE);
-    assert_eq!(wide_close.height, design::PRIMARY_CONTROL_SIZE);
-    assert!(
-        (wide_text.expect("mounted wide title").width - 88.0).abs() < 0.5,
-        "wide 160px tab should keep ~88px for title"
+    assert_eq!(wide_close.width, design::DENSE_ROW_HEIGHT);
+    assert_eq!(wide_close.height, design::DENSE_ROW_HEIGHT);
+    assert_eq!(
+        wide_text.expect("mounted wide title").width,
+        wide_neighbor.expect("wide neighbor title").width
     );
 }
 
@@ -701,10 +687,14 @@ fn tab_density_compacts_overflowing_rows_even_in_wide_workspaces() {
         drop(app.sync_chrome());
         let (available, width) = app.tab_strip_geometry();
         assert!(width < design::TAB_MIN_WIDTH, "{viewport}: compact tabs");
+        assert!(
+            width >= crate::tab_strip::SHRUNK_TAB_WIDTH,
+            "{viewport}: tabs stay wide enough for ~12 letters ({width})"
+        );
         let visible = ((available - 2.0 * crate::tab_strip::EDGE_INSET)
             / (width + crate::tab_strip::SPACING))
             .floor();
-        assert!(visible >= if viewport >= 1500.0 { 9.0 } else { 4.0 });
+        assert!(visible >= if viewport >= 1500.0 { 8.0 } else { 4.0 });
         app.open_pane_inspector_now(app.workspace.focused().unwrap());
         assert_eq!(app.tab_strip_geometry(), (available, width));
     }
@@ -3119,188 +3109,6 @@ fn dismissing_a_header_popup_returns_to_its_control() {
     }
 }
 
-/// #8079: A main-checkout Git channel whose title differs from its branch shows
-/// its checkout branch once in the workspace header when no on-screen pane
-/// inspector is showing its Workspace section, hides it while one is visible,
-/// clips long branch names cleanly within its width budget, and yields to four
-/// complete tabs at narrow widths.
-#[test]
-fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narrow_width() {
-    use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, WorktreeId};
-
-    let mut app = tab_fixture(2, 1_200.0);
-    let project_id = ProjectId::new();
-    let repo = PathBuf::from("/tmp/project");
-    let primary = SidebarWorktree::new(
-        WorktreeId::new(),
-        repo.clone(),
-        Some("feat/webhook-retries".into()),
-        false,
-        false,
-        None,
-        None,
-        None,
-    );
-    app.sidebar_model.projects.push(SidebarProject::new(
-        project_id,
-        RepositoryId::new(),
-        "project".into(),
-        repo.join(".git"),
-        vec![primary],
-        Vec::new(),
-    ));
-    let channel_id = ChannelId::new();
-    let cards: Vec<_> = app.workspace.order().collect();
-    {
-        let durable = Arc::make_mut(&mut app.durable);
-        durable.channels.push(ProjectChannel {
-            id: channel_id,
-            project_id,
-            title: "Webhook retries".into(),
-            title_source: ChannelTitleSource::Manual,
-            ordinal: 0,
-            shared: false,
-            focused: cards.first().copied(),
-            cards: cards.clone(),
-            checkout: None,
-        });
-        durable.active_channel = Some(channel_id);
-    }
-    app.refresh_sidebar_channels();
-
-    // 1. Inspector closed: branch caption appears once in the header beside controls.
-    let (bounds, _) = mounted_header(&app, 1_200.0);
-    let caption = bounds
-        .get("chrome.channel-branch")
-        .expect("channel branch caption should mount when inspector is closed");
-    assert!(caption.width > 0.0 && caption.width <= 160.1, "{caption:?}");
-    assert_eq!(
-        app.active_channel_branch().map(|(branch, _, _)| branch),
-        Some("feat/webhook-retries")
-    );
-
-    // Sidebar channel tooltip & accessible name include the branch because title differs.
-    let row = &app.sidebar_model.projects[0].channels[0];
-    assert!(
-        row.tooltip_for_test()
-            .contains("Branch: feat/webhook-retries"),
-        "{}",
-        row.tooltip_for_test()
-    );
-    assert!(
-        row.accessible_name_for_test()
-            .contains("Branch: feat/webhook-retries"),
-        "{}",
-        row.accessible_name_for_test()
-    );
-
-    // 2. Inspector open on a visible pane: caption hides so branch is not duplicated.
-    let first_card = cards[0];
-    app.open_pane_inspector_now(first_card);
-    let (bounds, _) = mounted_header(&app, 1_200.0);
-    assert!(
-        !bounds.contains_key("chrome.channel-branch"),
-        "caption hides while a pane inspector is visible"
-    );
-
-    // Closing the inspector restores the header caption.
-    drop(app.set_pane_inspector_open(first_card, false));
-    app.settle_pane_inspectors();
-    let (bounds, _) = mounted_header(&app, 1_200.0);
-    assert!(bounds.contains_key("chrome.channel-branch"));
-
-    // 3. Long branch name stays capped within 160px.
-    app.sidebar_model.projects[0].worktrees[0].branch =
-        Some("feat/webhook-retries-with-exponential-backoff-and-jitter".into());
-    let (bounds, _) = mounted_header(&app, 1_200.0);
-    let long = bounds["chrome.channel-branch"];
-    assert!(long.width <= 160.1, "long branch should clip: {long:?}");
-
-    // 4. Missing primary checkout never misattributes a linked worktree's branch.
-    app.sidebar_model.projects[0].worktrees[0].path = PathBuf::from("/tmp/project-linked");
-    assert!(
-        app.active_channel_branch().is_none(),
-        "main-checkout channel must not borrow a linked worktree's branch"
-    );
-    app.sidebar_model.projects[0].worktrees[0].path = repo.clone();
-
-    // 5. Detached HEAD and Folder projects show no branch caption.
-    app.sidebar_model.projects[0].worktrees[0].detached = true;
-    assert!(app.active_channel_branch().is_none());
-    app.sidebar_model.projects[0].worktrees[0].detached = false;
-    app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Folder;
-    assert!(app.active_channel_branch().is_none());
-    app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Git;
-
-    // 6. Narrow widths: extreme narrow (560px) omits the caption so tabs keep
-    //    their floor, 640px always fits >= 4 complete tabs, and 900px window
-    //    (848px workspace) keeps the branch caption visible alongside >= 4 tabs.
-    let mut narrow = tab_fixture(10, 560.0);
-    narrow.core.window.show_close = true;
-    narrow.sidebar_model.projects = app.sidebar_model.projects.clone();
-    {
-        let durable = Arc::make_mut(&mut narrow.durable);
-        let cards: Vec<_> = narrow.workspace.order().collect();
-        durable.channels.push(ProjectChannel {
-            id: channel_id,
-            project_id,
-            title: "Webhook retries".into(),
-            title_source: ChannelTitleSource::Manual,
-            ordinal: 0,
-            shared: false,
-            focused: cards.first().copied(),
-            cards,
-            checkout: None,
-        });
-        durable.active_channel = Some(channel_id);
-    }
-    let (bounds_560, viewport_560) = mounted_header(&narrow, 560.0);
-    assert!(
-        !bounds_560.contains_key("chrome.channel-branch"),
-        "560px header omits caption to keep room for complete tabs"
-    );
-    let visible_560 = narrow
-        .workspace
-        .order()
-        .filter(|id| {
-            let tab = bounds_560[&card_control_id(*id, "tab").to_string()];
-            tab.x >= viewport_560.x
-                && tab.x + tab.width <= viewport_560.x + viewport_560.width + 0.1
-        })
-        .count();
-    assert!(visible_560 >= 4, "only {visible_560} tabs fit at 560px");
-
-    narrow.workspace.resize_viewport(640.0);
-    let (bounds_640, viewport_640) = mounted_header(&narrow, 640.0);
-    let visible_640 = narrow
-        .workspace
-        .order()
-        .filter(|id| {
-            let tab = bounds_640[&card_control_id(*id, "tab").to_string()];
-            tab.x >= viewport_640.x
-                && tab.x + tab.width <= viewport_640.x + viewport_640.width + 0.1
-        })
-        .count();
-    assert!(visible_640 >= 4, "only {visible_640} tabs fit at 640px");
-
-    narrow.workspace.resize_viewport(848.0);
-    let (bounds_848, viewport_848) = mounted_header(&narrow, 848.0);
-    assert!(
-        bounds_848.contains_key("chrome.channel-branch"),
-        "900px window (848px workspace) keeps the channel branch caption visible"
-    );
-    let visible_848 = narrow
-        .workspace
-        .order()
-        .filter(|id| {
-            let tab = bounds_848[&card_control_id(*id, "tab").to_string()];
-            tab.x >= viewport_848.x
-                && tab.x + tab.width <= viewport_848.x + viewport_848.width + 0.1
-        })
-        .count();
-    assert!(visible_848 >= 4, "only {visible_848} tabs fit at 848px");
-}
-
 /// The tab's chat switch keeps its name when it can't be used and gives
 /// the reason as its description, which is what its tooltip shows: a
 /// disabled control's plain tooltip never opens.
@@ -4329,7 +4137,7 @@ fn arrow_keys_step_focus_in_list_popups() {
     );
     assert_scope_popup(
         &mut app,
-        Popup::Accounts,
+        Popup::Accounts(crate::app::account_ui::PopupScope::All),
         Cagents::chrome_popup_content,
         &down,
         &up,
@@ -4385,4 +4193,37 @@ fn arrow_keys_step_focus_in_list_popups() {
         .expect("notices owns keys");
     assert_eq!(shifted_task.units(), 0);
     assert_eq!(app.chrome_ui.focus_index, index);
+}
+
+#[test]
+fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
+    let mut app = tab_fixture(4, 900.0);
+    assert!(app.titlebar_overflow_folded());
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
+
+    // Widening past NARROW_TITLEBAR_WIDTH closes the overflow popover so focus
+    // is never stranded in an unanchored menu.
+    let generation = app.workspace_view_generation;
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Resized(1_100.0),
+    }));
+    assert!(!app.titlebar_overflow_folded());
+    assert_eq!(app.chrome_ui.popup, None);
+
+    // Toggling overflow when the header is wide is a no-op.
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, None);
+
+    // Narrowing again allows opening the overflow menu and running an action.
+    drop(app.update(Message::Viewport {
+        generation,
+        event: WorkspaceViewportEvent::Resized(900.0),
+    }));
+    assert!(app.titlebar_overflow_folded());
+    let _ = app.update_chrome(Action::ToggleOverflow);
+    assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
+    let _ = app.update_chrome(Action::RunOverflow(OverflowCommand::ToggleInspectors));
+    assert_eq!(app.chrome_ui.popup, None);
 }

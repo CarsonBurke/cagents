@@ -487,8 +487,9 @@ class ReleaseMetadata(unittest.TestCase):
         for subject in ("chore: bump", "fix(chat): keep drafts across a restart (#2)",
                         "feat(update)!: update from the app (#1)", "perf: draw less (#3)", "docs: explain"):
             git("commit", "-q", "--allow-empty", "-m", subject)
-        for tag in ("v1.2.9", "v1.2.11", "v1.2.12", "v1.2.11-rc1", "update-status"):
+        for tag in ("v1.2.9", "v1.2.12", "v1.2.11-rc1", "update-status"):
             git("tag", tag)
+        git("tag", "-a", "v1.2.11", "-m", "v1.2.11", "-m", "Notes-since: v1.2.10")
         expected = ("### New\n- Update from the app (#1)\n\n### Fixed\n"
                     "- Keep drafts across a restart (#2)\n\n### Faster\n- Draw less (#3)\n")
         for options in (("--from", "v1.2.10"), ("--version", "1.2.11")):
@@ -540,7 +541,7 @@ class ReleaseMetadata(unittest.TestCase):
         git("add", "website/releases.json")
         git("commit", "-q", "-m", "Summarize the release for the website (#2)")
         self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
-        git("tag", "v1.0.1")
+        git("tag", "-a", "v1.0.1", "-m", "v1.0.1", "-m", "Notes-since: v1.0.0")
         # Main may have moved on, or lost the entry: the tagged source decides.
         (repository / "website/releases.json").write_text("[]")
         git("commit", "-q", "-am", "Drop the summary")
@@ -610,6 +611,111 @@ class ReleaseMetadata(unittest.TestCase):
         head = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
         self.assertIn(f"(https://github.com/CarsonBurke/cagents/compare/{head}...{head}).\n", combined)
+
+    def nightlies(self):
+        """A repository where v1.0.1 and v1.0.2 came after v1.0.0, and v1.0.3 is
+        released next, with its curated summaries; and what runs Git in it."""
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        for patch_number, headline in ((1, "Attach files."), (2, "Search chats."), (3, "Share chats.")):
+            entries = json.loads(self.curated(repository).read_text()) if patch_number > 1 else []
+            self.curated(repository).write_text(json.dumps([
+                {"tag": f"v1.0.{patch_number}", "date": f"2026-01-0{patch_number}", "headline": headline,
+                 "new": [f"New in {patch_number}."]}, *entries]))
+            git("add", "website/releases.json")
+            self.commit(git, repository, f"Change {patch_number} (#{patch_number})", f"src/{patch_number}.rs")
+            if patch_number < 3:
+                git("tag", "-a", f"v1.0.{patch_number}", "-m", "a nightly", "-m", "Notes-since: v1.0.0")
+        return repository, git
+
+    @staticmethod
+    def curated(repository) -> Path:
+        (repository / "website").mkdir(exist_ok=True)
+        return repository / "website/releases.json"
+
+    def notes_of(self, repository, *options, version="1.0.3", check=True):
+        return run("notes", "--repository", str(repository), "--to", "HEAD", "--version", version, *options, check=check)
+
+    def test_notes_start_at_the_release_that_the_tag_names(self):
+        repository, git = self.nightlies()
+        every = "### Changed\n- Change 3 (#3)\n- Change 2 (#2)\n- Change 1 (#1)\n"
+        summaries = ("Share chats\\.\n\n### New\n- New in 3\\.\n\n"
+                     f"[Release notes for v1.0.3 on the website]({metadata.SITE_RELEASES}#v1.0.3)\n"
+                     "\n## From v1.0.2\n\nSearch chats\\.\n\n### New\n- New in 2\\.\n"
+                     "\n## From v1.0.1\n\nAttach files\\.\n\n### New\n- New in 1\\.\n")
+        # The preview before the tag is made, and everything after it, agree.
+        preview = self.notes_of(repository, "--since", "v1.0.0").stdout
+        self.assertEqual(preview, f"{summaries}\n## Every change\n\n{every}")
+        git("tag", "-a", "v1.0.3", "-m", "v1.0.3", "-m", "Notes-since: v1.0.0")
+        self.assertEqual(self.notes_of(repository).stdout, preview)
+        # The release body leads with the same summaries, from main's list.
+        self.assertEqual(run("summary", "--releases", str(self.curated(repository)), "--version", "1.0.3",
+                             "--repository", str(repository)).stdout, summaries)
+        self.assertEqual(metadata.commit_notes(preview, "1.0.3"), every)
+        # Without a summary of its own, or a change, they still come apart.
+        self.assertEqual(metadata.commit_notes(preview[preview.index("## From v1.0.2"):], "1.0.3"), every)
+        self.assertEqual(metadata.commit_notes(summaries[summaries.index("## From v1.0.2"):], "1.0.3"), "")
+        # What somebody wrote themselves is kept, though it has the same heading.
+        for opening in ("Read this first.\n", "## From us\n\nThanks.\n"):
+            self.assertEqual(metadata.commit_notes(f"{opening}\n## Every change\n\n{every}", "1.0.3"),
+                             f"{opening}\n## Every change\n\n{every}")
+        # A nightly offered to everybody before the tag is made is the start.
+        newer = self.notes_of(repository, "--since", "v1.0.2").stdout
+        self.assertNotIn("Search chats", newer)
+        self.assertTrue(newer.endswith("## Every change\n\n### Changed\n- Change 3 (#3)\n"), newer)
+
+    def test_notes_of_the_first_release_start_at_the_beginning(self):
+        repository, git = self.nightlies()
+        git("tag", "-a", "v1.0.3", "-m", "v1.0.3", "-m", "Notes-since: none")
+        printed = self.notes_of(repository).stdout
+        self.assertTrue(printed.startswith("Share chats"), printed)
+        self.assertNotIn("## From", printed)
+        self.assertIn("- Change 1 (#1)\n- Start\n", printed)
+
+    def test_notes_refuse_a_tag_that_does_not_say_where_they_start(self):
+        repository, git = self.nightlies()
+        for message, reason in (
+            (None, "doesn't say which release its notes start after"),
+            ("v1.0.3", "doesn't say which release its notes start after"),
+            ("Notes-since: v1.0.1\nNotes-since: v1.0.0", "names more than one release"),
+            ("Notes-since: v1.0.3", "cannot start after 'v1.0.3'"),
+            ("Notes-since: main", "cannot start after 'main'"),
+            ("Notes-since: v0.9.0", "start after v0.9.0, which is not among the tags here"),
+        ):
+            with self.subTest(message):
+                git("tag", "-f", *(("-a", "-m", message) if message else ()), "v1.0.3")
+                refused = self.notes_of(repository, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn(reason, refused.stderr)
+        # What is told where they start doesn't need the tag.
+        git("tag", "-f", "v1.0.3")
+        self.assertIn("## From v1.0.2", self.notes_of(repository, "--since", "v1.0.0").stdout)
+
+    def test_a_tag_from_before_0_2_22_has_notes_since_the_tag_before_it(self):
+        repository, git = self.repository()
+        for version in ("0.2.2", "0.2.3", "0.2.21", "0.2.22"):
+            git("commit", "-q", "--allow-empty", "-m", f"feat: what {version} brings")
+            git("tag", "-a", f"v{version}", "-m", f"v{version}")
+        for version, before in (("0.2.3", "0.2.2"), ("0.2.21", "0.2.3")):
+            with self.subTest(version):
+                options = ("--repository", str(repository), "--to", f"v{version}", "--version", version)
+                self.assertEqual(run("notes", *options).stdout, f"### New\n- What {version} brings\n")
+                self.assertEqual(run("notes-since", *options).stdout, f"v{before}\n")
+        refused = self.notes_of(repository, version="0.2.22", check=False)
+        self.assertIn("the tag v0.2.22 doesn't say which release its notes start after", refused.stderr)
+
+    def test_the_summaries_of_many_nightlies_leave_room_for_the_changes(self):
+        entries = [{"tag": f"v1.0.{number}", "date": "2026-01-02", "headline": f"Headline {number}.",
+                    "new": ["A long item " + "x" * 250 + "."] * 5} for number in range(60, 0, -1)]
+        text = metadata.render_summary(metadata.checked_summaries(json.dumps(entries), "here"), "1.0.60", "v1.0.0")
+        self.assertLess(len(text.encode()), metadata.SUMMARIES_LIMIT + 200)
+        self.assertGreater(len(text.encode()), metadata.SUMMARIES_LIMIT - 2000)
+        headings = [line for line in text.splitlines() if line.startswith("## ")]
+        self.assertEqual(headings[0], "## From v1.0.59")
+        self.assertRegex(headings[-1], r"^## From v1\.0\.\d+ and before$")
+        self.assertTrue(text.endswith(f"\n\n[Release notes on the website]({metadata.SITE_RELEASES})\n"), text[-200:])
 
     def test_notes_skip_a_tag_that_was_never_published(self):
         repository, git = self.repository()
@@ -875,6 +981,130 @@ class ReleaseMetadata(unittest.TestCase):
         run("feed", "--dir", str(self.release), "--feed", str(feed))
         self.assertEqual((latest / "download" / metadata.METADATA).read_bytes(),
                          (self.release / metadata.METADATA).read_bytes())
+
+    def test_check_with_digests_verifies_stated_assets_and_local_small_files(self):
+        expected = self.write().stdout.strip()
+        document = json.loads((self.release / metadata.METADATA).read_text())
+        digests_file = self.root / "digests.json"
+        digests_file.write_text(json.dumps(document["assets"]))
+
+        # Remove the large archive locally and verify via --digests.
+        (self.release / ARCHIVE).unlink()
+        checked = run("check", "--dir", str(self.release), "--digests", str(digests_file),
+                      "--version", VERSION, "--source-commit", COMMIT)
+        self.assertEqual(checked.stdout.strip(), expected)
+
+        # A local small file disagreeing with --digests is refused.
+        original_installer = (self.release / "install.sh").read_bytes()
+        (self.release / "install.sh").write_bytes(b"tampered installer")
+        refused = run("check", "--dir", str(self.release), "--digests", str(digests_file),
+                      "--version", VERSION, "--source-commit", COMMIT, check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("differs from the digest stated", refused.stderr)
+        (self.release / "install.sh").write_bytes(original_installer)
+
+        # A changed stated digest (same size) is refused.
+        bad_assets = json.loads(digests_file.read_text())
+        bad_assets[ARCHIVE] = {"size": bad_assets[ARCHIVE]["size"], "sha256": "0" * 64}
+        digests_file.write_text(json.dumps(bad_assets))
+        refused = run("check", "--dir", str(self.release), "--digests", str(digests_file),
+                      "--version", VERSION, "--source-commit", COMMIT, check=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("does not match the release files it lists", refused.stderr)
+
+        # Symlinked digests file, duplicate JSON keys, bad sizes/digests, and invalid asset names are refused.
+        link_digests = self.root / "digests-link.json"
+        link_digests.symlink_to(digests_file)
+        self.assertEqual(run("check", "--dir", str(self.release), "--digests", str(link_digests), check=False).returncode, 1)
+        dup_digests = self.root / "dup.json"
+        dup_digests.write_text('{"a": {"size": 1, "sha256": "' + "0" * 64 + '"}, "a": {"size": 1, "sha256": "' + "0" * 64 + '"}}')
+        dup_res = run("check", "--dir", str(self.release), "--digests", str(dup_digests), check=False)
+        self.assertEqual(dup_res.returncode, 1)
+        self.assertIn("dup.json contains a duplicate JSON field", dup_res.stderr)
+        for bad_entry in (
+            {ARCHIVE: {"size": True, "sha256": "0" * 64}},
+            {ARCHIVE: {"size": 0, "sha256": "0" * 64}},
+            {ARCHIVE: {"size": 1.5, "sha256": "0" * 64}},
+            {ARCHIVE: {"size": 10, "sha256": "A" * 64}},
+            {"..": {"size": 10, "sha256": "0" * 64}},
+            {"release-metadata-2.json": {"size": 10, "sha256": "0" * 64}},
+        ):
+            with self.subTest(bad_entry=bad_entry):
+                digests_file.write_text(json.dumps(bad_entry))
+                res = run("check", "--dir", str(self.release), "--digests", str(digests_file), check=False)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("invalid asset entry", res.stderr)
+
+        # Missing SHA256SUMS-android raises Refused cleanly instead of FileNotFoundError.
+        apk = f"cagents-android-{VERSION}.apk"
+        android_assets = dict(document["assets"])
+        android_assets[apk] = {"size": 10, "sha256": "a" * 64}
+        android_assets["cagents-android.apk"] = {"size": 10, "sha256": "a" * 64}
+        android_assets["SHA256SUMS-android"] = {"size": 10, "sha256": "b" * 64}
+        digests_file.write_text(json.dumps(android_assets))
+        missing_android = run("check", "--dir", str(self.release), "--digests", str(digests_file), check=False)
+        self.assertEqual(missing_android.returncode, 1)
+        self.assertIn("has no regular SHA256SUMS-android", missing_android.stderr)
+
+        # DMG alias mismatch in --digests is refused.
+        dmg_assets = dict(document["assets"])
+        dmg_assets[f"Cagents-{VERSION}-arm64.dmg"] = {"size": 10, "sha256": "a" * 64}
+        dmg_assets["Cagents-arm64.dmg"] = {"size": 10, "sha256": "b" * 64}
+        digests_file.write_text(json.dumps(dmg_assets))
+        bad_dmg = run("check", "--dir", str(self.release), "--digests", str(digests_file), check=False)
+        self.assertEqual(bad_dmg.returncode, 1)
+        self.assertIn("differs from", bad_dmg.stderr)
+
+        # Under --require-assets linux with --digests: missing SHA256SUMS raises Refused (no traceback),
+        # and unexpected release-metadata-2.json or release-metadata.json.sig is refused.
+        linux_dir = self.root / "linux-require"
+        linux_dir.mkdir()
+        appimage_name, appimage_alias = metadata.appimage_names(VERSION)
+        editor_name = f"ceditor-{VERSION}-{metadata.TARGET}.tar.gz"
+        deb_name = f"cagents_{VERSION}_amd64.deb"
+        sizes_name = f"cagents-{VERSION}-sizes.txt"
+        for fname, content in (
+            (ARCHIVE, b"archive"),
+            (deb_name, b"deb"),
+            (sizes_name, b"sizes"),
+            ("install.sh", b"installer"),
+            (editor_name, b"editor"),
+            (appimage_name, b"appimage"),
+            (appimage_alias, b"appimage"),
+        ):
+            (linux_dir / fname).write_bytes(content)
+        sha_of = lambda name: hashlib.sha256((linux_dir / name).read_bytes()).hexdigest()
+        (linux_dir / "SHA256SUMS-ceditor").write_text(f"{sha_of(editor_name)}  {editor_name}\n")
+        linux_members = [ARCHIVE, deb_name, sizes_name, "install.sh", editor_name, "SHA256SUMS-ceditor", appimage_name, appimage_alias]
+        (linux_dir / "SHA256SUMS").write_text("".join(f"{sha_of(m)}  {m}\n" for m in sorted(linux_members)))
+        run("write", "--dir", str(linux_dir), "--version", VERSION, "--source-commit", COMMIT,
+            "--protocol", str(document["protocol"]))
+        linux_doc = json.loads((linux_dir / metadata.METADATA).read_text())
+        linux_digests = self.root / "linux-digests.json"
+        linux_digests.write_text(json.dumps(linux_doc["assets"]))
+        for large in (ARCHIVE, deb_name, editor_name, appimage_name, appimage_alias):
+            (linux_dir / large).unlink()
+        # Clean --require-assets linux with --digests passes.
+        ok = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux")
+        self.assertEqual(len(ok.stdout.strip()), 64)
+        # Unexpected release-metadata-2.json is refused.
+        (linux_dir / "release-metadata-2.json").write_text("{}\n")
+        extra = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux", check=False)
+        self.assertEqual(extra.returncode, 1)
+        self.assertIn("unexpected assets (release-metadata-2.json)", extra.stderr)
+        (linux_dir / "release-metadata-2.json").unlink()
+        # release-metadata.json.sig under --require-assets linux is refused.
+        (linux_dir / metadata.SIGNATURE).write_text("sig\n")
+        sig_linux = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux", check=False)
+        self.assertEqual(sig_linux.returncode, 1)
+        self.assertIn(metadata.SIGNATURE, sig_linux.stderr)
+        (linux_dir / metadata.SIGNATURE).unlink()
+        # Missing SHA256SUMS raises Refused cleanly (no uncaught FileNotFoundError).
+        (linux_dir / "SHA256SUMS").unlink()
+        missing_sums = run("check", "--dir", str(linux_dir), "--digests", str(linux_digests), "--require-assets", "linux", check=False)
+        self.assertEqual(missing_sums.returncode, 1)
+        self.assertIn("has no regular SHA256SUMS", missing_sums.stderr)
+        self.assertNotIn("Traceback", missing_sums.stderr)
 
     def test_feed_refuses_unsigned_metadata(self):
         self.write()

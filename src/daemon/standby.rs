@@ -689,7 +689,7 @@ unsafe fn take_darwin_publication() -> io::Result<Option<File>> {
 /// # Safety
 /// The caller is the single-threaded daemon entry point. It has not read
 /// inherited lease/receipt state and will run normal admission afterward.
-pub unsafe fn await_activation() -> io::Result<Activated> {
+pub unsafe fn await_activation(enroll: impl FnOnce()) -> io::Result<Activated> {
     // The original process still needs its inherited fence. Helpers such as
     // scope enrollment must never inherit a copy across their own exec.
     super::seal_inherited_descriptors()?;
@@ -740,7 +740,7 @@ pub unsafe fn await_activation() -> io::Result<Activated> {
     // Give the replacement a scope separate from its updater before it
     // accepts custody. This transfers no handoff authority to the manager.
     // The direct process-group launch remains safe without systemd.
-    let _ = super::process_scope::enroll_current_process();
+    enroll();
     send_status(&control, Status::Parked)?;
     #[cfg(target_os = "macos")]
     send(

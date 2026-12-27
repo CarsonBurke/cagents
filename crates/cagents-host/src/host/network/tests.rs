@@ -36,8 +36,12 @@ fn mac(aims: &[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String> {
         host: "mac".into(),
         executable: "cagents".into(),
     };
-    let together = true;
-    Ok(vec![(Linked { device, together }, aims.to_vec())])
+    let mac = Linked {
+        device,
+        also: Vec::new(),
+        together: true,
+    };
+    Ok(vec![(mac, aims.to_vec())])
 }
 
 fn nobody(_: &[Target]) -> Result<Vec<(Linked, Vec<Target>)>, String> {

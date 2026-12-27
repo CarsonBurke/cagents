@@ -24,7 +24,7 @@ const CLAUDE_RECORD_BYTES: u64 = 64 * 1024 * 1024;
 const CODEX_TAIL_BYTES: u64 = 4 * 1024 * 1024;
 
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(super) fn open_native_history(launch: &crate::chat::Launch) -> Option<(File, u64)> {
+pub fn open_native_history(launch: &crate::chat::Launch) -> Option<(File, u64)> {
     let path = crate::agent::native_history_path(launch)?;
     crate::secure_file::reject_symlink_components(&path).ok()?;
     let file = OpenOptions::new()
@@ -61,11 +61,7 @@ pub struct ResumePoint {
 /// Shows `found` the whole records at the end of a provider's file of `len`
 /// bytes, the latest first, until it returns true.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(super) fn latest_records(
-    file: &File,
-    len: u64,
-    found: impl FnMut(&[u8]) -> bool,
-) -> Option<()> {
+pub fn latest_records(file: &File, len: u64, found: impl FnMut(&[u8]) -> bool) -> Option<()> {
     let start = len.saturating_sub(CODEX_TAIL_BYTES);
     let mut bytes = vec![0; (len - start) as usize];
     file.read_exact_at(&mut bytes, start).ok()?;
@@ -115,7 +111,8 @@ impl ResumePoint {
     }
 
     #[cfg(feature = "host")]
-    pub(super) fn session(&self) -> &str {
+    #[doc(hidden)]
+    pub fn session(&self) -> &str {
         &self.session
     }
 

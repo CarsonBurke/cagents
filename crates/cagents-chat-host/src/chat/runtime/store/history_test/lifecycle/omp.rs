@@ -468,19 +468,30 @@ fn find_reaches_words_from_before_an_omp_compaction() {
         None,
     ));
 
-    let search = Request {
-        chat: crate::model::TerminalId::new(),
-        query: "lighthouse".into(),
-        from: Start::Newest,
-        directory: String::new(),
-        home: None,
-        retry: false,
-        known: None,
-        words: false,
-        message: None,
+    // One answer can run out of time before it has read both rows.
+    let matches = |saved: &Replay| {
+        let mut search = Request {
+            chat: crate::model::TerminalId::new(),
+            query: "lighthouse".into(),
+            from: Start::Newest,
+            directory: String::new(),
+            home: None,
+            retry: false,
+            known: None,
+            words: false,
+            message: None,
+        };
+        let mut matches = 0;
+        loop {
+            let found = saved.stored.store.reader().find(&search).unwrap();
+            matches += found.matches.len();
+            if found.done {
+                return matches;
+            }
+            search.from = Start::Before(found.next);
+        }
     };
-    let found = saved.stored.store.reader().find(&search).unwrap();
-    assert!(found.done && found.matches.is_empty());
+    assert_eq!(matches(&saved), 0);
     assert_eq!(
         saved.stored.store.earlier_for_find(true, false),
         Earlier::Loading
@@ -494,8 +505,7 @@ fn find_reaches_words_from_before_an_omp_compaction() {
     assert!(saved.apply(answered).is_empty());
     assert!(!saved.stored.history_loading);
 
-    let found = saved.stored.store.reader().find(&search).unwrap();
-    assert_eq!(found.matches.len(), 1);
+    assert_eq!(matches(&saved), 1);
     assert_eq!(
         saved.stored.store.earlier_for_find(true, false),
         Earlier::None

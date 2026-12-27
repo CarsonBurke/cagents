@@ -174,7 +174,7 @@ impl Outcome {
             Self::Denied => "Denied",
             Self::Answered => "Answered",
             Self::Deferred => "Left for you",
-            Self::Superseded => "Answered or withdrawn before it could answer",
+            Self::Superseded => "Settled first",
             Self::TimedOut => "Timed out",
             Self::Failed => "Failed",
             Self::Withdrawn => "Turned off first",
@@ -229,6 +229,10 @@ impl Decision {
 pub fn summary(request: &chat::Request) -> String {
     request.headline()
 }
+
+/// Refuses to run a prompt-answering automation by hand while no prompt it
+/// may answer waits.
+pub const NOTHING_WAITS: &str = "No prompt is waiting that it can answer";
 
 /// The title kept alongside a decision's headline.
 pub fn title(request: &chat::Request) -> String {
@@ -762,6 +766,19 @@ impl Verdicts {
     }
 }
 
+/// Why the reviewer decided as it did, from its `reply`: what a person reads
+/// of a run that answers in JSON. `None` when the reply has no decisions.
+pub fn reasons(reply: &str) -> Option<String> {
+    let Verdicts(verdicts) = parse_verdicts(reply).ok()?;
+    let reasons = verdicts
+        .iter()
+        .filter_map(|verdict| verdict["reason"].as_str())
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .collect::<Vec<_>>();
+    Some(reasons.join("\n\n"))
+}
+
 /// The verdicts in the reviewer's reply: the last JSON object in it with a
 /// `prompts` list, whether or not it is fenced as code.
 pub fn parse_verdicts(reply: &str) -> Result<Verdicts, String> {
@@ -1097,11 +1114,12 @@ pub fn lasting_choice<'a>(
 /// The permission mode an agent of `provider` answers prompts in: one that
 /// never stops to ask, since nobody would answer it, and that reads rather
 /// than writes, since what it reads is untrusted. `None` for a provider that
-/// cannot answer: only Codex's read-only sandbox confines an agent to
-/// reading, whatever the person's own rules allow.
+/// cannot answer: only Codex's read-only sandbox and Claude Code's read-only
+/// launch confine an agent to reading, whatever the person's own rules allow.
 pub fn read_only_mode(provider: Provider) -> Option<&'static str> {
     match provider {
         Provider::Codex => Some("never/read-only"),
+        Provider::Claude => Some(crate::agent::claude::READ_ONLY),
         _ => None,
     }
 }
@@ -1111,7 +1129,7 @@ pub fn read_only_mode(provider: Provider) -> Option<&'static str> {
 pub fn check_answerer(agent: &agent_execution::Spec) -> Result<(), String> {
     let Some(mode) = read_only_mode(agent.provider) else {
         return Err(format!(
-            "{} can't answer permission prompts: an agent that answers them reads untrusted conversation, so it runs read-only, and only Codex can",
+            "{} can't answer permission prompts: an agent that answers them reads untrusted conversation, so it runs read-only, which {0} can't",
             agent.provider.label()
         ));
     };

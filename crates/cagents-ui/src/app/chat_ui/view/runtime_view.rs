@@ -229,6 +229,16 @@ impl Runtime {
         }
     }
 
+    /// The most of one line of words a row or bar carries to draw: more than
+    /// any has the room to show, so its fade ends the words, not a cut.
+    pub(in crate::app) const SHOWN_CHARS: usize = 240;
+
+    /// `raw` as a row or bar that fades draws it: whole, or as much as
+    /// [`Self::SHOWN_CHARS`] bounds.
+    pub(in crate::app) fn shown_whole(raw: &str) -> String {
+        raw.chars().take(Self::SHOWN_CHARS).collect()
+    }
+
     /// What the agent goes by: the name its provider reports for it, else
     /// the first line of the task it was given, which tells apart agents of
     /// one type better than the type does. Claude and OMP report a name, then
@@ -273,10 +283,7 @@ impl Runtime {
         // Several are counted: a list would be cut where the row runs short,
         // and the count is what the reader needs from it.
         Some(match running.count() {
-            0 => format!(
-                "{WAITING_ON}{}",
-                Self::short_description(first.trim(), BACKGROUND_WORK_CHARS)
-            ),
+            0 => format!("{WAITING_ON}{}", Self::shown_whole(first.trim())),
             more => format!("Waiting on {} commands", more + 1),
         })
     }
@@ -1222,18 +1229,15 @@ impl Runtime {
     /// it has finished, which the heading says when the provider reports it. A
     /// stop under way comes first, since it decides what happens to them.
     pub(in crate::app::chat_ui) fn queue_title(&self, count: usize) -> String {
-        match self.queue_heading(count) {
+        match self.queue_heading() {
             (label, Some(status)) => format!("{label} · {count} · {status}"),
             (label, None) => format!("{label} · {count}"),
         }
     }
 
-    /// [`Self::queue_title`] in its parts: whether the messages are queued or
-    /// sent, and what is happening to them, if anything.
-    pub(in crate::app::chat_ui) fn queue_heading(
-        &self,
-        count: usize,
-    ) -> (&'static str, Option<String>) {
+    /// [`Self::queue_title`] in its parts: the queue label, and what is
+    /// happening to the queued messages, if anything.
+    pub(in crate::app::chat_ui) fn queue_heading(&self) -> (&'static str, Option<String>) {
         let send_now = self.send_now_count();
         let provider = self.session.launch.provider.label();
         let queued = |status: &str| ("Queued", Some(status.to_owned()));
@@ -1299,23 +1303,6 @@ impl Runtime {
             }
             _ if self.provider_stopped() && !self.followups.is_empty() => {
                 queued("waiting for the agent to run again")
-            }
-            // Everything listed has gone to the agent, which has yet to read it.
-            _ if self
-                .snapshot
-                .queued_messages
-                .iter()
-                .filter(|queued| queued.delivery == chat::QueueDelivery::WithAgent)
-                .count()
-                == count =>
-            {
-                (
-                    "Sent",
-                    Some(format!(
-                        "{provider} reads {} at its next step",
-                        if count == 1 { "it" } else { "them" }
-                    )),
-                )
             }
             _ => ("Queued", None),
         }
@@ -2962,16 +2949,16 @@ impl Runtime {
         };
         // The scroll viewport spans the pane, so its scrollbar follows the
         // pane edge, while the rows keep the reading column the composer
-        // shares and its leading inset. The trailing side keeps extra
-        // clearance for the pane toggle, which also protects a row scrolled
-        // beneath that fixed control. The viewport runs right up to whatever
-        // is pinned above and below it, the composer included, so a line
-        // scrolling past either edge meets that surface rather than a strip
+        // shares and its leading inset. The first row rests below the pane
+        // toggle where that reaches over the column. The viewport runs right up
+        // to whatever is pinned above and below it, the composer included, so a
+        // line scrolling past either edge meets that surface rather than a strip
         // of pane laid over it. The gap the pane keeps between its blocks
         // moves inside the viewport instead: it is the room the first and
         // last rows rest at, and scrolled content passes through it.
         let above = content;
         let has_above = !above.is_empty();
+        let under_toggle = self.under_toggle.get();
         let mut content: Vec<Element<'_, Message>> = Vec::new();
         #[cfg(test)]
         TRANSCRIPT_ROWS.with(|rows| {
@@ -2982,7 +2969,15 @@ impl Runtime {
         });
         let transcript_layer = if show_transcript {
             let padding = iced::Padding::new(step::GAP_M)
-                .top(step::GAP_M + if has_above { space::S } else { 0.0 })
+                .top(if has_above {
+                    step::GAP_M + space::S
+                } else if under_toggle > 0.0 {
+                    crate::app::pane_inspector::TOGGLE_INSET
+                        + design::PRIMARY_CONTROL_SIZE
+                        + space::S
+                } else {
+                    step::GAP_M
+                })
                 .bottom(step::GAP_M + step::GAP_S)
                 .right(step::GAP_M.max(transcript_clearance));
             let catalog = self.ready_selection_catalog();
@@ -3102,6 +3097,7 @@ impl Runtime {
                         theme_hash,
                         has_header_above: has_above,
                         transcript_clearance_bits: transcript_clearance.to_bits(),
+                        under_toggle: under_toggle > 0.0,
                         follow_end,
                         aliases: RcIdentity(std::rc::Rc::clone(&aliases)),
                         restoration_pending,
@@ -3587,21 +3583,6 @@ impl Runtime {
                     .into(),
             );
         }
-        // A skill the provider will not load reaches the agent as words; the
-        // draft says so rather than let the name pass for one that runs.
-        let reach = snapshot.capabilities.skill_reach;
-        let unloaded = if reach == chat::SkillReach::Anywhere || snapshot.skills.is_empty() {
-            Vec::new()
-        } else {
-            completion::unloaded(&self.composer.text(), &snapshot.skills, reach)
-        };
-        if let Some(hint) = unloaded_hint(&unloaded, reach) {
-            content.push(
-                design::caption(hint)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-        }
         let attachment_tray = self.attachment_tray(target, transitioning);
         let pictures = self.pictures_above(target, transitioning, pane_height);
         if let Some(transfer) = self.attachment_transfer_row(target) {
@@ -3647,7 +3628,8 @@ impl Runtime {
                 });
                 // The first block sits beside the pane toggle.
                 if index == 0 {
-                    padding = padding.right(step::GAP_M.max(transcript_clearance));
+                    padding =
+                        padding.right(step::GAP_M.max(transcript_clearance).max(under_toggle));
                 }
                 widget::container(child)
                     .padding(padding)
@@ -3722,7 +3704,7 @@ impl Runtime {
                 selected.is_some(),
                 modes.first().copied(),
                 self.turn_running(),
-                snapshot.stopping() || self.stop_on_return,
+                snapshot.stopping(),
             )
         };
         let placeholder = match self.composer.quotes() {
@@ -4239,7 +4221,7 @@ impl Runtime {
                         shown,
                         alternate,
                         enter_sends,
-                        snapshot.stopping() || self.stop_on_return,
+                        snapshot.stopping(),
                         send_refusal.clone(),
                     );
                     let control = crate::ui_controls::icon_button(name, tooltip)
@@ -4307,55 +4289,54 @@ impl Runtime {
         };
         let composer_editor_id = card_control_id(target.card, "chat-composer");
         content.push(crate::interaction::composer_popover(
-            composer_surface::composer_surface(
-                widget::container(
-                    widget::column::with_children(vec![
-                        subagent_bar,
-                        widget::column::with_children(
-                            self.queue_view(transitioning, enter_sends, content_width)
-                                .map(|queue| self.with_keys_resting(queue))
-                                .into_iter()
-                                .chain(self.restored_waiting_notice())
-                                .chain(self.dictation_view())
-                                .chain(self.side_question_view())
-                                .chain(
-                                    submission_waits
-                                        .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
-                                )
-                                .chain(self.composer_note_view(
-                                    provider_note.map(|text| ProviderNote {
-                                        text,
-                                        action: missing_cli_action,
-                                    }),
-                                    can_copy_draft,
-                                ))
-                                // Above the draft, so the row with Stop keeps
-                                // its place for the second press.
-                                .chain(self.stop_confirmation())
-                                .chain(self.message_beside_plan_view(read_only))
-                                .chain(pictures)
-                                .chain(attachment_tray),
-                        )
+            widget::container(
+                widget::column::with_children(vec![
+                    subagent_bar,
+                    widget::column::with_children(
+                        self.queue_view(transitioning, enter_sends, content_width)
+                            .map(|queue| self.with_keys_resting(queue))
+                            .into_iter()
+                            .chain(self.restored_waiting_notice())
+                            .chain(self.dictation_view())
+                            .chain(self.side_question_view())
+                            .chain(
+                                submission_waits
+                                    .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
+                            )
+                            .chain(self.composer_note_view(
+                                provider_note.map(|text| ProviderNote {
+                                    text,
+                                    action: missing_cli_action,
+                                }),
+                                can_copy_draft,
+                            ))
+                            // Above the draft, so the row with Stop keeps
+                            // its place for the second press.
+                            .chain(self.stop_confirmation())
+                            .chain(self.message_beside_plan_view(read_only))
+                            .chain(pictures)
+                            .chain(attachment_tray),
+                    )
+                    .spacing(step::GAP_XS)
+                    .into(),
+                    widget::row::with_children(row)
                         .spacing(step::GAP_XS)
+                        .align_y(Alignment::End)
+                        .padding([0.0, COMPOSER_TOOLBAR_PADDING])
                         .into(),
-                        widget::row::with_children(row)
-                            .spacing(step::GAP_XS)
-                            .align_y(Alignment::End)
-                            .padding([0.0, COMPOSER_TOOLBAR_PADDING])
-                            .into(),
-                        suggestion_hint,
-                    ])
-                    .width(Length::Fill),
-                )
-                .id(card_control_id(target.card, "chat-composer-surface"))
-                .class(design::surface(
-                    Some(composer_fill),
-                    [design::RADIUS_M; 4],
-                    false,
-                ))
+                    suggestion_hint,
+                ])
                 .width(Length::Fill),
-                composer_editor_id.clone(),
-            ),
+            )
+            .id(card_control_id(target.card, "chat-composer-surface"))
+            // One quiet hairline whether or not the draft has focus: the
+            // caret says where typing goes.
+            .class(design::surface(
+                Some(composer_fill),
+                [design::RADIUS_M; 4],
+                true,
+            ))
+            .width(Length::Fill),
             menu,
             composer_editor_id,
             action(Action::ComposerActions(target, false)),
@@ -4458,7 +4439,7 @@ impl Runtime {
                 crate::interaction::TipBody::from("Resolve blocked permissions")
             } else {
                 crate::interaction::RichTip::new("Resolve blocked permissions")
-                    .note(notice.clone())
+                    .note(notice.to_string())
                     .into()
             };
             let control = widget::button::custom(
@@ -4468,10 +4449,25 @@ impl Runtime {
                         design::COMPACT_ICON_SIZE,
                     ))
                     .chain((fit == FooterFit::Wide).then(|| {
-                        design::caption(notice)
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .into()
+                        let warning = cosmic::theme::Text::Custom(design::warning_text);
+                        match notice {
+                            // A long tool name fades and "blocked" stays.
+                            permissions::Notice::One(tool) => crate::ui_controls::trailing(
+                                crate::ui_controls::FadeText::caption(tool)
+                                    .limit(permissions::Notice::TOOL_CHARS)
+                                    .class(warning),
+                                design::caption("blocked")
+                                    .class(warning)
+                                    .wrapping(iced::widget::text::Wrapping::None),
+                                space::XS,
+                            ),
+                            many @ permissions::Notice::Many(_) => {
+                                design::caption(many.to_string())
+                                    .class(warning)
+                                    .wrapping(iced::widget::text::Wrapping::None)
+                                    .into()
+                            }
+                        }
                     })),
                 )
                 .spacing(step::GAP_XS)
@@ -4508,68 +4504,47 @@ impl Runtime {
         // Keep budget and cost together when the footer wraps.
         let mut spend: Vec<Element<'_, Message>> = Vec::new();
         let mut cost_shown = false;
-        if status_bar.context {
-            if let Some(meter) = ContextMeter::of(usage, context_display) {
-                // A context budget is a quantity a reader acts on - compact now,
-                // or lose the thread - so it is drawn as a ring with its figure
-                // beside it. The linear capsule this replaces spent the width of a
-                // whole caption saying what the percentage already said.
-                //
-                // The raw counts are checked once, if ever, so they are held
-                // here rather than spending a permanent run of status-line
-                // width: the ring and its percentage are what a reader acts on.
-                // The tightest pane says the cost here too, rather than drop it,
-                // when cost is enabled.
-                let mut detail = meter.detail;
-                if fit == FooterFit::Tight
-                    && let Some((label, _)) = &cost
-                {
-                    detail.push_str(" · ");
-                    detail.push_str(label);
-                    cost_shown = true;
-                }
-                // The ring is a glyph; a screen reader hears what its tooltip
-                // says, which in the tightest pane is also the only figure.
-                let ring = crate::ui_controls::labelled(
-                    crate::ui_controls::budget_radial(meter.fraction),
-                    detail.clone(),
-                );
-                spend.push(crate::interaction::tooltip_above(
-                    widget::row::with_children(std::iter::once(ring).chain(
-                        (fit != FooterFit::Tight).then(|| {
-                            design::caption(meter.figure)
-                                .wrapping(iced::widget::text::Wrapping::None)
-                                .into()
-                        }),
-                    ))
-                    .spacing(step::GAP_XS)
-                    .align_y(Alignment::Center),
-                    detail,
-                ));
-            } else if usage.input_tokens + usage.output_tokens > 0 {
-                // Without a context window there is no proportion to draw, so the
-                // figures the provider does report stay legible as text.
-                let counts = format!(
-                    "{} tokens in · {} out",
-                    token_count(usage.input_tokens),
-                    token_count(usage.output_tokens)
-                );
-                spend.push(if fit == FooterFit::Tight {
-                    // Their sum, which leaves the model's name its room.
-                    let sum = token_count(usage.input_tokens + usage.output_tokens);
-                    crate::interaction::tooltip_above(
-                        crate::ui_controls::labelled(
-                            crate::ui_controls::FadeText::caption(format!("{sum} tokens")),
-                            counts.clone(),
-                        ),
-                        counts,
-                    )
-                } else {
-                    design::caption(counts)
-                        .wrapping(iced::widget::text::Wrapping::None)
-                        .into()
-                });
+        // Until the provider reports a context window there is no proportion
+        // to draw, and the raw counts alone are nothing a reader acts on.
+        if status_bar.context
+            && let Some(meter) = ContextMeter::of(usage, context_display)
+        {
+            // A context budget is a quantity a reader acts on - compact now,
+            // or lose the thread - so it is drawn as a ring with its figure
+            // beside it. The linear capsule this replaces spent the width of a
+            // whole caption saying what the percentage already said.
+            //
+            // The raw counts are checked once, if ever, so they are held
+            // here rather than spending a permanent run of status-line
+            // width: the ring and its percentage are what a reader acts on.
+            // The tightest pane says the cost here too, rather than drop it,
+            // when cost is enabled.
+            let mut detail = meter.detail;
+            if fit == FooterFit::Tight
+                && let Some((label, _)) = &cost
+            {
+                detail.push_str(" · ");
+                detail.push_str(label);
+                cost_shown = true;
             }
+            // The ring is a glyph; a screen reader hears what its tooltip
+            // says, which in the tightest pane is also the only figure.
+            let ring = crate::ui_controls::labelled(
+                crate::ui_controls::budget_radial(meter.fraction),
+                detail.clone(),
+            );
+            spend.push(crate::interaction::tooltip_above(
+                widget::row::with_children(std::iter::once(ring).chain(
+                    (fit != FooterFit::Tight).then(|| {
+                        design::caption(meter.figure)
+                            .wrapping(iced::widget::text::Wrapping::None)
+                            .into()
+                    }),
+                ))
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center),
+                detail,
+            ));
         }
         if !cost_shown && let Some((label, tooltip)) = cost {
             let caption =

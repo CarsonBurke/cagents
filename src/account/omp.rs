@@ -406,7 +406,8 @@ pub fn data_root(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
 }
 
 #[cfg(feature = "host")]
-pub(crate) use reader::has_legacy_settings;
+#[doc(hidden)]
+pub use reader::has_legacy_settings;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use reader::{History, read};
@@ -531,7 +532,7 @@ mod reader {
     }
 
     #[cfg(feature = "host")]
-    pub(crate) fn has_legacy_settings(path: &Path) -> Result<bool, String> {
+    pub fn has_legacy_settings(path: &Path) -> Result<bool, String> {
         let describe = || {
             format!(
                 "Cannot verify legacy Oh My Pi settings at {}",

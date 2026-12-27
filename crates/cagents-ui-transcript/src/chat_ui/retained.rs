@@ -14,7 +14,7 @@
 //! font changed while it runs reaches a kept exchange's measurements the next
 //! time the exchange changes or is given different room.
 
-use cagents::performance::chat_stage::{self, Stage};
+use crate::chat_stage::{self, Stage};
 use cosmic::{
     Element,
     iced::{self, Length},

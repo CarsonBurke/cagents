@@ -81,6 +81,11 @@ const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]
 const SCOPED_CLOSE: &str = "retained-close-scope-1";
 const PROVIDER_RETIREMENT: &str = "retained-provider-retirement-1";
+/// The key of the `close` argument that says who closed the chat, so the
+/// helper's actor can attribute the turn the close stops. A helper from a
+/// version without it reads only the arguments it knows, and still draws
+/// the marker that says the person stopped the turn.
+pub(super) const CLOSE_CAUSE: &str = "stopped_by";
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a helper that hung up has to turn out dead. One killed closes its
 /// sockets moments before it exits; one still running gave this attachment up.
@@ -162,6 +167,15 @@ pub(super) fn payload_digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// A stop's cause, where it is one this version knows: a later daemon's
+/// still stops the turn, as no one's.
+fn known_stop_cause<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<chat::StopCause>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .and_then(|cause| serde_json::from_value(cause).ok()))
+}
+
 #[derive(Serialize, Deserialize)]
 enum InputPayload {
     /// `steer` asks the courier's prompt into the running turn instead; a
@@ -193,18 +207,32 @@ enum InputPayload {
         steer: bool,
     },
     /// `by_owner` says someone asked for it; a helper that predates it stops
-    /// the turn and leaves the queue as it did.
+    /// the turn and leaves the queue as it did. `by` says who; a helper that
+    /// predates it passes over it and draws the marker it always drew, which
+    /// says the person stopped the turn. One a later version names is no one.
     Interrupt {
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         by_owner: bool,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "known_stop_cause"
+        )]
+        by: Option<chat::StopCause>,
     },
     /// Stops the parent turn with this [`CloseObservation::turn_generation`],
     /// and nothing once another began. Only a helper that publishes
     /// [`Resident::stops_one_turn`] is sent it.
     InterruptTurn {
         generation: u64,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "known_stop_cause"
+        )]
+        by: Option<chat::StopCause>,
     },
     /// Stops one task left running. Only a helper that publishes
     /// [`Resident::stops_one_task`] is sent it.
@@ -835,6 +863,9 @@ struct Remote {
     /// After a lost retirement reply, cached idle metadata cannot authorize
     /// more input until the helper answers a state read past the deadline.
     retirement_unconfirmed: AtomicBool,
+    /// Pre-attach account reports or side answers were present on the
+    /// handshake snapshot and have not yet been delivered via `"state"`.
+    pending_initial_reports: AtomicBool,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
     stop: AtomicBool,
     /// Set when this daemon is handing over to a successor, so callers
@@ -845,6 +876,9 @@ struct Remote {
     /// Whether `close` asks the helper to spare the work the provider
     /// already detached. See [`DetachedWork`].
     spare_detached: AtomicBool,
+    /// Who closes the chat, once the daemon has decided. See
+    /// [`crate::chat::runtime::Handle::decide_close_cause`].
+    close_cause: Mutex<Option<chat::StopCause>>,
     worker: Mutex<Option<thread::JoinHandle<()>>>,
     startup: Mutex<Option<StartupConnection>>,
     /// When the reader is next asked to read the conversation again, after a
@@ -1255,12 +1289,14 @@ impl RemoteActor {
             retiring_inputs: Mutex::new(Vec::new()),
             recovering_inputs: AtomicBool::new(false),
             retirement_unconfirmed: AtomicBool::new(false),
+            pending_initial_reports: AtomicBool::new(false),
             notify: Arc::new(|_| {}),
             stop: AtomicBool::new(false),
             parting: AtomicBool::new(false),
             installed: AtomicBool::new(true),
             preserved: AtomicBool::new(false),
             spare_detached: AtomicBool::new(false),
+            close_cause: Mutex::new(None),
 
             worker: Mutex::new(None),
             startup: Mutex::new(None),
@@ -1477,6 +1513,17 @@ impl RemoteActor {
         validate_evidence_record(record, proof)?;
         final_snapshot::inspect_retirement(record, proof)
     }
+    /// Retire a stale discovery record left beside a valid, cross-checked
+    /// `.retired` and `.final` receipt when its exact helper and provider
+    /// are provably dead and its socket is no longer listening.
+    pub fn retire_dead_discovery(
+        record: &Record,
+        proof: &HostSessionProof,
+    ) -> Result<bool, String> {
+        authorize_reader(proof)?;
+        validate_evidence_record(record, proof)?;
+        final_snapshot::retire_dead_discovery(record, proof, None, false)
+    }
     /// The exact helper and provider in this record ended without retirement
     /// and left no process in the provider's group or the helper's session.
     /// This proves no writer survives; it is never retirement evidence.
@@ -1647,7 +1694,8 @@ impl RemoteActor {
             Ok(Some(digest)) => {
                 final_snapshot::read_recovery_queue(&self.0.identity.record, digest).ok()
             }
-            Ok(None) | Err(_) => final_snapshot::read_exited_recovery_queue(
+            Ok(None) => None,
+            Err(_) => final_snapshot::read_exited_recovery_queue(
                 &self.0.identity,
                 &self.0.proof,
                 &self.0.source,
@@ -1664,6 +1712,14 @@ impl RemoteActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub fn account_reports(&self) -> Vec<Update> {
+        self.state().account_reports.clone()
+    }
+
+    pub fn side_answers(&self) -> Vec<chat::SideAnswer> {
+        self.state().side_answers.clone()
     }
 
     /// Whether this retained helper remembers inputs by name and deduplicates
@@ -1710,7 +1766,8 @@ impl RemoteActor {
         let before = self.state();
         // An unchanged revision alone does not take the actor's snapshot
         // lock, which serializes the close decision with this observation.
-        let after = if resolves_retirement {
+        let after = if resolves_retirement || self.0.pending_initial_reports.load(Ordering::Acquire)
+        {
             0
         } else {
             before.waiting_state_cursor()
@@ -2236,6 +2293,15 @@ impl RemoteActor {
     ) -> Result<Self, String> {
         attached.resident.bind_requests(attached.identity.instance);
         let recovering_inputs = attached.resident.has_retirable_inputs();
+        // Handshake snapshots never emit callbacks. Keep pre-attach account
+        // usage reports and side answers out of the initial diff baseline so
+        // the first `"state"` poll notifies them once instead of suppressing
+        // them, and force that poll even when `changed` has not advanced.
+        let pending_initial_reports = !attached.close_only
+            && (!attached.resident.account_reports.is_empty()
+                || !attached.resident.side_answers.is_empty());
+        attached.resident.account_reports.clear();
+        attached.resident.side_answers.clear();
         let remote = Self(Arc::new(Remote {
             untold_restrictions: untold_restrictions(&attached.source, &attached.resident),
             close_only: attached.close_only,
@@ -2266,12 +2332,14 @@ impl RemoteActor {
             retiring_inputs: Mutex::new(Vec::new()),
             recovering_inputs: AtomicBool::new(recovering_inputs),
             retirement_unconfirmed: AtomicBool::new(false),
+            pending_initial_reports: AtomicBool::new(pending_initial_reports),
             notify: Arc::new(notify),
             stop: AtomicBool::new(false),
             parting: AtomicBool::new(false),
             installed: AtomicBool::new(false),
             preserved: AtomicBool::new(false),
             spare_detached: AtomicBool::new(false),
+            close_cause: Mutex::new(None),
 
             worker: Mutex::new(None),
             startup: Mutex::new(startup),
@@ -2332,7 +2400,9 @@ impl RemoteActor {
                     }
                     let resolves_retirement = actor.retirement_unconfirmed();
                     let old = actor.state();
-                    let after = if resolves_retirement {
+                    let after = if resolves_retirement
+                        || actor.0.pending_initial_reports.load(Ordering::Acquire)
+                    {
                         0
                     } else {
                         old.waiting_state_cursor()
@@ -2476,6 +2546,20 @@ impl RemoteActor {
             .map(|retry| retry.next.saturating_duration_since(Instant::now()))
     }
     fn watch(&self) -> Result<Option<UnixStream>, String> {
+        if self.0.identity.record.predates_macos_watch_fix() {
+            tracing::info!(
+                terminal = %self.0.identity.record.terminal,
+                helper_version = ?self
+                    .0
+                    .identity
+                    .record
+                    .build
+                    .as_ref()
+                    .map(|build| &build.version),
+                "polling pre-0.2.20 macOS chat helper instead of using its readiness watch socket"
+            );
+            return Ok(None);
+        }
         let deadline = Instant::now() + TIMEOUT;
         let control =
             registry::connect_until(&self.0.socket, deadline).map_err(|e| e.to_string())?;
@@ -2694,6 +2778,9 @@ impl RemoteActor {
                 });
             }
             *state = Arc::new(resident);
+            self.0
+                .pending_initial_reports
+                .store(false, Ordering::Release);
             updates
         };
         for update in updates {
@@ -2738,6 +2825,7 @@ impl RemoteActor {
         self.0.wake.notify();
         self.notify_input_settled();
         self.abandon_replies();
+        let mut updates = Vec::new();
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         let settled = state.completed_without_work();
         if let Some(mut resident) = resident {
@@ -2754,6 +2842,34 @@ impl RemoteActor {
                 resident.active_model = state.active_model.clone();
                 resident.active_model_revision = state.active_model_revision;
             }
+            updates.extend(
+                resident
+                    .account_reports
+                    .iter()
+                    .filter(|report| !state.account_reports.contains(report))
+                    .cloned(),
+            );
+            resident.side_answers = resident
+                .side_answers
+                .into_iter()
+                .map(chat::SideAnswer::bounded)
+                .collect();
+            updates.extend(
+                resident
+                    .side_answers
+                    .iter()
+                    .filter(|answer| {
+                        !state
+                            .side_answers
+                            .iter()
+                            .any(|previous| previous.id == answer.id)
+                    })
+                    .cloned()
+                    .map(Update::SideAnswer),
+            );
+            self.0
+                .pending_initial_reports
+                .store(false, Ordering::Release);
             *state = Arc::new(resident);
         }
         let closed = Arc::make_mut(&mut state);
@@ -2768,6 +2884,9 @@ impl RemoteActor {
         closed.provider_parked |= snapshot_parked;
         let parked = closed.provider_parked;
         drop(state);
+        for update in updates {
+            (self.0.notify)(update);
+        }
         if !settled {
             (self.0.notify)(Update::RetainedOutcomes);
         }

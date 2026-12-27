@@ -1013,6 +1013,7 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
         || record.returning_terminal()
+        || record.handle().actor_identity().is_some()
         || !record.handle().provider_parked()
         || record.handle().failure().is_some()
         || record.handle().launch_account_scope().is_err()

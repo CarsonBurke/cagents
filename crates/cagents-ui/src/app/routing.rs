@@ -118,12 +118,15 @@ pub(super) fn window_geometry_message(
     window: window::Id,
 ) -> Option<Message> {
     match event {
-        window::Event::Opened { size, .. } | window::Event::Resized(size) => {
-            Some(Message::WindowResized {
-                window,
-                size: *size,
-            })
-        }
+        window::Event::Opened { position, size } => Some(Message::WindowOpened {
+            window,
+            position: *position,
+            size: *size,
+        }),
+        window::Event::Resized(size) => Some(Message::WindowResized {
+            window,
+            size: *size,
+        }),
         window::Event::StateChanged => Some(Message::WindowStateChanged(window)),
         _ => None,
     }
@@ -215,6 +218,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::FocusProjectSearch
         | Message::ToggleContextInspector
         | Message::ToggleAllInspectors
+        | Message::ToggleInspectorsFrom(_)
         | Message::TogglePaneInspector(_)
         | Message::ClosePaneInspector(_)
         | Message::LeavePaneInspector(_)
@@ -500,20 +504,23 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
         message,
         Message::NewTerminal
             | Message::NewEditor
-            | Message::InspectorToolbar(inspector_toolbar::Action::NewTerminal(_))
+            | Message::InspectorToolbar(
+                inspector_toolbar::Action::NewTerminal(_)
+                    | inspector_toolbar::Action::ViewChanges(_)
+            )
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
             | Message::PreviewLocalFile(_)
-            | Message::ChatUi(chat_ui::Action::OpenUrl(_))
+            | Message::ChatUi(chat_ui::Action::OpenUrl(_) | chat_ui::Action::ReviewTurnEdits(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }
                     | pull_request_ui::Action::OpenChanges { .. }
                     | pull_request_ui::Action::OpenCheck(_)
                     | pull_request_ui::Action::OpenInBrowser(_)
             )
-            | Message::ChromeUi(chrome_ui::Action::Launch(_))
+            | Message::ChromeUi(chrome_ui::Action::Launch(_) | chrome_ui::Action::RunOverflow(_))
             | Message::MovePaneToChannel { .. }
             | Message::MovePaneBack { .. }
             | Message::PaneDropToChannel { .. }
@@ -530,6 +537,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             }
             | Message::ToggleContextInspector
             | Message::ToggleAllInspectors
+            | Message::ToggleInspectorsFrom(_)
             | Message::TogglePaneInspector(_)
             | Message::ClosePaneInspector(_)
             | Message::LeavePaneInspector(_)

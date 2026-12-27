@@ -4,10 +4,10 @@
 //! sessions after 90 days. Reopening renews that window. The budget counts
 //! both allocated and apparent file size, and collection skips hosted chats.
 use super::{
-    ACCESSED, BLOCKED_CALLS, Metadata, QUESTIONS, Root, SOURCE, STOP_MARKERS, STOPPED_COMMANDS,
-    Source, data_root, fs_safety, io_error, is_session_id, legacy_temp_name, lock, lock_name,
-    locks, private_file, publish, publish_accessed, read_bytes, read_source, require_owned, root,
-    same_inode, system_relative,
+    ACCESSED, BLOCKED_CALLS, CLAUDE_STOP_CAUSES, CODEX_STOP_CAUSES, Metadata, QUESTIONS, Root,
+    SOURCE, STOP_MARKERS, STOPPED_COMMANDS, Source, data_root, fs_safety, io_error, is_session_id,
+    legacy_temp_name, lock, lock_name, locks, private_file, publish, publish_accessed, read_bytes,
+    read_source, require_owned, root, same_inode, system_relative,
 };
 use crate::{
     agent::claude::TranscriptPresence,
@@ -458,14 +458,14 @@ impl Conversation {
                 ..Eviction::default()
             });
         };
-        // A writer can publish the other Claude kind after inventory. The
-        // session lock covers even a kind whose directory did not exist yet.
-        if self.provider == Provider::Claude
-            && [BLOCKED_CALLS, STOP_MARKERS].into_iter().any(|kind| {
-                self.scopes.iter().all(|scope| scope.kind != kind)
-                    && open_scope(root, kind, &self.name).is_ok()
-            })
-        {
+        // A writer can publish another of the provider's kinds after
+        // inventory. The session lock covers even a kind whose directory did
+        // not exist yet.
+        if KINDS.into_iter().any(|(kind, provider)| {
+            provider == self.provider
+                && self.scopes.iter().all(|scope| scope.kind != kind)
+                && open_scope(root, kind, &self.name).is_ok()
+        }) {
             return Ok(Eviction::default());
         }
         let mut scopes = Vec::new();
@@ -767,6 +767,17 @@ fn default_claude_transcripts(
     present
 }
 
+/// The kinds of saved facts collected here, and whose conversations they
+/// keep.
+const KINDS: [(&str, Provider); 6] = [
+    (BLOCKED_CALLS, Provider::Claude),
+    (STOP_MARKERS, Provider::Claude),
+    (CLAUDE_STOP_CAUSES, Provider::Claude),
+    (QUESTIONS, Provider::Antigravity),
+    (STOPPED_COMMANDS, Provider::Codex),
+    (CODEX_STOP_CAUSES, Provider::Codex),
+];
+
 fn prune<G>(
     path: &Path,
     time: PassTime,
@@ -793,12 +804,7 @@ fn prune<G>(
     let mut age_evidence = time.age_evidence(previous.as_ref());
     let system = Root::open(Path::new("/"))?;
     let mut conversations = HashMap::new();
-    for (kind_name, provider) in [
-        (BLOCKED_CALLS, Provider::Claude),
-        (STOP_MARKERS, Provider::Claude),
-        (QUESTIONS, Provider::Antigravity),
-        (STOPPED_COMMANDS, Provider::Codex),
-    ] {
+    for (kind_name, provider) in KINDS {
         let Ok(kind) = open_kind(&root, kind_name) else {
             continue;
         };

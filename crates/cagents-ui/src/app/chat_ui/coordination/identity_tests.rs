@@ -195,7 +195,7 @@ fn cli_spawn_preview_names_the_destination_without_repeating_the_task() {
     let long_destination = format!("in channel “{}”", long_task.trim());
     let oversized_task = "x".repeat(TIP_CHARS + 100);
     // A task is previewed as a conversation title would be.
-    let oversized_preview = format!("in channel “Release” · {}…", "x".repeat(36));
+    let oversized_preview = format!("in channel “Release” · {}", "x".repeat(80));
     for (name, placed, title, task, expected) in [
         (
             name,
@@ -305,7 +305,7 @@ fn cli_spawn_preview_names_the_destination_without_repeating_the_task() {
         assert_eq!(row.verb, "Started");
         if name.is_empty() {
             let task = crate::workspace_model::request_title(task).unwrap();
-            assert_eq!(row.shown, Runtime::short_description(&task, LABEL_CHARS));
+            assert_eq!(row.shown, Runtime::shown_whole(&task));
         } else {
             assert_eq!(row.shown, name, "the name stays whole in either layout");
         }
@@ -439,14 +439,14 @@ fn a_waiting_agents_row_names_what_it_waits_on_and_leaves_off_the_default_type()
             elapsed: None,
         }
     );
-    // A long command is cut once, where the tab cuts it, and the row's
-    // bound leaves that cut whole.
+    // A long command reaches the row whole, for the row to fade where it
+    // runs past what the row shows, as the tab fades it.
     std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0].items =
         vec![running_command("long", "scripts/restart-check-every-release-path").into()];
     observe(&mut runtime);
     let long = row(&runtime).state.text;
-    assert_eq!(long, "Waiting on scripts/restart-check-ev…");
-    assert_eq!(long.chars().count(), disclosure::STATUS_CHARS);
+    assert_eq!(long, "Waiting on scripts/restart-check-every-release-path");
+    assert!(long.chars().count() > disclosure::STATUS_CHARS);
     std::sync::Arc::make_mut(&mut runtime.snapshot).subagents[0]
         .items
         .clear();
@@ -1036,12 +1036,13 @@ fn a_rows_words_are_one_line_whose_start_its_state_gives_way_to() {
         line(&row("Docs", "", "in another channel", false)).0,
         "Started Docs · in another channel"
     );
-    // A long name is kept only as far as a recipient's would be.
+    // A long name is drawn whole, to fade, and kept in view only as far as
+    // a recipient's would be.
     let long = "Confirm every supported upgrade path still migrates from the oldest release";
-    assert_eq!(
-        line(&row(long, "", "", false)).1,
-        format!("Started {}", Runtime::short_description(long, LABEL_CHARS))
-    );
+    let (text, kept) = line(&row(long, "", "", false));
+    assert_eq!(text, format!("Started {long}"));
+    assert_eq!(kept, format!("Started {}", kept_name(long)));
+    assert!(!kept.contains('…'), "{kept}");
     // A row with no name, as a plan with no title, is its verb and text.
     let untitled = Row {
         verb: PLAN_VERB.into(),
@@ -2170,9 +2171,10 @@ fn a_rows_name_keeps_what_tells_its_agent_apart() {
     };
     // The row shows a session's title alone, and a session with none by
     // its short ID, which tells it apart.
+    // The title is drawn whole, for the row to fade where it runs short.
     let shown = titled.shown();
     assert!(!shown.contains("95fcd1b9"), "{shown}");
-    assert!(shown.chars().count() <= LABEL_CHARS + 1, "{shown}");
+    assert_eq!(shown, titled.name);
     let untitled = Recipient {
         name: String::new(),
         ..titled

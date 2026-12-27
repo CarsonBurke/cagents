@@ -1549,6 +1549,8 @@ mod saved_title_source {
 
 /// Repair navigation references without deleting any durable card. First
 /// ownership wins for malformed imports; empty channels remain usable scopes.
+/// A title an earlier version cut from a prompt loses the ellipsis it was
+/// cut with, as the shared model's copy does.
 #[doc(hidden)]
 pub fn normalize_project_channels(
     channels: &mut Vec<ProjectChannel>,
@@ -1558,6 +1560,9 @@ pub fn normalize_project_channels(
     let mut ids = HashSet::new();
     let mut owned = HashSet::new();
     channels.retain(|channel| ids.insert(channel.id));
+    for channel in channels.iter_mut() {
+        crate::workspace_model::tidy_channel_title(&mut channel.title, channel.title_source);
+    }
     for channel in channels.iter_mut() {
         channel
             .cards

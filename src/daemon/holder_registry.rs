@@ -173,7 +173,8 @@ impl Process {
 /// [`Process::read`] needs it everywhere, and [`super::codex_temp`] in
 /// every lane that builds it.
 #[cfg(any(target_os = "linux", feature = "host", feature = "ui"))]
-pub(crate) fn exited_as_absent(error: io::Error) -> io::Error {
+#[doc(hidden)]
+pub fn exited_as_absent(error: io::Error) -> io::Error {
     if error.raw_os_error() == Some(libc::ESRCH) {
         io::Error::new(io::ErrorKind::NotFound, error)
     } else {
@@ -222,6 +223,19 @@ pub struct Record {
     pub terminal: TerminalId,
     pub holder: Process,
     pub root: Process,
+}
+
+/// Capability advertised by macOS retained chat helpers that hold the
+/// readiness socket open until the client finishes `recvmsg` (#11296).
+pub const RETAINED_WATCH_HANDSHAKE_CAPABILITY: &str = "retained-watch-handshake";
+
+fn version_at_least(version: &str, minimum: (u64, u64, u64)) -> bool {
+    let Ok(mut parsed) = semver::Version::parse(version) else {
+        return false;
+    };
+    // Build metadata (`+unstamped`, `+local.<sha>`) does not affect precedence.
+    parsed.build = semver::BuildMetadata::EMPTY;
+    parsed >= semver::Version::new(minimum.0, minimum.1, minimum.2)
 }
 
 #[cfg(feature = "host")]
@@ -484,6 +498,31 @@ impl Record {
         })
     }
 
+    /// Whether this record belongs to a macOS retained chat helper started by a
+    /// build without the Darwin readiness-socket handshake (#11296, 0.2.19 and
+    /// older). Always `false` on non-macOS hosts.
+    pub fn predates_macos_watch_fix(&self) -> bool {
+        self.predates_macos_watch_fix_on(cfg!(target_os = "macos"))
+    }
+
+    /// Platform-parameterized variant of [`Self::predates_macos_watch_fix`].
+    pub fn predates_macos_watch_fix_on(&self, is_macos: bool) -> bool {
+        if !is_macos || self.kind != Kind::Native {
+            return false;
+        }
+        let Some(build) = self.build.as_ref() else {
+            return true;
+        };
+        if build
+            .capabilities
+            .iter()
+            .any(|capability| capability == RETAINED_WATCH_HANDSHAKE_CAPABILITY)
+        {
+            return false;
+        }
+        !version_at_least(&build.version, (0, 2, 20))
+    }
+
     /// A diagnostic snapshot, never process-control authority. Verify the
     /// holder's start identity both before and after scanning its direct children.
     pub fn zombie_children(&self) -> io::Result<usize> {
@@ -625,6 +664,21 @@ impl Record {
     #[cfg(feature = "host")]
     pub fn remove(&self, directory: &Path) {
         let _ = self.remove_checked(directory, None, || {}, || {});
+    }
+
+    /// Retire a stopped socket and discovery record for this exact dead holder.
+    /// Callers must hold the daemon lease and authenticate authority over `self`
+    /// (including [`OriginalRole`] for a cross-role record) before calling.
+    /// Returns `Ok(true)` once `<id>.json` no longer names `*self`, `Ok(false)`
+    /// if the holder, root, or socket is still live (or was replaced mid-check),
+    /// and `Err` on unsafe discovery or I/O errors.
+    #[cfg(feature = "host")]
+    pub fn retire_dead_discovery(&self, directory: &Path) -> io::Result<bool> {
+        if !process_exited_strict(&self.holder)? || !self.root.is_gone() {
+            return Ok(false);
+        }
+        Ok(self.remove_checked(directory, None, || {}, || {})?
+            || !retirement_pending_in(directory, self)?)
     }
 
     #[cfg(feature = "host")]
@@ -770,6 +824,48 @@ impl Record {
             Err(error) => Err(error),
         }
     }
+}
+
+/// Whether `process` has exited (reaped, replaced by another process, or an
+/// unreaped zombie), propagating inspection errors instead of treating them as
+/// absence.
+#[cfg(all(feature = "host", target_os = "linux"))]
+fn process_exited_strict(process: &Process) -> io::Result<bool> {
+    let stat = match fs::read(format!("/proc/{}/stat", process.pid)).map_err(exited_as_absent) {
+        Ok(stat) => stat,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            // SAFETY: signal 0 delivers nothing and only checks permission.
+            if process.pid > 0
+                && unsafe { libc::kill(process.pid, 0) } != 0
+                && io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            {
+                return Ok(true);
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    };
+    let (_, start) = crate::model::agent_recovery::process_identity(&stat)
+        .ok_or_else(|| io::Error::other("invalid holder process identity"))?;
+    let state = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
+        .and_then(|end| {
+            stat[end + 1..]
+                .iter()
+                .find(|byte| !byte.is_ascii_whitespace())
+        })
+        .copied()
+        .ok_or_else(|| io::Error::other("invalid holder process state"))?;
+    Ok(start != process.start || matches!(state, b'Z' | b'X'))
+}
+
+#[cfg(all(feature = "host", target_os = "macos"))]
+fn process_exited_strict(process: &Process) -> io::Result<bool> {
+    let pid = u32::try_from(process.pid)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid holder pid"))?;
+    crate::pinned_process::exited_since(pid, process.start)
 }
 
 #[cfg(feature = "host")]
@@ -1472,8 +1568,9 @@ fn observe_records(
 
 /// What this boot's records name.
 #[cfg(feature = "host")]
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(super) struct Registered {
+pub struct Registered {
     pub holders: Vec<Process>,
     /// Those whose holder has died. Its session can run on.
     pub orphaned: Vec<Record>,
@@ -1484,7 +1581,8 @@ pub(super) struct Registered {
 
 /// What the records under `runtime` name, of every kind and version.
 #[cfg(feature = "host")]
-pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
+#[doc(hidden)]
+pub fn holders(runtime: &Path) -> io::Result<Registered> {
     let boot = crate::daemon::read_boot_id()?;
     let mut registered = Registered::default();
     for kind in [Kind::Terminal, Kind::Native] {
@@ -1617,12 +1715,27 @@ fn discover_inner(
         }
         // A holder that could not be read may still serve its terminal, so its
         // record stays and reaching it decides.
-        if record.holder_absent_from(inspect(record.holder.pid)) {
+        let found = inspect(record.holder.pid);
+        let found_start = found.as_ref().ok().map(|process| process.start);
+        let error = found.as_ref().err().map(ToString::to_string);
+        if record.holder_absent_from(found) {
             // Candidate intake grants no mutation authority over the other
             // package's evidence, including an unresolved orphan root.
             if record.application == crate::instance::APPLICATION_ID && ended_with_holder(&record) {
                 record.remove(directory);
             }
+            // A holder that finishes removes its own record.
+            tracing::warn!(
+                name: "holder_process_gone",
+                terminal = %record.terminal,
+                ?kind,
+                pid = record.holder.pid,
+                recorded_start = record.holder.start,
+                ?found_start,
+                ?error,
+                record_left = path.exists(),
+                "a holder's process is gone, so nothing can be taken up from it"
+            );
             continue;
         }
         records.push(record);
@@ -3230,5 +3343,71 @@ mod tests {
             assert!(hardlinked_receipt.exists());
             assert!(hardlinked_alias.exists());
         }
+    }
+
+    #[test]
+    fn predates_macos_watch_fix_distinguishes_version_capability_kind_and_platform() {
+        let mut record = record();
+        record.kind = Kind::Native;
+
+        let with_version = |record: &Record, version: Option<&str>, caps: &[&str]| Record {
+            build: version.map(|version| BuildIdentity {
+                version: version.into(),
+                commit: None,
+                capabilities: caps.iter().map(|cap| (*cap).into()).collect(),
+            }),
+            ..record.clone()
+        };
+
+        // Pre-0.2.20 versions, 0.2.20 prereleases, and missing build metadata
+        // need replacement on macOS, never on Linux.
+        for version in [
+            None,
+            Some("0.2.9"),
+            Some("0.2.18"),
+            Some("0.2.19"),
+            Some("0.2.19+local.abc1234"),
+            Some("0.2.20-rc.1"),
+        ] {
+            let candidate = with_version(&record, version, &[]);
+            assert!(
+                candidate.predates_macos_watch_fix_on(true),
+                "expected {version:?} to predate #11296 on macOS"
+            );
+            assert!(
+                !candidate.predates_macos_watch_fix_on(false),
+                "Linux must never treat {version:?} as predating macOS #11296"
+            );
+        }
+
+        // 0.2.20 and newer already include #11296.
+        for version in [
+            "0.2.20",
+            "0.2.20+unstamped",
+            "0.2.20+local.abc1234",
+            "0.2.21",
+            "0.3.0",
+            "1.0.0",
+        ] {
+            let candidate = with_version(&record, Some(version), &[]);
+            assert!(
+                !candidate.predates_macos_watch_fix_on(true),
+                "expected {version} to include #11296 on macOS"
+            );
+            assert!(!candidate.predates_macos_watch_fix_on(false));
+        }
+
+        // Explicit capability advertises #11296 regardless of custom version labels.
+        let capable = with_version(
+            &record,
+            Some("fixture"),
+            &[RETAINED_WATCH_HANDSHAKE_CAPABILITY],
+        );
+        assert!(!capable.predates_macos_watch_fix_on(true));
+
+        // Terminal holders are never retained chat helpers.
+        let mut terminal = with_version(&record, Some("0.2.19"), &[]);
+        terminal.kind = Kind::Terminal;
+        assert!(!terminal.predates_macos_watch_fix_on(true));
     }
 }

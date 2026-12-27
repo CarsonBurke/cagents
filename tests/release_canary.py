@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -152,6 +153,7 @@ class MergePartsTests(unittest.TestCase):
             "version": version,
             "platform": platform,
             "runner": runner,
+            "from_version": "0.2.19",
             "metadata_sha256": digest,
             "to_this": to_this,
             "from_this": from_this,
@@ -171,8 +173,8 @@ class MergePartsTests(unittest.TestCase):
         self.assertEqual(
             merged["canaries"],
             [
-                {"platform": "x86_64-unknown-linux-gnu", "to_this": "passed", "from_this": "not run"},
-                {"platform": "aarch64-apple-darwin", "to_this": "passed", "from_this": "not run"},
+                {"platform": "x86_64-unknown-linux-gnu", "from_version": "0.2.19", "to_this": "passed", "from_this": "not run"},
+                {"platform": "aarch64-apple-darwin", "from_version": "0.2.19", "to_this": "passed", "from_this": "not run"},
             ],
         )
 
@@ -193,7 +195,24 @@ class MergePartsTests(unittest.TestCase):
         merged, warnings = canary.merge_parts("0.2.20", parts)
         self.assertEqual(warnings, [])
         mac = next(c for c in merged["canaries"] if c["platform"] == "aarch64-apple-darwin")
-        self.assertEqual(mac, {"platform": "aarch64-apple-darwin", "to_this": "not run", "from_this": "not run"})
+        self.assertEqual(mac, {"platform": "aarch64-apple-darwin", "from_version": "", "to_this": "not run", "from_this": "not run"})
+
+    def test_the_version_updated_from_is_that_of_the_runners_that_decide(self):
+        parts = [
+            self._part("aarch64-apple-darwin", "failed", runner="macos-15"),
+            self._part("aarch64-apple-darwin", "passed", runner="macos-26") | {"from_version": "0.2.18"},
+        ]
+        merged, _ = canary.merge_parts("0.2.20", parts)
+        self.assertEqual((merged["canaries"][1]["to_this"], merged["canaries"][1]["from_version"]), ("failed", "0.2.19"))
+
+    def test_runners_that_updated_from_different_versions_name_none(self):
+        parts = [
+            self._part("aarch64-apple-darwin", "passed", runner="macos-15"),
+            self._part("aarch64-apple-darwin", "passed", runner="macos-26") | {"from_version": "0.2.18"},
+        ]
+        merged, warnings = canary.merge_parts("0.2.20", parts)
+        self.assertTrue(any("from different versions" in w for w in warnings))
+        self.assertEqual(merged["canaries"][1]["from_version"], "")
 
     def test_disagreeing_metadata_digests_fail_both_platforms(self):
         parts = [
@@ -208,10 +227,30 @@ class MergePartsTests(unittest.TestCase):
 
 class ClassificationAndVersionTreeTests(unittest.TestCase):
     def test_network_vs_update_failure_classification(self):
-        self.assertEqual(canary.classify_update_failure("curl: (28) Connection timed out"), "not run")
-        self.assertEqual(canary.classify_update_failure("Could not resolve host: github.com"), "not run")
-        self.assertEqual(canary.classify_update_failure("release signature verification failed"), "failed")
-        self.assertEqual(canary.classify_update_failure("daemon exited with status 1"), "failed")
+        for transient in (
+            "curl: (28) Connection timed out",
+            "Could not resolve host: github.com",
+            "github.com is unreachable. Check your network connection.",
+            "github.com returned HTTP 503 while downloading the release.",
+            "checking for a new release timed out",
+            "downloading the release failed (exit status: 16)",
+            "The connection to objects.example broke off. Try again.",
+            "A secure connection to github.com could not be established.",
+            "The release server has no asset at https://x/y.",
+        ):
+            with self.subTest(transient=transient):
+                self.assertEqual(canary.classify_update_failure(transient), "not run")
+        for real_failure in (
+            "release signature verification failed",
+            "daemon exited with status 1",
+            "installer family settlement timed out",
+            "Daemon inventory verification timed out",
+            "the release signature is malformed",
+            "release metadata names unexpected files",
+            "downloading the release exceeds its size limit",
+        ):
+            with self.subTest(real_failure=real_failure):
+                self.assertEqual(canary.classify_update_failure(real_failure), "failed")
 
     def test_version_matches_both_legacy_and_hashed_trees(self):
         self.assertTrue(canary.version_matches_tree("/tmp/x/versions/0.2.19/bin/cagents-ui", "0.2.19"))
@@ -296,6 +335,58 @@ class ClassificationAndVersionTreeTests(unittest.TestCase):
             session.cli = lambda *_a, **_kw: (0, ["not-a-dict"], "[]", "")
             session.capture_chat_diagnostics("agent-1", "non-dict")
             self.assertTrue((session.output_dir / "diagnostics/chat-non-dict.json").is_file())
+
+    def test_the_command_may_follow_the_service_later_but_has_to_follow(self):
+        with tempfile.TemporaryDirectory(prefix="canary-command-") as tmp, patch.object(canary.time, "sleep"):
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.21", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+            session.from_version = "0.2.20"
+
+            def says(*answers, rc=0):
+                left = list(answers)
+                session.cli = lambda *_a, **_kw: (rc, None, left.pop(0) if len(left) > 1 else left[0], "")
+
+            says("cagents 0.2.20\n", "cagents 0.2.20\n", "cagents 0.2.21\n")
+            session.verify_command_version(within=60.0)
+            says("cagents 0.2.21\n")
+            session.verify_command_version()
+            # Not at once where it has to be, never, neither of the two, and no answer.
+            says("cagents 0.2.20\n")
+            for within in (0.0, 0.05):
+                with self.assertRaisesRegex(canary.CanaryError, "is 'cagents 0.2.20', expected cagents 0.2.21"):
+                    session.verify_command_version(within=within)
+            says("cagents 0.2.19\n")
+            with self.assertRaisesRegex(canary.CanaryError, "is 'cagents 0.2.19'"):
+                session.verify_command_version(within=60.0)
+            says("cagents 0.2.20\n", rc=1)
+            with self.assertRaisesRegex(canary.CanaryError, "exited 1"):
+                session.verify_command_version(within=60.0)
+
+    def test_the_new_command_has_to_reach_the_new_service(self):
+        with tempfile.TemporaryDirectory(prefix="canary-reach-") as tmp:
+            args = canary.build_parser().parse_args(
+                ["run", "--version", "0.2.21", "--output-dir", str(Path(tmp) / "out")]
+            )
+            session = canary.CanarySession(args)
+            good = {"running": True, "daemon_version": "0.2.21", "cli_version": "0.2.21"}
+
+            def answers(data, rc=0, ok=True):
+                session.cli = lambda *_a, **_kw: (rc, {"ok": ok, "data": data}, "", "no socket")
+
+            answers(good)
+            session.verify_command_reaches_service()
+            for wrong in ({**good, "running": False}, {**good, "daemon_version": "0.2.20"},
+                          {**good, "cli_version": "0.2.20"}, {"running": True}, None):
+                answers(wrong)
+                with self.subTest(wrong=wrong), self.assertRaises(canary.CanaryError) as raised:
+                    session.verify_command_reaches_service()
+                self.assertEqual(raised.exception.status, "failed")
+            for refused in ({"rc": 1}, {"ok": False}):
+                answers(good, **refused)
+                with self.subTest(refused=refused), self.assertRaisesRegex(canary.CanaryError, "no socket"):
+                    session.verify_command_reaches_service()
 
     def test_install_fixture_providers_sets_up_counting_codex_in_marked_root(self):
         with tempfile.TemporaryDirectory(prefix="cag", dir="/tmp") as tmp:
@@ -395,12 +486,68 @@ class RehearseFeedGithubAndWorkflowTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^run-name: Canary \$\{\{ inputs\.version \}\}$")
         self.assertIn("macos-15", text)
         self.assertIn("macos-26", text)
+        self.assertIn("peer-passed", text)
+        self.assertIn("steps.peer.outputs.skip != 'true'", text)
+        self.assertIn("- name: Run Apple Silicon release canary", text)
+        self.assertIn("- name: Upload Apple Silicon canary part", text)
         self.assertIn("name: canaries", text)
         self.assertIn("canaries.json", text)
         self.assertIn("if: always()", text)
         self.assertNotIn("secrets.", text)
         self.assertNotIn("contents: write", text)
         self.assertNotIn("actions: write", text)
+
+
+class PeerPassedTests(unittest.TestCase):
+    def _job(self, name, *, status="completed", conclusion="success", run_step="success", upload_step="success"):
+        return {
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "steps": [
+                {"name": "Check out the canary scripts", "conclusion": "success"},
+                {"name": "Run Apple Silicon release canary", "conclusion": run_step},
+                {"name": "Upload Apple Silicon canary part", "conclusion": upload_step},
+            ],
+        }
+
+    def test_peer_job_passed_requires_completed_run_and_part_upload(self):
+        peer = "Canary on Apple Silicon (macos-26)"
+        self.assertTrue(canary.peer_job_passed([self._job(peer)], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, status="in_progress", conclusion=None)], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, conclusion="failure", run_step="failure")], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, run_step="skipped", upload_step="skipped")], peer))
+        self.assertFalse(canary.peer_job_passed([self._job(peer, upload_step="failure")], peer))
+        self.assertFalse(canary.peer_job_passed([self._job("Canary on Apple Silicon (macos-15)")], peer))
+
+    def test_cmd_peer_passed_returns_zero_only_when_peer_passed_and_fails_open(self):
+        peer = "Canary on Apple Silicon (macos-26)"
+        argv = [
+            "peer-passed",
+            "--repository", "CarsonBurke/cagents",
+            "--run-id", "12345",
+            "--run-attempt", "1",
+            "--peer-job", peer,
+        ]
+        passed_body = json.dumps({"jobs": [self._job(peer)]}).encode("utf-8")
+        with patch.object(canary, "http_get_bytes", return_value=(200, passed_body)) as mock_get:
+            self.assertEqual(canary.main(argv), 0)
+            self.assertIn("/actions/runs/12345/attempts/1/jobs?per_page=100", mock_get.call_args.args[0])
+
+        pending_body = json.dumps({"jobs": [self._job(peer, status="in_progress", conclusion=None)]}).encode("utf-8")
+        with patch.object(canary, "http_get_bytes", return_value=(200, pending_body)):
+            self.assertEqual(canary.main(argv), 1)
+
+        with patch.object(canary, "http_get_bytes", return_value=(502, b"bad gateway")):
+            self.assertEqual(canary.main(argv), 1)
+
+        with patch.object(canary, "http_get_bytes", side_effect=OSError("network down")):
+            self.assertEqual(canary.main(argv), 1)
+
+        bad_repo = [
+            "peer-passed", "--repository", "not a repo", "--run-id", "1", "--run-attempt", "1", "--peer-job", peer
+        ]
+        self.assertEqual(canary.main(bad_repo), 1)
 
 
 if __name__ == "__main__":

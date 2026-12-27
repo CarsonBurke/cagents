@@ -23,6 +23,7 @@ use crate::{
         chat::{
             REACHED, Reached,
             background_close::{Journal, WriteRetry},
+            transcript_flush::{self, tests::flushed_lengths},
         },
         client::process_request,
         delivery::DeliveryQueue,
@@ -438,9 +439,10 @@ impl Limited {
             // A run is held before the turn that ran out settles, and until
             // then a pass finds no stop to follow.
             let waits = with_registry(&self.host, |registry| registry.limit_waits()).unwrap();
-            if held_runs(&self.host)
-                .unwrap()
+            let (held, unattached) = held_runs(&self.host).unwrap();
+            if held
                 .values()
+                .chain(&unattached)
                 .any(|held| !waits.iter().any(|wait| wait.run == Some(held.run)))
             {
                 return false;
@@ -2742,6 +2744,10 @@ fn a_mode_that_a_killed_helper_saved_counts_before_the_one_kept() {
 /// A process with a helper of its own leaves that when it is paused, which
 /// doesn't count as the conversation still running.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     if isolated_retained() {
         return;
@@ -2763,6 +2769,10 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
 /// The account found for a conversation whose own was removed can begin to bill
 /// each use after that. Nothing opens it there until it doesn't any more.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_conversation_is_not_opened_under_an_account_that_has_begun_to_bill() {
     if isolated_retained() {
         return;
@@ -4174,11 +4184,18 @@ fn a_held_run_no_limit_stops_any_more_waits_for_what_a_person_lined_up() {
     eventually("its turn settling", || {
         handle.finished_at().is_some() && handle.takes_courier()
     });
-    let held = held_runs(&agent.chat.host).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let stopped = held[&chat].stopped_ms;
     let look = |at| {
         let (mut held, limits) = (held.clone(), BTreeMap::new());
-        Continuations::default().settle_held(&agent.chat.host, &mut held, &[], &limits, at)
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held,
+            &unattached,
+            &[],
+            &limits,
+            at,
+        )
     };
     let until = after(stopped, FOLLOW_UP_FIRST);
     assert_eq!(look(after(stopped, RETRY)), Some(until));
@@ -6420,6 +6437,45 @@ fn begins_anew(to: Goes) {
     agent.stops(run);
 }
 
+/// Claude Code leaves it to the kernel to write its file out, so the daemon has
+/// the disk keep what a turn added.
+#[test]
+fn what_a_turn_wrote_is_flushed() {
+    if isolated("host::agent_execution::continuation::tests::what_a_turn_wrote_is_flushed")
+        .is_some()
+    {
+        return;
+    }
+    let chat = Limited::worked();
+    let history = chat.history(&chat.accounts.default).canonicalize().unwrap();
+    let services = chat.host.services();
+    services.set_transcript_flush(Some(transcript_flush::start().unwrap()));
+    chat.prompt(chat.chat.id, "Hello again");
+    eventually("the second turn", || chat.prompts().len() == 2);
+    let kept = std::fs::read_to_string(&history).unwrap() + TOOL_RAN;
+    std::fs::write(&history, &kept).unwrap();
+    let length = u64::try_from(kept.len()).unwrap();
+    eventually("what the turn added being flushed", || {
+        flushed_lengths(&history).last() == Some(&length)
+    });
+}
+
+/// The daemon that heard of the last answer may have gone before it flushed it.
+#[test]
+fn a_chat_that_outlived_a_daemon_is_flushed_by_the_next() {
+    if isolated("host::agent_execution::continuation::tests::a_chat_that_outlived_a_daemon_is_flushed_by_the_next").is_some() {
+        return;
+    }
+    let chat = Limited::worked();
+    let history = chat.history(&chat.accounts.default).canonicalize().unwrap();
+    let services = chat.host.services();
+    services.set_transcript_flush(Some(transcript_flush::start().unwrap()));
+    chat.host.lock().unwrap().chat_reattached(chat.chat.id);
+    eventually("the conversation being flushed", || {
+        !flushed_lengths(&history).is_empty()
+    });
+}
+
 #[test]
 fn a_conversation_lost_with_the_power_begins_anew_with_its_prompt() {
     if isolated("host::agent_execution::continuation::tests::a_conversation_lost_with_the_power_begins_anew_with_its_prompt").is_some() {
@@ -6438,6 +6494,10 @@ fn a_conversation_lost_with_the_power_during_an_update_begins_anew_with_its_prom
 
 /// As installed, where whoever opens it waits for its name before the prompt.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
 fn a_conversation_lost_with_the_power_begins_anew_in_a_helper_of_its_own() {
     if isolated_retained() {
         return;
@@ -9173,10 +9233,18 @@ fn a_persons_own_turn_goes_on_after_a_kill_between_the_two_ends() {
 
     // A fresh daemon settles the held run using `Left.ended_turn` (the run's
     // own turn), never the person's newer turn currently on the handle.
-    let mut held = held_runs(&agent.chat.host).unwrap();
-    Continuations::default().settle_held(&agent.chat.host, &mut held, &[], &BTreeMap::new(), now());
+    let (mut held, unattached) = held_runs(&agent.chat.host).unwrap();
+    Continuations::default().settle_held(
+        &agent.chat.host,
+        &mut held,
+        &unattached,
+        &[],
+        &BTreeMap::new(),
+        now(),
+    );
     assert_eq!(run_ended(&agent.chat.host, run).state, RunState::Failed);
-    assert!(held_runs(&agent.chat.host).unwrap().is_empty());
+    let (remaining_held, remaining_unattached) = held_runs(&agent.chat.host).unwrap();
+    assert!(remaining_held.is_empty() && remaining_unattached.is_empty());
     assert!(agent.chat.wait().is_none());
     assert!(agent.registry(|registry| {
         registry
@@ -9488,12 +9556,13 @@ fn a_run_goes_on_where_it_was_once_no_limit_stops_it() {
     }
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
-    let held = held_runs(&agent.chat.host).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let since = held[&agent.chat.chat.id].stopped_ms;
     let look = |at| {
         Continuations::default().settle_held(
             &agent.chat.host,
             &mut held.clone(),
+            &unattached,
             &[],
             &BTreeMap::new(),
             at,
@@ -9530,15 +9599,16 @@ fn a_held_run_ends_once_its_conversation_has_another_process() {
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
     let chat = agent.chat.chat.id;
-    let mut held = held_runs(&agent.chat.host).unwrap();
+    let (mut held, unattached) = held_runs(&agent.chat.host).unwrap();
     let waiting = held.get_mut(&chat).unwrap();
     // The one there now is idle and shows no limit, which is what lets a run
     // go on in the process it stopped in.
-    waiting.session = TerminalId::new();
+    waiting.session = Some(TerminalId::new());
     let sure = after(waiting.stopped_ms, RETRY);
     let due = Continuations::default().settle_held(
         &agent.chat.host,
         &mut held,
+        &unattached,
         &[],
         &BTreeMap::new(),
         sure,
@@ -9619,7 +9689,7 @@ fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
     }
     let agent = LimitedAgent::new(|_, _| {});
     let run = agent.stopped_and_undecided();
-    let held = held_runs(&agent.chat.host).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
     let limits = BTreeMap::from([(
         agent.chat.chat.id,
         UsageLimit {
@@ -9629,7 +9699,14 @@ fn a_held_run_ends_when_it_is_too_old_to_start_by_itself() {
         },
     )]);
     let look = |at| {
-        Continuations::default().settle_held(&agent.chat.host, &mut held.clone(), &[], &limits, at)
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &unattached,
+            &[],
+            &limits,
+            at,
+        )
     };
     let last = after(held[&agent.chat.chat.id].stopped_ms, RECENT);
     assert_eq!(look(last), Some(last + 1));
@@ -15250,4 +15327,228 @@ fn asking_lost_helper_fails_closed_immediately_without_spinning() {
 
     let _ = crate::host::finish_chat_shutdown(&host2);
     let _ = crate::host::finish_chat_shutdown(&fixture.host);
+}
+
+/// Non-automation `agent send` queued behind sign-in stays held (does not
+/// cascade queued prompts behind it), reports the wait reason in `status`,
+/// and resumes once on `Event::LoginRecovered`.
+#[test]
+fn a_queued_agent_send_behind_sign_in_stays_held_and_resumes_once_on_login_recovery() {
+    if isolated("host::agent_execution::continuation::tests::a_queued_agent_send_behind_sign_in_stays_held_and_resumes_once_on_login_recovery").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent
+        .chat
+        .accounts
+        .keep(&agent.chat.accounts.default, UsageStatus::NeedsLogin, 0.0);
+    let first = agent.submit("SIGNED_OUT");
+    eventually("the signed-out run being held", || agent.is_held(first));
+    let second = agent.submit("Follow up after sign-in");
+    agent.chat.scan();
+
+    // Run 1 stays held and Run 2 stays queued behind it without cascading.
+    assert!(agent.is_held(first));
+    assert_eq!(
+        agent.registry(|registry| registry.run_ahead_of(second).unwrap()),
+        Some(first)
+    );
+    assert_eq!(agent.chat.prompts().len(), 2);
+
+    // `Operation::Status` surfaces the held head's wait reason on Run 2.
+    let Reply::Status { run, .. } = process(
+        &agent.chat.host,
+        Authority::default(),
+        Operation::Status(agent.agent),
+    )
+    .unwrap() else {
+        panic!("expected status reply");
+    };
+    assert_eq!(run.id, second);
+    assert_eq!(run.state, RunState::Accepted);
+    let diagnostic = run.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        diagnostic.starts_with("Queued behind an earlier run: Waiting for Claude Code sign-in"),
+        "{diagnostic}"
+    );
+
+    // Recovering login wakes the held head via `Event::LoginRecovered`, carries
+    // it on once with `CONTINUE_SIGNED_IN`, and then advances Run 2.
+    let handle = agent.chat.handle(agent.chat.chat.id);
+    std::fs::write(agent.chat.root.join("signed-in"), "").unwrap();
+    agent.chat.command(
+        agent.chat.chat.id,
+        Command::ResumeAfterLogin {
+            failure: handle.failure().unwrap(),
+            expected: None,
+        },
+    );
+    eventually("login recovery clearing the failure", || {
+        handle.failure().is_none()
+    });
+    assert!(
+        !agent.registry(|registry| registry.agent_is_interactive(agent.agent).unwrap()),
+        "verifying login recovery must not take over the agent"
+    );
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
+    let stopped = held[&agent.chat.chat.id].stopped_ms;
+    let sure = after(stopped, RETRY);
+    let look = |at| {
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &unattached,
+            &[],
+            &BTreeMap::new(),
+            at,
+        )
+    };
+    assert_eq!(look(stopped), Some(sure));
+    assert!(agent.is_held(first));
+    assert_eq!(look(sure), None);
+    assert!(!agent.is_held(first));
+
+    assert_eq!(
+        run_ended(&agent.chat.host, first).state,
+        RunState::Succeeded
+    );
+    assert_eq!(
+        run_ended(&agent.chat.host, second).state,
+        RunState::Succeeded
+    );
+    let prompts = agent.chat.prompts();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert!(prompts[2].contains(chat::CONTINUE_SIGNED_IN), "{prompts:?}");
+    assert!(
+        prompts[3].contains("Follow up after sign-in"),
+        "{prompts:?}"
+    );
+}
+
+/// Non-automation `agent send` queued behind a missing/unexecutable CLI holds
+/// Run 1 with a clear wait diagnostic (does not cascade Run 2+), and resumes
+/// both prompts once the CLI is executable again.
+#[test]
+fn a_queued_agent_send_behind_a_missing_cli_stays_held_and_resumes_once_restored() {
+    use std::os::unix::fs::PermissionsExt;
+    if isolated("host::agent_execution::continuation::tests::a_queued_agent_send_behind_a_missing_cli_stays_held_and_resumes_once_restored").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    agent
+        .chat
+        .accounts
+        .keep(&agent.chat.accounts.default, UsageStatus::Ok, 0.1);
+    let id = agent.chat.chat.id;
+    agent.chat.save_pane(agent.chat.session(id));
+    pause(&agent.chat.handle(id));
+
+    // Break the provider executable so reopening fails before any prompt goes.
+    let cli = agent.chat.root.join("bin/claude");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let first = agent.submit("First prompt after CLI broke");
+    eventually("the launch-failed run being held", || agent.is_held(first));
+    let second = agent.submit("Second prompt behind launch failure");
+    agent.chat.scan();
+
+    assert!(agent.is_held(first));
+    assert_eq!(
+        agent.registry(|registry| registry.run_ahead_of(second).unwrap()),
+        Some(first)
+    );
+    let Reply::Status { run, .. } = process(
+        &agent.chat.host,
+        Authority::default(),
+        Operation::Status(agent.agent),
+    )
+    .unwrap() else {
+        panic!("expected status reply");
+    };
+    assert_eq!(run.id, second);
+    assert_eq!(run.state, RunState::Accepted);
+    let diagnostic = run.result.diagnostic.as_deref().unwrap_or_default();
+    assert!(
+        diagnostic.starts_with(
+            "Queued behind an earlier run: Waiting because Claude Code could not start"
+        ),
+        "{diagnostic}"
+    );
+
+    // Restoring the CLI respects the initial backoff, then releases Run 1 and
+    // Run 2 once each.
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (held, unattached) = held_runs(&agent.chat.host).unwrap();
+    let stopped = held[&id].stopped_ms;
+    let backoff = after(stopped, RETRY);
+    let look = |at| {
+        Continuations::default().settle_held(
+            &agent.chat.host,
+            &mut held.clone(),
+            &unattached,
+            &[],
+            &BTreeMap::new(),
+            at,
+        )
+    };
+    assert_eq!(look(stopped), Some(backoff));
+    assert!(agent.is_held(first));
+    assert_eq!(look(backoff), None);
+    assert!(!agent.is_held(first));
+
+    assert_eq!(
+        run_ended(&agent.chat.host, first).state,
+        RunState::Succeeded
+    );
+    assert_eq!(
+        run_ended(&agent.chat.host, second).state,
+        RunState::Succeeded
+    );
+    let prompts = agent.chat.prompts();
+    let count = |needle: &str| {
+        prompts
+            .iter()
+            .filter(|prompt| prompt.contains(needle))
+            .count()
+    };
+    assert_eq!(count("First prompt after CLI broke"), 1, "{prompts:?}");
+    assert_eq!(
+        count("Second prompt behind launch failure"),
+        1,
+        "{prompts:?}"
+    );
+}
+
+/// A freshly held non-Claude/Codex `Usage` run whose live handle still carries
+/// the usage limit MUST stay held even when the passed `limits` map does not
+/// yet contain the chat.
+#[test]
+fn a_freshly_held_other_provider_usage_run_stays_held_when_limits_map_is_empty() {
+    if isolated("host::agent_execution::continuation::tests::a_freshly_held_other_provider_usage_run_stays_held_when_limits_map_is_empty").is_some() {
+        return;
+    }
+    let agent = LimitedAgent::new(|_, _| {});
+    let run = agent.stopped_and_undecided();
+    let chat = agent.chat.chat.id;
+    let handle = agent.chat.handle(chat);
+    eventually("its usage failure settling on the handle", || {
+        handle.failure().is_some() && handle.finished_at().is_some()
+    });
+    let (mut held, unattached) = held_runs(&agent.chat.host).unwrap();
+    let waiting = held.get_mut(&chat).unwrap();
+    waiting.agent.spec.provider = Provider::Omp;
+    let at = after(waiting.stopped_ms, RETRY);
+    let _ = Continuations::default().settle_held(
+        &agent.chat.host,
+        &mut held,
+        &unattached,
+        &[],
+        &BTreeMap::new(),
+        at,
+    );
+    assert!(
+        held.contains_key(&chat),
+        "must remain held when handle.failure() still reports a usage limit"
+    );
+    assert!(agent.is_held(run));
 }

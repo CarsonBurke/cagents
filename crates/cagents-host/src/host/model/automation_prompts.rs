@@ -595,6 +595,26 @@ impl Registry {
         }))
     }
 
+    /// Forgets that `prompts` were left for the person, who gave them back to
+    /// an automation.
+    pub(crate) fn unsettle_prompts(
+        &mut self,
+        prompts: &[(TerminalId, String)],
+    ) -> Result<(), String> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        for (session, request_id) in prompts {
+            tx.execute(
+                "DELETE FROM automation_prompt_settled WHERE session = ?1 AND request_id = ?2",
+                params![session.to_string(), request_id],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())
+    }
+
     /// Forgets the prompts settled `retention_ms` before `now_ms` or earlier.
     pub(crate) fn forget_settled_prompts(
         &self,

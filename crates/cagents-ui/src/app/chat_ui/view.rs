@@ -4,7 +4,6 @@ use super::*;
 use crate::chat::quotation::Quoted;
 use iced_accessibility::accesskit::Live;
 
-mod composer_surface;
 mod composer_view;
 mod default_footer;
 mod find_bar;
@@ -454,12 +453,8 @@ fn quote_chip_face<'a>(
     open: bool,
     trailing: f32,
 ) -> widget::Container<'a, Message, cosmic::Theme> {
-    // A long path keeps its end, which names the file.
-    let path = quote.path();
-    let path = match path.char_indices().rev().nth(ATTACHMENT_NAME_LIMIT - 1) {
-        Some((start, _)) if start > 0 => format!("…{}", &path[start..]),
-        _ => path.to_owned(),
-    };
+    // A long path keeps its end, which names the file, and fades in.
+    let path = quote.path().to_owned();
     let icon = match quote.subject() {
         Quoted::Lines => Icon::Diff,
         Quoted::Discussion => Icon::Comment,
@@ -473,10 +468,11 @@ fn quote_chip_face<'a>(
     widget::container(
         widget::row::with_children(vec![
             crate::ui_controls::passive_icon(icon, design::ROW_ICON_SIZE),
-            design::caption(path)
+            crate::ui_controls::FadeText::caption(path)
                 .font(design::transcript_name_font())
                 .class(cosmic::theme::Text::Default)
-                .wrapping(iced::widget::text::Wrapping::None)
+                .edge(crate::ui_controls::FadeEdge::Start)
+                .limit(ATTACHMENT_NAME_LIMIT)
                 .into(),
             crate::ui_controls::FadeText::caption(quote.place())
                 .limit(ATTACHMENT_NAME_LIMIT)
@@ -622,19 +618,15 @@ fn attachment_source(attachment: &Attachment) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
-/// An image attachment as one chip: its thumbnail, or an image glyph until
-/// one is loaded, beside the reference it goes by and where it came from,
-/// each in its own place rather than written over the picture. `trailing`
-/// is the room kept at its end, as for the composer's ×.
-fn image_chip(
+/// An image's thumbnail as a square with sides of `size`, or an image glyph
+/// in its place until one is loaded.
+fn thumbnail_face(
     thumbnail: Option<&iced::widget::image::Handle>,
-    title: String,
-    source: Option<&str>,
-    trailing: f32,
+    size: f32,
 ) -> Element<'static, Message> {
-    let size = Length::Fixed(ATTACHMENT_THUMBNAIL);
+    let size = Length::Fixed(size);
     let radius = (design::RADIUS_S - ATTACHMENT_THUMBNAIL_INSET / 2.0).max(2.0);
-    let picture: Element<'static, Message> = match thumbnail {
+    match thumbnail {
         Some(handle) => iced::widget::image(handle.clone())
             .width(size)
             .height(size)
@@ -647,7 +639,20 @@ fn image_chip(
         ))
         .center(size)
         .into(),
-    };
+    }
+}
+
+/// An image attachment as one chip: its thumbnail, or an image glyph until
+/// one is loaded, beside the reference it goes by and where it came from,
+/// each in its own place rather than written over the picture. `trailing`
+/// is the room kept at its end, as for the composer's ×.
+fn image_chip(
+    thumbnail: Option<&iced::widget::image::Handle>,
+    title: String,
+    source: Option<&str>,
+    trailing: f32,
+) -> Element<'static, Message> {
+    let picture = thumbnail_face(thumbnail, ATTACHMENT_THUMBNAIL);
     let mut names: Vec<Element<'static, Message>> = vec![
         crate::ui_controls::FadeText::caption(title)
             .limit(ATTACHMENT_NAME_LIMIT)
@@ -904,11 +909,8 @@ const PROMPT_MEASURE: f32 = 560.0;
 
 /// The preview height of messages inside coordinating tool cards.
 pub(super) const DELIVERY_FOLDED_HEIGHT: f32 = 180.0;
-/// The lines of a notice's event shown before it is opened.
-pub(super) const NOTICE_LINES: usize = 3;
-/// The characters of a notice's event shown before it is opened, so a single
-/// line too long to read at a glance cannot wrap down the transcript either.
-pub(super) const NOTICE_CHARS: usize = 480;
+#[cfg(test)]
+pub(super) use super::prompt::{NOTICE_CHARS, NOTICE_LINES};
 
 #[cfg(test)]
 const MESSAGE_ACTION_HEIGHT: f32 = 24.0;
@@ -1199,6 +1201,7 @@ struct MainTranscriptKey {
     theme_hash: u64,
     has_header_above: bool,
     transcript_clearance_bits: u32,
+    under_toggle: bool,
     follow_end: bool,
     aliases: RcIdentity<scroll::Aliases>,
     restoration_pending: bool,
@@ -1832,8 +1835,9 @@ enum QueueTiming {
     /// At the turn's next step, which waits for the provider to finish
     /// compacting the conversation.
     AfterCompaction,
-    /// Sent into the running turn, which the agent reads at its next step;
-    /// it can no longer be taken back.
+    /// Already handed to the running turn or provider process, which the agent
+    /// reads at its next step; it renders under the unified `"Next step"`
+    /// timing label while explaining that it can no longer be taken back.
     WithAgent,
     NextTurn,
     /// Held here while an update waits to be installed.
@@ -1891,7 +1895,7 @@ impl QueueTiming {
         after_stop: Option<Self>,
     ) -> Self {
         match (delivery, send_now, after_stop) {
-            // Already sent, it goes nowhere else, whatever else is asked.
+            // Already handed to the agent, it goes nowhere else, whatever else is asked.
             (chat::QueueDelivery::WithAgent, _, _) => Self::WithAgent,
             _ if recalling => Self::Returning,
             (_, _, Some(after_stop)) => after_stop,
@@ -1984,9 +1988,8 @@ impl QueueTiming {
     /// When the message goes, in the few words its row ends with.
     fn words(self) -> &'static str {
         match self {
-            Self::NextStep => "Next step",
+            Self::NextStep | Self::WithAgent => "Next step",
             Self::AfterCompaction => "After compaction",
-            Self::WithAgent => "Sent",
             Self::NextTurn => "Next turn",
             Self::AfterUpdate => "After the update",
             Self::WithUsage => "Waiting for usage",
@@ -2017,7 +2020,7 @@ impl QueueTiming {
     /// `None` for one already on its way somewhere, or asked to be.
     fn turn(self) -> Option<u8> {
         match self {
-            Self::NextStep | Self::AfterCompaction => Some(0),
+            Self::NextStep | Self::AfterCompaction | Self::WithAgent => Some(0),
             Self::NextTurn
             | Self::AfterUpdate
             | Self::WithUsage
@@ -2032,11 +2035,7 @@ impl QueueTiming {
             | Self::AfterStop
             | Self::HeldByStop
             | Self::Check => Some(1),
-            Self::WithAgent
-            | Self::Leaving
-            | Self::Overdue
-            | Self::Returning
-            | Self::Unconfirmed(_) => None,
+            Self::Leaving | Self::Overdue | Self::Returning | Self::Unconfirmed(_) => None,
         }
     }
 }
@@ -2225,9 +2224,46 @@ fn queue_hover(text: &str) -> Cow<'_, str> {
     format!("{}…", start.trim_end()).into()
 }
 
+/// The size of a picture on a queue row, and how many one shows.
+const QUEUE_THUMBNAIL: f32 = 20.0;
+const QUEUE_ROW_PICTURES: usize = 3;
+
+/// The `attachments` a queue row shows as pictures ahead of its words.
+pub(super) fn queue_row_pictures(attachments: &[Attachment]) -> impl Iterator<Item = &Attachment> {
+    attachments
+        .iter()
+        .filter(|attachment| is_image_attachment(attachment))
+        .take(QUEUE_ROW_PICTURES)
+}
+
+/// What the other `attachments` are called, which a queue row counts at its
+/// end.
+fn queue_row_files(attachments: &[Attachment]) -> Vec<String> {
+    let pictures: Vec<&Attachment> = queue_row_pictures(attachments).collect();
+    attachments
+        .iter()
+        .filter(|attachment| !pictures.contains(attachment))
+        .map(attachment_title)
+        .collect()
+}
+
+/// `text` without the `[Image N]` references it opens with to `pictures`,
+/// which stand there themselves.
+fn after_pictures<'t>(text: &'t str, pictures: &[&Attachment]) -> &'t str {
+    let mut rest = text.trim_start();
+    while let Some(after) = pictures.iter().find_map(|picture| {
+        let token = picture.reference.as_ref()?.token();
+        rest.strip_prefix(token.as_str())
+    }) {
+        rest = after.trim_start();
+    }
+    rest
+}
+
 /// What a queue row shows beside its message, which depends on the rest of
 /// the queue.
 struct QueueRowEnds<'a> {
+    thumbnails: &'a thumbnails::Cache,
     /// Its place in the order the messages go, instead of its timing's glyph.
     place: Option<usize>,
     /// When it goes, where the row says so.
@@ -2281,7 +2317,14 @@ fn queue_sentence(status: &str) -> String {
 /// why it waits, and copying it is in the row's menu.
 fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Message> {
     let files = row.files();
-    let preview: Cow<'a, str> = row.title().into_owned().into();
+    let pictures: Vec<&Attachment> = queue_row_pictures(row.attachments).collect();
+    let title = row.title();
+    let preview: Cow<'a, str> = match after_pictures(&title, &pictures) {
+        // A message of images alone still names them.
+        "" => title.into_owned(),
+        words => words.to_owned(),
+    }
+    .into();
     let QueueRow {
         key: _,
         timing,
@@ -2365,8 +2408,9 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
     if !quotes.is_empty() {
         marks.push(counted(Icon::Diff, quotes.len(), quoted));
     }
-    if marks_files {
-        marks.push(counted(Icon::Attachment, attachments.len(), files));
+    let others = queue_row_files(attachments);
+    if marks_files && !others.is_empty() {
+        marks.push(counted(Icon::Attachment, others.len(), others.join(", ")));
     }
     let unconfirmed = matches!(
         timing,
@@ -2410,7 +2454,19 @@ fn queue_row<'a>(row: QueueRow<'a>, ends: QueueRowEnds<'a>) -> Element<'a, Messa
         selected: false,
     };
     let title = crate::interaction::tooltip(
-        crate::ui_controls::fade_text(preview).width(Length::Fill),
+        widget::row::with_children(
+            pictures
+                .iter()
+                .map(|picture| {
+                    thumbnail_face(ends.thumbnails.handle(&picture.path), QUEUE_THUMBNAIL)
+                })
+                .chain([crate::ui_controls::fade_text(preview)
+                    .width(Length::Fill)
+                    .into()])
+                .collect::<Vec<_>>(),
+        )
+        .spacing(step::GAP_XS)
+        .align_y(Alignment::Center),
         whole,
     );
     let mut end = crate::ui_controls::row_end(
@@ -2587,22 +2643,6 @@ enum CompletionKey {
     Dismiss,
 }
 
-/// What the composer says of the skills a draft names that `reach` leaves
-/// unloaded, or `None` when it loads them all.
-fn unloaded_hint(unloaded: &[&str], reach: chat::SkillReach) -> Option<String> {
-    let rule = match reach {
-        _ if unloaded.is_empty() => return None,
-        chat::SkillReach::Leading => "only a skill that starts the message is loaded with it",
-        chat::SkillReach::First => "only the first skill a message names is loaded with it",
-        chat::SkillReach::Anywhere => return None,
-    };
-    let verb = if unloaded.len() == 1 { "goes" } else { "go" };
-    Some(format!(
-        "{} {verb} as plain text: {rule}",
-        unloaded.join(", ")
-    ))
-}
-
 /// The completion list as the keyboard sees it: the highlighted choice,
 /// and whether Enter chooses it.
 #[derive(Debug, Clone)]
@@ -2739,13 +2779,13 @@ fn completion_row<'a>(
         match full_label.rsplit_once('/') {
             Some((dir, file)) if !dir.is_empty() && !file.is_empty() => (
                 Cow::Owned(file.to_owned()),
-                crate::ui_controls::FadeEdge::Middle,
+                crate::ui_controls::FadeEdge::End,
                 Cow::Owned(dir.to_owned()),
                 crate::ui_controls::FadeEdge::Start,
             ),
             _ => (
                 full_label,
-                crate::ui_controls::FadeEdge::Middle,
+                crate::ui_controls::FadeEdge::End,
                 Cow::Borrowed(row.description),
                 crate::ui_controls::FadeEdge::End,
             ),
@@ -4108,16 +4148,17 @@ impl Cagents {
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
         let in_box = self.quick_chat.card(card).is_some();
-        // The pane's own inspector toggle and split-view controls stay hidden
-        // at rest and fade in on top-band hover or keyboard focus, so resting
-        // transcripts and messages reserve no trailing gap. Only active
-        // transient top bars (Find bar, Image viewer toolbar) clear the corner
-        // pill so their right-edge buttons remain clickable.
-        let trailing_clearance = 0.0;
-        let transient_bar_clearance = if in_box {
-            0.0
+        // The conversation starts clear of the inspector toggle, and scrolls
+        // beneath it and the split-view controls, so its messages keep to the
+        // composer's edge. The bars over it (Find bar, Image viewer toolbar)
+        // end beside both, so their buttons remain clickable.
+        let (trailing_clearance, transient_bar_clearance) = if in_box {
+            (0.0, 0.0)
         } else {
-            self.pane_corner_clearance(card)
+            (
+                self.inspector_toggle_clearance(card, super::layout::READING_COLUMN),
+                self.pane_corner_clearance(card),
+            )
         };
         if let Some(done) = self.unnamed_agent_view(card) {
             return done;
@@ -4132,6 +4173,7 @@ impl Cagents {
                 } else {
                     0.0
                 };
+                runtime.under_toggle.set(trailing_clearance);
                 let place = self.chat_place(runtime);
                 let accounts = self.composer_accounts(runtime);
                 // A draft chooses among every provider it could start on,
@@ -4358,17 +4400,18 @@ struct Place {
     fitted: bool,
 }
 
-/// How much of a command an agent waits on its caption names. The caption
-/// shares its row with the agent's name, which comes first.
+/// How much of a command an agent waits on its row shows before the rest
+/// fades. The caption shares its row with the agent's name, which comes
+/// first.
 const BACKGROUND_WORK_CHARS: usize = 24;
 
 /// How a caption naming one command an agent waits on starts.
 const WAITING_ON: &str = "Waiting on ";
 
-/// The longest an agent's caption runs: one naming the command it waits on,
-/// with the ellipsis a cut command ends with. A row holds its status to
-/// this, so it says what the agent's tab says. `WAITING_ON` is ASCII, so its
-/// length in bytes is its length in characters.
+/// The most of an agent's caption its row shows: one naming the command it
+/// waits on, as far as [`BACKGROUND_WORK_CHARS`] of it and a character more
+/// that the fade dims. `WAITING_ON` is ASCII, so its length in bytes is its
+/// length in characters.
 pub(super) const AGENT_CAPTION_CHARS: usize = WAITING_ON.len() + BACKGROUND_WORK_CHARS + 1;
 const _: () = assert!(WAITING_ON.is_ascii());
 
@@ -4466,11 +4509,9 @@ fn delivery_message_line(
     }
     let preview = preview?;
     let kept = match title.strip_prefix(kind.verb()).map(str::trim_start) {
-        Some(name) if !name.is_empty() => format!(
-            "{} {}",
-            kind.verb(),
-            Runtime::short_description(name, super::coordination::LABEL_CHARS)
-        ),
+        Some(name) if !name.is_empty() => {
+            format!("{} {}", kind.verb(), super::coordination::kept_name(name))
+        }
         _ => title.to_owned(),
     };
     Some(disclosure::Headline::Line {
@@ -5198,16 +5239,15 @@ fn dollars(microusd: u64) -> String {
 
 fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String, String) {
     let amount = dollars(estimate.microusd);
-    let label = format!(
-        "{amount} est.{}",
-        if estimate.partial { " · observed" } else { "" }
-    );
+    let label = format!("{amount} est.");
     let mut tooltip = format!(
-        "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked {}. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.",
+        "What this chat's tokens cost at API prices, as of {}, without tool fees. A ChatGPT plan isn't billed by the token.",
         crate::chat::pricing::RATES_CHECKED
     );
     if estimate.partial {
-        tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
+        tooltip.push_str(
+            " Some of its usage couldn't be priced exactly, so the real total may differ.",
+        );
     }
     (label, tooltip)
 }

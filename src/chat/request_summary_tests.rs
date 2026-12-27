@@ -693,7 +693,10 @@ fn a_change_of_files_reads_as_the_folder_it_asks_for_or_what_becomes_of_them() {
         "Edit a.rs (+1 more, moves 1)"
     );
     assert_eq!(
-        read(Vec::new(), vec![deleted(), deleted()]),
+        read(
+            Vec::new(),
+            vec![deleted(), change("/work/shop/c.rs", ChangeKind::Deleted)]
+        ),
         "Delete b.rs (+1 more, deletes 1)"
     );
     assert_eq!(read(Vec::new(), vec![moved]), "Move old.rs \u{2192} new.rs");
@@ -1307,6 +1310,23 @@ fn a_secret_beside_a_command_is_never_shown() {
         read("env:\n  STRIPE_KEY: sk_live_abc"),
         "mcp__ci__run: env: \u{2026}"
     );
+}
+
+/// Several edits of one file are one file, not more of them.
+#[test]
+fn edits_of_one_file_are_not_more_files() {
+    let edits = |paths: &[&str]| {
+        let subject = Subject {
+            changes: paths
+                .iter()
+                .map(|path| change(path, ChangeKind::Updated))
+                .collect(),
+            ..Subject::default()
+        };
+        parted("", subject).headline()
+    };
+    assert_eq!(edits(&["a.rs", "a.rs", "a.rs"]), "Edit a.rs");
+    assert_eq!(edits(&["a.rs", "b.rs", "a.rs"]), "Edit a.rs (+1 more)");
 }
 
 /// A record says what else was asked, as the line did.

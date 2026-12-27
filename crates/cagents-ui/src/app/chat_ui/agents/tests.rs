@@ -861,17 +861,22 @@ fn showing_a_section_opens_the_inspector_on_it() {
     }
 }
 
-/// The Agents and Scheduled sections follow Work, each left out until it
+/// The Agents, Running and Scheduled sections follow Work, each left out until it
 /// has something to list.
 #[test]
-fn agents_and_scheduled_sections_show_only_with_something_to_list() {
+fn agents_running_and_scheduled_sections_show_only_with_something_to_list() {
     use crate::app::context_sections::Section;
     let (mut app, target, _handle) = mounted_chat(&[]);
     let card = target.card;
     let shown = |app: &Cagents| {
         app.context_section_order(card)
             .into_iter()
-            .filter(|section| matches!(section, Section::Agents | Section::Scheduled))
+            .filter(|section| {
+                matches!(
+                    section,
+                    Section::Agents | Section::Running | Section::Scheduled
+                )
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(shown(&app), []);
@@ -891,6 +896,19 @@ fn agents_and_scheduled_sections_show_only_with_something_to_list() {
         Arc::make_mut(&mut runtime.snapshot).subagents = vec![child("done", Succeeded, false)];
     }
     assert_eq!(shown(&app), [Section::Agents, Section::Scheduled]);
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).left_running =
+            crate::agent::background::Tasks::new([crate::agent::background::Task::new(
+                None,
+                "npm run dev",
+                true,
+            )]);
+    }
+    assert_eq!(
+        shown(&app),
+        [Section::Agents, Section::Running, Section::Scheduled]
+    );
     let all = app.context_section_order(card);
     let agents = all.iter().position(|section| *section == Section::Agents);
     if let Some(work) = all.iter().position(|section| *section == Section::Work) {
@@ -1383,6 +1401,139 @@ fn opening_a_started_agent_goes_to_its_pane() {
     }
 }
 
+/// One that ended before it started has no pane to show. Its row opens its
+/// whole prompt in a new chat, unsent, where it can be started again.
+#[test]
+fn an_agent_that_never_started_opens_its_prompt_in_a_new_chat() {
+    use crate::agent_execution::{Accepted, Agent, Destination, Run, State, Submit, Submitted};
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let folder = tempfile::tempdir().unwrap();
+    let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
+    agent.spec.target.directory = folder.path().to_owned();
+    app.workspace_model.agents.push(agent.clone());
+    let mut child = started("Builder", State::Failed, false, 1_000, Some(2_000));
+    child.agent = agent.id;
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    with_started(runtime, vec![child.clone()]);
+    let rows = row_names(runtime);
+    let (_, name) = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(&child))
+        .expect("its row is a control");
+    assert!(name.contains("its prompt in a new chat"), "{name}");
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, agent.id)));
+    assert!(app.status.take().is_none(), "it is not said to wait");
+
+    let prompt = "Fix the build\n\nThen run its tests, and say what you changed.";
+    let read = |agent: &Agent| Action::UnstartedAgentRead {
+        target,
+        agent: agent.id,
+        read: Ok(Some(Box::new(Submitted {
+            request: Submit {
+                name: None,
+                destination: Destination::New(agent.spec.clone()),
+                prompt: prompt.into(),
+                idempotency_key: "spawned".into(),
+            },
+            accepted: Accepted {
+                agent: agent.clone(),
+                run: Run {
+                    id: child.run.id,
+                    agent: agent.id,
+                    state: State::Failed,
+                    revision: 1,
+                    accepted_ms: 1_000,
+                    started_ms: None,
+                    finished_ms: None,
+                    provider_key: None,
+                    result: Default::default(),
+                },
+                created: false,
+            },
+        }))),
+    };
+    // The daemon has something of it, or it still waits: shown as any other.
+    let cards = app.cards.len();
+    drop(app.handle_chat_ui(Action::UnstartedAgentRead {
+        target,
+        agent: agent.id,
+        read: Ok(None),
+    }));
+    let notice = format!("{:?}", app.status.take().expect("a notice"));
+    assert!(notice.contains("has not started yet"), "{notice}");
+    assert_eq!(app.cards.len(), cards);
+
+    drop(app.handle_chat_ui(read(&agent)));
+    let opened = app.workspace.focused().expect("the new chat is shown");
+    assert_ne!(opened, target.card);
+    let Some(CardRuntime::Chat(draft)) = app.cards.get(&opened) else {
+        panic!("a chat");
+    };
+    assert!(draft.is_draft(), "nothing is sent");
+    assert_eq!(draft.composer.text().trim_end(), prompt);
+    assert_eq!(draft.session.launch.recipe.working_directory, folder.path());
+
+    // Pressed again, that chat is shown rather than another opened.
+    let cards = app.cards.len();
+    drop(app.handle_chat_ui(read(&agent)));
+    assert_eq!(app.cards.len(), cards);
+    assert_eq!(app.workspace.focused(), Some(opened));
+
+    // Another provider's agent, asked the same in the same folder, gets a chat
+    // of its own, and each goes back to its own.
+    let mut other = agent.clone();
+    other.id = crate::model::AgentId::new();
+    other.spec.provider = Provider::Codex;
+    drop(app.handle_chat_ui(read(&other)));
+    let beside = app.workspace.focused().expect("the new chat is shown");
+    assert_ne!(beside, opened);
+    for (agent, chat, provider) in [
+        (&agent, opened, Provider::Claude),
+        (&other, beside, Provider::Codex),
+    ] {
+        drop(app.handle_chat_ui(read(agent)));
+        assert_eq!(app.workspace.focused(), Some(chat));
+        let Some(CardRuntime::Chat(draft)) = app.cards.get(&chat) else {
+            panic!("a chat");
+        };
+        assert_eq!(draft.session.launch.provider, provider);
+    }
+    assert_eq!(app.cards.len(), cards + 1);
+}
+
+/// An agent in a terminal that finished, whose console was put away and whose
+/// pane isn't loaded, has done what it was asked: no press offers its prompt.
+#[test]
+fn a_finished_terminal_agent_opens_no_prompt() {
+    use crate::agent_execution::{Agent, HostedSession, State, Surface};
+    let (mut app, target, _handle) = mounted_chat(&[]);
+    let mut agent = Agent::fixture_placed_in(crate::model::ChannelId::new());
+    let CardKind::Terminal(console) = crate::app::tests::terminal_card_state().kind else {
+        unreachable!()
+    };
+    agent.spec.surface = Surface::Terminal;
+    let session = console.id;
+    agent.session = Some(HostedSession::Terminal(console));
+    app.workspace_model.agents.push(agent.clone());
+    let mut child = started("Builder", State::Succeeded, false, 1_000, Some(2_000));
+    child.agent = agent.id;
+    child.session = Some(session);
+    assert!(!may_never_have_run(&child));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    with_started(runtime, vec![child.clone()]);
+    let rows = row_names(runtime);
+    let (_, name) = rows
+        .iter()
+        .find(|(id, _)| *id == started_control(&child))
+        .expect("its row is a control");
+    assert!(name.ends_with(", opens its pane"), "{name}");
+
+    let cards = app.cards.len();
+    drop(app.handle_chat_ui(Action::OpenStartedAgent(target, agent.id)));
+    drop(app.handle_chat_ui(Action::OpenAgent(agent.id.to_string())));
+    assert_eq!(app.cards.len(), cards, "no chat is opened");
+}
+
 /// A new listing of the agents the conversation started is read once,
 /// like a new publication.
 #[test]
@@ -1442,6 +1593,39 @@ fn subagent_bar_stop_button_describes_that_conversation_carries_on() {
         stop.node().description(),
         Some("The chat and its other subagents carry on")
     );
+}
+
+/// A row says who the agent is first and how it stands last, as a sidebar
+/// row does; one that finished well has nothing more to say.
+#[test]
+fn an_agents_state_ends_its_row() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    fn icons(at: Layout<'_>, found: &mut Vec<iced::Rectangle>) {
+        let bounds = at.bounds();
+        let size = f32::from(design::ROW_ICON_SIZE);
+        if at.children().next().is_none() && bounds.size() == iced::Size::new(size, size) {
+            found.push(bounds);
+        }
+        at.children().for_each(|child| icons(child, found));
+    }
+    const WIDTH: f32 = 320.0;
+    for (status, marked) in [(Running, true), (Failed, true), (Succeeded, false)] {
+        let (runtime, _handle) = runtime_with(vec![named("scout", "Scout", status, false)]);
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = runtime.agent_row(&runtime.snapshot.subagents[0], true);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(WIDTH, 40.0)),
+        );
+        let mut found = Vec::new();
+        icons(Layout::new(&node), &mut found);
+        assert_eq!(found.len(), usize::from(marked), "{status:?}: {found:?}");
+        for icon in found {
+            assert!(icon.x > WIDTH - 40.0, "{status:?}: {icon:?}");
+        }
+    }
 }
 
 /// #8247: a running subagent blocked by a usage limit is treated as waiting
@@ -1533,4 +1717,40 @@ fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
         !main_transcript.iter().any(|text| text == "Main chat"),
         "normal transcript card should not repeat main-conversation label: {main_transcript:?}"
     );
+}
+
+/// A long name fades where its row runs short, and the number that tells
+/// the agent from its namesakes stays whole beside it.
+#[test]
+fn a_long_name_fades_before_its_number() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    let renderer = crate::app::tests::headless_renderer();
+    let room = 120.0;
+    let name = "A very long agent name that runs well past its row";
+    for ordinal in [2, 12] {
+        let mut element = numbered_name(crate::ui_controls::fade_text, name.into(), ordinal);
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(room, 100.0),
+            ),
+        );
+        let mut parts = Layout::new(&node).children();
+        let (lead, number) = (
+            parts.next().unwrap().bounds(),
+            parts.next().unwrap().bounds(),
+        );
+        assert!(number.width > 0.0, "{ordinal}: {number:?}");
+        assert!(
+            number.x + number.width <= room + 0.5,
+            "{ordinal}: {number:?}"
+        );
+        assert!(
+            lead.x + lead.width <= number.x,
+            "{ordinal}: {lead:?} {number:?}"
+        );
+    }
 }

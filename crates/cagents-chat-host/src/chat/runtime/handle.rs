@@ -400,6 +400,12 @@ impl Handle {
     ) -> Result<super::RetirementInspection, String> {
         RemoteActor::inspect_retained_retirement(record, proof)
     }
+    pub fn retire_dead_retained_discovery(
+        record: &crate::daemon::holder_registry::Record,
+        proof: &crate::model::HostSessionProof,
+    ) -> Result<bool, String> {
+        RemoteActor::retire_dead_discovery(record, proof)
+    }
     pub fn inspect_abandoned_actor(
         record: &crate::daemon::holder_registry::Record,
         proof: &crate::model::HostSessionProof,
@@ -884,31 +890,41 @@ impl Handle {
         }
         .unwrap_or_default()
     }
-    pub fn interrupt_run(&self, run: crate::model::RunId) -> Result<(), Rejection> {
-        self.interrupt_for_daemon(Some(run))
+    /// Stops `run`'s turn as the daemon does for its own ends, at the word
+    /// of `by` where it knows who asked: what the person queued is not told
+    /// to wait.
+    pub fn interrupt_run(
+        &self,
+        run: crate::model::RunId,
+        by: Option<crate::chat::StopCause>,
+    ) -> Result<(), Rejection> {
+        self.interrupt(Some(run), false, false, by)
     }
     /// Stops the turn for the daemon's own ends, such as an update: what the
     /// person queued is not told to wait for them.
     pub fn interrupt_for_daemon(&self, run: Option<crate::model::RunId>) -> Result<(), Rejection> {
-        self.interrupt(run, false, false)
+        self.interrupt(run, false, false, Some(crate::chat::StopCause::Cagents))
     }
-    /// Stops the turn as someone asked, from outside the conversation.
+    /// Stops the turn as someone asked, from outside the conversation: `by`,
+    /// where it is known who.
     pub fn interrupt_owned(
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
-        self.interrupt(run, including_subagents, true)
+        self.interrupt(run, including_subagents, true, by)
     }
     fn interrupt(
         &self,
         run: Option<crate::model::RunId>,
         including_subagents: bool,
         by_owner: bool,
+        by: Option<crate::chat::StopCause>,
     ) -> Result<(), Rejection> {
         match &self.0 {
-            Owner::Local(local) => local.interrupt_owned(run, including_subagents, by_owner),
-            Owner::Remote(remote) => remote.interrupt(run, including_subagents, by_owner),
+            Owner::Local(local) => local.interrupt_owned(run, including_subagents, by_owner, by),
+            Owner::Remote(remote) => remote.interrupt(run, including_subagents, by_owner, by),
         }
     }
     /// The conversation's turn under way, for [`Self::interrupt_interactive_turn`].
@@ -936,13 +952,17 @@ impl Handle {
     /// Stops `turn` if it is still under way. One that ended, or whose actor
     /// was replaced, needs no stop: the follow-up can go. A turn that began
     /// after it is left alone, and refused with [`super::ANOTHER_TURN`].
-    pub fn interrupt_interactive_turn(&self, turn: &InteractiveTurn) -> Result<(), Rejection> {
+    pub fn interrupt_interactive_turn(
+        &self,
+        turn: &InteractiveTurn,
+        by: Option<crate::chat::StopCause>,
+    ) -> Result<(), Rejection> {
         if !self.same_actor(&turn.actor) {
             return Ok(());
         }
         match &self.0 {
-            Owner::Local(local) => local.interrupt_turn(turn.generation),
-            Owner::Remote(remote) => remote.interrupt_turn(turn.generation),
+            Owner::Local(local) => local.interrupt_turn(turn.generation, by),
+            Owner::Remote(remote) => remote.interrupt_turn(turn.generation, by),
         }
     }
     /// Whether the conversation's owner knows [`Self::stop_task`].
@@ -1674,9 +1694,10 @@ impl Handle {
     pub fn left_to_do(&self) -> Option<(String, String)> {
         match &self.0 {
             Owner::Local(local) => local.left_to_do(),
-            Owner::Remote(remote) => remote
-                .snapshot(None)
-                .and_then(|snapshot| snapshot.session_id.zip(snapshot.left_to_do)),
+            // Only Codex says any, which never runs in a helper. This is asked
+            // of every open chat again and again, and a helper would answer
+            // with its whole snapshot.
+            Owner::Remote(_) => None,
         }
     }
 
@@ -2169,6 +2190,20 @@ impl Handle {
             Owner::Remote(remote) => remote.state().agent_addresses.clone(),
         }
     }
+    /// Latest account usage reports published by a retained helper.
+    pub fn retained_account_reports(&self) -> Vec<Update> {
+        match &self.0 {
+            Owner::Local(_) => Vec::new(),
+            Owner::Remote(remote) => remote.account_reports(),
+        }
+    }
+    /// Pending side answers published by a retained helper.
+    pub fn retained_side_answers(&self) -> Vec<chat::SideAnswer> {
+        match &self.0 {
+            Owner::Local(_) => Vec::new(),
+            Owner::Remote(remote) => remote.side_answers(),
+        }
+    }
     /// What the conversation is called: the title its provider wrote, else
     /// one from what it opened with ([`super::ConversationNaming::title`]).
     pub fn title(&self) -> Option<String> {
@@ -2257,6 +2292,14 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) => local.decide_detached_work(detached),
             Owner::Remote(remote) => remote.decide_detached_work(detached),
+        }
+    }
+    /// Says, before a close, who closes the conversation, so that a turn the
+    /// close stops says who stopped it. Without it, the turn says no one did.
+    pub fn decide_close_cause(&self, by: crate::chat::StopCause) {
+        match &self.0 {
+            Owner::Local(local) => local.decide_close_cause(by),
+            Owner::Remote(remote) => remote.decide_close_cause(by),
         }
     }
     /// Whether a retained conversation has ended with nobody having closed it,
@@ -2410,7 +2453,9 @@ mod tests {
         // Another actor took the conversation over, so that turn is gone.
         let other = Handle(Owner::Remote(RemoteActor::fixture()));
         assert!(!other.same_actor(&handle));
-        other.interrupt_interactive_turn(&turn).unwrap();
+        other
+            .interrupt_interactive_turn(&turn, Some(crate::chat::StopCause::Person))
+            .unwrap();
     }
 
     #[test]

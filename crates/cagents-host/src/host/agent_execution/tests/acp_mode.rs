@@ -573,7 +573,14 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
         "the provider queue did not advance to turn B",
     );
     assert_eq!(
-        interrupt_ahead(&host, agent, next.run.id, None, target),
+        interrupt_ahead(
+            &host,
+            agent,
+            next.run.id,
+            None,
+            target,
+            Some(chat::StopCause::Person)
+        ),
         Err(Rejection::Refused(chat::runtime::ANOTHER_TURN.into())),
         "the turn that began meanwhile was not the one to stop"
     );
@@ -1210,6 +1217,61 @@ fn a_parked_chat_wakes_in_the_mode_chosen_before() {
     assert_eq!(woken.permission_mode().as_deref(), Some("plan"));
     // The process could act by itself before it is given another mode, so it
     // opens in this one and never has the earlier one.
+    let frames = frames(&state);
+    let opened = frames
+        .iter()
+        .rposition(|frame| frame["method"] == "session/load")
+        .unwrap();
+    assert!(
+        frames[opened..]
+            .iter()
+            .filter(|frame| frame["params"]["configId"] == "mode")
+            .all(|frame| frame["params"]["value"] == "plan"),
+        "{:?}",
+        &frames[opened..]
+    );
+    crate::host::finish_chat_shutdown(&host).unwrap();
+}
+
+#[test]
+fn a_parked_acp_chat_resumed_by_id_keeps_changed_settings() {
+    if isolated(
+        "host::agent_execution::tests::acp_mode::a_parked_acp_chat_resumed_by_id_keeps_changed_settings",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, mut request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    let state = install_fixture_provider(root, "agy", "agy");
+    let Destination::New(spec) = &mut request.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Antigravity;
+    spec.permission_mode = Some("auto".into());
+    let person = Authority::default();
+    let accepted = submit(&host, &person, request).unwrap();
+    assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+    let (agent, _) = status(&host, &person, accepted.agent.id).unwrap();
+    let Some(HostedSession::Chat(source)) = agent.session else {
+        panic!("Antigravity did not bind the conversation");
+    };
+    let parked = host.lock().unwrap().chats[&source.id].handle();
+    assert_eq!(parked.permission_mode().as_deref(), Some("auto"));
+    drop(continuation::choosing_mode(&host, source.id, "plan").unwrap());
+    retire_idle_provider(&parked);
+    assert!(parked.provider_parked());
+
+    let Reply::Resumed(resumed) =
+        process(&host, person, Operation::Resume(source.id.to_string())).unwrap()
+    else {
+        panic!("expected resume reply for resting ACP chat");
+    };
+    assert!(!resumed.already_running);
+    let woken = host.lock().unwrap().chats[&resumed.session].handle();
+    assert_eq!(woken.permission_mode().as_deref(), Some("plan"));
     let frames = frames(&state);
     let opened = frames
         .iter()
@@ -2431,17 +2493,33 @@ fn native_resume_retries_the_unnamed_acp_agents_initial_prompt_once() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn a_resume_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
-    first_prompt_follows_the_sign_in(|host, agent, _| {
-        let resumed = crate::host::agent_execution::resume::resume(
-            host,
-            &Authority::default(),
-            &agent.to_string(),
-        )
-        .unwrap();
-        assert!(resumed.note.is_none(), "{:?}", resumed.note);
-        assert_eq!(resumed.agent, Some(agent));
-        resumed.session
-    });
+    first_prompt_follows_the_sign_in(false, resumed);
+}
+
+/// The first task an agent session gave, sent again once the session that
+/// started the agent resumes it, is still that session's message.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_first_task_a_session_gave_stays_its_message_after_sign_in() {
+    first_prompt_follows_the_sign_in(true, resumed);
+}
+
+/// The caller that started `agent` reopens it: only it may give its first
+/// prompt again.
+fn resumed(
+    host: &SharedHost,
+    caller: &Authority,
+    agent: crate::model::AgentId,
+    _: chat::Session,
+) -> crate::model::TerminalId {
+    let resumed =
+        crate::host::agent_execution::resume::resume(host, caller, &agent.to_string()).unwrap();
+    assert!(resumed.note.is_none(), "{:?}", resumed.note);
+    assert_eq!(resumed.agent, Some(agent));
+    resumed.session
 }
 
 #[test]
@@ -2450,7 +2528,7 @@ fn a_resume_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
     ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
 )]
 fn a_window_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
-    first_prompt_follows_the_sign_in(|host, _, stopped| {
+    first_prompt_follows_the_sign_in(false, |host, _, _, stopped| {
         const WINDOW: crate::host::state::ClientId = 17;
         let _window = host.lock().unwrap().register_client(WINDOW);
         let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
@@ -2477,8 +2555,17 @@ fn a_window_sends_a_held_agent_the_first_prompt_its_sign_in_refused() {
     });
 }
 
+/// An agent's first prompt, which its sign-in refused, is sent once its chat
+/// reopens signed in; `by_session` has an agent session, not the person,
+/// start that agent.
 fn first_prompt_follows_the_sign_in(
-    reopen: impl FnOnce(&SharedHost, crate::model::AgentId, chat::Session) -> crate::model::TerminalId,
+    by_session: bool,
+    reopen: impl FnOnce(
+        &SharedHost,
+        &Authority,
+        crate::model::AgentId,
+        chat::Session,
+    ) -> crate::model::TerminalId,
 ) {
     if isolated_retained() {
         return;
@@ -2492,16 +2579,31 @@ fn first_prompt_follows_the_sign_in(
     std::fs::create_dir_all(root.join("home/.gemini")).unwrap();
     let signed_out = provider.join("signed-out");
     std::fs::write(&signed_out, "").unwrap();
+    let registry = registry(&host).unwrap();
+    let asker = by_session.then(|| {
+        let parent = submit(&host, &Authority::default(), request.clone()).unwrap();
+        assert_eq!(settled(&host, parent.run.id).state, State::Succeeded);
+        let registry = registry.lock().unwrap();
+        let session = registry
+            .agent(parent.agent.id)
+            .unwrap()
+            .session
+            .unwrap()
+            .id();
+        (session, registry.retained_agent_authority(session).unwrap())
+    });
     let Destination::New(spec) = &mut request.destination else {
         unreachable!()
     };
     spec.provider = Provider::Antigravity;
     spec.permission_mode = Some("plan".into());
-    let person = Authority::default();
-    let accepted = submit(&host, &person, request.clone()).unwrap();
+    request.idempotency_key = "signed-out agent".into();
+    let caller = asker
+        .as_ref()
+        .map_or_else(Authority::default, |(_, authority)| authority.clone());
+    let accepted = submit(&host, &caller, request.clone()).unwrap();
     let refused = settled(&host, accepted.run.id);
     assert_eq!(refused.state, State::Failed, "{refused:?}");
-    let registry = registry(&host).unwrap();
     let bound = || {
         let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
         let Some(HostedSession::Chat(session)) = agent.session else {
@@ -2520,7 +2622,7 @@ fn first_prompt_follows_the_sign_in(
     assert!(sent().is_empty());
 
     std::fs::remove_file(signed_out).unwrap();
-    let reopened = reopen(&host, accepted.agent.id, stopped.clone());
+    let reopened = reopen(&host, &caller, accepted.agent.id, stopped.clone());
     assert_ne!(reopened, stopped.id);
     assert_eq!(bound().id, reopened);
     let latest = || {
@@ -2537,7 +2639,33 @@ fn first_prompt_follows_the_sign_in(
     let answered = settled(&host, latest().id);
     assert_eq!(answered.state, State::Succeeded, "{answered:?}");
     let [prompt]: [Value; 1] = sent().try_into().unwrap();
-    assert_eq!(prompt["params"]["prompt"][0]["text"], request.prompt);
+    let text = prompt["params"]["prompt"][0]["text"].as_str().unwrap();
+    let retry = registry
+        .lock()
+        .unwrap()
+        .agent_request(answered.id)
+        .unwrap()
+        .idempotency_key;
+    let tail = format!(
+        "{}{}",
+        crate::host::model::RESUMED_SIGN_IN_KEY,
+        accepted.run.id
+    );
+    match asker {
+        Some((session, _)) => {
+            let from = crate::agent_execution::mailbox::short(session);
+            assert!(
+                text.starts_with(&format!("[cagents message from session {from}"))
+                    && text.contains(&format!("]\n{}\n[", request.prompt)),
+                "{text}"
+            );
+            assert_eq!(retry, crate::agent_execution::owner_run_key(session, &tail));
+        }
+        None => {
+            assert_eq!(text, request.prompt);
+            assert_eq!(retry, tail);
+        }
+    }
     crate::host::finish_chat_shutdown(&host).unwrap();
 }
 

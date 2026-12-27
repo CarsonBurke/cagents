@@ -34,8 +34,6 @@ pub mod claude_settings;
 pub mod codex;
 pub mod codex_settings;
 pub mod forecasts;
-#[cfg(feature = "host")]
-pub mod handoff;
 pub mod history;
 pub mod home;
 pub mod info;
@@ -55,8 +53,6 @@ pub mod provider_install;
 pub mod reference;
 pub mod registry;
 pub mod remote;
-#[cfg(feature = "host")]
-pub mod reported_limits;
 pub mod routing;
 pub mod schedule;
 #[cfg(feature = "host")]

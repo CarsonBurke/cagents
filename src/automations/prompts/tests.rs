@@ -72,6 +72,21 @@ fn reads_the_last_decision_object_in_a_reply_with_prose_and_fences() {
     assert!(parse_verdicts("{\"prompts\": \"P1\"}").is_err());
 }
 
+/// A person reads why, not the object the daemon reads.
+#[test]
+fn a_reply_reads_as_its_reasons() {
+    let reply = r#"Looked. {"prompts": [
+        {"ref": "P1", "decision": "answer", "action": "allow", "reason": " It runs tests. "},
+        {"ref": "P2", "decision": "defer"},
+        {"ref": "P3", "decision": "defer", "reason": "Its scope is unclear."}
+    ]}"#;
+    assert_eq!(
+        reasons(reply).as_deref(),
+        Some("It runs tests.\n\nIts scope is unclear.")
+    );
+    assert_eq!(reasons("I couldn't decide."), None);
+}
+
 #[test]
 fn a_malformed_decision_leaves_only_its_own_prompt() {
     let verdicts = parse_verdicts(
@@ -800,8 +815,11 @@ fn only_an_agent_that_can_only_read_may_answer_prompts() {
     let mode = read_only_mode(Provider::Codex).unwrap();
     Provider::Codex.check_permission_mode(mode).unwrap();
     assert_eq!(read_only_mode(Provider::Antigravity), None);
-    // Claude's modes still run the tools its user allowed.
-    assert_eq!(read_only_mode(Provider::Claude), None);
+    // Claude's own modes still run the tools its user allowed; its read-only
+    // mode is a launch that has none that act.
+    let claude = read_only_mode(Provider::Claude).unwrap();
+    assert_eq!(claude, crate::agent::claude::READ_ONLY);
+    Provider::Claude.check_permission_mode(claude).unwrap();
     let mut agent = crate::agent_execution::Spec {
         provider: Provider::Codex,
         account: None,
@@ -821,6 +839,13 @@ fn only_an_agent_that_can_only_read_may_answer_prompts() {
     agent.permission_mode = None;
     assert!(check_answerer(&agent).is_err());
     agent.provider = Provider::Claude;
+    for mode in ["plan", "dontAsk", "never/read-only"] {
+        agent.permission_mode = Some(mode.into());
+        assert!(check_answerer(&agent).is_err(), "{mode}");
+    }
+    agent.permission_mode = Some(claude.into());
+    check_answerer(&agent).unwrap();
+    agent.provider = Provider::Antigravity;
     agent.permission_mode = Some("plan".into());
     assert!(check_answerer(&agent).is_err());
 }

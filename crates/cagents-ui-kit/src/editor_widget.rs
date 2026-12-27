@@ -1082,39 +1082,9 @@ where
     }
 }
 
-/// How far a modified Backspace or Delete reaches: the platform's chord
-/// for the adjacent word, or on macOS also Command for the rest of the line.
-///
-/// Ctrl deletes a word on Linux and Option does on macOS, as each system's
-/// own text fields do; iced's editor treats any modified Backspace as a
-/// single character.
-fn deletion_motion_for(
-    modifiers: keyboard::Modifiers,
-    key: &keyboard::Key,
-    macos: bool,
-) -> Option<Motion> {
-    use keyboard::{Modifiers, key::Named};
-    let forward = match key.as_ref() {
-        keyboard::Key::Named(Named::Backspace) => false,
-        keyboard::Key::Named(Named::Delete) => true,
-        _ => return None,
-    };
-    let held = modifiers.difference(Modifiers::CAPS_LOCK);
-    let (backward, ahead) = if macos {
-        if held == Modifiers::ALT {
-            (Motion::WordLeft, Motion::WordRight)
-        } else if held == Modifiers::LOGO {
-            (Motion::Home, Motion::End)
-        } else {
-            return None;
-        }
-    } else if held == Modifiers::CTRL {
-        (Motion::WordLeft, Motion::WordRight)
-    } else {
-        return None;
-    };
-    Some(if forward { ahead } else { backward })
-}
+pub use crate::text_selection::deletion_for;
+#[cfg(test)]
+use crate::text_selection::deletion_motion_for;
 
 #[cfg(test)]
 fn deletion_motion(modifiers: keyboard::Modifiers, key: &keyboard::Key) -> Option<Motion> {
@@ -1182,26 +1152,6 @@ pub fn alt_digit(
 /// rather than a character on the caret's other side.
 pub fn deletion<Message>(press: &KeyPress, selected: bool) -> Option<Binding<Message>> {
     deletion_for(press, selected, cfg!(target_os = "macos"))
-}
-
-pub(crate) fn deletion_for<Message>(
-    press: &KeyPress,
-    selected: bool,
-    macos: bool,
-) -> Option<Binding<Message>> {
-    if !matches!(press.status, Status::Focused { .. }) {
-        return None;
-    }
-    let motion = deletion_motion_for(press.modifiers, &press.key, macos)?;
-    let delete = match press.key {
-        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
-        _ => Binding::Backspace,
-    };
-    Some(if selected {
-        delete
-    } else {
-        Binding::Sequence(vec![Binding::Select(motion), delete])
-    })
 }
 
 /// The platform's word and line deletions (see [`deletion`]), then the usual

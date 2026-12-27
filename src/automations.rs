@@ -475,7 +475,7 @@ impl LifecycleCause {
     pub fn label(self) -> &'static str {
         match self {
             Self::Created => "Created",
-            Self::Edited => "Definition edited",
+            Self::Edited => "Edited",
             Self::Enabled => "Enabled",
             Self::Disabled => "Disabled",
             Self::Removed => "Removed",
@@ -946,6 +946,8 @@ pub struct UnsentAutomation {
     pub minute: String,
     pub cron: String,
     pub weekday: usize,
+    /// For versions up to 0.2.21, which read it; see [`Visibility`].
+    #[serde(default)]
     pub visibility: Visibility,
     pub reuse: bool,
     pub reuse_minutes: Option<u32>,
@@ -962,7 +964,8 @@ fn readable_definition<'de, D: serde::Deserializer<'de>>(
     Ok(serde_json::from_value(saved).unwrap_or_default())
 }
 
-/// Whether the automation's agent should appear automatically at its destination.
+/// Whether the automation's agent appears at its destination. Every run does:
+/// versions up to 0.2.21 could keep one out of the window, and read this.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Visibility {
@@ -1042,8 +1045,8 @@ pub struct Definition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<CommandChoice>,
     pub precheck: Option<Precheck>,
-    /// None on a write from a client that did not specify a mode.
-    /// Saved definitions without a mode appear in the workspace by default.
+    /// Kept as it was saved for versions that read it; see [`Visibility`].
+    /// `None` on a write from a client that says nothing of it.
     #[serde(
         default = "visibility_wire::saved_default",
         skip_serializing_if = "Option::is_none"
@@ -1079,17 +1082,18 @@ impl Definition {
     }
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
-    /// a saved command is called and says.
+    /// a saved command is called and says, and a visibility left out.
     pub fn saved_as(&self, saved: &Self) -> bool {
-        let (Some(command), Some(kept)) = (&self.command, &saved.command) else {
-            return self == saved;
-        };
-        command.same_run_as(kept)
-            && Self {
-                command: saved.command.clone(),
-                prompt: saved.prompt.clone(),
-                ..self.clone()
-            } == *saved
+        let mut kept = self.clone();
+        kept.visibility = kept.visibility.or(saved.visibility);
+        if let (Some(command), Some(other)) = (&self.command, &saved.command) {
+            if !command.same_run_as(other) {
+                return false;
+            }
+            kept.command = saved.command.clone();
+            kept.prompt = saved.prompt.clone();
+        }
+        kept == *saved
     }
 
     /// A saved command's instructions are followed as they are when a run
@@ -2099,6 +2103,14 @@ mod tests {
         reworded.command.as_mut().unwrap().name = "Tidy".into();
         assert!(reworded.same_execution_as(&runs));
         assert!(reworded.saved_as(&runs) && !plain.saved_as(&runs));
+        // Left out, a visibility is filled in; another one is a change.
+        for definition in [&plain, &runs] {
+            let mut sent = definition.clone();
+            sent.visibility = None;
+            assert!(sent.saved_as(definition));
+            sent.visibility = Some(Visibility::Headless);
+            assert!(!sent.saved_as(definition));
+        }
         let saved = serde_json::to_value(&runs).unwrap();
         assert_eq!(serde_json::from_value::<Definition>(saved).unwrap(), runs);
 

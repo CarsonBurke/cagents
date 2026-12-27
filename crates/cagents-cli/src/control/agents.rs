@@ -3566,7 +3566,7 @@ fn acceptance(
     {
         steps.push((
             format!("{program} send {} MESSAGE", handles.name(accepted.agent.id)),
-            "messages it, usually read during its turn",
+            "usually reaches it during this turn, for anything new; the prompt above still runs, so don't repeat it",
         ));
     }
     if interrupts && !accepted.run.state.is_terminal() {
@@ -3725,8 +3725,13 @@ fn with_standing_once(
             super::sessions::limit_phrase(limit, now)
         ));
         // Its daemon holds such a run rather than end it, and says so of one
-        // that usage alone doesn't bring back.
-        if !lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
+        // that usage alone doesn't bring back. Avoid duplicating a wait line
+        // when the run's diagnostic already states why it waits.
+        let says_wait = lines.contains(cagents::agent_execution::WAITS_FOR_NEWER)
+            || lines.lines().skip(1).any(|line| {
+                line.starts_with("Waiting ") || line.starts_with("Queued behind an earlier run")
+            });
+        if !says_wait
             && member
                 .session
                 .delegation

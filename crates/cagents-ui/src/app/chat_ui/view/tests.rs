@@ -1305,9 +1305,10 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             "file:///producing/worktree/literal%2A%3F%5Bone%5D.rs?revision=7:3#L12:3",
         ),
         (
-            // Only the button label is shortened; the URI is unchanged.
+            // Only the drawn label gives way, fading; its name says all of
+            // it, and the URI is unchanged.
             "Compare tree-real-*.png and [Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file](docs/tree.png).",
-            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the…",
+            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file",
             "docs/tree.png",
         ),
     ] {
@@ -2601,21 +2602,21 @@ pub(super) fn native_child_fixture() -> chat::Subagent {
 }
 
 #[test]
-fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
+fn native_cost_estimates_are_labeled_and_say_when_they_may_be_off() {
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 25_000,
         partial: false,
     });
     assert_eq!(label, "$0.03 est.");
-    assert!(tooltip.contains("ChatGPT plan usage is not billed per token"));
-    let checked = format!("Rates checked {}.", crate::chat::pricing::RATES_CHECKED);
+    assert!(tooltip.contains("A ChatGPT plan isn't billed by the token"));
+    let checked = format!("as of {},", crate::chat::pricing::RATES_CHECKED);
     assert!(tooltip.contains(&checked), "{tooltip}");
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 1_000,
         partial: true,
     });
-    assert_eq!(label, "<$0.01 est. · observed");
-    assert!(tooltip.contains("partial estimate"));
+    assert_eq!(label, "<$0.01 est.");
+    assert!(tooltip.contains("the real total may differ"));
 }
 
 #[test]
@@ -7867,9 +7868,9 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     };
     let idle_revision = revision(&runtime);
     for (compacting, detail, caption) in [
-        (false, "", "You stopped this turn"),
-        (true, "Claude is compacting", "You stopped an earlier turn"),
-        (true, chat::TURN_STOPPING, "You stopped an earlier turn"),
+        (false, "", "This turn was stopped"),
+        (true, "Claude is compacting", "An earlier turn was stopped"),
+        (true, chat::TURN_STOPPING, "An earlier turn was stopped"),
     ] {
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
         snapshot.busy = compacting;
@@ -7903,6 +7904,48 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
+/// A stop says who made it: the person only where they did, here, and
+/// otherwise the agent that asked or cagents. One no one is known to have
+/// made says only that the turn stopped.
+#[test]
+fn a_stop_marker_names_who_stopped_the_turn() {
+    let unattributed = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&unattributed));
+    for (cause, now, earlier) in [
+        (None, "This turn was stopped", "An earlier turn was stopped"),
+        (
+            Some(chat::StopCause::Person),
+            "You stopped this turn",
+            "You stopped an earlier turn",
+        ),
+        (
+            Some(chat::StopCause::agent("astra-coordinator")),
+            "astra-coordinator stopped this turn",
+            "astra-coordinator stopped an earlier turn",
+        ),
+        (
+            Some(chat::StopCause::Cagents),
+            "cagents stopped this turn",
+            "cagents stopped an earlier turn",
+        ),
+    ] {
+        let mut item = unattributed.clone();
+        if let Some(cause) = &cause {
+            assert!(chat::attribute_stop(&mut item, cause));
+        }
+        for (compacting, caption) in [(false, now), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(
+                runtime.stopped_turn_caption(&item).as_deref(),
+                Some(caption),
+                "{cause:?}"
+            );
+        }
+    }
+}
+
 /// A turn cagents ended, or that made way for a Send now, never reads as the
 /// person's own stop.
 #[test]
@@ -7923,7 +7966,10 @@ fn a_stop_marker_says_when_cagents_ended_the_turn() {
             let snapshot = Arc::make_mut(&mut runtime.snapshot);
             snapshot.busy = compacting;
             snapshot.compacting = compacting;
-            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+            assert_eq!(
+                runtime.stopped_turn_caption(&item).as_deref(),
+                Some(caption)
+            );
         }
     }
 }
@@ -9873,8 +9919,15 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
     let (mut app, card) = busy_inspector();
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(1600.0, 1100.0);
+    // A chat's inspector shows its folder's files only to search them.
     for files in [false, true] {
-        app.context_sections.changes_shown = files;
+        if files {
+            app.pane_inspectors
+                .set_workspace_view(card, crate::app::context_sections::WorkspaceView::Search);
+            app.pane_inspectors.set_workspace_folded(card, false);
+        } else {
+            app.pane_inspectors.clear_workspace_view(card);
+        }
         for width in [200.0, 240.0, 300.0, 380.0] {
             app.settings.inspector_width = width;
             app.settings.inspector_fit = crate::settings::InspectorFit {
@@ -9928,7 +9981,7 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
 }
 
 #[test]
-fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
+fn the_first_message_rests_clear_of_the_inspector_toggle_and_ends_with_the_composer() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     struct Bounds {
         toggle: widget::Id,
@@ -10010,9 +10063,10 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
         let reading = width.min(super::super::layout::READING_COLUMN);
         assert_eq!(composer.x, (width - reading) / 2.0 + step::GAP_M);
         assert_eq!(composer.width, reading - 2.0 * step::GAP_M);
-        // With the floating toggle hidden at rest, transcript rows use the
-        // full reading column right edge matching the composer instead of
-        // reserving a 50px gap beside user messages.
+        assert!(
+            row.x + row.width <= button.x || row.y >= button.y + button.height,
+            "{width}: the toggle {button:?} covers the first message {row:?}"
+        );
         assert!(
             (row.x + row.width - (composer.x + composer.width)).abs() <= 1.0,
             "{width}: row {row:?} should match composer right edge {composer:?}"
@@ -10024,10 +10078,10 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
     }
 }
 
-/// The inspector's toggle ends the open header's action cluster, beside the
-/// control before it, with no gap that reads as a separate group.
+/// The open inspector's toggle ends the title's line, over the line of
+/// actions on the chat's folder.
 #[test]
-fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
+fn inspector_open_header_keeps_its_toggle_over_the_folders_actions() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     #[derive(Default)]
     struct HeaderBounds {
@@ -10079,21 +10133,26 @@ fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
     );
     let panel = bounds.panel.expect("mounted inspector");
     let toggle = bounds.toggle.expect("header toggle");
-    let adjacent = bounds
+    let (beside, beneath): (Vec<&iced::Rectangle>, Vec<&iced::Rectangle>) = bounds
         .controls
         .iter()
-        .filter(|control| {
-            control.x >= panel.x
-                && control.x < toggle.x
-                && control.y < toggle.y + toggle.height
-                && control.y + control.height > toggle.y
-        })
-        .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
-        .expect("an actual adjacent header control, not just its short label");
-    let gap = toggle.x - adjacent.x - adjacent.width;
+        .filter(|control| control.x >= panel.x && control.y + control.height > toggle.y)
+        .partition(|control| control.y < toggle.y + toggle.height);
+    assert!(!beside.is_empty(), "the title is a control of its own");
+    for control in beside {
+        assert!(
+            control.x + control.width <= toggle.x,
+            "{control:?} comes before the toggle {toggle:?}"
+        );
+    }
+    let next = beneath
+        .iter()
+        .map(|control| control.y - toggle.y - toggle.height)
+        .min_by(f32::total_cmp)
+        .expect("the folder's actions");
     assert!(
-        (0.0..step::GAP_S - 0.1).contains(&gap),
-        "control {adjacent:?} sits right before toggle {toggle:?}"
+        next < step::GAP_S,
+        "the actions follow right under the toggle {toggle:?}, not {next} on"
     );
 }
 
@@ -10122,11 +10181,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| {
-                node.node()
-                    .label()
-                    .is_some_and(|label| label.starts_with("Toggle inspector"))
-            })
+            .find(|node| node.node().label() == Some("Inspectors"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);
@@ -14396,22 +14451,6 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     assert!(route(Named::ArrowLeft, none, &list(true)).is_none());
 }
 
-/// The hint says which named skills reach the agent as words, and why.
-#[test]
-fn the_unloaded_hint_names_the_skills_and_the_rule() {
-    assert_eq!(
-        unloaded_hint(&["/beta"], chat::SkillReach::Leading).as_deref(),
-        Some("/beta goes as plain text: only a skill that starts the message is loaded with it")
-    );
-    assert_eq!(
-        unloaded_hint(&["/skill:b", "/skill:c"], chat::SkillReach::First).as_deref(),
-        Some(
-            "/skill:b, /skill:c go as plain text: only the first skill a message names is loaded with it"
-        )
-    );
-    assert_eq!(unloaded_hint(&[], chat::SkillReach::Leading), None);
-}
-
 /// The composer is the product's primary input: the chords must reach the
 /// send controls, and nothing else may submit a half-written message.
 #[test]
@@ -18348,11 +18387,13 @@ fn queued_rows_follow_a_send_now_under_way() {
             QueueTiming::Held
         );
     }
-    // What the agent already has stays with it.
+    // What the agent already has stays immutable even during Send now or a stop,
+    // while rendering under the unified "Next step" timing label.
     assert_eq!(
         timing(WithAgent, false, false, Some(Delivering), true),
         QueueTiming::WithAgent
     );
+    assert_eq!(QueueTiming::WithAgent.words(), "Next step");
     // A stop decides what happens to the rest, whatever else is under way.
     for after_stop in [QueueTiming::AfterStop, QueueTiming::HeldByStop] {
         let stopping = |delivery, recalling| {
@@ -18527,8 +18568,18 @@ fn a_single_queued_message_is_one_line() {
     let (_, names) = queue_shown(&runtime, 900.0);
     assert!(
         names.iter().any(|name| name == "Copy queued message"),
-        "the keyboard still reaches a sent message's copy: {names:?}"
+        "the keyboard still reaches a non-removable message's copy: {names:?}"
     );
+    for absent in [
+        "Take back to edit",
+        "Remove from the queue",
+        "Send next, ahead of the rest",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == absent),
+            "non-removable WithAgent message must hide {absent}: {names:?}"
+        );
+    }
 }
 
 /// While a turn is being stopped, a queued message says what follows the
@@ -18872,6 +18923,59 @@ fn queued_messages_are_numbered_only_in_the_order_they_go() {
     }
 }
 
+/// A waiting message shows its images rather than counting them, and doesn't
+/// also spell out their references ahead of its words. Other files, and
+/// images past the first few, are still counted.
+#[test]
+fn a_queued_messages_images_are_shown_ahead_of_its_words() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let image = |number: u64| Attachment {
+        path: format!("/work/{number}.png").into(),
+        reference: Some(chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            device: uuid::Uuid::new_v4(),
+            number,
+            name: "Pasted image".into(),
+            sha256: "a".repeat(64),
+            extension: "png".into(),
+        }),
+    };
+    let size = iced::Size::new(900.0, 400.0);
+    let mut shown = |text: &str, attachments: Vec<Attachment>| {
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = true;
+        let mut message = chat::QueuedMessage::new(text.into(), text.into());
+        message.delivery = chat::QueueDelivery::NextTurn;
+        message.attachments = attachments;
+        snapshot.queued_messages = vec![message];
+        runtime.preview_queue();
+        let previews = runtime.thumbnails.subscriptions(runtime.target, None).len();
+        let texts = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+        (previews, texts)
+    };
+    let (previews, texts) = shown(
+        "[Image 1] [Image 2] like [Image 1]",
+        vec![image(1), image(2)],
+    );
+    assert_eq!(previews, 2);
+    assert!(
+        texts.iter().any(|text| text == "like [Image 1]"),
+        "{texts:?}"
+    );
+    assert!(queue_row_files(&[image(1), image(2)]).is_empty());
+
+    let mut five: Vec<_> = (3..7).map(image).collect();
+    five.push(Attachment::file("/work/notes.txt"));
+    assert_eq!(
+        queue_row_files(&five).len(),
+        2,
+        "the fourth image and the notes"
+    );
+
+    let (_, texts) = shown("[Image 7]", vec![image(7)]);
+    assert!(texts.iter().any(|text| text == "[Image 7]"), "{texts:?}");
+}
+
 /// A row's open menu follows its own message: when the agent takes the one
 /// it was opened on, the menu goes with it rather than turning into the
 /// menu of the message that moves up.
@@ -18965,10 +19069,11 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
     assert_eq!(pressed(&mut runtime, true), Vec::<String>::new());
 }
 
-/// A message already with the agent is ahead of the ones that wait, which
-/// still say when the first of them goes and count from it.
+/// A message already with the agent renders under the unified `"Next step"`
+/// timing label (no `"Sent"` split) while keeping its non-removable tooltip
+/// alongside `NextTurn` rows.
 #[test]
-fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
+fn with_agent_message_renders_under_next_step_without_sent_split() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -18986,17 +19091,21 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     })
     .collect();
     let (_, names) = queue_shown(&runtime, 900.0);
-    for expected in ["Sent. With the agent", "1. Next turn. ", "2. Sent when"] {
+    for expected in ["Next step. With the agent", "Next turn. "] {
         assert!(
             names.iter().any(|name| name.starts_with(expected)),
             "{expected} in {names:?}"
         );
     }
-    // Folded, it shows the first that waits, not the one already gone.
+    assert!(
+        !names.iter().any(|name| name.starts_with("Sent.")),
+        "no Sent split: {names:?}"
+    );
+    // Folded, it shows the first message in order.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
     let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
-    assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
+    assert!(shown.iter().any(|text| text == "Message 0"), "{shown:?}");
 }
 
 /// Follow-ups held for an update say so on their rows too, never that they

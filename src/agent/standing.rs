@@ -39,8 +39,7 @@ impl Failure {
         }
     }
 
-    /// What a row says beside its mark, so the mark is not told apart by its
-    /// colour and shape alone.
+    /// The failure within a sentence or a list, as in "1 chat crashed".
     pub const fn word(self) -> &'static str {
         match self {
             Self::CutOff => "cut off",

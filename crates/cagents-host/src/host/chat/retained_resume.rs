@@ -91,7 +91,7 @@ pub(super) fn settings_for_successor(
                 continue;
             }
             let inspected = retired
-                .then(|| Handle::inspect_retained_retirement(&owner, proof))
+                .then(|| super::retained_actor::inspect_or_retire_dead_discovery(&owner, proof))
                 .transpose()
                 .map_err(SetupError::Unavailable)?;
             let Some(crate::chat::runtime::RetirementInspection::Verified(verified)) = inspected
@@ -750,7 +750,7 @@ fn inspect_retirement(host: &SharedHost, source: &Session) -> Result<ResumeRetir
                     return Err("Pending cleanup intent never grants disk resume authority".into());
                 }
             }
-            match Handle::inspect_retained_retirement(ownership.owner(), &proof)
+            match super::retained_actor::inspect_or_retire_dead_discovery(ownership.owner(), &proof)
                 .map_err(SetupError::Unavailable)?
             {
                 crate::chat::runtime::RetirementInspection::Running => running = true,
@@ -998,8 +998,11 @@ pub(super) fn unnamed_conversation_for_start(
             let confirmed = if ownership.owner().boot != proof.boot_id {
                 recorded?
             } else {
-                match Handle::inspect_retained_retirement(ownership.owner(), &proof)
-                    .map_err(SetupError::Unavailable)?
+                match super::retained_actor::inspect_or_retire_dead_discovery(
+                    ownership.owner(),
+                    &proof,
+                )
+                .map_err(SetupError::Unavailable)?
                 {
                     crate::chat::runtime::RetirementInspection::Running => {
                         return Err(SetupError::Unavailable(
@@ -1191,7 +1194,7 @@ pub(super) fn prepare_resume_verified_for_start(
             {
                 crate::chat::runtime::RetirementInspection::Verified(verified.take().unwrap())
             } else {
-                Handle::inspect_retained_retirement(ownership.owner(), &proof)
+                super::retained_actor::inspect_or_retire_dead_discovery(ownership.owner(), &proof)
                     .map_err(SetupError::Unavailable)?
             };
             let verified = match inspection {

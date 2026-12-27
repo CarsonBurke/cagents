@@ -424,6 +424,7 @@ class Running(unittest.TestCase):
         commands = []
         with tempfile.TemporaryDirectory(prefix="rust-ci-") as out, \
                 mock.patch.dict(os.environ, {"RUST_CI_OUT": out}), mock.patch.object(ci, "lane_environment", lambda lane: {}), \
+                mock.patch.object(ci, "MEMINFO", Path(out, "no-meminfo")), \
                 mock.patch.object(ci, "run", lambda command, log, environment: commands.append((log.name, command)) or 7):
             self.assertEqual([ci.main([step, "cli"]) for step in ("build", "test")], [7, 7])
         (build_log, build), (test_log, test) = commands
@@ -450,6 +451,7 @@ class Running(unittest.TestCase):
                 return 0
 
             with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), mock.patch.object(ci, "run", run), \
+                    mock.patch.object(ci, "MEMINFO", Path(home, "no-meminfo")), \
                     mock.patch.object(ci, "run_in_two", lambda command, out, environment, longest: run(
                         command, out / "test.log", environment)), \
                     mock.patch.object(ci, "lane_environment", lambda lane: {}), \
@@ -552,7 +554,8 @@ print("said by", os.path.basename(sys.argv[0]))
                 self.assertEqual(ci.lane_environment("ui")["CARGO_PROFILE_TEST_DEBUG"], "0")
                 # What the build scripts take for "leave the checkout's commit alone".
                 self.assertEqual((environment["CAGENTS_BUILD_METADATA_SUPPLIED"], environment["CAGENTS_BUILD_METADATA"]), ("1", ""))
-                self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 3)
+                self.assertEqual(ci.JOBS["ui"], 2)
+                self.assertLessEqual(int(ci.lane_environment("ui")["CARGO_BUILD_JOBS"]), 2)
                 self.assertEqual(environment["RUSTC_WORKSPACE_WRAPPER"], str(driver))
                 self.assertTrue(os.access(environment["RUSTC_WRAPPER"], os.X_OK))
                 self.assertEqual(environment["CARGO_NET_OFFLINE"], "true")
@@ -884,6 +887,237 @@ class Verdicts(unittest.TestCase):
         for warning in (WARNED, "warning: two\nlines\n"):
             self.assertEqual(self.judged(0, 1, warning, "test result: ok. 3 passed; 0 failed\n" + CLOSING), ("failed", "lint"))
 
+    def test_a_handful_of_failed_tests_are_retried_once_and_passing_clears_the_lane(self):
+        # FAILED has 3 tests across 2 binaries (<= RETRY_LIMIT) and no crashes/warnings.
+        self.verdict(0, 101, "", FAILED)
+        entries = ci.retryable_failures("cli", self.out, 101)
+        self.assertEqual(
+            [(e["binary"], e["target"], e["test"]) for e in entries],
+            [
+                ("cagents-0a1b2c3d4e5f6071", "-p cagents --lib", "a::one"),
+                ("cli_contracts-0a1b2c3d4e5f6071", "-p cagents-cli --test cli_contracts", "contract"),
+                ("cli_contracts-0a1b2c3d4e5f6071", "-p cagents-cli --test cli_contracts", "other::contract"),
+            ],
+        )
+
+        retry_ok = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.01s\n"
+            "     Running tests/cli_contracts.rs (target/debug/deps/cli_contracts-0a1b2c3d4e5f6071)\n"
+            "running 2 tests\ntest contract ... ok\ntest other::contract - should panic ... ok\n\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+
+        def fake_run(command, log, environment, answer=None):
+            self.assertIn(ci.RUNNER, environment)
+            self.assertIn("retry-program", environment[ci.RUNNER])
+            log.write_text(retry_ok)
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            status = ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries)
+        self.assertEqual(status, 0)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"]), ("passed", None))
+        self.assertEqual(found["failed_tests"], [])
+        self.assertEqual(found["failed_targets"], [])
+        self.assertEqual(len(found["retried_tests"]), 3)
+        self.assertIn("- passed only on the second try: `a::one` in `-p cagents --lib`", ci.summary(found))
+
+        # `verdict` CLI writes retried-report.json and sets GITHUB_OUTPUT retried=true.
+        gh_out = self.out / "gh_output"
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="workflow_run",
+                             GITHUB_OUTPUT=str(gh_out)), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            self.assertEqual(ci.main(["verdict", "cli"]), 0)
+        self.assertIn("retried=true\n", gh_out.read_text())
+        report = json.loads((self.out / "retried-report.json").read_text())
+        self.assertEqual((report["lane"], len(report["retried_tests"])), ("cli", 3))
+
+    def test_a_retry_that_fails_or_runs_nothing_stays_red(self):
+        self.verdict(0, 101, "", FAILED)
+        entries = ci.retryable_failures("cli", self.out, 101)
+
+        # Case 1: retry exits 0 without actually printing `... ok` for every planned test (fail-safe).
+        def fake_empty(command, log, environment, answer=None):
+            log.write_text("     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\nrunning 0 tests\n")
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_empty), contextlib.redirect_stdout(io.StringIO()):
+            status = ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries)
+        self.assertEqual(status, ci.CARGO_FAILED)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"], found["retried_tests"]), ("failed", "tests", []))
+        self.assertEqual(len(found["failed_tests"]), 3)
+
+        # Case 2: retry fails again on one of the tests.
+        retry_failed = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... FAILED\n\nfailures:\n    a::one\n\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\n"
+            "error: 1 target failed:\n    `-p cagents --lib`\n"
+        )
+
+        def fake_fail(command, log, environment, answer=None):
+            log.write_text(retry_failed)
+            log.with_suffix(".exit").write_text("101\n")
+            return 101
+
+        with mock.patch.object(ci, "run", side_effect=fake_fail), contextlib.redirect_stdout(io.StringIO()):
+            status = ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries)
+        self.assertEqual(status, 101)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"], found["retried_tests"]), ("failed", "tests", []))
+        self.assertEqual(found["failed_tests"], [{"target": "-p cagents --lib", "test": "a::one"}])
+
+    def test_a_retried_test_that_passes_by_skipping_still_fails_main(self):
+        self.verdict(0, 101, "", FAILED)
+        entries = ci.retryable_failures("cli", self.out, 101)
+        retry_skipped = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... ok\n\nsuccesses:\n\n---- a::one stdout ----\nskipped: missing tool\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "     Running tests/cli_contracts.rs (target/debug/deps/cli_contracts-0a1b2c3d4e5f6071)\n"
+            "running 2 tests\ntest contract ... ok\ntest other::contract - should panic ... ok\n\n"
+            "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+
+        def fake_run(command, log, environment, answer=None):
+            log.write_text(retry_skipped)
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries), 0)
+        gh_out = self.out / "gh_output"
+        with mock.patch.dict(os.environ, RUST_CI_OUT=str(self.out), GITHUB_EVENT_NAME="workflow_run",
+                             GITHUB_OUTPUT=str(gh_out)), contextlib.redirect_stdout(io.StringIO()):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            self.assertEqual(ci.main(["verdict", "cli"]), 1)
+        self.assertFalse(gh_out.exists())
+
+    def test_pass_one_failure_stdout_skip_word_does_not_taint_clean_retry_pass(self):
+        fail_with_skip_word = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... FAILED\n\nfailures:\n\n"
+            "---- a::one stdout ----\nskipping cleanup after transient failure\n\n"
+            "failures:\n    a::one\n\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\n"
+            "error: 1 target failed:\n    `-p cagents --lib`\n"
+        )
+        self.verdict(0, 101, "", fail_with_skip_word)
+        entries = ci.retryable_failures("cli", self.out, 101)
+        retry_clean = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one ... ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+        )
+
+        def fake_run(command, log, environment, answer=None):
+            log.write_text(retry_clean)
+            log.with_suffix(".exit").write_text("0\n")
+            return 0
+
+        with mock.patch.object(ci, "run", side_effect=fake_run), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(ci.run_retry("cli", ["cargo", "test"], self.out, {}, entries), 0)
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["skipped_tests"]), ("passed", []))
+
+    def test_interrupted_retry_without_retried_json_reports_stopped_retry_part(self):
+        self.verdict(0, 101, "", FAILED)
+        (self.out / "retry-plan.json").write_text(json.dumps({"lane": "cli", "binaries": {}}))
+        (self.out / "retry.log").write_text(
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a::one has been running for over 60 seconds\n"
+        )
+        found = ci.verdict(SHA, "cli", self.out)
+        self.assertEqual((found["result"], found["step"]), ("failed", "tests"))
+        self.assertEqual(len(found["stopped"]), 1)
+        self.assertEqual(found["stopped"][0]["part"], "retry")
+        self.assertEqual(found["stopped"][0]["running"], ["a::one"])
+
+    def test_all_retried_passed_ignores_show_output_stdout_and_checks_summary_counts(self):
+        # Test a passes and prints `test b ... ok` in its captured stdout while b never ran.
+        spoofed = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            "running 1 test\ntest a ... ok\n\nsuccesses:\n\n---- a stdout ----\ntest b ... ok\n\n"
+            "successes:\n    a\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n"
+        )
+        self.assertFalse(ci.all_retried_passed(spoofed, {"cagents-0a1b2c3d4e5f6071": ["a", "b"]}))
+        # A test printing OTHER_PART in its stdout still counts as passed.
+        prints_other = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            f"running 1 test\ntest a ... ok\n\nsuccesses:\n\n---- a stdout ----\n{ci.OTHER_PART}\n\n"
+            "successes:\n    a\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n"
+        )
+        self.assertTrue(ci.all_retried_passed(prints_other, {"cagents-0a1b2c3d4e5f6071": ["a"]}))
+
+    def test_crashes_warnings_interrupts_and_many_failures_are_never_retried(self):
+        # Harness crash alongside normal failures.
+        self.verdict(0, 101, "", CRASHED)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Two-part lane where one part exited 101 without named test failures (e.g. linker error)
+        # while the other part had 1 normal test failure must NOT retry and swallow the 101.
+        self.verdict(0, 101, "", "error: linking with `cc` failed: exit status: 1\n")
+        (self.out / "test-others.log").write_text(FAILED)
+        (self.out / "test-others.exit").write_text("101\n")
+        self.assertEqual(ci.retryable_failures("host", self.out, 101), [])
+        # Two-part lane where part 1 exited 101 with an unknown empty failure (no link error text either).
+        self.verdict(0, 101, "", "unexpected harness failure\n")
+        (self.out / "test-others.log").write_text(FAILED)
+        (self.out / "test-others.exit").write_text("101\n")
+        self.assertEqual(ci.retryable_failures("host", self.out, 101), [])
+        # Single-target harness crash without `error: N targets failed:`.
+        single_crash = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents_os-0a1b2c3d4e5f6071)\n"
+            "running 1 test\nerror: test failed, to rerun pass `-p cagents-os --lib`\n\n"
+            "Caused by:\n  process didn't exit successfully: `cagents_os-0a1b2c3d4e5f6071` (signal: 11, SIGSEGV)\n"
+        )
+        self.verdict(0, 101, "", single_crash)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Workspace warnings alongside failures.
+        self.verdict(0, 101, "", FAILED + CLOSING)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Too many failed tests (> RETRY_LIMIT).
+        many_names = "\n".join(f"    t{i}" for i in range(ci.RETRY_LIMIT + 1))
+        many = (
+            "     Running unittests src/lib.rs (target/debug/deps/cagents-0a1b2c3d4e5f6071)\n"
+            f"running 10 tests\nfailures:\n{many_names}\n\n"
+            f"test result: FAILED. 0 passed; {ci.RETRY_LIMIT + 1} failed; 0 ignored; 0 measured; 0 filtered out\n"
+            "error: test failed, to rerun pass `-p cagents --lib`\nerror: 1 target failed:\n    `-p cagents --lib`\n"
+        )
+        self.verdict(0, 101, "", many)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 101), [])
+        # Non-CARGO_FAILED status (e.g. killed/signal/warnings).
+        self.verdict(0, 137, "", FAILED)
+        self.assertEqual(ci.retryable_failures("cli", self.out, 137), [])
+
+    def test_retry_program_runs_only_planned_binaries_with_exact_test_names_and_stack(self):
+        plan_path = self.out / "retry-plan.json"
+        plan_path.write_text(json.dumps({
+            "lane": "ui",
+            "binaries": {"cagents_ui-0123456789abcdef": ["chat::one", "chat::two"]},
+        }))
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(ci.retry_program(str(plan_path), ["/t/target/debug/deps/other-0123456789abcdef"]), 0)
+        self.assertEqual(shown.getvalue().strip(), ci.OTHER_PART)
+        with mock.patch.dict(os.environ, {ci.RUNNER: "x"}, clear=False), \
+                mock.patch.object(ci.os, "execve") as execve:
+            ci.retry_program(str(plan_path), ["/t/target/debug/deps/cagents_ui-0123456789abcdef", "--show-output"])
+        execve.assert_called_once()
+        path, argv, env = execve.call_args.args
+        self.assertEqual(path, "/t/target/debug/deps/cagents_ui-0123456789abcdef")
+        self.assertEqual(argv, [path, "--exact", "--show-output", "chat::one", "chat::two"])
+        self.assertNotIn(ci.RUNNER, env)
+        self.assertEqual(env["RUST_MIN_STACK"], str(ci.lane_manifest.WINDOW_STACK))
+
 
 # The steps that leave a run's build output to later ones.
 KEEPING = ["Pack the build output for later runs", "Keep the build output"]
@@ -922,8 +1156,9 @@ class Workflow(unittest.TestCase):
         [job] = re.findall(r"^    timeout-minutes: (\d+)$", WORKFLOW, re.MULTILINE)
         limits = {name: int(found[1]) for name, step in steps().items()
                   if (found := re.search(r"^        timeout-minutes: (\d+)$", step, re.MULTILINE))}
-        self.assertEqual(set(limits), {"Build and lint", "Test", "Start from main's build output",
-                                       "Keep the verdict and logs", "Pack the build output for later runs",
+        self.assertEqual(set(limits), {"Add swap for the UI build", "Build and lint", "Test",
+                                       "Start from main's build output", "Keep the verdict and logs",
+                                       "Keep the retried tests", "Pack the build output for later runs",
                                        "Keep the build output"})
         self.assertLessEqual(sum(limits.values()) + 5, int(job))
 
@@ -1011,6 +1246,131 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertEqual("need Noto Sans for sans-serif, and this machine has DejaVu Sans" in result.stdout, status == 1)
 
+    def test_the_ui_lane_adds_swap_before_building_without_risking_the_job(self):
+        names = list(steps())
+        swap = "Add swap for the UI build"
+        self.assertLess(names.index("Start from main's build output"), names.index(swap))
+        self.assertLess(names.index(swap), names.index("Build and lint"))
+        script = step_script(swap)
+
+        def run_swap(df_rows, *, fail_cmd="", existing_swapfile=False, ro_mounts=(), fail_df_h=False, fail_swapon_show=False):
+            with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+                root = Path(scratch)
+                bin_dir = root / "bin"
+                bin_dir.mkdir()
+                mnt = root / "mnt"
+                disk_root = root / "disk-root"
+                loop_dir = root / "loop-ct"
+                spaced = root / "my disk"
+                ro_dir = root / "ro-mnt"
+                for path in (mnt, disk_root, loop_dir, spaced, ro_dir):
+                    path.mkdir()
+                if existing_swapfile:
+                    (mnt / "cagents-ci-swapfile").write_text("existing")
+                fmt = dict(mnt=mnt, disk_root=disk_root, loop_dir=loop_dir, spaced=spaced, ro_dir=ro_dir)
+                table = "\n".join(df_rows).format(**fmt)
+                ro_paths = {str(fmt[name]) for name in ro_mounts}
+                calls = root / "sudo-calls"
+                (bin_dir / "df").write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$1" = "-h" ]; then '
+                    + ('echo "df: inaccessible mount" >&2; exit 1' if fail_df_h else 'echo "df -h ok"; exit 0')
+                    + '; fi\n'
+                    f"cat <<'EOF'\nFilesystem Type Avail Mounted on\n{table}\nEOF\n"
+                )
+                (bin_dir / "free").write_text("#!/bin/sh\necho 'free -h ok'\n")
+                ro_case = "|".join(re.escape(p).replace(r"\/", "/") for p in ro_paths)
+                (bin_dir / "sudo").write_text(
+                    "#!/bin/sh\n"
+                    f'printf "%s\\n" "$*" >> "{calls}"\n'
+                    'cmd=$1; shift\n'
+                    f'if [ "$cmd" = "swapon" ] && [ "${{1:-}}" = "--show" ]; then exit {1 if fail_swapon_show else 0}; fi\n'
+                    f'if [ "$cmd" = "{fail_cmd}" ]; then exit 1; fi\n'
+                    'case $cmd in\n'
+                    '  test)\n'
+                    + (f'    case "${{2:-}}" in {ro_case}) exit 1 ;; esac\n' if ro_paths else '')
+                    + '    [ -d "${2:-}" ]\n'
+                    '    ;;\n'
+                    f'  fallocate) case "$3" in "{root}"/*) : > "$3" ;; esac ;;\n'
+                    f'  dd) for a; do case $a in of="{root}"/*) : > "${{a#of=}}" ;; esac; done ;;\n'
+                    f'  rm) for a; do case $a in "{root}"/*) rm -f "$a" ;; esac; done ;;\n'
+                    '  chmod|mkswap|swapon) ;;\n'
+                    'esac\n'
+                )
+                for name in ("df", "free", "sudo"):
+                    (bin_dir / name).chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                    capture_output=True, text=True,
+                    env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+                )
+                recorded = calls.read_text().splitlines() if calls.exists() else []
+                leftover = [str(p) for p in (mnt, disk_root, loop_dir, spaced, ro_dir) if (p / "cagents-ci-swapfile").exists()]
+                return result.returncode, result.stdout, recorded, leftover
+
+        # Picks /mnt (roomiest non-loop ext4), caps at 12288M, ignores RAM-backed loop ext4, tmpfs, and diagnostic errors.
+        code, _, recorded, leftover = run_swap([
+            "tmpfs tmpfs 99999 /dev/shm",
+            "/dev/loop0 ext4 90000 {loop_dir}",
+            "/dev/sda1 ext4 20000 {disk_root}",
+            "/dev/sdb1 ext4 70000 {mnt}",
+        ], fail_df_h=True, fail_swapon_show=True)
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("fallocate -l 12288M ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+        self.assertTrue(any(line.startswith("swapon ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+        self.assertEqual(len(leftover), 1)
+
+        # Skips read-only mount even when it has the most space and falls through to the next writable disk.
+        code, _, recorded, leftover = run_swap([
+            "/dev/sdc1 ext4 90000 {ro_dir}",
+            "/dev/sdb1 ext4 30000 {mnt}",
+        ], ro_mounts=("ro_dir",))
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("swapon ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+        self.assertEqual(len(leftover), 1)
+
+        # Handles mountpoints containing spaces and root `/` cleanly.
+        code, _, recorded, leftover = run_swap(["/dev/sdc1 xfs 30000 {spaced}"])
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("swapon ") and line.endswith("/my disk/cagents-ci-swapfile") for line in recorded), recorded)
+        self.assertEqual(len(leftover), 1)
+
+        code, _, recorded, _ = run_swap(["/dev/sda1 ext4 30000 /"])
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line == "swapon /cagents-ci-swapfile" for line in recorded), recorded)
+
+        # Caps size to leave 4096M headroom when disk has less than 16384M free.
+        code, _, recorded, _ = run_swap(["/dev/sdb1 ext4 10000 {mnt}"])
+        self.assertEqual(code, 0)
+        self.assertTrue(any(line.startswith("fallocate -l 5904M ") for line in recorded), recorded)
+
+        # Falls back to dd if fallocate fails.
+        code, _, recorded, leftover = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], fail_cmd="fallocate")
+        self.assertEqual(code, 0)
+        self.assertTrue(any("dd if=/dev/zero" in line and "count=12288" in line for line in recorded), recorded)
+        self.assertEqual(len(leftover), 1)
+
+        # Cleans up swapfile via EXIT trap when mkswap or swapon activation fails (after fallocate actually created it).
+        for fail_step in ("mkswap", "swapon"):
+            with self.subTest(fail_step=fail_step):
+                code, _, recorded, leftover = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], fail_cmd=fail_step)
+                self.assertNotEqual(code, 0)
+                self.assertTrue(any(line.startswith("fallocate -l 12288M ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+                self.assertTrue(any(line.startswith(f"{fail_step} ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+                self.assertTrue(any(line.startswith("rm -f ") and line.endswith("/mnt/cagents-ci-swapfile") for line in recorded), recorded)
+                self.assertEqual(leftover, [])
+
+        # Skips cleanly without failing when no local disk has enough room or swapfile already exists.
+        code, out, recorded, _ = run_swap(["/dev/loop0 ext4 90000 {loop_dir}", "/dev/sda1 ext4 4096 {disk_root}"])
+        self.assertEqual(code, 0)
+        self.assertIn("no writable local disk with enough free space", out)
+        self.assertFalse(any("fallocate" in line or "swapon /" in line for line in recorded), recorded)
+
+        code, out, recorded, _ = run_swap(["/dev/sdb1 ext4 70000 {mnt}"], existing_swapfile=True)
+        self.assertEqual(code, 0)
+        self.assertIn("already exists", out)
+        self.assertFalse(any("fallocate" in line or "mkswap" in line for line in recorded), recorded)
+
     def test_the_scripts_a_lane_does_not_use_are_gone_before_it_builds(self):
         names = list(steps())
         hide = "Take away the scripts the lane is not known to use"
@@ -1028,7 +1388,8 @@ class Workflow(unittest.TestCase):
         # Without main's output the lane builds everything, and what is kept once
         # the lane is judged may be lost without failing it.
         lenient = [name for name, text in steps().items() if "continue-on-error: true" in text]
-        self.assertEqual(lenient, ["Start from main's build output", "Keep the verdict and logs", *KEEPING])
+        self.assertEqual(lenient, ["Start from main's build output", "Add swap for the UI build",
+                                   "Keep the verdict and logs", "Keep the retried tests", *KEEPING])
         self.assertEqual(WORKFLOW.count("continue-on-error"), len(lenient))
         self.assertNotIn("|| true", WORKFLOW)
         # GitHub's own shell stops a step at its first failed command.
@@ -1042,8 +1403,11 @@ class Workflow(unittest.TestCase):
         self.assertIn("        id: plan\n", steps()["Decide whether the lane has to run"])
         for name in ("Record the verdict", "Keep the verdict and logs"):
             self.assertEqual(conditions.pop(name), [f"always() && {needed}"])
-        self.assertEqual(conditions.pop("Install the fonts the UI's tests lay text out in"),
-                         [f"{needed} && matrix.lane == 'ui'"])
+        self.assertIn("        id: verdict\n", steps()["Record the verdict"])
+        self.assertEqual(conditions.pop("Keep the retried tests"),
+                         ["always() && steps.verdict.outputs.retried == 'true' && github.event_name == 'workflow_run' && !cancelled()"])
+        for name in ("Install the fonts the UI's tests lay text out in", "Add swap for the UI build"):
+            self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'ui'"])
         for name in ("Install the CEF runtime libraries and headless compositor", "Prepare the pinned CEF distribution"):
             self.assertEqual(conditions.pop(name), [f"{needed} && matrix.lane == 'cef'"])
         self.assertEqual(conditions.pop("Prepare the pinned sherpa-onnx libraries"),
@@ -1355,6 +1719,162 @@ class WarmStart(unittest.TestCase):
                             (artifact, run | {"path": ".github/workflows/mobile.yml"})):
             with self.subTest(changed=changed, by=by), self.assertRaises(warm.Cold):
                 newest(changed, by)
+
+
+class BuildMemoryWatch(unittest.TestCase):
+    """Low-memory and swap monitoring during `rust-ci build`."""
+
+    @staticmethod
+    def write_meminfo(path, avail_mib, swap_total_mib=12288, swap_used_mib=0, *, omit_available=False):
+        swap_free_mib = max(0, swap_total_mib - swap_used_mib)
+        lines = [
+            f"MemTotal:       {16384 * 1024} kB",
+            f"MemFree:        {avail_mib * 1024} kB",
+        ]
+        if not omit_available:
+            lines.append(f"MemAvailable:   {avail_mib * 1024} kB")
+        lines.extend([
+            f"SwapTotal:      {swap_total_mib * 1024} kB",
+            f"SwapFree:       {swap_free_mib * 1024} kB",
+        ])
+        path.write_text("\n".join(lines) + "\n")
+
+    def test_reads_memavailable_or_falls_back_and_fails_open(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            meminfo = Path(scratch, "meminfo")
+            self.assertIsNone(ci.read_meminfo(meminfo))
+            self.write_meminfo(meminfo, 2048, swap_total_mib=12288, swap_used_mib=512)
+            self.assertEqual(ci.read_meminfo(meminfo), (2048 * 1024, 512 * 1024))
+            self.write_meminfo(meminfo, 600, swap_total_mib=4096, swap_used_mib=100, omit_available=True)
+            self.assertEqual(ci.read_meminfo(meminfo), (600 * 1024, 100 * 1024))
+
+    def test_logs_stepped_low_watermarks_under_1gb_and_final_summary(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            meminfo = Path(scratch, "meminfo")
+            emitted = []
+            watch = ci.MemoryWatch(meminfo, interval=60.0, write=lambda data: emitted.append(data.decode()))
+            # Above 1 GiB: silent, tracks minimum.
+            self.write_meminfo(meminfo, 4096, swap_used_mib=0)
+            watch.sample()
+            self.assertEqual(emitted, [])
+            # First crossing below 1 GiB: prints immediately.
+            self.write_meminfo(meminfo, 1000, swap_used_mib=128)
+            watch.sample()
+            # Small drop (< 64 MiB step): silent, still updates min_available and max_swap.
+            self.write_meminfo(meminfo, 960, swap_used_mib=256)
+            watch.sample()
+            # Recovery above previous low does not re-print.
+            self.write_meminfo(meminfo, 1500, swap_used_mib=200)
+            watch.sample()
+            # Drop >= 64 MiB below reported 1000 MiB: prints.
+            self.write_meminfo(meminfo, 900, swap_used_mib=512)
+            watch.sample()
+            # Critical zone (< 256 MiB): prints, then steps every 16 MiB, and always logs crossing to 0 MiB.
+            self.write_meminfo(meminfo, 240, swap_used_mib=2048)
+            watch.sample()
+            self.write_meminfo(meminfo, 230, swap_used_mib=2100)
+            watch.sample()
+            self.write_meminfo(meminfo, 10, swap_used_mib=2400)
+            watch.sample()
+            self.write_meminfo(meminfo, 0, swap_used_mib=2600)
+            watch.sample()
+            watch.emit_summary()
+            watch.emit_summary()  # idempotent
+            self.assertEqual(emitted, [
+                "rust-ci: memory low: 1000 MiB available, 128 MiB swap used\n",
+                "rust-ci: memory low: 900 MiB available, 512 MiB swap used\n",
+                "rust-ci: memory low: 240 MiB available, 2048 MiB swap used\n",
+                "rust-ci: memory low: 10 MiB available, 2400 MiB swap used\n",
+                "rust-ci: memory low: 0 MiB available, 2600 MiB swap used\n",
+                "rust-ci: memory: least available 0 MiB, most swap used 2600 MiB\n",
+            ])
+
+    def test_build_command_emits_memory_summary_at_end(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            out = Path(scratch, "out")
+            meminfo = Path(scratch, "meminfo")
+            self.write_meminfo(meminfo, 3200, swap_used_mib=64)
+            # Live run(): memory lines go to stdout, never build.log, and verdict stays clean.
+            emitted = []
+            with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), \
+                    mock.patch.object(ci, "MEMINFO", meminfo), \
+                    mock.patch.object(ci, "MEMORY_POLL_SECONDS", 0.05), \
+                    mock.patch.object(ci, "lane_environment", lambda lane: dict(os.environ)), \
+                    mock.patch.object(ci, "lane_command", lambda root, lane, *opts, **kw: [
+                        sys.executable, "-c",
+                        f"from pathlib import Path; Path({str(meminfo)!r}).write_text("
+                        "'MemTotal: 16777216 kB\\nMemAvailable: 524288 kB\\nSwapTotal: 12582912 kB\\nSwapFree: 11534336 kB\\n'); "
+                        "print('   Compiling cagents-ui'); import time; time.sleep(0.15)"
+                    ]), \
+                    mock.patch.object(ci, "_write_stdout", lambda data: emitted.append(data.decode())):
+                self.assertEqual(ci.main(["build", "ui"]), 0)
+            stdout_text = "".join(emitted)
+            self.assertIn("   Compiling cagents-ui\n", stdout_text)
+            self.assertIn("rust-ci: memory low: 512 MiB available, 1024 MiB swap used\n", stdout_text)
+            self.assertIn("rust-ci: memory: least available 512 MiB, most swap used 1024 MiB\n", stdout_text)
+            self.assertEqual((out / "build.log").read_text(), "   Compiling cagents-ui\n")
+            self.assertEqual(ci.ended(out, "build"), 0)
+
+            # Non-zero build exit and two-command host build each emit one summary line.
+            for lane, status in (("ui", 101), ("host", 0)):
+                with self.subTest(lane=lane, status=status):
+                    emitted.clear()
+                    self.write_meminfo(meminfo, 2048, swap_used_mib=128)
+                    with mock.patch.dict(os.environ, {"RUST_CI_OUT": str(out)}), \
+                            mock.patch.object(ci, "MEMINFO", meminfo), \
+                            mock.patch.object(ci, "lane_environment", lambda l: {}), \
+                            mock.patch.object(ci, "_write_stdout", lambda data: emitted.append(data.decode())), \
+                            mock.patch.object(ci, "run", lambda command, log, env, answer=None: status):
+                        self.assertEqual(ci.main(["build", lane]), status)
+                    self.assertEqual(emitted, ["rust-ci: memory: least available 2048 MiB, most swap used 128 MiB\n"])
+
+    def test_build_logs_memory_summary_and_exits_with_sigterm_without_build_exit(self):
+        with tempfile.TemporaryDirectory(prefix="rust-ci-") as scratch:
+            out = Path(scratch, "out")
+            meminfo = Path(scratch, "meminfo")
+            ready = Path(scratch, "ready")
+            self.write_meminfo(meminfo, 768, swap_used_mib=512)
+            child_code = (
+                f"from pathlib import Path; import time; "
+                f"print('   Compiling cagents-ui', flush=True); "
+                f"Path({str(ready)!r}).write_text('ok'); "
+                f"time.sleep(30)"
+            )
+            harness = (
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+                "import script_loader\n"
+                f"ci = script_loader.load_repo_script(Path({str(ROOT)!r}), 'scripts/rust-ci', name='rust_ci', register=False)\n"
+                f"ci.MEMINFO = Path({str(meminfo)!r})\n"
+                "ci.lane_environment = lambda lane: dict(os.environ)\n"
+                f"ci.lane_command = lambda root, lane, *opts, **kw: [sys.executable, '-c', {child_code!r}]\n"
+                "sys.exit(ci.main(['build', 'ui']))\n"
+            )
+            env = {**os.environ, "RUST_CI_OUT": str(out)}
+            with subprocess.Popen([sys.executable, "-c", harness], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+                try:
+                    deadline = ci.time.time() + 10
+                    while not ready.exists() and ci.time.time() < deadline:
+                        if proc.poll() is not None:
+                            break
+                        ci.time.sleep(0.05)
+                    self.assertTrue(ready.exists(), f"child build process did not start (rc={proc.poll()})")
+                    while not (out / "build.log").exists() or not (out / "build.log").read_text():
+                        if ci.time.time() >= deadline:
+                            break
+                        ci.time.sleep(0.02)
+                    proc.terminate()
+                    stdout, stderr = proc.communicate(timeout=10)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+            self.assertEqual(proc.returncode, -ci.signal.SIGTERM, stderr)
+            self.assertIn("rust-ci: memory: least available 768 MiB, most swap used 512 MiB\n", stdout)
+            self.assertFalse((out / "build.exit").exists())
+            found = ci.verdict(SHA, "ui", out)
+            self.assertEqual((found["result"], found["step"]), ("none", "build"))
 
 
 if __name__ == "__main__":

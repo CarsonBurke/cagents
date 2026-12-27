@@ -1,0 +1,258 @@
+name: Rust lane follow-up
+
+# Follows up on main's Rust test runs:
+# 1. Records any test that passed only on the second try onto the
+#    "Main GitHub sentinel: Rust failed" issue without reopening it.
+# 2. Reruns failed/unacquired lanes when every failure in the run was caused
+#    by GitHub taking the runner away (shutdown signal / exit 143 or no
+#    machine acquired), bounded to at most two retries (run_attempt < 3) and
+#    skipped when a newer full Rust run on main is already active or green.
+# Runs no checked-out code and holds no secrets.
+on:
+  workflow_run:
+    workflows:
+      - Rust
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  actions: write
+  contents: read
+  issues: write
+
+jobs:
+  follow-up:
+    name: Report retried tests and retry lost runners
+    if: >-
+      github.event.workflow_run.head_branch == 'main'
+      && github.event.workflow_run.head_repository.id == github.repository_id
+      && (github.event.workflow_run.event == 'workflow_run' || github.event.workflow_run.event == 'push')
+      && (github.event.workflow_run.conclusion == 'success'
+      || github.event.workflow_run.conclusion == 'failure'
+      || github.event.workflow_run.conclusion == 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Report tests that passed only on the second try
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_NUMBER: ${{ github.event.workflow_run.run_number }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          RUN_STARTED_AT: ${{ github.event.workflow_run.run_started_at || github.event.workflow_run.created_at }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          from datetime import datetime, timedelta, timezone
+          import json
+          import os
+          import re
+          import subprocess
+          import tempfile
+          from urllib.parse import quote
+          import zipfile
+
+          repo = os.environ["REPOSITORY"]
+          run_id = os.environ["RUN_ID"]
+          run_number = os.environ["RUN_NUMBER"]
+          attempt = os.environ["RUN_ATTEMPT"]
+          run_url = os.environ["RUN_URL"]
+          run_started = os.environ["RUN_STARTED_AT"]
+          title = os.environ["DISPLAY_TITLE"]
+          head_sha = os.environ["HEAD_SHA"]
+
+          match = re.fullmatch(r"Rust at ([0-9a-f]{40})(?:, where it compiles)?", title)
+          commit = match.group(1) if match else head_sha
+
+          def gh_json(path, method="GET", body=None, paginate=False):
+              cmd = ["gh", "api", "--method", method]
+              if paginate:
+                  cmd.extend(["--paginate", "--slurp"])
+              inp = None
+              if body is not None:
+                  cmd.extend(["--input", "-"])
+                  inp = json.dumps(body).encode("utf-8")
+              cmd.append(path)
+              raw = subprocess.check_output(cmd, input=inp)
+              return json.loads(raw.decode("utf-8"))
+
+          def clean_field(value):
+              return re.sub(r"[\r\n]+", " ", str(value)).strip()
+
+          artifacts = gh_json(f"repos/{repo}/actions/runs/{run_id}/artifacts?per_page=100").get("artifacts", [])
+          pattern = re.compile(rf"^rust-retried-([a-z0-9-]+)-{re.escape(attempt)}$")
+          matched = [art for art in artifacts if not art.get("expired") and pattern.fullmatch(art.get("name", ""))]
+          if not matched:
+              print(f"No retried tests in Rust run {run_id} attempt {attempt}.")
+              raise SystemExit(0)
+
+          lines = []
+          with tempfile.TemporaryDirectory(prefix="rust-retried-") as scratch:
+              for art in sorted(matched, key=lambda one: one["name"]):
+                  archive = os.path.join(scratch, f"{art['id']}.zip")
+                  with open(archive, "wb") as handle:
+                      subprocess.run(
+                          ["gh", "api", f"repos/{repo}/actions/artifacts/{art['id']}/zip"],
+                          stdout=handle, check=True,
+                      )
+                  with zipfile.ZipFile(archive) as zf:
+                      report = json.loads(zf.read("retried-report.json").decode("utf-8"))
+                  lane = clean_field(report.get("lane") or pattern.fullmatch(art["name"]).group(1))
+                  sha = clean_field(report.get("sha") or commit)
+                  for entry in report.get("retried_tests") or []:
+                      test_name = clean_field(entry.get("test") or "")
+                      if not test_name:
+                          continue
+                      lines.append(
+                          f"passed only on the second try: {lane} {test_name}, "
+                          f"[Rust run {run_number}]({run_url}) (attempt {attempt}), `{sha}`"
+                      )
+          if not lines:
+              print(f"Retried artifacts in Rust run {run_id} attempt {attempt} listed no tests.")
+              raise SystemExit(0)
+
+          issue_title = "Main GitHub sentinel: Rust failed"
+          query = quote(f'repo:{repo} is:issue in:title "{issue_title}"')
+          items = gh_json(f"search/issues?q={query}&sort=created&order=desc&per_page=20").get("items", [])
+          maintainers = {"OWNER", "MEMBER", "COLLABORATOR"}
+          candidates = [
+              item["number"] for item in items
+              if item.get("title") == issue_title and item.get("author_association") in maintainers
+          ]
+          if not candidates:
+              print(f"No maintainer-authored '{issue_title}' issue found; skipping comment.")
+              raise SystemExit(0)
+          issue_number = max(candidates)
+
+          # Issue comments are always returned oldest-first; filter by run start minus skew
+          # and paginate so long-lived sentinel issues stay idempotent beyond page 1.
+          started_dt = datetime.fromisoformat(run_started.replace("Z", "+00:00")) - timedelta(seconds=60)
+          since = started_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          pages = gh_json(
+              f"repos/{repo}/issues/{issue_number}/comments?since={quote(since)}&per_page=100",
+              paginate=True,
+          )
+          comments = [comment for page in pages for comment in (page if isinstance(page, list) else [])]
+          marker = f"({run_url}) (attempt {attempt})"
+          if any(marker in (comment.get("body") or "") for comment in comments):
+              print(f"Retried tests for run {run_id} attempt {attempt} already reported on #{issue_number}.")
+              raise SystemExit(0)
+
+          body = "\n".join(lines) + "\n"
+          gh_json(f"repos/{repo}/issues/{issue_number}/comments", method="POST", body={"body": body})
+          print(f"Posted {len(lines)} retried test line(s) to #{issue_number}.")
+          PY
+
+      - name: Retry lanes lost to runner shutdown
+        if: >-
+          always() && !cancelled()
+          && (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+          && github.event.workflow_run.run_attempt < 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          DISPLAY_TITLE: ${{ github.event.workflow_run.display_title }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          repo = os.environ["REPOSITORY"]
+          run_id = int(os.environ["RUN_ID"])
+          attempt = os.environ["RUN_ATTEMPT"]
+          title = os.environ["DISPLAY_TITLE"]
+
+          if title != "Rust" and not re.fullmatch(r"Rust at [0-9a-f]{40}(?:, where it compiles)?", title):
+              print(f"Ignoring Rust run with unexpected title: {title}")
+              raise SystemExit(0)
+
+          def gh_json(path, method="GET"):
+              raw = subprocess.check_output(["gh", "api", "--method", method, path])
+              return json.loads(raw.decode("utf-8"))
+
+          def strip_log(line):
+              line = re.sub(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z ?", "", line)
+              return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", line)
+
+          jobs = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100").get("jobs", [])
+          bad = [job for job in jobs if job.get("conclusion") not in ("success", "skipped")]
+          if not bad:
+              print(f"Not retrying run {run_id} attempt {attempt} (no failed or cancelled jobs).")
+              raise SystemExit(0)
+          if os.environ.get("RUN_CONCLUSION") == "cancelled" and not any(
+              job.get("conclusion") == "success" for job in jobs
+          ):
+              print(f"Not retrying cancelled run {run_id} attempt {attempt} with no passing lanes.")
+              raise SystemExit(0)
+
+          exit_error = re.compile(r"^##\[error\]Process completed with exit code (\d+)\.")
+          for job in bad:
+              conclusion = job.get("conclusion")
+              steps = job.get("steps") or []
+              # Only unacquired cancelled jobs (0 steps) are retried; cancelled jobs with steps
+              # are conservatively treated as manual cancellations.
+              if conclusion == "cancelled" and len(steps) == 0:
+                  continue
+              if conclusion != "failure":
+                  print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} ended in {conclusion}).")
+                  raise SystemExit(0)
+              failed_steps = [step for step in steps if step.get("conclusion") == "failure"]
+              if len(failed_steps) != 1:
+                  print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} had {len(failed_steps)} failed steps).")
+                  raise SystemExit(0)
+              log_res = subprocess.run(
+                  ["gh", "api", "--allow-escape-sequences", f"repos/{repo}/actions/jobs/{job['id']}/logs"],
+                  capture_output=True,
+              )
+              if log_res.returncode != 0:
+                  print(f"Not retrying run {run_id} attempt {attempt} (could not read log for {job.get('name')}).")
+                  raise SystemExit(0)
+              lines = [strip_log(line) for line in log_res.stdout.decode(errors="replace").splitlines()]
+              has_shutdown = any(
+                  line.startswith("##[error]The runner has received a shutdown signal.") for line in lines
+              )
+              non_143_exit = any(
+                  (match := exit_error.match(line)) and match.group(1) != "143" for line in lines
+              )
+              verdict = None
+              for line in reversed(lines):
+                  if line.startswith('{"sha": '):
+                      try:
+                          verdict = json.loads(line)
+                      except ValueError:
+                          verdict = None
+                      break
+              if (not has_shutdown or non_143_exit
+                      or (isinstance(verdict, dict) and (verdict.get("result") == "failed" or verdict.get("skipped_tests")))):
+                  print(f"Not retrying run {run_id} attempt {attempt} ({job.get('name')} had a non-shutdown failure).")
+                  raise SystemExit(0)
+
+          recent = gh_json(f"repos/{repo}/actions/workflows/rust.yml/runs?branch=main&per_page=20").get("workflow_runs", [])
+          for newer in recent:
+              if newer["id"] <= run_id:
+                  continue
+              if newer.get("event") not in ("workflow_run", "push"):
+                  continue
+              if (newer.get("display_title") or "").endswith(", where it compiles"):
+                  continue
+              if newer.get("status") != "completed" or newer.get("conclusion") == "success":
+                  print(f"Newer full Rust run {newer['id']} is already active or succeeded; skipping retry of {run_id}.")
+                  raise SystemExit(0)
+
+          print(f"Rerunning lost runner job(s) for Rust run {run_id} (after attempt {attempt}): "
+                + ", ".join(job.get("name", "?") for job in bad))
+          subprocess.run(["gh", "api", "--method", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs"],
+                         check=True)
+          PY

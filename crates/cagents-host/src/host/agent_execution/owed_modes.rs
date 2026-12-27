@@ -67,6 +67,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod noted;
+use noted::Noted;
+
 /// Modes by the ID each conversation has with its provider, which every
 /// process of it shares.
 type Modes = BTreeMap<String, String>;
@@ -86,6 +89,18 @@ const TO_DO: &str = "to-do:";
 /// What it follows where it is saved until when, in Unix milliseconds, cagents
 /// knew what became of the conversation's mode.
 const KNOWN: &str = "known:";
+
+/// All that the ID of a conversation can follow in what is saved.
+const SAVED_AS: [&str; 8] = [
+    "",
+    RECORDED,
+    MOST,
+    TO_DO,
+    KNOWN,
+    Origin::Chosen.prefix(),
+    Origin::Started.prefix(),
+    Origin::Moved.prefix(),
+];
 
 /// How long a process that was told a mode has to show it before it is told
 /// again for something that is to be sent there.
@@ -127,7 +142,7 @@ impl Origin {
 
     /// What the ID of the conversation follows where the mode is saved. No
     /// provider's ID begins like this.
-    fn prefix(self) -> &'static str {
+    const fn prefix(self) -> &'static str {
         match self {
             Self::Chosen => "confirmed:",
             Self::Started => "started:",
@@ -383,13 +398,15 @@ pub(in crate::host) struct OwedModes {
 
 #[derive(Default)]
 struct State {
-    owed: BTreeMap<String, Owed>,
+    owed: Noted<Owed>,
     saved: Modes,
+    /// Whether `saved` was read since it was last compared with all the rest.
+    loaded: bool,
     /// The mode the person last chose for each conversation, wider ones too.
     chosen: Modes,
     /// The one of those that a process had since, where it still counts, or
     /// the one it started in.
-    confirmed: BTreeMap<String, Confirmed>,
+    confirmed: Noted<Confirmed>,
     /// The conversations whose mode someone holds.
     held: BTreeSet<String>,
     /// How often someone let go of a mode so far.
@@ -401,9 +418,9 @@ struct State {
     /// loses with the one it had.
     left: Modes,
     /// What the next process of each conversation has to finish.
-    to_do: BTreeMap<String, ToDo>,
+    to_do: Noted<ToDo>,
     /// Until when each conversation's mode changed only as cagents knew.
-    known: BTreeMap<String, u64>,
+    known: Noted<u64>,
     /// What each conversation had instead of the mode kept for it, since that
     /// was changed outside cagents.
     offered: BTreeMap<String, Offer>,
@@ -613,8 +630,13 @@ impl Drop for Held {
 
 impl State {
     fn knows(&mut self, conversation: &str, until: u64) {
-        let known = self.known.entry(conversation.to_owned()).or_default();
-        *known = until.max(*known);
+        if self
+            .known
+            .get(conversation)
+            .is_none_or(|known| *known < until)
+        {
+            self.known.insert(conversation.to_owned(), until);
+        }
     }
 
     /// The mode `conversation` is to have no more than where its process
@@ -639,6 +661,81 @@ impl State {
         self.owed.insert(conversation.to_owned(), owed);
         self.offered.remove(conversation);
         Some(mode)
+    }
+
+    /// What is to be saved of `conversation`.
+    fn rows_of(&self, conversation: &str) -> impl Iterator<Item = (String, String)> {
+        let owed = self.owed.get(conversation).map(|owed| {
+            let before = match (owed.recorded, owed.most) {
+                (true, _) => RECORDED,
+                (false, true) => MOST,
+                (false, false) => "",
+            };
+            (before, owed.mode.clone())
+        });
+        let confirmed = self.confirmed.get(conversation);
+        let confirmed =
+            confirmed.map(|confirmed| (confirmed.origin.prefix(), confirmed.mode.clone()));
+        let to_do = self.to_do.get(conversation);
+        let to_do = to_do
+            .filter(|to_do| !to_do.left.is_empty())
+            .map(|to_do| (TO_DO, to_do.left.clone()));
+        // Without a mode beside it there is nothing to compare it with.
+        let compared = owed.is_some() || confirmed.is_some();
+        let known = self.known.get(conversation).filter(|_| compared);
+        let known = known.map(|until| (KNOWN, until.to_string()));
+        [owed, confirmed, to_do, known]
+            .into_iter()
+            .flatten()
+            .map(move |(before, value)| (format!("{before}{conversation}"), value))
+    }
+
+    /// All that is to be saved.
+    fn rows(&self) -> Modes {
+        let owed = self.owed.keys();
+        let conversations: BTreeSet<_> = owed
+            .chain(self.confirmed.keys())
+            .chain(self.to_do.keys())
+            .collect();
+        let rows = conversations.into_iter();
+        rows.flat_map(|conversation| self.rows_of(conversation))
+            .collect()
+    }
+
+    /// Whether [`Self::rows`] are others than those saved. That looks only at
+    /// the conversations something was noted of since, as there can be
+    /// thousands of others.
+    fn has_unsaved(&mut self) -> bool {
+        let changed = |conversation: &String| {
+            let rows: Modes = self.rows_of(conversation).collect();
+            let was = SAVED_AS.iter().filter(|before| {
+                let row = format!("{before}{conversation}");
+                self.saved.contains_key(&row)
+            });
+            let same = |(row, mode): (&String, &String)| self.saved.get(row) == Some(mode);
+            was.count() != rows.len() || !rows.iter().all(same)
+        };
+        let unsaved = self.loaded
+            || self
+                .owed
+                .unsaved()
+                .chain(self.confirmed.unsaved())
+                .chain(self.to_do.unsaved())
+                .chain(self.known.unsaved())
+                .any(changed);
+        if !unsaved {
+            self.is_saved();
+        }
+        unsaved
+    }
+
+    /// Nothing was noted since what is saved.
+    fn is_saved(&mut self) {
+        self.loaded = false;
+        self.owed.saved();
+        self.confirmed.saved();
+        self.to_do.saved();
+        self.known.saved();
     }
 
     fn offers_to_next(&self, conversation: &str) -> bool {
@@ -721,13 +818,10 @@ impl OwedModes {
         let mut state = self.state();
         for (row, mode) in &saved {
             if let Some(conversation) = row.strip_prefix(TO_DO) {
-                state
-                    .to_do
-                    .entry(conversation.to_owned())
-                    .or_insert_with(|| ToDo {
-                        by: None,
-                        left: mode.clone(),
-                    });
+                state.to_do.load(conversation, || ToDo {
+                    by: None,
+                    left: mode.clone(),
+                });
                 continue;
             }
             if let Some(conversation) = row.strip_prefix(KNOWN) {
@@ -742,30 +836,26 @@ impl OwedModes {
             if let Some((origin, conversation)) = confirmed {
                 // What the person chose since they opened it is newer.
                 if !state.chosen.contains_key(conversation) {
-                    state
-                        .confirmed
-                        .entry(conversation.to_owned())
-                        .or_insert_with(|| Confirmed {
-                            mode: mode.clone(),
-                            origin,
-                        });
+                    state.confirmed.load(conversation, || Confirmed {
+                        mode: mode.clone(),
+                        origin,
+                    });
                 }
                 continue;
             }
             let recorded = row.strip_prefix(RECORDED);
             let most = row.strip_prefix(MOST);
-            state
-                .owed
-                .entry(recorded.or(most).unwrap_or(row).to_owned())
-                .or_insert_with(|| Owed {
-                    mode: mode.clone(),
-                    recorded: recorded.is_some(),
-                    most: most.is_some(),
-                    kept_by: KeptBy::EarlierDaemon,
-                    process: None,
-                });
+            let conversation = recorded.or(most).unwrap_or(row);
+            state.owed.load(conversation, || Owed {
+                mode: mode.clone(),
+                recorded: recorded.is_some(),
+                most: most.is_some(),
+                kept_by: KeptBy::EarlierDaemon,
+                process: None,
+            });
         }
         state.saved = saved;
+        state.loaded = true;
         Ok(())
     }
 
@@ -923,6 +1013,18 @@ impl OwedModes {
                 process.is_none_or(|process| !process.goes_on())
             })
             .map(|owed| owed.mode.clone())
+    }
+
+    /// Whether `conversation` is still to be given its mode, or goes on without
+    /// that or one that was kept before.
+    pub(super) fn is_missed(&self, conversation: &str) -> bool {
+        let state = self.state();
+        let owed = state.owed.get(conversation);
+        owed.is_some_and(|owed| {
+            let process = owed.process.as_ref();
+            process.is_none_or(|process| !process.had || process.let_go)
+        }) || state.offered.contains_key(conversation)
+            || state.forks_with_less(conversation)
     }
 
     /// The mode `conversation` goes on without in the process it has, though
@@ -1318,14 +1420,18 @@ impl OwedModes {
             let process = owed.process.as_ref();
             process.is_some_and(|process| process.instance == instance)
         };
-        let State { owed, held, .. } = &mut *state;
-        let before = owed
-            .iter_mut()
-            .find(|(name, owed)| !held.contains(*name) && ran(owed));
-        if let Some((_, before)) = before {
+        // No process of an earlier daemon is noted, so none of those rows ran.
+        let before = state
+            .owed
+            .ours()
+            .find(|(name, owed)| !state.held.contains(*name) && ran(owed))
+            .map(|(name, _)| name.clone());
+        if let Some(before) = before
+            && let Some(before) = state.owed.get_mut(&before)
+        {
             let taken = before.clone();
             before.process = None;
-            owed.insert(conversation.into(), taken);
+            state.owed.insert(conversation.into(), taken);
         }
     }
 
@@ -1589,44 +1695,23 @@ impl OwedModes {
         (Look::Follow, Some(left))
     }
 
+    /// Whether something was noted that [`Self::save`] would save.
+    fn has_unsaved(&self) -> bool {
+        self.state().has_unsaved()
+    }
+
     /// Saves what was noted since the last time.
     pub(super) fn save(&self, registry: &mut Registry) -> Result<(), String> {
         let mut state = self.state();
-        let confirmed = state.confirmed.iter().map(|(conversation, confirmed)| {
-            let row = format!("{}{conversation}", confirmed.origin.prefix());
-            (row, confirmed.mode.clone())
-        });
-        let to_do = state
-            .to_do
-            .iter()
-            .filter(|(_, to_do)| !to_do.left.is_empty());
-        let to_do = to_do
-            .map(|(conversation, to_do)| (format!("{TO_DO}{conversation}"), to_do.left.clone()));
-        // Without a mode beside it there is nothing to compare it with.
-        let known = state.known.iter().filter(|(conversation, _)| {
-            state.owed.contains_key(*conversation) || state.confirmed.contains_key(*conversation)
-        });
-        let known = known
-            .map(|(conversation, until)| (format!("{KNOWN}{conversation}"), until.to_string()));
-        let owed: Modes = state
-            .owed
-            .iter()
-            .map(|(conversation, owed)| {
-                let row = match (owed.recorded, owed.most) {
-                    (true, _) => format!("{RECORDED}{conversation}"),
-                    (false, true) => format!("{MOST}{conversation}"),
-                    (false, false) => conversation.clone(),
-                };
-                (row, owed.mode.clone())
-            })
-            .chain(confirmed)
-            .chain(to_do)
-            .chain(known)
-            .collect();
-        if owed != state.saved {
-            registry.save_owed_modes(&owed)?;
-            state.saved = owed;
+        if !state.has_unsaved() {
+            return Ok(());
         }
+        let rows = state.rows();
+        if rows != state.saved {
+            registry.save_owed_modes(&rows)?;
+            state.saved = rows;
+        }
+        state.is_saved();
         Ok(())
     }
 }
@@ -1651,6 +1736,10 @@ pub(super) fn owe_recorded(
 }
 
 pub(super) fn save(host: &SharedHost) -> Result<(), String> {
+    // Each pass asks, and mostly nothing was noted since the last.
+    if !host.services().owed_modes().has_unsaved() {
+        return Ok(());
+    }
     let registry = super::registry(host)?;
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     host.services().owed_modes().save(&mut registry)
@@ -2527,6 +2616,91 @@ mod tests {
         stays("manual", begins(&modes, process, "plan"));
         saved("bypass");
         stays("bypass", begins(&modes, process, "plan"));
+    }
+
+    /// Each look at the open chats asks whether there is something to save.
+    #[test]
+    fn only_what_was_noted_since_is_compared_with_what_is_saved() {
+        let home = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&home.path().join("registry.sqlite3")).unwrap();
+        let modes = Arc::new(OwedModes::default());
+        let unsaved = || modes.state().has_unsaved();
+        assert!(!unsaved());
+
+        // Every kind of row is saved, changed and taken away again.
+        for conversation in [CHAT, "another"] {
+            modes.note(conversation, Some("plan"));
+            modes.knows(conversation, 7);
+        }
+        modes.note_recorded("recorded", "plan");
+        assert!(modes.starts("started", "plan"));
+        assert!(modes.leaves_to_do("left", Uuid::new_v4(), true, "a goal"));
+        assert!(unsaved());
+        modes.save(&mut registry).unwrap();
+        assert!(!unsaved());
+        let saved = registry.owed_modes().unwrap();
+        let rows = [
+            (CHAT.to_owned(), "plan"),
+            ("another".into(), "plan"),
+            (format!("{KNOWN}{CHAT}"), "7"),
+            (format!("{KNOWN}another"), "7"),
+            (format!("{RECORDED}recorded"), "plan"),
+            ("started:started".into(), "plan"),
+            (format!("{TO_DO}left"), "a goal"),
+        ];
+        assert_eq!(saved, rows.map(|(row, mode)| (row, mode.to_owned())).into());
+
+        // What is known of the process alone isn't saved.
+        let process = Uuid::new_v4();
+        asks(&modes, process);
+        assert!(!unsaved());
+
+        modes.moves("started", None);
+        assert!(unsaved(), "the same mode is saved as another kind of row");
+        modes.note("recorded", Some("manual"));
+        modes.note(CHAT, None);
+        assert!(modes.leaves_to_do("left", process, true, ""));
+        modes.save(&mut registry).unwrap();
+        let rows = [
+            ("another".to_owned(), "plan"),
+            (format!("{KNOWN}another"), "7"),
+            ("recorded".into(), "manual"),
+            ("moved:started".into(), "plan"),
+        ];
+        let rows: Modes = rows.map(|(row, mode)| (row, mode.to_owned())).into();
+        assert_eq!(registry.owed_modes().unwrap(), rows);
+
+        // The next daemon has nothing to save either, until something changes.
+        modes.start_again(&registry);
+        modes.save(&mut registry).unwrap();
+        assert!(!unsaved());
+        assert_eq!(registry.owed_modes().unwrap(), rows);
+        modes.note("another", Some("manual"));
+        assert!(unsaved());
+        modes.note("another", Some("plan"));
+        assert!(!unsaved());
+    }
+
+    /// Also where most of what is kept is of conversations an earlier daemon had.
+    #[test]
+    fn a_process_that_begins_another_conversation_takes_its_mode_along() {
+        let home = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&home.path().join("registry.sqlite3")).unwrap();
+        let modes = Arc::new(OwedModes::default());
+        modes.note(CHAT, Some("plan"));
+        modes.note("another", Some("manual"));
+        modes.save(&mut registry).unwrap();
+        modes.start_again(&registry);
+
+        let process = Uuid::new_v4();
+        modes.look(CHAT, process, (1, false), false);
+        modes.named("cleared", "chat", Uuid::new_v4());
+        assert_eq!(modes.kept("cleared"), None);
+        modes.named("cleared", "chat", process);
+        assert_eq!(modes.kept("cleared").as_deref(), Some("plan"));
+        assert!(modes.is_in("cleared", process));
+        assert!(!modes.is_in(CHAT, process));
+        assert_eq!(modes.kept(CHAT).as_deref(), Some("plan"));
     }
 
     /// Also for the next daemon, which doesn't know that they chose it.

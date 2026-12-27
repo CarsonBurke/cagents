@@ -387,7 +387,7 @@ fn present_authority_never_downgrades_terminal_or_work_cli_to_user() {
     );
 }
 
-/// The saved Linear key opens to an agent on the daemon's word alone: one it
+/// What the person may do opens to an agent on the daemon's word alone: one it
 /// refuses, whether by its authority or by its approvals, stays refused.
 #[test]
 fn only_the_daemon_says_an_agent_has_full_approvals() {

@@ -429,7 +429,7 @@ fn callback_bind_race_answer_retains_row_until_dismissed() {
 }
 
 use super::*;
-use crate::account::WindowKind;
+use crate::account::{UsageSource, WindowKind};
 use crate::app::tests::context_inspector_test_app;
 
 #[test]
@@ -1293,7 +1293,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     let id = signed_out(&mut app);
     let open = |app: &mut Cagents| {
         let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
-        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+        assert_eq!(
+            app.chrome_ui.open_popup(),
+            Some(Popup::Accounts(PopupScope::All))
+        );
         assert!(app.chrome_ui.is_open(), "it holds the keyboard");
     };
     open(&mut app);
@@ -1302,7 +1305,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
     assert!(!app.account_ui.table.add_menu, "the pane's menu waits");
     let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+    assert_eq!(
+        app.chrome_ui.open_popup(),
+        Some(Popup::Accounts(PopupScope::All))
+    );
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     assert_eq!(app.account_ui.popover, None, "a press beyond it closed it");
     open(&mut app);
@@ -1312,7 +1318,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     // A press on the bar, beyond the chooser, closes it first.
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     open(&mut app);
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+    assert_eq!(
+        app.chrome_ui.open_popup(),
+        Some(Popup::Accounts(PopupScope::All))
+    );
     app.account_ui.accounts.clear();
     let _ = app.update(Message::AccountUi(Action::SaveLive));
     assert_eq!(app.chrome_ui.open_popup(), None, "its accounts went");
@@ -1326,7 +1335,7 @@ fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let system = signed_out(&mut app);
     let managed = app.account_ui.add_managed_fixture(Provider::Claude, 3);
     assert_eq!(app.default_account(Provider::Claude).id(), system);
-    let _ = app.update(Message::AccountUi(Action::AccountList));
+    let _ = app.update(Message::AccountUi(Action::AccountList(PopupScope::All)));
     assert!(app.accounts_popup_is_open());
     assert_eq!(app.account_ui.popover, None, "it opens on the list");
     let _ = app.update(Message::AccountUi(Action::Popover(Some(managed.clone()))));
@@ -1335,7 +1344,7 @@ fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let _ = app.update(Message::AccountUi(Action::SetDefault(managed.clone())));
     assert_eq!(app.default_account(Provider::Claude).id(), managed);
     assert_eq!(app.account_ui.popover.as_ref(), Some(&managed));
-    let _ = app.update(Message::AccountUi(Action::AccountList));
+    let _ = app.update(Message::AccountUi(Action::AccountList(PopupScope::All)));
     assert!(app.accounts_popup_is_open());
     assert_eq!(app.account_ui.popover, None);
     // An account that goes while it is open leaves the list in its place.
@@ -7450,11 +7459,11 @@ fn account_popover_header_reserves_actions_before_long_plan_metadata() {
     }
 }
 
-/// The popover's figures keep themselves current, so its footer says
-/// only how old they are and whether a check runs. A failed check is
-/// the one place it offers to ask again, and not while one runs.
+/// The popover's figures keep themselves current, so its footer says how
+/// old they are only once they are not. A failed check is the one place it
+/// offers to ask again, and not while one runs.
 #[test]
-fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_failure() {
+fn the_account_popover_says_how_old_figures_are_once_they_are_not_current() {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::app::tests::headless_renderer();
@@ -7538,7 +7547,7 @@ fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_fai
 
     let (labels, retry) = render(&app);
     assert!(
-        labels.iter().any(|label| label == "Updated 3 min ago"),
+        !labels.iter().any(|label| label.starts_with("Updated ")),
         "{labels:?}"
     );
     assert!(
@@ -7785,7 +7794,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
     let account = app.account_ui.account(&shown).unwrap();
     let mut element = app.account_popover_body(
         std::iter::once(app.account_details(account, NOW, Placement::Popover))
-            .chain(app.account_popover_list())
+            .chain(app.account_popover_list(PopupScope::All))
             .collect(),
     );
     let renderer = crate::app::tests::headless_renderer();

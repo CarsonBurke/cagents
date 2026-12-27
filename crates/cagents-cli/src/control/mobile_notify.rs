@@ -5,7 +5,7 @@ use std::{
 
 use serde_json::json;
 
-use super::{AppError, CommandOutput, control_daemon_client};
+use super::{AppError, CommandOutput, authenticated_daemon_client};
 use cagents::{
     mobile::{
         notify::{self, Detail, Settings},
@@ -102,7 +102,7 @@ fn execute_on(
             if !Settings::load(path).map_err(error)?.enabled {
                 return Err(error("Enable mobile notifications before sending a test"));
             }
-            match control_daemon_client()?
+            match authenticated_daemon_client()?
                 .send_test_mobile_notification()
                 .map_err(error)?
             {

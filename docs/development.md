@@ -321,11 +321,11 @@ another's graph, such as Ghostty in a UI lane or libcosmic or CEF in the
 daemon's, or the application in ceditor or in the transcript crate's lane
 (a dev-dependency back on `cagents-ui` would compile the application for the
 transcript's tests). It first fetches,
-without rewriting `Cargo.lock`, whatever this host's dependencies lack, since
-builds run on the build host and this one may never have downloaded a new
-crate; then it resolves offline in seconds, though Cargo first waits for its
-package cache while another build on the host holds it. `mise run check` runs
-it before its lanes, so a leak fails before anything compiles, and the
+without rewriting `Cargo.lock`, every package it names, for any target, that
+this host has not downloaded, since builds run on the build host and Cargo's
+test graph wants packages this one never builds; then it resolves offline in
+seconds, though Cargo first waits for its package cache while another build on
+the host holds it. `mise run check` runs it before its lanes, so a leak fails before anything compiles, and the
 [main build sentinel](#watching-main-after-merges) after its lanes on every
 commit it checks. Run it on its own after adding a dependency or moving code
 between crates.
@@ -2588,8 +2588,14 @@ The helpers build in the same admitted slot from the same source copy and
 Cargo environment. The gate sets `CAGENTS_TEST_RETAINED_ACTOR_HELPER` to Cargo's
 exact executable path and preserves any explicit value. Helper builds keep the
 test command's target and configuration and use its profile or the test profile
-by default. This applies even to a run narrowed to one test. A failed helper
-build stops the command before the tests run.
+by default. This applies even to a run narrowed to one test, except that
+`test:lib -- host` skips them when `STARTS_DAEMON` in `scripts/test-lib` lists
+none of the selected tests as starting either program. Add a test's module there
+when it starts one: until then it fails when selected by itself, for want of the
+helper. `CAGENTS_TEST_HELPER=1` builds the helpers anyway, and `0` skips
+them for a command that selects only library tests, with `--lib`; any other
+builds them whatever it is set to. A failed helper build stops the command
+before the tests run.
 
 The build host gives each offload slot a short, private `TMPDIR` such as
 `/run/user/1000/cof/cagents-0`, which the slot's next command clears.
@@ -2768,7 +2774,7 @@ to exact names and replaces itself with the harness. Cargo prefers a runner
 configured for the exact target, as in `~/.cargo/config.toml`; the first
 argument `test-lib` passes after `--` is one only its runner accepts, so with
 such a runner the harness fails rather than run the names as loose filters.
-Because the gate prepares the HOST helper for any HOST test command,
+Because the gate prepares the HOST helper for a HOST test command that needs it,
 `scripts/test-lib host` needs no helper of its own; an explicitly supplied
 `CAGENTS_TEST_RETAINED_ACTOR_HELPER` is kept, as above.
 
@@ -4950,7 +4956,11 @@ which `--help` lists.
 
 ```sh
 scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
+scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
+
+The second line updates one published release to the one GitHub offers everybody, with
+its real signatures. Every computer then downloads what changed, some 100 MB.
 
 ## Troubleshooting
 

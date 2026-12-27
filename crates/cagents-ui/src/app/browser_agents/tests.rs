@@ -218,10 +218,11 @@ fn the_indicator_names_the_agent_and_offers_the_other_hand_over() {
             "only a page the agent controls shows it connected"
         );
     }
-    // The chip stays short; the tooltip keeps the whole name.
+    // The chip keeps the whole name, which it fades past its budget rather
+    // than ending in an ellipsis; the tooltip says it whole.
     let long = "a".repeat(INDICATOR_NAME + 5);
     let shortened = indicator(&long, BrowserControl::Agent, AgentPages::Run, false);
-    assert_eq!(shortened.chip, format!("{}…", "a".repeat(INDICATOR_NAME)));
+    assert_eq!(shortened.chip, long);
     assert!(shortened.tip.starts_with(&long));
 }
 

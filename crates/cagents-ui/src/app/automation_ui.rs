@@ -38,10 +38,11 @@ pub(super) type AutomationReply = (
     HostSessionProof,
 );
 
-/// Sends `request` on a fresh automation connection; when `opens_run` is set
-/// and the reply carries an openable run agent, opens its writable pane if
-/// allowed, reads back the updated workspace model, and fetches agent labels
-/// so the accepted title reaches this window before adoption.
+/// Sends `request` on a fresh automation connection. When `opens_run` is set
+/// and the reply carries an openable run agent, a run that has no pane gets a
+/// writable one if allowed, which makes it the person's. Reads back the
+/// workspace model and the agent labels too, so the pane and its accepted
+/// title reach this window before adoption.
 pub(super) fn open_run_on_client(
     context: transport::Context,
     request: crate::automations::Request,
@@ -66,7 +67,12 @@ pub(super) fn open_run_on_client(
                 Surface::Terminal => agent.console.clone().map(HostedSession::Terminal),
             };
             let opens_chat = agent.spec.surface == Surface::Chat;
-            if let Some(session) = session.filter(HostedSession::has_complete_proof)
+            let model = client.read_workspace_model().map_err(failed)?;
+            let card = CardId::from_uuid(agent.id.as_uuid());
+            if super::automation_pane::pane_view_revision(&model, card).is_some() {
+                // Going to a run that is shown only reads it.
+                opened_model = Some(model);
+            } else if let Some(session) = session.filter(HostedSession::has_complete_proof)
                 && client
                     .open_automation_pane(agent.id, session)
                     .map_err(failed)?
@@ -579,6 +585,8 @@ impl Cagents {
                     .map(cosmic::Action::App)
             }
             None => Task::none(),
+            Some(Effect::EnterMenu(content)) => crate::ui_controls::enter_popover(content),
+            Some(Effect::ReturnFocus(opener)) => crate::ui_controls::return_focus(opener),
             Some(Effect::ReadRun(run)) => {
                 if let Some((card, host)) = receipt_source {
                     self.defer_run_attention(card, run, host);

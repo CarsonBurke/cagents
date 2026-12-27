@@ -158,6 +158,26 @@ fn a_half_closed_stream_goes_on_with_its_other_half() {
     assert_eq!(handovers.load(Ordering::SeqCst), 2);
 }
 
+/// A service that is replaced closes its connection right after its last
+/// words. The stream ends once the window has taken them, though another
+/// version serves it by then.
+#[test]
+fn a_stream_whose_service_left_ends_once_its_last_words_are_taken() {
+    let (mut window, handovers) = restless();
+    let mut service = window.open(1);
+    service.write_all(b"last words").unwrap();
+    drop(service);
+    assert!(window.hears(Kind::Eof));
+    for _ in 0..2 {
+        window.say(Kind::Ping, 0, &[0; 8]);
+        assert_eq!(window.frame().unwrap().kind, Kind::Pong);
+    }
+    window.say(Kind::Credit, 1, &10_u32.to_be_bytes());
+    let end = window.frame().unwrap();
+    assert_eq!((end.kind, end.stream), (Kind::Close, 1));
+    assert_eq!(handovers.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn a_note_that_describes_no_session_is_refused() {
     let read = |bytes: &[u8]| {

@@ -23,7 +23,6 @@ import stat
 import subprocess
 import sys
 import time
-import tomllib
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -81,8 +80,7 @@ CHECKS = [*LANES, *MACOS_CHECKS, ISOLATION]
 # Lanes whose failure still leaves the commit compiled, so the Linux test
 # pass, native evidence and the release prebuild go ahead: isolation, and
 # Darwin test code, which nothing here links or runs. They still fail the
-# commit, which release qualification waits on, open the issue and are
-# bisected.
+# commit, open the issue and are bisected.
 NOT_COMPILE_GATES = {ISOLATION, *MACOS_TEST_LANES}
 # GitHub refuses an issue body over 65,536 characters. The failing lanes'
 # diagnostics share what the rest of the body leaves of this, each up to
@@ -196,25 +194,10 @@ PREBUILD_SERVICE = "cagents-prebuild.service"
 PREBUILDER = Path(__file__).resolve().with_name("prebuild-release")
 PREBUILD_STORE = Path.home() / ".local/state/cagents-prebuilt"
 PREBUILD_CHECK_SECONDS = 60 * 60
-# Workflow dispatched for the newest commit of main that passed every check and
-# test lane, so release cuts reuse its Linux and Apple Silicon bundles (#8056).
-QUALIFY_WORKFLOW = "release.yml"
-QUALIFY_WORKFLOW_PATH = f".github/workflows/{QUALIFY_WORKFLOW}"
-# A full run takes over two hours of hosted runner time. A newer dispatch
-# replaces one still queued, which is not dispatched again.
-QUALIFY_INTERVAL = 3 * 60 * 60
-QUALIFY_RETRY_COOLDOWN = 10 * 60
-# How many commits that passed every check are remembered: a test pass ends
-# hours after its commit's checks, with newer commits checked meanwhile.
-CHECKS_PASSED_KEPT = 50
-RELEASE_VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)")
-RELEASE_TAG = re.compile(r"refs/tags/v" + RELEASE_VERSION.pattern)
+# How many compiled commits are remembered for background tests and evidence.
+COMPILED_COMMITS_KEPT = 50
 # native-evidence's task for these builds: its path must be short, for sockets.
 EVIDENCE_TASK = Path.home() / ".local/state/cev-main-sentinel"
-
-
-def run(*command, **kwargs):
-    return subprocess.run(command, check=True, text=True, **kwargs)
 
 
 def save(path, state):
@@ -1587,108 +1570,6 @@ def start_prebuild():
                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def newest_release(repository):
-    """The version of origin's newest release tag, or None before the first."""
-    refs = run("git", "-C", str(repository), "ls-remote", "--tags", "--refs", "origin", "refs/tags/v*",
-               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60).stdout
-    return max((tuple(map(int, tag.groups())) for line in refs.splitlines()
-                if (tag := RELEASE_TAG.fullmatch(line.partition("\t")[2]))), default=None)
-
-
-def declared_version(repository, sha):
-    """The release a commit would be cut as, or None if it names none."""
-    manifest = tomllib.loads(git(repository, "show", f"{sha}:Cargo.toml"))
-    version = manifest.get("package", {}).get("version")
-    found = RELEASE_VERSION.fullmatch(version) if isinstance(version, str) else None
-    return tuple(map(int, found.groups())) if found else None
-
-
-def qualifiable(repository, directory, state):
-    """The commits the Release workflow could qualify now, newest first: on
-    main, past the last one dispatched, with every check and test lane passed
-    and main's own release workflow, which the run would otherwise refuse."""
-    dispatched = state.get("qualified_dispatched")
-    # Another worktree's fetch can move the ref between the checks below.
-    main = git(repository, "rev-parse", "--verify", "origin/main^{commit}")
-    for sha in reversed(state.get("checks_passed", [])):
-        if sha == dispatched or is_ancestor(repository, sha, dispatched):
-            return
-        try:
-            verdict = read_verdict(directory, sha)
-        except (OSError, ValueError) as error:
-            print(f"main-build-sentinel: release qualification skipped for {sha[:12]} (unreadable verdict): {error!r}",
-                  flush=True)
-            continue
-        if (not isinstance(verdict, dict) or verdict.get("sha") != sha
-                or verdict.get("passed") is not True or verdict.get("outside_code")):
-            continue
-        if not is_ancestor(repository, sha, main):
-            continue
-        workflows = subprocess.run(
-            ["git", "-C", str(repository), "rev-parse",
-             f"{sha}:{QUALIFY_WORKFLOW_PATH}", f"{main}:{QUALIFY_WORKFLOW_PATH}"],
-            text=True, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        )
-        if workflows.returncode == 0 and len(set(workflows.stdout.split())) == 1:
-            yield sha
-
-
-def dispatch_release_qualification(repository, directory, state):
-    """Best-effort dispatch of the Actions release qualification workflow for
-    the newest commit that passed everything, so tagging it reuses verified
-    Linux and macOS bundles (#8056). Main may have moved past it: the run
-    builds the commit it names. Never fails or blocks sentinel reporting."""
-    if os.environ.get("CAGENTS_SENTINEL_NO_QUALIFY") == "1":
-        return
-    now = time.time()
-    if 0 < state.get("qualify_retry_after", 0) - now <= QUALIFY_RETRY_COOLDOWN:
-        return
-    last_dispatched = state.get("qualified_dispatched_at")
-    if type(last_dispatched) in (int, float) and 0 <= now - last_dispatched < QUALIFY_INTERVAL:
-        return
-    sha = None
-    try:
-        if next(qualifiable(repository, directory, state), None) is None:
-            return
-        # The run compares the commit with main as it is now, which a test pass
-        # of hours may have left behind.
-        fetch_main(repository, timeout=60)
-        sha = next(qualifiable(repository, directory, state), None)
-        if sha is None:
-            return
-        version, released = declared_version(repository, sha), newest_release(repository)
-        if version is None or (released and version <= released):
-            # In the newest release, or before main took the next version: no
-            # release can be cut from it, nor from an older commit. A newer one
-            # has to pass first, so asking origin again can wait.
-            state["qualify_retry_after"] = now + QUALIFY_RETRY_COOLDOWN
-            save(directory / "state.json", state)
-            return
-        run(
-            "gh", "workflow", "run", QUALIFY_WORKFLOW,
-            "-R", state["github_repository"], "--ref", "main", "-f", f"commit={sha}", "-f", "verify_macos=true",
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
-        )
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else repr(error)
-        print(f"main-build-sentinel: release qualification dispatch failed for {(sha or 'main')[:12]}: {detail}",
-              flush=True)
-        state["qualify_retry_after"] = now + QUALIFY_RETRY_COOLDOWN
-        with contextlib.suppress(OSError):
-            save(directory / "state.json", state)
-        return
-    state["qualified_dispatched"] = sha
-    state["qualified_dispatched_at"] = now
-    state.pop("qualify_retry_after", None)
-    try:
-        save(directory / "state.json", state)
-    except OSError as error:
-        print(f"main-build-sentinel: dispatched release qualification for {sha[:12]} (state save failed: {error!r})",
-              flush=True)
-        return
-    print(f"main-build-sentinel: dispatched release qualification for {sha[:12]}", flush=True)
-
-
 def report_incident(directory, github_repository, name, title, opening, recovery, detail, *, found=None, remark=None, returned=None, locked=False):
     """Keeps the issue `title` on what stopped something other than main's
     code, apart from the lane verdicts and even if state.json is unreadable:
@@ -1964,8 +1845,9 @@ def tick_locked(repository, directory, github_repository):
         if state.get("github_repository", github_repository) != github_repository:
             raise RuntimeError("state belongs to another GitHub repository")
         state["github_repository"] = github_repository
+        for obsolete in ("checks_passed", "qualified_dispatched", "qualified_dispatched_at", "qualify_retry_after"):
+            state.pop(obsolete, None)
         # State saved before the list existed names only the newest.
-        state.setdefault("checks_passed", [state["last_good"]] if state.get("last_good") else [])
         state.setdefault("compiled_commits", [state["compiled"]] if state.get("compiled") else [])
         forget_moved_lanes(state)
         prune_evidence(directory, state)
@@ -2045,12 +1927,10 @@ def tick_locked(repository, directory, github_repository):
             if not any(status for lane, status in pending["lanes"].items() if lane not in NOT_COMPILE_GATES):
                 state["compiled"] = pending["sha"]
                 state["compiled_commits"] = [*(sha for sha in state["compiled_commits"] if sha != pending["sha"]),
-                                             pending["sha"]][-CHECKS_PASSED_KEPT:]
+                                             pending["sha"]][-COMPILED_COMMITS_KEPT:]
             # A passing commit passes every check, isolation too.
             if not failed:
                 state["last_good"] = pending["sha"]
-                state["checks_passed"] = [*(sha for sha in state["checks_passed"] if sha != pending["sha"]),
-                                          pending["sha"]][-CHECKS_PASSED_KEPT:]
                 state["last_good_macos"] = [lane for lane in MACOS_CHECKS if lane in pending["lanes"]]
             state["queue"].pop(0)
             save(path, state)
@@ -2076,7 +1956,6 @@ def tick_locked(repository, directory, github_repository):
                 print(f"main-build-sentinel: native-evidence build failed: {error!r}", flush=True)
         test_main(repository, directory, state, overdue)
         report_pending_tests(repository, directory, state)
-        dispatch_release_qualification(repository, directory, state)
         return True
 
 

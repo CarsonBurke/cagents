@@ -306,8 +306,45 @@ impl Claude {
                     .map(|id| Event::Item(chat::stopped_notice(id.clone()))),
             );
         }
+        // Claude Code records any stop as the person's; who made it is kept
+        // by the marker the live stop left, which these share.
+        let causes = self.stop_causes();
+        super::super::stop_causes::attribute(
+            causes,
+            step.events.iter_mut().filter_map(|event| match event {
+                Event::Item(item) => Some(item),
+                _ => None,
+            }),
+        );
         let marked = marked.unwrap_or(step.events.len());
         Ok((step, marked))
+    }
+
+    /// Who stopped the conversation's turns, as cagents kept it.
+    pub(super) fn stop_causes(&mut self) -> &super::super::stop_causes::Causes {
+        let root = self.saved_root.as_deref();
+        self.stop_causes
+            .get_or_load(self.session_id.as_deref(), |session| {
+                super::super::stop_causes::load_claude(root, Some(session))
+            })
+    }
+
+    /// See [`crate::chat::protocol::Adapter::remember_stop`].
+    pub(super) fn keep_stop_cause(&mut self, marker: &str, by: &chat::StopCause) {
+        let root = self.saved_root.as_deref();
+        let source = self.saved_source.as_ref();
+        self.stop_causes.remember(
+            self.session_id.as_deref(),
+            marker,
+            by,
+            "Claude",
+            |session| {
+                if let Some(root) = root {
+                    super::super::stop_causes::save_claude(root, session, marker, by, source)?;
+                }
+                Ok(())
+            },
+        );
     }
     pub(super) fn message_with_tools(
         &mut self,

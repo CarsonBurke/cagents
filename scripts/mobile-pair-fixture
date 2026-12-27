@@ -145,13 +145,25 @@ made_here() { [ -f "$marker" ] || grep -qxF -- "PidFile $base/sshd.pid" "$base/s
 # outlive its process, as across a reboot, and the number be reused.
 runs() { [ -n "$1" ] && grep -qF -- "$2" < <(tr '\0' ' ' <"/proc/$1/cmdline" 2>/dev/null); }
 
-# Ends the fixture's processes: its sshd, the bridges it runs and the
-# daemon a bridge started under the fixture's HOME.
+# The processes that run in the fixture's runtime directory.
+own_processes() {
+    grep -lzxF -- "XDG_RUNTIME_DIR=$base/run" /proc/[0-9]*/environ 2>/dev/null |
+        sed -n 's|^/proc/\([0-9]*\)/environ$|\1|p' | grep -vx "$$" || true
+}
+# Ends the fixture's processes: its sshd, the bridges it runs, the daemon a
+# bridge started, and what that daemon started. A chat's process and a
+# terminal's outlive their daemon on purpose, so each is ended by itself.
 end_processes() {
+    local signal pids
     if runs "$1" "$base/sshd_config"; then kill "$1" 2>/dev/null || true; fi
     pkill -f "$base/run" 2>/dev/null || true
-    for pid in $(pgrep -u "$USER" cagentsd 2>/dev/null); do
-        if grep -qx "HOME=$base/home" < <(tr '\0' '\n' <"/proc/$pid/environ" 2>/dev/null); then kill "$pid" || true; fi
+    # Again while any are left: one may have been starting another.
+    for signal in TERM TERM TERM TERM TERM KILL KILL; do
+        pids=$(own_processes)
+        [ -n "$pids" ] || return 0
+        # shellcheck disable=SC2086 # one argument each
+        kill -s "$signal" $pids 2>/dev/null || true
+        sleep 0.5
     done
 }
 # The bridge's own authorized_keys, in the HOME it runs with: where the

@@ -91,6 +91,7 @@ pub(in crate::host) fn start(host: &SharedHost) -> Result<Answering, String> {
         progress: Mutex::default(),
         marks: Mutex::default(),
         started_ms: chat::now_ms().unwrap_or(u64::MAX),
+        asked: Mutex::default(),
     }));
     let owner = handle.clone();
     let thread = std::thread::Builder::new()
@@ -157,6 +158,9 @@ struct Inner {
     marks: Mutex<Marks>,
     /// Since when `marks` are kept, in Unix milliseconds.
     started_ms: u64,
+    /// The automations the person asked to answer what waits now, until the
+    /// next look gives it to them.
+    asked: Mutex<BTreeSet<Uuid>>,
 }
 
 /// A message on its way to a session from a person's client.
@@ -468,6 +472,10 @@ impl Handle {
         self.0.marks.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn asked(&self) -> std::sync::MutexGuard<'_, BTreeSet<Uuid>> {
+        self.0.asked.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     fn progress(&self) -> std::sync::MutexGuard<'_, Progress> {
         self.0.progress.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -684,6 +692,7 @@ impl Handle {
             .watching
             .store(!answerers.is_empty(), Ordering::Release);
         if answerers.is_empty() {
+            self.asked().clear();
             work.looked = true;
             work.forget_settled(&registry, now);
             return Ok(Tick::Wait(Some(FORGET_EVERY)));
@@ -691,8 +700,25 @@ impl Handle {
         let (pending, withheld) = scan(host, &registry, &answerers, &opt_outs)?;
         let settled = work.arm(&answerers, &pending, now);
         keep_settled(&registry, &settled, now)?;
+        let asked = std::mem::take(&mut *self.asked());
+        let given_back: Vec<Routed> = pending
+            .iter()
+            .filter(|(owner, _, _)| asked.contains(owner))
+            .cloned()
+            .collect();
         let observed = work.ledger.observe(pending, withheld, now);
         keep_settled(&registry, &observed, now)?;
+        for owner in asked {
+            let waiting = given_back
+                .iter()
+                .filter(|(to, _, _)| *to == owner)
+                .map(|(_, session, request)| (*session, request.clone()));
+            let given = work.ledger.take_back(owner, waiting, now);
+            registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .unsettle_prompts(&given)?;
+        }
         work.forget_settled(&registry, now);
         // A confirmed update holds new runs and ends those in flight; the
         // prompts wait for it.
@@ -1425,8 +1451,14 @@ impl Handle {
             if taken_over {
                 return Err(TAKEN_OVER.to_owned());
             }
-            agent_execution::close_owned(host, &Origin::Automation { id: owner }, agent, None)
-                .map(drop)
+            agent_execution::close_owned(
+                host,
+                &Origin::Automation { id: owner },
+                agent,
+                None,
+                crate::chat::StopCause::Cagents,
+            )
+            .map(drop)
         };
         // One that failed partway, as on a busy store, is finished by the
         // next.
@@ -1559,6 +1591,50 @@ pub(in crate::host) fn process(host: &SharedHost, request: Request) -> Result<Re
         _ => return Err("Not a request about answering permission prompts".into()),
     }
     status(host, &registry).map(Response::PromptAnswering)
+}
+
+/// Has `id`, an automation that answers permission prompts, answer those that
+/// wait now, also the ones left for the person: what running it by hand does.
+/// `None` for an automation that something else starts.
+pub(super) fn answer_waiting(
+    host: &SharedHost,
+    id: Uuid,
+    execution_revision: u64,
+    confirmed: bool,
+) -> Result<Option<Status>, super::service::Error> {
+    let registry = agent_execution::registry(host)?;
+    let (answerers, opt_outs) = {
+        let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        // One that is gone may still have run by hand, which its broker says.
+        let Ok(automation) = registry.automation(id) else {
+            return Ok(None);
+        };
+        if !automation.definition.when.answers_prompts() {
+            return Ok(None);
+        }
+        if !confirmed {
+            return Err("Confirm that this automation may answer the prompts waiting now".into());
+        }
+        if automation.execution_revision != execution_revision {
+            return Err("The automation changed since you last saw it".into());
+        }
+        // What it answers while it is on is what turning it on agreed to.
+        if !automation.enabled {
+            return Err("Enable this automation first, so that it can answer prompts".into());
+        }
+        (registry.prompt_answerers()?, registry.prompt_opt_outs()?)
+    };
+    if agent_execution::mailbox::defers_for_update(host) {
+        return Err(super::service::Error::UpdateInProgress);
+    }
+    let answering = handle(host).ok_or("Automations are still starting; try again in a moment")?;
+    let (pending, _) = scan(host, &registry, &answerers, &opt_outs)?;
+    if !pending.iter().any(|(owner, _, _)| *owner == id) {
+        return Err(shared::NOTHING_WAITS.into());
+    }
+    answering.asked().insert(id);
+    answering.wake();
+    Ok(Some(status(host, &registry)?))
 }
 
 /// Which automation answers each live session's prompts, and which prompts
@@ -2240,9 +2316,9 @@ fn answer_session(
 mod tests {
     use super::{
         super::service::{Moved, Moves},
-        Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, STALLED_AFTER, TerminalId,
-        Turn, UNREAD, Undescribed, WROTE, Watch, Work, agent_execution, chat, context, failed, now,
-        scan, shared,
+        Answerer, By, Decision, Inner, Key, Outcome, PROGRESS_SAMPLE, SETTLED_RETENTION_MS,
+        STALLED_AFTER, TerminalId, Turn, UNREAD, Undescribed, WROTE, Watch, Work, agent_execution,
+        answer_waiting, chat, context, failed, now, scan, shared,
     };
     use crate::{
         agent::Provider,
@@ -2531,6 +2607,7 @@ mod tests {
             progress: Default::default(),
             marks: Default::default(),
             started_ms,
+            asked: Default::default(),
         }));
         host.services()
             .set_prompt_answering(Some(answering.clone()));
@@ -4135,6 +4212,88 @@ mod tests {
             .unwrap();
         assert_eq!(decisions.len(), 1);
         assert_eq!(decisions[0].outcome, Outcome::Approved);
+
+        host.services().set_prompt_answering(None);
+        handle.close().unwrap();
+    }
+
+    /// Running it by hand gives it what waits, also what it was left with: the
+    /// prompts from before it was turned on, and those it left itself.
+    #[test]
+    fn running_it_by_hand_answers_the_prompts_left_for_the_person() {
+        let directory = tempfile::tempdir().unwrap();
+        let repository = directory.path().canonicalize().unwrap();
+        let model_path = directory.path().join("model.sqlite3");
+        let mut registry = crate::host::model::Registry::at(&model_path).unwrap();
+        open_project(&mut registry, &repository, "Prompts");
+        let created = prompt_automation(
+            &mut registry,
+            &repository,
+            "Reviewer",
+            crate::automations::PromptScope::Everywhere,
+            100,
+        );
+        let host = crate::host::service::test_host();
+        let registry = Arc::new(Mutex::new(registry));
+        host.services()
+            .set_execution_registry(Some(Arc::clone(&registry)));
+        let answers = Arc::default();
+        let handle = read_back(
+            vec![prompt_request("r1", "Before enable")],
+            &answers,
+            chat::UnreadPrompts::Known(Vec::new()),
+        );
+        let session = hosted_in(&host, &handle, Provider::Codex, &repository);
+        let run_now = |confirmed| {
+            let automation = registry.lock().unwrap().automation(created.id).unwrap();
+            answer_waiting(&host, created.id, automation.execution_revision, confirmed)
+        };
+        let answering = answering(&host, 0);
+        answering.work().seeded = true;
+        assert!(run_now(true).is_err(), "it is paused");
+
+        super::super::service::enabled(&host, created.id, created.revision, true, true, None)
+            .unwrap();
+        answering.tick(&host).unwrap();
+        let due = |answering: &super::Handle| {
+            let due = answering.work().ledger.due(now().unwrap());
+            due.get(&created.id).map_or(0, Vec::len)
+        };
+        assert_eq!(due(&answering), 0, "what waited is the person's");
+
+        assert!(run_now(false).is_err(), "nothing runs unconfirmed");
+        answering.tick(&host).unwrap();
+        assert_eq!(due(&answering), 0);
+        assert!(run_now(true).unwrap().is_some());
+        answering.tick(&host).unwrap();
+        assert_eq!(due(&answering), 1);
+        let settled = |id: &str| {
+            let registry = registry.lock().unwrap();
+            registry
+                .settled_prompt(session, id, now().unwrap(), SETTLED_RETENTION_MS)
+                .unwrap()
+                .is_some()
+        };
+        let [waiting] = <[_; 1]>::try_from(handle.requests()).unwrap();
+        assert!(
+            !settled(&waiting.id),
+            "another look keeps it the automation's"
+        );
+        answering.tick(&host).unwrap();
+        assert_eq!(due(&answering), 1);
+
+        let answerer = registry
+            .lock()
+            .unwrap()
+            .prompt_answerers()
+            .unwrap()
+            .remove(0);
+        answer_due(&host, &registry, &answering, &answerer, "allow");
+        assert_eq!(answers.lock().unwrap().as_slice(), ["allow"]);
+        assert_eq!(
+            run_now(true).unwrap_err().to_string(),
+            shared::NOTHING_WAITS
+        );
 
         host.services().set_prompt_answering(None);
         handle.close().unwrap();

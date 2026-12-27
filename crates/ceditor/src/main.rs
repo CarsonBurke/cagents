@@ -7,6 +7,7 @@ cagents::test_binary_setup!();
 
 mod app;
 mod launch;
+mod notifications_ui;
 mod preferences;
 
 use clap::Parser;

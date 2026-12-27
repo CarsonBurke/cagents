@@ -39,8 +39,8 @@ use cagents_ui_accounts::probe::{
 use crate::account::login::{login_arguments, sign_in_provider};
 use crate::account::routing::{Hold, Reach};
 use crate::account::{
-    self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageSource,
-    UsageStatus, UsageWindow,
+    self, Account, AccountHome, AccountId, Identity, LiveReport, UsageSnapshot, UsageStatus,
+    UsageWindow,
     cache::{Cache, Catalog, CatalogObservation, Entry},
     home::Homes,
     omp::{self, History},
@@ -173,7 +173,8 @@ pub(super) struct State {
     /// bounds how long one it knows nothing of reads as being checked.
     looking_since: Millis,
     /// The account whose details the status bar's accounts popup shows, or
-    /// None while it lists every account or is closed.
+    /// None while it lists its scope's accounts (or shows the only one) or
+    /// is closed.
     popover: Option<AccountId>,
     /// Whether the "Status bar" pinning choices inside account details are
     /// expanded.
@@ -1915,8 +1916,35 @@ impl LoginConflict {
     }
 }
 
-/// The status bar's account control, which opens the accounts popup.
+/// The status bar's accounts icon, which opens the popup on every account.
 pub(super) const BAR_CONTROL_ID: &str = "account.bar";
+
+/// Which accounts the status bar's accounts popup is about, which is also the
+/// control in the bar it opens beside: the accounts icon, an agent's preview,
+/// or the account named as running low after the previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupScope {
+    /// Every account of every agent turned on.
+    All,
+    /// One agent's accounts.
+    Provider(Provider),
+    /// The accounts in use running low that no preview speaks for.
+    RunningLow,
+}
+
+impl PopupScope {
+    /// The bar control that opens the popup on these accounts, where Escape
+    /// returns the keyboard.
+    pub(super) fn opener(self) -> widget::Id {
+        match self {
+            Self::All => widget::Id::new(BAR_CONTROL_ID),
+            Self::Provider(provider) => {
+                widget::Id::new(format!("{BAR_CONTROL_ID}.{}", provider.executable()))
+            }
+            Self::RunningLow => widget::Id::new(format!("{BAR_CONTROL_ID}.low")),
+        }
+    }
+}
 
 struct AccountState {
     /// Replacements get a new owner even when a home changes back to its old path.
@@ -2478,9 +2506,9 @@ pub enum Action {
     /// opening it if it is closed. `None`, or the account already shown,
     /// closes it.
     Popover(Option<AccountId>),
-    /// Lists every account in the status bar's accounts popup, opening it if
-    /// it is closed.
-    AccountList,
+    /// Lists the accounts of a scope in the status bar's accounts popup,
+    /// opening it beside that scope's control if it is not open there.
+    AccountList(PopupScope),
     /// Escape closed the open popover or menu: focus goes back to `opener`.
     Dismiss(widget::Id),
     /// Escape on the open popover's or menu's own surface: it withdraws the
@@ -2648,7 +2676,7 @@ impl Action {
             Self::Popover(_)
                 | Self::Escape(_)
                 | Self::Dismiss(_)
-                | Self::AccountList
+                | Self::AccountList(_)
                 | Self::SetDefault(_)
                 | Self::OpenPane
                 | Self::Refresh(_)
@@ -2676,7 +2704,7 @@ impl Action {
                 | Self::Refresh(_)
                 | Self::Install(_)
                 | Self::Popover(Some(_))
-                | Self::AccountList
+                | Self::AccountList(_)
                 | Self::OpenPane
                 | Self::UseReportedLogin { .. }
                 | Self::SignIn(_)
@@ -2788,6 +2816,21 @@ fn usage_is_old(snapshot: &UsageSnapshot, now: Millis) -> bool {
 fn window_is_stale(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> bool {
     now.saturating_sub(snapshot.window_observed_at(window)) > schedule::DISPLAY_STALE_AFTER
         || snapshot.window_has_reset(window, now)
+}
+
+/// When the oldest figure of `snapshot` is from, once one is too old to
+/// pass for current. Reports renew its windows one by one, so its own age
+/// counts only when it has none.
+fn old_since(snapshot: &UsageSnapshot, now: Millis) -> Option<Millis> {
+    if snapshot.windows.is_empty() {
+        return usage_is_old(snapshot, now).then_some(snapshot.observed_at);
+    }
+    snapshot
+        .windows
+        .iter()
+        .filter(|window| window_is_stale(snapshot, window, now))
+        .map(|window| snapshot.window_observed_at(window))
+        .min()
 }
 
 /// When the figure of `window` is from, once it is too old to pass for
@@ -4275,6 +4318,9 @@ struct Choice {
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
+    /// How long the leading window has until it resets, such as `2d 16h`,
+    /// unless `detail` says when already.
+    resets_in: Option<String>,
     usage_fraction: Option<f32>,
     tone: ChipTone,
     /// What a conversation running on the account shows of it.
@@ -4349,6 +4395,15 @@ impl ProviderChoices {
                     .and_then(|(snapshot, summary)| {
                         shorter_summary_from(account, snapshot, summary, state.now_ms, display)
                     });
+            let resets_in = window
+                .filter(|window| {
+                    out.is_none()
+                        && !limited
+                        && window
+                            .resets_at
+                            .is_some_and(|at| at > unix_seconds(state.now_ms))
+                })
+                .and_then(|window| reset_countdown(window, state.now_ms));
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
                     detail.push("No usage available".into())
@@ -4391,6 +4446,7 @@ impl ProviderChoices {
                 label: state.display_name(account),
                 detail: detail.join(" · "),
                 shorter,
+                resets_in,
                 usage_fraction: usage.filter(|_| !limited).map(|figure| figure.fraction),
                 tone,
                 gauge: account_gauge(account, state.now_ms, display),
@@ -4425,6 +4481,9 @@ pub(super) struct ChatAccount<'a> {
     pub detail: &'a str,
     /// The shorter limit on the same models, where known.
     pub shorter: Option<&'a ShorterSummary>,
+    /// How long its leading window has until it resets, where known and the
+    /// reader wants it said.
+    pub resets_in: Option<&'a str>,
     pub selected: bool,
     /// The displayed usage fraction of the leading window, for its ring.
     pub usage_fraction: Option<f32>,
@@ -4437,6 +4496,8 @@ pub(super) struct ChatAccount<'a> {
 pub(super) struct AccountChoices<'a> {
     accounts: &'a [Choice],
     current: Option<usize>,
+    /// Whether each says how long it has until its limit resets.
+    says_reset: bool,
 }
 
 impl<'a> AccountChoices<'a> {
@@ -4444,6 +4505,7 @@ impl<'a> AccountChoices<'a> {
         AccountChoicesIter {
             accounts: self.accounts.iter().enumerate(),
             current: self.current,
+            says_reset: self.says_reset,
         }
     }
 
@@ -4464,13 +4526,14 @@ impl<'a> IntoIterator for AccountChoices<'a> {
 pub(super) struct AccountChoicesIter<'a> {
     accounts: std::iter::Enumerate<std::slice::Iter<'a, Choice>>,
     current: Option<usize>,
+    says_reset: bool,
 }
 
 impl<'a> Iterator for AccountChoicesIter<'a> {
     type Item = ChatAccount<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let current = self.current;
+        let (current, says_reset) = (self.current, self.says_reset);
         self.accounts
             .find(|(index, choice)| choice.listed && (choice.present || current == Some(*index)))
             .map(|(index, choice)| ChatAccount {
@@ -4478,6 +4541,7 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 label: &choice.label,
                 detail: &choice.detail,
                 shorter: choice.shorter.as_ref(),
+                resets_in: choice.resets_in.as_deref().filter(|_| says_reset),
                 selected: current == Some(index),
                 usage_fraction: choice.usage_fraction,
                 tone: choice.tone,

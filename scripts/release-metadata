@@ -14,28 +14,39 @@ the next generation (see docs/releasing.md#trust-generations).
 
   write --dir DIR --version V --source-commit SHA --protocol N [--notes FILE]
         write DIR/release-metadata.json for the files in DIR
-  check --dir DIR [--version V] [--source-commit SHA] [--require-assets {linux,desktop}]
-        check its schema and every listed file's size and digest, then print
-        the metadata's SHA-256. The Actions inventories require all Linux
+  check --dir DIR [--version V] [--source-commit SHA] [--require-assets {linux,desktop}] [--digests FILE]
+        check its schema and every listed file's size and digest (or stated
+        digests in FILE cross-checked against any local files in DIR), then
+        print the metadata's SHA-256. The Actions inventories require all Linux
         assets, including AppImages, and for desktop also all Apple Silicon assets
   assemble --linux LINUX --macos MACOS [--files FILES] --output DIR --version V --source-commit SHA
         verify and combine the unsigned Linux bundle, the macOS assets and, from
         0.2.20, both platforms' file lists and pieces (scripts/release-files) in
         a new directory, then write metadata for the complete inventory
-  notes --repository PATH --to REF [--from REF | --version V [--tags-from-stdin]]
+  notes --repository PATH --to REF [--from REF | --version V [--since TAG] [--tags-from-stdin]]
         print the notes an installed cagents shows before it updates to REF:
         the changes a person could notice, from commit subjects, within the
-        notes limit. With --version, start at the highest earlier published
-        stable tag, and lead with vV's curated summary from REF's own
-        website/releases.json when it has one. --tags-from-stdin reads
-        `git ls-remote --refs` output instead of local tags.
-  summary --releases FILE --version V
+        notes limit. With --version, they list the changes after the release
+        that the tag vV names ("Notes-since: vX.Y.Z", see
+        docs/releasing.md#release-notes), and lead with the curated summaries
+        of vV and of the releases in between from REF's own
+        website/releases.json. --since names that release, or "none", before
+        the tag is made. They start at the tag before for a REF that is not
+        released yet, whose release writes them anew, and for a tag from
+        before 0.2.22; a later one that names no release is refused.
+        --tags-from-stdin reads `git ls-remote --refs` output instead of
+        local tags.
+  notes-since --repository PATH --version V --to REF
+        print the release that the notes of vV start after as `notes` chooses
+        it, or "none", and refuse what it refuses
+  summary --releases FILE --version V [--repository PATH]
         print the curated summary of vV from FILE (website/releases.json), as
-        the website's release notes show it, in Markdown; nothing when FILE
-        has no summary of vV
+        the website's release notes show it, in Markdown, and after it those of
+        the releases that the notes of the tag vV in PATH cover too; nothing
+        when FILE has none of them
   commit-notes --metadata FILE --version V
-        print the notes in FILE without the curated summary of vV they lead
-        with, for a release body that leads with main's summary instead
+        print the notes in FILE without the curated summaries they lead with,
+        for a release body that leads with main's instead
   feed --dir DIR --feed FEED [--generation G] [--bridge BRIDGE]
         lay out DIR as a file feed: FEED/download/vV/* and, when V is the
         newest there, FEED/latest/download points to it. DIR is unchanged. The
@@ -228,8 +239,11 @@ def require_inventory(actual: set[str], expected: set[str], description: str) ->
 
 
 def check_manifest(directory: Path, name: str, members: set[str], assets: dict) -> None:
+    manifest_path = directory / name
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        raise Refused(f"{directory} has no regular {name}")
     seen = set()
-    for line in (directory / name).read_bytes().splitlines():
+    for line in manifest_path.read_bytes().splitlines():
         match = CHECKSUM_LINE.fullmatch(line)
         if match is None:
             raise Refused(f"invalid checksum record in {name}")
@@ -285,7 +299,10 @@ def check_android(directory: Path, version: str, assets: dict):
         raise Refused(f"{alias} differs from {apk}")
     sha = assets[apk]["sha256"]
     manifest = f"{sha}  {apk}\n{sha}  {alias}\n".encode("ascii")
-    if (directory / checksums).read_bytes() != manifest:
+    checksum_path = directory / checksums
+    if checksum_path.is_symlink() or not checksum_path.is_file():
+        raise Refused(f"{directory} has no regular {checksums}")
+    if checksum_path.read_bytes() != manifest:
         raise Refused(f"{checksums} does not match the two APKs")
 
 
@@ -353,13 +370,19 @@ def read_metadata_bytes(path: Path) -> bytes:
     return raw
 
 
+def _unique_json_object(label: str):
+    def parse(fields: list[tuple[str, object]]) -> dict[str, object]:
+        result = {}
+        for name, value in fields:
+            if name in result:
+                raise Refused(f"{label} contains a duplicate JSON field {name!r}")
+            result[name] = value
+        return result
+    return parse
+
+
 def unique_json_object(fields: list[tuple[str, object]]) -> dict[str, object]:
-    result = {}
-    for name, value in fields:
-        if name in result:
-            raise Refused(f"{METADATA} contains a duplicate JSON field {name!r}")
-        result[name] = value
-    return result
+    return _unique_json_object(METADATA)(fields)
 
 
 def read_document(path: Path, version: str | None, source_commit: str | None) -> tuple[dict, bytes]:
@@ -413,11 +436,53 @@ def renote(path: Path, version: str, source_commit: str, text: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def read_digests(path: Path) -> dict[str, dict]:
+    if path.is_symlink() or not path.is_file():
+        raise Refused(f"digests file is not a regular file: {path}")
+    try:
+        raw = read_metadata_bytes(path)
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_json_object(path.name))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise Refused(f"cannot read digests file {path}: {error}") from None
+    if not isinstance(data, dict) or not data:
+        raise Refused(f"{path} must map asset names to sizes and digests")
+    assets: dict[str, dict] = {}
+    for name, entry in data.items():
+        if (not isinstance(name, str) or name in {".", ".."}
+                or not NAME.fullmatch(name) or PUBLISHED_METADATA.fullmatch(name)
+                or not isinstance(entry, dict) or set(entry) != {"size", "sha256"}
+                or type(entry["size"]) is not int or entry["size"] <= 0
+                or not isinstance(entry["sha256"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])):
+            raise Refused(f"{path} has an invalid asset entry for {name!r}")
+        assets[name] = {"size": entry["size"], "sha256": entry["sha256"]}
+    return assets
+
+
 def verified_bundle(directory: Path, version: str | None, source_commit: str | None,
-                    required_assets: str | None) -> tuple[dict, str]:
+                    required_assets: str | None, digests_path: Path | None = None) -> tuple[dict, str]:
     metadata, raw = read_document(directory / METADATA, version, source_commit)
     protocol, notes = metadata["protocol"], metadata["notes"]
-    expected = build(directory, metadata.get("version", ""), metadata.get("source_commit", ""), protocol, notes)
+    resolved_version = metadata.get("version", "")
+    resolved_commit = metadata.get("source_commit", "")
+    if digests_path is None:
+        expected = build(directory, resolved_version, resolved_commit, protocol, notes)
+    else:
+        digests = read_digests(digests_path)
+        local_files = describe_files(payloads(directory))
+        for name, local in local_files.items():
+            if name not in digests:
+                raise Refused(f"{directory} holds unexpected file {name} absent from {digests_path}")
+            if digests[name] != local:
+                raise Refused(f"{name} differs from the digest stated in {digests_path}")
+        expected = compose(resolved_version, resolved_commit, protocol, notes, digests)
+        check_android(directory, resolved_version, digests)
+        dmg, dmg_alias = dmg_names(resolved_version)
+        if {dmg, dmg_alias} & set(digests):
+            if not ({dmg, dmg_alias} <= set(digests)):
+                raise Refused(f"a macOS disk image release needs {dmg} and {dmg_alias}")
+            if digests[dmg] != digests[dmg_alias]:
+                raise Refused(f"{dmg_alias} differs from {dmg}")
     # JSON preserves the type distinctions that Python equality collapses.
     if encode(metadata) != encode(expected):
         listed, present = set(metadata.get("assets", {})), set(expected["assets"])
@@ -430,14 +495,23 @@ def verified_bundle(directory: Path, version: str | None, source_commit: str | N
         signature = directory / SIGNATURE
         if required_assets == "desktop" and signature.is_file() and not signature.is_symlink():
             expected_names.add(SIGNATURE)
-        require_inventory({file.name for file in directory.iterdir()}, expected_names,
-                          f"the Actions {required_assets} bundle directory")
+        actual_names = {file.name for file in directory.iterdir()}
+        if digests_path is None:
+            require_inventory(actual_names, expected_names, f"the Actions {required_assets} bundle directory")
+        else:
+            extra = sorted(actual_names - expected_names)
+            if extra:
+                raise Refused(
+                    f"the Actions {required_assets} bundle directory has unexpected assets ({', '.join(extra)})"
+                )
+            if required_assets == "desktop" and signature.is_symlink():
+                raise Refused(f"{directory} has a symlinked {SIGNATURE}")
     return metadata, hashlib.sha256(raw).hexdigest()
 
 
 def check(directory: Path, version: str | None, source_commit: str | None,
-          required_assets: str | None = None) -> tuple[str, str]:
-    metadata, metadata_hash = verified_bundle(directory, version, source_commit, required_assets)
+          required_assets: str | None = None, digests_path: Path | None = None) -> tuple[str, str]:
+    metadata, metadata_hash = verified_bundle(directory, version, source_commit, required_assets, digests_path)
     return metadata["version"], metadata_hash
 
 
@@ -506,9 +580,9 @@ NOISE_WORDS = re.compile(
 UNSHIPPED = re.compile(
     r"^(\.github|docs|pr-screenshots|scripts|tests|website)/|^(?!assets/).*\.md$"
     r"|(^|/)tests(/|\.rs$)|_tests?\.rs$")
-# Tags pushed for a release that was never published. The release tag ruleset
-# forbids deleting or moving them, so notes for the next release must not start
-# there; nor at a prerelease nobody was offered. `abandon` adds one, with its reason.
+# Tags pushed for a release that was never published, whose tag the ruleset
+# forbids deleting or moving, or for a nightly that main gave up, which must
+# never be offered to everybody. `abandon` adds one, with its reason.
 ABANDONED_TAGS = frozenset({
     # Its Linux build ran Ghostty code compiled for the build host's CPU and
     # crashed with SIGILL on CPUs that lack its instructions.
@@ -535,8 +609,22 @@ ABANDONED_TAGS = frozenset({
 # The curated summaries, read from the released source itself: its metadata is
 # signed before main could be consulted.
 RELEASES_PATH = "website/releases.json"
-# Between a curated summary and the commit notes, as in the release body.
+# Between the curated summaries and the commit notes, as in the release body.
 EVERY_CHANGE = "## Every change"
+# Before the summary of an earlier release that the notes cover too.
+SUMMARY_FROM = "## From "
+# The most that the summaries of earlier releases may fill the notes to, so
+# that the list of changes keeps the rest.
+SUMMARIES_LIMIT = NOTES_LIMIT // 2
+# The line of a release tag's message that names the release its notes start
+# after, or "none". A release can be offered to everybody, or stop being, at any
+# time; a pushed tag never changes. So all that write or read the notes agree.
+NOTES_SINCE = re.compile(r"^Notes-since: (.*)$", re.MULTILINE)
+# The first version whose tag has that line. The notes of the ones before it
+# started at the tag before theirs.
+NOTES_SINCE_FROM = (0, 2, 22)
+# What the summaries in notes start with when the release has none of its own.
+SUMMARY_FROM_RELEASE = re.compile(rf"\n{SUMMARY_FROM}v\d+\.\d+\.\d+( and before)?\n")
 
 
 def abandon(repository: Path, version: str, following: str, reason: str) -> None:
@@ -574,31 +662,78 @@ def abandon(repository: Path, version: str, following: str, reason: str) -> None
     path.write_text(json.dumps(releases, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def previous_release(repository: Path, version: str, advertised_tags: str | None) -> str | None:
+def notes_since(repository: Path, version: str) -> str | None:
+    """The release that the notes of vVERSION start after, as its tag here says:
+    a tag, or "none". None without a tag here, or when it doesn't say."""
+    try:
+        contents = git(repository, "for-each-ref", "--format=%(objecttype)%0a%(contents)", f"refs/tags/v{version}")
+    except subprocess.CalledProcessError as error:
+        raise Refused(f"cannot read the tag v{version}") from error
+    kind, _, message = contents.partition("\n")
+    named = NOTES_SINCE.findall(message) if kind == "tag" else []
+    if not named:
+        return None
+    if len(named) > 1:
+        raise Refused(f"the tag v{version} names more than one release that its notes start after")
+    return checked_since(named[0], version)
+
+
+def checked_since(since: str, version: str) -> str:
+    """SINCE, which must be "none" or the tag of a release before VERSION."""
+    if since == "none":
+        return since
+    earlier = version_key(since[1:]) if since.startswith("v") else None
+    if earlier is None or earlier >= version_key(version):
+        raise Refused(f"the notes of v{version} cannot start after {since!r}, which is no release before it")
+    return since
+
+
+def notes_start(repository: Path, version: str, end: str, since: str | None,
+                advertised_tags: str | None) -> tuple[str, str] | None:
+    """The tag of the release that the notes of END, released as VERSION, start
+    after, and its commit; None when they start at the beginning."""
     current = version_key(version)
     if current is None:
         raise Refused("version must be a stable semantic version")
+    since = checked_since(since, version) if since is not None else notes_since(repository, version)
+    if since == "none":
+        return None
     refs = advertised_tags
     if refs is None:
         refs = git(repository, "for-each-ref", "--format=%(objectname)%09%(refname)", "refs/tags/v*")
+    if since is None and current >= NOTES_SINCE_FROM and tags_commit(repository, version, end):
+        raise Refused(f"the tag v{version} doesn't say which release its notes start after")
     prefix = "refs/tags/v"
-    previous = None
+    found = None
     for line in refs.splitlines():
         oid, _, ref = line.partition("\t")
-        if not ref.startswith(prefix) or ref.removeprefix("refs/tags/") in ABANDONED_TAGS:
+        tag = ref.removeprefix("refs/tags/")
+        if not ref.startswith(prefix) or (tag in ABANDONED_TAGS if since is None else tag != since):
             continue
         earlier = version_key(ref.removeprefix(prefix))
-        if earlier is not None and earlier < current and (previous is None or earlier > previous[0]):
-            previous = earlier, ref, oid
-    if previous is None:
+        if earlier is not None and earlier < current and (found is None or earlier > found[0]):
+            found = earlier, tag, oid
+    if found is None:
+        if since is not None:
+            raise Refused(f"the notes of v{version} start after {since}, which is not among the tags here")
         return None
-    _, ref, oid = previous
+    _, tag, oid = found
     if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
-        raise Refused(f"invalid object ID for {ref}")
+        raise Refused(f"invalid object ID for {tag}")
     try:
-        return git(repository, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}").strip()
+        return tag, git(repository, "rev-parse", "--verify", "--quiet", f"{oid}^{{commit}}").strip()
     except subprocess.CalledProcessError as error:
-        raise Refused(f"{ref} does not resolve to a commit here; fetch its history or pass --notes FILE") from error
+        raise Refused(f"{tag} does not resolve to a commit here; fetch its history or pass --notes FILE") from error
+
+
+def tags_commit(repository: Path, version: str, end: str) -> bool:
+    """Whether the tag vVERSION here is of the commit END."""
+    def commit(ref: str) -> str:
+        return git(repository, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}")
+    try:
+        return commit(f"refs/tags/v{version}") == commit(end)
+    except subprocess.CalledProcessError:
+        return False
 
 
 def changes(repository: Path, start: str | None, end: str) -> list[tuple[str, str]]:
@@ -660,10 +795,11 @@ def render_changes(found: list[tuple[str, str]], limit: int, comparison: str | N
     return "\n".join(blocks)
 
 
-def source_summary(repository: Path, end: str, version: str) -> str:
-    """vVERSION's curated summary as END's own website/releases.json gives it,
-    or "" when it has none. A list the website would refuse gives none, with a
-    warning, so that it cannot hold up a release whose notes can do without it."""
+def source_summary(repository: Path, end: str, version: str, since: str | None = None) -> str:
+    """The curated summaries of vVERSION and of the releases between SINCE and it,
+    as END's own website/releases.json gives them, or "" when it has none. A list
+    the website would refuse gives none, with a warning, so that it cannot hold up
+    a release whose notes can do without it."""
     if not git(repository, "ls-tree", "--full-tree", "--end-of-options", end, "--", RELEASES_PATH).strip():
         return ""
     name = f"{RELEASES_PATH} at {end}"
@@ -674,21 +810,23 @@ def source_summary(repository: Path, end: str, version: str) -> str:
         prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "release-metadata: "
         print(prefix + warning, file=sys.stderr)
         return ""
-    return render_summary(entries, version)
+    return render_summary(entries, version, since)
 
 
-def notes(repository: Path, start: str | None, end: str, version: str | None = None) -> str:
-    """The notes an installed cagents shows before it updates to END. With
-    VERSION, they lead with its curated summary when END's source has one, and
-    the changes follow under "Every change", as in the release body. Without
-    one, they are the changes alone."""
+def notes(repository: Path, start: str | None, end: str, version: str | None = None,
+          since: str | None = None) -> str:
+    """The notes an installed cagents shows before it updates to END: what came
+    after START, which SINCE is the tag of. With VERSION, they lead with the
+    curated summaries of it and the releases in between that END's source has,
+    and the changes follow under "Every change", as in the release body. Without
+    any, they are the changes alone."""
     found = changes(repository, start, end)
     comparison = None
     if start:
         base, head = (git(repository, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip()
                       for ref in (start, end))
         comparison = f"https://github.com/{REPOSITORY}/compare/{base}...{head}"
-    lead = source_summary(repository, end, version) if version else ""
+    lead = source_summary(repository, end, version, since) if version else ""
     if not lead:
         return render_changes(found, NOTES_LIMIT, comparison)
     if not found:
@@ -699,13 +837,14 @@ def notes(repository: Path, start: str | None, end: str, version: str | None = N
 
 
 def commit_notes(text: str, version: str) -> str:
-    """NOTES without the curated summary of vVERSION they may lead with: the
-    changes alone, for a release body that leads with main's own summary."""
-    link = f"[Release notes for v{version} on the website]({SITE_RELEASES}#v{version})\n"
-    lead, separator, rest = text.partition(link)
-    if not separator:
-        return text
-    return rest.removeprefix(f"\n{EVERY_CHANGE}\n\n")
+    """NOTES without the curated summaries they may lead with: the changes of
+    vVERSION alone, for a release body that leads with main's own summaries.
+    Notes somebody wrote by hand are kept whole, whatever their headings."""
+    # No summary or change can hold the heading: each is one line of its own.
+    # Summaries without a change after them have none.
+    lead, _, rest = f"\n{text}".partition(f"\n{EVERY_CHANGE}\n\n")
+    return rest if website_link(version) in lead or SUMMARY_FROM_RELEASE.match(lead) else text
+
 
 # The website's curated release summaries, as website/lib/releases.js
 # validates them: the release body and the site's release notes say the same.
@@ -780,25 +919,47 @@ def checked_summaries(text: str, source: str) -> list[dict]:
     return entries
 
 
-def summary(path: Path, version: str) -> str:
-    """vVERSION's curated summary in PATH in Markdown, or "" when it has none."""
+def summary(path: Path, version: str, repository: Path | None = None) -> str:
+    """What the notes of vVERSION lead with, from the curated list in PATH, in
+    Markdown: its summary and, as its tag in REPOSITORY says, those of the
+    releases since the one that its notes start after. "" when it has none."""
     if version_key(version) is None:
         raise Refused("version must be a stable semantic version")
-    return render_summary(curated_summaries(path), version)
+    since = notes_since(repository, version) if repository else None
+    return render_summary(curated_summaries(path), version, since)
 
 
-def render_summary(entries: list[dict], version: str) -> str:
-    """vVERSION's curated summary among ENTRIES in Markdown, or "" when it has none."""
-    tag = f"v{version}"
-    release = next((entry for entry in entries if entry["tag"] == tag), None)
-    if release is None:
-        return ""
-    lines = [markdown_text(release["headline"]), ""]
-    for key, title, _, _ in SUMMARY_LISTS:
-        if release.get(key):
-            lines += [f"### {title}", *(f"- {markdown_text(item)}" for item in release[key]), ""]
-    lines.append(f"[Release notes for {tag} on the website]({SITE_RELEASES}#{tag})")
-    return "\n".join(lines) + "\n"
+def website_link(version: str) -> str:
+    return f"[Release notes for v{version} on the website]({SITE_RELEASES}#v{version})"
+
+
+def render_summary(entries: list[dict], version: str, since: str | None = None) -> str:
+    """vVERSION's curated summary among ENTRIES in Markdown, then those of the
+    releases between SINCE and it, newest first, each under its own heading: not
+    everybody was offered them, so they are news to whoever updates. "" when
+    there are none, and vVERSION's alone without SINCE."""
+    def render(release: dict) -> list[str]:
+        lines = [markdown_text(release["headline"]), ""]
+        for key, title, _, _ in SUMMARY_LISTS:
+            if release.get(key):
+                lines += [f"### {title}", *(f"- {markdown_text(item)}" for item in release[key]), ""]
+        return lines
+
+    by_version = {version_key(entry["tag"][1:]): entry for entry in entries}
+    current = version_key(version)
+    first = version_key(since[1:]) if since and since != "none" else current
+    text = ""
+    if own := by_version.get(current):
+        text = "\n".join([*render(own), website_link(version)]) + "\n"
+    for key in sorted((key for key in by_version if first < key < current), reverse=True):
+        heading = f"{SUMMARY_FROM}{by_version[key]['tag']}"
+        section = "\n".join([heading, "", *render(by_version[key])]).rstrip("\n") + "\n"
+        combined = f"{text}\n{section}" if text else section
+        if len(combined.encode()) > SUMMARIES_LIMIT:
+            rest = f"{heading} and before\n\n[Release notes on the website]({SITE_RELEASES})\n"
+            return f"{text}\n{rest}" if text else rest
+        text = combined
+    return text
 
 
 def files_match(directory: Path, sources: dict[str, Path]) -> bool:
@@ -911,6 +1072,7 @@ def main() -> int:
     check_parser.add_argument("--version")
     check_parser.add_argument("--source-commit")
     check_parser.add_argument("--require-assets", choices=("linux", "desktop"))
+    check_parser.add_argument("--digests", type=Path)
     for command in ("check-listed", "renote"):
         listed_parser = commands.add_parser(command)
         listed_parser.add_argument("--metadata", type=Path, required=True)
@@ -927,14 +1089,20 @@ def main() -> int:
     assemble_parser.add_argument("--source-commit", required=True)
     notes_parser = commands.add_parser("notes")
     notes_parser.add_argument("--repository", type=Path, required=True)
-    notes_start = notes_parser.add_mutually_exclusive_group()
-    notes_start.add_argument("--from", dest="start")
-    notes_start.add_argument("--version")
+    notes_range = notes_parser.add_mutually_exclusive_group()
+    notes_range.add_argument("--from", dest="start")
+    notes_range.add_argument("--version")
+    notes_parser.add_argument("--since")
     notes_parser.add_argument("--tags-from-stdin", action="store_true")
     notes_parser.add_argument("--to", required=True)
+    since_parser = commands.add_parser("notes-since")
+    since_parser.add_argument("--repository", type=Path, required=True)
+    since_parser.add_argument("--version", required=True)
+    since_parser.add_argument("--to", required=True)
     summary_parser = commands.add_parser("summary")
     summary_parser.add_argument("--releases", type=Path, required=True)
     summary_parser.add_argument("--version", required=True)
+    summary_parser.add_argument("--repository", type=Path)
     commit_notes_parser = commands.add_parser("commit-notes")
     commit_notes_parser.add_argument("--metadata", type=Path, required=True)
     commit_notes_parser.add_argument("--version", required=True)
@@ -962,7 +1130,7 @@ def main() -> int:
             print(hashlib.sha256(raw).hexdigest())
         elif arguments.command == "check":
             _, metadata_hash = check(arguments.dir, arguments.version, arguments.source_commit,
-                                     arguments.require_assets)
+                                     arguments.require_assets, arguments.digests)
             print(metadata_hash)
         elif arguments.command == "check-listed":
             print(listed_bundle(arguments.metadata, arguments.version, arguments.source_commit)[1])
@@ -973,15 +1141,19 @@ def main() -> int:
             print(assemble(arguments.linux, arguments.macos, arguments.files, arguments.output,
                            arguments.version, arguments.source_commit))
         elif arguments.command == "notes":
-            if arguments.tags_from_stdin and arguments.version is None:
-                notes_parser.error("--tags-from-stdin requires --version")
-            start = arguments.start
+            if arguments.version is None and (arguments.tags_from_stdin or arguments.since is not None):
+                notes_parser.error("--since and --tags-from-stdin require --version")
+            since, start = None, arguments.start
             if arguments.version is not None:
                 advertised = sys.stdin.read() if arguments.tags_from_stdin else None
-                start = previous_release(arguments.repository, arguments.version, advertised)
-            sys.stdout.write(notes(arguments.repository, start, arguments.to, arguments.version))
+                since, start = notes_start(arguments.repository, arguments.version, arguments.to,
+                                           arguments.since, advertised) or (None, None)
+            sys.stdout.write(notes(arguments.repository, start, arguments.to, arguments.version, since))
+        elif arguments.command == "notes-since":
+            start = notes_start(arguments.repository, arguments.version, arguments.to, None, None)
+            print(start[0] if start else "none")
         elif arguments.command == "summary":
-            sys.stdout.write(summary(arguments.releases, arguments.version))
+            sys.stdout.write(summary(arguments.releases, arguments.version, arguments.repository))
         elif arguments.command == "abandon":
             abandon(arguments.repository, arguments.version, arguments.following, arguments.reason)
         elif arguments.command == "commit-notes":

@@ -291,7 +291,13 @@ fn close_legacy_agents(host: &SharedHost, agents: &[AgentId]) {
                 continue;
             }
         };
-        if let Err(error) = agent_execution::close_owned(host, &origin, *agent, None) {
+        if let Err(error) = agent_execution::close_owned(
+            host,
+            &origin,
+            *agent,
+            None,
+            crate::chat::StopCause::Cagents,
+        ) {
             tracing::debug!(%error, %agent, "a Permission reviewer session from before stays open");
         }
     }

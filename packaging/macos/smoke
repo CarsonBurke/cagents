@@ -74,9 +74,20 @@ cli() {
 }
 start_daemon() {
     cli daemon start > "$ROOT/daemon.log" 2>&1 \
-        && cli --no-start daemon status --json > "$ROOT/status.json" 2>> "$ROOT/daemon.log" \
+        || { cat "$ROOT/daemon.log" >&2; fail 'the daemon does not start through the command link'; }
+    # It answers as soon as it serves, and says so once its start is over.
+    remaining=30
+    until cli --no-start daemon status --json > "$ROOT/status.json" 2>> "$ROOT/daemon.log" \
         && grep -q '"running": *true' "$ROOT/status.json" \
-        || { cli --no-start daemon stop > /dev/null 2>&1 || :; cat "$ROOT/daemon.log" >&2; fail 'the daemon does not start through the command link'; }
+        && grep -q '"startup": *"ready"' "$ROOT/status.json"; do
+        if [ "$remaining" -le 0 ]; then
+            cli --no-start daemon stop > /dev/null 2>&1 || :
+            cat "$ROOT/daemon.log" "$ROOT/status.json" >&2
+            fail 'the daemon does not finish starting through the command link'
+        fi
+        sleep 1
+        remaining=$((remaining - 1))
+    done
 }
 
 refuses_extraction() {
@@ -104,11 +115,16 @@ check_extraction() {
     ) > "$ROOT/extract.log" 2>&1 \
         || { cat "$ROOT/extract.log" >&2; fail 'cannot extract the release while the daemon serves'; }
     [ "$(find "$candidate" -mindepth 1 -maxdepth 1 -print)" = "$candidate/cagents-$VERSION" ] \
-        && diff -rq "$candidate/cagents-$VERSION" "$PREFIX/versions/$VERSION" \
-        && [ "$(readlink "$PREFIX/current")" = "versions/$VERSION" ] \
-        && shasum -a 256 -c "$ROOT/launcher-before" >/dev/null \
-        && [ "$(cli --no-start daemon status --json)" = "$daemon_before" ] \
-        || fail 'extraction changed the release, selection, launcher or serving daemon'
+        || fail 'extraction left something other than the release'
+    diff -rq "$candidate/cagents-$VERSION" "$PREFIX/versions/$VERSION" >&2 \
+        || fail 'the extracted release is not the installed one'
+    [ "$(readlink "$PREFIX/current")" = "versions/$VERSION" ] || fail 'extraction changed the selected version'
+    shasum -a 256 -c "$ROOT/launcher-before" >&2 || fail 'extraction changed the login item or the launcher'
+    daemon_after=$(cli --no-start daemon status --json)
+    if [ "$daemon_after" != "$daemon_before" ]; then
+        printf 'before: %s\nafter: %s\n' "$daemon_before" "$daemon_after" >&2
+        fail 'extraction changed the serving daemon'
+    fi
 
     refuses_extraction 'must be empty' --version "$VERSION" --extract-update "$candidate"
     ln -s "$candidate" "$PREFIX/.update/alias"

@@ -862,7 +862,7 @@ fn projection_tail_timing() {
         drop(app.read_owed_automation_requests())
     });
     timed("  postlude chat_failures", &mut app, &mut |app| {
-        app.reconcile_chat_failure_presentations()
+        app.reconcile_shown_chats()
     });
     timed("  postlude pull_request_labels", &mut app, &mut |app| {
         app.sync_pull_request_labels()
