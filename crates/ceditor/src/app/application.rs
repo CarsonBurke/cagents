@@ -13,9 +13,6 @@ impl Application for Editor {
 
     fn init(mut core: Core, flags: Flags) -> (Self, Task<Message>) {
         core.window.border_padding = Some(0);
-        // Before any system theme is applied, so the desktop's theme takes the
-        // same attention tone and component states as the stock ones.
-        cosmic::theme::adjust_system_themes(cagents_ui_kit::theme::shell_palette);
         // This load creates and validates the private configuration directory
         // that every later preference write assumes exists. It is the only
         // place that happens: doing it again from a navigation-state save went
@@ -43,6 +40,11 @@ impl Application for Editor {
                 (AppSettings::default(), false)
             }
         };
+        // Nothing is drawn yet, so not even the first frame shows another.
+        cosmic::theme::start_from(cagents_ui_kit::theme::resolve_theme(
+            settings.app_theme,
+            core.system_theme(),
+        ));
         let mut saved_session = crate::preferences::load_session(&flags.settings_path)
             .unwrap_or_else(|error| {
                 add_notice(&mut notice, error.to_string());

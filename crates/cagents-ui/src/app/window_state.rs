@@ -134,6 +134,11 @@ impl Startup {
         WindowFrame::of(self.window_view.as_ref()).placed(settings)
     }
 
+    /// The theme the window opens in.
+    pub fn app_theme(&self) -> crate::settings::AppTheme {
+        self.bootstrap.settings.app_theme
+    }
+
     /// Holds database writes until the taking-over window presents its first
     /// frame, so a withdrawn or failed hand-over leaves the lent store
     /// untouched.
