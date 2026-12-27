@@ -229,6 +229,7 @@ case $STEP in
             export CAGENTS_TEST_RETAINED_ACTOR_HELPER=$PWD/target/debug/cagentsd
         fi
         suite recovery cagents host daemon:: upgrade::
+        suite daemon-process cagents-daemon-process ''
         suite chat-host cagents-chat-host ''
         suite terminal-host cagents-terminal-host ''
         suite host cagents-host ''

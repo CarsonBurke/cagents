@@ -273,7 +273,11 @@ fn main() -> std::process::ExitCode {
     unsafe { cagents::account::probe::login_path::adopt() };
     let standby = if matches.get_flag("await-update-handoff") {
         // SAFETY: the daemon has not initialized admission or started threads.
-        match unsafe { cagents::daemon::standby::await_activation() } {
+        match unsafe {
+            cagents::daemon::standby::await_activation(|| {
+                let _ = cagents_daemon_process::process_scope::enroll_current_process();
+            })
+        } {
             Ok(standby) => Some(standby),
             Err(error) => {
                 eprintln!("cagentsd: replacement daemon activation: {error}");

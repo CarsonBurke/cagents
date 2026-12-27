@@ -1042,6 +1042,7 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "cagents",
+ "cagents-daemon-process",
  "cagents-fixture-workspace",
  "croner",
  "crossbeam-channel",
@@ -1125,6 +1126,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "cagents-daemon-process"
+version = "0.0.0"
+dependencies = [
+ "cagents",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "cagents-dictate"
 version = "0.2.23"
 dependencies = [
@@ -1176,6 +1190,7 @@ dependencies = [
  "cagents",
  "cagents-chat-host",
  "cagents-conversation-history",
+ "cagents-daemon-process",
  "cagents-fixture-workspace",
  "cagents-git-watch",
  "cagents-source-control",
@@ -1357,6 +1372,7 @@ dependencies = [
  "arc-swap",
  "base64 0.22.1",
  "cagents",
+ "cagents-daemon-process",
  "cagents-terminal-client",
  "cagents-window-store",
  "crossbeam-channel",
