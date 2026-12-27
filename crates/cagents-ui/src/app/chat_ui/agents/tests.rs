@@ -861,17 +861,22 @@ fn showing_a_section_opens_the_inspector_on_it() {
     }
 }
 
-/// The Agents and Scheduled sections follow Work, each left out until it
+/// The Agents, Running and Scheduled sections follow Work, each left out until it
 /// has something to list.
 #[test]
-fn agents_and_scheduled_sections_show_only_with_something_to_list() {
+fn agents_running_and_scheduled_sections_show_only_with_something_to_list() {
     use crate::app::context_sections::Section;
     let (mut app, target, _handle) = mounted_chat(&[]);
     let card = target.card;
     let shown = |app: &Cagents| {
         app.context_section_order(card)
             .into_iter()
-            .filter(|section| matches!(section, Section::Agents | Section::Scheduled))
+            .filter(|section| {
+                matches!(
+                    section,
+                    Section::Agents | Section::Running | Section::Scheduled
+                )
+            })
             .collect::<Vec<_>>()
     };
     assert_eq!(shown(&app), []);
@@ -891,6 +896,19 @@ fn agents_and_scheduled_sections_show_only_with_something_to_list() {
         Arc::make_mut(&mut runtime.snapshot).subagents = vec![child("done", Succeeded, false)];
     }
     assert_eq!(shown(&app), [Section::Agents, Section::Scheduled]);
+    {
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        Arc::make_mut(&mut runtime.snapshot).left_running =
+            crate::agent::background::Tasks::new([crate::agent::background::Task::new(
+                None,
+                "npm run dev",
+                true,
+            )]);
+    }
+    assert_eq!(
+        shown(&app),
+        [Section::Agents, Section::Running, Section::Scheduled]
+    );
     let all = app.context_section_order(card);
     let agents = all.iter().position(|section| *section == Section::Agents);
     if let Some(work) = all.iter().position(|section| *section == Section::Work) {

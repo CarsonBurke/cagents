@@ -37,6 +37,9 @@ pub enum Section {
     Work,
     /// The subagents the inspected conversation started.
     Agents,
+    /// The commands and other tasks the inspected conversation's agent left
+    /// running.
+    Running,
     /// What the inspected conversation's provider will run by itself: its
     /// scheduled jobs and its loop's next wakeup.
     Scheduled,
@@ -109,11 +112,12 @@ impl Section {
     /// The workspace is a summary of two lines until it is unfolded and the
     /// lists of a chat's work have no limit, so it comes before them: the
     /// changes to commit are never beneath every pull request of a long chat.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Environment,
         Self::Workspace,
         Self::Work,
         Self::Agents,
+        Self::Running,
         Self::Scheduled,
         Self::Mentioned,
         Self::Problems,
@@ -122,10 +126,11 @@ impl Section {
 
     /// The order [`Self::ALL`] was while a worktree's changes sat beneath its
     /// row in Work. See [`Order::CHANGES_LEAD`].
-    const FORMER_DEFAULT: [Self; 8] = [
+    const FORMER_DEFAULT: [Self; 9] = [
         Self::Environment,
         Self::Work,
         Self::Agents,
+        Self::Running,
         Self::Scheduled,
         Self::Mentioned,
         Self::Workspace,
@@ -139,6 +144,7 @@ impl Section {
             Self::Environment => "Environment",
             Self::Work => "Work",
             Self::Agents => "Agents",
+            Self::Running => "Running",
             Self::Scheduled => "Scheduled",
             Self::Mentioned => "Mentioned",
             Self::Workspace => "Workspace",
@@ -279,6 +285,7 @@ pub struct Sections {
     #[serde(alias = "pull_requests")]
     work: bool,
     agents: bool,
+    running: bool,
     scheduled: bool,
     mentioned: bool,
     /// Whether the workspace section is open, saved under a new name since a
@@ -309,6 +316,7 @@ impl Default for Sections {
             environment: false,
             work: true,
             agents: true,
+            running: true,
             scheduled: true,
             mentioned: false,
             workspace: None,
@@ -328,6 +336,7 @@ impl Sections {
             Section::Environment => self.environment,
             Section::Work => self.work,
             Section::Agents => self.agents,
+            Section::Running => self.running,
             Section::Scheduled => self.scheduled,
             Section::Mentioned => self.mentioned,
             Section::Workspace => self.workspace_open_in(self.workspace_view),
@@ -356,6 +365,7 @@ impl Sections {
             Section::Environment => &mut self.environment,
             Section::Work => &mut self.work,
             Section::Agents => &mut self.agents,
+            Section::Running => &mut self.running,
             Section::Scheduled => &mut self.scheduled,
             Section::Mentioned => &mut self.mentioned,
             Section::Workspace => {
@@ -940,14 +950,14 @@ impl Cagents {
     }
 
     /// `card`'s inspector's sections, in the order the reader stacked them.
-    /// Work, Agents, Scheduled and Mentioned are present only while they
+    /// Work, Agents, Running, Scheduled and Mentioned are present only while they
     /// have something to list, so their coming and going moves nothing else
     /// in the order, as is a chat's workspace section, only while it
     /// searches; see [`Self::inspects_checkout`]. Also whether the workspace
     /// section heads the card, its header and Environment's being one; see
     /// [`Self::is_its_own_checkout`].
     fn context_panes(&self, card: CardId) -> (Vec<Pane<'_>>, bool) {
-        let mut panes = Vec::with_capacity(8);
+        let mut panes = Vec::with_capacity(9);
         panes.push(self.environment_pane(card));
         let work = self.work_summary(card);
         let work_shown = self.work_shown(card, &work);
@@ -956,6 +966,7 @@ impl Cagents {
             panes.push(self.work_pane(card, work.count));
         }
         panes.extend(self.agents_pane(card));
+        panes.extend(self.running_pane(card));
         panes.extend(self.scheduled_pane(card));
         if mentions_shown {
             panes.push(self.mentioned_pane(card, work.mentioned));
@@ -1799,6 +1810,30 @@ impl Cagents {
         })
     }
 
+    /// `card`'s Running section, while its chat's agent has commands or other
+    /// tasks it left running.
+    fn running_pane(&self, card: CardId) -> Option<Pane<'_>> {
+        let runtime = self.inspected_chat(card)?;
+        if !runtime.lists_running() {
+            return None;
+        }
+        let open = self.context_sections.is_open(Section::Running);
+        let (count, description) = runtime.running_listed();
+        Some(Pane {
+            section: Section::Running,
+            title: "Running".into(),
+            tip: None,
+            spoken: None,
+            count: Some((count.to_string(), CountTone::Neutral)),
+            scope: None,
+            description: Some(description),
+            controls: Vec::new(),
+            revealed: None,
+            wraps: false,
+            body: open.then(|| runtime.running_view()),
+        })
+    }
+
     /// `card`'s Scheduled section, while its chat's provider has work
     /// scheduled to run by itself.
     fn scheduled_pane(&self, card: CardId) -> Option<Pane<'_>> {
@@ -2473,6 +2508,7 @@ pub(super) mod tests {
                 Section::Workspace,
                 Section::Work,
                 Section::Agents,
+                Section::Running,
                 Section::Scheduled,
                 Section::Mentioned,
                 Section::Locations,
@@ -2531,6 +2567,7 @@ pub(super) mod tests {
                 Section::Work,
                 Section::Agents,
                 Section::Workspace,
+                Section::Running,
                 Section::Scheduled,
                 Section::Mentioned,
                 Section::Problems,
@@ -2594,6 +2631,7 @@ pub(super) mod tests {
         for section in [
             Section::Work,
             Section::Agents,
+            Section::Running,
             Section::Scheduled,
             Section::Workspace,
             Section::Problems,
@@ -2655,6 +2693,7 @@ pub(super) mod tests {
         for section in [
             Section::Work,
             Section::Agents,
+            Section::Running,
             Section::Scheduled,
             Section::Mentioned,
             Section::Workspace,
@@ -2669,6 +2708,7 @@ pub(super) mod tests {
             for other in [
                 Section::Work,
                 Section::Agents,
+                Section::Running,
                 Section::Scheduled,
                 Section::Mentioned,
                 Section::Workspace,
