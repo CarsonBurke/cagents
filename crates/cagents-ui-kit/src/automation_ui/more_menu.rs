@@ -1,0 +1,67 @@
+//! What is done with an automation now and then, named in a menu beside its
+//! controls.
+
+use super::*;
+use crate::{
+    interaction::{keyboard_list, keyboard_list_row},
+    steward_ui::MENU_WIDTH,
+    ui_controls::{
+        Close, Icon, icon_button, pointer_moves_focus, popover, popover_item,
+        popover_item_unavailable,
+    },
+};
+
+/// The open menu's content.
+pub(super) fn content_id() -> widget::Id {
+    widget::Id::new("automation.more.content")
+}
+
+impl State {
+    /// The button that opens `selected`'s menu, and the menu while it is open.
+    /// `held` is why it can't be removed now.
+    pub(super) fn more_control<'a>(
+        &'a self,
+        selected: &'a Automation,
+        held: Option<&'static str>,
+        busy: bool,
+    ) -> Element<'a, Action> {
+        // The question whether to remove it returns the keyboard here.
+        let id = question_opener_id(Question::RemoveAutomation);
+        let open = self.menu_open == Some(selected.id) && !busy;
+        let anchor = icon_button(Icon::More, "More actions")
+            .id(id.clone())
+            .selected(open)
+            .on_press_maybe((!busy).then_some(Action::Menu(!open)));
+        popover(
+            anchor,
+            open.then(|| {
+                widget::container(more_choices(selected, held))
+                    .id(content_id())
+                    .into()
+            }),
+            widget::popover::Position::Bottom,
+            Close::new(Action::Menu(false), id, Action::DismissMenu),
+        )
+    }
+}
+
+fn more_choices<'a>(selected: &Automation, held: Option<&'static str>) -> Element<'a, Action> {
+    let mut choices: Vec<Element<'a, Action>> = Vec::with_capacity(2);
+    if selected.definition.builtin.is_some() && !builtin::unedited(&selected.definition) {
+        choices.push(keyboard_list_row(popover_item(
+            Icon::Undo.handle(),
+            "Restore default…",
+            "Review it before it replaces your changes",
+            Action::RestoreDefault,
+        )));
+    }
+    let (icon, title) = (Icon::Delete.handle(), "Remove…");
+    choices.push(keyboard_list_row(match held {
+        Some(reason) => popover_item_unavailable(icon, title, reason),
+        None => popover_item(icon, title, "Its past runs stay in history", Action::Remove),
+    }));
+    pointer_moves_focus(keyboard_list(
+        widget::column::with_children(choices).width(MENU_WIDTH),
+        true,
+    ))
+}

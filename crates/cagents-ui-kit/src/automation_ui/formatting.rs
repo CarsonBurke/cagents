@@ -3,6 +3,49 @@
 use super::*;
 use crate::chat::permission_mode;
 
+/// What starts `automation`, and when it runs next, on a line. Being on is
+/// the rule and goes without saying.
+pub(super) fn standing(
+    automation: &Automation,
+    zone: Option<&jiff::tz::TimeZone>,
+    calendar: &Calendar,
+) -> String {
+    let definition = &automation.definition;
+    let mut facts: Vec<Cow<'_, str>> = Vec::with_capacity(4);
+    if !automation.enabled {
+        facts.push("Paused".into());
+    }
+    let directory = &definition.agent.target.directory;
+    match &definition.when {
+        When::Schedule(schedule) => {
+            facts.push(schedule_description(schedule, zone, calendar).into());
+            if let Some(next) = &automation.next {
+                facts.push(format!("Next: {}", next_moment(calendar, next, zone)).into());
+            }
+            facts.push(crate::ui_controls::display_path(directory));
+        }
+        When::PermissionPrompt { scope }
+        | When::PullRequestMerged { scope }
+        | When::StewardQueue { scope, .. } => {
+            let event = definition.when.event_summary().unwrap_or_default();
+            match scope {
+                PromptScope::Everywhere => facts.push(format!("{event}, in every project").into()),
+                // Which one is told by its folder.
+                PromptScope::Project => {
+                    facts.push(event.into());
+                    facts.push(crate::ui_controls::display_path(directory));
+                }
+            }
+            if let When::StewardQueue { at_once, .. } = &definition.when {
+                facts.push(format!("Up to {at_once} at once").into());
+            }
+        }
+    }
+    facts.join(" · ")
+}
+
+/// `automation`'s settings. `now` leaves out what starts it, which goes without
+/// saying for one started by hand and where the page says it already.
 /// `checkout` is the main checkout of the project `automation` runs in.
 pub(super) fn launch_description<'a>(
     automation: &'a Automation,
@@ -28,7 +71,6 @@ pub(super) fn launch_description<'a>(
         format!("{directory}, a worktree of {}", folder_name(checkout)).into()
     };
     let mut facts: Vec<(&'static str, String)> = Vec::new();
-    // One started by hand starts now, whatever starts the others.
     if !now {
         facts.push((
             "Starts",

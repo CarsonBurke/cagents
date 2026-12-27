@@ -2,6 +2,41 @@
 
 use super::*;
 
+/// What a decision's prompt asked, as its row says it: without the marks for
+/// what the record leaves out, and with only the end of a file's path. The
+/// row's tip has the recorded line.
+pub(super) fn asked(line: &str) -> String {
+    let (said, ending) = line
+        .strip_suffix(')')
+        .and_then(|line| line.rsplit_once(" ("))
+        .unwrap_or((line, ""));
+    let ending = match ending {
+        "" => String::new(),
+        "asks for more" => String::new(),
+        ending => format!(
+            " ({})",
+            ending.strip_suffix(", asks for more").unwrap_or(ending)
+        ),
+    };
+    let said = said.trim_end_matches(['\u{2026}', ' ']);
+    let said = match said.split_once(' ') {
+        // A command's paths are left as they are run.
+        Some((verb @ ("Add" | "Delete" | "Edit" | "Move" | "Write"), files)) => {
+            let files: Vec<_> = files.split(" \u{2192} ").map(path_end).collect();
+            format!("{verb} {}", files.join(" \u{2192} "))
+        }
+        _ => said.to_owned(),
+    };
+    format!("{said}{ending}")
+}
+
+/// The last two parts of an absolute `path`, which tell it from others.
+fn path_end(path: &str) -> &str {
+    path.strip_prefix('/')
+        .and_then(|_| path.rmatch_indices('/').nth(1))
+        .map_or(path, |(at, _)| &path[at + 1..])
+}
+
 /// One decision: what it did to what the prompt asked, then the session and
 /// its reason, opening the session it answered.
 pub(super) fn decision_row<'a>(
@@ -11,17 +46,23 @@ pub(super) fn decision_row<'a>(
 ) -> Element<'a, Action> {
     let mut caption = session.unwrap_or_else(|| "A chat not open here".into());
     let reason = (!decision.reason.is_empty() && decision.outcome != Outcome::Superseded)
-        .then(|| decision.reason.clone());
-    if let Some(reason) = &reason {
-        caption.push_str(" — ");
+        .then_some(decision.reason.as_str());
+    if let Some(reason) = reason {
+        caption.push_str(" · ");
         caption.push_str(reason);
     }
     let at = crate::ui_controls::recorded_ms(decision.at_ms);
-    let mut row = crate::ui_controls::list_row(
-        None,
-        format!("{} · {}", decision.outcome.label(), decision.asked()),
-    )
-    .caption(caption);
+    let asked = asked(decision.asked());
+    // The row's lines are cut to its width and leave some of it out; all of
+    // it is a hover away, with the full time of the decision.
+    let mut notes: Vec<String> = Vec::with_capacity(2);
+    if asked != decision.asked() {
+        notes.push(decision.asked().to_owned());
+    }
+    notes.extend(at.map(|at| calendar.full(at)));
+    let mut row =
+        crate::ui_controls::list_row(None, format!("{} · {asked}", decision.outcome.label()))
+            .caption(caption);
     if let Some(at) = at {
         row = row.trailing(
             crate::design::caption(calendar.compact(at).text)
@@ -29,14 +70,15 @@ pub(super) fn decision_row<'a>(
         );
     }
     let row = row.on_press(Action::OpenPromptSession(decision.session));
-    // The caption is cut to one line; the whole reason is a hover away,
-    // with the full time of the decision.
-    match (reason, at.map(|at| calendar.full(at))) {
-        (Some(reason), Some(full)) => {
-            crate::interaction::tooltip(row, crate::interaction::RichTip::new(reason).note(full))
-        }
-        (Some(tip), None) | (None, Some(tip)) => crate::interaction::tooltip(row, tip),
-        (None, None) => row.into(),
+    let notes = notes.join("\n");
+    match (reason, notes.is_empty()) {
+        (Some(reason), false) => crate::interaction::tooltip(
+            row,
+            crate::interaction::RichTip::new(reason.to_owned()).note(notes),
+        ),
+        (Some(tip), true) => crate::interaction::tooltip(row, tip.to_owned()),
+        (None, false) => crate::interaction::tooltip(row, notes),
+        (None, true) => row.into(),
     }
 }
 

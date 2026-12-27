@@ -1688,7 +1688,7 @@ saved by an older cagents; choose the account again there to keep every run on i
 New automations are paused. **Enable…** and **Run now…** show what the
 automation will do, with the settings it was saved with, before confirmation; changing those settings or the schedule
 pauses future runs until you confirm again. Renaming preserves the existing
-execution settings.
+execution settings. **Remove…** is in the **⋯** menu beside them.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
@@ -1874,8 +1874,8 @@ For an automation that runs a saved command, `enable` and `run-now` also take th
 command's revision that `show` gave, so that what you agree to is what you read.
 
 **Show changes** in an automation's details, or `automation audit`, lists each
-change, pause and recovery, with when and why it happened and whether it was you or
-cagents.
+change, pause and recovery, with when and why it happened; `audit` also says
+whether it was you or cagents.
 
 When an automation is paused because of its folder, `show` says so, and with
 `--json` in `paused_because`. If the folder now at its path is the right one,
@@ -1888,7 +1888,8 @@ whose answer was lost; a new one means a new run. `run-now` returns once the run
 is accepted, without waiting for it to end, so a run that fails later still exits
 0. It exits 4 only if the run could not start, or a retry finds it already failed,
 cancelled or interrupted. `cagents automation run FIRING_ID`, with the ID it prints
-first, shows how the run ended.
+first, shows how the run ended. For an automation that answers permission prompts,
+`run-now` has it answer what is waiting, and says so when nothing is.
 [Automations for scripts](agent-execution.md#automations) has the definition file,
 pages and JSON.
 
@@ -1976,7 +1977,10 @@ fails, as in an outage, they wait up to 25 minutes between tries until one works
 you are notified of the first failure only. Each decision appears in the chat's
 transcript, such as "Approved by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
-**Decisions** on the automation's page, where selecting one opens its chat. A
+**Decisions** on the automation's page, where selecting one opens its chat. Runs
+that decided nothing, such as failed ones, are under **Unfinished runs**; **Run
+history** has them all. **Run now** has it answer what is waiting, including
+prompts it left for you or that waited before you turned it on. A
 waiting prompt says whether an automation will decide it or has left it for you, and
 offers **Turn off for this chat** (both in the chat and on that pending approval
 inside the chat's permissions menu), which also holds when you resume it; when no
@@ -2101,8 +2105,8 @@ turn it on, edit it, run it or remove it like any automation you wrote.
 
 A built-in you haven't edited is improved by later versions of cagents. Once you
 edit anything but its account, where its runs are shown or its reuse time, it stays
-as you left it; its page notes when a newer default exists, and **Restore default…**
-opens the editor with the default filled in and those three kept, to review and
+as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
+menu opens the editor with the default filled in and those three kept, to review and
 save. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
