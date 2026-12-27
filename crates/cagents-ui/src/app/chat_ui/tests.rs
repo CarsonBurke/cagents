@@ -2418,7 +2418,7 @@ fn streaming_wakes_skip_the_workspace_projection() {
 /// wake is handled, and nothing else tells the chat's row to change.
 #[test]
 fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
-    use crate::agent::{Activity, standing::Standing};
+    use crate::agent::{Activity, ActivityState, standing::Standing};
     use crate::app::terminal_output_tests::projections;
     for gave_up in [false, true] {
         let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
@@ -2456,7 +2456,7 @@ fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
 /// otherwise refreshes no row, takes it off screen and brings it back.
 #[test]
 fn scrolling_a_starting_chat_away_changes_its_row() {
-    use crate::agent::{Activity, standing::Standing};
+    use crate::agent::{Activity, ActivityState, standing::Standing};
     use crate::app::terminal_output_tests::projections;
     use crate::workspace_widget::{ViewportSample, WorkspaceViewportEvent};
     let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
