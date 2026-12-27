@@ -12,9 +12,11 @@ const ARENAS: libc::c_int = 8;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const OWN_MAPPING: libc::c_int = 1024 * 1024;
 
-/// How much free memory each arena keeps at its end for what comes next.
+/// How much free memory each arena keeps at its end for what comes next. As
+/// much as [`OWN_MAPPING`], so that a block below it seldom goes back to the
+/// system on its own, to be faulted in again by the next one.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
-const KEPT_AT_END: libc::c_int = 256 * 1024;
+const KEPT_AT_END: libc::c_int = 1024 * 1024;
 
 /// How long after work that frees much [`Trim`] waits, so that the threads
 /// finishing it, such as the one still sending its reply, have freed theirs.
@@ -126,18 +128,25 @@ mod tests {
         assert!(!trim.run_if_due());
     }
 
-    /// Glibc starts with 128 KiB and would raise its limit past a freed 4 MiB
+    /// glibc starts at 128 KiB and would raise its limit past a freed 4 MiB
     /// block, so a second one would come from the arena and stay there.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn a_large_block_keeps_its_own_mapping_after_another_was_freed() {
+        const SIZE: usize = 4 * 1024 * 1024;
         return_large_blocks();
         for _ in 0..2 {
-            let block = vec![1_u8; 4 * 1024 * 1024];
-            // SAFETY: the word before a glibc block holds its size and flags,
-            // the second of which marks a block with its own mapping.
-            let size = unsafe { block.as_ptr().cast::<usize>().sub(1).read() };
-            assert_ne!(size & 2, 0);
+            // SAFETY: the block is only measured, then freed once.
+            let usable = unsafe {
+                let block = libc::malloc(SIZE);
+                assert!(!block.is_null());
+                let usable = libc::malloc_usable_size(block);
+                libc::free(block);
+                usable
+            };
+            // A mapping is whole pages, so with its header this one has most
+            // of a page to spare. An arena rounds up to 16 bytes.
+            assert!(usable - SIZE >= 1024, "{} to spare", usable - SIZE);
         }
     }
 }
