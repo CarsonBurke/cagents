@@ -155,10 +155,11 @@ impl Runtime {
     /// The commands the closing line lists one by one: each that still runs,
     /// where the agent can stop one alone, and each the reader stopped.
     /// Empty where there is nothing to stop, and the line names them itself,
-    /// and during a turn, whose own line says what the agent does: one stopped
+    /// and while the agent works, when the line says what it does: one stopped
     /// from the inspector meanwhile says so there.
     pub(in crate::app::chat_ui) fn task_lines(&self) -> Vec<TaskLine> {
-        if self.disconnected || self.closed_elsewhere || self.snapshot.busy {
+        let working = self.snapshot.busy && !self.snapshot.waits_on_background_work();
+        if self.disconnected || self.closed_elsewhere || working {
             return Vec::new();
         }
         let mut lines = Vec::new();
@@ -827,6 +828,14 @@ mod tests {
             chat_runtime(&app, card).running_view(),
             240.0,
             &["Stop tail -f log"],
+        );
+        // A turn held open only by what runs lists it in the chat too.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.detail = chat::WAITING_ON_BACKGROUND_WORK.into();
+        });
+        assert_eq!(
+            said(&app, card).last(),
+            Some(&("tail -f log".to_owned(), true))
         );
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.left_running = Tasks::default();
