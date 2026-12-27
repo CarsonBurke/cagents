@@ -199,9 +199,14 @@ fn stop_evidence(items: &[Item]) -> Vec<String> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ItemOrigin {
-    Live,
+    /// The daemon saw the provider report it, `at` this moment.
+    Live {
+        at: Option<u64>,
+    },
     History,
-    RecoveredTail { settles_tools: bool },
+    RecoveredTail {
+        settles_tools: bool,
+    },
     RecognizedReceipt,
 }
 
@@ -249,6 +254,38 @@ struct HistoryRank(Option<(i64, u64)>);
 enum AppendKind {
     Text { role: Role, thinking: bool },
     ToolInput { offset: usize },
+}
+
+/// What a streaming row still lacks in the database. Each write costs several
+/// pages, and a provider streams a row in fragments of a few bytes, so they
+/// wait here for a reader, or for an event that is not another fragment. The
+/// cache dies with this process, so a crash loses nothing by it.
+enum Pending {
+    Append(PendingAppend),
+    Row(PendingRow),
+}
+
+/// A row given whole with every fragment, each replacing the one before.
+struct PendingRow {
+    item: Item,
+    /// When the daemon saw its latest fragment.
+    at: Option<u64>,
+}
+
+/// Whether `item` is a call the provider may still be writing, all of which
+/// its next fragment repeats. Nothing in it depends on the fragment before:
+/// a [`ItemContent::Tool`] without input would keep the input of the one it
+/// replaces.
+fn repeats_whole(item: &Item) -> bool {
+    match &item.content {
+        ItemContent::Command { output, status, .. } => {
+            *status == ToolStatus::Running && output.is_empty()
+        }
+        ItemContent::Changes { changes, status } => {
+            *status == ToolStatus::Running && changes.is_empty()
+        }
+        _ => false,
+    }
 }
 
 struct PendingAppend {
@@ -515,9 +552,9 @@ pub struct Store {
     pub presented_generation: Option<u64>,
     pub presentation: Option<crate::chat::presentation::Presentation>,
     pub presented_children: std::collections::HashMap<String, Vec<std::sync::Arc<Item>>>,
-    pending_append: Option<PendingAppend>,
+    pending: Option<Pending>,
     /// A reader can flush a delta. The next successful apply publishes its warning.
-    pending_append_warning: Option<String>,
+    pending_warning: Option<String>,
     naming_session: Option<String>,
     opening_title: Option<crate::chat::OpeningTitle>,
     opening_history_complete: bool,
@@ -727,7 +764,7 @@ impl Store {
     }
     #[cfg(test)]
     pub(super) fn defer_text_warning_for_test(&mut self, warning: &str) {
-        self.pending_append_warning = Some(warning.into());
+        self.pending_warning = Some(warning.into());
     }
     /// Decode once at ingestion. Snapshots carry a small path, never megabytes
     /// of base64, and identical payloads share the same private file.
@@ -772,7 +809,7 @@ impl Store {
     /// reload. Keep memory bounded to one metadata record or 128 KiB chunk;
     /// paging windows alone cannot establish transcript preservation.
     pub(super) fn is_covered_by(&mut self, reloaded: &Self) -> Result<bool, String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         // Child sidecars are independent sources. Parent rows alone cannot
         // establish that their transcript and edit index can be recovered.
         if self.child_files_seen
@@ -1035,8 +1072,8 @@ impl Store {
                 presented_generation: None,
                 presentation: None,
                 presented_children: Default::default(),
-                pending_append: None,
-                pending_append_warning: None,
+                pending: None,
+                pending_warning: None,
                 naming_session: None,
                 opening_title: None,
                 opening_history_complete: false,
@@ -1098,7 +1135,7 @@ impl Store {
         let origin = if older {
             ItemOrigin::History
         } else {
-            ItemOrigin::Live
+            ItemOrigin::Live { at: observed_at() }
         };
         self.put_at(item, origin, None).map(|(warning, _)| warning)
     }
@@ -1121,7 +1158,7 @@ impl Store {
             self.changed(&write.id);
             self.dirty = true;
             #[cfg(test)]
-            if origin != ItemOrigin::Live
+            if !matches!(origin, ItemOrigin::Live { .. })
                 && let Some(observe) = self.after_history_item_commit.take()
             {
                 observe();
@@ -1138,7 +1175,7 @@ impl Store {
         origin: ItemOrigin,
         assigned: Option<i64>,
     ) -> Result<(Option<String>, Option<ItemWrite>), StoreError> {
-        let older = origin != ItemOrigin::Live;
+        let older = !matches!(origin, ItemOrigin::Live { .. });
         let previous: Option<(String, i64, Vec<u8>, i64)> = match self
             .db
             .query_row(
@@ -1213,9 +1250,9 @@ impl Store {
         // stamped where the daemon actually sees it. Replayed history is not
         // something the daemon just watched happen, so it keeps whatever the
         // provider supplied.
-        if !older {
-            item.at = observed_at();
-            item.started_at = item.at;
+        if let ItemOrigin::Live { at } = origin {
+            item.at = at;
+            item.started_at = at;
         }
         let mut preserve_input = false;
         if let Some((previous_id, _, metadata, _)) = &previous {
@@ -1766,7 +1803,7 @@ impl Store {
         &mut self,
         mut append: super::super::protocol::HistoryAppend,
     ) -> Result<Vec<String>, String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         for item in &mut append.items {
             crate::chat::recognize_internal_prompt(item);
         }
@@ -2013,7 +2050,7 @@ impl Store {
         let Some(Event::QueueChanged(queue)) = events.next() else {
             return Err("Missing queue update for the ACP queued turn".into());
         };
-        self.flush_append()?;
+        self.flush_pending()?;
         let count = events
             .as_slice()
             .iter()
@@ -2023,6 +2060,7 @@ impl Store {
         let mut ordinals = self.edge_ordinals(false, count)?.into_iter();
         let opening_title = self.opening_title.clone();
         let history_opening = self.history_opening.clone();
+        let origin = ItemOrigin::Live { at: observed_at() };
         let result = self.with_file_index(|store| {
             let mut writes = Vec::with_capacity(count);
             let mut projected = Vec::new();
@@ -2035,7 +2073,7 @@ impl Store {
                 match event {
                     Event::Item(item) => {
                         let (warning, written) =
-                            store.write_item_at(item, ItemOrigin::Live, ordinals.next())?;
+                            store.write_item_at(item, origin, ordinals.next())?;
                         if let Some(mut write) = written {
                             if let Some(error) = write.index_error.take() {
                                 return Err(error);
@@ -2077,7 +2115,7 @@ impl Store {
                 write.id
             })
             .collect();
-        if let Some(warning) = self.pending_append_warning.take() {
+        if let Some(warning) = self.pending_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
         self.trim_wal();
@@ -2178,7 +2216,7 @@ impl Store {
 
     fn apply_inner(&mut self, event: Event) -> Result<Vec<Event>, StoreError> {
         let mut events = self.apply_event(event)?;
-        if let Some(warning) = self.pending_append_warning.take() {
+        if let Some(warning) = self.pending_warning.take() {
             events.insert(0, nonfatal(warning));
         }
         Ok(events)
@@ -2217,17 +2255,18 @@ impl Store {
         let mut out = Vec::new();
         let can_keep_appending = match &event {
             Event::TextDelta { .. } | Event::ToolInputDelta { .. } => true,
+            Event::Item(item) => {
+                repeats_whole(item)
+                    && matches!(&self.pending, Some(Pending::Row(row)) if row.item.id == item.id)
+            }
             // Claude echoes this identity before each live fragment.
-            Event::Session { id, title: None } if self.naming_session.as_ref() == Some(id) => self
-                .pending_append
-                .as_ref()
-                .is_some_and(|pending| matches!(pending.kind, AppendKind::ToolInput { .. })),
+            Event::Session { id, title: None } => self.naming_session.as_ref() == Some(id),
             _ => false,
         };
         self.observe_opening(&event, &mut out);
         let earlier = matches!(&event, Event::History { .. });
         if !can_keep_appending {
-            self.flush_append()?;
+            self.flush_pending()?;
         }
         // Another request starts, so no error of the fill's can follow.
         if self.fill == Fill::Ended
@@ -2295,6 +2334,15 @@ impl Store {
                 self.dirty = true;
             }
             Event::Item(item) => {
+                // The first fragment is written, which gives the row its place.
+                if repeats_whole(&item) && (self.pending.is_some() || self.exists(&item.id)?) {
+                    self.pending = Some(Pending::Row(PendingRow {
+                        item,
+                        at: observed_at(),
+                    }));
+                    self.dirty = true;
+                    return Ok(out);
+                }
                 if let Some(warning) = self.put_inner(item, false)? {
                     out.push(nonfatal(warning));
                 }
@@ -2628,7 +2676,7 @@ impl Store {
         Ok(out)
     }
     fn buffer_append(&mut self, next: PendingAppend) -> Result<Option<String>, StoreError> {
-        if let Some(pending) = &mut self.pending_append
+        if let Some(Pending::Append(pending)) = &mut self.pending
             && pending.continues_with(&next)
         {
             pending.body.push_str(&next.body);
@@ -2636,30 +2684,36 @@ impl Store {
             self.dirty = true;
             return Ok(None);
         }
-        self.flush_append()?;
+        self.flush_pending()?;
         let warning = if next.body.len() > APPEND_BATCH_BYTES {
             self.write_append(&next)?
         } else {
-            self.pending_append = Some(next);
+            self.pending = Some(Pending::Append(next));
             None
         };
         self.dirty = true;
         Ok(warning)
     }
 
-    fn flush_append(&mut self) -> Result<(), StoreError> {
-        let Some(pending) = self.pending_append.take() else {
+    pub(super) fn flush_pending(&mut self) -> Result<(), StoreError> {
+        let Some(pending) = self.pending.take() else {
             return Ok(());
         };
-        match self.write_append(&pending) {
+        let written = match &pending {
+            Pending::Append(append) => self.write_append(append),
+            Pending::Row(row) => self
+                .put_at(row.item.clone(), ItemOrigin::Live { at: row.at }, None)
+                .map(|(warning, _)| warning),
+        };
+        match written {
             Ok(warning) => {
                 if warning.is_some() {
-                    self.pending_append_warning = warning;
+                    self.pending_warning = warning;
                 }
                 Ok(())
             }
             Err(error) => {
-                self.pending_append = Some(pending);
+                self.pending = Some(pending);
                 Err(error)
             }
         }
@@ -3004,7 +3058,7 @@ impl Store {
     /// window stays with them as it grows
     /// ([`Reading::Held`]); the newest window shown is kept as it was.
     pub fn seek(&mut self, index: u64) -> Result<PageResult, String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         let total = self.item_count;
         if total == 0 {
             return Err("No cached transcript is available".into());
@@ -3206,7 +3260,7 @@ impl Store {
     /// that ran it has exited and nothing will report its end. A step's
     /// status is part of its metadata, so its cached output is kept as is.
     pub(super) fn stop_running_steps(&mut self) -> Result<(), String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         let mut statement = self
             .db
             .prepare("SELECT id,metadata FROM items")
@@ -3302,7 +3356,7 @@ impl Store {
         live: bool,
     ) -> Result<(bool, crate::chat::find::Earlier), String> {
         use crate::chat::find::Earlier;
-        self.flush_append()?;
+        self.flush_pending()?;
         let place = |row: &Option<String>| match row {
             Some(row) => self.place(row).map_err(String::from),
             None => Ok(None),
@@ -3354,7 +3408,7 @@ impl Store {
         &mut self,
         held: &crate::chat::own_window::Held,
     ) -> Result<bool, String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         let Some((last, _)) = self.place(&held.last)? else {
             return Ok(false);
         };
@@ -3394,7 +3448,7 @@ impl Store {
         place: Place,
         extent: Extent,
     ) -> Result<(bool, bool), String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         let shared = self.set_window_aside();
         match place {
             Place::Newest => {}
@@ -3484,7 +3538,7 @@ impl Store {
         previous: &mut Vec<std::sync::Arc<Item>>,
         extent: Extent,
     ) -> Result<Window, String> {
-        self.flush_append()?;
+        self.flush_pending()?;
         let mut copy_projection = Vec::new();
         // The provider can choose the same ID as a generated part. The
         // database record and part index name the resident allocation.

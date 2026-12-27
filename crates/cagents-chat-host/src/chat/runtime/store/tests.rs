@@ -483,8 +483,8 @@ fn large_commit_wal_held_by_a_reader_is_trimmed_when_buffered_text_flushes() {
         })
         .unwrap();
     assert_eq!(wal_bytes(&store), held);
-    store.flush_append().unwrap();
-    assert!(store.pending_append_warning.is_none());
+    store.flush_pending().unwrap();
+    assert!(store.pending_warning.is_none());
     assert!(wal_bytes(&store) <= WAL_LIMIT);
     pinned.push_str(" more");
     assert_copy(&store, "large", &large);
@@ -867,21 +867,21 @@ fn output_for_an_uncacheable_identity_records_notice_without_error() {
     assert_eq!(window.items[0].id, "later");
 }
 
-fn replay_claude_tool_input(bytes: usize) {
+/// Gives a store the events of each frame a fresh Claude conversation in
+/// `folder` streams.
+fn claude_stream(folder: &std::path::Path) -> impl FnMut(&mut Store, serde_json::Value) {
     use crate::chat::protocol::claude;
     use serde_json::json;
 
-    let mut store = Store::new().unwrap();
-    let fixture = tempfile::tempdir().unwrap();
     let (spec, mut adapter) = claude::create(&crate::chat::Launch {
         provider: crate::agent::Provider::Claude,
         recipe: crate::model::LaunchRecipe {
             program: "claude".into(),
             arguments: Vec::new(),
-            working_directory: fixture.path().into(),
+            working_directory: folder.into(),
             environment: [(
                 "CLAUDE_CONFIG_DIR".into(),
-                fixture.path().to_string_lossy().into_owned(),
+                folder.to_string_lossy().into_owned(),
             )]
             .into(),
             unset_environment: Default::default(),
@@ -901,19 +901,28 @@ fn replay_claude_tool_input(bytes: usize) {
         .arguments
         .iter()
         .find_map(|argument| argument.strip_prefix("--session-id="))
-        .expect("fresh Claude launch must specify its session");
-    let input = format!(r#"{{"text":"{}"}}"#, "x".repeat(bytes - 11));
-    assert_eq!(input.len(), bytes);
-    let mut apply = |store: &mut Store, event| {
+        .expect("fresh Claude launch must specify its session")
+        .to_owned();
+    move |store, event| {
         let frame = json!({"type":"stream_event","session_id":session_id,"event":event});
         let step = adapter.receive(frame).unwrap();
         assert!(step.events.iter().any(|event| matches!(event,
-            Event::Session { id, title: None } if id == session_id
+            Event::Session { id, title: None } if *id == session_id
         )));
         for event in step.events {
             store.apply(event).unwrap();
         }
-    };
+    }
+}
+
+fn replay_claude_tool_input(bytes: usize) {
+    use serde_json::json;
+
+    let mut store = Store::new().unwrap();
+    let fixture = tempfile::tempdir().unwrap();
+    let mut apply = claude_stream(fixture.path());
+    let input = format!(r#"{{"text":"{}"}}"#, "x".repeat(bytes - 11));
+    assert_eq!(input.len(), bytes);
     apply(
         &mut store,
         json!({"type":"message_start","message":{"id":"m"}}),
@@ -999,6 +1008,136 @@ fn replay_claude_tool_input(bytes: usize) {
 fn claude_tool_input_writes_each_fragment_once() {
     replay_claude_tool_input(200_000);
     replay_claude_tool_input(1_000_000);
+}
+
+/// How often a store that nobody reads meanwhile writes the row of `block`
+/// for all its `fragments`. It must then show what one that was read after
+/// each of them does.
+fn row_writes(block: &serde_json::Value, fragments: &[serde_json::Value]) -> i64 {
+    use serde_json::json;
+
+    let shown = |store: &mut Store| -> Vec<Item> {
+        let items = store.window().unwrap().items;
+        items
+            .iter()
+            .map(|item| Item {
+                started_at: None,
+                at: None,
+                ..Item::clone(item)
+            })
+            .collect()
+    };
+    let (mut hidden, mut read) = (Store::new().unwrap(), Store::new().unwrap());
+    let fixture = tempfile::tempdir().unwrap();
+    let mut to_hidden = claude_stream(fixture.path());
+    let mut to_read = claude_stream(fixture.path());
+    for event in [
+        json!({"type":"message_start","message":{"id":"m"}}),
+        json!({"type":"content_block_start","index":0,"content_block":block}),
+    ] {
+        to_hidden(&mut hidden, event.clone());
+        to_read(&mut read, event);
+    }
+    hidden
+        .db
+        .execute_batch(
+            "CREATE TEMP TABLE writes(id TEXT NOT NULL);
+             CREATE TEMP TRIGGER counted_insert AFTER INSERT ON items BEGIN
+                 INSERT INTO writes VALUES(new.id);
+             END;
+             CREATE TEMP TRIGGER counted_update AFTER UPDATE ON items BEGIN
+                 INSERT INTO writes VALUES(new.id);
+             END;",
+        )
+        .unwrap();
+    for delta in fragments {
+        let event = json!({"type":"content_block_delta","index":0,"delta":delta});
+        to_hidden(&mut hidden, event.clone());
+        to_read(&mut read, event);
+        read.window().unwrap();
+    }
+    let items = shown(&mut hidden);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items, shown(&mut read));
+    let writes = hidden
+        .db
+        .query_row("SELECT count(*) FROM writes", [], |row| row.get(0))
+        .unwrap();
+    let stop = json!({"type":"content_block_stop","index":0});
+    to_hidden(&mut hidden, stop.clone());
+    to_read(&mut read, stop);
+    assert_eq!(shown(&mut hidden), shown(&mut read));
+    writes
+}
+
+#[test]
+fn a_streamed_row_is_written_when_it_is_read_rather_than_for_each_fragment() {
+    use serde_json::json;
+
+    let input = |input: serde_json::Value| -> Vec<_> {
+        let input = input.to_string();
+        let parts = input.as_bytes().chunks(14);
+        parts
+            .map(|part| {
+                json!({"type":"input_json_delta",
+                    "partial_json":std::str::from_utf8(part).unwrap()})
+            })
+            .collect()
+    };
+    let call = |name: &str| json!({"type":"tool_use","id":"call","name":name});
+    let long = "echo line; ".repeat(200);
+    assert_eq!(
+        row_writes(&call("Bash"), &input(json!({"command":long}))),
+        1
+    );
+    assert_eq!(
+        row_writes(
+            &call("Write"),
+            &input(json!({"file_path":"/tmp/notes","content":long}))
+        ),
+        1
+    );
+    let text = vec![json!({"type":"text_delta","text":"a few words "}); 200];
+    assert_eq!(row_writes(&json!({"type":"text","text":""}), &text), 1);
+}
+
+#[test]
+fn a_pending_row_keeps_its_place_and_when_it_was_seen() {
+    let command = |id: &str, command: &str| {
+        Event::Item(Item {
+            id: id.into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Command {
+                label: command.into(),
+                command: command.into(),
+                working_directory: String::new(),
+                output: String::new(),
+                status: ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                action: CommandAction::Run,
+            },
+        })
+    };
+    let mut store = Store::new().unwrap();
+    store.apply(command("first", "ls")).unwrap();
+    store.apply(command("first", "ls -l")).unwrap();
+    let seen = observed_at();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store.apply(command("second", "pwd")).unwrap();
+    store
+        .apply(Event::Item(history_item("reply", "done")))
+        .unwrap();
+    let items = store.window().unwrap().items;
+    let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["first", "second", "reply"]);
+    assert!(matches!(
+        &items[0].content,
+        ItemContent::Command { command, .. } if command == "ls -l"
+    ));
+    assert!(items[0].at <= seen);
 }
 
 #[test]
