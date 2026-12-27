@@ -395,9 +395,11 @@ impl PaneInspectors {
     }
 
     /// Whether `card` is a pane not seen yet, whose inspector would open only
-    /// because the default says so.
+    /// because the setting says so. One opened since the user opened every
+    /// pane's at once follows that.
     fn starts_open_by_default(&self, card: CardId) -> bool {
-        self.new_panes_open()
+        self.every.is_none()
+            && self.open_by_default
             && !self.panes.contains_key(&card)
             && !self.restored.contains_key(&card)
     }
