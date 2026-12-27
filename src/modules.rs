@@ -72,6 +72,7 @@ pub mod file_search;
 pub mod file_url;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod file_watch;
+pub mod folder_names;
 #[doc(hidden)]
 pub use cagents_os::filesystem_recovery_context;
 #[cfg(all(
@@ -114,6 +115,7 @@ mod login_script;
 pub mod markdown_syntax;
 pub mod mobile;
 pub mod model;
+pub mod model_catalog;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod moment;
 /// What a new agent starts with, wherever it starts.

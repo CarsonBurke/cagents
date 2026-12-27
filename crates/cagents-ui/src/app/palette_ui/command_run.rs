@@ -6,19 +6,24 @@ use super::super::{command_ui::send, request_failure::Failure};
 use super::*;
 use crate::{
     account::AccountId,
+    agent_execution::State as RunState,
     command_ui::{account_label, routing_line},
     commands::{
         Accepts, Command, MAX_INPUT_BYTES, Request, Response, RunError, RunOutcome, RunRequest,
-        Session, Subject, SubjectKind, Summary, UnsentRun,
+        RunSummary, RunWait, Session, Subject, SubjectKind, Summary, UnsentRun,
     },
-    model::AgentId,
+    model::{AgentId, RunId},
 };
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const SUBJECT_FIELD: &str = "palette.command.subject";
 const INPUT_FIELD: &str = "palette.command.input";
 const PRIMARY: &str = "palette.command.primary";
+
+/// How long after hearing that a run waits the palette asks about it again.
+/// Nothing announces that a run got its slot.
+const WAIT_READ_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -62,6 +67,13 @@ pub enum Action {
     /// Sends the same request again, which runs it at most once.
     Retry,
     OpenAgent(AgentId),
+    /// It is time to ask whether the run on screen still waits to start.
+    WaitDue(RunId),
+    /// The run on screen, read again while it waited to start.
+    WaitRead {
+        run: RunId,
+        result: Arc<Result<Response, Failure>>,
+    },
 }
 
 /// Where a command run from here runs, and the pull request or issue it
@@ -183,6 +195,8 @@ pub(in crate::app) struct Flow {
     /// The agent Open agent was pressed for before this window heard of it,
     /// to open as soon as it does.
     awaited: Option<AgentId>,
+    /// The next look at a run that waits to start, called off with the flow.
+    wait_read: Option<iced::task::Handle>,
 }
 
 impl Flow {
@@ -360,6 +374,7 @@ impl Flow {
             seeks_project: false,
             held_link: false,
             awaited: None,
+            wait_read: None,
         }
     }
 
@@ -451,15 +466,158 @@ impl Flow {
             SubjectKind::Issue => format!("issue #{}", subject.number),
         })
     }
+
+    /// The run on screen, while the palette says that it waits to start.
+    fn waiting_run(&mut self) -> Option<&mut RunSummary> {
+        match &mut self.stage {
+            Stage::Done(outcome, _) => Some(run_of_mut(outcome)).filter(|run| run.waits.is_some()),
+            _ => None,
+        }
+    }
+
+    /// Asks about the run on screen again in a moment, if it waits to start.
+    /// Closing the palette, or anything else that drops this flow, calls
+    /// that off.
+    fn read_wait_soon(&mut self) -> Task<Message> {
+        let Some(run) = self.waiting_run().map(|run| run.id) else {
+            self.wait_read = None;
+            return Task::none();
+        };
+        let (task, handle) = cosmic::task::future(async move {
+            tokio::time::sleep(WAIT_READ_DELAY).await;
+            Message::Palette(super::Action::SavedCommand(Action::WaitDue(run)))
+        })
+        .abortable();
+        self.wait_read = Some(handle.abort_on_drop());
+        task
+    }
 }
 
-fn run_of(outcome: &RunOutcome) -> &crate::commands::RunSummary {
+fn run_of_mut(outcome: &mut RunOutcome) -> &mut RunSummary {
     match outcome {
         RunOutcome::Started(run)
         | RunOutcome::AlreadyRunning(run)
         | RunOutcome::Replayed(run)
         | RunOutcome::ContinuedInBackground(run)
         | RunOutcome::AwaitingConfirmation(run) => run,
+    }
+}
+
+fn run_of(outcome: &RunOutcome) -> &RunSummary {
+    match outcome {
+        RunOutcome::Started(run)
+        | RunOutcome::AlreadyRunning(run)
+        | RunOutcome::Replayed(run)
+        | RunOutcome::ContinuedInBackground(run)
+        | RunOutcome::AwaitingConfirmation(run) => run,
+    }
+}
+
+/// Whether the run ended without doing what it was for, perhaps before it
+/// started.
+fn ended_short(outcome: &RunOutcome) -> bool {
+    matches!(
+        run_of(outcome).state,
+        RunState::Failed | RunState::Cancelled
+    )
+}
+
+fn done_headline(outcome: &RunOutcome, subject: Option<&str>) -> String {
+    match run_of(outcome).state {
+        RunState::Failed => return "The run failed.".to_owned(),
+        RunState::Cancelled => return "The run was cancelled.".to_owned(),
+        _ => {}
+    }
+    match outcome {
+        RunOutcome::AwaitingConfirmation(_) => "Waiting for your confirmation.".to_owned(),
+        RunOutcome::AlreadyRunning(run) => match (run.waits, subject) {
+            (Some(RunWait::Slot), Some(subject)) => {
+                format!("Already queued on {subject}, waiting for an agent slot.")
+            }
+            (Some(RunWait::Slot), None) => "Already queued, waiting for an agent slot.".to_owned(),
+            (Some(RunWait::Agent), Some(subject)) => {
+                format!("Already queued on {subject}, waiting for its agent to finish.")
+            }
+            (Some(RunWait::Agent), None) => {
+                "Already queued, waiting for its agent to finish.".to_owned()
+            }
+            (Some(RunWait::Other), Some(subject)) => format!("Already waiting on {subject}."),
+            (Some(RunWait::Other), None) => "Already waiting.".to_owned(),
+            (None, Some(subject)) => format!("Already running on {subject}."),
+            (None, None) => "Already running.".to_owned(),
+        },
+        RunOutcome::Started(run)
+        | RunOutcome::Replayed(run)
+        | RunOutcome::ContinuedInBackground(run) => {
+            let background = matches!(outcome, RunOutcome::ContinuedInBackground(_))
+                || run.session == Session::Background;
+            match (run.waits, background, subject) {
+                (Some(RunWait::Slot), true, _) => {
+                    "Waiting for an agent slot. It runs in the background once one is free, and you'll be notified when it finishes."
+                        .to_owned()
+                }
+                (Some(RunWait::Slot), false, Some(subject)) => {
+                    format!("Waiting for an agent slot. It starts on {subject} once one is free.")
+                }
+                (Some(RunWait::Slot), false, None) => {
+                    "Waiting for an agent slot. It starts once one is free.".to_owned()
+                }
+                (Some(RunWait::Agent), true, _) => {
+                    "Waiting for the agent to finish its current turn. You'll be notified when the command finishes."
+                        .to_owned()
+                }
+                (Some(RunWait::Agent), false, Some(subject)) => {
+                    format!(
+                        "Waiting for the agent to finish its current turn. It starts on {subject} after that."
+                    )
+                }
+                (Some(RunWait::Agent), false, None) => {
+                    "Waiting for the agent to finish its current turn.".to_owned()
+                }
+                (Some(RunWait::Other), true, _) => {
+                    "Waiting to start in the background. You'll be notified when it finishes."
+                        .to_owned()
+                }
+                (Some(RunWait::Other), false, Some(subject)) => {
+                    format!("Waiting to start on {subject}.")
+                }
+                (Some(RunWait::Other), false, None) => "Waiting to start.".to_owned(),
+                (None, true, _) => {
+                    "Started in the background. You'll be notified when it finishes.".to_owned()
+                }
+                (None, false, Some(subject)) => format!("Started on {subject}."),
+                (None, false, None) => "Started.".to_owned(),
+            }
+        }
+    }
+}
+
+fn slot_caption(outcome: &RunOutcome) -> Option<String> {
+    let run = run_of(outcome);
+    if run.waits != Some(RunWait::Slot) {
+        return None;
+    }
+    run.slots.and_then(|slots| slots.interrupted_note())
+}
+
+fn closed_palette_notice(outcome: &RunOutcome) -> TransientNotice {
+    let run = run_of(outcome);
+    match run.waits {
+        Some(RunWait::Slot) => match run.slots.and_then(|slots| slots.interrupted_note()) {
+            Some(detail) => {
+                TransientNotice::warning(Raised::Asked, "Command waiting for an agent slot.")
+                    .with_details(detail)
+            }
+            None => TransientNotice::success(Raised::Asked, "Command waiting for an agent slot."),
+        },
+        Some(RunWait::Agent) => TransientNotice::success(
+            Raised::Asked,
+            "Command waiting for the agent to finish its current turn.",
+        ),
+        Some(RunWait::Other) => {
+            TransientNotice::success(Raised::Asked, "Command waiting to start.")
+        }
+        None => TransientNotice::success(Raised::Asked, "Command started."),
     }
 }
 
@@ -1274,7 +1432,54 @@ impl Cagents {
                 self.close_command_palette();
                 self.open_agent_tab(&agent.to_string())
             }
+            Action::WaitDue(run) => {
+                // A request may start the background service, which an update
+                // being prepared is about to replace.
+                let held = self.window_exit.update_prepared || self.window_exit.exit.is_some();
+                let Some(flow) = self.flow_waiting_on(run) else {
+                    return Task::none();
+                };
+                if held {
+                    return flow.read_wait_soon();
+                }
+                let (task, handle) = send(Request::ShowRun { id: run })
+                    .map(move |result| {
+                        cosmic::Action::App(Message::Palette(super::Action::SavedCommand(
+                            Action::WaitRead {
+                                run,
+                                result: Arc::new(result),
+                            },
+                        )))
+                    })
+                    .abortable();
+                flow.wait_read = Some(handle.abort_on_drop());
+                task
+            }
+            Action::WaitRead { run, result } => {
+                let Some(flow) = self.flow_waiting_on(run) else {
+                    return Task::none();
+                };
+                match &*result {
+                    Ok(Response::RunStatus(read)) if read.summary.id == run => {
+                        if let Some(waiting) = flow.waiting_run() {
+                            *waiting = read.summary.clone();
+                        }
+                    }
+                    // What it last heard stands until the service can read
+                    // the run.
+                    Err(_) | Ok(Response::Refused(RunError::Unavailable(_))) => {}
+                    // It can't be told about this run, now or later.
+                    Ok(_) => return Task::none(),
+                }
+                flow.read_wait_soon()
+            }
         }
+    }
+
+    /// The run on screen, if it is `run` and still said to wait to start.
+    fn flow_waiting_on(&mut self, run: RunId) -> Option<&mut Flow> {
+        let flow = self.palette.command_run.as_mut()?;
+        (flow.waiting_run()?.id == run).then_some(flow)
     }
 
     fn knows_agent(&self, agent: AgentId) -> bool {
@@ -1360,7 +1565,7 @@ impl Cagents {
                 }
             }
             self.status = Some(match result {
-                Ok(Response::Run(_)) => TransientNotice::success(Raised::Asked, "Command started."),
+                Ok(Response::Run(outcome)) => closed_palette_notice(outcome),
                 Ok(Response::Refused(error)) => TransientNotice::warning(
                     Raised::Asked,
                     format!("The command didn't start. {error}"),
@@ -1394,7 +1599,10 @@ impl Cagents {
         if matches!(flow.stage, Stage::Asking(_)) {
             return Task::none();
         }
-        iced::widget::operation::focus(widget::Id::new(PRIMARY)).map(cosmic::Action::App)
+        Task::batch([
+            flow.read_wait_soon(),
+            iced::widget::operation::focus(widget::Id::new(PRIMARY)).map(cosmic::Action::App),
+        ])
     }
 
     /// The action Enter takes in the run on screen.
@@ -1588,42 +1796,18 @@ impl Cagents {
                 crate::interaction::key_hints([(&["Escape"][..], "close")])
             }
             Stage::Done(outcome, routing) => {
-                let (headline, run) = match &**outcome {
-                    RunOutcome::Started(run) | RunOutcome::Replayed(run) => (
-                        match flow.subject_phrase() {
-                            Some(subject) => format!("Started on {subject}."),
-                            None => "Started.".to_owned(),
-                        },
-                        run,
-                    ),
-                    RunOutcome::AlreadyRunning(run) => (
-                        match flow.subject_phrase() {
-                            Some(subject) => format!("Already running on {subject}."),
-                            None => "Already running.".to_owned(),
-                        },
-                        run,
-                    ),
-                    RunOutcome::ContinuedInBackground(run) => (
-                        "Started in the background. You'll be notified when it finishes."
-                            .to_owned(),
-                        run,
-                    ),
-                    RunOutcome::AwaitingConfirmation(run) => {
-                        ("Waiting for your confirmation.".to_owned(), run)
-                    }
-                };
-                let headline = if run.session == Session::Background
-                    && matches!(&**outcome, RunOutcome::Started(_) | RunOutcome::Replayed(_))
-                {
-                    "Started in the background. You'll be notified when it finishes.".to_owned()
-                } else {
-                    headline
-                };
-                column.push(
+                let subject = flow.subject_phrase();
+                let headline = done_headline(outcome, subject.as_deref());
+                let waiting = run_of(outcome).waits.is_some();
+                let headline_widget = if waiting || ended_short(outcome) {
                     design::body(headline)
-                        .class(cosmic::theme::Text::Custom(design::success_text))
-                        .into(),
-                );
+                } else {
+                    design::body(headline).class(cosmic::theme::Text::Custom(design::success_text))
+                };
+                column.push(headline_widget.into());
+                if let Some(note) = slot_caption(outcome) {
+                    column.push(design::caption(note).into());
+                }
                 if let Some(routing) = routing {
                     column.push(design::caption(routing.as_str()).into());
                 }

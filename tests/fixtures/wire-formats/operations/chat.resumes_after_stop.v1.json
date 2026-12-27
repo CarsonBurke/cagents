@@ -1,0 +1,26 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatResumesAfterStop"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatResumesAfterStopReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::ChatResumesAfterStop": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatResumesAfterStopReply": {
+      "Struct": [
+        [
+          "resumes",
+          "Bool"
+        ]
+      ]
+    }
+  }
+}

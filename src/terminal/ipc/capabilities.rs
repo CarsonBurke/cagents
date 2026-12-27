@@ -134,6 +134,10 @@ pub enum Capability {
     ChatRequestTimes,
     DaemonShutdownWaiting,
     WorktreeRemovalBlocker,
+    ModelCatalog,
+    CommandJson,
+    AgentSlots,
+    ChatResumesAfterStop,
 }
 
 impl Capability {
@@ -238,6 +242,10 @@ impl Capability {
         Self::ChatRequestTimes,
         Self::DaemonShutdownWaiting,
         Self::WorktreeRemovalBlocker,
+        Self::ModelCatalog,
+        Self::CommandJson,
+        Self::AgentSlots,
+        Self::ChatResumesAfterStop,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -346,6 +354,10 @@ impl Capability {
             Self::ChatRequestTimes => "chat.request_times.v1",
             Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
             Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
+            Self::ModelCatalog => "models.catalog.v1",
+            Self::CommandJson => "command.json.v1",
+            Self::AgentSlots => "agent.slots.v1",
+            Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
         }
     }
 
@@ -367,12 +379,9 @@ pub struct Capabilities(u128);
 const _: () = assert!(Capability::ALL.len() <= u128::BITS as usize);
 
 impl Capabilities {
-    /// The control connection does not handle streaming terminal replay, and
-    /// reads no word that answers no request of its own.
+    /// The control connection does not handle streaming terminal replay.
     pub fn for_control_client() -> Self {
-        Self::supported()
-            .without(Capability::AttachCheckedTerminal)
-            .without(Capability::DaemonLeaving)
+        Self::supported().without(Capability::AttachCheckedTerminal)
     }
 
     pub fn supported() -> Self {

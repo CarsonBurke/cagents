@@ -60,7 +60,7 @@ pub(super) use console_relaunch::{
     checkpoint as console_checkpoint, end_unpaired as end_unpaired_console, matched_cli,
     require_ended as require_console_ended,
 };
-pub(in crate::host) use crashed::{CrashResume, crash_resume};
+pub(in crate::host) use crashed::{CrashResume, crash_resume, resumes_after_stop};
 #[cfg(test)]
 pub(super) mod console_relaunch_tests;
 #[cfg(test)]
@@ -3608,6 +3608,17 @@ pub(super) fn stop_seen(
     Ok(late)
 }
 
+/// Refuses `client` unless it has attached the conversation.
+pub(super) fn require_attached(
+    host: &SharedHost,
+    client: ClientId,
+    chat_id: TerminalId,
+) -> Result<(), ProtocolError> {
+    host.chat_presentation()
+        .command_target(client, chat_id, false)
+        .map(|_| ())
+}
+
 /// The conversation, if `client` can stop one task its agent left running.
 /// That neither ends a turn nor takes a cagents agent over from its owner,
 /// but only the person does it.
@@ -4133,10 +4144,12 @@ pub(super) fn settle_fresh_automation(
             worker.shutdown().map_err(|error| error.to_string())?;
         }
     }
-    // A retained reducer can answer reads from its captured final snapshot
-    // after its proved retirement releases the helper and provider.
-    retained_actor::finish_close(host, handle, &target.source)?;
-    if agent.spec.surface == crate::agent_execution::Surface::Chat
+    // A retained reducer commits its bounded automation transcript strictly
+    // before proved retirement releases the helper and provider. Local handles
+    // have no helper to retire and save their stopped transcript right below.
+    retained_actor::finish_close_for_automation(host, handle, &target.source, run)?;
+    if handle.actor_identity().is_none()
+        && agent.spec.surface == crate::agent_execution::Surface::Chat
         && !source.launch.provider.keeps_history_by_session_id()
     {
         let snapshot =

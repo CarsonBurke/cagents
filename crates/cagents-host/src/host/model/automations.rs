@@ -906,6 +906,51 @@ impl Registry {
         Ok(())
     }
 
+    /// Keep a bounded transcript on the agent's latest firing when closing
+    /// outside an explicit run settlement (such as daemon shutdown or
+    /// interrupted-exit recovery). Returns `Ok(false)` when no firing row
+    /// remains for the agent, for example after history retention pruned it.
+    pub(in crate::host) fn save_latest_automation_transcript(
+        &self,
+        agent: crate::model::AgentId,
+        transcript: &crate::upgrade::floor::StoppedSnapshot,
+    ) -> Result<bool, String> {
+        let changed = self
+            .db
+            .execute(
+                "UPDATE automation_firings
+             SET record=json_set(record, '$.workspace_transcript', json(?2))
+             WHERE id=(
+                 SELECT f.id
+                 FROM agent_runs r
+                 JOIN automation_firings f ON f.run_id=r.id
+                 WHERE r.agent=?1 AND json_extract(f.record, '$.agent')=?1
+                 ORDER BY f.rowid DESC LIMIT 1
+             )",
+                params![agent.to_string(), encode(transcript)?],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(changed > 0)
+    }
+
+    pub(in crate::host) fn has_automation_firing_for_agent(
+        &self,
+        agent: crate::model::AgentId,
+    ) -> Result<bool, String> {
+        self.db
+            .query_row(
+                "SELECT EXISTS(
+                 SELECT 1
+                 FROM agent_runs r
+                 JOIN automation_firings f ON f.run_id=r.id
+                 WHERE r.agent=?1 AND json_extract(f.record, '$.agent')=?1
+             )",
+                [agent.to_string()],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())
+    }
+
     pub(crate) fn automation_transcript(
         &self,
         source: &crate::chat::Session,
@@ -4254,10 +4299,22 @@ fn still_current(automation: &Automation, firing: &Firing) -> bool {
 }
 
 fn slot_wait_diagnostic(refusal: &crate::agent_execution::concurrency::LimitReached) -> String {
-    format!(
-        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed. This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
+    let mut text = format!(
+        "Waiting for an agent slot: {} of the {} agent runs allowed at once are active or unconfirmed.",
         refusal.running, refusal.limit
-    )
+    );
+    if refusal.interrupted == 1 {
+        text.push_str(" 1 slot is held by an interrupted run.");
+    } else if refusal.interrupted > 1 {
+        text.push_str(&format!(
+            " {} slots are held by interrupted runs.",
+            refusal.interrupted
+        ));
+    }
+    text.push_str(
+        " This run starts once one finishes or its agent is closed; an interrupted run whose process may still be running keeps its slot until its agent is closed.",
+    );
+    text
 }
 
 fn accept_firing(

@@ -68,22 +68,40 @@ pub(super) fn reconcile_restored_projects(
     }
 }
 
+/// Whether `project`'s key doesn't name its main checkout: that of a bare
+/// repository, a submodule or one made with `--separate-git-dir`.
+pub(super) fn keeps_git_directory_apart(project: &ProjectState) -> bool {
+    !crate::device::is_remote()
+        && project.kind == ProjectKind::Git
+        && crate::workspace_model::primary_checkout(&project.repository) == project.repository
+}
+
 /// The main checkout of a restored project whose key doesn't name it, among
 /// its saved rows, so that it is never taken for a linked worktree before the
-/// project is read again, or when it can't be.
+/// project is read again, or when it can't be. One that is missing is known by
+/// being the only row: beside linked worktrees there is always one for the
+/// main checkout, or for the key where that was never found.
 pub(super) fn saved_primary<'a>(
     project: &ProjectState,
-    mut rows: impl Iterator<Item = &'a Path>,
+    rows: impl Iterator<Item = &'a Path>,
 ) -> Option<PathBuf> {
     let repository = &project.repository;
-    if crate::device::is_remote()
-        || project.kind != ProjectKind::Git
-        || crate::workspace_model::primary_checkout(repository) != repository
-    {
+    if !keeps_git_directory_apart(project) {
         return None;
     }
-    rows.find(|path| crate::project_location::is_primary_checkout(path, repository))
-        .map(Path::to_path_buf)
+    let rows: Vec<_> = rows.collect();
+    rows.iter()
+        .find(|path| crate::project_location::is_primary_checkout(path, repository))
+        .or_else(|| match rows.as_slice() {
+            [only]
+                if *only != repository.as_path()
+                    && !worktree_ui::worktree_directory_available(only) =>
+            {
+                Some(only)
+            }
+            _ => None,
+        })
+        .map(|path| path.to_path_buf())
 }
 
 /// Record a failed repository read on the project it belongs to.
@@ -96,14 +114,16 @@ pub(super) fn saved_primary<'a>(
 pub(super) fn finish_repository_load_failure(
     model: &mut SidebarModel,
     project_id: ProjectId,
-    error: String,
+    error: impl Into<RepositoryLoadError>,
 ) {
+    let error = error.into();
     if let Some(project) = model
         .projects
         .iter_mut()
         .find(|project| project.id == project_id)
     {
-        project.unreachable = Some(error);
+        project.unreachable = Some(error.summary);
+        project.unreachable_detail = error.cause;
         project.reloading = false;
         model.data_state = SidebarDataState::Ready;
         return;
@@ -113,7 +133,7 @@ pub(super) fn finish_repository_load_failure(
     // read was in flight. Either way there is nothing to mark, and the status
     // notice already carries the reason.
     model.data_state = if !model.has_project_rows() {
-        SidebarDataState::Error(error)
+        SidebarDataState::Error(error.summary)
     } else {
         SidebarDataState::Ready
     };
@@ -141,7 +161,7 @@ pub(super) fn load_known_project(
     read_github: bool,
     kind: Option<ProjectKind>,
     known: &[(PathBuf, ProjectKind)],
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     let open = |path: &Path| known_kind(known, path);
     let load = |kind| {
         load_project(
@@ -166,7 +186,7 @@ pub(super) fn load_known_project(
         return match load_recorded_repository(&location.key, || load(Some(ProjectKind::Git))) {
             // The folder is still readable as what it was.
             Err(error) if kind == Some(ProjectKind::Folder) => {
-                tracing::debug!(%error, "a folder's new repository could not be read");
+                tracing::debug!(error = %error.summary, "a folder's new repository could not be read");
                 load(Some(ProjectKind::Folder))
             }
             read => read,
@@ -185,17 +205,20 @@ pub(super) fn load_known_project(
 /// answer with a repository around it.
 fn load_recorded_repository(
     key: &Path,
-    load: impl FnOnce() -> Result<LoadedRepository, String>,
-) -> Result<LoadedRepository, String> {
+    load: impl FnOnce() -> Result<LoadedRepository, RepositoryLoadError>,
+) -> Result<LoadedRepository, RepositoryLoadError> {
     let unreadable = |cause: &dyn std::fmt::Display| {
         tracing::debug!(path = %key.display(), %cause, "a project's own repository could not be read");
-        unread_repository(&display_path(crate::workspace_model::primary_checkout(key)))
+        RepositoryLoadError::with_cause(
+            unread_repository(&display_path(crate::workspace_model::primary_checkout(key))),
+            format!("{}: {cause}", key.display()),
+        )
     };
     let repository = crate::project_location::recorded_repository(key)
         .map_err(|error| {
             crate::project_location::closed_to_account(key).map_or_else(
                 || unreadable(&error),
-                |closed| discover_checkout_error(key, closed).summary,
+                |closed| discover_checkout_error(key, closed),
             )
         })?
         .ok_or_else(|| unreadable(&"it has no .git of its own"))?;
@@ -219,13 +242,13 @@ pub(super) fn load_project(
     cancellation: CancellationToken,
     read_github: bool,
     known_kind: Option<ProjectKind>,
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
     }
     let directory = path
         .canonicalize()
-        .map_err(|error| project_path_error(path, known_kind, error))?;
+        .map_err(|error| project_path_load_error(path, known_kind, error))?;
     let folder = match known_kind {
         Some(ProjectKind::Folder) => true,
         Some(ProjectKind::Git) => false,
@@ -233,7 +256,7 @@ pub(super) fn load_project(
             let location =
                 crate::project_location::discover_checkout(&directory).map_err(|error| {
                     tracing::debug!(path = %directory.display(), %error, "Project discovery failed");
-                    discover_checkout_error(&directory, error).summary
+                    discover_checkout_error(&directory, error)
                 })?;
             location.kind == ProjectKind::Folder
         }
@@ -246,7 +269,7 @@ pub(super) fn load_project(
         };
     }
     std::fs::read_dir(&directory)
-        .map_err(|error| project_path_error(&directory, Some(ProjectKind::Folder), error))?;
+        .map_err(|error| project_path_load_error(&directory, Some(ProjectKind::Folder), error))?;
     let canonical_paths = HashMap::from([(directory.clone(), Some(directory.clone()))]);
     Ok(LoadedRepository {
         project: ProjectState {
@@ -260,6 +283,7 @@ pub(super) fn load_project(
         name_from_checkout: true,
         repository: None,
         primary: None,
+        missing_checkout: None,
         worktrees: Vec::new(),
         canonical_paths,
         github: GitHubAvailability::NotAssociated,
@@ -305,6 +329,12 @@ impl RepositoryLoadError {
 
 impl From<&str> for RepositoryLoadError {
     fn from(summary: &str) -> Self {
+        Self::plain(summary)
+    }
+}
+
+impl From<String> for RepositoryLoadError {
+    fn from(summary: String) -> Self {
         Self::plain(summary)
     }
 }
@@ -427,15 +457,50 @@ fn unread_repository(shown: &str) -> String {
     )
 }
 
-/// Why `repository`, the path a project is registered by, is not there.
-/// `None` while it is, and when that cannot be told, as for a folder nobody
-/// may look into or a disk that fails. Asks the filesystem, so never on the
-/// interface's thread.
-pub(super) fn missing_root(repository: &Path) -> Option<std::io::Error> {
-    repository
-        .metadata()
-        .err()
-        .filter(|error| error.kind() == std::io::ErrorKind::NotFound)
+/// Which of `repository`, the path a project is registered by, and
+/// `checkout`, its main checkout where that is kept apart, is not there.
+/// `None` while both are, and when that cannot be told, as for a folder
+/// nobody may look into or a disk that fails. Asks the filesystem, so never
+/// on the interface's thread.
+pub(super) fn missing_root<'a>(
+    repository: &'a Path,
+    checkout: Option<&'a Path>,
+) -> Option<(&'a Path, std::io::Error)> {
+    std::iter::once(repository)
+        .chain(checkout)
+        .find_map(|path| {
+            let error = path.metadata().err()?;
+            (error.kind() == std::io::ErrorKind::NotFound).then_some((path, error))
+        })
+}
+
+/// A linked worktree of the Git directory `repository` that is still on disk.
+fn live_linked_worktree(repository: &Path, cancellation: &CancellationToken) -> Option<PathBuf> {
+    RepositoryService::system("git")
+        .list_worktrees(repository, cancellation)
+        .ok()?
+        .into_iter()
+        .find(|record| {
+            !record.bare
+                && record.path != repository
+                && worktree_ui::worktree_directory_available(&record.path)
+        })
+        .map(|record| record.path)
+}
+
+/// Whether the project at the Git directory `repository` goes on without the
+/// main checkout known for it: it is bare now, a linked worktree is there, or
+/// Git names a main checkout elsewhere.
+pub(super) fn outlives_checkout(repository: &Path, cancellation: &CancellationToken) -> bool {
+    let listed = RepositoryService::system("git").list_worktrees(repository, cancellation);
+    listed.is_ok_and(|records| {
+        records.iter().any(|record| {
+            record.bare
+                || (record.path != repository
+                    && worktree_ui::worktree_directory_available(&record.path))
+        })
+    }) || crate::project_location::primary_git_checkout(repository, repository, cancellation)
+        .is_some()
 }
 
 /// What macOS answers for a folder its privacy settings protect, where
@@ -477,11 +542,20 @@ pub(super) fn project_path_error(
     }
 }
 
+pub(super) fn project_path_load_error(
+    path: &Path,
+    kind: Option<ProjectKind>,
+    error: std::io::Error,
+) -> RepositoryLoadError {
+    let cause = format!("{}: {error}", path.display());
+    RepositoryLoadError::with_cause(project_path_error(path, kind, error), cause)
+}
+
 pub(super) fn load_repository(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: CancellationToken,
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     let mut loaded = load_repository_checkout(path, project_id, &cancellation)?;
     let repository = loaded.repository.as_ref().expect("a Git project");
     (loaded.github, loaded.review_binding) = load_repository_github(
@@ -519,7 +593,7 @@ pub(super) fn load_repository_checkout(
     path: &Path,
     project_id: Option<ProjectId>,
     cancellation: &CancellationToken,
-) -> Result<LoadedRepository, String> {
+) -> Result<LoadedRepository, RepositoryLoadError> {
     if crate::device::is_remote() {
         return Err("Use Device files for remote browsing and Git operations".into());
     }
@@ -528,28 +602,47 @@ pub(super) fn load_repository_checkout(
     // not a spelling introduced by a picker symlink or a relative launch path.
     let directory = path
         .canonicalize()
-        .map_err(|error| project_path_error(path, Some(ProjectKind::Git), error))?;
+        .map_err(|error| project_path_load_error(path, Some(ProjectKind::Git), error))?;
     let (location, _) = project_read_location(&directory, Some(ProjectKind::Git));
     let shown = display_path(location);
-    let repository = service
-        .discover(&directory, cancellation)
-        .map_err(|error| {
-            tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
-            closed_to_git(&directory, &error).map_or_else(
-                || match error {
-                    crate::repository::RepositoryError::NoWorkTree { .. } => format!(
+    let repository = match service.discover(&directory, cancellation) {
+        Ok(repository) => repository,
+        Err(ref error @ RepositoryError::NoWorkTree { ref git_dir }) => {
+            if let Some(linked) = live_linked_worktree(git_dir, cancellation)
+                && let Ok(repository) = service.discover(&linked, cancellation)
+            {
+                repository
+            } else {
+                tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
+                return Err(RepositoryLoadError::with_cause(
+                    format!(
                         "cagents can't find this project's main folder, only {shown}, where Git keeps its data. Open the main folder as a project to bring it back."
                     ),
-                    _ => unread_repository(&shown),
+                    format!("{}: {error}", directory.display()),
+                ));
+            }
+        }
+        Err(error) => {
+            tracing::debug!(path = %directory.display(), %error, "Git discovery failed");
+            return Err(closed_to_git(&directory, &error).map_or_else(
+                || {
+                    RepositoryLoadError::with_cause(
+                        unread_repository(&shown),
+                        format!("{}: {error}", directory.display()),
+                    )
                 },
-                |closed| discover_checkout_error(&directory, closed).summary,
-            )
-        })?;
+                |closed| discover_checkout_error(&directory, closed),
+            ));
+        }
+    };
     let mut records = service
         .list_worktrees(&repository.common_dir, cancellation)
         .map_err(|error| {
             tracing::debug!(path = %directory.display(), %error, "Worktree listing failed");
-            format!("Could not list worktrees for the checkout at {shown}")
+            RepositoryLoadError::with_cause(
+                format!("Could not list worktrees for the checkout at {shown}"),
+                format!("{}: {error}", repository.common_dir.display()),
+            )
         })?;
     let primary = crate::project_location::resolve_primary_row(
         &mut records,
@@ -618,6 +711,7 @@ pub(super) fn load_repository_checkout(
         name_from_checkout: named.is_some(),
         repository: Some(repository),
         primary,
+        missing_checkout: None,
         worktrees,
         canonical_paths,
         github: GitHubAvailability::Loading { confirmed: None },

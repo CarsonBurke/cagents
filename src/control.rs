@@ -27,7 +27,7 @@ use crate::{
             ShutdownOutcome, ShutdownPreflight, TerminalDescriptor, TerminalSnapshot,
             TerminalVisibility,
             client_session::{DeadlineReader, DeadlineWriter, connect_until},
-            read_frame, write_frame,
+            write_frame,
         },
     },
     workspace_model::{ModelEdit, ModelProject, WorkspaceModel, canonical_repository},
@@ -53,6 +53,8 @@ pub mod transcript_output;
 mod typing;
 pub use typing::TypedOnce;
 
+#[cfg(test)]
+use crate::terminal_ipc::read_frame;
 #[cfg(test)]
 use handshake::HandshakePolicy;
 #[cfg(target_os = "linux")]
@@ -490,19 +492,39 @@ impl RequestDeadline {
 
 /// Why a request a person is waiting on did not complete, separating the
 /// daemon's refusals before it did anything, after which the same request may
-/// be sent again, from every other failure.
+/// be sent again, and reply timeouts after the request reached the daemon from
+/// every other failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
     #[error(transparent)]
     Refused(Refusal),
+    /// The request reached the background service, which had not answered when
+    /// the wait ended; the work may still be running and finish on its own.
+    #[error("{0}")]
+    TimedOut(String),
     #[error("{0}")]
     Failed(String),
+}
+
+impl RequestError {
+    /// Classifies an error that happened before the request was sent (such as
+    /// connecting or authenticating), so a timeout there is never reported as
+    /// work still running on the daemon.
+    pub fn before_send(error: ControlError) -> Self {
+        match error.refusal() {
+            Some(refusal) => Self::Refused(refusal),
+            None => Self::Failed(error.reason()),
+        }
+    }
 }
 
 impl From<ControlError> for RequestError {
     fn from(error: ControlError) -> Self {
         match error.refusal() {
             Some(refusal) => Self::Refused(refusal),
+            None if matches!(error, ControlError::ReplyTimeout { .. }) => {
+                Self::TimedOut(error.reason())
+            }
             None => Self::Failed(error.reason()),
         }
     }
@@ -4826,18 +4848,14 @@ fn write_frame_for<T: serde::Serialize>(
 
 /// Reads a daemon's message as a daemon of `protocol` encoded it, which is
 /// older than this one when it is an update source.
-fn read_frame_from<T: serde::de::DeserializeOwned>(
-    protocol: u16,
-    reader: &mut impl std::io::Read,
-) -> Result<Option<T>, crate::terminal_ipc::FrameError> {
-    crate::terminal_ipc::decoding_from(protocol, || read_frame(reader))
-}
-
 fn read_server_frame_from(
     protocol: u16,
     reader: &mut impl std::io::Read,
 ) -> Result<Option<ServerEnvelope>, FrameError> {
-    let mut envelope: Option<ServerEnvelope> = read_frame_from(protocol, reader)?;
+    use crate::terminal_ipc::{decoding_from, named};
+
+    let frame = decoding_from(protocol, || named::read_response(reader))?;
+    let mut envelope = frame.map(named::Frame::baseline).transpose()?;
     if let Some(envelope) = &mut envelope
         && envelope.version == protocol
         && let ServerMessage::Error(error) = &mut envelope.message

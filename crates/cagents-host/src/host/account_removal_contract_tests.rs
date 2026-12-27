@@ -340,38 +340,60 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$fixture/codex.stderr"
     });
     let scope = Scope::Channel(channel);
     let pane = CardId::new();
+    let second_pane = CardId::new();
+    let mut second_source = source.clone();
+    second_source.id = TerminalId::new();
     client.edit(ModelEdit::SeedView {
         scope: scope.clone(),
-        panes: vec![Pane {
-            id: pane,
-            title: "Saved chat".into(),
-            user_title: None,
-            agent_title: None,
-            pending_terminal_start: false,
-            width_fraction: 1.0,
-            kind: CardKind::Chat(source.clone()),
-            scope: None,
-        }],
+        panes: vec![
+            Pane {
+                id: pane,
+                title: "First saved chat".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: CardKind::Chat(source.clone()),
+                scope: None,
+            },
+            Pane {
+                id: second_pane,
+                title: "Second saved chat".into(),
+                user_title: None,
+                agent_title: None,
+                pending_terminal_start: false,
+                width_fraction: 0.5,
+                kind: CardKind::Chat(second_source),
+                scope: None,
+            },
+        ],
         closed: Vec::new(),
     });
     let refused = client.lifecycle(move_and_archive.clone()).unwrap_err();
-    assert!(refused.message.contains("open pane"), "{refused:?}");
-    let ServerResponse::WorkspaceView {
-        view: Some(view), ..
-    } = client
-        .request(ClientRequest::ReadWorkspaceView {
+    assert!(
+        refused.message.contains("2 open panes")
+            && refused.message.contains("First saved chat")
+            && refused.message.contains("Second saved chat"),
+        "{refused:?}"
+    );
+    for removed in [second_pane, pane] {
+        let ServerResponse::WorkspaceView {
+            view: Some(view), ..
+        } = client
+            .request(ClientRequest::ReadWorkspaceView {
+                scope: scope.clone(),
+            })
+            .unwrap()
+        else {
+            panic!("fixture view is missing")
+        };
+        client.edit(ModelEdit::ChangeView {
             scope: scope.clone(),
-        })
-        .unwrap()
-    else {
-        panic!("fixture view is missing")
-    };
-    client.edit(ModelEdit::ChangeView {
-        scope,
-        expected_revision: view.revision,
-        operation: Uuid::new_v4(),
-        change: Change::Remove { id: pane },
-    });
+            expected_revision: view.revision,
+            operation: Uuid::new_v4(),
+            change: Change::Remove { id: removed },
+        });
+    }
     assert!(!source_home.join("logged-out").exists());
 
     // A reverted thread remains a single conversation in the preview. The

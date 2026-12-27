@@ -10,8 +10,42 @@ use crate::{
 };
 use std::{
     collections::BTreeSet,
+    path::Path,
     time::{Duration, Instant},
 };
+
+const MAX_NAMED_BLOCKERS: usize = 5;
+
+fn place_name(path: &Path) -> String {
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// A conversation as a refusal names it, by where it runs and by its name if
+/// that can be read. What isn't known never keeps the refusal itself back.
+fn conversation_label(registry: Option<&Registry>, session: &crate::chat::Session) -> String {
+    let place = place_name(&session.launch.recipe.working_directory);
+    let name = registry
+        .and_then(|registry| registry.saved_names(session.id).ok())
+        .and_then(|saved| saved.name(None))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    match name {
+        Some(name) => format!("“{name}” in {place}"),
+        None => format!("in {place}"),
+    }
+}
+
+fn format_list(items: &[String]) -> String {
+    let mut shown: Vec<String> = items.iter().take(MAX_NAMED_BLOCKERS).cloned().collect();
+    let remaining = items.len().saturating_sub(shown.len());
+    if remaining > 0 {
+        shown.push(format!("and {remaining} more"));
+    }
+    shown.join(", ")
+}
 
 /// The reservation is already installed, so related starts and new shared
 /// pane bindings cannot overtake this read.
@@ -30,17 +64,41 @@ pub(super) fn ensure_unoccupied(
             state.terminals.keys().copied().collect::<BTreeSet<_>>(),
         )
     };
+    let mut starting_conflicts = Vec::new();
     for session in starting {
-        let kind = CardKind::Chat(session);
+        let kind = CardKind::Chat(session.clone());
+        let mut matched = false;
         for home in std::iter::once(source).chain(target) {
             if uses_home(&kind, home)? {
-                return Err(pending_operation(
-                    "A conversation is still starting on this account. Close it before removing the account.",
-                ));
+                matched = true;
+                break;
             }
+        }
+        if matched {
+            starting_conflicts.push(session);
         }
     }
 
+    if !starting_conflicts.is_empty() {
+        let registry = super::super::agent_execution::registry(host).ok();
+        let registry = registry
+            .as_ref()
+            .map(|registry| registry.lock().unwrap_or_else(|p| p.into_inner()));
+        let labels = starting_conflicts
+            .iter()
+            .map(|session| conversation_label(registry.as_deref(), session))
+            .collect::<Vec<_>>();
+        return Err(pending_operation(match labels.as_slice() {
+            [only] => format!(
+                "A conversation is still starting on this account ({only}). Close it before removing the account."
+            ),
+            many => format!(
+                "{} conversations are still starting on this account: {}. Close them before removing the account.",
+                many.len(),
+                format_list(many)
+            ),
+        }));
+    }
     let registry = super::super::agent_execution::registry(host).map_err(refusal)?;
     let (started, panes) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -54,6 +112,7 @@ pub(super) fn ensure_unoccupied(
         waiting.retain(|agent| agent.spec.account.as_ref() == Some(&id));
         require_no_work(&registry, &waiting)?;
         let mut after = None;
+        let mut retained = Vec::new();
         loop {
             let owners = registry
                 .native_actor_ownerships_in(after, 128, ActorCensus::Boot(&proof.boot_id))
@@ -82,18 +141,32 @@ pub(super) fn ensure_unoccupied(
                         || home.canonical.starts_with(&scope.canonical_home)
                 });
                 if conflict {
-                    return Err(pending_operation(
-                        "A retained conversation still uses this account. Reconnect and close it before removing the account.",
-                    ));
+                    retained.push(conversation_label(Some(&registry), owner.source()));
                 }
             }
             after = owners.last().map(|owner| owner.actor());
         }
+        if !retained.is_empty() {
+            return Err(pending_operation(match retained.as_slice() {
+                [only] => format!(
+                    "A retained conversation ({only}) still uses this account. Reconnect and close it before removing the account."
+                ),
+                many => format!(
+                    "{} retained conversations still use this account: {}. Reconnect and close them before removing the account.",
+                    many.len(),
+                    format_list(many)
+                ),
+            }));
+        }
         (started, registry.open_account_panes().map_err(refusal)?)
     };
+    let mut open_panes = Vec::new();
     for pane in panes {
-        require_closed(&pane, source)?;
+        if uses_home(&pane.kind, source)? {
+            open_panes.push(pane.label);
+        }
     }
+    refuse_open_panes(&open_panes)?;
     // A conversation shown in no pane, whose next prompt would open it again.
     let mut working = Vec::new();
     for agent in started {
@@ -112,6 +185,7 @@ pub(super) fn ensure_unoccupied(
     )?;
     ensure_no_detached_holders(
         host,
+        &registry,
         &proof,
         source,
         target,
@@ -122,6 +196,7 @@ pub(super) fn ensure_unoccupied(
     let mut budget = crate::persistence::MigrationInspectionBudget::new(
         Instant::now() + Duration::from_secs(30),
     );
+    let mut window_panes = Vec::new();
     for path in crate::instance::running_local_window_database_paths()
         .map_err(|error| refusal(error.to_string()))?
     {
@@ -134,9 +209,17 @@ pub(super) fn ensure_unoccupied(
             crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
                 .map_err(|error| refusal(error.to_string()))?;
         for pane in panes.into_iter().filter(|pane| !pane.inert) {
-            require_closed(&pane.kind, source)?;
+            if uses_home(&pane.kind, source)? {
+                let label = pane.label.trim();
+                window_panes.push(if label.is_empty() {
+                    "untitled pane".to_owned()
+                } else {
+                    label.to_owned()
+                });
+            }
         }
     }
+    refuse_open_panes(&window_panes)?;
     Ok(())
 }
 
@@ -153,19 +236,21 @@ fn agents_at_work(registry: &Registry) -> Result<Vec<Agent>, String> {
 }
 
 /// Refuses the removal for `agents`, which have work to do on the account and
-/// either all have a conversation or all have none. Says how to end the first.
+/// either all have a conversation or all have none. Names every blocking agent
+/// (up to [`MAX_NAMED_BLOCKERS`]) and says how to end them.
 fn require_no_work(registry: &Registry, agents: &[Agent]) -> Result<(), ProtocolError> {
-    match agents.first() {
-        Some(first) => Err(pending_operation(
-            work_refusal(registry, first, agents.len()).map_err(refusal)?,
-        )),
-        None => Ok(()),
+    if agents.is_empty() {
+        return Ok(());
     }
+    Err(pending_operation(
+        work_refusal(registry, agents).map_err(refusal)?,
+    ))
 }
 
-fn work_refusal(registry: &Registry, agent: &Agent, count: usize) -> Result<String, String> {
-    let id = agent.id;
-    let started = agent.session.is_some();
+fn describe_agent(
+    registry: &Registry,
+    agent: &Agent,
+) -> Result<(String, Option<crate::workspace_model::ModelChannel>), String> {
     let channel = match agent.channel() {
         Some(channel) => registry.channel(channel)?,
         None => None,
@@ -178,36 +263,104 @@ fn work_refusal(registry: &Registry, agent: &Agent, count: usize) -> Result<Stri
         };
         shown = format!("{shown} in the channel “{title}”");
     }
-    let work = match (started, count) {
-        (false, 1) => format!("The agent {shown} is waiting to start on this account."),
-        (false, _) => format!(
-            "{count} agents are waiting to start on this account, the first of them {shown}."
-        ),
-        (true, 1) => format!("The agent {shown} still has work to do on this account."),
-        (true, _) => format!(
-            "{count} agents still have work to do on this account, the first of them {shown}."
-        ),
+    Ok((shown, channel))
+}
+
+fn work_refusal(registry: &Registry, agents: &[Agent]) -> Result<String, String> {
+    let count = agents.len();
+    let started = agents[0].session.is_some();
+    if count == 1 {
+        let agent = &agents[0];
+        let id = agent.id;
+        let (shown, channel) = describe_agent(registry, agent)?;
+        let work = if started {
+            format!("The agent {shown} still has work to do on this account.")
+        } else {
+            format!("The agent {shown} is waiting to start on this account.")
+        };
+        // The person closes any agent by its ID. Nothing in the app does so for
+        // one that has no pane, except deleting its channel before it starts.
+        let how = match agent.origin {
+            Origin::User | Origin::Child { .. } => {
+                format!("Close it with `cagents agent close {id}` in a terminal outside cagents")
+            }
+            Origin::Automation { .. } => "Cancel its automation's run".to_owned(),
+            Origin::Browser => "Wait for it to finish".to_owned(),
+        };
+        let otherwise = match (&agent.origin, &channel) {
+            (Origin::Automation { .. }, _) => "",
+            (Origin::Browser, _) if started => "",
+            _ if started => " You can also wait for it to finish.",
+            (_, Some(_)) => {
+                " Deleting the channel also ends it, within about 15 seconds, and closes the channel's chats and terminals."
+            }
+            _ if agent.channel().is_some() => {
+                " Its channel was deleted, so it ends within about 15 seconds."
+            }
+            _ => "",
+        };
+        return Ok(format!("{work} {how}, then try again.{otherwise}"));
+    }
+
+    let mut names = Vec::with_capacity(count.min(MAX_NAMED_BLOCKERS));
+    for agent in agents.iter().take(MAX_NAMED_BLOCKERS) {
+        let (shown, _) = describe_agent(registry, agent)?;
+        names.push(shown);
+    }
+    let remaining = count.saturating_sub(names.len());
+    if remaining > 0 {
+        names.push(format!("and {remaining} more"));
+    }
+    let listed = names.join(", ");
+    let work = if started {
+        format!("{count} agents still have work to do on this account: {listed}.")
+    } else {
+        format!("{count} agents are waiting to start on this account: {listed}.")
     };
-    // The person closes any agent by its ID. Nothing in the app does so for
-    // one that has no pane, except deleting its channel before it starts.
-    let how = match agent.origin {
-        Origin::User | Origin::Child { .. } => {
-            format!("Close it with `cagents agent close {id}` in a terminal outside cagents")
-        }
-        Origin::Automation { .. } => "Cancel its automation's run".to_owned(),
-        Origin::Browser => "Wait for it to finish".to_owned(),
-    };
-    let otherwise = match (&agent.origin, &channel) {
-        (Origin::Automation { .. }, _) => "",
-        (Origin::Browser, _) if started => "",
-        _ if started => " You can also wait for it to finish.",
-        (_, Some(_)) => {
-            " Deleting the channel also ends it, within about 15 seconds, and closes the channel's chats and terminals."
-        }
-        _ if agent.channel().is_some() => {
-            " Its channel was deleted, so it ends within about 15 seconds."
-        }
-        _ => "",
+
+    let closable: Vec<_> = agents
+        .iter()
+        .filter(|agent| matches!(agent.origin, Origin::User | Origin::Child { .. }))
+        .map(|agent| agent.id)
+        .collect();
+    let has_automation = agents
+        .iter()
+        .any(|agent| matches!(agent.origin, Origin::Automation { .. }));
+    let has_browser = agents
+        .iter()
+        .any(|agent| matches!(agent.origin, Origin::Browser));
+    let mut steps = Vec::new();
+    if !closable.is_empty() {
+        let commands = closable
+            .iter()
+            .take(MAX_NAMED_BLOCKERS)
+            .map(|id| format!("`cagents agent close {id}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let extra = closable.len().saturating_sub(MAX_NAMED_BLOCKERS);
+        let more = if extra > 0 {
+            format!(" (and {extra} more)")
+        } else {
+            String::new()
+        };
+        steps.push(format!(
+            "close them with {commands}{more} in a terminal outside cagents"
+        ));
+    }
+    if has_automation {
+        steps.push("cancel their automation runs".into());
+    }
+    if has_browser {
+        steps.push("wait for browser agents to finish".into());
+    }
+    let mut how = steps.join(", and ");
+    if let Some(first) = how.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    let otherwise = if started && !closable.is_empty() {
+        " You can also wait for them to finish."
+    } else {
+        ""
     };
     Ok(format!("{work} {how}, then try again.{otherwise}"))
 }
@@ -232,6 +385,7 @@ fn agent_name(registry: &Registry, agent: &Agent) -> Result<String, String> {
 
 fn ensure_no_detached_holders(
     host: &SharedHost,
+    registry: &std::sync::Arc<std::sync::Mutex<Registry>>,
     proof: &crate::model::HostSessionProof,
     source: &Home,
     target: &[Home],
@@ -244,6 +398,7 @@ fn ensure_no_detached_holders(
             "Cannot verify a detached session's account. Reconnect or close it before removing the account: {error}"
         ))
     };
+    let mut detached_chats = Vec::new();
     for record in holder_registry::observe_account_owners(Kind::Native, &proof.boot_id)
         .map_err(|error| inspect_failed(error.to_string()))?
     {
@@ -258,16 +413,33 @@ fn ensure_no_detached_holders(
                 .map(|(recovery, _)| recovery.source)
         }
         .map_err(inspect_failed)?;
-        let kind = CardKind::Chat(session);
+        let kind = CardKind::Chat(session.clone());
+        let mut matched = false;
         for home in std::iter::once(source).chain(target) {
             if uses_home(&kind, home)? {
-                return Err(pending_operation(
-                    "A detached conversation still uses this account. Reconnect and close it before removing the account.",
-                ));
+                matched = true;
+                break;
             }
         }
+        if matched {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            detached_chats.push(conversation_label(Some(&registry), &session));
+        }
+    }
+    if !detached_chats.is_empty() {
+        return Err(pending_operation(match detached_chats.as_slice() {
+            [only] => format!(
+                "A detached conversation ({only}) still uses this account. Reconnect and close it before removing the account."
+            ),
+            many => format!(
+                "{} detached conversations still use this account: {}. Reconnect and close them before removing the account.",
+                many.len(),
+                format_list(many)
+            ),
+        }));
     }
     let directory = holder_registry::directory(Kind::Terminal).map_err(refusal)?;
+    let mut detached_terminals = Vec::new();
     for record in holder_registry::observe_account_owners(Kind::Terminal, &proof.boot_id)
         .map_err(|error| inspect_failed(error.to_string()))?
     {
@@ -282,25 +454,58 @@ fn ensure_no_detached_holders(
             .as_ref()
             .unwrap_or(&recovery.source.launch);
         let environment = recovery.execution_environment.as_ref();
-        super::ensure_antigravity_launch(host, recipe)?;
-        super::ensure_credential_roots(
-            host,
-            &recipe.working_directory,
-            environment.map_or(&recipe.environment, |value| &value.0),
-            &crate::account::launch_credential_overrides(recipe),
-            environment.is_none(),
-        )?;
+        let mut occupied = false;
+        if let Err(error) = super::ensure_antigravity_launch(host, recipe) {
+            if !error.retryable {
+                return Err(error);
+            }
+            occupied = true;
+        }
+        if !occupied
+            && let Err(error) = super::ensure_credential_roots(
+                host,
+                &recipe.working_directory,
+                environment.map_or(&recipe.environment, |value| &value.0),
+                &crate::account::launch_credential_overrides(recipe),
+                environment.is_none(),
+            )
+        {
+            if !error.retryable {
+                return Err(error);
+            }
+            occupied = true;
+        }
+        if occupied {
+            detached_terminals.push(format!("in {}", place_name(&recipe.working_directory)));
+        }
+    }
+    if !detached_terminals.is_empty() {
+        return Err(pending_operation(match detached_terminals.as_slice() {
+            [only] => format!(
+                "A detached terminal ({only}) still uses this account. Reconnect and close it before removing the account."
+            ),
+            many => format!(
+                "{} detached terminals still use this account: {}. Reconnect and close them before removing the account.",
+                many.len(),
+                format_list(many)
+            ),
+        }));
     }
     Ok(())
 }
 
-fn require_closed(kind: &CardKind, home: &Home) -> Result<(), ProtocolError> {
-    if uses_home(kind, home)? {
-        return Err(pending_operation(
-            "An open pane still uses this account. Close it before removing the account.",
-        ));
+fn refuse_open_panes(panes: &[String]) -> Result<(), ProtocolError> {
+    match panes {
+        [] => Ok(()),
+        [only] => Err(pending_operation(format!(
+            "An open pane ({only}) still uses this account. Close it before removing the account."
+        ))),
+        many => Err(pending_operation(format!(
+            "{} open panes still use this account: {}. Close them before removing the account.",
+            many.len(),
+            format_list(many)
+        ))),
     }
-    Ok(())
 }
 
 fn uses_home(kind: &CardKind, home: &Home) -> Result<bool, ProtocolError> {

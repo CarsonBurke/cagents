@@ -5,8 +5,8 @@ use crate::daemon::holder_registry::Kind;
 use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
     AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentStanding,
-    AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
+    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentSlots, AgentSlotsReply,
+    AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
     AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
     AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
     AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
@@ -14,12 +14,13 @@ use crate::terminal_ipc::named::{
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
     ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
-    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
-    ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished,
-    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
-    DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange,
-    LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions,
-    MobileSessionsV2, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
+    ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork,
+    ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply, DaemonShutdownWaiting,
+    DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
+    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
+    ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
     PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
@@ -100,6 +101,12 @@ pub(super) fn serve(
     }
     if capability == Some(ChatTaskStop::CAPABILITY) {
         return match chats::stop_task(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
+    }
+    if capability == Some(ChatResumesAfterStop::CAPABILITY) {
+        return match chats::resumes_after_stop(host, client_id, delivery, &frame, &proof) {
             Ok(()) => true,
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };
@@ -267,6 +274,7 @@ fn dispatch(
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
         Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
         Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
+        Some(ModelCatalog::CAPABILITY) => accounts::model_catalog(host, client_id, frame, proof),
         Some(RoutingUsage::CAPABILITY) => accounts::routing_usage(host, client_id, frame, proof),
         Some(crate::workspace_model::arrange::Arrangement::CAPABILITY) => {
             workspace::arrange(host, client_id, frame, proof)
@@ -339,6 +347,16 @@ fn dispatch(
         Some(AutomationJson::CAPABILITY) => {
             automations::json(host, client_id, stream, frame, proof)
         }
+        Some(CommandJson::CAPABILITY) => {
+            let CommandJson {
+                authority,
+                operation,
+            } = payload::<CommandJson>(frame)?;
+            let (response, extras) =
+                command_response(host, client_id, stream, authority, operation)?;
+            reply::<CommandJson>(frame, proof, CommandJsonReply(response), extras)
+        }
+        Some(AgentSlots::CAPABILITY) => agents::slots(host, client_id, frame, proof),
         Some(AutomationRunDetail::CAPABILITY) => {
             automations::run_detail(host, client_id, stream, frame, proof)
         }
@@ -543,6 +561,42 @@ fn automation_response(
         _ => Err(ProtocolError::new(
             ProtocolErrorCode::Internal,
             "automation request returned an unexpected reply",
+            false,
+        )),
+    }
+}
+
+fn command_response(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    mut authority: crate::agent_execution::Authority,
+    operation: crate::commands::Request,
+) -> Result<(crate::commands::Response, Vec<ServerMessage>), ProtocolError> {
+    if authority.presenter().is_none()
+        && let Some(presenter) = host.client_standing().presenter(client_id)
+    {
+        authority.presented_by(presenter);
+    }
+    let outcome = process_wire_request(
+        host,
+        client_id,
+        ClientRequest::Command {
+            authority,
+            operation,
+        },
+        Some(stream),
+        None,
+    );
+    crate::daemon::wake();
+    let (response, extras, _) = outcome.map_err(WireFailure::reply)?;
+    match response {
+        crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Command(response)) => {
+            Ok((response, extras))
+        }
+        _ => Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "command request returned an unexpected reply",
             false,
         )),
     }

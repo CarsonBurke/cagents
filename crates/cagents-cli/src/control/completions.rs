@@ -334,8 +334,10 @@ mod tests {
             .unwrap_err()
             .to_string();
         for text in [
-            "Provider model ID",
-            "provider/model",
+            "cagents models",
+            "<provider>/<id>",
+            "--permissions",
+            "read-only, ask, edit, full",
             "acceptEdits",
             "on-request",
             "always-ask",

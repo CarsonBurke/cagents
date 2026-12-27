@@ -1018,7 +1018,13 @@ impl Runtime {
             self.restored_queue = None;
         }
         for message in queue {
-            if !self.queue_taken_back(&message.id) && !queue_message_in_history(snapshot, message) {
+            // The conversation also shows a message that may not have gone,
+            // which it can't keep: the draft can.
+            let doubted = chat::may_not_have_gone_id(&message.id);
+            if !self.queue_taken_back(&message.id)
+                && (!queue_message_in_history(snapshot, message)
+                    || snapshot.items.iter().any(|item| item.id == doubted))
+            {
                 restored.push(message.clone());
             }
             if !message.editable {
@@ -1531,10 +1537,16 @@ impl Runtime {
     }
 
     /// The connection that was to answer for these is gone. One to the same
-    /// daemon can still say what became of them.
-    pub(super) fn doubt_recalls(&mut self) {
+    /// daemon can still say what became of them. `asks_again` says whether
+    /// those still among the commands are asked for over it.
+    pub(super) fn doubt_recalls(&mut self, asks_again: bool) {
         for recall in &mut self.recalling {
-            recall.doubtful = true;
+            let asked = Some(recall.message.id.as_str());
+            recall.doubtful |= !(asks_again
+                && self
+                    .commands
+                    .iter()
+                    .any(|pending| pending.recall.as_deref() == asked));
         }
     }
 
@@ -2394,6 +2406,8 @@ impl Runtime {
             followups_stopped: false,
             woken_for_followups: false,
             followups_go: None,
+            restarted_after_stop: false,
+            after_stop: Default::default(),
             stop_named: None,
             routed_chat: None,
             restored_wait: None,
@@ -3189,6 +3203,25 @@ impl Runtime {
             && self.snapshot.error.is_none()
             && self.snapshot.items.is_empty()
             && self.queued.is_none()
+    }
+
+    /// Whether this chat, on screen, waits for its provider's first start,
+    /// also with a message queued for it. Read from what the window presents
+    /// and not from the client, whose newer publication only shows once its
+    /// wake is handled: what the rows say has to change with that wake. A
+    /// hidden chat isn't told when its provider is up.
+    pub(in crate::app) fn first_start_unfinished(&self) -> bool {
+        self.is_visible()
+            && !self.presentation_evicted
+            && !self.is_draft()
+            && self.connected()
+            && !self.provider_stopped()
+            && !self.snapshot.ready
+            && !self.snapshot.provider_parked
+            && self.snapshot.turn_generation == 0
+            && self.snapshot.items.is_empty()
+            && self.snapshot.error.is_none()
+            && self.snapshot.read_only_reason.is_none()
     }
 
     /// Whether the composer takes a message now. A first or queued message

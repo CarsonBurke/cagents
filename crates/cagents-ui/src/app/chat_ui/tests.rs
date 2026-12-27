@@ -2414,6 +2414,131 @@ fn streaming_wakes_skip_the_workspace_projection() {
     );
 }
 
+/// The client publishes that a slow provider came up, or gave up, before its
+/// wake is handled, and nothing else tells the chat's row to change.
+#[test]
+fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
+    use crate::agent::{Activity, ActivityState, standing::Standing};
+    use crate::app::terminal_output_tests::projections;
+    for gave_up in [false, true] {
+        let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+        app.sidebar_state
+            .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+        show_chat_snapshot_for_test(
+            &mut app,
+            card,
+            Snapshot {
+                session_id: Some(KNOWN_THREAD.into()),
+                ..Snapshot::default()
+            },
+        );
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+        assert_eq!(standing(&app), Standing::Starting);
+
+        let handle = chat_runtime(&app, card).handle().unwrap().clone();
+        republish(&handle, |snapshot| {
+            if gave_up {
+                snapshot.error = Some("fixture: it could not sign in".into());
+            } else {
+                snapshot.ready = true;
+            }
+        });
+        assert_eq!(standing(&app), Standing::Starting, "until its wake");
+        let before = projections();
+        drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+        assert_ne!(standing(&app), Standing::Starting);
+        assert_eq!(projections(), before + 1, "gave up: {gave_up}");
+    }
+}
+
+/// Only a chat on screen says that it is starting, and scrolling, which
+/// otherwise refreshes no row, takes it off screen and brings it back.
+#[test]
+fn scrolling_a_starting_chat_away_changes_its_row() {
+    use crate::agent::{Activity, ActivityState, standing::Standing};
+    use crate::app::terminal_output_tests::projections;
+    use crate::workspace_widget::{ViewportSample, WorkspaceViewportEvent};
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+    for _ in 0..3 {
+        live_chat(&mut app, None);
+    }
+    let scroll = |app: &mut Cagents, offset| {
+        let generation = app.workspace_view_generation;
+        drop(app.update(Message::Viewport {
+            generation,
+            event: WorkspaceViewportEvent::Scrolled(ViewportSample {
+                offset,
+                width: 600.0,
+                user_input: true,
+            }),
+        }));
+    };
+    let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+    scroll(&mut app, 0.0);
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Snapshot::default()
+        },
+    );
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert!(chat_runtime(&app, card).is_visible());
+    assert_eq!(standing(&app), Standing::Starting);
+
+    let before = projections();
+    scroll(&mut app, f32::MAX);
+    assert!(!chat_runtime(&app, card).is_visible());
+    assert_ne!(standing(&app), Standing::Starting);
+    assert_eq!(projections(), before + 1);
+
+    scroll(&mut app, 0.0);
+    assert!(chat_runtime(&app, card).is_visible());
+    assert_eq!(standing(&app), Standing::Starting);
+    assert_eq!(projections(), before + 2);
+}
+
+/// The switcher settles its preview after the update has projected.
+#[test]
+fn putting_back_the_preview_of_a_starting_chat_changes_its_row() {
+    use crate::agent::{Activity, ActivityState, standing::Standing};
+    use crate::app::terminal_output_tests::chrome_syncs;
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+    // It belongs to another workspace than the one open.
+    let mut workspace = (*app.durable).clone();
+    workspace.cards.retain(|other| other.id != card);
+    app.workspace = Cagents::rebuild_workspace(&workspace);
+    assert_eq!(app.workspace.visibility(card), None);
+    app.set_exposure(card, Exposure::Visible);
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Snapshot::default()
+        },
+    );
+    app.chrome_ui.workspace_switcher_preview = Some(card);
+    let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+    assert_eq!(standing(&app), Standing::Starting);
+
+    let before = chrome_syncs();
+    drop(app.settle_workspace_switcher_preview());
+    assert!(!chat_runtime(&app, card).is_visible());
+    assert_ne!(standing(&app), Standing::Starting);
+    assert_eq!(chrome_syncs(), before + 1);
+
+    // Nothing is left to put back.
+    drop(app.settle_workspace_switcher_preview());
+    assert_eq!(chrome_syncs(), before + 1);
+}
+
 #[test]
 fn chat_actions_name_their_variant_without_their_payload() {
     let action = Action::OpenUrl("https://example.com/?token=secret".into());
@@ -3585,7 +3710,7 @@ fn provider_queue(
     (card, target, handle)
 }
 
-fn provider_message(id: &str, text: &str) -> chat::QueuedMessage {
+pub(super) fn provider_message(id: &str, text: &str) -> chat::QueuedMessage {
     chat::QueuedMessage::new(id.into(), text.into())
 }
 
@@ -21142,7 +21267,7 @@ pub(in crate::app) fn fixture_handle(
 
 /// [`fixture_handle`], from a daemon that reports how the conversation's
 /// provider survives its pane.
-fn fixture_handle_continuing(
+pub(super) fn fixture_handle_continuing(
     app: &Cagents,
     card: CardId,
     session_id: Option<&str>,
@@ -22813,6 +22938,7 @@ pub(in crate::app) fn settle(app: &mut Cagents, card: CardId, result: Result<(),
         .expect("a command is pending")
         .id;
     let target = runtime.target;
+    let result = result.map_err(Into::into);
     let _ = app.update(Message::ChatUi(Action::CommandFinished(target, id, result)));
 }
 
@@ -26194,6 +26320,204 @@ fn a_failed_resume_offers_to_try_again_and_resumes_when_pressed() {
     let attempt = app.chat_ui.attempt(card).expect("Try again resumes");
     assert_eq!(attempt.intent, chat::Intent::Resume);
     assert_eq!(attempt.session, source);
+}
+
+/// The provider in `target` stops by itself, and its daemon says it can start
+/// it again where it stopped.
+fn stop_resumably(app: &mut Cagents, target: Target, handle: &ClientHandle) {
+    publish(app, target, handle, |snapshot| {
+        snapshot.busy = false;
+        snapshot.exited = true;
+        snapshot.error = Some(format!("{}exit status: 3", chat::failure::PROVIDER_EXITED));
+    });
+    app.chat_runtime_mut(target).unwrap().after_stop = AfterStop::Asked;
+    drop(app.handle_chat_ui(Action::AfterStopKnown(target, Some(true))));
+}
+
+/// Presses Resume chat in `card` and answers with its provider, running again.
+fn resume_after_stop(app: &mut Cagents, card: CardId) -> (Target, Arc<ClientHandle>) {
+    let source = chat_runtime(app, card).session.clone();
+    drop(app.handle_chat_ui(Action::Reconnect(chat_runtime(app, card).target)));
+    let attempt = app.chat_ui.attempt(card).expect("Resume starts");
+    assert_eq!(attempt.intent, chat::Intent::Resume);
+    assert_eq!(attempt.session, source);
+    let resume = attempt.target;
+    let handle = Arc::new(ClientHandle::fixture(
+        source,
+        Snapshot {
+            ready: true,
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Default::default()
+        },
+    ));
+    answer_start(app, resume, Ok(handle.clone()));
+    assert!(!app.chat_start_pending(card));
+    (chat_runtime(app, card).target, handle)
+}
+
+/// A provider that stopped by itself is resumed in its own pane, once its
+/// daemon says it can be, and nothing written there goes by itself.
+#[test]
+fn an_agent_that_stopped_by_itself_resumes_in_its_pane() {
+    for provider in [Provider::Codex, Provider::Antigravity, Provider::Muse] {
+        let label = provider.label();
+        let (mut app, card, target, handle) = history_app_for(provider);
+        // Until its daemon says so, it may be running still.
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.exited = true;
+            snapshot.error = Some("The connection closed".into());
+        });
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.resumes_in_place(), "{label}");
+        assert!(
+            runtime
+                .stopped(false, false)
+                .primary
+                .is_none_or(|(words, ..)| words != "Resume chat"),
+            "{label}"
+        );
+
+        stop_resumably(&mut app, target, &handle);
+        write(&mut app, card, "keep this draft");
+        let offer = chat_runtime(&app, card).stopped(false, false);
+        assert_eq!(
+            offer.guidance,
+            format!("{label} stopped. The chat and your draft are kept.")
+        );
+        assert_eq!(
+            offer.primary,
+            Some(("Resume chat", stopped::Press::Reconnect, true))
+        );
+        assert_eq!(offer.secondary, None, "{label}");
+        // Sending doesn't start it: that is what the button is for.
+        drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+        assert!(app.chat_ui.attempt(card).is_none(), "{label}");
+
+        resume_after_stop(&mut app, card);
+        let runtime = chat_runtime(&app, card);
+        assert!(!runtime.resumes_in_place(), "{label}");
+        assert_eq!(runtime.composer.text(), "keep this draft");
+        assert_eq!(sent(&app, card), None, "{label}");
+    }
+}
+
+/// What waited behind the turn a stop cut short stays put when the provider
+/// runs again, until the reader sends it.
+#[test]
+fn what_waited_when_an_agent_stopped_by_itself_waits_for_the_reader() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Muse);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.busy = true;
+        snapshot.turn_generation = 1;
+    });
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.followups.push(followup(1, "Then ship it", &[]));
+    // Written after a stop asked for here, it was to go once the turn ended.
+    runtime.release_followups(1);
+    stop_resumably(&mut app, target, &handle);
+
+    let (target, handle) = resume_after_stop(&mut app, card);
+    publish(&mut app, target, &handle, |_| {});
+    drop(app.dispatch_queued(target));
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(held(&app, card).as_deref(), Some("Then ship it"));
+    assert!(chat_runtime(&app, card).followups_wait_for_reader());
+
+    app.chat_runtime_mut(target).unwrap().send_followups();
+    drop(app.dispatch_queued(target));
+    assert_eq!(sent(&app, card).as_deref(), Some("Then ship it"));
+}
+
+/// What Codex still had queued comes back to the composer once it runs again,
+/// ahead of what was typed since, and nothing sends it.
+#[test]
+fn what_codex_had_queued_returns_to_the_draft_once_it_runs_again() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| {
+        snapshot.queued_messages = vec![provider_message("queued-1", "Then run the tests")];
+    });
+    write(&mut app, card, "typed after");
+    stop_resumably(&mut app, target, &handle);
+
+    let (_, handle) = resume_after_stop(&mut app, card);
+    let runtime = chat_runtime(&app, card);
+    let returned = "Then run the tests\ntyped after";
+    assert_eq!(runtime.composer.text().trim(), returned);
+    assert!(runtime.restored_waiting.is_some());
+    assert_eq!(sent(&app, card), None);
+
+    // It is saved in the draft alone, with a receipt that it came back, so
+    // the next window doesn't return it again.
+    let session = runtime.session.clone();
+    let saved = app.persistent_workspace();
+    let waiting = &saved.chat_waiting_messages[&card];
+    assert!(waiting.messages.is_empty());
+    assert!(waiting.restored.as_ref().unwrap().contains("queued-1"));
+    app.chat_ui = State::for_workspace(&saved);
+    app.cards.remove(&card);
+    drop(app.open_placed_chat(card, session));
+    let target = chat_runtime_attempt(&app, card);
+    answer_start(&mut app, target, Ok(handle));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), returned);
+    assert!(runtime.restored_waiting.is_none());
+    assert_eq!(sent(&app, card), None);
+}
+
+/// Work an update stopped never presses Resume for an agent that stopped by
+/// itself.
+#[test]
+fn an_agent_that_stopped_by_itself_is_not_started_for_waiting_work() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Antigravity);
+    stop_resumably(&mut app, target, &handle);
+    assert!(
+        app.resume_lost_work(card, "Carry on".into(), None)
+            .is_some()
+    );
+    assert!(app.chat_ui.attempt(card).is_none());
+    app.chat_ui.resuming_on_attach.insert(card, 1);
+    drop(app.dispatch_queued(target));
+    assert!(app.chat_ui.attempt(card).is_none());
+    assert_eq!(held(&app, card).as_deref(), Some("Carry on"));
+}
+
+/// An agent that stops again before it finished a turn says so, and one that
+/// did not start says that, each with a way to go on.
+#[test]
+fn an_agent_that_stops_again_says_so_until_it_finishes_a_turn() {
+    let guidance = |app: &Cagents, card| chat_runtime(app, card).stopped(false, false).guidance;
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    stop_resumably(&mut app, target, &handle);
+
+    drop(app.handle_chat_ui(Action::Reconnect(target)));
+    let refused = chat_runtime_attempt(&app, card);
+    answer_start(
+        &mut app,
+        refused,
+        Err(chat::StartFailure::retry("fixture: still stopping")),
+    );
+    let offer = chat_runtime(&app, card).stopped(false, false);
+    assert_eq!(
+        offer.guidance,
+        "Codex did not start again. The chat is kept."
+    );
+    assert_eq!(
+        offer.primary,
+        Some(("Try again", stopped::Press::Reconnect, true))
+    );
+
+    let (target, handle) = resume_after_stop(&mut app, card);
+    stop_resumably(&mut app, target, &handle);
+    assert_eq!(
+        guidance(&app, card),
+        "Codex stopped again. The chat is kept."
+    );
+
+    let (target, handle) = resume_after_stop(&mut app, card);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = false);
+    stop_resumably(&mut app, target, &handle);
+    assert_eq!(guidance(&app, card), "Codex stopped. The chat is kept.");
 }
 
 fn daemon_proof(daemon: &str) -> crate::model::HostSessionProof {
@@ -32497,6 +32821,8 @@ fn a_draft_back_from_a_lost_start_keeps_its_own_model() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
+    reattach::tests::end_the_silence(&mut app);
+    reattach::tests::nobody_is_there(&mut app, card);
 
     let runtime = chat_runtime(&app, card);
     assert!(runtime.choosing(), "the card is a draft again");
@@ -33659,11 +33985,20 @@ fn a_conversation_lost_before_its_first_message_leaves_a_draft() {
         target,
         Wake::Disconnected("fixture: gone".into()),
     )));
+    reattach::tests::end_the_silence(&mut app);
+    assert!(
+        chat_runtime(&app, card).queued.is_some(),
+        "the conversation can still come back"
+    );
+    reattach::tests::nobody_is_there(&mut app, card);
     let runtime = chat_runtime(&app, card);
     assert!(runtime.choosing());
     assert!(!runtime.disconnected);
     assert_eq!(runtime.composer.text().trim(), "hello");
-    assert_eq!(runtime.error.as_deref(), Some("fixture: gone"));
+    assert_eq!(
+        runtime.error.as_deref(),
+        Some(draft_start::NOT_CONNECTED_NOT_SENT)
+    );
     retired(&mut app, card);
 }
 
@@ -37527,8 +37862,46 @@ fn a_codex_ended_for_chat_continues_its_conversation_in_its_place() {
         };
         assert_eq!(session.launch.provider, Provider::Codex);
         assert_eq!(session.launch.session_id.as_deref(), Some(KNOWN_THREAD));
+        assert!(
+            app.chat_ui.terminal_origin_cards.contains(&chat),
+            "taking over an ended Codex terminal must withhold the window's environment"
+        );
         assert_eq!(app.terminal_close_state.completed_release, Some(card));
     }
+}
+
+/// #9751: a chat opened from a hand-started Codex terminal withholds this
+/// window's environment (unlike an ordinary new chat), and clears that tracking
+/// once the card is tombstoned.
+#[test]
+fn a_codex_ended_for_chat_withholds_the_windows_environment() {
+    let executor = crate::app::tests::current_thread_runtime();
+    let _entered = executor.enter();
+    let (mut app, directory, card, id) = codex_typed_into_a_shell();
+
+    let ordinary = live_chat_in(
+        &mut app,
+        Provider::Codex,
+        directory.path(),
+        Some("ordinary"),
+    );
+    assert!(
+        !app.chat_ui.terminal_origin_cards.contains(&ordinary),
+        "ordinary chats keep inheriting the window's environment"
+    );
+
+    let _ = app.update(Message::ChatUi(Action::Switch(card)));
+    let _ = app.update(Message::ChatUi(Action::CodexEnded(
+        card,
+        id,
+        Ok(codex_hint()),
+    )));
+    let chat = app.workspace.focused().unwrap();
+    assert_ne!(chat, card);
+    assert!(app.chat_ui.terminal_origin_cards.contains(&chat));
+
+    app.chat_ui.discard_card_entries(chat);
+    assert!(!app.chat_ui.terminal_origin_cards.contains(&chat));
 }
 
 /// #7770: Codex takes a while to end, and the person may type elsewhere by
@@ -45205,6 +45578,53 @@ And summarize"
     assert_eq!(runtime.restored_waiting.map(|notice| notice.count), Some(2));
 }
 
+/// A message the conversation shows as one that may not have gone still comes
+/// back to the draft as the chat ends, as one the agent may have received.
+/// One shown without that notice ran.
+#[test]
+fn an_ended_chat_returns_a_message_that_may_not_have_gone() {
+    for doubted in [true, false] {
+        let (mut app, _, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let mut items = vec![item("lost", chat::Role::User, text("Check the figures"))];
+        if doubted {
+            items.push(item(
+                chat::may_not_have_gone_id("lost"),
+                chat::Role::System,
+                text("This message may not have gone"),
+            ));
+        }
+        let snapshot = Snapshot {
+            ready: true,
+            exited: true,
+            items,
+            ..Snapshot::default()
+        };
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let queue = [provider_message("lost", "Check the figures")];
+        runtime.restore_confirmed_queue(
+            &snapshot,
+            &queue,
+            RecoveredDelivery::for_provider_exit(Provider::Claude),
+        );
+        if doubted {
+            assert_eq!(runtime.composer.text().trim(), "Check the figures");
+            assert_eq!(
+                runtime.restored_waiting.map(|notice| notice.delivery),
+                Some(RecoveredDelivery::Uncertain)
+            );
+            // Once is enough.
+            assert!(!runtime.restore_confirmed_queue(
+                &snapshot,
+                &queue,
+                RecoveredDelivery::Uncertain,
+            ));
+        } else {
+            assert!(runtime.composer.text().trim().is_empty());
+            assert!(runtime.restored_waiting.is_none());
+        }
+    }
+}
+
 #[test]
 fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
     for residency in [Residency::Cold, Residency::Hot, Residency::Hibernated] {
@@ -47062,7 +47482,7 @@ fn a_queue_sent_from_the_composer_waits_for_its_save() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == MESSAGE_NOT_SAVED
+                if error.failure.message == MESSAGE_NOT_SAVED
         ),
         "{finished:?}"
     );
@@ -47492,7 +47912,7 @@ fn held_prompts_go_only_once_they_are_saved_as_on_their_way() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == HELD_NOT_SAVED
+                if error.failure.message == HELD_NOT_SAVED
         ),
         "nothing goes before it is saved: {finished:?}"
     );
@@ -47540,7 +47960,7 @@ fn a_message_that_waits_for_the_held_prompts_save_is_refused_once_as_itself() {
         matches!(
             &finished,
             Message::ChatUi(Action::CommandFinished(_, _, Err(error)))
-                if error == MESSAGE_NOT_SAVED
+                if error.failure.message == MESSAGE_NOT_SAVED
         ),
         "{finished:?}"
     );

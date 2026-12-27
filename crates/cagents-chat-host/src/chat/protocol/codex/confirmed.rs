@@ -330,6 +330,14 @@ impl ConfirmedPolicy {
             .map(|policy| (&policy.approval, &policy.sandbox))
     }
 
+    /// Who answers an approval, as Codex last reported, where it names one.
+    pub(super) fn reviewer(&self) -> Option<&Value> {
+        self.policy
+            .as_ref()
+            .map(|policy| &policy.reviewer)
+            .filter(|reviewer| !reviewer.is_null())
+    }
+
     /// Whether the policy Codex last reported is the one chosen last.
     fn as_chosen(&self) -> bool {
         let Some((approval, sandbox)) = &self.chosen else {
@@ -1416,6 +1424,13 @@ mod tests {
     /// A server for a thread whose goal is `left` so, with the notes in
     /// `directory`, once Codex told the goal.
     fn opening_with_notes(directory: &Path, left: Value) -> (Codex, Step) {
+        let (mut next, get) = opening_before_goal(directory);
+        let step = next.receive(json!({"id":get["id"],"result":left})).unwrap();
+        (next, step)
+    }
+
+    /// The same, with Codex still to answer what goal the thread has.
+    fn opening_before_goal(directory: &Path) -> (Codex, Value) {
         let mut next = adapter();
         next.goals.own_pauses = PausedGoals::new(directory.to_owned());
         next.await_permission_mode("yolo");
@@ -1425,9 +1440,7 @@ mod tests {
                 "userAgent":"codex","codexHome":next.expected_home.clone()
             }}))
             .unwrap();
-        let get = sent(&step, "thread/goal/get").remove(0);
-        let step = next.receive(json!({"id":get["id"],"result":left})).unwrap();
-        (next, step)
+        (next, sent(&step, "thread/goal/get").remove(0))
     }
 
     /// Opens the thread, and leaves it with its goal paused for that.
@@ -1494,6 +1507,170 @@ mod tests {
         let stopped = chat.interrupt_by_reader().unwrap();
         assert_eq!(said(&stopped), [RESTS]);
         assert!(!sets_going(&notes, 20));
+    }
+
+    /// Opens the thread with its goal `left` so, where `stop` comes before
+    /// Codex has told of that goal, and sees that nothing sets it going.
+    fn stopped_before_goal(
+        directory: &Path,
+        left: &str,
+        stop: impl FnOnce(&mut Codex) -> Result<Step, String>,
+    ) {
+        let (mut chat, get) = opening_before_goal(directory);
+        stop(&mut chat).unwrap();
+        let mut step = chat
+            .receive(json!({"id":get["id"],"result":goal_changed(left, 20)}))
+            .unwrap();
+        let pauses = sent(&step, "thread/goal/set");
+        assert_eq!(pauses.len(), usize::from(left == "active"));
+        if let Some(pause) = pauses.first() {
+            assert_eq!(pause["params"]["status"], "paused");
+            step = chat
+                .receive(json!({"id":pause["id"],"result":goal_changed("paused", 20)}))
+                .unwrap();
+        }
+        assert_eq!(said(&step), [RESTS]);
+        let (_, ready) = opened_in_full_access(&mut chat, step);
+        assert!(sent(&ready, "thread/goal/set").is_empty());
+    }
+
+    #[test]
+    fn a_stop_before_codex_told_of_the_goal_keeps_it_paused() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().canonicalize().unwrap();
+        stopped_before_goal(&notes, "active", Codex::interrupt_by_reader);
+        assert!(!sets_going(&notes, 20));
+
+        // Also one that an earlier opening left paused.
+        left_resting(&notes);
+        stopped_before_goal(&notes, "paused", Codex::interrupt_by_reader);
+        assert!(!sets_going(&notes, 20));
+
+        // The daemon's own leaves it to the next opening.
+        stopped_before_goal(&notes, "active", Codex::interrupt_for_daemon);
+        assert!(sets_going(&notes, 20));
+    }
+
+    /// A chat that reopens on the Codex server an update kept, where the person
+    /// presses Stop at once, up to the thread being there. `running` says
+    /// whether one of its goal's turns runs.
+    fn stopped_on_a_kept_server(running: bool) -> Codex {
+        let mut next = adapter();
+        let home = next.expected_home.clone();
+        next.retained_identity = Some(ServerIdentity {
+            user_agent: "codex".into(),
+            canonical_home: home.clone(),
+            reported_home: home.to_str().unwrap().into(),
+        });
+        let request = connect(&mut next);
+        next.interrupt_by_reader().unwrap();
+        // As the thread's own settings.
+        next.opening = None;
+        let mut reply = attach_reply("on-request", "workspaceWrite");
+        let mut turns = json!([]);
+        if running {
+            reply["thread"]["status"] = json!({"type":"active","activeFlags":[]});
+            turns = json!([{"id":"one","status":"inProgress","items":[]}]);
+        }
+        reply["initialTurnsPage"] = json!({"data":turns,"nextCursor":null});
+        let step = next
+            .receive(json!({"id":request["id"],"result":reply}))
+            .unwrap();
+        assert_eq!(sent(&step, "turn/interrupt").len(), usize::from(running));
+        next
+    }
+
+    /// The statuses that `step` sets the goal to, and for whom.
+    fn sets_goal_to(step: &Step) -> Vec<(String, String)> {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        sent(step, "thread/goal/set")
+            .iter()
+            .map(|set| {
+                (
+                    text(&set["params"]["status"]),
+                    text(&set["params"]["origin"]),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stop_while_a_chat_reopens_on_a_kept_server_pauses_its_goal() {
+        let paused = [("paused".to_owned(), "user".to_owned())];
+        for running in [true, false] {
+            // Codex tells of the goal before the chat is ready, or after.
+            let mut next = stopped_on_a_kept_server(running);
+            assert!(sets_goal_to(&goal_report(&mut next, "active")).is_empty());
+            assert_eq!(sets_goal_to(&finish_setup(&mut next)), paused);
+
+            let mut next = stopped_on_a_kept_server(running);
+            assert!(sets_goal_to(&finish_setup(&mut next)).is_empty());
+            assert_eq!(sets_goal_to(&goal_report(&mut next, "active")), paused);
+            // Only once: whoever sets it going again means it.
+            goal_report(&mut next, "paused");
+            assert!(sets_goal_to(&goal_report(&mut next, "active")).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stop_while_a_chat_reopens_ends_nothing_the_person_starts_after_it() {
+        let slash = |command: &str| Command::Slash {
+            command: command.into(),
+        };
+        let prompt = Command::Prompt {
+            text: "Go on".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        };
+        // One that starts a tracked run goes another way.
+        let mut next = stopped_on_a_kept_server(false);
+        finish_setup(&mut next);
+        next.command_for_run(crate::model::RunId::new(), prompt.clone())
+            .unwrap();
+        assert!(sets_goal_to(&goal_report(&mut next, "active")).is_empty());
+        for (command, pauses) in [
+            (prompt, false),
+            (slash("/goal Fix the build"), false),
+            (slash("/goal resume"), false),
+            // This only asks for the goal.
+            (slash("/goal"), true),
+        ] {
+            let mut next = stopped_on_a_kept_server(false);
+            finish_setup(&mut next);
+            next.command(command).unwrap();
+            let told = sets_goal_to(&goal_report(&mut next, "active"));
+            assert_eq!(told.len(), usize::from(pauses));
+        }
+    }
+
+    #[test]
+    fn a_stop_pauses_a_goal_that_codex_did_not_tell_of_or_pause_in_time() {
+        let directory = tempfile::tempdir().unwrap();
+        let notes = directory.path().canonicalize().unwrap();
+        for told in [false, true] {
+            let (mut chat, get) = opening_before_goal(&notes);
+            chat.interrupt_by_reader().unwrap();
+            let step = if told {
+                chat.receive(json!({"id":get["id"],"result":goal_changed("active", 20)}))
+                    .unwrap();
+                // In full access the goal goes on without its pause.
+                let at = chat.left_goal_deadline().unwrap();
+                chat.give_up_left_goal(at).unwrap()
+            } else {
+                chat.receive(json!({"id":get["id"],"error":{"code":-32000,"message":"Busy"}}))
+                    .unwrap()
+            };
+            let step = answer_until_resume(&mut chat, step, &no_profile()).unwrap();
+            chat.opening = None;
+            let mut reply = attach_reply("never", "dangerFullAccess");
+            reply["sandbox"] = json!({"type":"dangerFullAccess"});
+            resumed(&mut chat, &step, reply).unwrap();
+            assert!(sets_goal_to(&finish_setup(&mut chat)).is_empty());
+            assert_eq!(
+                sets_goal_to(&goal_report(&mut chat, "active")),
+                [("paused".to_owned(), "user".to_owned())]
+            );
+        }
     }
 
     /// Codex opens the thread in whichever mode the account has it in.

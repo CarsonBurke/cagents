@@ -39,8 +39,8 @@ pub enum AgentCommand {
         /// Unique lowercase handle among your open agents, such as reviewer.
         #[arg(long)]
         name: Option<String>,
-        /// claude, codex, agy, muse or omp; defaults to the caller's,
-        /// or in your own shell to the default you set for new chats.
+        /// claude, codex, agy, muse or omp; inferred from --model or --account
+        /// when unambiguous, else the caller's or the default you set for new chats.
         #[arg(long, value_parser = parse_provider)]
         provider: Option<Provider>,
         /// The open project to work in, by name or any directory inside it;
@@ -77,12 +77,14 @@ pub enum AgentCommand {
         surface: String,
         #[arg(long)]
         #[arg(
-            help = "Provider model ID; omitted, your own command uses the default you set for new chats, if any, and otherwise the provider's. Claude: an alias the installed Claude Code resolves, such as fable, opus, sonnet or haiku, or a full ID such as claude-fable-5-2. Codex: an exact provider catalog ID. Antigravity: a model ID such as gemini-3.8-flash. Muse: a model ID such as muse-spark-1.2. Oh My Pi: provider/model. The chat model picker lists available IDs. For Claude or Codex, one the agent's account doesn't list still starts, with a warning that names those it does"
+            help = "Model ID, <provider>/<id>, or short family name (such as neon, astra, or opus); see cagents models. Infers --provider when unambiguous; omitted, uses your default for new chats or the provider's default"
         )]
         model: Option<String>,
-        #[arg(long, value_name = "MODE")]
-        #[arg(help = "Permissions. Claude Code: default, manual, auto, acceptEdits, plan, dontAsk or bypassPermissions. Codex: untrusted, on-failure, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access. Antigravity: default, acceptEdits, auto, plan or bypassPermissions. Muse: manual, auto, dontAsk or bypassPermissions, or its terminal's untrusted, on-request or never. Oh My Pi: always-ask, write or yolo. Claude Code also takes dontAsk/read-only, in which it only reads files. An agent's child gets no more than the agent's own mode; omitted, it gets that mode, or the nearest one its provider has within it. Your own command uses the default you set for new chats, or the provider's own configuration if you set none",
-            value_parser = permission_mode)]
+        #[arg(long, visible_alias = "permissions", value_name = "MODE")]
+        #[arg(
+            help = "Permissions: portable level (read-only, ask, edit, full) or a provider mode (such as acceptEdits, dontAsk/read-only, on-request/workspace-write, always-ask, or bypassPermissions). An agent's child gets no more than the agent's own mode; omitted, it inherits that level. Your own command uses your default for new chats",
+            value_parser = permission_mode
+        )]
         permission_mode: Option<String>,
         /// The provider's effort name, such as low or high; omitted, it goes
         /// with the model.
@@ -263,8 +265,9 @@ pub struct PromptArgs {
 // Not a doc comment, for the reason `PromptArgs` gives.
 #[derive(Debug, Default, clap::Args)]
 pub struct SettingsArgs {
-    /// Provider model ID, as the chat's model picker lists it; a model the
-    /// provider doesn't offer is refused with the ones it does.
+    /// Model ID or short family name, such as neon, astra or opus, among the
+    /// agent's provider's; see cagents models. A model the provider doesn't
+    /// offer is refused with the ones it does.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
     /// The provider's effort name for the model, such as low or high.
@@ -372,15 +375,20 @@ pub const LIST_FIELDS: &[&str] = &[
 /// has, or every field with `Detail::Complete`, as `--fields` selects from.
 /// It names its project by the name the daemon's `projects` give it, and its
 /// hosted session and console by their IDs rather than their launch
-/// A `--permission-mode` value one of the providers names; the request's own
-/// provider is checked once the provider is resolved.
+/// A `--permission-mode` / `--permissions` value: one of the portable levels
+/// (`read-only`, `ask`, `edit`, `full`) or a provider's own permission mode.
+/// The request's own provider is checked once the provider is resolved.
 pub fn permission_mode(value: &str) -> Result<String, String> {
-    if Provider::ALL
-        .into_iter()
-        .any(|provider| provider.check_permission_mode(value).is_ok())
+    if crate::agent_execution::permission::PortablePermission::parse(value).is_some()
+        || Provider::ALL
+            .into_iter()
+            .any(|provider| provider.check_permission_mode(value).is_ok())
     {
         Ok(value.to_owned())
     } else {
-        Err(format!("unknown permissions {value:?}"))
+        Err(format!(
+            "unknown permissions {value:?}; choose {}, or a provider permission mode",
+            crate::agent_execution::permission::PortablePermission::NAMES.join(", ")
+        ))
     }
 }

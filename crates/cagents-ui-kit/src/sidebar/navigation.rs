@@ -39,8 +39,9 @@ impl ChannelBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Destination {
     row: SelectionRow,
-    project: ProjectId,
-    repository: PathBuf,
+    /// The project the row was in and its repository; `None` for a pane
+    /// outside every listed one.
+    project: Option<(ProjectId, PathBuf)>,
     member: Member,
 }
 
@@ -79,12 +80,14 @@ struct Heading {
     listed: Listed,
 }
 
-/// What the list draws under a project's heading besides its channels, which
-/// it always lists.
+/// Which of the project's rows the list draws under its heading, where the
+/// project has them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     /// A search shows its matches there, folded or not.
     pub search: bool,
+    /// Its channels have rows.
+    pub channels: bool,
     /// Its checkouts have rows.
     pub checkouts: bool,
     /// An open pane has a row: its own, or its checkout's.
@@ -110,11 +113,13 @@ impl ProjectPrimary {
             // What it last listed folds as any project's does.
             None => {}
         }
+        let channels = listed.channels && !project.channels.is_empty();
+        let panes = listed.panes && !project.panes.is_empty();
         // The heading stands for the project's own checkout, so with no other
         // row under it there is nothing to fold. Nor is there in a search,
         // where folding would show only once the search ends.
-        let empty = project.channels.is_empty()
-            && (!listed.panes || project.panes.is_empty())
+        let empty = !channels
+            && !panes
             && project.operations.is_empty()
             && (!listed.checkouts
                 || project
@@ -180,7 +185,10 @@ impl Activation {
     pub fn resolve<'a>(&self, model: &'a SidebarModel) -> Option<Current<'a>> {
         let current = self.destination.resolve(model)?;
         if let Some(heading) = self.heading
-            && ProjectPrimary::of(current.project(), heading.listed) != Some(heading.primary)
+            && current
+                .project()
+                .and_then(|project| ProjectPrimary::of(project, heading.listed))
+                != Some(heading.primary)
         {
             return None;
         }
@@ -188,8 +196,7 @@ impl Activation {
     }
 
     pub fn heading_action(&self, current: &Current<'_>) -> Option<SidebarAction> {
-        self.heading
-            .map(|heading| heading.primary.action(current.project()))
+        Some(self.heading?.primary.action(current.project()?))
     }
 }
 
@@ -200,7 +207,8 @@ pub enum Current<'a> {
     Project(&'a SidebarProject),
     Worktree(&'a SidebarProject, &'a SidebarWorktree),
     Channel(&'a SidebarProject, &'a SidebarChannel),
-    Card(&'a SidebarProject, &'a SidebarCard),
+    /// A pane, and the listed project that holds it, if one does.
+    Card(Option<&'a SidebarProject>, &'a SidebarCard),
 }
 
 impl<'a> Current<'a> {
@@ -212,8 +220,17 @@ impl<'a> Current<'a> {
             SelectionRow::Channel(_) | SelectionRow::Card(_) => model
                 .projects
                 .iter()
-                .find_map(|project| Self::in_project(project, row)),
+                .find_map(|project| Self::in_project(project, row))
+                .or_else(|| Self::in_other_folders(model, row)),
         }
+    }
+
+    fn in_other_folders(model: &'a SidebarModel, row: SelectionRow) -> Option<Self> {
+        model
+            .other_folders
+            .iter()
+            .find(|card| SelectionRow::Card(card.id) == row)
+            .map(|card| Self::Card(None, card))
     }
 
     fn in_project(project: &'a SidebarProject, row: SelectionRow) -> Option<Self> {
@@ -230,7 +247,7 @@ impl<'a> Current<'a> {
             }
             SelectionRow::Card(id) => {
                 let card = project.panes.iter().find(|row| row.id == id)?;
-                Some(Self::Card(project, card))
+                Some(Self::Card(Some(project), card))
             }
             _ => None,
         }
@@ -271,12 +288,13 @@ impl<'a> Current<'a> {
         }
     }
 
-    pub fn project(&self) -> &SidebarProject {
-        match self {
-            Self::Project(project)
-            | Self::Worktree(project, _)
-            | Self::Channel(project, _)
-            | Self::Card(project, _) => project,
+    /// The listed project the row is in; only a pane can be in none.
+    pub fn project(&self) -> Option<&'a SidebarProject> {
+        match *self {
+            Self::Project(project) | Self::Worktree(project, _) | Self::Channel(project, _) => {
+                Some(project)
+            }
+            Self::Card(project, _) => project,
         }
     }
 
@@ -299,7 +317,6 @@ impl<'a> Current<'a> {
     }
 
     fn destination(&self) -> Destination {
-        let project = self.project();
         let member = match self {
             Self::Project(project) => Member::Project {
                 kind: project.kind,
@@ -319,8 +336,9 @@ impl<'a> Current<'a> {
         };
         Destination {
             row: self.row(),
-            project: project.id,
-            repository: project.repository.clone(),
+            project: self
+                .project()
+                .map(|project| (project.id, project.repository.clone())),
             member,
         }
     }
@@ -328,11 +346,16 @@ impl<'a> Current<'a> {
 
 impl Destination {
     fn resolve<'a>(&self, model: &'a SidebarModel) -> Option<Current<'a>> {
-        let project = model.project(self.project)?;
-        if project.repository != self.repository {
-            return None;
-        }
-        let current = Current::in_project(project, self.row)?;
+        let current = match &self.project {
+            Some((project, repository)) => {
+                let project = model.project(*project)?;
+                if project.repository != *repository {
+                    return None;
+                }
+                Current::in_project(project, self.row)?
+            }
+            None => Current::in_other_folders(model, self.row)?,
+        };
         let matches = match (&self.member, &current) {
             (Member::Project { kind, checkout }, Current::Project(project)) => {
                 project.kind == *kind && project.folder() == checkout

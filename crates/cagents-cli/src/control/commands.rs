@@ -650,6 +650,22 @@ fn run(
         "\nProject {}",
         format::project_location(&summary.project)
     ));
+    match summary.waits {
+        Some(cagents::commands::RunWait::Slot) => {
+            human.push_str("\nWaiting for an agent slot.");
+            if let Some(note) = summary.slots.and_then(|slots| slots.interrupted_note()) {
+                human.push('\n');
+                human.push_str(&note);
+            }
+        }
+        Some(cagents::commands::RunWait::Agent) => {
+            human.push_str("\nWaiting for the agent to finish its current turn.");
+        }
+        Some(cagents::commands::RunWait::Other) => {
+            human.push_str("\nWaiting to start.");
+        }
+        None => {}
+    }
     let mut data = json!({
         "run": summary,
         "disposition": disposition,
@@ -941,7 +957,7 @@ fn render(response: Response, page: Option<&Page>) -> Result<(Value, String), Ap
                         [
                             run.id.to_string(),
                             run.provenance.revision.to_string(),
-                            super::agents::state_label(run.state).into(),
+                            command_run_state_label(run).into(),
                             format::project_location(&run.project),
                             run.input.clone().unwrap_or_default(),
                         ]
@@ -1098,6 +1114,16 @@ fn respell(row: &mut Value, field: &str) {
 fn provider_word(value: &mut Value) {
     if let Ok(provider) = serde_json::from_value::<cagents::agent::Provider>(value.clone()) {
         *value = json!(provider.executable());
+    }
+}
+
+fn command_run_state_label(run: &cagents::commands::RunSummary) -> &'static str {
+    use cagents::{agent_execution::State, commands::RunWait};
+    match (run.state, run.waits) {
+        (State::Accepted, Some(RunWait::Slot)) => "Waiting for an agent slot",
+        (State::Accepted, Some(RunWait::Agent)) => "Waiting for agent",
+        (State::Accepted, Some(RunWait::Other)) => "Waiting",
+        _ => super::agents::state_label(run.state),
     }
 }
 

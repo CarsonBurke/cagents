@@ -857,7 +857,7 @@ fn check_room(data: &Path, stores: &[Store], directory: &Path, times: u64) -> Re
     Ok(())
 }
 
-fn free_space(directory: &Path) -> io::Result<u64> {
+pub(super) fn free_space(directory: &Path) -> io::Result<u64> {
     let disk = rustix::fs::statvfs(directory)?;
     Ok(disk.f_bavail.saturating_mul(disk.f_frsize))
 }

@@ -949,6 +949,25 @@ impl Operation for ChatTaskStop {
     type Reply = ChatTaskStopReply;
 }
 
+/// Asks whether a conversation the client has attached, whose provider stopped
+/// by itself, can start again where it stopped. The daemon answers once the
+/// provider is proved gone, or gives up on that: asked again later, it may
+/// answer otherwise. A daemon without this capability is never asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResumesAfterStop {
+    pub chat: TerminalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResumesAfterStopReply {
+    pub resumes: bool,
+}
+
+impl Operation for ChatResumesAfterStop {
+    const CAPABILITY: Capability = Capability::ChatResumesAfterStop;
+    type Reply = ChatResumesAfterStopReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -1102,8 +1121,9 @@ pub struct AgentStandings {
     pub authority: crate::agent_execution::Authority,
 }
 
-/// Every hosted agent, so that one left out is one the daemon says nothing
-/// of, never an idle one. As JSON, so an entry can gain fields.
+/// Every hosted agent, and each chat with no provider left that a usage limit
+/// or a failure stopped. One left out is one the daemon says nothing of, never
+/// an idle one. As JSON, so an entry can gain fields.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentStandingsReply(#[serde(with = "automation_reply_json")] pub Vec<AgentStanding>);
 
@@ -1126,6 +1146,50 @@ impl Operation for AgentStandings {
 
     fn asked(&self) -> Asked {
         Asked::Again
+    }
+}
+
+/// Asks how many agent slots are currently held across the daemon, and how
+/// many of those are unacknowledged interrupted runs. As JSON, so occupancy
+/// details can grow.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSlots {
+    pub authority: crate::agent_execution::Authority,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSlotsReply(
+    #[serde(with = "automation_reply_json")] pub crate::agent_execution::concurrency::SlotOccupancy,
+);
+
+impl Operation for AgentSlots {
+    const CAPABILITY: Capability = Capability::AgentSlots;
+    type Reply = AgentSlotsReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Any saved command request and its reply, whole, in JSON, so run summaries
+/// can carry optional fields (such as what an accepted run waits for and what
+/// holds agent slots) without changing the positional baseline layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandJson {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub operation: crate::commands::Request,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandJsonReply(#[serde(with = "automation_reply_json")] pub crate::commands::Response);
+
+impl Operation for CommandJson {
+    const CAPABILITY: Capability = Capability::CommandJson;
+    type Reply = CommandJsonReply;
+
+    fn asked(&self) -> Asked {
+        Asked::reading(self.operation.only_reads())
     }
 }
 
@@ -1518,6 +1582,32 @@ pub struct AccountReportReply(
 impl Operation for AccountReport {
     const CAPABILITY: Capability = Capability::AccountReport;
     type Reply = AccountReportReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Reads the non-secret cached model catalogs across configured providers and
+/// accounts, admitted under the same baseline read permission as
+/// [`AccountReport`]. With `refresh`, asks installed CLIs for current model
+/// lists without spending usage requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalog {
+    pub authority: crate::agent_execution::Authority,
+    pub provider: Option<crate::agent::Provider>,
+    pub account: Option<crate::account::AccountId>,
+    pub refresh: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogReply(
+    #[serde(with = "automation_reply_json")] pub crate::model_catalog::Report,
+);
+
+impl Operation for ModelCatalog {
+    const CAPABILITY: Capability = Capability::ModelCatalog;
+    type Reply = ModelCatalogReply;
 
     fn asked(&self) -> Asked {
         Asked::Again
@@ -2341,6 +2431,30 @@ impl<T: DeserializeOwned> Frame<T> {
     }
 }
 
+impl Frame<ServerEnvelope> {
+    /// This, or [`Leaving`] as the baseline says that a daemon ends: for a
+    /// reader to which every last word is the same.
+    pub fn plain_last_word(self) -> Self {
+        match self {
+            Self::Named(word) if Leaving::is_said_by(&word) => Self::Baseline(ServerEnvelope {
+                version: word.version,
+                request_id: None,
+                proof: word.proof,
+                message: super::ServerMessage::HostShuttingDown,
+            }),
+            frame => frame,
+        }
+    }
+
+    /// The answer to a baseline request, or what a daemon says by itself.
+    pub fn baseline(self) -> Result<ServerEnvelope, FrameError> {
+        match self.plain_last_word() {
+            Self::Baseline(envelope) => Ok(envelope),
+            Self::Named(_) => Err(postcard::Error::DeserializeBadEncoding.into()),
+        }
+    }
+}
+
 fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     let (value, remaining) = postcard::take_from_bytes(bytes)?;
     if remaining.is_empty() {
@@ -2350,9 +2464,11 @@ fn exact<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     }
 }
 
-/// Reads what the daemon sends a connection that asks named requests.
+/// Reads what the daemon sends a connection that asks named requests, with its
+/// last word as [`Frame::plain_last_word`] has it.
 pub fn read_response(reader: &mut impl Read) -> Result<Option<Frame<ServerEnvelope>>, FrameError> {
-    read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)
+    let frame = read_frame_decoding(reader, MAX_FRAME_BYTES, Frame::decode)?;
+    Ok(frame.map(Frame::plain_last_word))
 }
 
 /// One step of creating a worktree on the daemon's computer: a
@@ -2414,6 +2530,14 @@ mod tests {
         let mut bytes = Vec::new();
         write_frame(&mut bytes, &leaving.wire()).unwrap();
         assert_eq!(hex(&bytes), fixture["event"].as_str().unwrap());
+        let Some(Frame::Baseline(word)) = read_response(&mut bytes.as_slice()).unwrap() else {
+            panic!("a last word like any other expected");
+        };
+        assert_eq!((word.request_id, &word.proof), (None, &proof));
+        assert!(matches!(
+            word.message,
+            super::super::ServerMessage::HostShuttingDown
+        ));
 
         let said = |request_id, capability| {
             // What a later daemon may add doesn't change what the name says.
@@ -2948,6 +3072,17 @@ mod tests {
                 item: Some("call".into()),
             },
             &ChatTaskStopReply::Stop(crate::chat::TaskStop::Refused("no".into())),
+        );
+    }
+
+    #[test]
+    fn chat_resumes_after_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &ChatResumesAfterStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            },
+            &ChatResumesAfterStopReply { resumes: true },
         );
     }
 
@@ -5168,6 +5303,7 @@ mod tests {
             text: text.into(),
             files,
             waits,
+            slots: None,
         };
         let reply = ChatWaitingWorkReply(vec![
             entry(2, Some(Sender::Person), "Go on", 0, For::Turn),
@@ -7148,6 +7284,61 @@ mod tests {
             item: "/project/.worktrees/feature".into(),
         };
         let reply = Some(String::from("blocked"));
+        exchange_matches_its_recording(332, &request, &reply);
+    }
+
+    #[test]
+    fn agent_slots_frames_match_the_recording() {
+        let request = AgentSlots {
+            authority: crate::agent_execution::Authority::default(),
+        };
+        let reply = AgentSlotsReply(crate::agent_execution::concurrency::SlotOccupancy {
+            running: 4,
+            limit: 4,
+            interrupted: 3,
+            your_interrupted: 1,
+        });
+        exchange_matches_its_recording(332, &request, &reply);
+    }
+
+    #[test]
+    fn command_json_frames_match_the_recording() {
+        let command = uuid::Uuid::from_u128(1);
+        let request = CommandJson {
+            authority: crate::agent_execution::Authority::default(),
+            operation: crate::commands::Request::History {
+                command,
+                before: None,
+                limit: 25,
+            },
+        };
+        let reply = CommandJsonReply(crate::commands::Response::History(vec![
+            crate::commands::RunSummary {
+                id: crate::model::RunId::from_uuid(uuid::Uuid::from_u128(2)),
+                agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
+                provenance: crate::commands::CommandRun {
+                    command,
+                    revision: 1,
+                    hook: None,
+                    cause_chain: Default::default(),
+                },
+                origin: crate::agent_execution::Origin::User,
+                subject: None,
+                input: None,
+                project: std::path::PathBuf::from("/work/app"),
+                session: crate::commands::Session::Foreground,
+                routing: None,
+                accepted_ms: 1000,
+                state: crate::agent_execution::State::Accepted,
+                waits: Some(crate::commands::RunWait::Slot),
+                slots: Some(crate::agent_execution::concurrency::SlotOccupancy {
+                    running: 4,
+                    limit: 4,
+                    interrupted: 3,
+                    your_interrupted: 1,
+                }),
+            },
+        ]));
         exchange_matches_its_recording(332, &request, &reply);
     }
 

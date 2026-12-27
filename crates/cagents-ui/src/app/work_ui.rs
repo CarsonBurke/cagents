@@ -14,14 +14,16 @@ const CLOCK: Duration = Duration::from_secs(30);
 
 impl Cagents {
     /// Whether an open Work pane is showing what is on the board, in one of
-    /// its own layouts or as the candidates, on screen in a visible window.
+    /// its own layouts or as the candidates, on screen in a visible window, or
+    /// a branch opened from there is.
     pub(super) fn work_board_watched(&self) -> bool {
-        self.refresh_ui.watching()
-            && self.work_ui.layout().reads_board()
-            && self.work_pane_visible()
+        let shown = self.work_ui.layout().reads_board() && self.work_pane_visible();
+        let has_pane = || self.utility_card(&CardKind::Work).is_some();
+        self.refresh_ui.watching() && (shown || has_pane() && self.branch_on_screen())
     }
 
-    /// Only a Work pane the user can see keeps the daemon's listings fresh.
+    /// Only a Work pane or a branch from it that the user can see keeps the
+    /// daemon's listings fresh.
     pub(super) fn work_subscription(&self) -> Subscription<Message> {
         // The checkouts come from the window's own project model.
         if !self.work_board_watched() {
@@ -91,7 +93,7 @@ impl Cagents {
         Task::batch([follow_up, keyboard, effect])
     }
 
-    fn work_effect(&mut self, effect: Effect) -> Task<Message> {
+    pub(super) fn work_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
@@ -165,6 +167,12 @@ impl Cagents {
             }
             Effect::OpenUrl(url) => match Url::parse(&url) {
                 Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
+                _ => Task::none(),
+            },
+            Effect::OpenOnGitHub(url) => match Url::parse(&url) {
+                Ok(url) if matches!(url.scheme(), "https" | "http") => {
+                    self.open_pull_request_on_github(url)
+                }
                 _ => Task::none(),
             },
             Effect::OpenFolder => {

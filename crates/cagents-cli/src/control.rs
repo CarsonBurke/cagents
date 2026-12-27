@@ -53,6 +53,7 @@ mod linear;
 mod messages;
 mod mobile_notify;
 mod mobile_phones;
+mod models;
 mod patience;
 #[cfg(test)]
 mod project_channel_authority_tests;
@@ -1384,6 +1385,7 @@ fn staged_command_requires_daemon(command: &TopCommand) -> bool {
         | TopCommand::Work { .. }
         | TopCommand::Candidates { .. }
         | TopCommand::Account { .. }
+        | TopCommand::Models(_)
         | TopCommand::Provider { .. }
         | TopCommand::Chat { .. }
         | TopCommand::Whoami(_)
@@ -1523,6 +1525,7 @@ fn execute_with_model_context(
             Some(context) => agents::execute_with_context(command, &context),
             None => agents::execute(command),
         },
+        TopCommand::Models(arguments) => models::execute(arguments),
         TopCommand::Whoami(arguments) => sessions::whoami(arguments),
         TopCommand::Account { command } => accounts::execute(command),
         TopCommand::Usage(arguments) => usage::execute(arguments),
@@ -3477,6 +3480,7 @@ fn limit_reached(
             "running": refusal.running,
             "limit": refusal.limit,
             "yours": refusal.yours,
+            "interrupted": refusal.interrupted,
             "holders": refusal.holders,
         })),
     }

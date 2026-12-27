@@ -6517,6 +6517,44 @@ fn a_pull_request_that_is_not_created_is_saved_with_the_window() {
     assert!(app.unsent_text().is_empty());
 }
 
+/// Sent from the sidebar and opened again from its candidate's page before
+/// GitHub answers, the form is still the one that was sent: it closes once the
+/// pull request exists, and the candidate becomes that.
+#[test]
+fn a_pull_request_opened_again_from_its_candidate_closes_once_it_exists() {
+    for closed_again in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let sent = submitted_pull_request(&mut app);
+        assert_eq!(sent.candidate, None);
+        drop(app.open_pull_request_dialog(PullRequestDialog {
+            title: String::new(),
+            body: String::new().into(),
+            ..sent.clone()
+        }));
+        let candidate = uuid::Uuid::new_v4();
+        let open = app.dialogs.pull_request.as_mut().unwrap();
+        assert_eq!(open.title, sent.title);
+        open.candidate = Some(candidate);
+        if closed_again {
+            drop(app.pull_request_edited());
+            drop(app.update(Message::CancelDialog));
+            assert!(app.dialogs.pull_request.is_none());
+        }
+
+        let created = Ok(PullRequestCreationOutcome::Created {
+            key: crate::github::PullRequestKey::new(sent.repository.clone(), 1).unwrap(),
+            url: Url::parse("https://github.com/owner/repo/pull/1").unwrap(),
+            pull_request: None,
+            normalization_warning: None,
+        });
+        let mut answered = sent.clone();
+        drop(app.pull_request_answered(&mut answered, &created));
+        assert!(app.dialogs.pull_request.is_none());
+        assert!(app.unsent_text().is_empty());
+        assert_eq!(answered.candidate, Some(candidate));
+    }
+}
+
 /// A pull request that was there already ends what was written for it only
 /// when it says the same, and is the candidate's only when it is from the
 /// checkout's branch, where that is pushed.
@@ -10934,7 +10972,7 @@ fn repository_load_result(
         open_cards: false,
         project_id,
         generation: 1,
-        result: result.map(Box::new),
+        result: result.map(Box::new).map_err(Into::into),
     }
 }
 
@@ -11233,6 +11271,7 @@ fn one_unreadable_project_keeps_every_other_project_listed() {
             is_bare: false,
         }),
         primary: None,
+        missing_checkout: None,
         worktrees: Vec::new(),
         canonical_paths: HashMap::new(),
         github: GitHubAvailability::NotAssociated,
@@ -11276,6 +11315,31 @@ fn failed_sidebar_refresh_finishes_loading_with_an_error() {
     assert_eq!(
         app.sidebar_model.data_state,
         SidebarDataState::Error("refresh failed".into())
+    );
+}
+
+/// A pane outside every project has no row that could carry a first folder's
+/// failure.
+#[test]
+fn a_failed_first_folder_stays_an_error_beside_other_folders() {
+    let mut model = SidebarModel::loading(SidebarMode::Expanded);
+    model.other_folders.push(sidebar::SidebarCard::new(
+        CardId::new(),
+        "Agent".into(),
+        true,
+        None,
+        sidebar::AttentionSummary::default(),
+    ));
+
+    repository_load::finish_repository_load_failure(
+        &mut model,
+        ProjectId::new(),
+        "not a folder".to_owned(),
+    );
+
+    assert_eq!(
+        model.data_state,
+        SidebarDataState::Error("not a folder".into())
     );
 }
 
@@ -15396,6 +15460,27 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
         )),
     );
     card
+}
+
+/// A deleted folder still shows the editor left open in it, but starts no
+/// chat there.
+#[test]
+fn opening_a_deleted_folder_an_editor_holds_starts_no_chat() {
+    let mut app = context_inspector_test_app(false);
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap();
+    let editor = repository_card(&mut app, path.to_str().unwrap());
+    folder.close().unwrap();
+    let leases = tempfile::tempdir().unwrap();
+    app.worktree_protections
+        .use_fixture_runtime(leases.path().into());
+
+    let (opened, _) = app.select_worktree_checked(path.clone(), true);
+
+    assert!(opened);
+    assert_eq!(app.active_workspace.as_deref(), Some(path.as_path()));
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), [editor]);
+    assert_eq!(app.durable.cards.len(), 1);
 }
 
 /// An editor opened from another worktree's changes names that worktree,
@@ -20129,6 +20214,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         work_ui: crate::work_ui::State::default(),
         worktrees_ui: crate::worktrees_ui::State::default(),
         candidates_ui: crate::candidates_ui::State::default(),
+        comment_chats: candidate_comments::Chats::new(),
         window_comes_back: true,
         automation_approval: automation_approval::State::default(),
         active_workspace: None,
@@ -24633,6 +24719,7 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
         )
         .err()
         .unwrap()
+        .summary
     };
 
     for closed in [&locked, &metadata] {
@@ -24656,7 +24743,8 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
             &[(project.clone(), ProjectKind::Git)],
         )
         .err()
-        .unwrap(),
+        .unwrap()
+        .summary,
     ];
     for closed in [&locked, &metadata] {
         std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();

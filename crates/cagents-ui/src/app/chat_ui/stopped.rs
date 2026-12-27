@@ -146,7 +146,75 @@ pub(super) fn missing_folder(snapshot: &Snapshot) -> Option<std::path::PathBuf> 
     }
 }
 
+impl Cagents {
+    /// Asks whether `target`'s chat can start again where it is, once its
+    /// provider has stopped by itself. Claude Code's says so as it stops.
+    /// `reattached` says that an answer from before came over another
+    /// connection.
+    pub(super) fn ask_after_stop(&mut self, target: Target, reattached: bool) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if reattached {
+            runtime.after_stop = AfterStop::Unasked;
+        }
+        let snapshot = &runtime.snapshot;
+        if !matches!(
+            runtime.session.launch.provider,
+            Provider::Codex | Provider::Antigravity | Provider::Muse
+        ) || !snapshot.exited
+            || snapshot.provider_parked
+            || snapshot.read_only_reason.is_some()
+            || !runtime.connected()
+            || runtime.after_stop != AfterStop::Unasked
+        {
+            return Task::none();
+        }
+        let Some(handle) = runtime
+            .handle()
+            .filter(|handle| handle.tells_resumes_after_stop())
+            .cloned()
+        else {
+            return Task::none();
+        };
+        runtime.after_stop = AfterStop::Asked;
+        cosmic::task::future(async move {
+            let resumes = tokio::task::spawn_blocking(move || handle.resumes_after_stop())
+                .await
+                .ok()
+                .flatten();
+            Message::ChatUi(Action::AfterStopKnown(target, resumes))
+        })
+    }
+
+    /// The daemon answered [`Self::ask_after_stop`]. A provider that stopped
+    /// by itself leaves what waited for its next turn to the reader, whoever
+    /// starts it again.
+    pub(super) fn after_stop_known(&mut self, target: Target, resumes: Option<bool>) {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return;
+        };
+        if runtime.after_stop != AfterStop::Asked || !runtime.snapshot.exited {
+            return;
+        }
+        runtime.after_stop = resumes.map_or(AfterStop::Unasked, AfterStop::Known);
+        if runtime.resumes_after_stop() {
+            // The turn this names ended with its provider.
+            runtime.followups_go = None;
+            runtime.followups_stopped = !runtime.followups.is_empty();
+            // The daemon waits only for what goes by itself.
+            let _ = runtime.present();
+        }
+    }
+}
+
 impl Runtime {
+    /// Whether the provider stopped by itself and its daemon can start it
+    /// again in this chat.
+    pub(super) fn resumes_after_stop(&self) -> bool {
+        self.snapshot.exited && self.after_stop == AfterStop::Known(true)
+    }
+
     /// Whether this card can take a message, and what must bring its
     /// provider back first. A stopped card answers as its pane does: with
     /// the action on its primary button, when that can be pressed now and
@@ -225,6 +293,11 @@ impl Runtime {
     ) -> Stopped {
         let snapshot = &self.snapshot;
         let provider = self.session.launch.provider.label();
+        let kept = if self.has_unsent_words_or_attachments() {
+            "The chat and your draft are kept."
+        } else {
+            "The chat is kept."
+        };
         let unresumable = fresh_available;
         let saved_history = self.has_connected_saved_history(snapshot);
         let enabled = self.offer_enabled(transitioning);
@@ -303,7 +376,7 @@ impl Runtime {
                         format!("{provider} stopped. Send a message to continue.")
                     }
                     Some(chat::ReadOnlyReason::NOT_STARTED) | None => {
-                        format!("{provider} stopped. The chat and your draft are kept.")
+                        format!("{provider} stopped. {kept}")
                     }
                     Some(reason) => chat::ReadOnlyReason::from(reason).into(),
                 },
@@ -333,7 +406,7 @@ impl Runtime {
                 guidance: if resuming {
                     format!("Starting {provider} again on this chat…")
                 } else if self.resume_failed && !unresumable {
-                    format!("{provider} did not start again. The chat and your draft are kept.")
+                    format!("{provider} did not start again. {kept}")
                 } else if unresumable {
                     format!(
                         "{provider} stopped before the saved chat loaded. {}",
@@ -343,8 +416,10 @@ impl Runtime {
                     format!("{provider} paused while idle. Send a message to resume.")
                 } else if self.can_send_after_idle_resume() {
                     format!("{provider} stopped. Send a message to continue.")
+                } else if self.restarted_after_stop && self.resumes_after_stop() {
+                    format!("{provider} stopped again. {kept}")
                 } else {
-                    format!("{provider} stopped. The chat and your draft are kept.")
+                    format!("{provider} stopped. {kept}")
                 },
                 primary: Some((
                     if resuming {
@@ -401,10 +476,15 @@ impl Runtime {
             });
             return Stopped {
                 guidance: if ended {
-                    format!("{provider} stopped. The chat and your draft are kept.")
+                    format!("{provider} stopped. {kept}")
                 } else {
+                    let place = if self.session.terminal.is_some() {
+                        " in its terminal"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "This chat lost its link to the {provider} session, which may still be running in its terminal. Your draft is kept."
+                        "This chat lost its link to the {provider} session, which may still be running{place}. Your draft is kept."
                     )
                 },
                 primary: Some(("Reconnect", Press::Reconnect, enabled)),
@@ -1270,10 +1350,7 @@ mod tests {
             let runtime = chat_runtime_mut(&mut app, card);
             Arc::make_mut(&mut runtime.snapshot).error = Some(error);
             let stopped = runtime.stopped(false, false);
-            assert_eq!(
-                stopped.guidance,
-                "Codex stopped. The chat and your draft are kept."
-            );
+            assert_eq!(stopped.guidance, "Codex stopped. The chat is kept.");
             assert_eq!(stopped.primary, Some(("Reconnect", Press::Reconnect, true)));
         }
     }

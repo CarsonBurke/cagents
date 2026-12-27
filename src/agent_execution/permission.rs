@@ -37,6 +37,90 @@ pub enum Tier {
     Full,
 }
 
+/// Provider-independent permission levels accepted by `--permission-mode` /
+/// `--permissions`. Each level translates to a provider's concrete launch mode
+/// (never escalating silently when a provider has no mode for that level) and
+/// then passes through [`Ceiling::child`] unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortablePermission {
+    /// Read/explore only, whatever the person's settings allow where the
+    /// provider can say so, and within any read-only agent's own mode.
+    ReadOnly,
+    /// Ask before edits and commands.
+    Ask,
+    /// Apply edits automatically; ask before or sandbox commands.
+    Edit,
+    /// Nothing asks (`bypassPermissions`, `never/danger-full-access`, `yolo`).
+    Full,
+}
+
+impl PortablePermission {
+    /// All portable level names, from strictest to loosest.
+    pub const NAMES: [&'static str; 4] = ["read-only", "ask", "edit", "full"];
+
+    /// Parses one of [`Self::NAMES`] (case-insensitive).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read-only" => Some(Self::ReadOnly),
+            "ask" => Some(Self::Ask),
+            "edit" => Some(Self::Edit),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read-only",
+            Self::Ask => "ask",
+            Self::Edit => "edit",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn tier(self) -> Tier {
+        match self {
+            Self::ReadOnly => Tier::ReadOnly,
+            Self::Ask => Tier::Ask,
+            Self::Edit => Tier::AutoEdit,
+            Self::Full => Tier::Full,
+        }
+    }
+
+    /// Resolves this portable level to `provider`'s concrete spec mode, or
+    /// refuses when `provider` has no matching mode rather than silently
+    /// escalating to a looser one.
+    pub fn resolve(self, provider: Provider) -> Result<&'static str, String> {
+        match (self, provider) {
+            (Self::ReadOnly, Provider::Claude) => Ok(READ_ONLY),
+            (Self::ReadOnly, Provider::Antigravity) => Ok("plan"),
+            (Self::ReadOnly, Provider::Codex) => Ok("untrusted/read-only"),
+            (Self::ReadOnly, Provider::Muse | Provider::Omp) => Err(format!(
+                "{} has no read-only permission mode; choose {}",
+                provider.label(),
+                provider.permission_mode_choices()
+            )),
+            (Self::Ask, Provider::Claude | Provider::Antigravity) => Ok("default"),
+            (Self::Ask, Provider::Codex) => Ok("untrusted/workspace-write"),
+            (Self::Ask, Provider::Muse) => Ok("manual"),
+            (Self::Ask, Provider::Omp) => Ok("always-ask"),
+            (Self::Edit, Provider::Claude | Provider::Antigravity) => Ok("acceptEdits"),
+            (Self::Edit, Provider::Codex) => Ok("on-request/workspace-write"),
+            (Self::Edit, Provider::Omp) => Ok("write"),
+            (Self::Edit, Provider::Muse) => Err(format!(
+                "{} has no edit-only permission mode; choose {}",
+                provider.label(),
+                provider.permission_mode_choices()
+            )),
+            (Self::Full, Provider::Claude | Provider::Antigravity | Provider::Muse) => {
+                Ok("bypassPermissions")
+            }
+            (Self::Full, Provider::Codex) => Ok("never/danger-full-access"),
+            (Self::Full, Provider::Omp) => Ok("yolo"),
+        }
+    }
+}
+
 /// Claude's modes, which an ACP agent also names its own by, from strictest.
 ///
 /// `dontAsk/read-only` is no mode of Claude Code's but the options cagents
@@ -254,6 +338,29 @@ impl Mode {
                 Claude::parse(meaning).map(|mode| Self::Acp(mode, meaning))
             }
             _ => Self::parse(provider, name),
+        }
+    }
+
+    /// This mode, which Codex confirmed for a conversation launched with
+    /// `options`: `on-failure` in the place of `on-request` where they name
+    /// that. Newer versions of Codex have no `on-failure`, so the conversation
+    /// asks with `on-request` and names the person as who answers, which this
+    /// mode can't say. A child given `on-request` alone could be answered by
+    /// Codex's own reviewer, and one given `on-failure` never is.
+    #[cfg(feature = "host")]
+    fn as_launched(self, options: Option<Options<'_>>) -> Self {
+        let on_failure = || {
+            options
+                .into_iter()
+                .flatten()
+                .rfind(|(flag, _)| matches!(*flag, "-a" | "--ask-for-approval"))
+                .is_some_and(|(_, value)| *value == Some(Approval::OnFailure.name()))
+        };
+        match self {
+            Self::Codex(Approval::OnRequest, sandbox) if on_failure() => {
+                Self::Codex(Approval::OnFailure, sandbox)
+            }
+            mode => mode,
         }
     }
 
@@ -682,6 +789,10 @@ impl Ceiling {
     /// policy, so a child started strictly keeps its launch's ceiling until
     /// its thread confirms one. A mode cagents can't rank never borrows a
     /// looser launched or earlier mode: it may be stricter than either.
+    ///
+    /// One launched with Codex's `on-failure` keeps that where a Codex without
+    /// it confirms `on-request`, so that a child gets it too
+    /// ([`Mode::as_launched`]).
     #[cfg(feature = "host")]
     pub fn conversation(
         provider: Provider,
@@ -695,8 +806,11 @@ impl Ceiling {
             provider_sandbox: muse_sandboxed.is_some(),
             ..Self::confirmed(provider, confirmed)
         };
-        let mut ceiling = if confirmed.mode.is_some() {
-            confirmed
+        let mut ceiling = if let Some(mode) = confirmed.mode {
+            Self {
+                mode: Some(mode.as_launched(options.as_deref())),
+                ..confirmed
+            }
         } else {
             let launched = Self {
                 provider: Some(provider),

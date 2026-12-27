@@ -4314,8 +4314,18 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     assert!(app.device_ui.worktree_name.is_empty());
     settle(&mut app);
 
-    // Several worktrees delete together, as they do locally.
+    // Selecting the main checkout with one linked worktree leaves the main
+    // checkout out and opens the single-worktree confirmation noting that it
+    // stays; two linked worktrees still open the group confirmation.
     let main_id = app.sidebar_model.project(project_id).unwrap().worktrees[0].id;
+    let second_id = crate::model::WorktreeId::new();
+    app.sidebar_model.projects[0]
+        .worktrees
+        .push(crate::sidebar::SidebarWorktree::from_durable(
+            second_id,
+            main.join(".worktrees/second"),
+            None,
+        ));
     app.status = None;
     crate::app::tests::offer_sidebar_checkouts(&mut app);
     drop(
@@ -4326,6 +4336,40 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
     );
     drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
     for worktree in [main_id, linked_id] {
+        drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
+            row: sidebar::SelectionRow::Worktree(project_id, worktree),
+            intent: sidebar::SelectionIntent::Toggle,
+        })));
+    }
+    drop(app.update(Message::Sidebar(SidebarAction::DeleteSelectedRows)));
+    assert!(!app.device_ui.open);
+    assert!(app.sidebar_selection_ui.dialog.is_none());
+    assert!(app.project_ui.modal_open());
+    {
+        let mut dialog = app
+            .project_dialog_view()
+            .expect("single worktree deletion dialog");
+        let text: Vec<String> = super::super::tests::accessible_nodes(
+            &mut dialog,
+            &super::super::tests::headless_renderer(),
+            iced::Size::new(600.0, 400.0),
+        )
+        .into_iter()
+        .filter_map(|entry| entry.node().label().map(str::to_owned))
+        .collect();
+        assert!(
+            text.iter().any(|line| line.contains("feature")),
+            "expected linked worktree name in dialog: {text:?}"
+        );
+        assert!(
+            text.iter()
+                .any(|line| line.contains("The selected main checkout stays")),
+            "expected left-out main checkout note in dialog: {text:?}"
+        );
+    }
+    dismiss(&mut app);
+    drop(app.update(Message::Sidebar(SidebarAction::ClearRowSelection)));
+    for worktree in [linked_id, second_id] {
         drop(app.update(Message::Sidebar(SidebarAction::SelectRows {
             row: sidebar::SelectionRow::Worktree(project_id, worktree),
             intent: sidebar::SelectionIntent::Toggle,

@@ -135,12 +135,10 @@ impl Fixture {
 
     /// Makes the project run `script` as its `hook`.
     fn add_hook(&self, hook: &str, script: &str) {
-        use std::os::unix::fs::PermissionsExt;
         let hooks = self.directory.path().join("hooks");
         fs::create_dir_all(&hooks).unwrap();
         let hook = hooks.join(hook);
-        fs::write(&hook, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_fixture::write_script(&hook, &format!("#!/bin/sh\n{script}\n")).unwrap();
         self.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
     }
 
@@ -1846,7 +1844,6 @@ fn explicit_remote_creation_follows_force_push_without_overwriting_local_history
 
 #[test]
 fn uncached_remote_branch_fetch_allows_successful_transfers_longer_than_discovery_timeout() {
-    use std::os::unix::fs::PermissionsExt;
     let mut fixture = Fixture::new();
     let remote = Fixture::new();
     remote.git(&["branch", "topic"]);
@@ -1859,12 +1856,11 @@ fn uncached_remote_branch_fetch_allows_successful_transfers_longer_than_discover
     ]);
     fixture.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
     let upload_pack = fixture.directory.path().join("slow-upload-pack");
-    fs::write(
+    crate::test_fixture::write_script(
         &upload_pack,
         "#!/bin/sh\ntouch \"$0.ran\"\nsleep 4\nexec git-upload-pack \"$@\"\n",
     )
     .unwrap();
-    fs::set_permissions(&upload_pack, fs::Permissions::from_mode(0o755)).unwrap();
     fixture.git(&[
         "config",
         "remote.origin.uploadpack",
@@ -3394,7 +3390,7 @@ fn concurrent_store_connections_only_accept_one_identity_lease() {
 /// Runs the creation and cancels it once Git is in its checkout hook, when the
 /// files are there.
 fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationReport {
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let marker = fixture.directory.path().join("hook-running");
     let name = std::ffi::CString::new(marker.as_os_str().as_encoded_bytes()).unwrap();
     // SAFETY: name is NUL-terminated and belongs to this isolated test fixture.
@@ -3407,17 +3403,17 @@ fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationRep
         .unwrap();
     fs::create_dir_all(fixture.request.repository.join(".git/hooks")).unwrap();
     let hook = fixture.request.repository.join(".git/hooks/post-checkout");
-    fs::write(
+    crate::test_fixture::write_script(
         &hook,
-        format!(
+        &format!(
             "#!/bin/sh\nprintf ready > '{}'\nsleep 30\n",
             marker.display()
         ),
     )
     .unwrap();
-    fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
     let cancellation = CancellationToken::new();
     let cancel = cancellation.clone();
+    let limit = i32::try_from(crate::test_timing::EVENTUALLY.as_millis()).unwrap();
     let waiter = thread::spawn(move || {
         let mut descriptor = libc::pollfd {
             fd: ready.as_raw_fd(),
@@ -3425,16 +3421,19 @@ fn run_cancelled_in_its_checkout_hook(fixture: &Fixture) -> WorktreeOperationRep
             revents: 0,
         };
         // SAFETY: descriptor points to one initialized entry; ready owns its fd.
-        let signalled = unsafe { libc::poll(&mut descriptor, 1, 10_000) };
+        let signalled = unsafe { libc::poll(&mut descriptor, 1, limit) };
         cancel.cancel();
-        assert!(
-            signalled > 0 && descriptor.revents & libc::POLLIN != 0,
-            "Git never entered its checkout hook"
-        );
+        signalled > 0 && descriptor.revents & libc::POLLIN != 0
     });
     let report = fixture.run(&cancellation);
-    waiter.join().unwrap();
-    assert!(cancellation.is_cancelled());
+    assert!(
+        cancellation.is_cancelled(),
+        "the creation ended without its checkout hook: {report:?}"
+    );
+    assert!(
+        waiter.join().unwrap(),
+        "Git never entered its checkout hook: {report:?}"
+    );
     report
 }
 
@@ -3463,7 +3462,6 @@ fn cancellation_during_real_git_hook_preserves_reconciled_created_worktree() {
 /// A hook may start a watcher or a server and leave it running.
 #[test]
 fn what_a_hook_leaves_running_neither_holds_the_creation_nor_is_stopped() {
-    use std::os::unix::fs::PermissionsExt;
     // One that then fails has still left a complete worktree.
     for status in [0, 1] {
         let fixture = Fixture::new();
@@ -3471,9 +3469,9 @@ fn what_a_hook_leaves_running_neither_holds_the_creation_nor_is_stopped() {
         let survived = fixture.directory.path().join("survived");
         fs::create_dir_all(fixture.request.repository.join(".git/hooks")).unwrap();
         let hook = fixture.request.repository.join(".git/hooks/post-checkout");
-        fs::write(
+        crate::test_fixture::write_script(
             &hook,
-            format!(
+            &format!(
                 "#!/bin/sh\n(tries=0\nwhile [ ! -e '{}' ] && [ $tries -lt 1200 ]; do\n\
              sleep 0.05\ntries=$((tries + 1))\ndone\n\
              echo built\necho built >&2\n: > '{}') &\nexit {status}\n",
@@ -3482,7 +3480,6 @@ fn what_a_hook_leaves_running_neither_holds_the_creation_nor_is_stopped() {
             ),
         )
         .unwrap();
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
 
         let report = fixture.run(&CancellationToken::new());
         assert!(!survived.exists(), "the creation waited for it");

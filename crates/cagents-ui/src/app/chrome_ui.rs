@@ -1114,9 +1114,19 @@ impl Cagents {
                 Some(sidebar::PaneRowPlace::InProgress) => {
                     self.sidebar_state.unfold_in_progress();
                 }
-                None => {}
+                Some(sidebar::PaneRowPlace::OtherFolders) | None => {}
             }
             if self.visible_sidebar_rows().contains(&row) {
+                return Some(row);
+            }
+            // No project's row can stand in for a pane outside them all.
+            if self
+                .sidebar_model
+                .other_folders
+                .iter()
+                .any(|other| row == sidebar::SelectionRow::Card(other.id))
+            {
+                self.sidebar_state.show_every_row();
                 return Some(row);
             }
         }
@@ -3607,6 +3617,8 @@ impl Cagents {
                 Some(Message::Landing(
                     super::keyboard_focus::LandingEvent::Typed(id),
                 ))
+            } else if let Some(message) = self.candidate_tab_key(id, event) {
+                Some(message)
             } else {
                 crate::interaction::is_plain_down(event).then_some(Message::FocusCard(id))
             }

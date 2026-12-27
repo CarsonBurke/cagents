@@ -97,38 +97,76 @@ pub(super) fn archive(
         ));
     }
     let mut client = control_daemon_client()?;
-    let value = request(
-        &mut client,
-        Lifecycle::Archive {
+    client
+        .authenticate(effective_authority())
+        .map_err(protocol_error)?;
+    let value = match client.device_operation(Operation::AccountLifecycle {
+        operation: Lifecycle::Archive {
             id: account.id.clone(),
             move_to: move_to.as_ref().map(|target| target.id.clone()),
         },
-        "account_archive",
-    )?;
-    let Archived { revision, moved } = serde_json::from_value(value).map_err(|error| {
+    }) {
+        Ok(Reply::AccountLifecycle(value)) => value,
+        Ok(_) => {
+            return Err(AppError::new(
+                "account_archive",
+                "Unexpected account lifecycle response. Inspect account list before retrying.",
+            ));
+        }
+        Err(error) => return Err(archive_error(error, &account.shown)),
+    };
+    let archived: Archived = serde_json::from_value(value).map_err(|error| {
         AppError::new(
             "account_archive",
             format!("Invalid archive response: {error}. Inspect account list before retrying."),
         )
     })?;
-    let human = match &move_to {
+    let mut human = match &move_to {
         Some(target) => format!(
-            "Copied {moved} chats to {} and archived {}.",
-            target.shown, account.shown
+            "Copied {} chats to {} and archived {}.",
+            archived.moved, target.shown, account.shown
         ),
         None => format!("Archived {} and kept its chat history.", account.shown),
     };
+    if let Some(left_out) = archived.left_out_summary() {
+        human.push(' ');
+        human.push_str(&left_out);
+    }
+    let mut data = json!({
+        "account": account.id,
+        "archived": true,
+        "moved": archived.moved,
+        "move_to": move_to.map(|target| target.id),
+        "revision": archived.revision,
+    });
+    if !archived.left_out.is_empty() || archived.left_out_more > 0 {
+        let object = data
+            .as_object_mut()
+            .expect("archive output is a JSON object");
+        object.insert("left_out".into(), json!(archived.left_out));
+        if archived.left_out_more > 0 {
+            object.insert("left_out_more".into(), json!(archived.left_out_more));
+        }
+    }
     Ok(CommandOutput {
         command: "account.archive",
         human,
-        data: json!({
-            "account": account.id,
-            "archived": true,
-            "moved": moved,
-            "move_to": move_to.map(|target| target.id),
-            "revision": revision,
-        }),
+        data,
     })
+}
+
+/// Why no answer to an archive came back. One that is only slow, as while many
+/// chats are copied, goes on in the background and is a timeout like any other.
+fn archive_error(error: ControlError, account: &str) -> AppError {
+    if !matches!(error, ControlError::ReplyTimeout { .. }) {
+        return protocol_error(error);
+    }
+    AppError::new(
+        "timeout",
+        format!(
+            "Timed out waiting for {account} to finish archiving; the background service may still be running it. Check `cagents account list` before retrying. ({error})"
+        ),
+    )
 }
 
 fn request(
@@ -155,6 +193,25 @@ fn request(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    /// Scripts tell a wait that ran out from a refusal by its kind and exit
+    /// code.
+    #[test]
+    fn an_archive_that_outlasts_the_wait_is_a_timeout() {
+        let error = archive_error(
+            ControlError::ReplyTimeout {
+                timeout: std::time::Duration::from_secs(30),
+                error: cagents::terminal_ipc::FrameError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                )),
+            },
+            "Work",
+        );
+        assert_eq!(error.kind, "timeout");
+        assert_eq!(error_exit_code(&error), std::process::ExitCode::from(3));
+        assert!(error.message.contains("may still be running it"));
+    }
 
     #[test]
     fn account_remove_requires_a_stable_id_and_explicit_confirmation() {

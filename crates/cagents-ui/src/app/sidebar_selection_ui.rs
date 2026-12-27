@@ -74,6 +74,143 @@ pub(in crate::app) mod tests {
         (app, directory)
     }
 
+    /// Selects, too, the worktree of a second project, whose folder has gone.
+    /// Its channel keeps what it last read listed.
+    pub(in crate::app) fn select_a_gone_worktree(app: &mut Cagents) -> SelectionRow {
+        use crate::sidebar::SidebarWorktree;
+        let [main, linked] = ["/gone", "/gone/linked"].map(|path| {
+            SidebarWorktree::from_durable(crate::model::WorktreeId::new(), path.into(), None)
+        });
+        let project = ProjectId::new();
+        let row = SelectionRow::Worktree(project, linked.id);
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "gone".into(),
+            "/gone/.git".into(),
+            vec![main, linked],
+            Vec::new(),
+        ));
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(ProjectChannel {
+                title_source: Default::default(),
+                id: ChannelId::new(),
+                project_id: project,
+                title: "Planning".into(),
+                ordinal: 0,
+                shared: false,
+                cards: Vec::new(),
+                focused: None,
+                checkout: None,
+            });
+        app.refresh_sidebar_channels();
+        app.select_sidebar_rows(row, SelectionIntent::Toggle);
+        app.sidebar_model.projects[1].unreachable = Some("No folder found at /gone".into());
+        assert!(app.visible_sidebar_rows().contains(&row));
+        row
+    }
+
+    /// A worktree whose project's folder is missing never reaches a deletion
+    /// dialog. The rest of a selection still goes, and only it is counted.
+    #[test]
+    fn a_worktree_of_an_unreadable_project_is_left_out_of_a_group() {
+        let (mut app, _directory) = select_worktrees();
+        let healthy = app.sidebar_state.selected_rows(&app.visible_sidebar_rows());
+        assert_eq!(healthy.len(), 2);
+        let gone = select_a_gone_worktree(&mut app);
+        drop(app.begin_sidebar_group_delete());
+        let dialog = app.sidebar_selection_ui.dialog.take().unwrap();
+        let named = dialog.targets.iter().map(|target| target.row);
+        assert_eq!(named.collect::<Vec<_>>(), healthy);
+        assert_eq!((dialog.blocked(), dialog.left_out.unreadable), (0, 1));
+
+        // With one of them left, it is asked about as it is alone.
+        app.select_sidebar_rows(healthy[0], SelectionIntent::Toggle);
+        drop(app.begin_sidebar_group_delete());
+        assert!(app.sidebar_selection_ui.dialog.is_none());
+        assert!(app.project_ui.modal_open());
+        drop(app.handle_project_action(project_ui::Action::Dismiss));
+        assert!(!app.project_ui.modal_open());
+
+        // With none, both ways to delete it say why nothing happens.
+        app.select_sidebar_rows(healthy[1], SelectionIntent::Toggle);
+        for delete in [
+            SidebarAction::DeleteSelectedRows,
+            SidebarAction::DeleteRow(gone),
+        ] {
+            app.status = None;
+            app.notices.clear();
+            drop(app.update(Message::Sidebar(delete)));
+            let said = &app
+                .notices
+                .entries
+                .back()
+                .expect("unreadable deletion notice")
+                .notice
+                .message;
+            assert!(said.contains("couldn't be read"), "{said}");
+            assert!(app.sidebar_selection_ui.dialog.is_none());
+            assert!(!app.project_ui.modal_open());
+        }
+    }
+
+    /// A main checkout selected with worktrees stays, and they still go.
+    #[test]
+    fn a_main_checkout_is_left_out_of_a_group() {
+        let (mut app, _directory) = select_worktrees();
+        let linked = app.sidebar_state.selected_rows(&app.visible_sidebar_rows());
+        let project = &app.sidebar_model.projects[0];
+        let main = SelectionRow::Worktree(project.id, project.worktrees[0].id);
+        app.select_sidebar_rows(main, SelectionIntent::Toggle);
+        drop(app.begin_sidebar_group_delete());
+        let dialog = app.sidebar_selection_ui.dialog.take().unwrap();
+        let named = dialog.targets.iter().map(|target| target.row);
+        assert_eq!(named.collect::<Vec<_>>(), linked);
+        assert_eq!((dialog.blocked(), dialog.left_out.main), (0, 1));
+
+        for row in linked {
+            app.select_sidebar_rows(row, SelectionIntent::Toggle);
+        }
+        drop(app.begin_sidebar_group_delete());
+        assert_eq!(app.status.as_ref().unwrap().message, MAIN_CHECKOUT_STAYS);
+        assert!(app.sidebar_selection_ui.dialog.is_none());
+        assert!(!app.project_ui.modal_open());
+    }
+
+    /// A folder that goes missing while the question is open holds the group,
+    /// and asking again leaves its worktree out.
+    #[test]
+    fn a_project_that_goes_under_a_group_question_holds_it() {
+        let (mut app, _directory) = select_worktrees();
+        select_a_gone_worktree(&mut app);
+        app.sidebar_model.projects[1].unreachable = None;
+        drop(app.begin_sidebar_group_delete());
+        let ids = app
+            .sidebar_selection_ui
+            .dialog
+            .as_ref()
+            .unwrap()
+            .worktrees()
+            .map(|(_, worktree, _)| worktree)
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), 3);
+        for id in &ids {
+            app.project_ui
+                .answer_deletion_check(*id, worktree_deletion::Answer::clean());
+        }
+        app.sidebar_model.projects[1].unreachable = Some("No folder found at /gone".into());
+        drop(app.update_sidebar_selection(Action::Confirm));
+        let dialog = app.sidebar_selection_ui.dialog.as_ref().unwrap();
+        assert_eq!(dialog.blocked(), 1);
+        assert!(!app.project_ui.deletion_running());
+
+        drop(app.update_sidebar_selection(Action::Dismiss));
+        drop(app.begin_sidebar_group_delete());
+        let dialog = app.sidebar_selection_ui.dialog.as_ref().unwrap();
+        assert_eq!((dialog.targets.len(), dialog.left_out.unreadable), (2, 1));
+    }
+
     /// Selected channels in creation order, whatever order the sidebar
     /// lists them in.
     fn selected(app: &Cagents) -> Vec<ChannelId> {
@@ -233,9 +370,11 @@ pub(in crate::app) mod tests {
             app.sidebar_keyboard_neighbor(active, Named::ArrowDown),
             Some(SelectionRow::Project(next))
         );
+        let outside = app.sidebar_model.other_folders.last().unwrap().id;
         assert_eq!(
             app.sidebar_keyboard_neighbor(active, Named::End),
-            Some(SelectionRow::Project(next))
+            Some(SelectionRow::Card(outside)),
+            "the panes outside every project come last"
         );
         assert_eq!(
             app.sidebar_keyboard_neighbor(active, Named::Home),
@@ -478,7 +617,19 @@ pub(in crate::app) mod tests {
             );
             assert_eq!(app.sidebar_selection_focus(), blocked.then(close_focus_id));
         }
-        for lost in [false, true] {
+        use crate::worktree_deletion::SessionKind;
+        let clean = worktree_deletion::Answer::clean;
+        for (answer, focus) in [
+            (clean(), focus_id()),
+            (
+                project_ui::tests::losing_a_nested_repository(),
+                close_focus_id(),
+            ),
+            (
+                project_ui::tests::hosting(SessionKind::Terminal),
+                close_focus_id(),
+            ),
+        ] {
             let (mut app, _directory) = select_worktrees();
             app.settings.set_asks(skip, false);
             drop(app.begin_sidebar_group_delete());
@@ -493,20 +644,9 @@ pub(in crate::app) mod tests {
             let [.., first, second] = ids.as_slice() else {
                 panic!("two linked worktrees")
             };
-            let clean = worktree_deletion::Answer::clean;
             app.project_ui.answer_deletion_check(*first, clean());
-            app.project_ui.answer_deletion_check(
-                *second,
-                if lost {
-                    project_ui::tests::losing_a_nested_repository()
-                } else {
-                    clean()
-                },
-            );
-            assert_eq!(
-                app.sidebar_selection_focus(),
-                Some(if lost { close_focus_id() } else { focus_id() })
-            );
+            app.project_ui.answer_deletion_check(*second, answer);
+            assert_eq!(app.sidebar_selection_focus(), Some(focus));
         }
     }
 
@@ -1079,10 +1219,46 @@ struct Target {
 #[derive(Debug)]
 pub(super) struct Dialog {
     targets: Vec<Target>,
+    left_out: LeftOut,
     error: Option<String>,
     /// Ends the checks of its worktrees with the dialog.
     _checks: Vec<iced::task::Handle>,
 }
+
+/// The selected worktrees a deletion leaves alone, holding up none of the
+/// others.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct LeftOut {
+    /// Their projects can't be read.
+    unreadable: usize,
+    /// They are main checkouts.
+    main: usize,
+}
+
+impl LeftOut {
+    /// What the confirmation says of them.
+    pub(super) fn notes(self) -> impl Iterator<Item = String> {
+        let unreadable = match self.unreadable {
+            0 => None,
+            1 => Some(
+                "Another selected worktree stays, because its project couldn't be read.".to_owned(),
+            ),
+            count => Some(format!(
+                "{count} other selected worktrees stay, because their projects couldn't be read."
+            )),
+        };
+        let main = match self.main {
+            0 => None,
+            1 => Some("The selected main checkout stays, because it can't be deleted.".to_owned()),
+            count => Some(format!(
+                "{count} selected main checkouts stay, because they can't be deleted."
+            )),
+        };
+        unreadable.into_iter().chain(main)
+    }
+}
+
+const MAIN_CHECKOUT_STAYS: &str = "The main checkout can't be deleted.";
 
 impl Dialog {
     fn kind(&self) -> SelectionRow {
@@ -1149,7 +1325,8 @@ impl Cagents {
     }
 
     /// The control of the heading `row` is listed under: its project's, or that
-    /// of the Attention list's Working section.
+    /// of the Attention list's Working section. A pane outside every project has
+    /// none to go to.
     pub(super) fn sidebar_row_heading(&self, row: SelectionRow) -> Option<widget::Id> {
         let rows = self.visible_sidebar_rows();
         let index = rows.iter().position(|candidate| *candidate == row)?;
@@ -1159,8 +1336,12 @@ impl Cagents {
             self.projects_sidebar_mode() == SidebarMode::Compact,
             row,
         );
-        if place == Some(sidebar::PaneRowPlace::InProgress) {
-            return Some(sidebar::in_progress_focus_id());
+        match place {
+            Some(sidebar::PaneRowPlace::InProgress) => {
+                return Some(sidebar::in_progress_focus_id());
+            }
+            Some(sidebar::PaneRowPlace::OtherFolders) => return None,
+            Some(sidebar::PaneRowPlace::Project(_)) | None => {}
         }
         rows[..index]
             .iter()
@@ -1249,20 +1430,9 @@ impl Cagents {
                 })
             }
             SelectionRow::Worktree(project_id, worktree_id)
-                if self
-                    .sidebar_model
-                    .project(project_id)
-                    .is_some_and(|project| {
-                        project.worktrees.iter().any(|worktree| {
-                            worktree.id == worktree_id
-                                && project.is_primary_worktree(&worktree.path)
-                        })
-                    }) =>
+                if self.is_main_checkout(project_id, worktree_id) =>
             {
-                self.status = Some(TransientNotice::warning(
-                    Raised::Asked,
-                    "The main checkout can't be deleted.",
-                ));
+                self.status = Some(TransientNotice::warning(Raised::Asked, MAIN_CHECKOUT_STAYS));
                 Task::none()
             }
             SelectionRow::Worktree(project_id, worktree_id) => {
@@ -1278,6 +1448,15 @@ impl Cagents {
             // A pane row only points at a pane; the sidebar never closes it.
             SelectionRow::Card(_) => Task::none(),
         }
+    }
+
+    fn is_main_checkout(&self, project: ProjectId, worktree: WorktreeId) -> bool {
+        self.sidebar_model.project(project).is_some_and(|project| {
+            project
+                .worktrees
+                .iter()
+                .any(|row| row.id == worktree && project.is_primary_worktree(&row.path))
+        })
     }
 
     fn selected_row_target(&self, row: SelectionRow) -> Result<Target, String> {
@@ -1348,8 +1527,8 @@ impl Cagents {
 
     /// Where the open group question takes the keyboard: its deletion, or
     /// Cancel while something blocks that, changed under the last answer, or
-    /// would lose uncommitted work. Blockers clear in the background, so they
-    /// are read afresh, as the dialog reads them.
+    /// would lose uncommitted work or close a terminal. Blockers clear in the
+    /// background, so they are read afresh, as the dialog reads them.
     pub(super) fn sidebar_selection_focus(&self) -> Option<widget::Id> {
         let dialog = self.sidebar_selection_ui.dialog.as_ref()?;
         let ready = dialog.error.is_none()
@@ -1357,7 +1536,7 @@ impl Cagents {
                 self.selected_row_target(target.row)
                     .is_ok_and(|current| current.blocker.is_none())
             })
-            && self.worktree_deletion_expected(
+            && self.group_deletion_expected(
                 &dialog
                     .worktrees()
                     .map(|(_, worktree, path)| (worktree, path))
@@ -1383,11 +1562,9 @@ impl Cagents {
     pub(super) fn begin_sidebar_group_delete(&mut self) -> Task<Message> {
         let visible = self.visible_sidebar_rows();
         self.sidebar_state.prune_row_selection(&visible);
-        let selected = self.sidebar_state.selected_rows(&visible);
-        let first = match selected.as_slice() {
-            [] => return Task::none(),
-            [only] => return self.delete_sidebar_row(*only),
-            [first, ..] => *first,
+        let mut selected = self.sidebar_state.selected_rows(&visible);
+        let Some(&first) = selected.first() else {
+            return Task::none();
         };
         if selected
             .iter()
@@ -1398,6 +1575,37 @@ impl Cagents {
                 "Select only projects, worktrees, or channels to delete together.",
             ));
             return Task::none();
+        }
+        // As the row's menu counts them.
+        let mut left_out = LeftOut::default();
+        let mut refusal = None;
+        selected.retain(|row| {
+            let SelectionRow::Worktree(project, worktree) = *row else {
+                return true;
+            };
+            let reason = if let Some(reason) = self.unreadable_deletion_blocker(project) {
+                left_out.unreadable += 1;
+                reason
+            } else if self.is_main_checkout(project, worktree) {
+                left_out.main += 1;
+                MAIN_CHECKOUT_STAYS
+            } else {
+                return true;
+            };
+            refusal.get_or_insert(reason);
+            false
+        });
+        match selected.as_slice() {
+            [] => {
+                self.status = refusal.map(|reason| TransientNotice::warning(Raised::Asked, reason));
+                return Task::none();
+            }
+            [only] => {
+                let ask = self.delete_sidebar_row(*only);
+                self.project_ui.leave_out(left_out);
+                return ask;
+            }
+            _ => {}
         }
         let (check, checks) = self.check_worktree_deletions(
             selected.iter().filter_map(|row| match row {
@@ -1414,6 +1622,7 @@ impl Cagents {
             Ok(targets) => {
                 let dialog = Dialog {
                     targets,
+                    left_out,
                     error: None,
                     _checks: checks,
                 };
@@ -1681,7 +1890,9 @@ impl Cagents {
                 .zip(blockers.iter().cloned())
                 .map(|(target, blocker)| {
                     let worktree = match target.row {
-                        SelectionRow::Worktree(_, worktree) => Some(worktree),
+                        SelectionRow::Worktree(_, worktree) => {
+                            Some((worktree, target.directory.as_path()))
+                        }
                         _ => None,
                     };
                     self.group_member_view(&target.label, &target.detail, blocker, worktree)
@@ -1710,6 +1921,7 @@ impl Cagents {
             rows.push(super::notice_body(error.as_str()));
         }
         rows.push(dialog_ui::scrolled_region(members, 240.0));
+        rows.extend(dialog.left_out.notes().map(super::notice_detail));
         let refused =
             self.worktree_deletion_refused(dialog.worktrees().map(|(_, worktree, _)| worktree));
         if refused {

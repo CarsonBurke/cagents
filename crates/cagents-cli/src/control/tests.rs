@@ -324,6 +324,34 @@ fn a_held_account_list_is_a_refusal_in_its_own_words() {
     );
 }
 
+#[test]
+fn reply_timeout_maps_to_request_error_timed_out_but_not_before_send() {
+    use cagents::terminal_ipc::FrameError;
+
+    let make_timeout = || ControlError::ReplyTimeout {
+        timeout: Duration::from_secs(30),
+        error: FrameError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out",
+        )),
+    };
+    let timed_out = RequestError::from(make_timeout());
+    assert!(
+        matches!(&timed_out, RequestError::TimedOut(message) if message.contains("30 s")),
+        "{timed_out:?}"
+    );
+    let not_sent = RequestError::from(ControlError::NotSent(Box::new(make_timeout())));
+    assert!(
+        matches!(&not_sent, RequestError::Failed(message) if message.contains("30 s")),
+        "{not_sent:?}"
+    );
+    let before_send = RequestError::before_send(make_timeout());
+    assert!(
+        matches!(&before_send, RequestError::Failed(message) if message.contains("30 s")),
+        "{before_send:?}"
+    );
+}
+
 /// The installed coordinator, not an older owner's updater, chooses who
 /// performs the update: an older updater would apply its own preflight.
 /// Daemon lifecycle verbs still reach the owner's matched CLI.

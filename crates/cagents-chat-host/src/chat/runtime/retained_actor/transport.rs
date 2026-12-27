@@ -1422,6 +1422,12 @@ impl RemoteActor {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn forget_end_fixture(&self) {
+        *self.0.final_snapshot.lock().unwrap() = None;
+        *self.0.final_newest.lock().unwrap() = None;
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn chat_fixture(&self) -> crate::model::TerminalId {
         self.0.source.id
     }

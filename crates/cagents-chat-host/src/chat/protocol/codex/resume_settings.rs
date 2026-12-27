@@ -182,8 +182,8 @@ use super::confirmed::built_in;
 use super::mode_switch::{NO_MODE, UNKNOWN_PROFILE};
 use super::{
     Codex, Event, Pending, SANDBOXES, Step, WORKSPACE_WRITE, beyond_limits, beyond_sandbox, chat,
-    permission_mode, permission_settings, rollout, sandbox_limit, session_notice, string,
-    thread_name,
+    on_failure, permission_mode, permission_settings, rollout, sandbox_limit, session_notice,
+    string, thread_name,
 };
 use crate::agent::Provider;
 use crate::chat::protocol::RecordedMode;
@@ -517,6 +517,15 @@ impl ResumeSettings {
         permission_mode(&approval, &json!({"type":sandbox}))
     }
 
+    /// Asks as [`on_failure`] tells where these have that policy, and gives the
+    /// mode they made with it.
+    pub(super) fn leave_on_failure(&mut self) -> Option<String> {
+        let mode = self.mode();
+        on_failure::leave(&mut self.approval, &mut self.reviewer)
+            .then_some(mode)
+            .flatten()
+    }
+
     /// The settings of thread `id` that Codex recorded last, over all of its
     /// rollouts. Where they don't tell which are the last, as one can't be read
     /// or names no time, the narrowest of them count. A search that fails finds
@@ -771,8 +780,9 @@ impl ResumeSettings {
             recorded.approval.as_str(),
             None | Some("untrusted" | "on-request" | "never")
         ) {
-            // One Codex no longer has.
+            // One Codex no longer has. Its own reviewer never answered under it.
             recorded.approval = "on-request".into();
+            recorded.reviewer = "user".into();
         }
         recorded.profile = own(&settings["active_permission_profile"]["id"]);
         // A sandbox reads everything, and has no other access than these two.
@@ -1131,6 +1141,7 @@ impl Codex {
             id: id.into(),
             title: thread_name(&thread["name"]),
         });
+        self.drop_startup_stop_quietly();
         step.events.push(Event::Status {
             busy: false,
             detail: "Connected to Codex".into(),
@@ -1154,6 +1165,7 @@ impl Codex {
         }
         self.attached = false;
         self.ready = false;
+        self.disconnected = false;
         step.events.push(Event::Ready(false));
         self.opening = Some(settings);
         if self.thread.is_none() {
@@ -3728,17 +3740,23 @@ mod tests {
         }
     }
 
+    /// `record` with `by` as who answers approvals.
+    fn reviewed_by(record: &str, by: &str) -> String {
+        let field = format!(r#""approvals_reviewer":"{by}","permission_profile""#);
+        record.replace(r#""permission_profile""#, &field)
+    }
+
     #[test]
     fn who_answers_approvals_is_named_with_the_rest() {
         let recorded = changed(THREAD, "on-request", READ_ONLY, "null");
-        let reviewed = |by: &str| {
-            let field = format!(r#""approvals_reviewer":"{by}","permission_profile""#);
-            recorded.replace(r#""permission_profile""#, &field)
-        };
+        let reviewed = |by: &str| reviewed_by(&recorded, by);
+        // Under this one the person answered, whoever was named.
+        let on_failure = changed(THREAD, "on-failure", READ_ONLY, "null");
         for (record, asked) in [
             (reviewed("auto_review"), "auto_review"),
             (reviewed("user"), "user"),
             (recorded.clone(), "user"),
+            (reviewed_by(&on_failure, "auto_review"), "user"),
         ] {
             let params = Chat::of(&[record]).resumes(&no_profile());
             assert_eq!(params["approvalsReviewer"], asked);
@@ -4240,6 +4258,90 @@ mod tests {
             assert_eq!(turns.len(), 1);
             assert_eq!(turns[0]["params"]["threadId"], CHILD);
         }
+    }
+
+    /// What a Codex without the policy `on-failure` answers where a thread is
+    /// asked for with it.
+    const NO_ON_FAILURE: &str = "Invalid request: unknown variant `on-failure`, expected one of `untrusted`, `on-request`, `granular`, `never`";
+
+    #[test]
+    fn a_chat_saved_with_on_failure_is_resumed_with_on_request_where_codex_refuses_that() {
+        let mut chat = Chat::of(&[]);
+        chat.codex
+            .await_permission_mode("on-failure/workspace-write");
+        let first = chat.resumes(&no_profile());
+        let asked =
+            |approval: &str| json!([approval, "workspace-write", workspace(&[], false, true)]);
+        assert_eq!(named(&first), asked("on-failure"));
+
+        let refused = chat.refuse("thread/resume", -32600, NO_ON_FAILURE);
+        assert!(refused.events.is_empty());
+        assert_eq!(chat.sent("thread/resume").len(), 2);
+        let second = chat.last("thread/resume")["params"].clone();
+        assert_eq!(named(&second), asked("on-request"));
+        assert_eq!(second["approvalsReviewer"], "user");
+        let opened = chat.opened("idle", told("on-request", json!({"type":"workspaceWrite"})));
+        assert!(says(&opened, "“Workspace write, ask on failure”"));
+        assert!(says(&opened, "“Workspace write” instead"));
+        assert!(!says(&opened, CHOOSE) && !says(&opened, DIFFERS));
+        assert_eq!(chat.shown.as_deref(), Some("workspaceWrite"));
+        chat.takes_input();
+    }
+
+    /// Codex's own reviewer answers under `on-request`, and never did under
+    /// `on-failure`.
+    #[test]
+    fn settings_that_leave_on_failure_have_the_person_answer() {
+        let of = |approval: &str| {
+            let policy = json!({"type":"workspace-write"});
+            ResumeSettings::of_policy(&json!(approval), &json!("auto_review"), &policy, &[])
+        };
+        let mut settings = of("on-failure");
+        assert!(settings.leave_on_failure().is_some());
+        assert_eq!(
+            (settings.approval, settings.reviewer),
+            (json!("on-request"), json!("user"))
+        );
+        let mut settings = of("on-request");
+        assert!(settings.leave_on_failure().is_none());
+        assert_eq!(settings.reviewer, "auto_review");
+    }
+
+    #[test]
+    fn a_chat_never_used_starts_with_on_request_where_codex_refuses_on_failure() {
+        let mut chat = Chat::of(&[]);
+        chat.codex.await_permission_mode("on-failure/read-only");
+        chat.resumes(&no_profile());
+        chat.refuse("thread/resume", -32600, NO_ON_FAILURE);
+        chat.has_nothing_saved();
+        assert_eq!(chat.shown.as_deref(), Some("readOnly"));
+
+        // The same where Codex refuses it only as the first message starts one.
+        let mut chat = Chat::of(&[]);
+        chat.codex.await_permission_mode("on-failure/read-only");
+        chat.resumes(&no_profile());
+        chat.has_nothing_saved();
+        assert_eq!(chat.shown.as_deref(), Some("on-failure/read-only"));
+        chat.starts_anew(&no_profile());
+        let refused = chat.refuse("thread/start", -32600, NO_ON_FAILURE);
+        assert!(refused.prompt_acknowledgement.is_none());
+        let start = chat.last("thread/start");
+        assert_eq!(start["params"]["approvalPolicy"], "on-request");
+        assert_eq!(start["params"]["sandbox"], "read-only");
+        let mut settings = read_only();
+        settings["thread"] =
+            json!({"id":CHILD,"status":{"type":"idle"},"canAcceptDirectInput":true});
+        let step = chat.reply("thread/start", settings);
+        let opened = chat.set_up(step);
+        assert!(says(&opened, "“Read only, ask on failure”"));
+        // The message that waited goes out, and nothing asks for `on-failure`.
+        for update in chat.updates() {
+            assert_eq!(update["approvalPolicy"], "on-request");
+        }
+        chat.reply("thread/settings/update", json!({}));
+        let turns = chat.sent("turn/start");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["params"]["threadId"], CHILD);
     }
 
     #[test]

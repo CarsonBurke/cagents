@@ -70,7 +70,7 @@ pub(super) use transcript::{Conversation, Rollouts, conversation, conversation_i
 pub(super) mod working_directory;
 pub(super) use ownership::{
     AutomationRelease, Reconciliation, cancel_agent_run_under_control, interactive_unless,
-    reconcile_agent_run_under_control, take_over,
+    reconcile_agent_run_under_control, refuse_widened, take_over,
 };
 #[cfg(test)]
 pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
@@ -92,6 +92,18 @@ pub(super) fn registry(host: &SharedHost) -> Result<SharedRegistry, String> {
 
 pub(super) fn origin(host: &SharedHost, authority: &Authority) -> Result<Origin, String> {
     caller(host, authority).map(|(origin, _)| origin)
+}
+
+/// How many agent slots are currently held across the daemon, and how many of
+/// those are unacknowledged interrupted runs (total and the caller's own).
+pub(in crate::host) fn slot_occupancy(
+    host: &SharedHost,
+    authority: &Authority,
+) -> Result<crate::agent_execution::concurrency::SlotOccupancy, String> {
+    let origin = origin(host, authority)?;
+    let registry = registry(host)?;
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    store.slot_occupancy(&origin)
 }
 
 /// The caller's origin, keyed by its lineage, and the exact live session its
@@ -1185,6 +1197,14 @@ fn accept_with_acknowledgment(
         let start = start_with_interrupt(host, &previous, false);
         return Ok((without_slot_taken(&registry, previous), start));
     }
+    // Refused before earlier messages are handed over, and again where the
+    // prompt is accepted.
+    let ceiling = caller_ceiling(host, authority)?;
+    refuse_widened(
+        &registry.lock().unwrap_or_else(|p| p.into_inner()),
+        ceiling.as_ref(),
+        agent,
+    )?;
     // Messages sent to the agent earlier become runs first, so its runs keep
     // the order they were accepted in, behind one that interrupts. One sent
     // meanwhile is handed over too.
@@ -1210,6 +1230,7 @@ fn accept_with_acknowledgment(
             {
                 retry.require_current(host, &store, &origin)?;
             }
+            refuse_widened(&store, ceiling.as_ref(), agent)?;
             // Nothing waits ahead of a prompt that goes on from an
             // interrupted run.
             if interrupt && acknowledge_interrupted.is_none() {
@@ -5896,7 +5917,7 @@ pub(in crate::host) fn session_listing(
     directory::listing_with_answerers(host, authority, listed, answerers)
 }
 
-/// What every hosted agent is doing; see
+/// What every agent is doing that is hosted or was stopped by something; see
 /// [`crate::terminal_ipc::named::AgentStandings`].
 pub(in crate::host) fn standings(
     host: &SharedHost,
@@ -6798,6 +6819,10 @@ fn control(
                 return Err(why);
             }
             let widens = answer_widens(request, &action);
+            // An owner gives no more than it may, so only another agent's
+            // answer can.
+            let given = stranger
+                .and_then(|_| ownership::widening(target.provider(), request, choice, &answers));
             let command = Command::Answer {
                 request_id: request_id.clone(),
                 action,
@@ -6813,16 +6838,24 @@ fn control(
                 })?;
             } else {
                 let chat = target.session().ok_or(NO_LIVE_PROVIDER)?;
-                submit_answer(host, chat, handle, widens, || {
-                    if widens {
-                        rights.still_hold(host, authority)?;
+                let answer = || {
+                    submit_answer(host, chat, handle, widens, || {
+                        if widens {
+                            rights.still_hold(host, authority)?;
+                        }
+                        if policy.is_limited() {
+                            handle.answer_by_agent(command)
+                        } else {
+                            handle.try_command(command)
+                        }
+                    })
+                };
+                match (&target, given) {
+                    (Target::Agent(agent, _), Some(given)) => {
+                        ownership::widen(host, agent, given, answer)?;
                     }
-                    if policy.is_limited() {
-                        handle.answer_by_agent(command)
-                    } else {
-                        handle.try_command(command)
-                    }
-                })?;
+                    _ => answer()?,
+                }
             }
             if let Some(synchronization) = synchronization {
                 torture_fault::hit(torture_fault::APPROVAL_AFTER_PROVIDER_BEFORE_SYNC);
@@ -7552,6 +7585,9 @@ fn operate_console(
                 return Err(String::from(error).into());
             }
             if let Some(mode) = mode {
+                if operator == Operator::Person {
+                    ownership::person_chose_mode(registry, id);
+                }
                 continuation::mode_chosen(host, terminal.id, &handle, mode);
             }
             Ok(Reply::Console(None))

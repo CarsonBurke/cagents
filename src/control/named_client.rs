@@ -190,6 +190,25 @@ impl ControlClient {
         .transpose()
     }
 
+    /// Reads the non-secret model catalog across configured providers and
+    /// accounts; see [`crate::terminal_ipc::named::ModelCatalog`]. `Ok(None)`
+    /// from a daemon that predates it.
+    pub fn model_catalog(
+        &mut self,
+        request: crate::terminal_ipc::named::ModelCatalog,
+        deadline: Option<Instant>,
+    ) -> Result<Option<crate::model_catalog::Report>, ControlError> {
+        let timeout = if request.refresh {
+            ACCOUNT_MODELS_TIMEOUT
+        } else {
+            super::IO_TIMEOUT
+        };
+        let deadline = deadline.unwrap_or_else(|| Instant::now() + timeout);
+        Ok(self
+            .request_named_until(request, deadline)?
+            .map(|reply| reply.0))
+    }
+
     /// Offers a device's daemon this computer's desktop for its notices; see
     /// [`crate::terminal_ipc::named::PresentNotices`]. `Ok(None)` from a
     /// daemon that predates it, which shows them on its own desktop.
@@ -579,6 +598,24 @@ impl ControlClient {
             None => self.request_named(request)?,
         };
         Ok(reply.unwrap_or_default().0)
+    }
+
+    /// How many agent slots are currently held across the daemon, and how many
+    /// of those are unacknowledged interrupted runs; see
+    /// [`crate::terminal_ipc::named::AgentSlots`]. `None` from a daemon that
+    /// predates it.
+    pub fn agent_slots(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+    ) -> Result<Option<crate::agent_execution::concurrency::SlotOccupancy>, ControlError> {
+        use crate::terminal_ipc::named::AgentSlots;
+        if !self.supports(AgentSlots::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        Ok(self
+            .request_named(AgentSlots { authority })?
+            .map(|reply| reply.0))
     }
 
     /// Unix milliseconds when each currently pending request was first

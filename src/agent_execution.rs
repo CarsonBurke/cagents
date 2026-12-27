@@ -1198,6 +1198,12 @@ pub struct Interrupted {
     pub next: Option<RunId>,
 }
 
+/// How the daemon's refusal to resume begins where no conversation is left
+/// under the name given, as after the person closed its agent. One that is
+/// open still, such as in a terminal's pane, is refused in other words.
+/// Clients know it by exactly this text.
+pub const NO_CONVERSATION: &str = "No session or agent matches";
+
 /// The diagnostic of a run accepted while every agent slot was taken. It
 /// waits, unsent, holding none, and the diagnostic goes once it takes one. The
 /// daemon knows such a run by exactly this text.
@@ -1816,6 +1822,16 @@ mod tests {
         assert_eq!(
             request(Provider::Antigravity, "never").validate(),
             Err("Antigravity has no permission mode \"never\"; choose default, acceptEdits, auto, plan or bypassPermissions".into())
+        );
+        // Codex's `on-failure` is still taken where it was saved, but no longer
+        // named, as newer versions of Codex refuse it (#10147).
+        assert_eq!(
+            request(Provider::Codex, "on-failure/read-only").validate(),
+            Ok(())
+        );
+        assert_eq!(
+            request(Provider::Codex, "plan").validate(),
+            Err("Codex has no permission mode \"plan\"; choose untrusted, on-request or never, each optionally followed by /read-only, /workspace-write or /danger-full-access".into())
         );
         // Muse's "Deny unmatched actions" has no terminal option, but is a
         // mode of its native conversation.

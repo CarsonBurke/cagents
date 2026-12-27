@@ -94,10 +94,10 @@ use project_list::{
     worktree_status, worktree_tooltip, worktree_view,
 };
 use project_list::{
-    ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
-    folder_root, footer, lists_kept_attention_rows, ordered_members, pinned_header_fill,
-    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
-    worktree_group_focus_id,
+    ChannelOffers, FileMenus, Listing, OTHER_FOLDERS, ProjectMenus, WorktreeRowState,
+    file_context_controls, folder_root, footer, lists_kept_attention_rows, ordered_members,
+    pinned_header_fill, primary_worktree_id, pull_how_focus_id, scheduled_line,
+    sidebar_scroll_direction, worktree_group_focus_id,
 };
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
@@ -308,6 +308,8 @@ pub struct SidebarModel {
     /// Whether the workspace shows the start page, which has the button that
     /// opens a first folder, so an empty list offers none of its own.
     pub beside_start_page: bool,
+    /// Whether `device` has yet to answer, and its projects with it.
+    pub awaiting_device: bool,
     /// Whether the daemon keeps a steward queue, which a worktree's menu then
     /// offers to put its work on.
     pub steward_queue: bool,
@@ -318,6 +320,10 @@ pub struct SidebarModel {
     /// Each is drawn where its project will sort once it loads; see
     /// [`Self::project_ranks`].
     pub unavailable_projects: SharedRevisioned<Vec<UnavailableProject>>,
+    /// The open panes no channel and no project above holds, one per
+    /// conversation, in workspace order, which the list names after the
+    /// projects. [`Self::set_panes`] fills these too.
+    pub other_folders: SharedRevisioned<Vec<SidebarCard>>,
     /// Each arranged project's place in the order the sidebar was last sorted
     /// by, by repository. Projects without one follow, by path. It is kept
     /// apart from `projects` because an unavailable project has no row there
@@ -345,6 +351,25 @@ fn same_path_as(path: &Path) -> impl Fn(&Path) -> bool {
 impl SidebarModel {
     pub fn has_project_rows(&self) -> bool {
         !self.projects.is_empty() || !self.unavailable_projects.is_empty()
+    }
+
+    /// What a list with no project shows in place of one.
+    pub(crate) fn first_project_state(&self) -> &SidebarDataState {
+        if self.awaiting_device && !self.has_project_rows() {
+            &SidebarDataState::Loading
+        } else {
+            &self.data_state
+        }
+    }
+
+    /// Whether the list has a row a filter could keep or drop.
+    pub(crate) fn has_filtered_rows(&self) -> bool {
+        !self.projects.is_empty() || !self.other_folders.is_empty()
+    }
+
+    /// Whether the list has any row at all, before a filter or a search.
+    pub fn has_rows(&self) -> bool {
+        self.has_project_rows() || !self.other_folders.is_empty()
     }
 
     /// Apply timestamps from successful, persisted worktree creation journals.
@@ -500,12 +525,14 @@ impl SidebarModel {
             data_state: SidebarDataState::Ready,
             projects: projects.into(),
             unavailable_projects: SharedRevisioned::default(),
+            other_folders: SharedRevisioned::default(),
             project_ranks: SharedRevisioned::default(),
             source_control: None,
             external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
             beside_start_page: false,
+            awaiting_device: false,
             steward_queue: false,
         }
     }
@@ -529,12 +556,14 @@ impl SidebarModel {
             data_state: SidebarDataState::Error(message.into()),
             projects: SharedRevisioned::default(),
             unavailable_projects: SharedRevisioned::default(),
+            other_folders: SharedRevisioned::default(),
             project_ranks: SharedRevisioned::default(),
             source_control: None,
             external_editors: SharedRevisioned::default(),
             file_management: false,
             device: None,
             beside_start_page: false,
+            awaiting_device: false,
             steward_queue: false,
         }
     }
@@ -544,6 +573,8 @@ impl SidebarModel {
             editors: &self.external_editors,
             device: self.device.as_deref(),
             primary: false,
+            unreadable: false,
+            selected_undeletable: 0,
             known_pull_request: false,
             unborn: false,
             steward: self.steward_queue,
@@ -626,19 +657,21 @@ impl SidebarModel {
 
     /// The projects whose [`SidebarProject::panes`] no longer match the
     /// state's last attention projection, or name a pane other than `title`
-    /// does now. A title report usually changes no row, so this compares in
-    /// place and allocates nothing per row; only the projects it returns
-    /// need [`Self::set_panes`].
+    /// does now; `None` stands for [`Self::other_folders`]. A title report
+    /// usually changes no row, so this compares in place and allocates
+    /// nothing per row; only the projects it returns need
+    /// [`Self::set_panes`].
     pub fn stale_panes<'t>(
         &self,
         state: &SidebarState,
         mut title: impl FnMut(CardId) -> Option<&'t str>,
-    ) -> Vec<ProjectId> {
+    ) -> Vec<Option<ProjectId>> {
         // Each project's rows, and how many of them the projection matched.
-        let mut matched: HashMap<ProjectId, (&[SidebarCard], usize)> = self
+        let mut matched: HashMap<Option<ProjectId>, (&[SidebarCard], usize)> = self
             .projects
             .iter()
-            .map(|project| (project.id, (project.panes.as_slice(), 0)))
+            .map(|project| (Some(project.id), (project.panes.as_slice(), 0)))
+            .chain([(None, (self.other_folders.as_slice(), 0))])
             .collect();
         let mut stale = BTreeSet::new();
         for card in state.projected_cards() {
@@ -662,19 +695,19 @@ impl SidebarModel {
         stale.into_iter().collect()
     }
 
-    /// Rebuilds the [`SidebarProject::panes`] of `projects` from the state's
-    /// last attention projection; see [`Self::stale_panes`]. `title` names a
-    /// card as its pane does; a card it cannot name gets no row. Unchanged
-    /// rows are kept.
+    /// Rebuilds the [`SidebarProject::panes`] of `projects`, and for `None`
+    /// [`Self::other_folders`], from the state's last attention projection;
+    /// see [`Self::stale_panes`]. `title` names a card as its pane does; a
+    /// card it cannot name gets no row. Unchanged rows are kept.
     pub fn set_panes(
         &mut self,
         state: &SidebarState,
-        projects: &[ProjectId],
+        projects: &[Option<ProjectId>],
         mut title: impl FnMut(CardId) -> Option<String>,
     ) {
         // Every open pane has a row, so gather each project's once rather
         // than scanning them all for every project.
-        let mut projected: HashMap<ProjectId, Vec<&ProjectedCard>> = HashMap::new();
+        let mut projected: HashMap<Option<ProjectId>, Vec<&ProjectedCard>> = HashMap::new();
         for card in state
             .projected_cards()
             .iter()
@@ -682,34 +715,48 @@ impl SidebarModel {
         {
             projected.entry(card.project).or_default().push(card);
         }
-        for project in self
-            .projects
-            .iter_mut()
-            .filter(|project| projects.contains(&project.id))
-        {
-            let mut previous: HashMap<_, _> = std::mem::take(&mut project.panes)
+        let mut rebuild = |rows: &mut Vec<SidebarCard>, project: Option<ProjectId>| {
+            let mut previous: HashMap<_, _> = std::mem::take(rows)
                 .into_iter()
                 .map(|row| (row.id, row))
                 .collect();
-            project.panes = projected
-                .remove(&project.id)
+            *rows = projected
+                .remove(&project)
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|card| {
                     let title = title(card.card)?;
                     Some(match previous.remove(&card.card) {
                         Some(row) if row.shows(card, &title) => row,
-                        _ => SidebarCard::new(
-                            card.card,
-                            title,
-                            card.terminal,
-                            card.worktree,
-                            card.summary,
-                        )
-                        .with_provider(card.provider),
+                        _ => SidebarCard {
+                            folder: card.folder.clone().map(PaneFolder::new),
+                            ..SidebarCard::new(
+                                card.card,
+                                title,
+                                card.terminal,
+                                card.worktree,
+                                card.summary,
+                            )
+                            .with_provider(card.provider)
+                        },
                     })
                 })
                 .collect();
+        };
+        // Borrowing the projects to change them marks the whole list changed.
+        if projects.iter().any(Option::is_some) {
+            for project in self
+                .projects
+                .iter_mut()
+                .filter(|project| projects.contains(&Some(project.id)))
+            {
+                rebuild(&mut project.panes, Some(project.id));
+            }
+        }
+        if projects.contains(&None) {
+            let rows = &mut *self.other_folders;
+            rebuild(rows, None);
+            PaneFolder::tell_apart(rows);
         }
     }
 
@@ -788,6 +835,8 @@ pub struct UnavailableProject {
     pub name: String,
     pub repository: PathBuf,
     pub reason: String,
+    /// Optional raw technical cause shown behind a collapsed Details disclosure.
+    pub detail: Option<String>,
     /// Whether a read of the checkout is in flight.
     pub reloading: bool,
 }
@@ -889,6 +938,9 @@ pub struct SidebarProject {
     /// than an unreadable pane, so the reason travels on the project's own row
     /// and every other project stays listed beside it.
     pub unreachable: Option<String>,
+    /// Optional raw technical cause behind `unreachable`, shown only when the
+    /// user expands the row's Details disclosure.
+    pub unreachable_detail: Option<String>,
     /// What this project's read waits for, by the name the window's banner
     /// gives it, while that banner says it cannot be reached. Set by the
     /// application only for a read that lost its connection during such an
@@ -931,6 +983,7 @@ impl SidebarProject {
             operations,
             avatar,
             unreachable,
+            unreachable_detail,
             awaiting,
             reloading,
             chrome,
@@ -952,6 +1005,7 @@ impl SidebarProject {
             && *github_refusal == other.github_refusal
             && *reloading == other.reloading
             && *unreachable == other.unreachable
+            && *unreachable_detail == other.unreachable_detail
             && *awaiting == other.awaiting
             && *avatar == other.avatar
             && *operations == other.operations
@@ -1384,8 +1438,41 @@ pub struct SidebarCard {
     pub provider: Option<Provider>,
     pub worktree: Option<WorktreeId>,
     pub attention: AttentionSummary,
+    /// The folder a pane outside every listed project runs in, which its row
+    /// names in place of a checkout.
+    folder: Option<PaneFolder>,
     folded_title: Box<str>,
     open_id: Id,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PaneFolder {
+    path: PathBuf,
+    name: String,
+}
+
+impl PaneFolder {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            name: String::new(),
+        }
+    }
+
+    /// Names each row's folder by as much of its path as tells it from the
+    /// other rows' folders.
+    fn tell_apart(rows: &mut [SidebarCard]) {
+        let paths: Vec<_> = rows
+            .iter()
+            .filter_map(|row| Some(row.folder.as_ref()?.path.clone()))
+            .collect();
+        let names = cagents::folder_names::told_apart(paths.iter().map(PathBuf::as_path));
+        for folder in rows.iter_mut().filter_map(|row| row.folder.as_mut()) {
+            if let Some(name) = names.get(folder.path.as_path()) {
+                folder.name.clone_from(name);
+            }
+        }
+    }
 }
 
 impl SidebarCard {
@@ -1402,6 +1489,7 @@ impl SidebarCard {
             provider: None,
             worktree,
             attention,
+            folder: None,
             folded_title: fold(&title),
             open_id: card_open_id(id),
             title,
@@ -1428,19 +1516,42 @@ impl SidebarCard {
             && self.terminal == card.terminal
             && self.provider == card.provider
             && self.worktree == card.worktree
+            && self.folder.as_ref().map(|folder| &folder.path) == card.folder.as_ref()
             && self.attention == card.summary
     }
 
     /// How well the row matches a search: by its title, or by the checkout
-    /// it runs in, as that checkout's own row would.
-    fn search_rank(&self, project: &SidebarProject, query: &str) -> Option<usize> {
+    /// it runs in, as that checkout's own row would, or by its folder.
+    fn search_rank(&self, project: Option<&SidebarProject>, query: &str) -> Option<usize> {
         search_score(&self.folded_title, query)
             .into_iter()
             .chain(
-                self.checkout_row(project)
+                project
+                    .and_then(|project| self.checkout_row(project))
                     .and_then(|checkout| checkout.search_rank(query)),
             )
+            .chain(
+                self.folder_path()
+                    .and_then(|path| search_score(&fold(&path), query)),
+            )
             .min()
+    }
+
+    /// Where the pane runs, as its row says after its title: its checkout in
+    /// `project`, or else its folder.
+    fn place<'a>(&'a self, project: Option<&'a SidebarProject>) -> Option<&'a str> {
+        match project {
+            Some(project) => self.checkout(project),
+            None => self.folder.as_ref().map(|folder| folder.name.as_str()),
+        }
+    }
+
+    /// The whole path of the folder a pane outside every listed project runs
+    /// in.
+    fn folder_path(&self) -> Option<Cow<'_, str>> {
+        self.folder
+            .as_ref()
+            .map(|folder| crate::ui_controls::display_path(&folder.path))
     }
 
     /// The checkout the pane runs in, as that checkout's own row names it. A
@@ -1523,12 +1634,20 @@ impl SidebarProject {
             operations: Vec::new(),
             avatar: None,
             unreachable: None,
+            unreachable_detail: None,
             awaiting: None,
             reloading: false,
             pull_requests_revision: Revision::next(),
             pull_request_holds: crate::ui_controls::Holds::default(),
             chrome,
         }
+    }
+
+    /// Raw technical cause of [`Self::read_failure`], when one was captured.
+    pub fn read_failure_detail(&self) -> Option<&str> {
+        self.unreachable_detail
+            .as_deref()
+            .filter(|detail| !detail.is_empty() && self.read_failure().is_some())
     }
 
     pub fn with_kind(mut self, kind: ProjectKind) -> Self {
@@ -1980,6 +2099,8 @@ struct ProjectChrome {
     new_worktree_id: Id,
     new_channel_id: Id,
     retry_id: Id,
+    close_panes_id: Id,
+    error_details_id: Id,
     /// What its heading is called. Pressing it folds, opens or reads the
     /// project again, whichever its rows call for, so the name promises none
     /// of them.
@@ -2000,6 +2121,8 @@ impl ProjectChrome {
             new_worktree_id: entity_id("project.new_worktree", id),
             new_channel_id: entity_id("project.new_channel", id),
             retry_id: entity_id("project.retry", id),
+            close_panes_id: entity_id("project.close_panes", id),
+            error_details_id: entity_id("project.error_details", id),
             heading_name: format!("Project {name}").into_boxed_str(),
             collapse_name: format!("Collapse {name} project").into_boxed_str(),
             expand_name: format!("Expand {name} project").into_boxed_str(),
@@ -2382,6 +2505,28 @@ impl SidebarWorktree {
         if changed {
             self.refresh_status_chrome();
         }
+    }
+
+    /// Its row's name while its project can't be read. The changes and pull
+    /// request it had then may be long out of date, so it states neither.
+    fn unavailable_name(&self, has_panes: bool) -> String {
+        let branch = self.branch.as_deref().unwrap_or("Detached HEAD");
+        let name = format!("Open worktree {}, {branch}, unavailable", self.chrome.label);
+        if has_panes {
+            name
+        } else {
+            paneless_name(&name).into_string()
+        }
+    }
+
+    /// Its row's tooltip meanwhile, as [`Self::unavailable_name`] is its name.
+    fn unavailable_tooltip(&self) -> String {
+        format!(
+            "{}\nBranch: {}\n{}",
+            self.chrome.label,
+            self.branch.as_deref().unwrap_or("Detached HEAD"),
+            self.path.display()
+        )
     }
 
     fn refresh_status_chrome(&mut self) {
@@ -3638,8 +3783,11 @@ fn retained_cards(retained: &BTreeMap<SelectionRow, Listing>) -> impl Iterator<I
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ProjectedCard {
     card: CardId,
-    project: ProjectId,
+    /// The listed project the pane is in, if exactly one holds it.
+    project: Option<ProjectId>,
     worktree: Option<WorktreeId>,
+    /// Where a pane outside every listed project runs.
+    folder: Option<PathBuf>,
     terminal: bool,
     provider: Option<Provider>,
     summary: AttentionSummary,
@@ -3789,9 +3937,28 @@ struct NavigationListState {
     /// after its updates, never while drawing, so each row's read is one
     /// lookup however many cards are open.
     worktrees_with_panes: BTreeSet<(ProjectId, WorktreeId)>,
+    /// Projects that can't be read and have panes open, which they offer to
+    /// close.
+    unreadable_with_panes: BTreeSet<ProjectId>,
+    /// Unreadable projects whose raw technical-error details disclosure is open.
+    expanded_error_details: BTreeSet<ProjectId>,
+    /// Unavailable shared projects whose technical-error details disclosure is open.
+    expanded_unavailable_details: BTreeSet<PathBuf>,
 }
 
 impl NavigationListState {
+    fn project_error_details_open(&self, project: ProjectId) -> bool {
+        self.expanded_error_details.contains(&project)
+    }
+
+    fn unavailable_error_details_open(&self, repository: &Path) -> bool {
+        self.expanded_unavailable_details.contains(repository)
+    }
+
+    fn project_has_open_panes(&self, project: &SidebarProject) -> bool {
+        self.unreadable_with_panes.contains(&project.id)
+    }
+
     /// How checkouts show by default: Hidden while they are withheld.
     fn default_worktree_display(&self) -> crate::settings::SidebarWorktrees {
         if self.checkouts_withheld {
@@ -3859,18 +4026,51 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
-    /// What the list draws under `project`'s heading besides its channels,
-    /// and so whether pressing the heading has anything to fold. A
-    /// repository's open pane always has a row there, its own or its
-    /// checkout's. A folder's has one only where the Attention list names it.
+    /// What the list draws under `project`'s heading, and so whether pressing
+    /// the heading has anything to fold.
     fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        navigation::Listed {
-            search: self.has_search_query(),
-            checkouts: self.shows_checkouts(project.id),
-            panes: project.kind == ProjectKind::Git
-                || (self.filter == SidebarFilter::Attention
-                    && project.panes.iter().any(|card| self.lists_card(card))),
+        match self.filter {
+            // A repository's open pane has a row there, its own or its
+            // checkout's, unless its checkouts were never read. A folder's
+            // has none.
+            SidebarFilter::All => {
+                let checkouts = self.shows_checkouts(project.id);
+                navigation::Listed {
+                    search: self.has_search_query(),
+                    channels: true,
+                    checkouts,
+                    panes: self.lists_panes(project)
+                        || (project.kind == ProjectKind::Git
+                            && checkouts
+                            && !project.worktrees.is_empty()),
+                }
+            }
+            // It names the channels and panes that need the person, and keeps
+            // those at work apart from the heading, under Working.
+            SidebarFilter::Attention => navigation::Listed {
+                search: self.has_search_query(),
+                channels: project
+                    .channels
+                    .iter()
+                    .any(|channel| self.lists_channel(channel)),
+                checkouts: false,
+                panes: project.panes.iter().any(|card| self.lists_card(card)),
+            },
         }
+    }
+
+    /// How many selected checkouts a deletion of the selection leaves out: a
+    /// project's main one, and every one of a project that could not be read.
+    fn selected_undeletable(&self, projects: &[SidebarProject]) -> usize {
+        self.rows.worktrees_where(|id, worktree| {
+            projects
+                .iter()
+                .find(|project| project.id == id)
+                .is_some_and(|project| {
+                    project.read_failure().is_some()
+                        || primary_worktree_id(project) == Some(worktree)
+                })
+        })
     }
 
     /// Whether any project's pane rows may be drawn, and so which of them
@@ -4697,6 +4897,15 @@ pub enum SidebarAction {
     /// Asks to remove an unavailable project from cagents, as a listed
     /// project's Remove does.
     RemoveUnavailableProject(PathBuf),
+    /// Closes every open pane belonging to an unreadable or missing project
+    /// without removing the project itself.
+    CloseProjectPanes {
+        project_id: ProjectId,
+    },
+    /// Shows or hides technical error details on an unreadable project row.
+    ToggleProjectErrorDetails(ProjectId),
+    /// Shows or hides technical error details on an unavailable shared project row.
+    ToggleUnavailableErrorDetails(PathBuf),
     CreatePullRequest {
         project_id: ProjectId,
         worktree: Option<PathBuf>,

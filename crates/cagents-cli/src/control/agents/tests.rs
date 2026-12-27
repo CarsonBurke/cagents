@@ -36,20 +36,23 @@ fn spawn_help_names_each_provider_s_own_permission_modes() {
     for mode in ["on-request/read-only", "never/danger-full-access"] {
         assert_eq!(permission_mode(mode).as_deref(), Ok(mode));
     }
+    for portable in cagents::agent_execution::permission::PortablePermission::NAMES {
+        assert_eq!(permission_mode(portable).as_deref(), Ok(portable));
+    }
     for mode in ["Default", "", "yolo/read-only", "never/full", "never/"] {
         assert!(permission_mode(mode).is_err(), "{mode}");
     }
     let help = argument.get_help().unwrap().to_string();
-    for provider in Provider::ALL {
-        let named = format!(
-            "{}: {}",
-            provider.label(),
-            provider.permission_mode_choices()
-        );
-        assert!(
-            help.contains(&format!("{named}.")) || help.ends_with(&named),
-            "{help} lacks {named}"
-        );
+    for portable in cagents::agent_execution::permission::PortablePermission::NAMES {
+        assert!(help.contains(portable), "{help} lacks {portable}");
+    }
+    for example in [
+        "acceptEdits",
+        "on-request",
+        "always-ask",
+        "bypassPermissions",
+    ] {
+        assert!(help.contains(example), "{help} lacks {example}");
     }
 }
 
@@ -151,6 +154,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
                 state: State::Interrupted,
             },
         ],
+        interrupted: 1,
     };
     let remote = |retryable| ControlError::Remote {
         code: ProtocolErrorCode::QueueFull,
@@ -192,6 +196,7 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         limit: 32,
         yours: 0,
         holders: Vec::new(),
+        interrupted: 0,
     };
     let text = limit_message(&global, Handles::default(), &names);
     assert!(!text.contains("Yours"), "{text}");
@@ -199,9 +204,113 @@ fn a_full_agent_limit_reports_its_counts_holders_and_remedy() {
         text.contains("32 agent runs are active or unconfirmed, and 32 may be at once"),
         "{text}"
     );
+    assert!(!text.contains("interrupted"), "{text}");
+
+    // Another session's interrupted runs holding slots are explained even when
+    // none of the caller's own agents are interrupted.
+    let other_interrupted = LimitReached {
+        running: 32,
+        limit: 32,
+        yours: 0,
+        holders: Vec::new(),
+        interrupted: 28,
+    };
+    let text = limit_message(&other_interrupted, Handles::default(), &names);
+    assert!(
+        text.contains("28 of 32 agent slots are held by interrupted runs in other sessions."),
+        "{text}"
+    );
+    assert!(!text.contains("agent close --interrupted"), "{text}");
 
     // A sentence that only looks like one, or a final refusal, is not.
     assert_eq!(protocol_error(remote(false)).kind, "protocol");
+}
+
+#[test]
+fn slot_wait_explanation_distinguishes_own_other_and_active_slot_holders() {
+    use cagents::agent_execution::concurrency::SlotOccupancy;
+
+    let other_only = SlotOccupancy {
+        running: 32,
+        limit: 32,
+        interrupted: 28,
+        your_interrupted: 0,
+    };
+    let note = slot_wait_note(Some(other_only)).expect("explains other sessions' interrupted runs");
+    assert!(
+        note.contains("28 of 32 agent slots are held by interrupted runs in other sessions."),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(other_only));
+    assert!(
+        steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "names `cagents ls` for other sessions' slots: {steps:?}"
+    );
+    assert!(
+        !steps
+            .iter()
+            .any(|(cmd, _)| cmd.contains("close --interrupted")),
+        "does not suggest closing own interrupted agents when caller has none: {steps:?}"
+    );
+
+    let own_only = SlotOccupancy {
+        running: 4,
+        limit: 4,
+        interrupted: 2,
+        your_interrupted: 2,
+    };
+    let note = slot_wait_note(Some(own_only)).expect("explains caller's own interrupted runs");
+    assert!(
+        note.contains("2 of 4 agent slots are held by interrupted runs of yours."),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(own_only));
+    assert!(
+        steps
+            .iter()
+            .any(|(cmd, _)| cmd == "cagents agent close --interrupted"),
+        "{steps:?}"
+    );
+    assert!(
+        !steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "{steps:?}"
+    );
+
+    let mixed = SlotOccupancy {
+        running: 8,
+        limit: 8,
+        interrupted: 5,
+        your_interrupted: 2,
+    };
+    let note = slot_wait_note(Some(mixed)).expect("explains mixed interrupted runs");
+    assert!(
+        note.contains(
+            "5 of 8 agent slots are held by interrupted runs (2 yours, 3 in other sessions)."
+        ),
+        "{note}"
+    );
+    let steps = slot_steps("cagents", &[], Some(mixed));
+    assert!(
+        steps
+            .iter()
+            .any(|(cmd, _)| cmd == "cagents agent close --interrupted"),
+        "{steps:?}"
+    );
+    assert!(
+        steps.iter().any(|(cmd, _)| cmd == "cagents ls"),
+        "{steps:?}"
+    );
+
+    let active_only = SlotOccupancy {
+        running: 8,
+        limit: 8,
+        interrupted: 0,
+        your_interrupted: 0,
+    };
+    assert_eq!(slot_wait_note(Some(active_only)), None);
+    let steps = slot_steps("cagents", &[], Some(active_only));
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].0, "cagents agent list");
 }
 
 #[test]
@@ -3799,6 +3908,192 @@ fn a_person_is_told_that_problems_go_back_to_the_agent_they_handed_work() {
         (Origin::Child { parent }, Surface::Chat, true),
     ] {
         assert_eq!(human(origin, surface, on), plain);
+    }
+}
+
+#[test]
+fn spawn_model_resolution_infers_provider_refuses_ambiguity_and_preserves_unlisted_passthrough() {
+    use cagents::agent::Provider;
+    use cagents::model_catalog::{ModelEntry, ProviderModels, Report};
+
+    let report = Report {
+        sampled_at: 1_000,
+        providers: vec![
+            ProviderModels {
+                provider: Provider::Antigravity,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("gemini-4-neon".into()),
+                models: vec![
+                    ModelEntry {
+                        id: "gemini-4-neon".into(),
+                        label: "Gemini Neon".into(),
+                        reasoning: vec!["low".into(), "high".into()],
+                        default: true,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                    ModelEntry {
+                        id: "gemini-pro-orchestrator-neon".into(),
+                        label: "Orchestrator (Neon)".into(),
+                        reasoning: vec![],
+                        default: false,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                    ModelEntry {
+                        id: "gemini-pro-orchestrator".into(),
+                        label: "Orchestrator (Carbon)".into(),
+                        reasoning: vec![],
+                        default: false,
+                        accounts: vec!["system login".into()],
+                        available_accounts: 1,
+                    },
+                ],
+            },
+            ProviderModels {
+                provider: Provider::Codex,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("gpt-6.3-astra".into()),
+                models: vec![ModelEntry {
+                    id: "gpt-6.3-astra".into(),
+                    label: "GPT-6.3-Astra".into(),
+                    reasoning: vec!["low".into(), "high".into()],
+                    default: true,
+                    accounts: vec!["pro".into()],
+                    available_accounts: 1,
+                }],
+            },
+            ProviderModels {
+                provider: Provider::Claude,
+                installed: true,
+                accounts: 1,
+                available_accounts: 1,
+                observed_at: Some(1_000),
+                default_model: Some("opus".into()),
+                models: vec![ModelEntry {
+                    id: "opus".into(),
+                    label: "Opus 5.6".into(),
+                    reasoning: vec!["low".into(), "high".into()],
+                    default: true,
+                    accounts: vec!["plan4".into()],
+                    available_accounts: 1,
+                }],
+            },
+        ],
+        diagnostics: Vec::new(),
+    };
+
+    // Infers Antigravity and Codex from short family names even when called from a Claude session.
+    assert_eq!(
+        resolve_spawn_model_in_report("neon", None, Some(Provider::Claude), &report).unwrap(),
+        (Some(Provider::Antigravity), Some("gemini-4-neon".into()))
+    );
+    assert_eq!(
+        resolve_spawn_model_in_report("astra", None, Some(Provider::Claude), &report).unwrap(),
+        (Some(Provider::Codex), Some("gpt-6.3-astra".into()))
+    );
+    // Ambiguous family name refuses with actionable retry command.
+    let err = resolve_spawn_model_in_report("orchestrator", None, None, &report).unwrap_err();
+    assert_eq!(err.kind, "ambiguous_model");
+    assert!(err.message.contains("agy/gemini-pro-orchestrator-neon"));
+    // Explicit `--provider` still passes unlisted full IDs through.
+    assert_eq!(
+        resolve_spawn_model_in_report("claude-fable-5-9", Some(Provider::Claude), None, &report)
+            .unwrap(),
+        (Some(Provider::Claude), Some("claude-fable-5-9".into()))
+    );
+    // Another agent's own unlisted ID stays with its provider too, and
+    // `default` is the provider's own choice.
+    for (own, provider) in [
+        ("gpt-5.5", Provider::Codex),
+        ("gemini-4-neon-high", Provider::Antigravity),
+        ("default", Provider::Claude),
+    ] {
+        assert_eq!(
+            resolve_spawn_model_in_report(own, None, Some(provider), &report).unwrap(),
+            (Some(provider), Some(own.into()))
+        );
+    }
+    // Oh My Pi's agent leaves the vendor of a bare ID to it, and a listed ID
+    // with its vendor is Oh My Pi's even for a Claude agent.
+    let mut resold = report.clone();
+    let mut omp = resold.providers[1].clone();
+    omp.provider = Provider::Omp;
+    omp.default_model = None;
+    omp.models = [
+        "openai/gpt-5.5",
+        "openrouter/gpt-5.5",
+        "anthropic/claude-fable-5-1",
+    ]
+    .map(|id| ModelEntry {
+        id: id.into(),
+        label: id.into(),
+        reasoning: vec![],
+        default: false,
+        accounts: vec![],
+        available_accounts: 0,
+    })
+    .into();
+    resold.providers.push(omp);
+    for (model, caller) in [
+        ("gpt-5.5", Provider::Omp),
+        ("anthropic/claude-fable-5-1", Provider::Claude),
+    ] {
+        assert_eq!(
+            resolve_spawn_model_in_report(model, None, Some(caller), &resold).unwrap(),
+            (Some(Provider::Omp), Some(model.into()))
+        );
+    }
+    // A Claude agent's own alias or full ID stays with Claude, listed or not.
+    for own in ["claude-fable-5-9", "opus", "claude-opus-5-6[1m]"] {
+        assert_eq!(
+            resolve_spawn_model_in_report(own, None, Some(Provider::Claude), &report).unwrap(),
+            (Some(Provider::Claude), Some(own.into()))
+        );
+    }
+    // Typo without `--provider` from a populated catalog is refused with a suggestion.
+    let typo =
+        resolve_spawn_model_in_report("noen", None, Some(Provider::Claude), &report).unwrap_err();
+    assert_eq!(typo.kind, "unknown_model");
+    assert!(
+        typo.message.contains("agy/gemini-4-neon"),
+        "{}",
+        typo.message
+    );
+}
+
+#[test]
+fn spawn_accepts_portable_permissions_flag_alias() {
+    let parsed = Cli::parse_arguments([
+        "cagents",
+        "agent",
+        "spawn",
+        "--model",
+        "astra",
+        "--permissions",
+        "full",
+        "Investigate",
+    ])
+    .unwrap();
+    match parsed.command {
+        TopCommand::Agent {
+            command:
+                AgentCommand::Spawn {
+                    model,
+                    permission_mode,
+                    ..
+                },
+        } => {
+            assert_eq!(model.as_deref(), Some("astra"));
+            assert_eq!(permission_mode.as_deref(), Some("full"));
+        }
+        other => panic!("unexpected command: {other:?}"),
     }
 }
 

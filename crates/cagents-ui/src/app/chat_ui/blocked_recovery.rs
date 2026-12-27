@@ -1212,7 +1212,7 @@ impl Cagents {
                 runtime.error = Some("Restart cancelled: the worktree was being deleted.".into());
             }
             self.observe_agent_activity_for_card(target.card, None);
-            return Task::none();
+            return self.give_up_put_off(target);
         }
         // Only checked retirement commits the new pointer. Stashing the
         // composer here preserves unsent text and attachments without sending.

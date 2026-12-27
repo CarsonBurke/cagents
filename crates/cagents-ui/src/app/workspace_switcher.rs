@@ -461,7 +461,7 @@ impl Cagents {
                 Some(Row {
                     destination,
                     action,
-                    project: Some(current.project().id),
+                    project: current.project().map(|project| project.id),
                     name,
                     place,
                 })
@@ -933,6 +933,7 @@ impl Cagents {
         if wanted == current {
             return Task::none();
         }
+        let mut starts_changed = false;
         if let Some(card) = current {
             let on_screen = self.workspace.visibility(card) == Some(VisibilityClass::Visible);
             if !on_screen {
@@ -945,7 +946,7 @@ impl Cagents {
                     },
                 );
                 if let Some(runtime) = self.cards.get_mut(&card) {
-                    let _ = runtime.set_visible(false);
+                    starts_changed |= runtime.show_changes_start(false);
                 }
             }
         }
@@ -957,7 +958,7 @@ impl Cagents {
                 // sweep below, which counts this card as on screen.
                 && (hot || !matches!(runtime, CardRuntime::Terminal(_)))
             {
-                let _ = runtime.set_visible(true);
+                starts_changed |= runtime.show_changes_start(true);
             }
         }
         if let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since) {
@@ -966,7 +967,13 @@ impl Cagents {
         self.chrome_ui.workspace_switcher_preview = wanted;
         self.advance_start_line();
         self.trim_warm_chats();
-        self.lifecycle_sweep()
+        let sweep = self.lifecycle_sweep();
+        if !starts_changed {
+            return sweep;
+        }
+        // The update has projected already, before the pane was brought up or
+        // put back, and nothing else would refresh the chat's row.
+        Task::batch([sweep, self.project_workspace(false)])
     }
 
     pub(super) fn workspace_switcher(&self) -> Option<Element<'_, Message>> {
