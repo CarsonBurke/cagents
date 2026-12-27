@@ -3627,7 +3627,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::SeqCst);
         due(&listings);
         assert!(poll(&mut first).is_err());
-        assert_eq!(forge.take(), ["probe", "listing"]);
+        assert_eq!(forge.take(), ["probe", "comparison"]);
         let failed_at = forge.listing_failed_at.lock().unwrap().unwrap();
         let Some(CachedListing::Ready(cached)) = listings.get(&cache_key) else {
             panic!("the failure should retain the previous listing");
@@ -3674,7 +3674,7 @@ mod tests {
             };
             due();
             let refused = poll(&mut first).unwrap_err();
-            assert_eq!(forge.take(), ["probe", "listing"]);
+            assert_eq!(forge.take(), ["probe", "comparison"]);
             assert_eq!(refused.retry_at, Some(reset));
             assert_eq!(
                 poll(&mut second).unwrap_err(),
