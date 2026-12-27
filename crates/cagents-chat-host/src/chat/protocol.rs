@@ -870,6 +870,24 @@ pub struct ServerIdentity {
     pub canonical_home: PathBuf,
     pub reported_home: String,
 }
+impl ServerIdentity {
+    /// Whether both are what one server said of itself, to whichever clients.
+    ///
+    /// Codex ends its user agent with the name and version of the client that
+    /// asks, as in "cagents/0.179.0 (Linux; x86_64) unknown (cagents; 0.2.21)",
+    /// so the next version of cagents hears another one from the same server.
+    /// Its system can also be updated beneath it. The program and its version,
+    /// which come first, stay the server's own for as long as it runs.
+    pub fn is_same_server(&self, other: &Self) -> bool {
+        fn program(identity: &ServerIdentity) -> Option<&str> {
+            identity.user_agent.split_whitespace().next()
+        }
+        self.canonical_home == other.canonical_home
+            && self.reported_home == other.reported_home
+            && program(self).is_some()
+            && program(self) == program(other)
+    }
+}
 /// What became of a stop an adapter held, unsent, until the provider named
 /// the turn it was for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
