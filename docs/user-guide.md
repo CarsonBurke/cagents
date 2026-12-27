@@ -472,19 +472,20 @@ Drag it well past its narrowest to close it. While the edge has focus, the
 left and right arrow keys move it. In a pane too narrow to show both, the inspector
 floats over the side. The sidebar's edge works the same way.
 
-- The header names the pane's branch and ends with the **⋯** menu and the
-  inspector toggle. The menu opens a terminal in the pane's folder, opens the
-  folder in your editor or the file manager, copies the branch, and shows the
-  folder's details: the project, its path and the branch with its upstream. For
-  a pane on another computer the header names that computer instead. It names the
-  pane's folder when the section beneath shows a different worktree, or when you
-  moved another section above that one. Press either for the same details.
+- The header names the pane's branch and ends with the inspector toggle. Press
+  the name to fold the section beneath. For a pane on another computer the header
+  names that computer instead. It names the pane's folder when the section beneath
+  shows a different worktree, or when you moved another section above that one;
+  press either for the folder's details.
+- The icons beneath act on the pane's folder: a new terminal there, your editor,
+  and the file manager. In a chat, **View changes** opens what changed in an editor
+  beside it. The **⋯** menu at the end of the line has your other editors, **Copy
+  branch**, and the folder's details: the project, its path and the branch with
+  its upstream.
 - **Source control**, **Files** and **Search** share one section, behind a
   switch in the inspector's header, or in the section's own when the header
-  names a computer or a folder. In a chat it shows a worktree of the chat's work
-  and names its branch, after the number of the pull request in **Work** it
-  belongs to. Folding it folds it in every chat in the window. In a
-  terminal or an editor, which follows no chat, it opens by default, and
+  names a computer or a folder. A chat's inspector has only the search, while you
+  search. In a terminal or an editor the section opens by default, and
   folding it there folds it in that pane until cagents restarts. A folder that is
   not a Git worktree has no **Source control**, and a window of another computer has
   no **Search**.
