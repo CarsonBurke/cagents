@@ -1539,6 +1539,52 @@ mod tests {
         assert!(followed > 0, "no layout moved the rows on screen");
     }
 
+    /// A list that follows its rows on a redraw scrolls by itself: Candidates
+    /// would hold back a new order for a person who isn't there.
+    #[test]
+    fn following_the_row_on_screen_is_not_the_person_scrolling() {
+        use std::cell::Cell;
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let (seen, scrolled) = (Cell::new(None::<f32>), Cell::new(false));
+        let view = crate::interaction::track_scroll_y_changes_with_user_scroll(
+            lane((0..3000).collect()),
+            &seen,
+            &scrolled,
+        );
+        let mut ui = UserInterface::build(view, SCREEN, Cache::new(), &mut renderer);
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                Id::new("lane"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(1500.0 * (ROW + SPACING)),
+                },
+            ),
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        let cursor = mouse::Cursor::Available(Point::new(150.0, 200.0));
+        let mut followed = 0;
+        for _ in 0..30 {
+            let _ = ui.update(
+                &[Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Pixels { x: 0.0, y: 100.0 },
+                })],
+                cursor,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            assert!(scrolled.replace(false), "the wheel is the person's");
+            let before = Positions::of(&mut ui, &renderer).0;
+            settle(&mut ui, &mut renderer, cursor);
+            followed += usize::from(Positions::of(&mut ui, &renderer).0 != before);
+            assert!(!scrolled.get(), "the list followed its rows by itself");
+        }
+        assert!(followed > 0, "no redraw moved the rows on screen");
+    }
+
     /// Scrolls a lane of 3,000 uneven rows far down, then lists each of
     /// `filters` in turn, the last of them every row, as typing and clearing
     /// a filter does. Asserts that the row being read before the first is
