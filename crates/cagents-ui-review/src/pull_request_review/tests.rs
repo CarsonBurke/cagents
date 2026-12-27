@@ -766,7 +766,7 @@ fn multi_page_search_refresh_retains_loaded_depth_query_and_viewport() {
     assert!(state.listed_target(1).is_none());
     assert!(state.listed_target(101).is_some());
     assert!(
-        matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request.number == 500),
+        matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request().number == 500),
         "a search refresh leaves the open list alone"
     );
     assert_eq!(state.browser_query, "needle");
@@ -1192,7 +1192,7 @@ fn blocked_repository_search_keeps_rows_and_reports_its_pending_query() {
     assert_eq!(state.browser_generation, before);
     assert!(!state.search_request.loading);
     assert!(
-        matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request.number == 1)
+        matches!(&state.list, ListState::Ready(rows) if rows.len() == 1 && rows[0].pull_request().number == 1)
     );
     assert!(state.search.is_none());
     assert_eq!(
@@ -1369,7 +1369,7 @@ fn cadence_refreshes_open_list_behind_an_active_search() {
     let visible: Vec<_> = state
         .browser_matches()
         .iter()
-        .map(|row| row.pull_request.number)
+        .map(|row| row.pull_request().number)
         .collect();
     assert_eq!(visible, vec![2]);
 }
@@ -1824,7 +1824,7 @@ fn repository_search_adds_to_local_matches_and_clearing_keeps_loaded_depth() {
         state
             .browser_matches()
             .iter()
-            .map(|row| row.pull_request.number)
+            .map(|row| row.pull_request().number)
             .collect::<Vec<_>>()
     };
     drop(state.update(Action::BrowserQuery("capac".into())));
@@ -1948,7 +1948,7 @@ fn browser_pages_are_lazy_deduplicated_and_retryable() {
     };
     assert_eq!(
         rows.iter()
-            .map(|row| row.pull_request.number)
+            .map(|row| row.pull_request().number)
             .collect::<Vec<_>>(),
         vec![1, 2]
     );
@@ -2025,13 +2025,13 @@ fn browser_append_renews_only_rows_the_page_returned() {
         };
         assert_eq!(
             rows.iter()
-                .map(|row| (row.pull_request.number, row.read_at))
+                .map(|row| (row.pull_request().number, row.read_at()))
                 .collect::<Vec<_>>(),
             vec![(1, first), (2, next), (3, next)]
         );
-        assert_eq!(rows[1].pull_request.title, "Updated title");
+        assert_eq!(rows[1].pull_request().title, "Updated title");
         let shown = |row: &ListedPullRequest| {
-            Holds::at(state.browser_held_at, Some(row.read_at)).shows(Open)
+            Holds::at(state.browser_held_at, Some(row.read_at())).shows(Open)
         };
         assert!(!shown(&rows[0]));
         assert!(shown(&rows[1]));
@@ -2081,12 +2081,12 @@ fn browser_search_prefers_its_newer_duplicate_with_its_own_evidence() {
     });
     assert_eq!(state.browser_matches(), vec![&fresh]);
     assert_eq!(
-        state.listed_target(1).unwrap().pull_request,
-        fresh.pull_request
+        &state.listed_target(1).unwrap().pull_request,
+        fresh.pull_request_arc()
     );
 
     state.browser_query.clear();
-    assert_eq!(state.browser_matches()[0].read_at, 1_000);
+    assert_eq!(state.browser_matches()[0].read_at(), 1_000);
     assert_eq!(state.listed_target(1).unwrap().pull_request.title, "Needle");
 }
 
@@ -2106,7 +2106,7 @@ fn browser_search_keeps_the_newer_lifecycle_visible_and_selectable() {
     });
 
     assert_eq!(state.browser_matches(), vec![&open]);
-    assert_eq!(state.listed_pull_request(1), Some(&open.pull_request));
+    assert_eq!(state.listed_pull_request(1), Some(open.pull_request_arc()));
 }
 
 #[tokio::test]
@@ -2133,7 +2133,7 @@ async fn browser_deadline_wakes_without_another_github_read() {
     drop(state.update(action));
     assert!(state.browser_held_at >= deadline);
     assert!(state.browser_lapse.is_none());
-    assert_eq!(state.browser_matches()[0].pull_request.number, 1);
+    assert_eq!(state.browser_matches()[0].pull_request().number, 1);
 }
 
 #[test]
@@ -2323,10 +2323,13 @@ fn browser_credential_scoped_observation_extends_state_without_extending_checks(
         "browser checks must expire on the browser's own read_at: {texts:?}"
     );
     assert_eq!(
-        state.browser_matches()[0].confirmed_at,
+        state.browser_matches()[0].confirmed_at(),
         later_read.at_unix_ms
     );
-    assert_eq!(state.browser_matches()[0].read_at, browser_read.at_unix_ms);
+    assert_eq!(
+        state.browser_matches()[0].read_at(),
+        browser_read.at_unix_ms
+    );
 }
 
 #[test]

@@ -3,14 +3,7 @@ pub mod monitor;
 use super::*;
 use crate::github::review_requests::scan::History;
 
-#[derive(Debug, Clone, Default)]
-pub struct Snapshot {
-    pub viewer: Option<crate::github::review_requests::Viewer>,
-    pub requested: std::collections::BTreeMap<u64, crate::github::review_requests::scan::Requested>,
-    pub error: Option<String>,
-    /// When GitHub last confirmed this repository's review requests (Unix ms).
-    pub confirmed_at_unix_ms: Option<u64>,
-}
+pub use crate::pull_request_observations::ReviewRequestsSnapshot as Snapshot;
 
 pub(super) struct State {
     snapshot: Option<Arc<Snapshot>>,

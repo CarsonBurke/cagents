@@ -21,6 +21,7 @@ cagents-source-control = { path = "../cagents-source-control", features = ["ui"]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
 cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
+cagents-ui-review = { path = "../cagents-ui-review" }
 # Carries a later launch's request to the running editor's event loop; already
 # in the resolved graph through cagents-ui-kit.
 async-channel.workspace = true
@@ -40,6 +41,7 @@ tempfile.workspace = true
 
 [dev-dependencies]
 cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+cagents-ui-review = { path = "../cagents-ui-review", features = ["test-support"] }
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 # Writes and reads back the pictures Copy image tests copy; already in the
 # resolved graph through cagents-ui-kit.

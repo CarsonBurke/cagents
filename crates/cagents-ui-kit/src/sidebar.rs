@@ -131,7 +131,7 @@ use worktree_panel::{
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
 };
-pub(crate) use worktree_panel::{is_folded, toggle_folded};
+pub use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -5283,7 +5283,7 @@ fn reveal_scroll(
 /// them.
 pub type ReviewRequests<'a> = Option<(
     &'a crate::github::GitHubRepoKey,
-    &'a crate::pull_request_review::request_ui::Snapshot,
+    &'a crate::pull_request_observations::ReviewRequestsSnapshot,
 )>;
 
 /// Whether `row` awaits the viewer's review, and whether that was asked

@@ -1,47 +1,223 @@
 use super::*;
 use crate::text_selection::document::Document as _;
 
-pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
-    view_with_review(card, runtime, None, TabFocus::default())
+/// Which part of a file's changes a pull-request review diff shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffShownPart {
+    /// An earlier version, until what is new in this one is known.
+    Comparing,
+    SinceViewed,
+    Whole,
+    /// All of a file that changed since, as what is new can't be shown by
+    /// itself, and why.
+    OnlyWhole(&'static str),
+    /// Changes of a version since replaced, as going back can show.
+    Earlier,
 }
 
-pub fn view_with_review<'a>(
+/// Generation and authority fence carried across a diff gutter click so a
+/// stale review cannot accept a line comment from an earlier load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewLineFence {
+    pub generation: u64,
+    pub authority_revision: u64,
+}
+
+/// Message emitted by [`view_with_review`]: either a repository-pane action or
+/// a review-pane action from an embedded discussion card or review banner.
+#[derive(Debug, Clone)]
+pub enum DiffViewAction<R> {
+    Repository(Box<RepositoryAction>),
+    Review(R),
+}
+
+impl<R> DiffViewAction<R> {
+    pub(super) fn repository(action: RepositoryAction) -> Self {
+        Self::Repository(Box::new(action))
+    }
+}
+
+/// How a pull-request review decorates a repository diff and produces its
+/// inline annotations and controls, keeping `cagents-ui-kit` decoupled from
+/// `cagents-ui-review`.
+pub trait DiffReviewHost {
+    type Action: Clone + std::fmt::Debug + Send + 'static;
+
+    fn waits_to_open(&self) -> bool;
+    fn shown_part(&self, path: &Path, basis: &DiffBasis) -> Option<DiffShownPart>;
+    fn show_whole_action(&self, path: RepoPath, whole: bool) -> Self::Action;
+    fn select_file_action(&self, path: RepoPath) -> Self::Action;
+    fn has_discussion_authority(&self) -> bool;
+    fn read_only_comment_refusal(&self) -> &'static str;
+    fn is_current(&self, basis: &DiffBasis) -> bool;
+    fn has_annotation(&self, path: &str, old: Option<u32>, new: Option<u32>, leading: bool)
+    -> bool;
+    fn has_leading_annotation(&self, path: &str, line_counts: [usize; 2]) -> bool;
+    fn leading_annotation<'a>(
+        &'a self,
+        path: &'a str,
+        line_counts: [usize; 2],
+    ) -> Element<'a, Self::Action>;
+    fn annotation<'a>(
+        &'a self,
+        path: &'a str,
+        old: Option<u32>,
+        new: Option<u32>,
+        leading: bool,
+    ) -> Element<'a, Self::Action>;
+    fn line_comment_fence(&self) -> ReviewLineFence;
+    fn discussions_within(
+        &self,
+        path: &str,
+        old: std::ops::RangeInclusive<u32>,
+        new: std::ops::RangeInclusive<u32>,
+    ) -> usize;
+    fn annotation_revision(&self) -> (u64, u64);
+}
+
+/// Uninhabited [`DiffReviewHost`] for views without a pull-request review.
+pub(super) enum NoReview {}
+
+impl DiffReviewHost for NoReview {
+    type Action = std::convert::Infallible;
+
+    fn waits_to_open(&self) -> bool {
+        match *self {}
+    }
+    fn shown_part(&self, _: &Path, _: &DiffBasis) -> Option<DiffShownPart> {
+        match *self {}
+    }
+    fn show_whole_action(&self, _: RepoPath, _: bool) -> Self::Action {
+        match *self {}
+    }
+    fn select_file_action(&self, _: RepoPath) -> Self::Action {
+        match *self {}
+    }
+    fn has_discussion_authority(&self) -> bool {
+        match *self {}
+    }
+    fn read_only_comment_refusal(&self) -> &'static str {
+        match *self {}
+    }
+    fn is_current(&self, _: &DiffBasis) -> bool {
+        match *self {}
+    }
+    fn has_annotation(&self, _: &str, _: Option<u32>, _: Option<u32>, _: bool) -> bool {
+        match *self {}
+    }
+    fn has_leading_annotation(&self, _: &str, _: [usize; 2]) -> bool {
+        match *self {}
+    }
+    fn leading_annotation<'a>(&'a self, _: &'a str, _: [usize; 2]) -> Element<'a, Self::Action> {
+        match *self {}
+    }
+    fn annotation<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<u32>,
+        _: Option<u32>,
+        _: bool,
+    ) -> Element<'a, Self::Action> {
+        match *self {}
+    }
+    fn line_comment_fence(&self) -> ReviewLineFence {
+        match *self {}
+    }
+    fn discussions_within(
+        &self,
+        _: &str,
+        _: std::ops::RangeInclusive<u32>,
+        _: std::ops::RangeInclusive<u32>,
+    ) -> usize {
+        match *self {}
+    }
+    fn annotation_revision(&self) -> (u64, u64) {
+        match *self {}
+    }
+}
+
+pub(super) trait RepositoryMessage: Sized + 'static {
+    fn from_repository(action: RepositoryAction) -> Self;
+    fn as_repository_mut(&mut self) -> Option<&mut RepositoryAction>;
+}
+
+impl RepositoryMessage for RepositoryAction {
+    fn from_repository(action: RepositoryAction) -> Self {
+        action
+    }
+    fn as_repository_mut(&mut self) -> Option<&mut RepositoryAction> {
+        Some(self)
+    }
+}
+
+impl<R: 'static> RepositoryMessage for DiffViewAction<R> {
+    fn from_repository(action: RepositoryAction) -> Self {
+        Self::repository(action)
+    }
+    fn as_repository_mut(&mut self) -> Option<&mut RepositoryAction> {
+        match self {
+            Self::Repository(action) => Some(action),
+            Self::Review(_) => None,
+        }
+    }
+}
+
+pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
+    view_with_tab_focus(card, runtime, TabFocus::default())
+}
+
+pub fn view_with_tab_focus<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
-    review: Option<&'a crate::pull_request_review::State>,
     tab: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
+    view_with_review::<NoReview>(card, runtime, None, tab).map(|action| match action {
+        DiffViewAction::Repository(action) => *action,
+        DiffViewAction::Review(never) => match never {},
+    })
+}
+
+pub fn view_with_review<'a, R: DiffReviewHost>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: Option<&'a R>,
+    tab: TabFocus<'_>,
+) -> Element<'a, DiffViewAction<R::Action>> {
     // File browsing lives in the sidebar tree, and the flat list exists only
     // for diff/change review. With nothing selected the card reports its
     // file-listing state instead of duplicating the tree as a second flat
     // browser: a loading or failed list must stay visible with its retry.
     let body = if runtime.selected.is_some() {
         selected_file_view(card, runtime, review, tab)
-    } else if review.is_some_and(crate::pull_request_review::State::waits_to_open) {
+    } else if review.is_some_and(DiffReviewHost::waits_to_open) {
         information_state(
             "The pull request changed",
             "Reading what’s new in this file since you viewed it…",
         )
+        .map(DiffViewAction::repository)
     } else {
         match &runtime.files {
-            FileListState::Loading => loading(),
-            FileListState::Failed(error) => widget::container(
-                widget::column::with_children(vec![
-                    information_state("Could not list files", error.clone()),
-                    crate::ui_controls::button::secondary("Retry loading files")
-                        .on_press_maybe(
-                            (!runtime.file_list_loading)
-                                .then_some(RepositoryAction::RefreshFiles { card }),
-                        )
-                        .into(),
-                ])
-                .align_x(Alignment::Center)
-                .spacing(space::L),
+            FileListState::Loading => loading().map(DiffViewAction::repository),
+            FileListState::Failed(error) => Element::from(
+                widget::container(
+                    widget::column::with_children(vec![
+                        information_state("Could not list files", error.clone()),
+                        crate::ui_controls::button::secondary("Retry loading files")
+                            .on_press_maybe(
+                                (!runtime.file_list_loading)
+                                    .then_some(RepositoryAction::RefreshFiles { card }),
+                            )
+                            .into(),
+                    ])
+                    .align_x(Alignment::Center)
+                    .spacing(space::L),
+                )
+                .center(Length::Fill),
             )
-            .center(Length::Fill)
-            .into(),
+            .map(DiffViewAction::repository),
             FileListState::Ready(_) => {
                 information_state("No file selected", empty_file_hint(runtime))
+                    .map(DiffViewAction::repository)
             }
         }
     };
@@ -1648,17 +1824,17 @@ pub(super) fn find_error<'a>(error: &str) -> Element<'a, RepositoryAction> {
         .into()
 }
 
-fn selected_file_view<'a>(
+fn selected_file_view<'a, R: DiffReviewHost>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
-    review: Option<&'a crate::pull_request_review::State>,
+    review: Option<&'a R>,
     tab: TabFocus<'_>,
-) -> Element<'a, RepositoryAction> {
+) -> Element<'a, DiffViewAction<R::Action>> {
     match runtime.source_surface {
-        SourceSurface::Editor => editor_surface(card, runtime, tab),
+        SourceSurface::Editor => editor_surface(card, runtime, tab).map(DiffViewAction::repository),
         SourceSurface::Diff => {
-            let surface = diff_surface(card, runtime, review);
-            match review.and_then(|review| shown_part_strip(card, runtime, review)) {
+            let surface = diff_surface_with_review(card, runtime, review);
+            match review.and_then(|review| shown_part_strip(runtime, review)) {
                 Some(strip) => widget::column::with_children([strip, surface]).into(),
                 None => surface,
             }
@@ -1668,32 +1844,30 @@ fn selected_file_view<'a>(
 
 /// Says that a file under review was viewed before, and which of its changes
 /// are shown, with the way to the others.
-fn shown_part_strip<'a>(
-    card: CardId,
+fn shown_part_strip<'a, R: DiffReviewHost>(
     runtime: &RepositoryRuntime,
-    review: &crate::pull_request_review::State,
-) -> Option<Element<'a, RepositoryAction>> {
-    use crate::pull_request_review::{Action, ShownPart};
+    review: &R,
+) -> Option<Element<'a, DiffViewAction<R::Action>>> {
     let path = &runtime.selected.as_ref()?.path;
     let shown = review.shown_part(path, &runtime.diff_basis)?;
     let path = RepoPath::parse(path).ok()?;
     let (said, offer) = match shown {
-        ShownPart::Comparing => ("The pull request changed. Reading what’s new…", None),
-        ShownPart::SinceViewed => (
+        DiffShownPart::Comparing => ("The pull request changed. Reading what’s new…", None),
+        DiffShownPart::SinceViewed => (
             "Showing only what changed since you viewed this file.",
-            Some(("Show all changes", Action::ShowWhole { path, whole: true })),
+            Some(("Show all changes", review.show_whole_action(path, true))),
         ),
-        ShownPart::Whole => (
+        DiffShownPart::Whole => (
             "Changed since you viewed it.",
             Some((
                 "Show only what changed",
-                Action::ShowWhole { path, whole: false },
+                review.show_whole_action(path, false),
             )),
         ),
-        ShownPart::OnlyWhole(why) => (why, None),
-        ShownPart::Earlier => (
+        DiffShownPart::OnlyWhole(why) => (why, None),
+        DiffShownPart::Earlier => (
             "The pull request has changed since this version.",
-            Some(("Show the current one", Action::SelectFile(path))),
+            Some(("Show the current one", review.select_file_action(path))),
         ),
     };
     Some(
@@ -1702,7 +1876,7 @@ fn shown_part_strip<'a>(
                 offer.map(|(offer, action)| {
                     crate::ui_controls::button::secondary(offer)
                         .compact()
-                        .on_press(RepositoryAction::Review { card, action })
+                        .on_press(DiffViewAction::Review(action))
                         .into()
                 }),
             ))
@@ -3617,11 +3791,22 @@ fn diff_counts(runtime: &RepositoryRuntime) -> Option<Element<'_, RepositoryActi
     ))
 }
 
-pub(super) fn diff_surface<'a>(
+#[cfg(test)]
+pub(super) fn diff_surface(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+) -> Element<'_, RepositoryAction> {
+    diff_surface_with_review::<NoReview>(card, runtime, None).map(|action| match action {
+        DiffViewAction::Repository(action) => *action,
+        DiffViewAction::Review(never) => match never {},
+    })
+}
+
+pub(super) fn diff_surface_with_review<'a, R: DiffReviewHost>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
-    review: Option<&'a crate::pull_request_review::State>,
-) -> Element<'a, RepositoryAction> {
+    review: Option<&'a R>,
+) -> Element<'a, DiffViewAction<R::Action>> {
     if runtime.mutation_refresh_pending
         && runtime.displayed_diff_state().is_none()
         && !runtime.diff_basis.is_immutable()
@@ -3633,7 +3818,8 @@ pub(super) fn diff_surface<'a>(
                 error,
             ),
             _ => loading(),
-        };
+        }
+        .map(DiffViewAction::repository);
     }
     // A failed live-buffer comparison has to be said rather than papered over
     // with the model it superseded, which describes text the buffer no longer
@@ -3645,23 +3831,29 @@ pub(super) fn diff_surface<'a>(
                 .then_some(RepositoryAction::RetryDiff { card }),
             "Could not compare the working buffer",
             error,
-        );
+        )
+        .map(DiffViewAction::repository);
     }
     match &runtime.basis_resolution {
-        Some(BasisResolution::Resolving(_)) => loading(),
-        Some(BasisResolution::NeedsBase(candidates)) => base_choice_view(card, candidates),
+        Some(BasisResolution::Resolving(_)) => loading().map(DiffViewAction::repository),
+        Some(BasisResolution::NeedsBase(candidates)) => {
+            base_choice_view(card, candidates).map(DiffViewAction::repository)
+        }
         Some(BasisResolution::NoCommits) => information_state(
             "Comparison unavailable",
             "This branch has no commits yet, so there is nothing to compare.",
-        ),
+        )
+        .map(DiffViewAction::repository),
         Some(BasisResolution::Unavailable(message)) => {
             information_state("Comparison unavailable", message.clone())
+                .map(DiffViewAction::repository)
         }
         None => match runtime.displayed_diff_state() {
             None if runtime.lost_change() => information_state(
                 "No changes left",
                 "This file has no uncommitted changes any more.",
-            ),
+            )
+            .map(DiffViewAction::repository),
             None if runtime.diff_basis == DiffBasis::IndexToWorktree
                 && runtime.subject_has_changes(true)
                 && !runtime.subject_has_changes(false) =>
@@ -3686,7 +3878,7 @@ pub(super) fn diff_surface<'a>(
                         ),
                     );
                 }
-                state.into()
+                Element::from(state).map(DiffViewAction::repository)
             }
             None if runtime.diff_basis == DiffBasis::HeadToIndex
                 && runtime.subject_has_changes(false)
@@ -3705,13 +3897,14 @@ pub(super) fn diff_surface<'a>(
                         ),
                     );
                 }
-                state.into()
+                Element::from(state).map(DiffViewAction::repository)
             }
             None => information_state(
                 "Nothing to compare",
                 "This file has nothing to show for the selected comparison.",
-            ),
-            Some(DiffState::Loading { .. }) => loading(),
+            )
+            .map(DiffViewAction::repository),
+            Some(DiffState::Loading { .. }) => loading().map(DiffViewAction::repository),
             Some(DiffState::Ready(
                 RenderedDiff::Text {
                     model,
@@ -3723,15 +3916,15 @@ pub(super) fn diff_surface<'a>(
                 if model.line_counts == [0; 2] {
                     // An empty file has no line a review could keep on screen.
                     let (title, detail) = same_text_summary(runtime, model, old_label, new_label);
-                    under_discussion(card, runtime, review, |height| {
+                    under_discussion(runtime, review, |height| {
                         information_state_height(title, detail, height)
                     })
                 } else {
-                    diff_model_view(card, runtime, model, old_label, new_label, review)
+                    diff_model_view_with_review(card, runtime, model, old_label, new_label, review)
                 }
             }
             Some(DiffState::Ready(RenderedDiff::NoText(content), _)) => {
-                under_discussion(card, runtime, review, |height| {
+                under_discussion(runtime, review, |height| {
                     conflict_view(card, runtime, content, height)
                         .unwrap_or_else(|| no_text_view_height(content, height))
                 })
@@ -3742,7 +3935,8 @@ pub(super) fn diff_surface<'a>(
                     .then_some(RepositoryAction::RetryDiff { card }),
                 "Could not compute diff",
                 error,
-            ),
+            )
+            .map(DiffViewAction::repository),
         },
     }
 }
@@ -3750,12 +3944,11 @@ pub(super) fn diff_surface<'a>(
 /// What stands in for the lines of a file that has none, under the discussion
 /// or the open draft about the whole file if there is one. `page` is given the
 /// height it takes.
-fn under_discussion<'a>(
-    card: CardId,
+fn under_discussion<'a, R: DiffReviewHost>(
     runtime: &'a RepositoryRuntime,
-    review: Option<&'a crate::pull_request_review::State>,
+    review: Option<&'a R>,
     page: impl FnOnce(Length) -> Element<'a, RepositoryAction>,
-) -> Element<'a, RepositoryAction> {
+) -> Element<'a, DiffViewAction<R::Action>> {
     let discussed = review.and_then(|review| {
         let path = runtime.selected.as_ref()?.path.to_str()?;
         review
@@ -3763,14 +3956,14 @@ fn under_discussion<'a>(
             .then_some((review, path))
     });
     let Some((review, path)) = discussed else {
-        return page(Length::Fill);
+        return page(Length::Fill).map(DiffViewAction::repository);
     };
     widget::scrollable(
         widget::column::with_children([
             review
                 .leading_annotation(path, [0; 2])
-                .map(move |action| RepositoryAction::Review { card, action }),
-            page(Length::Shrink),
+                .map(DiffViewAction::Review),
+            page(Length::Shrink).map(DiffViewAction::repository),
         ])
         .width(Length::Fill),
     )
@@ -4107,20 +4300,36 @@ fn no_changes_view<'a>(
         .into()
 }
 
+#[cfg(test)]
 pub(super) fn diff_model_view<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     model: &'a DiffModel,
     old_label: &'a str,
     new_label: &'a str,
-    review: Option<&'a crate::pull_request_review::State>,
 ) -> Element<'a, RepositoryAction> {
+    diff_model_view_with_review::<NoReview>(card, runtime, model, old_label, new_label, None).map(
+        |action| match action {
+            DiffViewAction::Repository(action) => *action,
+            DiffViewAction::Review(never) => match never {},
+        },
+    )
+}
+
+pub(super) fn diff_model_view_with_review<'a, R: DiffReviewHost>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    model: &'a DiffModel,
+    old_label: &'a str,
+    new_label: &'a str,
+    review: Option<&'a R>,
+) -> Element<'a, DiffViewAction<R::Action>> {
     // A review's discussions are on the lines, which then stay on screen.
     let unchanged = model.is_empty()
         && review
             .is_none_or(|_| model.hidden_whitespace() > 0 && !runtime.shows_unchanged_lines(model));
-    let rows: Element<'a, RepositoryAction> = if unchanged {
-        no_changes_view(card, runtime, model, old_label, new_label)
+    let rows: Element<'a, DiffViewAction<R::Action>> = if unchanged {
+        no_changes_view(card, runtime, model, old_label, new_label).map(DiffViewAction::repository)
     } else {
         let mode = runtime.diff_mode;
         let typography = runtime.diff_typography();
@@ -4198,7 +4407,7 @@ pub(super) fn diff_model_view<'a>(
                 })
                 .map(|(row, height)| (*row, *height))
                 .collect();
-            let mut children: Vec<(DiffChild, Element<'a, RepositoryAction>)> =
+            let mut children: Vec<(DiffChild, Element<'a, DiffViewAction<R::Action>>)> =
                 Vec::with_capacity(visible.end - visible.start + 4);
             let mut slots = Vec::new();
             if let Some(ctx) = context.filter(|ctx| ctx.has_leading_annotation()) {
@@ -4244,7 +4453,8 @@ pub(super) fn diff_model_view<'a>(
                             },
                             gutter,
                             viewport_width,
-                        );
+                        )
+                        .map(DiffViewAction::repository);
                         children.push((
                             DiffChild::Fold(fold),
                             iced::widget::stack([row, wash]).into(),
@@ -4288,8 +4498,9 @@ pub(super) fn diff_model_view<'a>(
                 let code = match hunk {
                     Some(hunk) => hunk_controls(card, runtime, hunk, code, typography),
                     None => code,
-                };
-                let code: Element<'a, RepositoryAction> =
+                }
+                .map(DiffViewAction::repository);
+                let code: Element<'a, DiffViewAction<R::Action>> =
                     if let Some(ctx) = context.filter(|ctx| ctx.has_annotation(old, new)) {
                         slots.push((children.len(), Some((index, rows.code_height(index)))));
                         // A comment being written comes with the line it is about.
@@ -4396,10 +4607,14 @@ pub(super) fn diff_model_view<'a>(
                 diff_focus_id(card),
                 format!("Changes from {old_label} to {new_label}"),
                 diff_selection::columns(mode, viewport_width, gutter, geometry.code_viewport),
-                move |key| runtime.diff_text_key(card, key),
+                move |key| {
+                    runtime
+                        .diff_text_key(card, key)
+                        .map(DiffViewAction::repository)
+                },
             );
             crate::interaction::context_menu_lazy(body, move || {
-                runtime.diff_text_menu(card, context)
+                runtime.diff_text_menu(card, context, DiffViewAction::repository)
             })
         })
         .into()
@@ -4518,11 +4733,10 @@ pub(super) fn hunk_lines(hunk: &crate::diff_view::DiffHunk) -> String {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct DiffReviewContext<'a> {
+pub(super) struct DiffReviewContext<'a, R: DiffReviewHost> {
     card: CardId,
     runtime: &'a RepositoryRuntime,
-    review: &'a crate::pull_request_review::State,
+    review: &'a R,
     path: &'a str,
     line_counts: [usize; 2],
     /// Not while a review read offline waits for GitHub to verify it, nor
@@ -4530,11 +4744,19 @@ pub(super) struct DiffReviewContext<'a> {
     takes_comments: bool,
 }
 
-impl<'a> DiffReviewContext<'a> {
+impl<R: DiffReviewHost> Clone for DiffReviewContext<'_, R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<R: DiffReviewHost> Copy for DiffReviewContext<'_, R> {}
+
+impl<'a, R: DiffReviewHost> DiffReviewContext<'a, R> {
     pub(super) fn new(
         card: CardId,
         runtime: &'a RepositoryRuntime,
-        review: &'a crate::pull_request_review::State,
+        review: &'a R,
         path: &'a str,
         model: &DiffModel,
     ) -> Self {
@@ -4554,11 +4776,7 @@ impl<'a> DiffReviewContext<'a> {
     /// old lines as the base has them, which a comparison with the version
     /// viewed before doesn't show, and an earlier version has other lines
     /// altogether: their discussions go above the diff.
-    fn line_counts(
-        runtime: &RepositoryRuntime,
-        review: &crate::pull_request_review::State,
-        model: &DiffModel,
-    ) -> [usize; 2] {
+    fn line_counts(runtime: &RepositoryRuntime, review: &R, model: &DiffModel) -> [usize; 2] {
         let [old, new] = model.line_counts;
         if !review.is_current(&runtime.diff_basis) {
             return [0, 0];
@@ -4590,17 +4808,14 @@ impl<'a> DiffReviewContext<'a> {
         old: Option<u32>,
         new: Option<u32>,
         leading: bool,
-    ) -> Element<'a, RepositoryAction> {
+    ) -> Element<'a, DiffViewAction<R::Action>> {
         let annotation = if leading {
             self.review.leading_annotation(self.path, self.line_counts)
         } else {
             let [old, new] = self.lines(old, new);
             self.review.annotation(self.path, old, new, false)
         };
-        annotation.map(move |action| RepositoryAction::Review {
-            card: self.card,
-            action,
-        })
+        annotation.map(DiffViewAction::Review)
     }
 
     pub(super) fn line_action(
@@ -4623,7 +4838,7 @@ impl<'a> DiffReviewContext<'a> {
     ) -> Option<&'static str> {
         let [olds, _] = self.line_counts;
         if !self.review.has_discussion_authority() {
-            Some(crate::pull_request_review::discussion_ui::READ_ONLY_UNTIL_ANSWERED)
+            Some(self.review.read_only_comment_refusal())
         } else if !self.takes_comments {
             Some("These lines are from an earlier version")
         } else if side == crate::github::ReviewDiffSide::Left && olds == 0 {
@@ -4643,7 +4858,7 @@ impl<'a> DiffReviewContext<'a> {
         if self.comment_refusal(side).is_some() {
             return None;
         }
-        let anchor = crate::pull_request_review::discussion::Anchor {
+        let anchor = cagents::review_cache::Anchor {
             path: self.path.to_owned(),
             side,
             start_line: u64::from(first),
@@ -4654,9 +4869,8 @@ impl<'a> DiffReviewContext<'a> {
                 .runtime
                 .current_identity(self.card, PathBuf::from(self.path)),
             basis: self.runtime.diff_basis.clone(),
-            action: Box::new(self.review.review_action(
-                crate::pull_request_review::discussion_ui::Action::Begin(anchor),
-            )),
+            fence: self.review.line_comment_fence(),
+            anchor,
             extend: false,
         })
     }
@@ -4913,20 +5127,6 @@ pub(super) fn diff_fold_row<'a>(
     .align_y(Alignment::Center)
     .clip(true)
     .into()
-}
-
-pub(super) fn review_begin_anchor(
-    action: &mut crate::pull_request_review::Action,
-) -> Option<&mut crate::pull_request_review::discussion::Anchor> {
-    use crate::pull_request_review::{Action, discussion_ui};
-    let Action::Discussion(discussion_ui::Action::Fenced { action, .. }) = action else {
-        return None;
-    };
-    if let discussion_ui::Action::Begin(anchor) = action.as_mut() {
-        Some(anchor)
-    } else {
-        None
-    }
 }
 
 /// The editor's family, size and line height, which every diff row uses.
@@ -5506,12 +5706,14 @@ impl Operation for OuterScrollableProbe {
 /// only when scrolling crosses the mounted overscan band or shifts horizontally,
 /// and publishes `DiffViewport` only when user input clears a pending anchor or
 /// crosses a hunk boundary (and still tags Shift-clicks on `ReviewLine`).
-pub(super) struct DiffScrollObserver<'a> {
-    pub(super) content: Element<'a, RepositoryAction>,
+pub(super) struct DiffScrollObserver<'a, M = RepositoryAction> {
+    pub(super) content: Element<'a, M>,
     pub(super) policy: Option<DiffScrollPolicy<'a>>,
 }
 
-impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObserver<'_> {
+impl<M: RepositoryMessage> Widget<M, cosmic::Theme, cosmic::Renderer>
+    for DiffScrollObserver<'_, M>
+{
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
         iced::advanced::widget::tree::Tag::of::<DiffScrollState>()
     }
@@ -5578,7 +5780,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
         cursor: iced::mouse::Cursor,
         renderer: &cosmic::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, RepositoryAction>,
+        shell: &mut Shell<'_, M>,
         viewport: &iced::Rectangle,
     ) {
         let state = tree.state.downcast_mut::<DiffScrollState>();
@@ -5641,15 +5843,17 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
             viewport,
         );
         shell.merge(local, |mut message| {
-            if let RepositoryAction::DiffViewport {
-                user_initiated: tagged,
-                ..
-            } = &mut message
-            {
-                *tagged = user_initiated;
-            }
-            if let RepositoryAction::ReviewLine { extend: tagged, .. } = &mut message {
-                *tagged = extend;
+            if let Some(repo) = message.as_repository_mut() {
+                if let RepositoryAction::DiffViewport {
+                    user_initiated: tagged,
+                    ..
+                } = repo
+                {
+                    *tagged = user_initiated;
+                }
+                if let RepositoryAction::ReviewLine { extend: tagged, .. } = repo {
+                    *tagged = extend;
+                }
             }
             message
         });
@@ -5663,7 +5867,10 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
                 iced::Event::Window(iced::window::Event::RedrawRequested(_))
             )
         {
-            shell.publish(RepositoryAction::MeasureDiffWrap { card, available });
+            shell.publish(M::from_repository(RepositoryAction::MeasureDiffWrap {
+                card,
+                available,
+            }));
         }
         let mut after = OuterScrollableProbe::new();
         self.content
@@ -5740,13 +5947,13 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
                 if crossed_change {
                     state.last_reported_change = Some(new_change);
                 }
-                shell.publish(RepositoryAction::DiffViewport {
+                shell.publish(M::from_repository(RepositoryAction::DiffViewport {
                     card: report.card,
                     offset: now.offset,
                     height: now.height,
                     horizontal: now.horizontal,
                     user_initiated: true,
-                });
+                }));
             }
         }
     }
@@ -5793,9 +6000,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
         renderer: &cosmic::Renderer,
         viewport: &iced::Rectangle,
         translation: iced::Vector,
-    ) -> Option<
-        iced::advanced::overlay::Element<'b, RepositoryAction, cosmic::Theme, cosmic::Renderer>,
-    > {
+    ) -> Option<iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
@@ -5818,8 +6023,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffScrollObs
 
 /// Measures the actual natural-height column after layout. Every child remains
 /// part of the ordinary widget tree, including focus, overlays and accessibility.
-pub(super) struct DiffAnnotationMeasure<'a> {
-    pub(super) content: Element<'a, RepositoryAction>,
+pub(super) struct DiffAnnotationMeasure<'a, M = RepositoryAction> {
+    pub(super) content: Element<'a, M>,
     pub(super) identity: AsyncIdentity,
     pub(super) basis: DiffBasis,
     pub(super) mode: DiffMode,
@@ -5834,7 +6039,9 @@ pub(super) struct DiffAnnotationMeasure<'a> {
     pub(super) pending_anchor: bool,
 }
 
-impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotationMeasure<'_> {
+impl<M: RepositoryMessage> Widget<M, cosmic::Theme, cosmic::Renderer>
+    for DiffAnnotationMeasure<'_, M>
+{
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
     }
@@ -5873,7 +6080,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
         cursor: iced::mouse::Cursor,
         renderer: &cosmic::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, RepositoryAction>,
+        shell: &mut Shell<'_, M>,
         viewport: &iced::Rectangle,
     ) {
         self.content.as_widget_mut().update(
@@ -5908,7 +6115,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
             }
             rows.retain(|_, height| height.is_finite() && *height > 0.0);
             if leading != self.expected_leading || rows != self.expected || self.pending_anchor {
-                shell.publish(RepositoryAction::DiffAnnotations {
+                shell.publish(M::from_repository(RepositoryAction::DiffAnnotations {
                     identity: self.identity.clone(),
                     basis: self.basis.clone(),
                     mode: self.mode,
@@ -5916,7 +6123,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
                     review_revision: self.review_revision,
                     leading,
                     rows: rows.into_iter().collect(),
-                });
+                }));
             }
         }
     }
@@ -5963,9 +6170,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
         renderer: &cosmic::Renderer,
         viewport: &iced::Rectangle,
         translation: iced::Vector,
-    ) -> Option<
-        iced::advanced::overlay::Element<'b, RepositoryAction, cosmic::Theme, cosmic::Renderer>,
-    > {
+    ) -> Option<iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             layout,
@@ -5989,8 +6194,8 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffAnnotatio
 /// A clipped native-text viewport, also used in reverse to keep the split
 /// canvas fixed inside its single native horizontal scrollable. No text is
 /// truncated or reshaped as the shared coordinate changes.
-pub(super) struct DiffHorizontalContent<'a> {
-    pub(super) content: Element<'a, RepositoryAction>,
+pub(super) struct DiffHorizontalContent<'a, M = RepositoryAction> {
+    pub(super) content: Element<'a, M>,
     pub(super) width: Length,
     pub(super) content_width: f32,
     pub(super) offset: f32,
@@ -5998,7 +6203,7 @@ pub(super) struct DiffHorizontalContent<'a> {
     pub(super) viewport: Option<iced::Size>,
 }
 
-impl DiffHorizontalContent<'_> {
+impl<M> DiffHorizontalContent<'_, M> {
     /// The translated content, still in the enclosing scrollable's
     /// coordinates. The real X translation is part of the child's layout, so
     /// it must not consume the virtual offset descendants use for screen
@@ -6016,7 +6221,7 @@ struct DiffHorizontalState {
     a11y_id: iced::advanced::widget::Id,
 }
 
-impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizontalContent<'_> {
+impl<M> Widget<M, cosmic::Theme, cosmic::Renderer> for DiffHorizontalContent<'_, M> {
     fn tag(&self) -> iced::advanced::widget::tree::Tag {
         iced::advanced::widget::tree::Tag::of::<DiffHorizontalState>()
     }
@@ -6097,7 +6302,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
         cursor: iced::mouse::Cursor,
         renderer: &cosmic::Renderer,
         clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, RepositoryAction>,
+        shell: &mut Shell<'_, M>,
         viewport: &iced::Rectangle,
     ) {
         self.content.as_widget_mut().update(
@@ -6160,9 +6365,7 @@ impl Widget<RepositoryAction, cosmic::Theme, cosmic::Renderer> for DiffHorizonta
         renderer: &cosmic::Renderer,
         viewport: &iced::Rectangle,
         translation: iced::Vector,
-    ) -> Option<
-        iced::advanced::overlay::Element<'b, RepositoryAction, cosmic::Theme, cosmic::Renderer>,
-    > {
+    ) -> Option<iced::advanced::overlay::Element<'b, M, cosmic::Theme, cosmic::Renderer>> {
         self.content.as_widget_mut().overlay(
             &mut tree.children[0],
             Self::content_layout(layout),

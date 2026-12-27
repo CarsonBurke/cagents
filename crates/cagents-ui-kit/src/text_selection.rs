@@ -34,8 +34,8 @@ pub mod links;
 mod structure;
 
 use links::{LinkStop, StopFocus};
-#[cfg(test)]
-pub(crate) use structure::copied_whole;
+#[cfg(any(test, feature = "test-support"))]
+pub use structure::copied_whole;
 
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;

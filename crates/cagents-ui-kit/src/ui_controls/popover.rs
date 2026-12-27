@@ -2353,8 +2353,8 @@ pub fn popover_choice<'a, Message: Clone + 'a>(
 
 /// Whether `task` moves the keyboard to `control`, and off every other
 /// control, at once.
-#[cfg(test)]
-pub(crate) fn focuses<T>(task: iced::Task<T>, control: &widget::Id) -> bool {
+#[cfg(any(test, feature = "test-support"))]
+pub fn focuses<T>(task: iced::Task<T>, control: &widget::Id) -> bool {
     use cosmic::iced::advanced::widget::operation::{Focusable, Outcome};
     use cosmic::iced::futures::{FutureExt, StreamExt};
 
