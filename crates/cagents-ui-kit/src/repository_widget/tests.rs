@@ -18054,18 +18054,15 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     );
     let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
-    let widths = |runtime: &RepositoryRuntime| {
-        ["1024/2048", "Not on this branch \u{b7} 3 left"]
-            .into_iter()
-            .flat_map(move |position| {
-                let one_line = super::view::diff_header_one_line(runtime, Some(position), true);
-                [320.0_f32, 400.0, 520.0, one_line - 1.0, one_line, 1400.0]
-                    .map(|width| (position, width, width >= one_line))
-            })
-    };
-    let cases = [&plain, &noted].into_iter().flat_map(|runtime| {
-        widths(runtime).map(move |(position, width, one_line)| (runtime, position, width, one_line))
-    });
+    let mut cases = Vec::new();
+    for runtime in [&plain, &noted] {
+        for position in ["1024/2048", "Not on this branch \u{b7} 3 left"] {
+            let one_line = super::view::diff_header_one_line(runtime, Some(position), true);
+            for width in [320.0_f32, 400.0, 520.0, one_line - 1.0, one_line, 1400.0] {
+                cases.push((runtime, position, width, width >= one_line));
+            }
+        }
+    }
     for (runtime, position, width, one_line) in cases {
         let review = DiffReview {
             stepper: Some(FileStepper {
