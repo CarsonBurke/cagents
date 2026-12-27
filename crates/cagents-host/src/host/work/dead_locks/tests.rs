@@ -279,10 +279,10 @@ fn maintenance_lock_stays_while_packing_and_if_pack_fails_or_lock_changes() {
     assert!(saw_lock.load(Ordering::SeqCst));
     assert_eq!(failed, MaintenanceOutcome::Kept);
     assert!(maintenance.exists());
-    assert!(!packed.covers(&first));
 
     // Replacing maintenance.lock while packing prevents removal of the new file.
     // Create the replacement before renaming so the kernel assigns a distinct inode.
+    let packed = Packed::default();
     let replaced = finish_maintenance(&computer, &packed, &first, |_| {
         let replacement = fixture.common.join("objects/maintenance.lock.replacement");
         fs::write(&replacement, "").unwrap();
@@ -325,7 +325,7 @@ fn a_repository_packed_for_its_lock_only_waits_for_the_process() {
     // What was packed days ago is old again before long, and another lock says
     // nothing about when this repository was packed.
     let long_ago = SystemTime::now() - PACKED_FOR;
-    packed.entries().get_mut(&first.common).unwrap().1 = long_ago;
+    packed.entries().get_mut(&first.common).unwrap().at = long_ago;
     assert_eq!(finish(&first), MaintenanceOutcome::Held(7));
     assert_eq!(packs.get(), 2);
     let other = fixture.common.join("objects/other");
@@ -342,6 +342,85 @@ fn a_repository_packed_for_its_lock_only_waits_for_the_process() {
     assert_eq!(packs.get(), 3);
     assert!(!lock.exists());
     assert!(packed.entries().is_empty());
+}
+
+/// The first scan of a project is repeated within seconds until one succeeds.
+#[test]
+fn a_repository_that_could_not_be_packed_is_left_alone_for_a_day() {
+    let fixture = Fixture::new();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    let computer = fixture.computer(SystemTime::now() + Duration::from_secs(3600));
+    let packed = Packed::default();
+    let first = pending(&computer, &fixture);
+    let packs = std::cell::Cell::new(0);
+    let finish = |pending: &PendingMaintenance, works: bool| {
+        finish_maintenance(&computer, &packed, pending, |_| {
+            packs.set(packs.get() + 1);
+            let missing = || io::Error::other("a branch names a missing object");
+            works.then_some(()).ok_or_else(missing)
+        })
+    };
+    for _ in 0..3 {
+        assert_eq!(finish(&first, false), MaintenanceOutcome::Kept);
+        assert_eq!(packs.get(), 1);
+    }
+    let long_ago = SystemTime::now() - PACKED_FOR;
+    packed.entries().get_mut(&first.common).unwrap().at = long_ago;
+    assert_eq!(finish(&first, false), MaintenanceOutcome::Kept);
+    assert_eq!(packs.get(), 2);
+
+    // Another lock is another matter.
+    let other = fixture.common.join("objects/other");
+    fs::write(&other, "").unwrap();
+    fs::rename(&other, &lock).unwrap();
+    let second = pending(&computer, &fixture);
+    assert_eq!(finish(&second, true), MaintenanceOutcome::Removed);
+    assert_eq!(packs.get(), 3);
+    assert!(!lock.exists());
+}
+
+/// Packing one deletes its own copy of what the other has too, which the other
+/// may prune.
+#[test]
+fn a_repository_that_borrows_objects_is_not_packed() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    git(root, &["config", "maintenance.auto", "false"]);
+    git(root, &["commit", "-q", "--allow-empty", "-m", "Shared"]);
+    git(root, &["repack", "-q", "-a", "-d"]);
+    let lender = fixture.directory.path().join("lender");
+    git(
+        root,
+        &["clone", "-q", "--bare", ".", lender.to_str().unwrap()],
+    );
+    let packs = || {
+        let mut names = fs::read_dir(fixture.common.join("objects/pack"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let own = packs();
+    assert!(!own.is_empty());
+    let alternates = fixture.common.join("objects/info/alternates");
+    fs::create_dir_all(alternates.parent().unwrap()).unwrap();
+    let lent = format!("{}\n", lender.join("objects").display());
+    fs::write(&alternates, lent).unwrap();
+    let lock = fixture.empty_lock(fixture.common.join(MAINTENANCE_LOCK));
+    assert_eq!(fixture.clear(), NOTHING);
+    assert!(lock.exists());
+    assert_eq!(packs(), own);
+
+    // One that cannot be read as a file may name something too.
+    fs::remove_file(&alternates).unwrap();
+    fs::create_dir(&alternates).unwrap();
+    assert_eq!(fixture.clear(), NOTHING);
+    assert!(lock.exists());
+
+    fs::remove_dir(&alternates).unwrap();
+    fs::write(&alternates, "").unwrap();
+    assert_eq!(fixture.clear(), Outcome::Removed(vec![lock]));
 }
 
 /// Packing writes everything a second time.

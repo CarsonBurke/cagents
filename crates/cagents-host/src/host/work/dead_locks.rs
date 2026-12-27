@@ -51,17 +51,22 @@ const AGAIN: Duration = Duration::from_secs(60);
 /// Maintenance deletes what no branch holds and was last written over two weeks
 /// ago, and nothing tells what the first run after a long pause will do: Git's
 /// default strategy repacks as soon as a few packs are worth merging, whatever
-/// `gc.auto` says. Packing writes it all anew, which starts those weeks again.
+/// `gc.auto` says. Packing writes it all anew, but for packs marked to be kept,
+/// which Git never deletes from, and so starts those weeks again.
 const MAINTENANCE_LOCK: &str = "objects/maintenance.lock";
 
-/// How long a repository that was packed for its maintenance lock counts as
-/// packed while a process keeps the lock from being removed. Well under the two
-/// weeks after which Git prunes, and long enough not to repack a busy one often.
+/// How long a repository isn't packed again for the same maintenance lock,
+/// whether packing it failed or something keeps the lock from being removed
+/// since. Well under the two weeks after which Git prunes, and long enough not to
+/// repack a busy one often.
 const PACKED_FOR: Duration = Duration::from_secs(24 * 3_600);
 
 /// What has to stay free on the disk beside the second copy of a repository's
 /// objects that packing them writes.
 const RESERVE: u64 = 1 << 30;
+
+/// What tells Git to keep a repository's objects elsewhere, or to borrow some.
+const OBJECT_ENVIRONMENT: [&str; 2] = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"];
 
 /// What Git calls the packs it is still writing.
 const PARTIAL_PACKS: &[&str] = &["tmp_pack_", "tmp_idx_", ".tmp-"];
@@ -133,25 +138,35 @@ pub(super) struct Held {
     cancellation: CancellationToken,
 }
 
-/// The maintenance locks whose repository was packed for them, and when, by
-/// common directory. One that a process kept from being removed then only waits
-/// for that process.
+/// What came of packing each repository for its maintenance lock, by common
+/// directory. A lock that something kept from being removed after that is only
+/// checked again, and one whose repository couldn't be packed is left alone: the
+/// next scan can be seconds away, and would fail the same way.
 #[derive(Default)]
-struct Packed(Mutex<HashMap<PathBuf, (FileRevision, SystemTime)>>);
+struct Packed(Mutex<HashMap<PathBuf, Attempt>>);
+
+struct Attempt {
+    lock: FileRevision,
+    at: SystemTime,
+    succeeded: bool,
+}
 
 impl Packed {
-    fn entries(&self) -> MutexGuard<'_, HashMap<PathBuf, (FileRevision, SystemTime)>> {
+    fn entries(&self) -> MutexGuard<'_, HashMap<PathBuf, Attempt>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn covers(&self, pending: &PendingMaintenance) -> bool {
+    /// Whether the repository was packed for this very lock lately, if that was
+    /// tried.
+    fn lately(&self, pending: &PendingMaintenance) -> Option<bool> {
         self.entries()
             .get(&pending.common)
-            .is_some_and(|(lock, at)| {
-                *lock == pending.lock.revision
+            .filter(|attempt| {
+                attempt.lock == pending.lock.revision
                     // The clock went back where this fails.
-                    && at.elapsed().is_ok_and(|passed| passed < PACKED_FOR)
+                    && attempt.at.elapsed().is_ok_and(|passed| passed < PACKED_FOR)
             })
+            .map(|attempt| attempt.succeeded)
     }
 }
 
@@ -458,31 +473,37 @@ fn clear_step(computer: &Computer<'_>, checkout: &Path) -> ClearStep {
 /// Packs the repository without pruning unreachable commits while the dead
 /// `objects/maintenance.lock` still holds off Git's automatic maintenance, then
 /// re-verifies and removes the lock only once packing succeeds. A repository
-/// that was `packed` for this lock lately is not packed again.
+/// that was `packed` for this lock lately, or couldn't be, is not packed again.
 fn finish_maintenance(
     computer: &Computer<'_>,
     packed: &Packed,
     pending: &PendingMaintenance,
     pack: impl FnOnce(&Path) -> io::Result<()>,
 ) -> MaintenanceOutcome {
-    if !packed.covers(pending) {
+    let succeeded = packed.lately(pending).unwrap_or_else(|| {
         let at = SystemTime::now();
-        packed.entries().remove(&pending.common);
-        if let Err(error) = pack(&pending.common) {
+        let result = pack(&pending.common);
+        if let Err(error) = &result {
             tracing::warn!(
                 repository = %pending.common.display(),
                 path = %pending.lock.path.display(),
                 %error,
                 "could not pack a repository before removing its dead Git maintenance lock; the lock was kept"
             );
-            return MaintenanceOutcome::Kept;
         }
-        packed
-            .entries()
-            .insert(pending.common.clone(), (pending.lock.revision, at));
+        let attempt = Attempt {
+            lock: pending.lock.revision,
+            at,
+            succeeded: result.is_ok(),
+        };
+        packed.entries().insert(pending.common.clone(), attempt);
+        result.is_ok()
+    });
+    if !succeeded {
+        return MaintenanceOutcome::Kept;
     }
     let outcome = remove_packed(computer, pending);
-    if !matches!(outcome, MaintenanceOutcome::Held(_)) {
+    if outcome == MaintenanceOutcome::Removed {
         packed.entries().remove(&pending.common);
     }
     outcome
@@ -533,9 +554,9 @@ fn remove_packed(computer: &Computer<'_>, pending: &PendingMaintenance) -> Maint
     }
 }
 
-/// Packs `common` with `repack`, which keeps the unreachable objects, if the disk
-/// has the room for the second copy that writes. One that fails or is cancelled
-/// leaves none of it behind.
+/// Packs `common` with `repack`, which keeps the unreachable objects, if it has
+/// all its objects itself and the disk has the room for the second copy that
+/// writes. One that fails or is cancelled leaves none of it behind.
 fn pack_without_pruning(
     computer: &Computer<'_>,
     common: &Path,
@@ -543,6 +564,7 @@ fn pack_without_pruning(
     repack: impl FnOnce(&Path, &CancellationToken) -> io::Result<()>,
 ) -> io::Result<()> {
     let objects = common.join("objects");
+    refuse_borrowed(&objects)?;
     let packs = objects.join("pack");
     let needed = size_of(&objects, cancellation)?.saturating_add(RESERVE);
     let free = (computer.free_space)(&packs)?;
@@ -572,6 +594,20 @@ fn pack_without_pruning(
         }
     }
     result
+}
+
+/// Refuses a repository that borrows objects from another. Packing would leave
+/// out those that the other has too and delete this one's own copy, and nothing
+/// tells the other to keep its copy when it prunes.
+fn refuse_borrowed(objects: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(objects.join("info/alternates")) {
+        Ok(metadata) if metadata.is_file() && metadata.len() == 0 => Ok(()),
+        Ok(_) => Err(io::Error::other(
+            "it borrows objects from another repository (objects/info/alternates)",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The bytes of every file in `directory`, which may hold no link: what is
@@ -676,8 +712,10 @@ fn remove_partial_packs(
     Ok(())
 }
 
-/// Writes every object of `common` into one new pack, unreachable ones included,
-/// so that Git takes them all for just written.
+/// Writes the objects of `common` into one new pack, unreachable ones included,
+/// so that Git takes them for just written. It leaves out those in packs marked
+/// to be kept, which stay, and any that `common` borrows, which is why
+/// [`refuse_borrowed`] comes first.
 fn repack(common: &Path, cancellation: &CancellationToken) -> io::Result<()> {
     let mut command = CommandSpec::new("git")
         .args([OsStr::new("-C"), common.as_os_str()])
@@ -704,7 +742,10 @@ fn repack(common: &Path, cancellation: &CancellationToken) -> io::Result<()> {
         .env("GIT_PAGER", "cat")
         .env("GIT_NO_LAZY_FETCH", "1")
         .without_timeout();
-    for variable in project_location::GIT_REPOSITORY_ENVIRONMENT {
+    for variable in project_location::GIT_REPOSITORY_ENVIRONMENT
+        .into_iter()
+        .chain(OBJECT_ENVIRONMENT)
+    {
         command = command.env_remove(variable);
     }
     let output = SystemProcessExecutor
