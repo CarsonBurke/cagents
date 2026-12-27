@@ -27,7 +27,7 @@ use crate::{
 };
 
 use super::{
-    census::{Census, Divergence, MOST_COUNTED_TOGETHER, RefTip},
+    census::{Census, Divergence, RefTip},
     own::{self, OwnCommits},
 };
 
@@ -528,23 +528,13 @@ fn scan_with<E: ProcessExecutor>(
                 None => unmeasured.push(oid),
             }
         }
-        for commits in unmeasured.chunks(MOST_COUNTED_TOGETHER) {
-            if commits.len() > 1 {
-                match census.revisions_divergence(repository, &base.oid, commits, cancellation) {
-                    Ok(measured) => counts.extend(measured),
-                    Err(error) => tracing::debug!(%error, "counting commits one at a time"),
-                }
-            }
-            // One that cannot be counted on its own either is only uncompared.
-            for oid in commits {
-                if !counts.contains_key(*oid)
-                    && let Ok(alone) =
-                        census.revision_divergence(repository, &base.oid, oid, cancellation)
-                {
-                    counts.insert((*oid).to_owned(), alone);
-                }
-            }
-        }
+        // One that cannot be counted is only uncompared.
+        counts.extend(census.revisions_divergence(
+            repository,
+            &base.oid,
+            &unmeasured,
+            cancellation,
+        ));
         let compared = |oid: &str| Some(comparison(base, *counts.get(oid)?));
         for branch in branches.values_mut() {
             branch.comparison = compared(&branch.oid);
@@ -996,8 +986,9 @@ fn dirty(root: &Path, status: &StatusSnapshot) -> Dirty {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::work::census::MOST_COUNTED_TOGETHER;
     use crate::repository::{CommandSpec, ProcessFailure, ProcessOutput, SystemProcessExecutor};
-    use std::time::Duration;
+    use std::{sync::Mutex, time::Duration};
 
     struct Fixture {
         _directory: tempfile::TempDir,
@@ -1527,22 +1518,27 @@ mod tests {
     /// the lines it is to read first, says that one is to fail.
     struct Checked<F>(F);
 
+    /// The command's arguments, then the lines it is to read.
+    fn words(command: &CommandSpec) -> Vec<String> {
+        command
+            .arguments
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .chain(
+                String::from_utf8_lossy(command.stdin.as_deref().unwrap_or_default())
+                    .lines()
+                    .map(str::to_owned),
+            )
+            .collect()
+    }
+
     impl<F: Fn(&[String]) -> bool + Send + Sync> ProcessExecutor for Checked<F> {
         fn execute(
             &self,
             command: &CommandSpec,
             cancellation: &CancellationToken,
         ) -> Result<ProcessOutput, ProcessFailure> {
-            let arguments = command
-                .arguments
-                .iter()
-                .map(|argument| argument.to_string_lossy().into_owned())
-                .chain(
-                    String::from_utf8_lossy(command.stdin.as_deref().unwrap_or_default())
-                        .lines()
-                        .map(str::to_owned),
-                )
-                .collect::<Vec<_>>();
+            let arguments = words(command);
             if (self.0)(&arguments) {
                 // Not a plain exit 1, which is an answer to some questions.
                 let fails = CommandSpec::new("git").args(["--no-such-option"]);
@@ -1760,11 +1756,10 @@ mod tests {
         assert_eq!(names, ["mine"]);
     }
 
-    #[test]
-    fn more_commits_than_one_read_takes_are_counted_in_several() {
-        let fixture = fixture();
+    /// Adds this many branches, `many/0` and on, each a commit of its own
+    /// ahead of `main`, and returns those commits.
+    fn many(fixture: &Fixture, count: usize) -> Vec<String> {
         let main = git(&fixture.root, &["rev-parse", "main"]).trim().to_owned();
-        let count = MOST_COUNTED_TOGETHER + 1;
         let mut import = String::new();
         for index in 0..count {
             let message = format!("work {index}");
@@ -1783,6 +1778,18 @@ mod tests {
                 &CancellationToken::new(),
             )
             .unwrap();
+        let tips = ["for-each-ref", "--format=%(objectname)", "refs/heads/many"];
+        git(&fixture.root, &tips)
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    #[test]
+    fn more_commits_than_one_read_takes_are_counted_in_several() {
+        let fixture = fixture();
+        let count = MOST_COUNTED_TOGETHER + 1;
+        many(&fixture, count);
         let hints = ForgeHints {
             branches: (0..count).map(|index| format!("many/{index}")).collect(),
             ..ForgeHints::default()
@@ -1814,6 +1821,179 @@ mod tests {
         for name in &hints.branches {
             let comparison = local.branches[name].comparison.as_ref().unwrap();
             assert_eq!((comparison.ahead, comparison.behind), (1, 0), "{name}");
+        }
+    }
+
+    /// One such checkout used to have every other counted alone as well, each
+    /// time the default branch moved.
+    #[test]
+    fn a_damaged_checkout_leaves_the_others_counted_together() {
+        let fixture = fixture();
+        let directory = fixture.root.parent().unwrap();
+        let commit = |message: &str, parent: &str| {
+            let arguments = ["commit-tree", "main^{tree}", "-p", parent, "-m", message];
+            git(&fixture.root, &arguments).trim().to_owned()
+        };
+        // Eight commits to count, with those `main` and `feature` are at.
+        let good = ["a", "b", "c", "d", "e"];
+        let lost = commit("lost", "main");
+        for (name, head) in good
+            .map(|name| (name, commit(name, "main")))
+            .into_iter()
+            .chain([("damaged", commit("damaged", &lost))])
+        {
+            let path = directory.join(name);
+            let path = path.to_str().unwrap();
+            git(
+                &fixture.root,
+                &["worktree", "add", "-q", "--detach", path, &head],
+            );
+        }
+        let (fan, file) = lost.split_at(2);
+        std::fs::remove_file(fixture.root.join(".git/objects").join(fan).join(file)).unwrap();
+
+        let commands = Mutex::new(Vec::new());
+        let (local, _) = landed(&fixture, None, |arguments| {
+            commands.lock().unwrap().push(arguments.to_vec());
+            false
+        });
+        let counts = |name: &str| {
+            let path = directory.join(name).canonicalize().unwrap();
+            let worktree = local.worktrees.iter().find(|one| one.path == path);
+            let comparison = worktree.unwrap().comparison.as_ref()?;
+            Some((comparison.ahead, comparison.behind))
+        };
+        for name in good {
+            assert_eq!(counts(name), Some((1, 0)), "{name}");
+        }
+        assert_eq!(counts("damaged"), None);
+        assert_eq!(local.branches["mine"].comparison.as_ref().unwrap().ahead, 1);
+
+        let commands = commands.into_inner().unwrap();
+        let ran = |words: &str| commands.iter().filter(|one| asks(one, words)).count();
+        // All eight, then both fours, then both twos of the bad four. What is
+        // left is the damaged one and the one beside it.
+        assert_eq!(ran("--octopus"), 5);
+        assert_eq!(ran("--left-right"), 2);
+    }
+
+    #[test]
+    fn commits_that_never_count_together_are_split_only_so_often() {
+        let fixture = fixture();
+        let heads = many(&fixture, 128);
+        let (together, alone) = (Mutex::new(0), Mutex::new(0));
+        let service = RepositoryService::new(
+            "git",
+            Arc::new(Checked(|arguments: &[String]| {
+                *alone.lock().unwrap() += usize::from(asks(arguments, "--left-right"));
+                let shared = asks(arguments, "--octopus");
+                *together.lock().unwrap() += usize::from(shared);
+                shared
+            })),
+        );
+        let counts = Census::new(&service).revisions_divergence(
+            &fixture.root,
+            "main",
+            &heads.iter().map(String::as_str).collect::<Vec<_>>(),
+            &CancellationToken::new(),
+        );
+        assert_eq!(counts.len(), heads.len());
+        assert!(counts.values().all(|one| (one.ahead, one.behind) == (1, 0)));
+        assert_eq!(*alone.lock().unwrap(), heads.len());
+        // Splitting all the way would take 127.
+        assert!(*together.lock().unwrap() < 64);
+    }
+
+    /// Runs Git with each command as changed by this.
+    struct Limited<F>(F);
+
+    impl<F: Fn(CommandSpec) -> CommandSpec + Send + Sync> ProcessExecutor for Limited<F> {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            SystemProcessExecutor.execute(&(self.0)(command.clone()), cancellation)
+        }
+    }
+
+    /// Such a read fails only once it has walked far, and would again for
+    /// each half.
+    #[test]
+    fn a_read_that_lists_too_much_or_takes_too_long_is_not_split() {
+        let fixture = fixture();
+        let heads = many(&fixture, 8);
+        type Limit = fn(CommandSpec) -> CommandSpec;
+        // It is the read of all eight, or that of the first four once the
+        // read of all eight has failed for another reason.
+        let cases: [(Limit, bool, usize, usize); 4] = [
+            (|command| command.output_limits(64, 1024), false, 1, 8),
+            (|command| command.timeout(Duration::ZERO), false, 1, 8),
+            (|command| command.output_limits(64, 1024), true, 3, 4),
+            (|command| command.timeout(Duration::ZERO), true, 3, 4),
+        ];
+        for (limit, halves, together, alone) in cases {
+            let commands = Mutex::new(Vec::<Vec<String>>::new());
+            let service = RepositoryService::new(
+                "git",
+                Arc::new(Limited(|command: CommandSpec| {
+                    let mut commands = commands.lock().unwrap();
+                    let words = words(&command);
+                    let listed = commands
+                        .iter()
+                        .filter(|one| asks(one, "--topo-order"))
+                        .count();
+                    let lists = asks(&words, "--topo-order");
+                    commands.push(words);
+                    match (lists, listed, halves) {
+                        (true, 0, true) => command.arg("--no-such-option"),
+                        (true, 0, false) | (true, 1, true) => limit(command),
+                        _ => command,
+                    }
+                })),
+            );
+            let counts = Census::new(&service).revisions_divergence(
+                &fixture.root,
+                "main",
+                &heads.iter().map(String::as_str).collect::<Vec<_>>(),
+                &CancellationToken::new(),
+            );
+            assert_eq!(counts.len(), heads.len());
+            assert!(counts.values().all(|one| (one.ahead, one.behind) == (1, 0)));
+            let commands = commands.lock().unwrap();
+            let ran = |words: &str| commands.iter().filter(|one| asks(one, words)).count();
+            assert_eq!(ran("--octopus"), together);
+            assert_eq!(ran("--left-right"), alone);
+        }
+    }
+
+    #[test]
+    fn cancelling_stops_counting_at_once() {
+        let fixture = fixture();
+        let heads = many(&fixture, 8);
+        for last in ["--octopus", "--left-right"] {
+            let cancellation = CancellationToken::new();
+            let commands = Mutex::new(Vec::new());
+            let service = RepositoryService::new(
+                "git",
+                Arc::new(Checked(|arguments: &[String]| {
+                    commands.lock().unwrap().push(arguments.to_vec());
+                    if asks(arguments, last) {
+                        cancellation.cancel();
+                    }
+                    asks(arguments, "--octopus")
+                })),
+            );
+            let counts = Census::new(&service).revisions_divergence(
+                &fixture.root,
+                "main",
+                &heads.iter().map(String::as_str).collect::<Vec<_>>(),
+                &cancellation,
+            );
+            assert!(counts.is_empty(), "{counts:?}");
+            let commands = commands.lock().unwrap();
+            assert_eq!(commands.iter().filter(|one| asks(one, last)).count(), 1);
+            assert!(asks(commands.last().unwrap(), last), "{commands:?}");
         }
     }
 

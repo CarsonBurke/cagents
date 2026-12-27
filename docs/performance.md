@@ -1372,8 +1372,12 @@ The last question needs no command: a commit that adds nothing to the default
 branch is one it holds, and the counts already say so. The commits of branches
 and detached checkouts are now counted together in three commands: which of
 them are here, what they all share, and one listing of the commits beyond
-that. A read takes up to 2,048 commits. When one fails, such as for commits
-more than about 200,000 apart, Git answers for each of its commits alone.
+that. A read takes up to 2,048 commits. One that fails, such as for a damaged
+history, is split in half until the commit at fault is alone. That one is
+counted by itself, as are any left without a partner and whatever still fails
+after 32 failures. A read that lists more than 16 MB, about 200,000 commits,
+or takes too long is not split, since each half could take as long again: all
+its commits are counted one at a time.
 
 Git is given commits, never ref names. `git for-each-ref` looks a ref up again
 to compute `%(ahead-behind)`, so beside a branch that has just moved it can
