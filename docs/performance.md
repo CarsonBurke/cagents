@@ -321,7 +321,8 @@ counts each connection the window opens to it: the lines between two latencies
 say how many a step needed. To compare two revisions over a slow link, set
 [the fixture device's delay](fixtures.md#a-device), take the same steps
 with `--ui-trace`, and read the lines of both logs; run once without the delay
-too, to see that nothing got slower nearby.
+too, to see that nothing got slower nearby. `scripts/device-traffic` says what
+those connections were for.
 `scripts/native-evidence start SIDE --ui-trace` sets the variable for a session;
 the lines go to its `logs/ui-SIDE.log`. With the variable set, one thread writes
 these and the ordinary debug lines, so no timed step includes waiting for a busy
