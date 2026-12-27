@@ -2539,10 +2539,17 @@ impl Codex {
                     }
                 }
                 match method {
-                    // A setting Codex still honours under its old name. The
-                    // conversation goes on the same, and Codex says it again
-                    // at every thread it starts or resumes, so it is the
-                    // daemon's log that keeps it.
+                    // A setting Codex now ignores changes what the
+                    // conversation does, so it shows, once, as a settings
+                    // notice does.
+                    "deprecationNotice" if ignores_setting(&message) => {
+                        step.events.push(settings_notice(message));
+                    }
+                    // A setting Codex still honours under its old name, or an
+                    // API cagents itself is to move off. The conversation
+                    // goes on the same, and Codex says it again at every
+                    // thread it starts or resumes, so it is the daemon's log
+                    // that keeps it.
                     "deprecationNotice" => {
                         if self.noted_deprecations.insert(message.clone()) {
                             tracing::warn!(notice = %message, "Codex settings use a deprecated option");
