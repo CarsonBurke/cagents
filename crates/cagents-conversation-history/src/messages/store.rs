@@ -8,7 +8,7 @@
 //! said up to it, so a restart reads no message twice and leaves none out.
 use super::Unread;
 use crate::agent::Provider;
-use crate::scan::{Place, Stretch};
+use crate::scan::{Place, Scan, Stretch};
 use crate::search::Query;
 use crate::wire::{Heard, Passage};
 use regex::{Regex, RegexSet};
@@ -177,7 +177,7 @@ impl Store {
         // One that can't be read starts over, in place of what is kept.
         Ok(place.and_then(|(scan, inode, modified_ms)| {
             Some(Place {
-                scan: postcard::from_bytes(&scan).ok()?,
+                scan: Scan::from_saved(scan)?,
                 inode: inode.cast_unsigned(),
                 modified_ms,
             })

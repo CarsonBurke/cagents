@@ -9,7 +9,8 @@
 //!
 //! The preview reads as the conversation does: what was first asked and
 //! the last exchange, the reader's messages in the chat pane's bubbles and
-//! the reply set as Markdown, with its facts in a short heading above.
+//! the reply set as Markdown, with its facts in a short heading above. The
+//! task another session started it with comes first, under that one's name.
 
 use super::super::palette_ui::matching::{highlighted_ranges, written_ranges};
 use super::*;
@@ -889,9 +890,9 @@ impl Cagents {
             .into()
     }
 
-    /// How the conversation went, as its pane shows it: the reader's first
-    /// message, how many came between, and the last exchange, its reply set
-    /// as Markdown.
+    /// How the conversation went, as its pane shows it: the task another
+    /// session started it with, the reader's first message, how many came
+    /// between, and the last exchange, its reply set as Markdown.
     pub(super) fn resume_conversation<'a>(&'a self, row: &'a Row) -> Element<'a, Message> {
         let state = &self.resume_ui;
         let notice = |text: String| -> Element<'a, Message> {
@@ -918,6 +919,10 @@ impl Cagents {
         let last = summary.last_prompt.as_deref();
         let mut shown = 0;
         let mut parts: Vec<Element<'a, Message>> = Vec::new();
+        if let Some(task) = &summary.task {
+            parts.push(task_line(task));
+            shown += 1;
+        }
         if let Some(first) = first.filter(|first| Some(*first) != last) {
             parts.push(prompt_bubble(first));
             shown += 1;
@@ -1249,6 +1254,25 @@ fn aside<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Mes
         .into()
 }
 
+/// Who gave a conversation its task, as the chat pane heads their message.
+fn task_heading(task: &scan::Task) -> String {
+    chat::delivery_heading(chat::DeliveryKind::Message, &task.from, "", "")
+}
+
+/// The task another session gave the conversation. The reader didn't write it,
+/// so it has no bubble and says who did.
+fn task_line(task: &scan::Task) -> Element<'_, Message> {
+    let heading = task_heading(task);
+    let (text, limit) = scan::shown_excerpt(&task.text);
+    let shown = format!("{heading} · {text}");
+    let limit = limit + shown.chars().count() - text.chars().count();
+    crate::ui_controls::fade_text(shown)
+        .class(cosmic::theme::Text::Custom(design::muted_text))
+        .lines(PROMPT_LINES)
+        .limit(limit)
+        .into()
+}
+
 /// One of the reader's messages, in the chat pane's bubble on its right.
 fn prompt_bubble(text: &str) -> Element<'_, Message> {
     let (text, limit) = scan::shown_excerpt(text);
@@ -1387,6 +1411,7 @@ fn resume_facts(row: &Row, now: i64) -> Vec<String> {
 }
 
 /// The last exchange, in a line each, for a picker too narrow for a preview.
+/// One the reader wrote nothing in shows the task it was given instead.
 fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
     let summary = row.summary.as_deref();
     let line = |label: &str, text: &str| -> Element<'static, Message> {
@@ -1395,9 +1420,11 @@ fn resume_exchange(row: &Row) -> impl Iterator<Item = Element<'_, Message>> {
             .into()
     };
     [
-        summary
-            .and_then(|summary| summary.last_prompt.as_deref())
-            .map(|text| line("Asked", text)),
+        summary.and_then(|summary| match (&summary.last_prompt, &summary.task) {
+            (Some(text), _) => Some(line("Asked", text)),
+            (None, Some(task)) => Some(line(&task_heading(task), &task.text)),
+            (None, None) => None,
+        }),
         summary
             .and_then(|summary| summary.last_reply.as_deref())
             .map(|text| line("Replied", text)),
