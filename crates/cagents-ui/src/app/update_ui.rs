@@ -2058,9 +2058,8 @@ impl Cagents {
             }
         };
         let detail = match (state.last_checked, self.settings.check_for_updates) {
-            _ if quiet => {
-                "A source build does not download releases; install cagents to update it.".into()
-            }
+            // The status says that checks are off.
+            _ if quiet => String::new(),
             (Some(checked), automatic) => {
                 let last = if check_failed {
                     "Last successful check"

@@ -1035,6 +1035,20 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.offer("0.2.20", digest), "v0.2.20 was offered to everybody before and taken back")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
 
+    def test_a_release_made_a_nightly_again_is_offered_again(self):
+        _, digest = self.in_trial()
+        path = self.directory / "github/releases/v0.2.20/release.json"
+        nightly = json.loads(path.read_text())["body"]
+        self.assertOffered("0.2.20", digest)
+        # As scripts/release nightly leaves it, unlike one that is taken back: without what says it was offered.
+        self.take_back("0.2.20", latest="0.2.4")
+        release = json.loads(path.read_text())
+        self.assertIn("<!-- offered to everybody -->", release["body"].splitlines())
+        release["body"] = "\n".join(line for line in release["body"].split("\n") if line != "<!-- offered to everybody -->")
+        self.assertEqual(release["body"].strip(), nightly.strip())
+        path.write_text(json.dumps(release))
+        self.assertOffered("0.2.20", digest)
+
     def test_the_tagged_source_checks_the_file_lists_it_made(self):
         self.publish_draft_predecessors()
         self.release("0.2.20", ["old", "new"])
@@ -1260,6 +1274,27 @@ class PublisherSignatures(unittest.TestCase):
         self.assertTrue(published.startswith("Share\\.\n\n### New\n- Share a chat\\.\n\n[Release notes"), published)
         self.assertEqual(published.count("[Release notes for v0.2.5 on the website]"), 1)
         self.assertIn("\n## Every change\n\n### Changed\n- Share chats (#1)\n\n\n## Install\n", published)
+
+    def test_the_body_leads_with_the_summaries_of_the_nightlies_its_notes_cover_too(self):
+        lead = ("Search chats\\.\n\n### New\n- Search a chat\\.\n\n"
+                "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n"
+                "\n## From v0.2.4\n\n{}\\.\n\n### New\n- Share a chat\\.\n")
+        changes = "\n## Every change\n\n### Changed\n- Search (#2)\n- Share chats (#1)\n"
+        self.notes = lead.format("Share chats") + changes
+        entries = [{"tag": f"v0.2.{patch}", "date": f"2026-11-2{patch}", "headline": headline, "new": [new]}
+                   for patch, headline, new in ((5, "Search chats.", "Search a chat."), (4, "Share chats.", "Share a chat."),
+                                                (3, "Older.", "Old."))]
+        self.publish_draft_predecessors()
+        release = self.desktop_bundle()
+        self.git("tag", "-f", "-a", "v0.2.5", "-m", "v0.2.5", "-m", "Notes-since: v0.2.3", "v0.2.5^{commit}")
+        self.summaries(*entries)
+        self.leave_draft("0.2.5", release)
+        self.assertIn("\n\n" + self.notes + "\n\n## Install\n", self.body("0.2.5"))
+        # Main's newer wording of a nightly's summary replaces the tagged one.
+        entries[1]["headline"] = "Share any chat."
+        result = self.promote_with(release, "--summaries", str(self.main_summaries(*entries)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\n\n" + lead.format("Share any chat") + changes + "\n\n## Install\n", self.body("0.2.5"))
 
     def test_notes_with_a_summary_main_lacks_keep_it_in_the_body(self):
         self.notes = ("Share chats\\.\n\n"

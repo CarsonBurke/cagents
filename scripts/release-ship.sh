@@ -131,11 +131,15 @@ choose_shipped() {
 # What people will read about SHA before they update, without Markdown's escapes.
 print_shipped_notes() {
     local notes summary changes
-    notes=$(cut_notes "$1" "$RELEASE_TAGS") || exit 1
+    choose_notes_since
+    notes=$(cut_notes "$1") || exit 1
+    [[ $NOTES_SINCE == none ]] || printf '\nIts notes start after %s, the newest release that everybody is offered.\n' "$NOTES_SINCE"
     if grep -qx '## Every change' <<< "$notes"; then
         summary=$(sed -e '/^## Every change$/,$d' -e 's/\\\([[:punct:]]\)/\1/g' -e 's/^./  &/' <<< "$notes")
         changes=$(sed '1,/^## Every change$/d' <<< "$notes" | grep -c '^- ' || :)
         printf '\nIts notes, over the list of its %s changes:\n\n%s\n\n' "$changes" "$summary"
+        [[ $summary == *"#$TAG)"* ]] \
+            || printf 'website/releases.json has no summary of %s itself at that commit.\n\n' "$TAG"
     else
         printf '\nwebsite/releases.json has no summary of %s at that commit, so people see only the list of its %s changes.\n\n' \
             "$TAG" "$(grep -c '^- ' <<< "$notes" || :)"
@@ -282,15 +286,25 @@ fetch_canaries() {
     done
 }
 
+# The tag of the newest release before VERSION that everybody was offered and that
+# was not taken back; nothing without one. After one was taken back, GitHub's
+# latest can be an older one. Fails when GitHub cannot be read.
+newest_offered() {
+    gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rs --arg version "$VERSION" '
+        def key: ltrimstr("v") | split(".") | map(tonumber);
+        if length == 0 then error("no answer") else . end
+        | [.[][] | select(.draft == false and .prerelease != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+            | .tag_name | select(key < ($version | key))]
+        | max_by(key) // empty'
+}
+
 # The version the canaries update from, as scripts/release-canary and
-# scripts/publish-release choose it: the newest before this one that everybody
-# was offered. After one was taken back, GitHub's latest can be an older one.
+# scripts/publish-release choose it.
 canary_source() {
-    gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rse --arg version "$VERSION" '
-        def key: split(".") | map(tonumber);
-        [.[][] | select(.draft == false and .prerelease != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
-            | .tag_name | ltrimstr("v") | select(key < ($version | key))]
-        | max_by(key) // empty' || fail "cannot tell from GitHub which release the canaries of $TAG update from"
+    local from
+    from=$(newest_offered) && [[ -n $from ]] \
+        || fail "cannot tell from GitHub which release the canaries of $TAG update from"
+    printf '%s\n' "${from#v}"
 }
 
 canary_workflow_on_main() {
@@ -570,12 +584,18 @@ withhold_nightly() {
 }
 
 withhold() {
-    local state
+    local state named
     trap remove_scratch EXIT
     trap 'exit 1' HUP INT TERM
     state=$(release_state) || exit 1
     [[ $state != none && $state != draft ]] || fail "$TAG is not published"
     withhold_nightly || fail "$TAG may still be offered to those who get nightlies; run the same command again"
+    # A newer one they are offered can lead builds of an older trust generation here.
+    if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
+        named=$(leads_to "v$NAMED") || exit 1
+        ! grep -q "^$TAG " <<< "$named" \
+            || fail "v$NAMED, which those who get nightlies are offered, still leads builds of an older trust generation to $TAG. To stop that too: scripts/release withhold $NAMED"
+    fi
 }
 
 # Gives up the shipped version for REASON: main starts the next one.

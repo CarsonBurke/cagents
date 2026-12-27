@@ -831,6 +831,46 @@ class SmokeBoundary(unittest.TestCase):
         self.assertFalse(self.network_calls.exists())
         self.assertEqual(self.recorded(), [])
 
+    def test_release_notes_are_written_or_refused_before_the_build(self):
+        self.build_cache()
+        repository = self.directory / "repository"
+        for name in ("scripts/build-release-linux", "scripts/release-build-cache", "scripts/release-cache-identity",
+                     "scripts/release-metadata", "src/terminal/ipc.rs"):
+            (repository / name).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / name, repository / name)
+        for name in ("Cargo.lock", "scripts/package-linux.sh", "scripts/package-ceditor-linux.sh", "install.sh"):
+            (repository / name).touch()
+
+        def git(*arguments):
+            subprocess.run(["git", "-C", str(repository), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            *arguments], check=True, capture_output=True, timeout=HANG_GUARD)
+
+        git("init", "-q")
+        for version in ("0.2.2", "0.2.3", "0.2.21", "0.2.22"):
+            for package, manifest in (("cagents", "Cargo.toml"), ("cagents-ui", "crates/cagents-ui/Cargo.toml"),
+                                      ("ceditor", "crates/ceditor/Cargo.toml")):
+                (repository / manifest).parent.mkdir(parents=True, exist_ok=True)
+                (repository / manifest).write_text(f'[package]\nname = "{package}"\nversion = "{version}"\n')
+            git("add", "-A")
+            git("commit", "-q", "-m", f"feat: what {version} brings")
+            git("tag", "-a", f"v{version}", "-m", f"v{version}")
+        # What is refused after the notes and before the build.
+        output = self.directory / "full"
+        output.mkdir()
+        (output / "kept").touch()
+        build = repository / "scripts/build-release-linux"
+        for ref, notes, reason in (
+            ("v0.2.3", (), "output directory must be empty"),
+            ("v0.2.22", (), "cannot write the release notes of 0.2.22 (above); pass --notes FILE"),
+            ("v0.2.22", ("--notes", str(self.notes)), "output directory must be empty"),
+        ):
+            with self.subTest(ref=ref, notes=notes):
+                result = self.invoke(build, ["--ref", ref, "--output", str(output), *notes])
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stderr)
+        self.assertEqual(self.recorded(), [])
+        self.assertFalse(self.network_calls.exists())
+
     def test_release_builder_refuses_a_source_with_a_submodule(self):
         self.build_cache()
 

@@ -646,8 +646,7 @@ pub(super) fn monospace_font_setting_with_families<'a>(
         ),
     );
 
-    let detail = "Pick an installed fixed-width font, or type any family name.";
-    let mut setting = setting_field(field.label(), detail, control)
+    let mut setting = setting_field(field.label(), "", control)
         .error(error)
         .warning(warning)
         .keywords("font family monospace fixed-pitch installed monospace fonts nerd font")

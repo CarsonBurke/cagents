@@ -421,7 +421,7 @@ JOBS = (
         # Builds from the checkout's own commit, reading its protocol version.
         Suite("release artifact smoke", "tests/release_artifact_smoke.py",
               sources=("scripts/build-release-linux", "src/terminal/ipc.rs", "crates/ceditor/build.rs",
-                       "scripts/release-build-cache", "scripts/release-cache-identity", "scripts/cargo-gate-command.py",
+                       "scripts/release-metadata", "scripts/release-build-cache", "scripts/release-cache-identity", "scripts/cargo-gate-command.py",
                        "scripts/release-warm", "scripts/warm_target.py",
                        "tests/fixture_custody.py", "scripts/prepare-release-smoke-rootfs",
                        "scripts/smoke-release-artifacts", "packaging/smoke-release-artifact",

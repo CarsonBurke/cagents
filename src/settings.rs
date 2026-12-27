@@ -597,8 +597,8 @@ impl ComposerStatusBarItem {
     /// says it all.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Permissions => "A blocked action still shows here when this is off.",
-            Self::Schedule => "A missed run that needs your decision shows either way.",
+            Self::Permissions => "Blocked actions always show.",
+            Self::Schedule => "A missed run that needs you always shows.",
             Self::Branch | Self::Account | Self::Model | Self::Context | Self::Cost => "",
         }
     }
@@ -952,15 +952,9 @@ impl Experiment {
     /// One sentence on what turning it on changes, in the person's terms.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::MultiDeviceWindow => {
-                "List the channels of every connected computer in one sidebar, each marked with its computer, instead of opening a window per computer."
-            }
-            Self::WorkspaceView => {
-                "Keep a set of panes from any channel side by side, and change them one at a time."
-            }
-            Self::SidebarCheckouts => {
-                "List each project’s worktrees in the sidebar, with a button to show or hide them."
-            }
+            Self::MultiDeviceWindow => "Lists every computer’s channels in one sidebar.",
+            Self::WorkspaceView => "Keeps panes from any channel side by side.",
+            Self::SidebarCheckouts => "Lists them under each project.",
         }
     }
 

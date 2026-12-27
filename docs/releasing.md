@@ -556,7 +556,8 @@ change", then the install instructions. The release workflow's draft takes
 the summary from the tagged commit, and `scripts/release publish` sets the body
 again from main's `website/releases.json` as it publishes, so a summary that
 lands after the tag still reaches the release; main without a summary gives
-none, whatever your checkout holds. Without a summary, the body starts with
+none, whatever your checkout holds. The summaries of the nightlies the release's
+notes cover too follow its own, as below. Without a summary, the body starts with
 the commit notes. A list the check refuses leaves the summary out of the
 draft, with a warning, and stops publication until main is fixed. A published
 release's body is never rewritten.
@@ -572,12 +573,29 @@ and the commit notes follow under "Every change"; without one, or with a list
 the check refuses (which it warns about), they are the commit notes alone.
 `scripts/release cut`, `build`, the release workflow and
 `scripts/build-release-linux` all write them this way, so the notes the cut
-prints are the ones that are signed. The release body replaces their summary
+prints are the ones that are signed. The release body replaces their summaries
 with main's.
 
-The commit notes list the changes since the highest earlier published stable
-release tag on origin (see [Abandoned tags](#abandoned-tags)); if that tag is
-on a maintenance branch, they start where the two histories diverged. `feat`,
+The notes cover what is new to most people: everything since the newest release
+that was offered to everybody when the tag was made. They pass over nightlies,
+and releases that were [taken back](#taking-a-release-back): whoever did have one
+reads a few changes again, but whoever did not would otherwise never hear of
+them. `cut`, `build` and `ship` ask GitHub which release that is, stop when they
+cannot, and write it into the message of the tag they make, as `Notes-since:
+vX.Y.Z` (or `none` for a first release). A pushed tag cannot change, so all that
+write the notes later agree, however many releases are offered or taken back in
+between. A nightly offered to everybody after the tag was made stays in the notes.
+A bundle qualified before its commit is tagged has notes since the tag before it;
+the release writes them again. Tags before 0.2.22 name no release, and their
+notes start at the tag before too, as they did.
+
+The summaries of the releases they pass over follow the release's own, newest
+first, each under "From vX.Y.Z", from the same `website/releases.json`. They may
+fill half of the 64 KiB limit; past that, a link to the website stands for the
+older ones. The website lists each release with its own summary either way.
+
+If the tag they start at is on a maintenance branch, the commit notes start
+where the two histories diverged. `feat`,
 `fix` and `perf` subjects go under New, Fixed and Faster, and every other
 subject under Changed, except `build`, `chore`, `ci`, `docs`, `refactor`,
 `revert`, `style` and `test` commits, `ci`, `docs`, `rehearsal`, `release`,
@@ -621,7 +639,8 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    - writes the release notes an installed cagents shows before it updates
      (see [Release notes](#release-notes)). Pass `--notes FILE` to supply
      your own notes (at most 64 KiB);
-   - tags the commit `vVERSION` locally;
+   - tags the commit `vVERSION` locally, naming the release its notes start
+     after;
    - signs the metadata with KEY (or `CAGENTS_RELEASE_SIGNING_KEY`); touch the
      security key when it asks. Without a key, it prints the signing command
      (see [Signing](#signing)).
@@ -715,8 +734,9 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
 4. `mise run release -- offer VERSION` offers it to everybody, whenever you
    decide that. It asks you to type the version (`--yes` skips that) and reads
    what the canaries showed from their workflow on GitHub, which keeps it for a
-   few days. After that, or if they updated from another release than the one
-   everybody is offered now, they run again. `--canaries FILE` takes it from a file.
+   few days. After that, or if they updated from another release than the
+   newest one still offered to everybody, they run again. `--canaries FILE` takes
+   it from a file.
    Then it runs `scripts/publish-release --offer`, which downloads every asset
    again and repeats the checks of publication on them, except the smoke
    install. It refuses if the canaries' result is not about this version and the
@@ -816,7 +836,9 @@ Everybody is offered the stable release before it instead, except those who get
 nightlies, who are still offered this one. Computers that have
 VERSION keep it and are offered the next stable release that is newer. This works
 for the newest stable release only, from 0.2.20 on, so for two, do the newer one
-first. You can offer it again later. A release that does harm is [taken
+first. It is refused if VERSION or the release before it leads builds of an older
+[trust generation](#trust-generations) to one that is not offered to everybody
+now, such as one that was taken back. You can offer it again later. A release that does harm is [taken
 back](#taking-a-release-back) instead, for good.
 
 ### Canaries
@@ -827,10 +849,11 @@ once main has that workflow. It starts them with the tag, so they wait for the
 release instead of it for them, and reads their result, the artifact `canaries`
 with `canaries.json`. By hand, after `publish`, on each of the two:
 
-1. Update an installed copy of the release everybody is offered now to it by
-   naming it:
-   `cagents daemon upgrade --version VERSION`. Nobody is offered it before the
-   canaries passed.
+1. On an installed copy of the newest release that is still offered to
+   everybody, update to it by naming it:
+   `cagents daemon upgrade --version VERSION`. `publish` prints which release to
+   start from; after one was taken back, it can be newer than GitHub's latest.
+   Nobody is offered it before the canaries passed.
 2. Update it from there to a made-up next release, which shows that a computer
    can leave the release again: one whose own updater is broken can't be repaired
    from afar. This way on can be shown for the same commit before it is released
@@ -867,8 +890,7 @@ mise run release -- abandon VERSION --reason TEXT
 ```
 
 This opens and lands the pull request that starts the next patch version, lists
-the tag in `ABANDONED_TAGS` with the reason, which is public, so that the next
-release's notes start at the last one everybody was offered, and gives its
+the tag in `ABANDONED_TAGS` with the reason, which is public, and gives its
 summary in `website/releases.json` the next version, or the website would list a
 release nobody was offered. Once main has the repair, `ship` releases that
 version.
@@ -882,16 +904,21 @@ see [Trust generations](#trust-generations).
 This is for a release that does harm, and it is final. One that only needs more
 time becomes a [nightly](#nightlies) again instead.
 
-1. Make the last good release that leads nobody to the withdrawn one the latest
-   again, so that only those who get nightlies can still be offered it:
+1. Make the last good release that leads nobody to the withdrawn one, or to any
+   other that was taken back, the latest again, so that only those who get
+   nightlies can still be offered it:
    `gh release edit vPREVIOUS -R CarsonBurke/cagents --latest`
 
-   Usually that is the one before it. But if builds of an older
-   [trust generation](#trust-generations) are led to the withdrawn release, the
-   good ones since then lead there too: then go back to the last good release of
-   an older generation. Newer builds are then offered nothing.
+   Usually that is the one before it. But if it leads builds of an older
+   [trust generation](#trust-generations) to a release that was taken back, now
+   or earlier, so do the good ones since that release: then go back to the last
+   good release of an older generation. Newer builds are then offered nothing.
+   The `version` in each `release-metadata*.json` of a release says where it leads:
+   `gh release download vPREVIOUS -R CarsonBurke/cagents -p 'release-metadata*.json' -D DIR`
 2. Those who get nightlies can still be offered it, so stop that too:
    `mise run release -- withhold VERSION`
+   If they are offered a newer nightly that leads builds of an older trust
+   generation to it, this says so: then withhold that one too.
 3. Then make the withdrawn one a prerelease, or later releases could still lead
    builds of an older trust generation to it:
    `gh release edit vVERSION -R CarsonBurke/cagents --prerelease`
@@ -928,8 +955,8 @@ The `Release tags` ruleset forbids deleting or moving a `v*` tag, so a pushed
 tag whose release must not be published stays where it is.
 `mise run release -- abandon VERSION --reason TEXT` lets main go on with the next
 patch version and adds the tag, with the reason, to `ABANDONED_TAGS` in
-`scripts/release-metadata`, so the next release's notes start at the last
-published release. Publication already reads earlier releases from GitHub, so
+`scripts/release-metadata`, which keeps it from ever being offered to everybody.
+Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. The list also takes the tag of
 a prerelease that [failed its canaries](#canaries), which remains published and
 an update source, but is no bridge.
@@ -1136,8 +1163,8 @@ bundle:
 
   It then looks for the complete bundle that **files** kept in a manual run on
   main of exactly this commit. Of that it takes only the metadata, which lists
-  every file's size and digest, and gives it the notes that the current tags
-  make. Without such a bundle, or if anything about this step fails, the jobs
+  every file's size and digest, and gives it the notes of
+  [this release](#release-notes). Without such a bundle, or if anything about this step fails, the jobs
   below make one in the tag's own run. If **publish** can't use the bundle that
   was found, delete the qualification run's `qualified-release-N` artifact and
   rerun all jobs of the tag's run, which then make their own.
@@ -1159,7 +1186,7 @@ bundle:
   such runs, reading at most ten attempts' jobs between them, and takes the
   newest qualification. It selects that attempt's unexpired artifact by ID,
   checks all Linux assets and checksums, including both AppImage names, and
-  generates notes from the current tags. When the prepared artifact is
+  writes the notes of [this release](#release-notes). When the prepared artifact is
   missing or fails verification, it builds, packages and smoke-tests the
   admitted commit with `scripts/build-release-linux`. A cold build and smoke
   took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the
