@@ -768,6 +768,13 @@ impl SidebarState {
         }
     }
 
+    /// Replaces the projects that can't be read and have panes open.
+    pub fn set_unreadable_with_panes(&mut self, projects: BTreeSet<ProjectId>) {
+        if self.nav.unreadable_with_panes != projects {
+            self.nav.unreadable_with_panes = projects;
+        }
+    }
+
     /// Replace where open panes are filed. A change rebuilds the pane rows
     /// at the next projection; an unchanged map costs one comparison.
     pub fn set_pane_checkouts(&mut self, checkouts: BTreeMap<CardId, (ProjectId, WorktreeId)>) {
@@ -3045,6 +3052,18 @@ impl SidebarState {
             SidebarAction::ToggleGitOutput { .. } => {
                 self.git_output_shown = !self.git_output_shown;
             }
+            SidebarAction::ToggleProjectErrorDetails(project_id) => {
+                let nav = &mut *self.nav;
+                if !nav.expanded_error_details.remove(project_id) {
+                    nav.expanded_error_details.insert(*project_id);
+                }
+            }
+            SidebarAction::ToggleUnavailableErrorDetails(repository) => {
+                let nav = &mut *self.nav;
+                if !nav.expanded_unavailable_details.remove(repository) {
+                    nav.expanded_unavailable_details.insert(repository.clone());
+                }
+            }
             SidebarAction::CancelPublish { .. } | SidebarAction::Push { .. } => self.publish = None,
             SidebarAction::TogglePullChoice { key } => {
                 self.pull_choice = match self.pull_choice.take() {
@@ -3091,6 +3110,7 @@ impl SidebarState {
             | SidebarAction::RefreshProject { .. }
             | SidebarAction::RetryUnavailableProject(_)
             | SidebarAction::RemoveUnavailableProject(_)
+            | SidebarAction::CloseProjectPanes { .. }
             | SidebarAction::RefreshWorktree { .. }
             | SidebarAction::CreatePullRequest { .. }
             | SidebarAction::OpenSettings
@@ -3131,6 +3151,14 @@ impl SidebarState {
             | SidebarAction::DeleteRow(_)
             | SidebarAction::DeleteSelectedRows
             | SidebarAction::ClearRowSelection => {}
+        }
+    }
+
+    /// Collapses any open technical-error details disclosure for `project_id`.
+    pub fn clear_project_error_details(&mut self, project_id: ProjectId) {
+        // Checked first, as a mutable borrow counts as a change to the list.
+        if self.nav.expanded_error_details.contains(&project_id) {
+            self.nav.expanded_error_details.remove(&project_id);
         }
     }
 }

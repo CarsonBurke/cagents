@@ -10934,7 +10934,7 @@ fn repository_load_result(
         open_cards: false,
         project_id,
         generation: 1,
-        result: result.map(Box::new),
+        result: result.map(Box::new).map_err(Into::into),
     }
 }
 
@@ -24633,6 +24633,7 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
         )
         .err()
         .unwrap()
+        .summary
     };
 
     for closed in [&locked, &metadata] {
@@ -24656,7 +24657,8 @@ fn a_closed_project_names_its_permissions_instead_of_git() {
             &[(project.clone(), ProjectKind::Git)],
         )
         .err()
-        .unwrap(),
+        .unwrap()
+        .summary,
     ];
     for closed in [&locked, &metadata] {
         std::fs::set_permissions(closed, std::fs::Permissions::from_mode(0o700)).unwrap();

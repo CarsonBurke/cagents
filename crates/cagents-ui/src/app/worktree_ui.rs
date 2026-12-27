@@ -2173,6 +2173,67 @@ impl Cagents {
         self.known_worktree_roots.seed_loaded_paths(paths);
     }
 
+    /// Every open pane that belongs to a listed project, with the project: the
+    /// one whose channel holds it, whose files or pull requests it shows, or
+    /// whose folder or checkout is nearest above where it works. It reads
+    /// nothing from disk, as a project's disk may be what can't be read.
+    pub(super) fn open_project_panes(&self) -> impl Iterator<Item = (ProjectId, CardId)> + '_ {
+        let channels: HashMap<CardId, ProjectId> = self
+            .durable
+            .channels
+            .iter()
+            .flat_map(|channel| channel.cards.iter().map(|card| (*card, channel.project_id)))
+            .collect();
+        let mut repositories: HashMap<&Path, ProjectId> = HashMap::new();
+        // Its checkouts may never have been listed since the window opened.
+        let mut roots: HashMap<&Path, ProjectId> = HashMap::new();
+        for project in &self.sidebar_model.projects {
+            repositories.insert(&project.repository, project.id);
+            roots.entry(&project.repository).or_insert(project.id);
+            if project.kind == ProjectKind::Git {
+                roots
+                    .entry(project.primary_worktree())
+                    .or_insert(project.id);
+            }
+        }
+        let holding = move |directory: &Path| {
+            let listed = self.worktree_paths.row_above(directory);
+            let root = directory
+                .ancestors()
+                .find_map(|ancestor| Some((ancestor, *roots.get(ancestor)?)));
+            match (listed, root) {
+                (Some((path, project, _)), Some((root, _)))
+                    if path.as_os_str().len() >= root.as_os_str().len() =>
+                {
+                    Some(project)
+                }
+                (_, Some((_, project))) | (Some((_, project, _)), None) => Some(project),
+                (None, None) => None,
+            }
+        };
+        self.durable
+            .cards
+            .iter()
+            .filter(|card| card.existence.is_open() && !card.kind.is_utility())
+            .filter_map(move |card| {
+                let project = match (channels.get(&card.id), &card.kind) {
+                    (Some(project), _) => *project,
+                    (None, CardKind::Repository(view)) => view.project,
+                    (None, CardKind::PullRequests(view)) => {
+                        *repositories.get(view.repository.as_path())?
+                    }
+                    (None, _) => holding(
+                        self.worktree_owners
+                            .get(&card.id)
+                            .or_else(|| self.durable.card_scopes.get(&card.id))
+                            .map(PathBuf::as_path)
+                            .or_else(|| card_directory(card))?,
+                    )?,
+                };
+                Some((project, card.id))
+            })
+    }
+
     /// Refresh which worktree rows hold an open pane after state changes,
     /// never during rendering.
     ///
@@ -2257,7 +2318,26 @@ impl Cagents {
                 (id, owner)
             })
             .collect::<Vec<_>>();
+        // Only a project that can't be read offers to close its panes, and this
+        // runs after nearly every update.
+        let unreadable: HashSet<ProjectId> = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter(|project| project.unreachable.is_some())
+            .map(|project| project.id)
+            .collect();
+        let unreadable_with_panes = if unreadable.is_empty() {
+            BTreeSet::new()
+        } else {
+            self.open_project_panes()
+                .map(|(project, _)| project)
+                .filter(|project| unreadable.contains(project))
+                .collect()
+        };
         self.sidebar_state.set_worktrees_with_panes(worktrees);
+        self.sidebar_state
+            .set_unreadable_with_panes(unreadable_with_panes);
         self.sidebar_state.set_pane_checkouts(pane_checkouts);
         for (id, owner) in attention {
             self.sidebar_state.reattribute_card_attention(id, owner);

@@ -470,6 +470,43 @@ impl Cagents {
         }
     }
 
+    /// Lists `card`, which is closing, for Reopen closed pane to bring back
+    /// where it was, unless there is nothing to bring back. Its filing is read,
+    /// so this comes before anything forgets it.
+    fn offer_reopening(&mut self, card: CardState) {
+        let id = card.id;
+        // Nothing of a terminal proven gone is left to bring back. Reopening
+        // could only run its saved command again, unasked. Nor of a pane
+        // that gave way to another holding its conversation, or that goes
+        // while another holds it, as a closed pane a shared view put back
+        // does once its conversation has reopened.
+        if self.terminal_close_state.proven_gone_cards.remove(&id)
+            || self.reopen_superseded(id)
+            // Reopened, an install or a clone would run again, unasked.
+            || matches!(
+                &card.kind,
+                CardKind::Terminal(session) if runs_errand(&session.launch)
+            )
+            || self.conversation_open_elsewhere(&card).is_some()
+        {
+            return;
+        }
+        // A pane closed again holding the same conversation, as one a
+        // shared view put back is, is listed once, where it closed last.
+        let again = |closed: &CardState| {
+            closed.id == id
+                && match (&closed.kind, &card.kind) {
+                    (CardKind::Chat(earlier), CardKind::Chat(now)) => {
+                        super::chat_ui::shares_conversation(earlier, now)
+                    }
+                    (earlier, now) => earlier == now,
+                }
+        };
+        self.recently_closed.retain(|(closed, _)| !again(closed));
+        let destination = self.closed_pane_destination(id);
+        self.log_closed_pane(card, destination);
+    }
+
     /// Lists `card` among the panes Reopen closed pane brings back.
     fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
         self.put_away.note_closed(card.id);
@@ -501,7 +538,7 @@ impl Cagents {
             return None;
         }
         self.log_closed_pane(closed, destination);
-        Some(retired)
+        Some(Task::batch([retired, self.next_queued_card_close()]))
     }
 
     /// Whether something is still working towards removing `card` once its
@@ -1586,6 +1623,24 @@ impl Cagents {
         {
             return Task::none();
         }
+        // A pane in another channel or worktree strip is not mounted in the
+        // workspace strip, so retire it directly rather than asking the strip
+        // for a focus-handoff reservation. Unknown cards fall through to the
+        // strip so they still report the error and advance any queued closes.
+        if self.card_state(card).is_some() && !self.workspace.order().any(|id| id == card) {
+            let placement_only = self.close_only_removes_pane(card)
+                || self.shared_views.detached_closes.contains_key(&card)
+                || self.closes_here_only(card);
+            if !placement_only
+                && (self
+                    .card_state(card)
+                    .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
+                    || self.chat_has_parked_runtime(card))
+            {
+                return self.begin_chat_close(card);
+            }
+            return self.commit_offstrip_removal(card);
+        }
         let reservation = match self.workspace.pending_close() {
             Some(handoff) if handoff.unmounting == card => Ok(handoff),
             // An application page such as Settings is a visit, and so is a
@@ -1628,6 +1683,53 @@ impl Cagents {
                 self.next_queued_card_close()
             }
         }
+    }
+
+    /// Commits the removal of `card`, which the strip on screen doesn't have,
+    /// as [`Self::commit_card_removal`] does for one it has.
+    fn commit_offstrip_removal(&mut self, card: CardId) -> Task<Message> {
+        // Its checkout can have been given something to do while the close
+        // was decided.
+        if let Some(reason) = self.review_checkout_blocker(card) {
+            self.abandon_removal(card);
+            self.report_close_kept_while(
+                card,
+                CloseKeptCondition::ReviewCheckout,
+                TransientNotice::warning(Raised::Asked, reason),
+            );
+            return self.next_queued_card_close();
+        }
+        self.terminal_close_state.closed_cards.remove(&card);
+        self.terminal_close_state.hidden.remove(&card);
+        if let Some(state) = self.card_state(card).cloned() {
+            self.offer_reopening(state);
+        }
+        let terminal = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Terminal(session)) => Some(session.id),
+            _ => None,
+        };
+        let retired = self.retire_offstrip_card(card);
+        if self
+            .card_state(card)
+            .is_some_and(|state| state.existence.is_open())
+        {
+            // Refused after all, so nothing is owed and nothing reopens.
+            self.recently_closed.retain(|(closed, _)| closed.id != card);
+            self.abandon_removal(card);
+            return Task::batch([retired, self.next_queued_card_close()]);
+        }
+        if let Some(terminal) = terminal {
+            self.terminal_recovery.retained_outputs.remove(&terminal);
+        }
+        let release = self.commit_terminal_release(card);
+        self.persist();
+        // A project closed in another window waits for its open editors.
+        let projects = if self.project_ui.closing.is_empty() {
+            Task::none()
+        } else {
+            self.complete_closed_projects()
+        };
+        Task::batch([retired, release, projects]).chain(self.next_queued_card_close())
     }
 
     /// Moves focus off a card whose removal the workspace has reserved, then
@@ -1724,37 +1826,11 @@ impl Cagents {
         } else {
             self.close_emptied_channels(&[id])
         };
-        // Nothing of a terminal proven gone is left to bring back. Reopening
-        // could only run its saved command again, unasked. Nor of a pane
-        // that gave way to another holding its conversation, or that goes
-        // while another holds it, as a closed pane a shared view put back
-        // does once its conversation has reopened.
         let kept = self.keep_unsent_on_close(id);
-        if let Some(card) = closed_descriptor.filter(|card| {
-            (!replacing || kept != super::chat_ui::KeptWork::Nothing)
-                && !self.terminal_close_state.proven_gone_cards.remove(&id)
-                && !self.reopen_superseded(id)
-                // Reopened, an install or a clone would run again, unasked.
-                && !matches!(
-                    &card.kind,
-                    CardKind::Terminal(session) if runs_errand(&session.launch)
-                )
-                && self.conversation_open_elsewhere(card).is_none()
-        }) {
-            // A pane closed again holding the same conversation, as one a
-            // shared view put back is, is listed once, where it closed last.
-            let again = |closed: &CardState| {
-                closed.id == id
-                    && match (&closed.kind, &card.kind) {
-                        (CardKind::Chat(earlier), CardKind::Chat(now)) => {
-                            super::chat_ui::shares_conversation(earlier, now)
-                        }
-                        (earlier, now) => earlier == now,
-                    }
-            };
-            self.recently_closed.retain(|(closed, _)| !again(closed));
-            let destination = self.closed_pane_destination(id);
-            self.log_closed_pane(card, destination);
+        if let Some(card) =
+            closed_descriptor.filter(|_| !replacing || kept != super::chat_ui::KeptWork::Nothing)
+        {
+            self.offer_reopening(card);
         }
         // Its daemon's answer was only for this close. A pane the registry
         // keeps after all comes back as one that hasn't been closed, so
