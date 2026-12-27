@@ -2212,9 +2212,9 @@ will stop it first and when that resets. To keep the figures of the agent in fro
 in the bar, tick the limits
 you want in the account's details.
 
-Account usage keeps itself current while you look at it, about every ten minutes,
-and each row and menu says how old its figures are. A failed read is retried
-automatically; **Try again** beside the failure asks at once.
+Account usage keeps itself current while you look at it, about every ten minutes.
+Figures that are no longer current are drawn faint and say when they are from. A
+failed read is retried automatically; **Try again** beside the failure asks at once.
 
 The Accounts pane also explains which settings new account homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP

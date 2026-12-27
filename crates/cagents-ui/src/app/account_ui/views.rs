@@ -142,19 +142,14 @@ impl Cagents {
                         .get(&account.id)
                         .and_then(|forecast| forecast.weekly.as_ref())
                     {
-                        if self.account_ui.forecasts.history_unavailable
-                            && matches!(
-                                weekly.verdict,
-                                cagents_ui_accounts::forecast::Verdict::Unknown { .. }
-                            )
-                        {
-                            rows.push(
-                                design::caption("Usage history isn't available from this device.")
-                                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                                    .into(),
-                            );
-                        } else if let Some(words) =
-                            forecast::verdict_words(weekly, unix_seconds(now) as u64)
+                        // Without a forecast there is nothing to say about one.
+                        let foreseen = !matches!(
+                            weekly.verdict,
+                            cagents_ui_accounts::forecast::Verdict::Unknown { .. }
+                        );
+                        if let Some(words) = foreseen
+                            .then(|| forecast::verdict_words(weekly, unix_seconds(now) as u64))
+                            .flatten()
                         {
                             let mut line = design::caption(words.line)
                                 .wrapping(cosmic::iced::widget::text::Wrapping::Word);
@@ -216,9 +211,9 @@ impl Cagents {
         if let Some(resets) = self.usage_reset_controls(account) {
             rows.push(resets.on_surface("popover").view());
         }
-        // The figures keep themselves current, so the footer only says how
-        // old they are and whether a check is under way; a failed check
-        // offers the one way to ask again.
+        // The figures keep themselves current, so the footer says how old
+        // they are only once that is no longer so; a failed check offers the
+        // one way to ask again.
         let checking = account.schedule().in_flight(now) || account.queued.is_some();
         let mut footer: Vec<Element<'a, Message>> = Vec::new();
         if let Some(origin) = self.account_details_origin(account) {
@@ -228,7 +223,9 @@ impl Cagents {
                     .into(),
             );
         }
-        if let Some(snapshot) = &account.usage().snapshot {
+        if let Some(snapshot) = &account.usage().snapshot
+            && (account.usage().failure.is_some() || is_stale(snapshot, now))
+        {
             let ago = crate::ui_controls::recorded_ms(snapshot.observed_at).map_or_else(
                 || "at an unknown time".to_owned(),
                 |at| {
@@ -237,16 +234,8 @@ impl Cagents {
                         .in_sentence()
                 },
             );
-            // How old the reading is says what the reader needs; a reading
-            // shared by the daemon or another window is as good as this
-            // window's own, so where it came from goes unsaid.
-            let source = match snapshot.source {
-                UsageSource::Probe | UsageSource::Cache => "",
-                UsageSource::Live => " · from a running chat",
-                UsageSource::Recorded => " · as Omp recorded it",
-            };
             let checking = if checking { " · checking…" } else { "" };
-            let updated = format!("Updated {ago}{source}{checking}");
+            let updated = format!("Updated {ago}{checking}");
             footer.push(design::caption(updated).into());
         }
         if let Some(failure) = &account.usage().failure {
