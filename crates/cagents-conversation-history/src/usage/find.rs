@@ -115,14 +115,19 @@ pub fn of_conversation(
         if let Ok(metadata) = std::fs::metadata(&path) {
             found.push(transcript(root, path.clone(), &metadata));
         }
-        collect(
-            root,
-            &path.with_extension(""),
-            DEPTH,
-            &mut { ENTRY_LIMIT },
-            cancel,
-            &mut found,
-        );
+        // A link isn't followed, as in `transcripts`: it can lead to the
+        // helpers of another account.
+        let helpers = path.with_extension("");
+        if helpers.symlink_metadata().is_ok_and(|kept| kept.is_dir()) {
+            collect(
+                root,
+                &helpers,
+                DEPTH,
+                &mut { ENTRY_LIMIT },
+                cancel,
+                &mut found,
+            );
+        }
     }
     found
 }
