@@ -42,22 +42,29 @@ impl Transcript {
     }
 }
 
+/// The folders in which `root` keeps its transcripts, without links, so that
+/// a transcript has one path however it is reached.
+fn folders(root: &Root) -> impl Iterator<Item = PathBuf> {
+    let names: &[&str] = match root.provider {
+        Provider::Claude => &["projects"],
+        Provider::Codex => &["sessions", "archived_sessions"],
+        Provider::Omp => &["sessions"],
+        // They keep no transcript with figures in it.
+        Provider::Antigravity | Provider::Muse => &[],
+    };
+    names.iter().map(move |name| {
+        let folder = root.path.join(name);
+        folder.canonicalize().unwrap_or(folder)
+    })
+}
+
 /// Every transcript under `roots`. It reads no transcript, only its size and
 /// when it was last written.
 pub fn transcripts(roots: &[Root], cancel: &AtomicBool) -> Vec<Transcript> {
     let mut seen = HashSet::new();
     let mut found = Vec::new();
     for root in roots {
-        let folders: &[&str] = match root.provider {
-            Provider::Claude => &["projects"],
-            Provider::Codex => &["sessions", "archived_sessions"],
-            Provider::Omp => &["sessions"],
-            // They keep no transcript with figures in it.
-            Provider::Antigravity | Provider::Muse => &[],
-        };
-        for folder in folders {
-            let folder = root.path.join(folder);
-            let folder = folder.canonicalize().unwrap_or(folder);
+        for folder in folders(root) {
             if seen.insert(folder.clone()) {
                 let mut left = ENTRY_LIMIT;
                 collect(root, &folder, DEPTH, &mut left, cancel, &mut found);
@@ -76,19 +83,32 @@ pub fn of_conversation(
     path: &Path,
     cancel: &AtomicBool,
 ) -> Vec<Transcript> {
-    let accounts = || roots.iter().filter(|root| root.provider == provider);
     let mut found = Vec::new();
-    let Some(place) = accounts().find_map(|root| path.strip_prefix(&root.path).ok()) else {
+    let Ok(path) = path.canonicalize() else {
         return found;
     };
-    for root in accounts() {
-        // A folder that links to another account's has that one's.
-        let Some(path) = root
-            .path
+    let folders: Vec<(&Root, PathBuf)> = roots
+        .iter()
+        .filter(|root| root.provider == provider)
+        .flat_map(|root| folders(root).map(move |folder| (root, folder)))
+        .collect();
+    let Some(place) = folders
+        .iter()
+        .find_map(|(_, folder)| path.strip_prefix(folder).ok())
+    else {
+        return found;
+    };
+    let mut seen = HashSet::new();
+    for (root, folder) in &folders {
+        // One that accounts share is the first's, as in `transcripts`.
+        if !seen.insert(folder) {
+            continue;
+        }
+        let Some(path) = folder
             .join(place)
             .canonicalize()
             .ok()
-            .filter(|path| path.starts_with(&root.path))
+            .filter(|path| path.starts_with(folder))
         else {
             continue;
         };
