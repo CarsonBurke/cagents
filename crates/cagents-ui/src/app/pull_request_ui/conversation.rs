@@ -760,7 +760,7 @@ fn run_work_item(
                 || {
                     match worktree.changed_paths {
                         Some(_) => "Nothing uncommitted there now",
-                        None => "Changes not read yet",
+                        None => "Changes not known yet",
                     }
                     .to_owned()
                 },

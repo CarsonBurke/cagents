@@ -2602,7 +2602,7 @@ pub(super) fn native_child_fixture() -> chat::Subagent {
 }
 
 #[test]
-fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
+fn native_cost_estimates_are_labeled_and_say_when_they_may_be_off() {
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 25_000,
         partial: false,
@@ -2615,8 +2615,8 @@ fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
         microusd: 1_000,
         partial: true,
     });
-    assert_eq!(label, "<$0.01 est. · observed");
-    assert!(tooltip.contains("the total is higher"));
+    assert_eq!(label, "<$0.01 est.");
+    assert!(tooltip.contains("the real total may differ"));
 }
 
 #[test]
