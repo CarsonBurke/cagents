@@ -938,11 +938,15 @@ impl Cagents {
                 let proof = draft.confirmed_waiting.as_ref()?;
                 let key = proof.receipt_key()?;
                 (key.1 == fingerprint && same_queue_conversation(proof, source))
-                    .then_some((*closed, key))
+                    .then(|| (*closed, key, draft.waiting.clone()))
             })
             .collect();
-        for (closed, key) in kept {
+        for (closed, key, queue) in kept {
             self.checkpoint_returned_chat_queue(closed, key, recipient, Some(conversation.clone()));
+            // The checkpoint is saved only while the closed pane still names
+            // the chat it held, so it can't be all that keeps these from
+            // coming back after a restart.
+            self.give_up_kept_queue(closed, key.0, &queue);
         }
         returned
     }
@@ -1035,6 +1039,18 @@ impl Cagents {
                 QueueConversation::of(destination),
             );
         }
+        self.give_up_kept_queue(closed, source, queue);
+        true
+    }
+
+    /// Another chat's draft has `queue` now. The one kept for `closed` lets go
+    /// of it, in the same save, and remembers only that it came back.
+    fn give_up_kept_queue(
+        &mut self,
+        closed: CardId,
+        source: TerminalId,
+        queue: &[chat::QueuedMessage],
+    ) {
         let now = unix_millis();
         let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
         if !queue.is_empty() || drafts.contains_key(&closed) {
@@ -1058,7 +1074,6 @@ impl Cagents {
             }
             self.retain_kept_work(now);
         }
-        true
     }
 
     /// Takes back the draft kept when `closed` closed, to be moved with

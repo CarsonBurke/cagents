@@ -46090,12 +46090,12 @@ fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
                 },
             );
         } else {
-            app.checkpoint_returned_chat_queue(
-                card,
-                earlier_key,
-                card,
-                kept_draft::QueueConversation::of(&earlier),
-            );
+            // Read into the draft while the chat still had its earlier ID.
+            chat_runtime_mut(&mut app, card).session.id = earlier.id;
+            let receipt = CompletedChatQueue::new(earlier, vec![message.clone()], false).unwrap();
+            drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+            assert!(app.returned_chat_queue(card, earlier_key));
+            chat_runtime_mut(&mut app, card).session.id = source.id;
         }
 
         // Offered by the start, and again to an attachment.
@@ -46104,16 +46104,53 @@ fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
                 CompletedChatQueue::new(source.clone(), vec![message.clone()], false).unwrap();
             drop(app.restore_completed_chat_queues(card, vec![receipt], true));
         }
-        let expected = if kept { "Refused by a move" } else { "" };
-        assert_eq!(chat_runtime(&app, card).composer.text().trim(), expected);
+        assert_eq!(
+            chat_runtime(&app, card).composer.text().trim(),
+            "Refused by a move",
+            "kept: {kept}"
+        );
         assert!(app.returned_chat_queue(card, key));
+
+        // A restart finds them in the draft alone. The closed pane's own row
+        // is gone, so nothing saved says that its copy came back.
         let saved = app.persistent_workspace();
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::persistence::StateStore::open(
+            directory.path().join("reopened-queue.sqlite3"),
+            crate::model::BootId::new("reopened-queue-fixture"),
+        )
+        .unwrap();
+        store
+            .save_workspace(
+                &saved,
+                crate::persistence::SnapshotBase {
+                    workspace: 0,
+                    cards: &std::collections::BTreeMap::new(),
+                },
+            )
+            .unwrap();
+        assert!(!store.has_returned_chat_queue(closed, earlier_key).unwrap());
+        let saved = store.load_workspace(saved.id, None).unwrap().unwrap();
         assert!(
             saved
                 .kept_chat_drafts
                 .get(&closed)
-                .is_none_or(|draft| draft.waiting.is_empty()),
+                .is_none_or(|draft| draft.waiting.is_empty() && draft.confirmed_waiting.is_none()),
             "the closed pane still keeps what the reopened chat has"
+        );
+        assert_eq!(saved.chat_drafts[&card].trim(), "Refused by a move");
+
+        // The daemon can offer its copy again before it hears it was taken.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.workspace = Cagents::rebuild_workspace(&saved);
+        app.chat_ui = State::for_workspace(&saved);
+        app.durable = Arc::new(saved);
+        let receipt = CompletedChatQueue::new(source, vec![message], false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card].trim(),
+            "Refused by a move",
+            "kept: {kept}"
         );
     }
 }
