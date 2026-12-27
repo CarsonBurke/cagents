@@ -130,7 +130,8 @@ pub(super) struct Goals {
     /// should this chat close first.
     pub(super) own_pauses: PausedGoals,
     /// Whose stop, as a pause's origin, came while the chat opened and no goal
-    /// was known to rest yet. It is applied once one does.
+    /// rested here yet. It is applied once Codex has told of the goal, unless
+    /// the person had Codex work again before that.
     early_stop: Option<&'static str>,
     /// Codex didn't tell whether the last server left one.
     pub(super) unread: bool,
@@ -211,10 +212,9 @@ impl Goals {
 
     pub(super) fn forget_resting(&mut self) {
         self.resting = None;
-        self.early_stop = None;
     }
 
-    /// A stop from before the chat was ready has nothing left to keep paused.
+    /// What the person starts now is no longer what that stop was for.
     pub(super) fn forget_early_stop(&mut self) {
         self.early_stop = None;
     }
@@ -1189,10 +1189,38 @@ impl Codex {
     }
 
     /// Keeps the goal that now rests paused, where a stop came before Codex
-    /// had told of it.
-    fn apply_early_stop(&mut self, step: &mut Step) {
-        if let Some(origin) = self.goals.early_stop.take() {
-            self.keep_resting(origin, step);
+    /// had told of it. False where there was no such stop, or none rests.
+    fn apply_early_stop(&mut self, step: &mut Step) -> bool {
+        let Some(origin) = self.goals.early_stop.take() else {
+            return false;
+        };
+        self.keep_resting(origin, step)
+    }
+
+    /// As [`Self::apply_early_stop`], for a goal that Codex was never asked for
+    /// or didn't pause in time: one that goes on is paused now. `reported` says
+    /// that Codex has just told of it.
+    pub(super) fn stop_goal_once_known(&mut self, reported: bool, step: &mut Step) {
+        if !self.ready || !(reported || self.goals.heard || self.goals.waits()) {
+            return;
+        }
+        let Some(origin) = self.goals.early_stop else {
+            return;
+        };
+        if self.apply_early_stop(step) || !self.goals.goes_on() {
+            return;
+        }
+        // The turn that the stop interrupted. Any that the goal began since
+        // ends once Codex has paused it.
+        let turn = match &self.interrupted {
+            InterruptedTurn::Named(turn) => Some(turn.clone()),
+            InterruptedTurn::None | InterruptedTurn::Ended => None,
+        };
+        if turn.is_none() && self.turn().is_none() && self.held_stop != HeldStop::Waiting {
+            self.stop_queue();
+        }
+        if let Err(message) = self.pause_goal(turn, origin, step) {
+            step.events.push(not_paused(&message));
         }
     }
 
@@ -1364,7 +1392,12 @@ impl Codex {
         origin: &'static str,
     ) -> Result<Step, String> {
         let mut kept = Step::default();
-        if self.keep_resting(origin, &mut kept) {
+        // Until Codex has paused it, the goal may yet go on as the chat opens.
+        let pausing = self
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::LeftGoalPause { .. }));
+        if !pausing && self.keep_resting(origin, &mut kept) {
             let mut step = stopped.unwrap_or_default();
             step.events.append(&mut kept.events);
             return Ok(step);

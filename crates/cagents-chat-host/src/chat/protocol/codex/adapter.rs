@@ -531,6 +531,7 @@ impl Adapter for Codex {
         self.keeps_another()?;
         self.send_prompt(text, attachments, mode, &mut step)?;
         self.relinquish_compaction(&mut step);
+        self.goals.forget_early_stop();
         let request = sent_request(&step, "turn/start")?;
         // Codex saves this with the message, so the turn can still be found
         // once this process, which numbers its requests, is gone.
@@ -590,6 +591,13 @@ impl Adapter for Codex {
                 | Command::StartQueued { .. }
                 | Command::ResumeAfterLogin { .. }
         );
+        // A bare `/goal` only asks for it.
+        let asks_for_goal = match &command {
+            Command::Prompt { text, .. } | Command::Slash { command: text } => {
+                chat::goal_arguments(text) == Some("")
+            }
+            _ => false,
+        };
         if competing_input || matches!(command, Command::Compact | Command::Branch { .. }) {
             self.takes_work(&command)?;
         }
@@ -839,6 +847,9 @@ impl Adapter for Codex {
         }
         if competing_input {
             self.relinquish_compaction(&mut step);
+            if !asks_for_goal {
+                self.goals.forget_early_stop();
+            }
         }
         self.keep_back(&mut step);
         self.tell_next_mode(&mut step);

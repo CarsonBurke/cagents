@@ -1987,6 +1987,7 @@ impl Codex {
                 self.idle_retirement.goal_finished =
                     method == "thread/goal/cleared" || params["goal"]["status"] == "complete";
                 self.goal_reported(&params["goal"], &mut step);
+                self.stop_goal_once_known(true, &mut step);
             }
             "thread/settings/updated" => {
                 let settings = &params["threadSettings"];
