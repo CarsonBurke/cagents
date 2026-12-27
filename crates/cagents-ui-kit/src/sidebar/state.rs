@@ -115,18 +115,14 @@ impl SidebarState {
         self.nav.draws_pane_rows()
     }
 
-    /// Whether the list draws `worktree`'s row, scrolled into view or not:
-    /// its project is expanded and the project's checkout display shows it.
-    pub fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        self.nav.draws_worktree_row(project, worktree)
-    }
-
-    /// The checkouts [`Self::draws_worktree_row`] holds for.
+    /// The checkouts whose rows the list draws, scrolled into view or not.
+    /// The `compact` rail counts those it leaves out for having no news.
     pub fn drawn_worktrees<'a>(
         &self,
         project: &'a SidebarProject,
-    ) -> impl Iterator<Item = &'a SidebarWorktree> {
-        self.nav.drawn_worktrees(project)
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        self.nav.drawn_worktrees(project, compact)
     }
 
     /// The checkout row marked as the one in use, if any.

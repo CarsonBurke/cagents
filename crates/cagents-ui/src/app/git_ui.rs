@@ -1136,16 +1136,17 @@ impl Cagents {
     /// while a Worktrees pane is on screen.
     fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {
         let pane = self.shows_worktrees_pane();
+        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
         self.sidebar_model
             .projects
             .iter()
             .flat_map(|project| {
-                let every = if pane { &project.worktrees[..] } else { &[] };
-                let drawn = (!pane).then(|| self.sidebar_state.drawn_worktrees(project));
-                every
-                    .iter()
-                    .chain(drawn.into_iter().flatten())
-                    .map(|worktree| (project.id, worktree.id))
+                let drawn = if pane {
+                    project.worktrees.iter().collect()
+                } else {
+                    self.sidebar_state.drawn_worktrees(project, compact)
+                };
+                drawn.into_iter().map(|worktree| (project.id, worktree.id))
             })
             .collect()
     }

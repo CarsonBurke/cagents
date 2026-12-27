@@ -3158,18 +3158,25 @@ pub(super) fn compact_project_identity(
             });
         let _ = write!(
             description,
-            "\n{}{}: {}",
+            "\n{}{}",
             if selected { "Selected " } else { "" },
             worktree.label(),
-            status_summary(
-                worktree.detached,
-                worktree.locked,
-                worktree.dirty.as_ref(),
-                worktree.untracked_omitted,
-                worktree.ahead,
-                worktree.behind
-            )
         );
+        // A device is asked for the status of the checkouts on screen alone.
+        if worktree.dirty.is_some() {
+            let _ = write!(
+                description,
+                ": {}",
+                status_summary(
+                    worktree.detached,
+                    worktree.locked,
+                    worktree.dirty.as_ref(),
+                    worktree.untracked_omitted,
+                    worktree.ahead,
+                    worktree.behind
+                )
+            );
+        }
         let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
             .description();
