@@ -10181,11 +10181,7 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| {
-                node.node()
-                    .label()
-                    .is_some_and(|label| label.starts_with("Toggle inspector"))
-            })
+            .find(|node| node.node().label() == Some("Inspectors"))
             .and_then(|node| node.node().bounds())
             .expect("floating toggle remains accessible");
         assert!(copy.width() > 0.0 && toggle.width() > 0.0);
@@ -18970,14 +18966,14 @@ fn a_queued_messages_images_are_shown_ahead_of_its_words() {
         texts.iter().any(|text| text == "like [Image 1]"),
         "{texts:?}"
     );
-    assert!(!texts.iter().any(|text| text == "2"), "{texts:?}");
+    assert!(queue_row_files(&[image(1), image(2)]).is_empty());
 
     let mut five: Vec<_> = (3..7).map(image).collect();
     five.push(Attachment::file("/work/notes.txt"));
-    let (_, texts) = shown("Compare these", five);
-    assert!(
-        texts.iter().any(|text| text == "2"),
-        "the fourth image and the notes: {texts:?}"
+    assert_eq!(
+        queue_row_files(&five).len(),
+        2,
+        "the fourth image and the notes"
     );
 
     let (_, texts) = shown("[Image 7]", vec![image(7)]);

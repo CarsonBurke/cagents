@@ -129,7 +129,9 @@ hint: `cagents agent status AGENT` shows its latest result
 ```
 
 A prompt sent while the agent works waits, unsent, and starts once that work
-ends, in the order things were sent. If the head run stops because the provider
+ends, in the order things were sent. For something the agent should read during
+its turn, use `cagents send` instead; the same text sent both ways is done
+twice. If the head run stops because the provider
 requires sign-in, hit a usage or allowance limit, or its executable could not
 start, cagents holds that run and keeps later queued prompts behind it instead
 of draining them into the same failure (a brand-new agent whose initial launch
