@@ -29,14 +29,8 @@ pub enum Item {
 }
 
 impl Item {
-    /// Passes the physical pixels each mesh may change in a layer of these
-    /// bounds. A mesh clipped to more than that also passes some outside them.
-    pub fn pixels(
-        &self,
-        layer: Rectangle,
-        scale: f32,
-        mut found: impl FnMut(Pixels),
-    ) {
+    /// Passes the physical pixels each mesh may change, those of its clip.
+    pub fn pixels(&self, scale: f32, mut found: impl FnMut(Pixels)) {
         let (transformation, meshes) = match self {
             Self::Group {
                 transformation,
@@ -49,15 +43,8 @@ impl Item {
         };
         let transformation = Transformation::scale(scale) * transformation;
 
-        // A mesh without a clip has infinite bounds, which are no pixels.
-        let reach = (layer * scale).expand(2.0);
-
         for mesh in meshes {
-            if let Some(clip) =
-                reach.intersection(&(mesh.clip_bounds() * transformation))
-            {
-                found(Pixels::rounded(clip));
-            }
+            found(Pixels::rounded(mesh.clip_bounds() * transformation));
         }
     }
 }
@@ -375,7 +362,7 @@ fn render<'a>(
                 solid,
                 gradient,
                 meshes,
-                bounds,
+                region,
                 transformation,
                 &mut render_pass,
             );
@@ -555,7 +542,7 @@ impl Layer {
         solid: &'a solid::Pipeline,
         gradient: &'a gradient::Pipeline,
         meshes: &[Mesh],
-        bounds: Rectangle,
+        region: Rectangle<u32>,
         transformation: Transformation,
         render_pass: &mut wgpu::RenderPass<'a>,
     ) {
@@ -567,9 +554,11 @@ impl Layer {
         let mut last_is_solid = None;
 
         for mesh in meshes {
-            let Some(clip_bounds) = bounds
-                .intersection(&(mesh.clip_bounds() * transformation))
-                .and_then(Rectangle::snap)
+            // The clip is rounded before it is cut to the layer, so the mesh
+            // covers the same pixels in any layer that has room for it.
+            let Some(clip_bounds) =
+                Pixels::rounded(mesh.clip_bounds() * transformation)
+                    .within(region)
             else {
                 match mesh {
                     Mesh::Solid { buffers, .. } => {

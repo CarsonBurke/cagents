@@ -124,6 +124,13 @@ A snapped quad covers the pixels its shader rounds to, `round(edge + 0.001)`.
 At fractional scales an edge is often halfway between two pixels, where that
 agrees with the scissor, so a background that fills its clip can still move.
 
+Each small layer keeps a block of its own once gathered, so a window with well
+over a thousand clipped rows reaches the limit, and its last rows stay apart.
+
+A mesh's clip is rounded to pixels before it is cut to its layer's, both here
+and as it is drawn. Upstream cuts first, and then the pixels a mesh covers can
+depend on where its layer starts.
+
 `Batch::append` also counts quads of the same kind as one draw across the
 batches it joins.
 

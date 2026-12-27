@@ -1,4 +1,4 @@
-use super::{COMPARISONS, Comparisons, gather, gather_within};
+use super::{COMPARISONS, Comparisons, Pixels, gather, gather_within};
 use crate::core::{
     Background, Color, Point, Radians, Rectangle, Shadow, Size, Transformation,
     Vector, border, gradient, image, renderer, svg,
@@ -220,6 +220,43 @@ fn a_mesh_without_a_clip_covers_its_layer() {
     });
 
     assert_eq!(gathered(&mut stack, 1.0).len(), 3);
+}
+
+#[test]
+fn a_mesh_is_clipped_to_the_same_pixels_in_a_larger_layer() {
+    let clip = rectangle(144.61774, 0.0, 292.88223, 8.0);
+    let own = rectangle(96.65266, 0.0, 195.32286, 8.0) * 1.5;
+    let window = Rectangle::with_size(Size::new(960.0, 540.0));
+
+    // Cutting the clip to a layer before rounding would move its right edge.
+    let cut = |layer: Rectangle| {
+        layer.intersection(&clip).and_then(Rectangle::snap).unwrap()
+    };
+    assert_ne!(
+        cut(own).x + cut(own).width,
+        cut(window).x + cut(window).width
+    );
+
+    let pixels = Pixels::rounded(clip);
+    let drawn = pixels.within(own.snap().unwrap());
+
+    assert!(drawn.is_some());
+    assert_eq!(drawn, pixels.within(window.snap().unwrap()));
+    assert_eq!(
+        Pixels::rounded(Rectangle::INFINITE).within(own.snap().unwrap()),
+        own.snap()
+    );
+}
+
+#[test]
+fn a_snapped_quad_far_outside_the_window_allows_for_its_length() {
+    // Its right edge is at 20.4999 or so, and depending on how the shader
+    // works that out, rounds to either pixel.
+    let start = -100_000.0;
+    let bounds = rectangle(start, 0.0, 100_020.49, 8.0);
+
+    assert_eq!(Pixels::snapped(bounds).right, 21);
+    assert_eq!(Pixels::snapped(rectangle(0.0, 0.0, 20.49, 8.0)).right, 20);
 }
 
 /// Merges and gathers the layers of a window of this size. Returns how many

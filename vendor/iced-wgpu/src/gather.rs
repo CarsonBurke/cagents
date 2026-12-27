@@ -73,18 +73,23 @@ impl Pixels {
     /// as it does for a scissor.
     pub fn snapped(bounds: Rectangle) -> Self {
         // Working out an edge takes two products and two sums, and each may
-        // round it by half the space between two floats.
-        let error = |edge: f32| edge.abs() * 2.0 * f32::EPSILON;
-        let first =
-            |edge: f32| (edge + 0.001 - error(edge) - 0.5).ceil() as i32;
-        let last =
-            |edge: f32| (edge + 0.001 + error(edge) + 0.5).floor() as i32;
+        // round it by half the space between two floats. A driver may also
+        // fuse them, so what counts is how large the parts are, not the edge.
+        let error = |start: f32, length: f32| {
+            (start.abs() + length.abs()) * 2.0 * f32::EPSILON
+        };
+        let first = |start: f32, length: f32| {
+            (start + 0.001 - error(start, length) - 0.5).ceil() as i32
+        };
+        let last = |start: f32, length: f32| {
+            (start + length + 0.001 + error(start, length) + 0.5).floor() as i32
+        };
 
         Self {
-            left: first(bounds.x),
-            top: first(bounds.y),
-            right: last(bounds.x + bounds.width),
-            bottom: last(bounds.y + bounds.height),
+            left: first(bounds.x, bounds.width),
+            top: first(bounds.y, bounds.height),
+            right: last(bounds.x, bounds.width),
+            bottom: last(bounds.y, bounds.height),
         }
     }
 
@@ -101,12 +106,38 @@ impl Pixels {
     /// The pixels between the rounded edges of `bounds`, which is how a layer
     /// is scissored and text is clipped.
     pub fn rounded(bounds: Rectangle) -> Self {
+        // Bounds without a clip start at minus infinity, and have no sum.
+        let end = |start: f32, length: f32| {
+            if length == f32::INFINITY {
+                i32::MAX
+            } else {
+                (start + length).round() as i32
+            }
+        };
+
         Self {
             left: bounds.x.round() as i32,
             top: bounds.y.round() as i32,
-            right: (bounds.x + bounds.width).round() as i32,
-            bottom: (bounds.y + bounds.height).round() as i32,
+            right: end(bounds.x, bounds.width),
+            bottom: end(bounds.y, bounds.height),
         }
+    }
+
+    /// The part of `region` these pixels cover.
+    pub fn within(&self, region: Rectangle<u32>) -> Option<Rectangle<u32>> {
+        let pixels = self.intersection(&Self {
+            left: region.x as i32,
+            top: region.y as i32,
+            right: (region.x + region.width) as i32,
+            bottom: (region.y + region.height) as i32,
+        });
+
+        (!pixels.is_empty()).then(|| Rectangle {
+            x: pixels.left as u32,
+            y: pixels.top as u32,
+            width: (pixels.right - pixels.left) as u32,
+            height: (pixels.bottom - pixels.top) as u32,
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -263,9 +294,7 @@ impl Ink {
         }
 
         for item in &layer.triangles {
-            item.pixels(layer.bounds, scale, |pixels| {
-                add(Level::Triangles, pixels);
-            });
+            item.pixels(scale, |pixels| add(Level::Triangles, pixels));
         }
 
         if !layer.primitives.is_empty() {
