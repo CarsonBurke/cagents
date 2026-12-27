@@ -133,12 +133,19 @@ impl SidebarState {
         project: &'a SidebarProject,
         compact: bool,
     ) -> Vec<&'a SidebarWorktree> {
-        let mut drawn = self.nav.drawn_worktrees(project, compact);
-        let row = |worktree: &&SidebarWorktree| SelectionRow::Worktree(project.id, worktree.id);
-        ordered_members(&mut drawn, project, &self.nav, row);
+        let nav = &*self.nav;
+        let mut drawn = listed_worktrees(
+            project,
+            nav,
+            &project_filter_query(nav, compact),
+            nav.drawn_worktrees(project, compact),
+        );
+        ordered_members(&mut drawn, project, nav, compact, |worktree| {
+            SelectionRow::Worktree(project.id, worktree.id)
+        });
         if compact {
             drawn.sort_by_cached_key(|worktree| {
-                !compact_rail_shows_worktree(&self.nav, project.id, worktree)
+                !compact_rail_shows_worktree(nav, project.id, worktree)
             });
         }
         drawn

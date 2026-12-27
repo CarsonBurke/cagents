@@ -24821,6 +24821,78 @@ fn the_drawn_checkouts_are_those_the_list_shows() {
     assert_eq!(counts, HashSet::from([0, 1, 2, 3]), "each case arises");
 }
 
+/// What is read first follows the rows from the top, however they are sorted,
+/// placed or searched, in the list and in the compact rail.
+#[test]
+fn the_drawn_checkouts_come_in_the_order_of_their_rows() {
+    use crate::settings::{SidebarWorktrees, WorktreeSort};
+    use crate::workspace_model::NavigationItem;
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    for (id, branch) in [(4, "another"), (5, "suffix"), (6, "fix"), (7, "zebra")] {
+        entity.worktrees.push(worktree(id, branch, false));
+    }
+    for (row, created) in entity.worktrees.iter_mut().zip([9, 3, 5, 1, 7]) {
+        row.created_at_unix_ms = Some(created);
+    }
+    let id = entity.id;
+    let mut placed = entity.clone();
+    placed.navigation_order = [5, 0, 3]
+        .iter()
+        .filter_map(|row| entity.worktrees.get(*row))
+        .map(|row| NavigationItem::Worktree(row.path.clone()))
+        .collect();
+    let mut orders = HashSet::new();
+    for entity in [entity, placed] {
+        let with_panes = entity
+            .worktrees
+            .iter()
+            .map(|row| (id, row.id))
+            .step_by(2)
+            .collect::<Vec<_>>();
+        let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+        let entity = &model.projects[0];
+        for display in [SidebarWorktrees::Expanded, SidebarWorktrees::Grouped] {
+            for sort in [
+                WorktreeSort::Newest,
+                WorktreeSort::Oldest,
+                WorktreeSort::Alphabetical,
+            ] {
+                for query in ["", "fix"] {
+                    for (compact, controls) in [(false, false), (true, false), (true, true)] {
+                        let mut state = SidebarState::default();
+                        state.nav.sidebar_worktrees = display;
+                        state.nav.worktree_sort = sort;
+                        state.nav.query = query.into();
+                        state.nav.controls_expanded = controls;
+                        state.nav.expanded_worktree_groups.insert(id);
+                        state.nav.worktrees_with_panes.extend(with_panes.clone());
+                        let rows = visible_selection_rows(&model, &state, compact)
+                            .into_iter()
+                            .filter_map(|row| match row {
+                                SelectionRow::Worktree(_, worktree) => Some(worktree),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>();
+                        let in_order = state
+                            .drawn_worktrees_in_order(entity, compact)
+                            .into_iter()
+                            .map(|worktree| worktree.id)
+                            .collect::<Vec<_>>();
+                        let case = format!("{display:?} {sort:?} {query:?} {compact} {controls}");
+                        assert!(rows.len() > 1, "{case}");
+                        // The rail's others follow the ones it draws.
+                        assert_eq!(in_order[..rows.len()], rows, "{case}");
+                        assert!(compact || in_order.len() == rows.len(), "{case}");
+                        orders.insert(rows);
+                    }
+                }
+            }
+        }
+    }
+    assert!(orders.len() > 6, "the cases differ: {orders:?}");
+}
+
 /// The compact rail draws few of the checkouts it speaks for: those it draws
 /// come first, and a search counts only while its popover is open.
 #[test]
