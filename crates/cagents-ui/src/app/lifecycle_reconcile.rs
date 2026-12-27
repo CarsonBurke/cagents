@@ -58,6 +58,11 @@ impl SweepState {
     }
 }
 
+/// Whether a card is a chat whose row says that it is starting.
+fn first_start_unfinished(runtime: &CardRuntime) -> bool {
+    matches!(runtime, CardRuntime::Chat(runtime) if runtime.first_start_unfinished())
+}
+
 impl Cagents {
     #[cfg(target_os = "linux")]
     pub(super) fn begin_browser_teardown(&mut self, mut handle: BrowserHandle) {
@@ -243,6 +248,7 @@ impl Cagents {
         tasks.push(self.flush_settings_on_blur());
         let mut schedule_delayed_sweep = false;
         let mut reconcile_now = focus_changed;
+        let mut starts_changed = false;
         for transition in update.transitions {
             tracing::debug!(target: "cagents::pane_open", stage = "visibility", card = ?transition.id, to = ?transition.to);
             self.set_exposure(transition.id, transition.to.into());
@@ -266,7 +272,9 @@ impl Cagents {
                 .is_some_and(|card| matches!(&card.kind, CardKind::Browser(_)));
             if let Some(runtime) = self.cards.get_mut(&transition.id) {
                 let visible = transition.to == VisibilityClass::Visible;
+                let starting = first_start_unfinished(runtime);
                 let _ = runtime.set_visible(visible);
+                starts_changed |= starting != first_start_unfinished(runtime);
                 // A chat's Files changed panel resumes what it couldn't read
                 // out of view, and a permissions picker left open shows the
                 // settings as they are now.
@@ -290,6 +298,11 @@ impl Cagents {
                 }
                 VisibilityClass::Visible | VisibilityClass::Overscan => reconcile_now = true,
             }
+        }
+        // A chat's row says that it is starting only while it is on screen,
+        // and moving the camera alone doesn't refresh the rows.
+        if starts_changed {
+            self.owe_projection(OwedProjection::full());
         }
         self.trim_warm_chats();
         self.advance_start_line();

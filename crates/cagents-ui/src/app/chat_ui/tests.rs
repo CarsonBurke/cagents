@@ -2452,6 +2452,56 @@ fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
     }
 }
 
+/// Only a chat on screen says that it is starting, and scrolling, which
+/// otherwise refreshes no row, takes it off screen and brings it back.
+#[test]
+fn scrolling_a_starting_chat_away_changes_its_row() {
+    use crate::agent::{Activity, standing::Standing};
+    use crate::app::terminal_output_tests::projections;
+    use crate::workspace_widget::{ViewportSample, WorkspaceViewportEvent};
+    let (mut app, card, target) = live_app(Some(KNOWN_THREAD));
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+    for _ in 0..3 {
+        live_chat(&mut app, None);
+    }
+    let scroll = |app: &mut Cagents, offset| {
+        let generation = app.workspace_view_generation;
+        drop(app.update(Message::Viewport {
+            generation,
+            event: WorkspaceViewportEvent::Scrolled(ViewportSample {
+                offset,
+                width: 600.0,
+                user_input: true,
+            }),
+        }));
+    };
+    let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+    scroll(&mut app, 0.0);
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Snapshot::default()
+        },
+    );
+    drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
+    assert!(chat_runtime(&app, card).is_visible());
+    assert_eq!(standing(&app), Standing::Starting);
+
+    let before = projections();
+    scroll(&mut app, f32::MAX);
+    assert!(!chat_runtime(&app, card).is_visible());
+    assert_ne!(standing(&app), Standing::Starting);
+    assert_eq!(projections(), before + 1);
+
+    scroll(&mut app, 0.0);
+    assert!(chat_runtime(&app, card).is_visible());
+    assert_eq!(standing(&app), Standing::Starting);
+    assert_eq!(projections(), before + 2);
+}
+
 #[test]
 fn chat_actions_name_their_variant_without_their_payload() {
     let action = Action::OpenUrl("https://example.com/?token=secret".into());
