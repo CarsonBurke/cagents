@@ -784,8 +784,10 @@ fn start_successor(
     {
         tracing::warn!(%failure, "cannot say that the goal stayed with the other account");
     }
-    if let Ok(ServerResponse::ChatAttached { session, .. }) = &response {
-        crate::host::agent_execution::follow_restart(host, session);
+    if let Ok(ServerResponse::ChatAttached { session, .. }) = &response
+        && !crate::host::agent_execution::follow_restart(host, session)
+    {
+        adopt_resumed_plain_chat_pane(host, session);
     }
     response
 }

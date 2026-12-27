@@ -855,7 +855,10 @@ pub(super) fn lineage_in(db: &Connection, session: TerminalId) -> Result<Option<
     .transpose()
 }
 
-fn lineage_members_in(db: &Connection, lineage: Lineage) -> Result<Vec<TerminalId>, String> {
+pub(super) fn lineage_members_in(
+    db: &Connection,
+    lineage: Lineage,
+) -> Result<Vec<TerminalId>, String> {
     let mut statement = db
         .prepare_cached("SELECT session_id FROM session_lineages WHERE lineage = ?1")
         .map_err(|error| error.to_string())?;
