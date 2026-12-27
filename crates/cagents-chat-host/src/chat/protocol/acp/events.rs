@@ -416,7 +416,7 @@ impl Acp {
         let mut subject = chat::Subject {
             allows,
             refuses,
-            ..calls.subject(&call_id, &asker)
+            ..calls.subject(&call_id, &asker, &params["toolCall"])
         };
         subject.also_sent(self.profile.label, unknown_fields(params));
         match offered - options.len() {
@@ -1199,7 +1199,7 @@ fn unknown_fields(params: &Value) -> String {
             .collect()
     }
     let mut unknown = beyond(params, &["sessionId", "toolCall", "options"]);
-    let call = beyond(
+    let mut call = beyond(
         &params["toolCall"],
         &[
             "sessionUpdate",
@@ -1214,6 +1214,10 @@ fn unknown_fields(params: &Value) -> String {
             "rawOutput",
         ],
     );
+    // Antigravity sends a call's input under both names.
+    if call.get("args") == Some(&params["toolCall"]["rawInput"]) {
+        call.remove("args");
+    }
     if !call.is_empty() {
         unknown.insert("toolCall".into(), Value::Object(call));
     }
