@@ -516,3 +516,25 @@ test("a feature page's breadcrumb ends at the page, as its structured data does"
     assert.deepEqual(trail.itemListElement.map((item) => item.name), names, name);
   }
 });
+
+test("the memory comparison shows the medians of the recorded runs", () => {
+  const { runs } = JSON.parse(readFileSync(new URL("fixtures/app-memory-reference.json", repository), "utf8"));
+  const plain = (html) => html.replaceAll("&nbsp;", " ").replace(/\s+/g, " ");
+  const median = (app) => {
+    const totals = runs.filter((run) => run.app === app && run.step === "terminals").map((run) => run.pss_mib + run.swap_mib);
+    assert.equal(totals.length, 3, app);
+    return totals.sort((a, b) => a - b)[1];
+  };
+  const medians = [["cagents", "cagents"], ["T3 Code", "t3"], ["Orca", "orca"], ["VS Code", "vscode"]].map(([name, app]) => [name, median(app)]);
+  const most = Math.max(...medians.map(([, value]) => value));
+  const performance = pageSource("performance", root);
+  const rows = [...plain(performance).matchAll(/<tr style="--share: ([\d.]+)"><th scope="row">([^<]+)<\/th><td>([\d,]+) MiB<\/td>/g)];
+  assert.deepEqual(
+    rows.map(([, share, name, value]) => [name, value, share]),
+    medians.map(([name, value]) => [name, value.toLocaleString("en-US"), (value / most).toFixed(3)]),
+  );
+  const home = plain(source);
+  for (const [name, value] of medians) {
+    assert.match(home, new RegExp(`${name} (used )?${value.toLocaleString("en-US")}\\b`), `the home page's figure for ${name}`);
+  }
+});

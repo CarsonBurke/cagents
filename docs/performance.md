@@ -11,6 +11,7 @@
 - [Many streaming chats](#many-streaming-chats)
 - [Workspace model edits](#workspace-model-edits)
 - [Native chat viewport](#native-chat-viewport)
+- [Memory beside other apps](#memory-beside-other-apps)
 - [Idle retained actors](#idle-retained-actors)
 - [Idle Codex app-servers](#idle-codex-app-servers)
 - [Work board polling](#work-board-polling)
@@ -1102,6 +1103,53 @@ recognizer's existing program-name predicate. Full rich coordination parts are
 still reparsed on changed publications; off-thread ownership does not make this
 cost incremental.
 
+## Memory beside other apps
+
+`tests/fixtures/app-memory-scene.sh BENCH_DIR APP ROUND` measures how much
+memory cagents, VS Code, T3 Code or Orca uses for the same work. Each run
+starts the published build with an empty home on a private headless desktop,
+opens the same repository, and measures; then it opens ten terminals that each
+print 5,000 lines of coloured output, and measures again. The script's header
+says what BENCH_DIR holds. A run takes about three minutes and a native
+session slot.
+
+Memory is the PSS of every process running from the app's own directory, plus
+its share of swap, so pages that processes share count once. Shells, the
+commands in terminals and the desktop are left out, and so is what the
+graphics driver holds, which has its own column. Each number is read once the
+app has been left alone for 20 s.
+
+Reference on fw16 (Ryzen 7 7840HS, 46 GiB, Fedora 44), three runs each, two apps
+at a time. Median and range, in MiB:
+
+| App | Project open | With ten terminals | Graphics memory | Idle CPU |
+| --- | ---: | ---: | ---: | ---: |
+| cagents 0.2.19 | 164 (127–164) | 222 (216–246) | 160 | 0.2% |
+| T3 Code 0.1.18 | 697 (696–703) | 735 (726–738) | 103 | 2.0% |
+| Orca 1.4.323 | 981 (955–988) | 848 (845–855) | 103 | 7.4% |
+| VS Code 1.151.1 | 1,214 (1,147–1,315) | 1,063 (972–1,074) | 177 | 0.9% |
+
+Graphics memory and idle CPU, as a share of one core, are with ten terminals.
+Every run is in `fixtures/app-memory-reference.json`.
+
+The website's performance page quotes the memory with ten terminals.
+
+What to know before comparing:
+
+- Nothing is signed in and no agent runs, so this is what the apps cost by
+  themselves. Claude Code and Codex use memory of their own in any of them.
+- Every app keeps its default settings, including how much terminal history it
+  keeps, except that VS Code doesn't ask whether to trust the project. VS Code opens its Copilot pane, and Orca two terminals of its own besides
+  the ten.
+- cagents holds more graphics memory than T3 Code and Orca. On a computer whose
+  graphics share the system's memory, that comes out of the same RAM.
+- cagents shows its last two terminals side by side; the others show one.
+- cagents' optional browser pane, which runs Chromium, was not opened.
+- The Electron apps run with a remote debugging port, which is how the script
+  drives them.
+- The host is shared, and one with less free memory swaps more or makes an app
+  collect garbage sooner. Take the CPU column as indicative only.
+
 ## Idle retained actors
 
 Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
@@ -1129,6 +1177,16 @@ from a genuine user shell, such as `ssh fw16`; it refuses agent authority.
 Set `CAGENTS_IDLE_ACTOR_FRAME_BYTES=2097152` when comparing a fix for idle
 protocol-frame retention: the fixture emits one 2 MiB tool result per actor,
 then waits for every actor to settle before the census.
+
+Reference on fw16, release 0.2.19, short chats:
+
+| PSS | 1 chat | 11 chats |
+| --- | ---: | ---: |
+| Daemon | 39.6 MiB | 37.4 MiB |
+| Chat processes together | 11.9 MiB | 44.7 MiB |
+
+So with several open, a waiting chat takes about 4 MiB, as they share most of
+the first one's memory. The provider's own process is not included.
 
 `scripts/measure-cagents-memory --environ NAME=VALUE` is the same read-only
 RSS/PSS census for a native development session, including its UI. Pass the

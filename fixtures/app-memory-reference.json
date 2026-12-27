@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "reference": "app-memory",
+  "non_gating": true,
+  "host": "Ryzen 7 7840HS, 46 GiB, Fedora 44",
+  "versions": {
+    "cagents": "0.2.19",
+    "t3": "0.1.18",
+    "orca": "1.4.323",
+    "vscode": "1.151.1"
+  },
+  "runs": [
+    {"round": 1, "step": "open", "app": "cagents", "processes": 2, "pss_mib": 164, "swap_mib": 0, "graphics_mib": 96, "cpu_percent_of_core": 0.1},
+    {"round": 1, "step": "terminals", "app": "cagents", "processes": 12, "pss_mib": 246, "swap_mib": 0, "graphics_mib": 160, "cpu_percent_of_core": 0.13},
+    {"round": 2, "step": "open", "app": "cagents", "processes": 2, "pss_mib": 164, "swap_mib": 0, "graphics_mib": 96, "cpu_percent_of_core": 0.13},
+    {"round": 2, "step": "terminals", "app": "cagents", "processes": 12, "pss_mib": 199, "swap_mib": 17, "graphics_mib": 160, "cpu_percent_of_core": 0.2},
+    {"round": 3, "step": "open", "app": "cagents", "processes": 2, "pss_mib": 127, "swap_mib": 0, "graphics_mib": 96, "cpu_percent_of_core": 0.23},
+    {"round": 3, "step": "terminals", "app": "cagents", "processes": 12, "pss_mib": 191, "swap_mib": 31, "graphics_mib": 160, "cpu_percent_of_core": 0.2},
+    {"round": 1, "step": "open", "app": "t3", "processes": 10, "pss_mib": 697, "swap_mib": 0, "graphics_mib": 118, "cpu_percent_of_core": 0.9},
+    {"round": 1, "step": "terminals", "app": "t3", "processes": 10, "pss_mib": 735, "swap_mib": 0, "graphics_mib": 102, "cpu_percent_of_core": 2.0},
+    {"round": 2, "step": "open", "app": "t3", "processes": 10, "pss_mib": 703, "swap_mib": 0, "graphics_mib": 135, "cpu_percent_of_core": 0.93},
+    {"round": 2, "step": "terminals", "app": "t3", "processes": 10, "pss_mib": 728, "swap_mib": 10, "graphics_mib": 103, "cpu_percent_of_core": 2.19},
+    {"round": 3, "step": "open", "app": "t3", "processes": 10, "pss_mib": 696, "swap_mib": 0, "graphics_mib": 116, "cpu_percent_of_core": 1.43},
+    {"round": 3, "step": "terminals", "app": "t3", "processes": 10, "pss_mib": 726, "swap_mib": 0, "graphics_mib": 114, "cpu_percent_of_core": 1.86},
+    {"round": 1, "step": "open", "app": "orca", "processes": 13, "pss_mib": 988, "swap_mib": 0, "graphics_mib": 120, "cpu_percent_of_core": 11.71},
+    {"round": 1, "step": "terminals", "app": "orca", "processes": 12, "pss_mib": 845, "swap_mib": 0, "graphics_mib": 101, "cpu_percent_of_core": 6.79},
+    {"round": 2, "step": "open", "app": "orca", "processes": 13, "pss_mib": 955, "swap_mib": 0, "graphics_mib": 100, "cpu_percent_of_core": 14.67},
+    {"round": 2, "step": "terminals", "app": "orca", "processes": 12, "pss_mib": 694, "swap_mib": 154, "graphics_mib": 109, "cpu_percent_of_core": 8.34},
+    {"round": 3, "step": "open", "app": "orca", "processes": 13, "pss_mib": 981, "swap_mib": 0, "graphics_mib": 101, "cpu_percent_of_core": 8.81},
+    {"round": 3, "step": "terminals", "app": "orca", "processes": 12, "pss_mib": 855, "swap_mib": 0, "graphics_mib": 103, "cpu_percent_of_core": 7.38},
+    {"round": 1, "step": "open", "app": "vscode", "processes": 12, "pss_mib": 1315, "swap_mib": 0, "graphics_mib": 95, "cpu_percent_of_core": 4.42},
+    {"round": 1, "step": "terminals", "app": "vscode", "processes": 13, "pss_mib": 1074, "swap_mib": 0, "graphics_mib": 174, "cpu_percent_of_core": 0.83},
+    {"round": 2, "step": "open", "app": "vscode", "processes": 12, "pss_mib": 1147, "swap_mib": 0, "graphics_mib": 113, "cpu_percent_of_core": 3.72},
+    {"round": 2, "step": "terminals", "app": "vscode", "processes": 13, "pss_mib": 1063, "swap_mib": 0, "graphics_mib": 177, "cpu_percent_of_core": 1.0},
+    {"round": 3, "step": "open", "app": "vscode", "processes": 12, "pss_mib": 1196, "swap_mib": 18, "graphics_mib": 94, "cpu_percent_of_core": 6.67},
+    {"round": 3, "step": "terminals", "app": "vscode", "processes": 13, "pss_mib": 660, "swap_mib": 312, "graphics_mib": 179, "cpu_percent_of_core": 0.9}
+  ]
+}
