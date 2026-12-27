@@ -1834,13 +1834,6 @@ impl Cagents {
             pull_request_review::Action::Open,
         );
         let open = self.apply_pull_request_review(card, action);
-        // Whoever opens it from the candidates says so afterwards. One that
-        // can't be left yet stays what it is.
-        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card)
-            && pane.review.is_on(number)
-        {
-            pane.leave_candidates();
-        }
         // The pane says why it stays on another review beside that review's
         // files, which may be hidden, and the press was elsewhere.
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card)

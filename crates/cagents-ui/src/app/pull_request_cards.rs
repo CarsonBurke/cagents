@@ -1494,11 +1494,14 @@ mod tests {
         assert!(app.candidates_ui.unsent_comments().is_empty());
         assert_eq!(step(&mut app, true), (Some(9), None));
 
-        // One opened from anywhere else is no longer one of the candidates.
+        // Come back to from anywhere else, it is still one of the candidates.
+        // One opened in its place from there isn't.
         let project = app.sidebar_model.projects[0].id;
-        drop(app.review_pull_request(project, 9, false));
-        assert_eq!(shown(&app), Some(9));
-        assert_eq!(pane(&app, card).from_candidates, None);
+        for (number, from_candidates) in [(9, Some(9)), (8, None), (9, None)] {
+            drop(app.review_pull_request(project, number, false));
+            assert_eq!(shown(&app), Some(number));
+            assert_eq!(pane(&app, card).from_candidates, from_candidates);
+        }
 
         // Back in the pane's own list, the next is that list's.
         let mut send = |action| drop(app.update(Message::PullRequestReview { card, action }));
