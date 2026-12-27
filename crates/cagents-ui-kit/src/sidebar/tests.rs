@@ -6452,6 +6452,80 @@ fn a_held_up_branch_outranks_what_an_agent_left_running() {
     assert!(!of_branch(&plain, background));
 }
 
+/// Failing checks are for the person to act on, so they take the place of the
+/// mark that says only that something may not be finished, whether a stopped
+/// chat left it or a run ended without saying how. A requested review does
+/// not, nor do failing checks take the place of any other news.
+#[test]
+fn failing_checks_outrank_what_may_not_be_finished() {
+    let with_checks = |checks, needs_review| {
+        let mut worktree = worktree(3, "feature", false);
+        let mut pr = project().pull_requests.remove(0);
+        pr.state = Some(WorktreePullRequestState::Open);
+        pr.checks = checks;
+        pr.needs_review = needs_review;
+        worktree.set_pull_request(pr);
+        worktree
+    };
+    // Only a branch's marks have a tooltip of their own.
+    let of_branch = |worktree: &SidebarWorktree, row_state: &WorktreeRowState| {
+        let status = worktree_status(worktree, row_state, true, true).expect("a mark");
+        crate::interaction::has_tooltip(&Tree::new(&status.element))
+    };
+    let failing = with_checks(CheckStatus::Failing, false);
+    let review = with_checks(CheckStatus::Passing, true);
+    let unknown = AttentionSummary::card(None, true, Some(UpdateConcern::Unconfirmed));
+    let quiet = AttentionSummary::default();
+    let unread = AttentionSummary { unread: 1, ..quiet };
+    let left = || left_words("console disconnected", None);
+    for (attention, unfinished) in [(unknown, None), (quiet, left()), (unread, left())] {
+        let state = WorktreeRowState {
+            attention,
+            unfinished,
+            ..WorktreeRowState::default()
+        };
+        assert!(of_branch(&failing, &state), "{state:?}");
+        assert!(!of_branch(&review, &state), "{state:?}");
+    }
+    let working = AttentionSummary {
+        working: 1,
+        ..quiet
+    };
+    let failed = quiet.failing(Some(crate::agent::standing::Failure::Failed));
+    for attention in [unread, working, failed] {
+        let state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        assert!(!of_branch(&failing, &state), "{attention:?}");
+    }
+}
+
+/// A row being deleted ends in the deletion's mark, so only its tooltip can
+/// say what goes on in the sessions that end with it.
+#[test]
+fn a_worktree_being_deleted_still_tells_its_sessions_news() {
+    let mut row = worktree(1, "feature", false);
+    let state = WorktreeRowState {
+        attention: AttentionSummary {
+            working: 2,
+            ..AttentionSummary::default()
+        },
+        unfinished: left_words("console disconnected", None),
+        background: Some("Waiting for a background command: cargo build".into()),
+        ..WorktreeRowState::default()
+    };
+    let news = "2 agents working\nConsole disconnected\n\
+                Waiting for a background command: cargo build";
+    let kept = worktree_tooltip(&row, false, &state).plain();
+    assert!(kept.ends_with(news), "{kept}");
+    row.deletion = Some(RowDeletion::Deleting);
+    assert_eq!(
+        worktree_tooltip(&row, false, &state).plain(),
+        format!("{kept}\nDeleting…")
+    );
+}
+
 #[test]
 fn the_main_checkouts_name_says_what_it_is() {
     let row = worktree(1, "feature", false);
