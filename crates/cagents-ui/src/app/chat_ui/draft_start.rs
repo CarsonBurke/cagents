@@ -3933,15 +3933,17 @@ impl Cagents {
                 .iter()
                 .map(|message| message.id.clone())
                 .collect();
-            if !self.returned_chat_queue(card, key) {
+            let returned = self.returned_chat_queue(card, key)
+                || self.settle_queue_under_other_ids(card, receipt.source.launch.provider, key);
+            if !returned {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
                 {
                     delivery = RecoveredDelivery::Uncertain;
                 }
                 messages.extend(receipt.messages);
-                self.checkpoint_returned_chat_queue(card, key, card);
             }
+            self.checkpoint_returned_chat_queue(card, key, card);
             releases.push((receipt.source, key, ids));
         }
 

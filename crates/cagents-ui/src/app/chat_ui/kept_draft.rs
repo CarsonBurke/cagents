@@ -873,6 +873,43 @@ impl Cagents {
             .is_some_and(|queues| queues.contains_key(&key))
     }
 
+    /// A reopened conversation has a new ID, and can be offered a receipt this
+    /// window read under an earlier one. Whether a draft already took these
+    /// messages. A closed pane still keeping them for the conversation gives
+    /// them up to `recipient`, which has them from now on.
+    ///
+    /// Only these providers' receipts follow a conversation to another ID, and
+    /// only their message IDs are unique across chats.
+    pub(super) fn settle_queue_under_other_ids(
+        &mut self,
+        recipient: CardId,
+        provider: Provider,
+        (_, fingerprint): ExitedQueueKey,
+    ) -> bool {
+        if !matches!(provider, Provider::Claude | Provider::Codex) {
+            return false;
+        }
+        let returned = self
+            .durable
+            .returned_chat_queues
+            .values()
+            .flat_map(|queues| queues.keys())
+            .any(|(_, known)| *known == fingerprint);
+        let kept: Vec<_> = self
+            .durable
+            .kept_chat_drafts
+            .iter()
+            .filter_map(|(closed, draft)| {
+                let key = draft.confirmed_waiting.as_ref()?.receipt_key()?;
+                (key.1 == fingerprint).then_some((*closed, key))
+            })
+            .collect();
+        for (closed, key) in kept {
+            self.checkpoint_returned_chat_queue(closed, key, recipient);
+        }
+        returned
+    }
+
     pub(super) fn checkpoint_returned_chat_queue(
         &mut self,
         origin: CardId,
