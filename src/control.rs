@@ -174,7 +174,7 @@ pub enum ControlError {
     Configure(#[source] io::Error),
     #[error(transparent)]
     Frame(#[from] FrameError),
-    #[error("the daemon did not answer within {}", reply_budget(*timeout))]
+    #[error("{}", unanswered(*timeout))]
     ReplyTimeout {
         timeout: Duration,
         #[source]
@@ -432,9 +432,10 @@ impl ControlError {
         }
     }
 
-    /// [`Self::reason`] for a command. A window recognizes a lost connection by
-    /// the transport's words and explains it in its own; on a terminal they
-    /// would be all there is, and say nothing of what became of the request.
+    /// [`Self::reason`] for a command, or a pane that shows nothing else. A
+    /// window recognizes a lost connection by the transport's words and
+    /// explains it in its own; on a terminal they would be all there is, and
+    /// say nothing of what became of the request.
     pub fn told(&self) -> String {
         match self {
             Self::NotSent(error) if error.is_connection_closed() => {
@@ -4856,6 +4857,28 @@ pub(crate) fn reply_budget(timeout: Duration) -> String {
     } else {
         format!("{seconds:.1} s")
     }
+}
+
+/// What a request that got no reply within `timeout` reports, in the words the
+/// window's notice about the background service uses too.
+pub fn unanswered(timeout: Duration) -> String {
+    format!(
+        "the background service did not answer within {}",
+        reply_budget(timeout)
+    )
+}
+
+/// Whether `message` tells of a request that got no reply, as [`unanswered`]
+/// does. A device, a daemon or an update of an older version says it of "the
+/// daemon". Either may begin a sentence.
+pub fn says_unanswered(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "the background service did not answer within",
+        "the daemon did not answer within",
+    ]
+    .iter()
+    .any(|unanswered| message.contains(unanswered))
 }
 
 fn reply_error(error: FrameError, timeout: Option<Duration>) -> ControlError {

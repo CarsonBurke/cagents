@@ -478,7 +478,7 @@ fn observe_state(state: Option<&Path>, installation_lock: LockState) -> Snapshot
                             .filter(|session| session.disposition == Disposition::Blocked)
                             .count()
                 }),
-                daemon_timeout: job.message.contains("daemon did not answer within")
+                daemon_timeout: crate::control::says_unanswered(&job.message)
                     || job.message.contains("daemon startup timed out"),
                 refused: job.refusal.is_some(),
             });

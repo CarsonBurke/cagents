@@ -1165,7 +1165,7 @@ fn wait_for_run_continues_past_transient_mail_timeout_until_deadline() {
             mail_polls += 1;
             Err(AppError::new(
                 "timeout",
-                "the daemon did not answer within 5 s",
+                "the background service did not answer within 5 s",
             ))
         },
     };
@@ -1203,7 +1203,7 @@ fn wait_for_run_continues_past_transient_mail_timeout_until_deadline() {
             if mail_polls == 1 {
                 Err(AppError::new(
                     "timeout",
-                    "the daemon did not answer within 5 s",
+                    "the background service did not answer within 5 s",
                 ))
             } else {
                 Ok(vec![message.clone()])

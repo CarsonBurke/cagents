@@ -930,7 +930,7 @@ pub fn is_transport_failure(message: &str) -> bool {
         });
     ipc_failure
         || message.contains("Timed out waiting for the daemon response")
-        || message.contains("the daemon did not answer within")
+        || crate::control::says_unanswered(message)
         || message.contains("could not connect to the daemon: Connection refused")
         || message.contains("could not connect to the daemon: No such file or directory")
         || message.contains("the daemon closed the connection before responding")
@@ -976,6 +976,13 @@ mod tests {
             &offline,
             "Couldn't view agents.\ncould not connect to the daemon: No such file or directory (os error 2)"
         ));
+        // As this version says it, and as an older daemon does.
+        for unanswered in [
+            crate::control::unanswered(Duration::from_secs(5)),
+            "the daemon did not answer within 5 s".into(),
+        ] {
+            assert!(replaces_notice(&offline, &unanswered), "{unanswered}");
+        }
         assert!(!replaces_notice(
             &offline,
             "I/O error while transferring IPC frame: Permission denied (os error 13)"

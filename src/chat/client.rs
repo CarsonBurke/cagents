@@ -374,10 +374,7 @@ fn frame_read_error(error: ipc::FrameError, timeout: Duration) -> String {
     if !frame_timed_out(&error) {
         return format!("Cannot decode matched daemon protocol: {error}");
     }
-    format!(
-        "the daemon did not answer within {}",
-        crate::control::reply_budget(timeout)
-    )
+    crate::control::unanswered(timeout)
 }
 
 /// A conversation's subagents by the address their provider gives them, each
