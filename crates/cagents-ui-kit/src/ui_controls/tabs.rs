@@ -33,6 +33,20 @@ pub struct ViewTab<'a, Message> {
     pub on_press: Option<Message>,
 }
 
+impl<'a, Message> ViewTab<'a, Message> {
+    /// The tab, raising what `map` makes of its message.
+    pub fn map<Other>(self, map: impl FnOnce(Message) -> Other) -> ViewTab<'a, Other> {
+        ViewTab {
+            label: self.label,
+            description: self.description,
+            count: self.count,
+            selected: self.selected,
+            id: self.id,
+            on_press: self.on_press.map(map),
+        }
+    }
+}
+
 /// A pane's single row of text tabs.
 ///
 /// Views of one pane are peers, so they are words on one baseline rather than
@@ -144,7 +158,7 @@ fn tab_button<'a, Message: Clone + 'a>(
 /// where a full-height tab row would outweigh the list it switches: the
 /// selected pill is filled, the others are quiet words until hovered. A
 /// view's count is drawn inside its pill as plain figures after the label
-/// ("Uncommitted 1") rather than as a badge, and spoken with its
+/// ("Changes 1") rather than as a badge, and spoken with its
 /// description, as a [`view_tabs`] count is.
 ///
 /// The selected pill publishes nothing; choosing the view on screen is not

@@ -483,16 +483,19 @@ floats over the side. The sidebar's edge works the same way.
   press either for the folder's details.
 - The icons beneath act on the pane's folder: a new terminal there, your editor,
   and the file manager. In a chat, **View changes** opens what changed in an editor
-  beside it. The **⋯** menu at the end of the line has your other editors, **Copy
-  branch**, and the folder's details: the project, its path and the branch with
-  its upstream.
-- **Source control**, **Files** and **Search** share one section, behind a
-  switch in the inspector's header, or in the section's own when the header
-  names a computer or a folder. A chat's inspector has only the search, while you
-  search. In a terminal or an editor the section opens by default, and
-  folding it there folds it in that pane until cagents restarts. A folder that is
-  not a Git worktree has no **Source control**, and a window of another computer has
-  no **Search**.
+  beside it. In a terminal or an editor, the magnifier searches the files' text,
+  and an arrow appears while there are commits to pull or push. The **⋯** menu at
+  the end of the line has your other editors, **Copy branch**, and the folder's
+  details: the project, its path and the branch with its upstream. While a tab of
+  changes is shown it also has **Fetch**, and on **Changes** it has **Stash
+  changes**, **Amend last commit** and how the changes are listed.
+- One row of tabs switches between the worktree's **Changes**, **Branch**,
+  **History** and **Files**. When the header names a computer or a folder, the
+  tabs' section has a header of its own beneath, whose **⋯** menu has what acts on
+  its worktree. A chat's inspector has only the search, while you search. In a
+  terminal or an editor the section opens by default, and folding it there folds
+  it in that pane until cagents restarts. A folder that is not a Git worktree
+  lists its files without tabs, and a window of another computer has no search.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -508,8 +511,8 @@ floats over the side. The sidebar's edge works the same way.
 
 ### Stage, commit and push
 
-To commit, click the line that counts the changed files, write a **Commit
-subject** and choose the commit button. With nothing staged it commits every
+To commit, open **Changes**, write a **Commit subject** and choose the commit button
+that appears under it. With nothing staged it commits every
 change. To commit only some, point at each of those files first and click the
 **+** that appears to stage it.
 
@@ -521,8 +524,8 @@ moved or made again since, the panel says where the discarded files are kept ins
 They are kept for a week, or until later discards need the space. Unstage a staged
 file with its **−** before you discard it.
 
-To put every change aside for later, new files too, choose **Stash changes** at the
-top of the panel. While **Untracked** is folded, open it first: stashing and
+To put every change aside for later, new files too, choose **Stash changes** in
+the inspector's **⋯** menu. While **Untracked** is folded, open it first: stashing and
 committing every change wait until your new files are listed. Ignored files stay.
 **Stashes**, below the changes, lists what was put aside, by you or by an agent, in
 any worktree of the repository. **Restore** brings one back into the worktree you are
@@ -555,7 +558,7 @@ cagents is older can't report changes: there an open file says so, and a diff is
 read again every few seconds. If a refresh fails, the last list stays, with the
 reason and **Try again** above it.
 
-**Source control** and **Files** keep how you left each worktree while the window
+The inspector's tabs keep how you left each worktree while the window
 is open: the tab you chose, what you folded and opened, the filter, and the commit
 you were reading.
 
@@ -582,7 +585,7 @@ caret to it and open the diff's menu with the Menu key or **Shift+F10**. For
 some of its lines, select them and press **Space** or **Delete**. The caret then
 moves on to the next change.
 
-The Source control, Files and Search views:
+The inspector's tabs and its search:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
@@ -595,21 +598,21 @@ The Source control, Files and Search views:
   button chooses files by path, such as `src/**, *.rs`, and adds those that are
   ignored or hidden, which are otherwise left out. When there are more matches
   than are listed, or files too large to search, it says so.
-- **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
-  history. Its views are **Uncommitted** (staged, unstaged, and untracked files),
+- The other tabs provide diffs, staging, commits, push/publish, fetch/pull, and
+  history: **Changes** (staged, unstaged, and untracked files, with how many),
   **Branch** (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first parent, or
   the empty tree for an initial commit). Right-click a commit in History to copy
   its ID or its whole message, or to open the **New worktree** dialog with that
-  commit as the base. Uncommitted and Branch show their file counts. The commit
-  form has separate subject and optional description fields.
+  commit as the base. The commit form has a subject, and an optional description
+  once you begin one.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the next
   draft while a commit runs; success clears only the submitted draft. **Amend**
   fills an empty message with the last commit's. If the last commit changes after
   you edit that message, untick **Amend** and tick it again to amend the new one.
-  Beside push is **Fetch**, which asks the remote for new commits, or **Pull** once
-  there are some. If the branch has commits of its own too, Pull asks whether to
-  rebase or merge. When a push is refused because the remote has commits you don't,
+  **Fetch** in the **⋯** menu asks the remote for new commits, and **Pull** appears
+  in the header once there are some, in place of push until you have them. If the
+  branch has commits of its own too, Pull asks whether to rebase or merge. When a push is refused because the remote has commits you don't,
   the same choice appears under the error. Files both sides changed show as
   conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
   rebase until your changes are committed or stashed, and won't merge over a file you

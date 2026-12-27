@@ -2165,11 +2165,11 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
 
 /// The actions on the pane's folder have a line of their own beneath the
 /// title at every width, from its leading edge, with their menu under the
-/// toggle. A narrow inspector's section controls take one more line rather
-/// than losing any of them, or the branch's room to them.
+/// toggle. A narrow inspector loses none of them, nor another line to them,
+/// nor the branch its room.
 #[test]
 fn a_narrow_inspectors_header_keeps_every_control() {
-    use super::super::inspector_toolbar::{Kind, ORDER, action_id, menu_id};
+    use super::super::inspector_toolbar::{Kind, ORDER, action_id};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let mut drawn = |width: f32| {
@@ -2216,7 +2216,7 @@ fn a_narrow_inspectors_header_keeps_every_control() {
                 .expect("the header draws it")
         };
         let toggle = bounds_of(app.pane_inspector_toggle_id(card));
-        let menu = bounds_of(menu_id(card));
+        let menu = bounds_of(Menu::Inspector(card).opener());
         assert!(
             menu.y >= toggle.y + toggle.height && (menu.center_x() - toggle.center_x()).abs() < 1.0,
             "{width}: the menu {menu:?} is under the toggle {toggle:?}"
@@ -2247,17 +2247,13 @@ fn a_narrow_inspectors_header_keeps_every_control() {
             .collect();
         (controls.len(), actions.len(), lines.len(), panel.width)
     };
-    let (wide, all, one, _) = drawn(1600.0);
+    let (wide, all, lines, _) = drawn(1600.0);
     // A terminal's inspector lists its changes itself, so it has every
     // action but View changes.
     assert_eq!(all, ORDER.len() - 1);
-    let (narrow, still, more, room) = drawn(800.0);
-    assert!(
-        room < 250.0,
-        "narrow enough for the section's controls to need their own line: {room}"
-    );
-    assert_eq!((narrow, still), (wide, all));
-    assert_eq!(more, one + 1);
+    let (narrow, still, narrow_lines, room) = drawn(800.0);
+    assert!(room < 250.0, "a narrow inspector: {room}");
+    assert_eq!((narrow, still, narrow_lines), (wide, all, lines));
 }
 
 #[test]
@@ -2707,8 +2703,7 @@ fn the_shortcut_opens_an_inspector_that_started_closed() {
     }
 }
 
-/// The view switch fits the header's line, so the toggle doesn't move as the
-/// inspector opens.
+/// Nothing in the header moves the toggle as the inspector opens.
 #[test]
 fn the_toggle_stays_put_as_the_inspector_opens() {
     let (mut app, terminal) = worktree_app();
@@ -2723,16 +2718,6 @@ fn the_toggle_stays_put_as_the_inspector_opens() {
         (open.y - closed.y).abs() <= 0.01,
         "from {closed:?} to {open:?}"
     );
-    let (panel, controls) = panel_and_controls(&app, terminal, size);
-    let switch = controls
-        .iter()
-        .filter(|(_, bounds)| {
-            bounds.x > panel.x
-                && bounds.y < open.y + open.height
-                && (bounds.height - design::DENSE_ROW_HEIGHT).abs() <= 0.01
-        })
-        .count();
-    assert!(switch >= 2, "the switch keeps its size: {controls:?}");
 }
 
 /// A menu left open in a pane that leaves the screen closes, rather than
@@ -2740,9 +2725,9 @@ fn the_toggle_stays_put_as_the_inspector_opens() {
 #[test]
 fn an_inspectors_menu_closes_once_its_pane_leaves_the_screen() {
     let (mut app, terminal) = split_app();
-    assert!(app.pane_inspectors.toggle_menu(terminal));
+    assert!(app.pane_inspectors.toggle_menu(Menu::Inspector(terminal)));
     app.sync_pane_inspectors();
-    assert_eq!(app.pane_inspectors.menu(), Some(terminal));
+    assert_eq!(app.pane_inspectors.menu(), Some(Menu::Inspector(terminal)));
 
     // Three more half-width panes page it away from the focused one.
     for _ in 0..3 {
@@ -3334,4 +3319,139 @@ fn escape_in_overlay_inspector_clears_files_filter_before_closing_overlay() {
             .any(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card)),
         "Escape on an empty filter closes the overlay: {messages:?}"
     );
+}
+
+/// Fetching from a menu brings an arrow to pull with, before the menu in its
+/// row. The menu's button, which has the keyboard, keeps it: in the card's
+/// bar, and in the header a checkout the card doesn't name has of its own,
+/// which has that menu at every width.
+#[test]
+fn a_menus_button_keeps_the_keyboard_as_an_arrow_appears_before_it() {
+    use crate::sidebar::{SourceControlModel, test_support};
+    use cosmic::iced::runtime::user_interface::Cache;
+
+    for (directory, width) in [
+        ("/repo/main", 1400.0),
+        ("/elsewhere/scratch", 1400.0),
+        ("/elsewhere/scratch", 1000.0),
+        ("/elsewhere/scratch", 800.0),
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.sidebar_model = test_support::panel_model();
+        app.sidebar_state = test_support::panel_state(&app.sidebar_model);
+        let card = app.workspace.focused().unwrap();
+        let CardKind::Terminal(session) = &mut app.card_state_mut(card).unwrap().kind else {
+            unreachable!("the test app's pane is a terminal")
+        };
+        session.launch.working_directory = directory.into();
+        let size = iced::Size::new(width, 800.0);
+        drop(app.workspace.resize_viewport(width));
+        app.open_pane_inspector_now(card);
+        app.sync_pane_inspectors();
+        let menu = if app.workspace_heads(card) {
+            Menu::Inspector(card)
+        } else {
+            Menu::Checkout(card)
+        };
+        assert_eq!(
+            menu == Menu::Inspector(card),
+            directory == "/repo/main",
+            "{directory}"
+        );
+        let compared = |behind: u64| {
+            let mut snapshot = test_support::snapshot();
+            snapshot.status.tracking = crate::repository::TrackingState::Compared {
+                upstream: "refs/remotes/origin/main".into(),
+                ahead: 0,
+                behind,
+            };
+            Some(SourceControlModel::ready(
+                test_support::main_key(),
+                &snapshot,
+            ))
+        };
+        let arrow = crate::sidebar::pull_focus_id(
+            crate::sidebar::PanelScope::Pane(card),
+            &test_support::main_key(),
+        );
+        let drawn = |app: &Cagents| {
+            panel_and_controls(app, card, size)
+                .1
+                .into_iter()
+                .any(|(id, _)| id.as_ref() == Some(&arrow))
+        };
+        let mut cache = Cache::new();
+
+        app.sidebar_model.source_control = compared(0);
+        assert!(!drawn(&app), "{directory} at {width}");
+        let focus = iced::widget::operation::focus(menu.opener()).map(cosmic::Action::App);
+        let (_, focused) = pane_keyboard(&app, card, size, &mut cache, focus, &[]);
+        assert_eq!(focused, Some(menu.opener()), "{directory} at {width}");
+
+        app.sidebar_model.source_control = compared(3);
+        assert!(drawn(&app), "{directory} at {width}");
+        let (_, focused) = pane_keyboard(&app, card, size, &mut cache, Task::none(), &[]);
+        assert_eq!(focused, Some(menu.opener()), "{directory} at {width}");
+    }
+}
+
+/// Amending from the menu goes on in the commit message, and leaving a
+/// search shows what it took the place of.
+#[test]
+fn a_menus_command_and_a_search_lead_where_the_reader_was_going() {
+    use super::super::{inspector_toolbar::Action, tests::task_focuses};
+    use crate::sidebar::{PanelScope, SidebarAction, test_support};
+    use context_sections::WorkspaceView;
+
+    let (mut app, card) = worktree_app();
+    drop(app.workspace.resize_viewport(1400.0));
+    app.open_pane_inspector_now(card);
+    let key = test_support::fix_key();
+    let press = |app: &mut Cagents, action| app.update(Message::InspectorToolbar(action));
+    drop(press(&mut app, Action::Menu(Menu::Inspector(card))));
+    let task = press(
+        &mut app,
+        Action::Command {
+            card,
+            action: SidebarAction::AmendChanged {
+                key: key.clone(),
+                amend: true,
+            },
+        },
+    );
+    assert_eq!(app.pane_inspectors.menu(), None);
+    let message = crate::sidebar::commit_message_focus_id_for(PanelScope::Pane(card), &key);
+    assert_eq!(task_focuses(task, &message), (true, false));
+
+    for view in [WorkspaceView::Files, WorkspaceView::SourceControl] {
+        let section = |app: &mut Cagents, action| drop(app.update(Message::ContextSection(action)));
+        section(&mut app, context_sections::Action::ShowIn { card, view });
+        section(&mut app, context_sections::Action::ToggleSearch(card));
+        assert_eq!(app.workspace_view_for(card), WorkspaceView::Search);
+        section(&mut app, context_sections::Action::ToggleSearch(card));
+        assert_eq!(app.workspace_view_for(card), view);
+    }
+}
+
+/// The narrowest inspector's bar has room for what may appear in it, as its
+/// menu has the file manager.
+#[test]
+fn the_narrowest_inspectors_bar_fits_everything_in_it() {
+    use super::super::inspector_toolbar::{Kind, action_id};
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    app.settings.inspector_width = design::INSPECTOR_MIN_WIDTH;
+    let size = iced::Size::new(1400.0, 800.0);
+    drop(app.workspace.resize_viewport(size.width));
+    app.open_pane_inspector_now(card);
+    let (panel, controls) = panel_and_controls(&app, card, size);
+    assert!(panel.width <= design::INSPECTOR_MIN_WIDTH, "{panel:?}");
+    let has = |id: widget::Id| {
+        controls
+            .iter()
+            .any(|(control, _)| control.as_ref() == Some(&id))
+    };
+    assert!(has(action_id(card, Kind::OpenInEditor)));
+    assert!(!has(action_id(card, Kind::ShowFolder)));
+    assert!(has(Menu::Inspector(card).opener()));
 }
