@@ -6599,7 +6599,8 @@ fn any_one_caller_may_have_every_slot_with_uncertain_or_active_runs() {
                 limit,
                 yours: limit,
                 holders,
-                interrupted: 0,
+                // Every fourth of them, the last of each four.
+                interrupted: limit / 4,
             }
         );
         assert_eq!(registry.model().unwrap(), before);

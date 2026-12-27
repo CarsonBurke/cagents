@@ -489,19 +489,23 @@ fn done_headline(outcome: &RunOutcome, subject: Option<&str>) -> String {
                 || run.session == Session::Background;
             match (run.waits, background, subject) {
                 (Some(RunWait::Slot), true, _) => {
-                    "Waiting for an agent slot. It will run in the background and notify you when it finishes."
+                    "Waiting for an agent slot. It runs in the background once one is free, and you'll be notified when it finishes."
                         .to_owned()
                 }
                 (Some(RunWait::Slot), false, Some(subject)) => {
-                    format!("Waiting for an agent slot on {subject}.")
+                    format!("Waiting for an agent slot. It starts on {subject} once one is free.")
                 }
-                (Some(RunWait::Slot), false, None) => "Waiting for an agent slot.".to_owned(),
+                (Some(RunWait::Slot), false, None) => {
+                    "Waiting for an agent slot. It starts once one is free.".to_owned()
+                }
                 (Some(RunWait::Agent), true, _) => {
-                    "Waiting for the agent to finish its current turn. It will run in the background and notify you when it finishes."
+                    "Waiting for the agent to finish its current turn. You'll be notified when the command finishes."
                         .to_owned()
                 }
                 (Some(RunWait::Agent), false, Some(subject)) => {
-                    format!("Waiting for the agent to finish its current turn on {subject}.")
+                    format!(
+                        "Waiting for the agent to finish its current turn. It starts on {subject} after that."
+                    )
                 }
                 (Some(RunWait::Agent), false, None) => {
                     "Waiting for the agent to finish its current turn.".to_owned()

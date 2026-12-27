@@ -2174,7 +2174,9 @@ or a note you type, asks for it in the palette first.
 Once started, the palette shows where the run went, as agent, account and
 model, with why that account was chosen, and **Open agent** focuses the new
 agent's pane. Its tab is named after the command and what it runs on, such as
-"Review · PR #48". A command the background service cannot start says why, with
+"Review · PR #48". With too many agents at work, the palette says that the
+command waits for an agent slot and starts once one is free, and whether
+interrupted runs hold the slots. A command the background service cannot start says why, with
 the way out it offers: open the project it needs, wait for the run already
 going, sign in, or run on the account whose usage resets soonest.
 

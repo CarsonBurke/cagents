@@ -1679,11 +1679,11 @@ fn palette_run_reports_waiting_for_slot_busy_agent_or_immediate_start() {
     ));
     assert_eq!(
         done_headline(&slot_wait, None),
-        "Waiting for an agent slot."
+        "Waiting for an agent slot. It starts once one is free."
     );
     assert_eq!(
         done_headline(&slot_wait, Some("pull request #42")),
-        "Waiting for an agent slot on pull request #42."
+        "Waiting for an agent slot. It starts on pull request #42 once one is free."
     );
     let caption = slot_caption(&slot_wait).expect("names interrupted slot holders");
     assert!(
@@ -1702,7 +1702,7 @@ fn palette_run_reports_waiting_for_slot_busy_agent_or_immediate_start() {
         RunOutcome::ContinuedInBackground(base(Session::Background, Some(RunWait::Slot), None));
     assert_eq!(
         done_headline(&bg_slot_wait, None),
-        "Waiting for an agent slot. It will run in the background and notify you when it finishes."
+        "Waiting for an agent slot. It runs in the background once one is free, and you'll be notified when it finishes."
     );
 
     // Waiting for a busy agent's current turn.

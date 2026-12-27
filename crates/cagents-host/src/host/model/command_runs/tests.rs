@@ -1029,6 +1029,11 @@ fn command_run_reports_waiting_for_slot_and_interrupted_holders() {
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].waits, Some(RunWait::Slot));
     assert_eq!(history[0].slots, Some(expected_slots));
+    assert!(matches!(
+        fixture.registry.replay_command_run(&Origin::User, &request),
+        Ok(Some(RunOutcome::Replayed(run)))
+            if run.waits == Some(RunWait::Slot) && run.slots == Some(expected_slots)
+    ));
 
     assert_eq!(
         fixture.registry.slot_occupancy(&Origin::User).unwrap(),
@@ -1043,6 +1048,17 @@ fn command_run_reports_waiting_for_slot_and_interrupted_holders() {
             your_interrupted: 1,
         }
     );
+
+    // Once its slot is free it no longer waits, wherever it is read.
+    fixture
+        .registry
+        .use_concurrency(crate::agent_execution::concurrency::Setting::fixed(2));
+    assert!(fixture.registry.take_agent_slot(summary.id, 11).unwrap());
+    let run = fixture
+        .registry
+        .command_run(&Origin::User, summary.id)
+        .unwrap();
+    assert_eq!((run.summary.waits, run.summary.slots), (None, None));
 }
 
 #[test]
