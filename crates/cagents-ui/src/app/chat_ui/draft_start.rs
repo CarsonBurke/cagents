@@ -1801,9 +1801,14 @@ impl Cagents {
             }
             Some(CardRuntime::Chat(runtime)) => {
                 let readiness = runtime.readiness(false, fresh);
+                let crashed = runtime.resumes_after_stop();
                 runtime.hold_update_resume(held);
                 let target = runtime.target;
                 self.persist();
+                // It stopped by itself, so only the reader starts it again.
+                if crashed {
+                    return Some(Task::none());
+                }
                 Some(match readiness {
                     stopped::Readiness::Recovers(press) => {
                         if waiting_for_workspace {
@@ -1981,7 +1986,15 @@ impl Cagents {
             let readiness = self
                 .chat_card_runtime_mut(target)
                 .filter(|runtime| !runtime.followups.is_empty())
-                .map(|runtime| runtime.readiness(false, fresh));
+                .map(|runtime| {
+                    if runtime.resumes_after_stop() {
+                        // It stopped by itself, so only the reader starts
+                        // it again.
+                        stopped::Readiness::Cannot
+                    } else {
+                        runtime.readiness(false, fresh)
+                    }
+                });
             match readiness {
                 Some(stopped::Readiness::Cannot) => {}
                 Some(stopped::Readiness::Recovers(press)) => {

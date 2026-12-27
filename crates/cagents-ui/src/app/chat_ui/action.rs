@@ -619,6 +619,9 @@ pub enum Action {
     TaskStopOverdue(Target, String, Instant),
     /// Whether one command can be stopped alone is known, where it wasn't.
     TaskStopsKnown(Target),
+    /// Whether the chat can start again where its provider stopped by itself,
+    /// where the daemon said.
+    AfterStopKnown(Target, Option<bool>),
     /// Runs a job or wakeup that came due while the agent had exited, as
     /// soon as the conversation can take it.
     RunMissed(Target, view::ScheduleStop),
@@ -1301,6 +1304,7 @@ impl Action {
             Self::TaskStopFinished(..) => "TaskStopFinished",
             Self::TaskStopOverdue(..) => "TaskStopOverdue",
             Self::TaskStopsKnown(..) => "TaskStopsKnown",
+            Self::AfterStopKnown(..) => "AfterStopKnown",
             Self::RunMissed(..) => "RunMissed",
             Self::ScheduleShown(..) => "ScheduleShown",
             Self::ChangesPicker(..) => "ChangesPicker",
@@ -1742,6 +1746,7 @@ impl Action {
             | Self::TaskStopFinished(..)
             | Self::TaskStopOverdue(..)
             | Self::TaskStopsKnown(..)
+            | Self::AfterStopKnown(..)
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)

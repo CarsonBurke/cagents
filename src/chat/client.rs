@@ -599,6 +599,8 @@ enum Answer {
     StopsTasks(bool),
     /// How stopping one went.
     Task(super::TaskStop),
+    /// Whether a provider that stopped by itself can start again here.
+    ResumesAfterStop(bool),
 }
 
 impl From<Option<crate::model::TerminalSession>> for Answer {
@@ -716,6 +718,9 @@ struct InnerPayload {
     can_stop_seen: bool,
     /// Whether the daemon can be asked to stop one task left running.
     can_stop_tasks: bool,
+    /// Whether the daemon says if a provider that stopped by itself can start
+    /// again in its chat.
+    can_tell_resumes: bool,
     asked_stops_tasks: AtomicBool,
     /// Whether it can for this chat's agent, once it has said.
     stops_tasks: std::sync::OnceLock<bool>,
@@ -1320,6 +1325,7 @@ impl ClientHandle {
                     can_find: false,
                     can_stop_seen: false,
                     can_stop_tasks: false,
+                    can_tell_resumes: false,
                     asked_stops_tasks: AtomicBool::new(false),
                     stops_tasks: std::sync::OnceLock::new(),
                     text_copy_pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2877,6 +2883,8 @@ impl ClientHandle {
                 can_find: capabilities.contains(ipc::named::ChatFind::CAPABILITY),
                 can_stop_seen: capabilities.contains(ipc::named::ChatStop::CAPABILITY),
                 can_stop_tasks: capabilities.contains(ipc::named::ChatTaskStop::CAPABILITY),
+                can_tell_resumes: capabilities
+                    .contains(ipc::named::ChatResumesAfterStop::CAPABILITY),
                 asked_stops_tasks: AtomicBool::new(false),
                 stops_tasks: std::sync::OnceLock::new(),
                 text_copy_pending: text_copy_pending.clone(),
@@ -3005,8 +3013,9 @@ impl ClientHandle {
                 Ok(mut queue_read) => loop {
                 let envelope: ServerEnvelope = match codec.read_decoding(&mut reader_stream, ipc::named::Frame::decode) {
                     Ok(Some(ipc::named::Frame::Baseline(envelope))) => envelope,
-                    // Only a search and the two kinds of Stop are asked by
-                    // name here, and whoever asked may have stopped waiting.
+                    // A search, the two kinds of Stop and whether a stopped chat
+                    // resumes are asked by name here, and whoever asked may
+                    // have stopped waiting.
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
                         if answer.version != codec.protocol() || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
@@ -3018,6 +3027,8 @@ impl ClientHandle {
                                     ipc::named::ChatTaskStopReply::Able(able) => Answer::StopsTasks(able),
                                     ipc::named::ChatTaskStopReply::Stop(outcome) => Answer::Task(outcome),
                                 })
+                            } else if answer.capability() == Some(ipc::named::ChatResumesAfterStop::CAPABILITY) {
+                                answer.decode_payload::<ipc::named::ChatResumesAfterStopReply>().map(|reply| Answer::ResumesAfterStop(reply.resumes))
                             } else {
                                 answer.decode_payload::<ipc::named::ChatStopReply>().map(|taken| if taken.late { Answer::StopCameLate } else { Answer::Done })
                             };
@@ -4023,6 +4034,27 @@ impl ClientHandle {
                 super::TaskStop::Refused(failure.message)
             }
             _ => super::TaskStop::Unanswered,
+        }
+    }
+
+    /// Whether [`Self::resumes_after_stop`] can be asked here.
+    pub fn tells_resumes_after_stop(&self) -> bool {
+        self.inner.can_tell_resumes
+    }
+
+    /// Whether this chat's provider, which stopped by itself, can start again
+    /// where it stopped, or `None` when nothing says. Call off the UI thread:
+    /// the daemon first waits for proof that the provider is gone.
+    pub fn resumes_after_stop(&self) -> Option<bool> {
+        if !self.inner.can_tell_resumes {
+            return None;
+        }
+        let question = ipc::named::ChatResumesAfterStop {
+            chat: self.inner.id,
+        };
+        match self.await_named(None, false, question) {
+            Ok(Answer::ResumesAfterStop(resumes)) => Some(resumes),
+            _ => None,
         }
     }
 

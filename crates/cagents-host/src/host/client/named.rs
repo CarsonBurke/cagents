@@ -14,21 +14,22 @@ use crate::terminal_ipc::named::{
     ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
     ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
     ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
-    ChatRequestTimesReply, ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply,
-    ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished,
-    ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson,
-    CommandJsonReply, DaemonShutdownWaiting, DaemonShutdownWaitingReply, HostedChat,
-    InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply,
-    MobileSession, MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply,
-    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
-    PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded, RecoverTerminal,
-    RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
-    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply, ChatRunningCommands,
+    ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
+    ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork,
+    ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply, DaemonShutdownWaiting,
+    DaemonShutdownWaitingReply, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
+    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
+    ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -100,6 +101,12 @@ pub(super) fn serve(
     }
     if capability == Some(ChatTaskStop::CAPABILITY) {
         return match chats::stop_task(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
+    }
+    if capability == Some(ChatResumesAfterStop::CAPABILITY) {
+        return match chats::resumes_after_stop(host, client_id, delivery, &frame, &proof) {
             Ok(()) => true,
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };

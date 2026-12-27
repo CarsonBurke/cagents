@@ -949,6 +949,25 @@ impl Operation for ChatTaskStop {
     type Reply = ChatTaskStopReply;
 }
 
+/// Asks whether a conversation the client has attached, whose provider stopped
+/// by itself, can start again where it stopped. The daemon answers once the
+/// provider is proved gone, or gives up on that: asked again later, it may
+/// answer otherwise. A daemon without this capability is never asked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResumesAfterStop {
+    pub chat: TerminalId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatResumesAfterStopReply {
+    pub resumes: bool,
+}
+
+impl Operation for ChatResumesAfterStop {
+    const CAPABILITY: Capability = Capability::ChatResumesAfterStop;
+    type Reply = ChatResumesAfterStopReply;
+}
+
 /// Lists the agents a conversation started through cagents: those whose
 /// origin is its lineage, open or closed, newest first. The person's window
 /// may read any conversation's; an agent session only its own lineage's.
@@ -3019,6 +3038,17 @@ mod tests {
                 item: Some("call".into()),
             },
             &ChatTaskStopReply::Stop(crate::chat::TaskStop::Refused("no".into())),
+        );
+    }
+
+    #[test]
+    fn chat_resumes_after_stop_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &ChatResumesAfterStop {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            },
+            &ChatResumesAfterStopReply { resumes: true },
         );
     }
 

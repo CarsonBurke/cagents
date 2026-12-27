@@ -360,7 +360,7 @@ pub(super) fn connect_handshake(
     timeout: Duration,
 ) -> Result<(DaemonRun, Capabilities), HandshakeError> {
     use ipc::capabilities::{Capability, Hello};
-    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatResumesAfterStop, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     let remote = crate::device::remote_handshake(stream);
     if let Some(remote) = &remote {
@@ -380,6 +380,7 @@ pub(super) fn connect_handshake(
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
         .with(ChatTaskStop::CAPABILITY)
+        .with(ChatResumesAfterStop::CAPABILITY)
         .with(Capability::ChatClaudeSettings);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);

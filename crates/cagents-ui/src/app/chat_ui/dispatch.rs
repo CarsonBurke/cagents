@@ -3030,6 +3030,7 @@ impl Cagents {
             }
             // The transcript is drawn again with what was learnt.
             Action::TaskStopsKnown(_) => {}
+            Action::AfterStopKnown(target, resumes) => self.after_stop_known(target, resumes),
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();

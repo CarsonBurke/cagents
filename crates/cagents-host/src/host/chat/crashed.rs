@@ -182,6 +182,29 @@ pub(in crate::host) fn crash_resume(host: &SharedHost, source: &Session) -> Opti
     }
 }
 
+/// Whether pressing Resume chat starts `chat` again where it stopped, or
+/// `None` while its provider isn't proved gone, which can still change.
+pub(in crate::host) fn resumes_after_stop(
+    host: &SharedHost,
+    chat: crate::model::TerminalId,
+) -> Option<bool> {
+    let source = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = state.chats.get(&chat) else {
+            return Some(false);
+        };
+        // It runs, perhaps again.
+        if !record.handle().worker_stopped() && !record.handle().is_completed() {
+            return Some(false);
+        }
+        record.current_session()
+    };
+    match crash_resume(host, &source)? {
+        CrashResume::Ready | CrashResume::Repeated | CrashResume::Queued(_) => Some(true),
+        CrashResume::Refused(_) => Some(false),
+    }
+}
+
 /// The replacement's provider is about to start. Should it not get as far as
 /// taking the chat over, nothing starts another by itself.
 pub(super) fn starting(state: &mut HostState, source: &Session) {

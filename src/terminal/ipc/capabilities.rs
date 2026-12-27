@@ -137,6 +137,7 @@ pub enum Capability {
     ModelCatalog,
     CommandJson,
     AgentSlots,
+    ChatResumesAfterStop,
 }
 
 impl Capability {
@@ -244,6 +245,7 @@ impl Capability {
         Self::ModelCatalog,
         Self::CommandJson,
         Self::AgentSlots,
+        Self::ChatResumesAfterStop,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -355,6 +357,7 @@ impl Capability {
             Self::ModelCatalog => "models.catalog.v1",
             Self::CommandJson => "command.json.v1",
             Self::AgentSlots => "agent.slots.v1",
+            Self::ChatResumesAfterStop => "chat.resumes_after_stop.v1",
         }
     }
 

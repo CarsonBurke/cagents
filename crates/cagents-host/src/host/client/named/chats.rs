@@ -383,6 +383,65 @@ pub(super) fn stop_task(
         .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), true))
 }
 
+/// How long proof that a stopped provider is gone is waited for.
+const STOP_PROOF: Duration = Duration::from_secs(30);
+
+/// Says whether a chat whose provider stopped by itself can start again where
+/// it stopped, once that is known. It is waited for on a thread of its own, as
+/// in [`stop_task`].
+pub(super) fn resumes_after_stop(
+    host: &SharedHost,
+    client_id: ClientId,
+    delivery: &Arc<DeliveryQueue>,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(), ProtocolError> {
+    let ChatResumesAfterStop { chat } = payload::<ChatResumesAfterStop>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        // Read as the chat itself is.
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatCommand {
+                chat_id: chat,
+                command: crate::chat::Command::Refresh,
+            },
+        )?;
+        crate::host::chat::require_attached(host, client_id, chat)?;
+    }
+    let (host, delivery, proof) = (Arc::clone(host), Arc::clone(delivery), proof.clone());
+    let (version, request_id) = (frame.version, frame.request_id);
+    std::thread::Builder::new()
+        .name(format!("cagentsd-stopped-{client_id}"))
+        .spawn(move || {
+            let deadline = Instant::now() + STOP_PROOF;
+            let resumes = loop {
+                match crate::host::chat::resumes_after_stop(&host, chat) {
+                    Some(resumes) => break resumes,
+                    None if Instant::now() >= deadline || host.shutting_down() => break false,
+                    None => std::thread::sleep(Duration::from_millis(250)),
+                }
+            };
+            match NamedEnvelope::new(
+                version,
+                request_id,
+                proof,
+                ChatResumesAfterStop::CAPABILITY,
+                ChatResumesAfterStopReply { resumes },
+            ) {
+                // A connection that closed meanwhile hears nothing.
+                Ok(reply) => {
+                    let _ = delivery.push(crate::host::delivery::Outbound::named(reply));
+                }
+                Err(error) => tracing::warn!(%error, "cannot say whether a stopped chat resumes"),
+            }
+        })
+        .map(|_| ())
+        .map_err(|error| ProtocolError::new(ProtocolErrorCode::Internal, error.to_string(), true))
+}
+
 /// How long a conversation may take to finish pausing, or to be resumed by
 /// something else, before a request to resume it is refused.
 const CHANGING_HANDS: Duration = Duration::from_secs(6);
