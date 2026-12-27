@@ -2232,20 +2232,23 @@ fn framed<'a, Message: Clone + 'static>(
     })
 }
 
-/// A full-width menu action with a stable icon column and a secondary
-/// description, filled while the keyboard or the pointer is on it. Put a
-/// menu's items in a [`super::pointer_moves_focus`].
+/// A full-width menu action with a stable icon column, filled while the
+/// keyboard or the pointer is on it. Its description is for what the title
+/// leaves out, such as the path it copies; an empty one leaves a single line,
+/// as high as a [`list_row`](super::list_row)'s. Put a menu's items in a
+/// [`super::pointer_moves_focus`].
 pub fn popover_item<'a, Message: Clone + 'a>(
     icon: impl Into<widget::icon::Handle>,
     title: impl Into<Cow<'a, str>>,
     description: impl Into<Cow<'a, str>> + 'a,
     on_press: Message,
 ) -> widget::button::Button<'a, Message> {
-    let title = title.into();
-    widget::button::custom(item_body(icon.into(), title.clone(), description.into()))
+    let (title, description) = (title.into(), description.into());
+    let padding = item_padding(&description);
+    widget::button::custom(item_body(icon.into(), title.clone(), description))
         .name(title)
         .class(crate::sidebar::menu_row_style())
-        .padding([space::XS + space::XXS, space::S])
+        .padding(padding)
         .width(Length::Fill)
         .on_press(on_press)
 }
@@ -2260,13 +2263,25 @@ pub fn popover_item_unavailable<'a, Message: Clone + 'a>(
     reason: impl Into<Cow<'a, str>>,
 ) -> widget::button::Button<'a, Message> {
     let (title, reason) = (title.into(), reason.into());
+    let padding = item_padding(&reason);
     widget::button::custom(item_body(icon.into(), title.clone(), reason.clone()))
         .name(title)
         .description(reason)
         .class(crate::sidebar::sidebar_button_style(false))
-        .padding([space::XS + space::XXS, space::S])
+        .padding(padding)
         .width(Length::Fill)
         .focus_stop(true)
+}
+
+/// The room around a [`popover_item`]'s body: a single line is as high as the
+/// body itself.
+fn item_padding(description: &str) -> [f32; 2] {
+    let above = if description.is_empty() {
+        0.0
+    } else {
+        space::XS + space::XXS
+    };
+    [above, design::list::INSET]
 }
 
 /// A [`popover_item`]'s icon, title and description.
@@ -2278,15 +2293,15 @@ fn item_body<'a, Message: 'a>(
     widget::row::with_children(vec![
         // As wide as the icon, so the icon starts on the row's inset,
         // where a heading above the items starts its text.
-        widget::container(widget::icon(icon).size(design::STATUS_ICON_SIZE))
+        widget::container(widget::icon(icon).size(design::ROW_ICON_SIZE))
             .class(design::transparent())
-            .center_x(f32::from(design::STATUS_ICON_SIZE))
-            .center_y(design::ROW_HEIGHT + space::XS)
+            .center_x(design::list::ICON)
+            .center_y(design::ROW_HEIGHT)
             .into(),
         // An empty description leaves no blank line under the title.
         widget::column::with_children(
             [
-                Some(design::body(title).into()),
+                Some(super::row_label(title)),
                 (!description.is_empty()).then(|| design::caption(description).into()),
             ]
             .into_iter()
@@ -2296,7 +2311,7 @@ fn item_body<'a, Message: 'a>(
         .width(Length::Fill)
         .into(),
     ])
-    .spacing(space::S)
+    .spacing(design::list::GAP)
     .align_y(iced::Alignment::Center)
     .width(Length::Fill)
     .into()
@@ -2334,10 +2349,11 @@ pub fn popover_choice<'a, Message: Clone + 'a>(
     chosen: bool,
     on_press: Message,
 ) -> widget::button::Button<'a, Message> {
-    let title = title.into();
+    let (title, description) = (title.into(), description.into());
+    let padding = item_padding(&description);
     widget::button::custom(
         widget::row::with_children(vec![
-            item_body(icon.into(), title.clone(), description.into()),
+            item_body(icon.into(), title.clone(), description),
             choice_mark(chosen),
         ])
         .spacing(space::S)
@@ -2346,7 +2362,7 @@ pub fn popover_choice<'a, Message: Clone + 'a>(
     .name(title)
     .selected(chosen)
     .class(crate::sidebar::menu_row_style())
-    .padding([space::XS + space::XXS, space::S])
+    .padding(padding)
     .width(Length::Fill)
     .on_press(on_press)
 }
