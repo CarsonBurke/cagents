@@ -4364,10 +4364,10 @@ const BACKGROUND_WORK_CHARS: usize = 24;
 const WAITING_ON: &str = "Waiting on ";
 
 /// The most of an agent's caption its row shows: one naming the command it
-/// waits on, as far as [`BACKGROUND_WORK_CHARS`] of it, beyond which the
-/// caption fades. `WAITING_ON` is ASCII, so its length in bytes is its
+/// waits on, as far as [`BACKGROUND_WORK_CHARS`] of it and a character more
+/// that the fade dims. `WAITING_ON` is ASCII, so its length in bytes is its
 /// length in characters.
-pub(super) const AGENT_CAPTION_CHARS: usize = WAITING_ON.len() + BACKGROUND_WORK_CHARS;
+pub(super) const AGENT_CAPTION_CHARS: usize = WAITING_ON.len() + BACKGROUND_WORK_CHARS + 1;
 const _: () = assert!(WAITING_ON.is_ascii());
 
 /// Whether a delivery draws its message actions: while its detail shows,

@@ -61,6 +61,14 @@ struct Reach {
     below: f32,
 }
 
+/// The widget's state: its content's reach, and the notice it last drew
+/// with that notice's width, measured once as its words change.
+#[derive(Default)]
+struct State {
+    reach: Reach,
+    notice: std::cell::RefCell<Option<(String, f32)>>,
+}
+
 #[derive(Default)]
 struct ReachProbe(Option<Reach>);
 
@@ -117,10 +125,10 @@ fn content_layout(layout: Layout<'_>) -> Layout<'_> {
 
 impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
     fn tag(&self) -> tree::Tag {
-        tree::Tag::of::<Reach>()
+        tree::Tag::of::<State>()
     }
     fn state(&self) -> tree::State {
-        tree::State::new(Reach::default())
+        tree::State::new(State::default())
     }
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.content)]
@@ -150,7 +158,7 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             reach = self.reach(child, Layout::new(&content), renderer);
             size = Size::new(content.size().width, content.size().height + NOTICE_HEIGHT);
         }
-        *tree.state.downcast_mut::<Reach>() = reach;
+        tree.state.downcast_mut::<State>().reach = reach;
         layout::Node::with_children(size, vec![content])
     }
     fn operate(
@@ -190,7 +198,7 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             viewport,
         );
         let reach = self.reach(&mut tree.children[0], content, renderer);
-        let state = tree.state.downcast_mut::<Reach>();
+        let state = &mut tree.state.downcast_mut::<State>().reach;
         if *state != reach {
             *state = reach;
             shell.request_redraw();
@@ -244,7 +252,8 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             cursor,
             viewport,
         );
-        let below = tree.state.downcast_ref::<Reach>().below;
+        let state = tree.state.downcast_ref::<State>();
+        let below = state.reach.below;
         if below <= 0.5 {
             return;
         }
@@ -272,11 +281,19 @@ impl<Message> Widget<Message, Theme, Renderer> for MoreBelow<'_, Message> {
             }
         }
         let words = (self.notice)(below);
-        // A few words, measured as they are drawn; the renderer's cache
-        // keeps the copies the fade draws.
         let natural = {
-            use text::Paragraph as _;
-            <Renderer as text::Renderer>::Paragraph::with_text(notice(words.as_str())).min_width()
+            let mut measured = state.notice.borrow_mut();
+            match measured.as_ref() {
+                Some((said, width)) if *said == words => *width,
+                _ => {
+                    use text::Paragraph as _;
+                    let width =
+                        <Renderer as text::Renderer>::Paragraph::with_text(notice(words.as_str()))
+                            .min_width();
+                    *measured = Some((words.clone(), width));
+                    width
+                }
+            }
         };
         crate::ui_controls::fill_faded(
             renderer,
@@ -363,7 +380,7 @@ mod tests {
         let node = element
             .as_widget_mut()
             .layout(&mut tree, &renderer, &limits);
-        (node.size(), *tree.state.downcast_ref::<Reach>())
+        (node.size(), tree.state.downcast_ref::<State>().reach)
     }
 
     #[test]

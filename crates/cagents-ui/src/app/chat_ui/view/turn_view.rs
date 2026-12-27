@@ -3117,7 +3117,7 @@ impl Runtime {
                                 "Open ".len() + super::super::coordination::OPEN_LABEL_CHARS,
                             ),
                         )
-                        .name(format!("Open {name}"))
+                        .name(super::super::coordination::open_name(name))
                         .on_press(action(Action::OpenSession(session.to_owned())))
                         .into(),
                     ])

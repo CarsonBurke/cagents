@@ -534,6 +534,10 @@ impl<'a> FadeText<'a> {
 impl<'a, Message: 'a> From<FadeText<'a>> for Element<'a, Message> {
     fn from(text: FadeText<'a>) -> Self {
         if !text.marks.is_empty() {
+            debug_assert!(
+                !text.selectable && !text.struck,
+                "highlighted text is neither selectable nor struck through"
+            );
             return highlighted::element(text);
         }
         let content = if text.lines > 1 {
@@ -758,7 +762,7 @@ fn strikes(
                 })?;
             Some(Rectangle {
                 x: ink.0,
-                y: (run.line_top + run.line_height / 2.0).round(),
+                y: run.line_top + run.line_height / 2.0,
                 width: ink.1 - ink.0,
                 height: 1.0,
             })
@@ -1164,6 +1168,25 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         );
     }
 
+    /// The line's own overlay, such as the menu selectable text opens where
+    /// it has no popup to open it in.
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
+        self.line.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
     fn mouse_interaction(
         &self,
         tree: &Tree,
@@ -1263,7 +1286,11 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             && let Some(text) = text
         {
             for strike in strikes(text.paragraph.raw().buffer(), self.lines) {
-                let strike = strike + Vector::new(bounds.x, bounds.y);
+                // On a whole pixel row where it is drawn, so it stays sharp.
+                let strike = Rectangle {
+                    y: (strike.y + bounds.y).round(),
+                    ..strike + Vector::new(bounds.x, 0.0)
+                };
                 for &(clip, alpha, shift) in &pieces {
                     let Some(part) = (strike - Vector::new(shift, 0.0))
                         .intersection(&clip)
@@ -1375,6 +1402,35 @@ mod tests {
             within("Anything".into(), Some(0), start),
             (_, true)
         ));
+    }
+
+    /// A struck step that wraps is struck through on each line it shows,
+    /// across its words and through the middle of each line's box, and not
+    /// on the lines it holds back.
+    #[test]
+    fn a_struck_text_is_struck_on_each_line_it_shows() {
+        let renderer = headless_renderer();
+        let words = "Audit every call site that creates or mutates token refresh state \
+                     across all of the workspaces, including the ones only the daemon reaches";
+        let mut line: Element<'_, ()> = fade_text(words).lines(2).struck().width(160.0).into();
+        let mut tree = Tree::new(line.as_widget());
+        line.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(160.0, 400.0)),
+        );
+        let text = text_state(&tree.children[0]).expect("plain text");
+        let buffer = text.paragraph.raw().buffer();
+        assert!(buffer.layout_runs().count() > 2, "it wraps past its lines");
+        let struck = strikes(buffer, 2);
+        assert_eq!(struck.len(), 2);
+        for (strike, run) in struck.iter().zip(buffer.layout_runs()) {
+            assert_eq!(strike.height, 1.0);
+            assert!(strike.width > 0.0 && strike.x >= 0.0, "{strike:?}");
+            assert!(strike.x + strike.width <= 160.0 + 0.5, "{strike:?}");
+            let middle = run.line_top + run.line_height / 2.0;
+            assert!((strike.y - middle).abs() < 0.01, "{strike:?} {middle}");
+        }
     }
 
     #[test]

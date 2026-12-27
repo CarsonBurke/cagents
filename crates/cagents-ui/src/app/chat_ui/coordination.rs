@@ -1683,6 +1683,19 @@ pub(super) fn kept_name(name: &str) -> &str {
 
 /// How much of an agent's name the way into it, in a row's detail, shows.
 pub(super) const OPEN_LABEL_CHARS: usize = 40;
+
+/// How much of what a way in opens its name says, which is read out
+/// whole where its drawn label fades: enough for any name a person gives,
+/// bounded for a task's first line that stands in for one.
+pub(super) const OPEN_NAME_CHARS: usize = 120;
+
+/// The name of a way into `label`, as a screen reader says it.
+pub(super) fn open_name(label: &str) -> String {
+    format!(
+        "Open {}",
+        Runtime::short_description(label, OPEN_NAME_CHARS)
+    )
+}
 /// How much of a message a row's tooltip shows.
 const TIP_CHARS: usize = 600;
 const TIP_LINES: usize = 12;
@@ -3612,7 +3625,7 @@ impl Runtime {
                     crate::ui_controls::fade_text(format!("Open {}", row.label))
                         .limit("Open ".len() + OPEN_LABEL_CHARS),
                 )
-                .name(format!("Open {}", row.label))
+                .name(open_name(&row.label))
                 .on_press(action(opens.action(self.target)))
                 .into(),
             );

@@ -2246,11 +2246,13 @@ fn key_to_check(fingerprint: &str) -> Element<'static, Message> {
     .into()
 }
 
-/// The start of a fingerprint, enough to tell two keys apart, fading out
-/// where it goes on. It is still read out whole.
+/// The start of a fingerprint, enough to tell two keys apart: its kind and
+/// twelve characters that stay clear of the fade where it goes on. It is
+/// still read out whole.
 fn short_fingerprint(fingerprint: String) -> Element<'static, Message> {
     crate::ui_controls::FadeText::caption(fingerprint)
-        .limit(7 + 12)
+        // A fade's width of characters more, which it dims.
+        .limit(7 + 12 + 3)
         .into()
 }
 
