@@ -680,14 +680,15 @@ internal fun answering(vm: MainViewModel, conversation: Conversation, directory:
     }
 
 /**
- * What waits for the running turn to end. Where the provider can, each
- * message can be taken back, and the whole queue handed to the turn now.
+ * Messages the agent hasn't read: those it already has, and those waiting
+ * for the turn to end. Where the provider can, a waiting one can be taken
+ * back, and all of them handed to the turn now.
  */
 @Composable
 private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    // In the turn already, so they can't be taken back: the agent reads them at its next step.
+    // Already with the agent, so they can't be taken back: it reads them at its next step.
     val withAgent = state.queued.count { it.withAgent }
     val waiting = state.queued.size - withAgent
     Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp)) {

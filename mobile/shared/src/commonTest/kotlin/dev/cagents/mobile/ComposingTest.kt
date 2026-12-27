@@ -107,6 +107,7 @@ class ComposingTest {
     fun theQueueSaysWhatSendingItNowDoes() {
         assertEquals("Send now", sendQueueNowLabel(waiting = 1, withAgent = 0))
         assertEquals("Send all 3 now", sendQueueNowLabel(waiting = 3, withAgent = 0))
+        assertEquals("Send 1 now", sendQueueNowLabel(waiting = 1, withAgent = 1))
         assertEquals("Send 2 now", sendQueueNowLabel(waiting = 2, withAgent = 1))
         assertNull(sendNowCaption(null))
         assertEquals("Stopped the turn to send the queue", sendNowCaption(SendNow.Stopped))

@@ -131,7 +131,7 @@ fun queueTitle(waiting: Int, withAgent: Int, busy: Boolean): String = when {
 
 /** The label of the control that sends the [waiting] messages now, beside any [withAgent] ones it has nothing to do for. */
 fun sendQueueNowLabel(waiting: Int, withAgent: Int): String = when {
-    waiting == 1 -> "Send now"
     withAgent > 0 -> "Send $waiting now"
+    waiting == 1 -> "Send now"
     else -> "Send all $waiting now"
 }
