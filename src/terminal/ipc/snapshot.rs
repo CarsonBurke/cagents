@@ -1,6 +1,15 @@
-// Included into `crate::terminal::ipc` so `WireTerminalEvent` and snapshot wire
-// types preserve their canonical `std::any::type_name` paths required by
-// historical `wire_contract` compatibility snapshots.
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use super::{TERMINAL_CLIPBOARD_WRITES, TERMINAL_COPY_ERRORS, encoding_before};
+use crate::{
+    model::TerminalOutputActivity,
+    terminal::{
+        CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, RenderSnapshot, Rgb,
+        RowSnapshot, ScrollSnapshot, TerminalEvent, Underline,
+    },
+};
 
 /// A terminal repaint on the wire.
 ///
@@ -419,7 +428,10 @@ pub enum WireTerminalEvent {
 }
 
 impl WireTerminalEvent {
-    fn serialize_for_peer<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize_for_peer<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         if let Self::ClipboardError { message, .. } = self
             && encoding_before(TERMINAL_COPY_ERRORS)
         {

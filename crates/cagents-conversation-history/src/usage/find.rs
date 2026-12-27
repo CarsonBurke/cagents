@@ -5,6 +5,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
 
 /// Directory entries walked per root, which bounds one that holds no
 /// provider's records, such as a home directory configured by mistake.
@@ -27,6 +28,8 @@ pub struct Transcript {
     pub provider: Provider,
     pub account: Arc<str>,
     pub path: PathBuf,
+    /// When its file was made, or last written where that isn't known.
+    pub created_ms: i64,
     pub modified_ms: i64,
     pub len: u64,
 }
@@ -56,21 +59,43 @@ pub fn transcripts(roots: &[Root], cancel: &AtomicBool) -> Vec<Transcript> {
     found
 }
 
-/// The transcripts of the conversation whose own is at `path`: that one and
-/// those of the helpers kept beside it.
-pub fn of_conversation(root: &Root, path: &Path, cancel: &AtomicBool) -> Vec<Transcript> {
+/// The transcripts of the `provider`'s conversation whose own is at `path`:
+/// that one and those of the helpers kept beside it, on every account that
+/// has it. One that moved to another account is in the same place there.
+pub fn of_conversation(
+    roots: &[Root],
+    provider: Provider,
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Vec<Transcript> {
+    let accounts = || roots.iter().filter(|root| root.provider == provider);
     let mut found = Vec::new();
-    if let Ok(metadata) = std::fs::metadata(path) {
-        found.push(transcript(root, path.to_owned(), &metadata));
+    let Some(place) = accounts().find_map(|root| path.strip_prefix(&root.path).ok()) else {
+        return found;
+    };
+    for root in accounts() {
+        // A folder that links to another account's has that one's.
+        let Some(path) = root
+            .path
+            .join(place)
+            .canonicalize()
+            .ok()
+            .filter(|path| path.starts_with(&root.path))
+        else {
+            continue;
+        };
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            found.push(transcript(root, path.clone(), &metadata));
+        }
+        collect(
+            root,
+            &path.with_extension(""),
+            DEPTH,
+            &mut { ENTRY_LIMIT },
+            cancel,
+            &mut found,
+        );
     }
-    collect(
-        root,
-        &path.with_extension(""),
-        DEPTH,
-        &mut { ENTRY_LIMIT },
-        cancel,
-        &mut found,
-    );
     found
 }
 
@@ -109,22 +134,30 @@ fn collect(
 }
 
 fn transcript(root: &Root, path: PathBuf, metadata: &std::fs::Metadata) -> Transcript {
+    let modified_ms = metadata.mtime() * 1_000 + metadata.mtime_nsec() / 1_000_000;
+    let created_ms = metadata
+        .created()
+        .ok()
+        .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+        .and_then(|created| i64::try_from(created.as_millis()).ok());
     Transcript {
         provider: root.provider,
         account: Arc::clone(&root.account),
         path,
-        modified_ms: metadata.mtime() * 1_000 + metadata.mtime_nsec() / 1_000_000,
+        created_ms: created_ms.unwrap_or(modified_ms),
+        modified_ms,
         len: metadata.len(),
     }
 }
 
 /// Puts `transcripts` in the order to read them: the latest first, so that
 /// recent days are complete soonest, but the copies of one conversation in
-/// the order they were written.
+/// the order they were made.
 ///
 /// Continuing a conversation on another account copies its transcript there,
 /// and a response counts for the transcript that is read first, which has to
-/// be the one of the account that used it.
+/// be the one of the account that used it. A helper's copy keeps the time its
+/// original was written, so that alone doesn't tell them apart.
 pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     transcripts.sort_by_key(|transcript| std::cmp::Reverse(transcript.modified_ms));
     let mut copies: HashMap<PathBuf, Vec<Transcript>> = HashMap::new();
@@ -137,8 +170,9 @@ pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     let mut ordered = VecDeque::with_capacity(names.len());
     for name in names {
         // The latest takes its earlier copies with it.
-        if let Some(copies) = copies.remove(&name) {
-            ordered.extend(copies.into_iter().rev());
+        if let Some(mut copies) = copies.remove(&name) {
+            copies.sort_by_key(|copy| (copy.created_ms, copy.modified_ms));
+            ordered.extend(copies);
         }
     }
     ordered

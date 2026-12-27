@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf, sync::Arc};
+use std::{io, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,8 +24,14 @@ pub use lifecycle::{
 #[allow(unused_imports)]
 pub(crate) use lifecycle::{ExitedQueueCollector, collect_exited_queue};
 
-include!("ipc/error.rs");
-include!("ipc/snapshot.rs");
+mod error;
+mod snapshot;
+pub use error::{ProtocolError, ProtocolErrorCode, validate_proof};
+pub use snapshot::{
+    SnapshotContent, TerminalSnapshot, WireCellSnapshot, WireCellStyle, WireCursorShape,
+    WireCursorSnapshot, WireRgb, WireRowDelta, WireRowSnapshot, WireStyleFlags, WireTerminalEvent,
+    WireUnderline,
+};
 
 use crate::{
     instance,
@@ -33,11 +39,7 @@ use crate::{
         CardId, HostSessionProof, LaunchRecipe, TerminalContinuity, TerminalId,
         TerminalOutputActivity, TerminalSession, TranscriptMetadata,
     },
-    terminal::{
-        CellSnapshot, CellStyle, CellText, CursorShape, CursorSnapshot, KeyInput, MouseInput,
-        PasteOrigin, RenderSnapshot, Rgb, RowSnapshot, ScrollSnapshot, TerminalConfig,
-        TerminalEvent, TerminalSize, TerminalTheme, Underline,
-    },
+    terminal::{KeyInput, MouseInput, PasteOrigin, TerminalConfig, TerminalSize, TerminalTheme},
 };
 
 /// Version 3 replaced the JSON payload codec with postcard and made terminal

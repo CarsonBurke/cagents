@@ -1384,8 +1384,11 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(_)
-            | SidebarAction::SetFilter(_)
+            SidebarAction::SearchChanged(query) => Task::batch([
+                self.save_window_view_soon(),
+                self.settle_device_statuses_search(&query),
+            ]),
+            SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
             SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),
