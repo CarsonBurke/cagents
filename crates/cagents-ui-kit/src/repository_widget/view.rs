@@ -641,7 +641,12 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     let mapped = |element: Element<'a, RepositoryAction>| element.map(map.clone());
     let mut toolbar = crate::ui_controls::field_toolbar(
         mapped(title.into()),
-        if titled { FILE_TITLE_MIN_WIDTH } else { 0.0 },
+        if titled {
+            FILE_TITLE_MIN_WIDTH
+        } else {
+            // Room for Save, whether or not there is something to save.
+            crate::design::PRIMARY_CONTROL_SIZE
+        },
     )
     .spacing(space::S)
     .line_height(crate::design::HEADER_CONTENT_HEIGHT);
@@ -671,6 +676,12 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     }
     // A More that opens onto nothing would only look broken.
     let menu = file_menu(card, runtime, review.as_ref(), editing, &map);
+    // Where the keyboard goes from a control that leaves.
+    let stays = if menu.is_empty() {
+        focus_restore_id(card)
+    } else {
+        toolbar_overflow_id(card)
+    };
     let more = (!menu.is_empty()).then(|| {
         let more = icon_button(Icon::More, "More file actions")
             .id(toolbar_overflow_id(card))
@@ -714,26 +725,28 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     // The strip is mounted here rather than beside the buffer because it is
     // a subordinate row of this editor's chrome, not a surface of its own:
     // it must sit under the toolbar and directly above the text it searches.
-    let mut rows = vec![toolbar.into()];
-    rows.extend(
+    // Each strip keeps its place while it is away, so one that comes or goes
+    // takes nothing from those beneath, such as the keyboard from Find.
+    let strips = [
         review
             .as_ref()
-            .and_then(|review| diff_notes_strip(card, runtime, review.note))
-            .map(mapped),
-    );
-    rows.extend(conflict_strip(card, runtime).map(mapped));
-    rows.extend(find_strip(card, runtime).map(mapped));
+            .and_then(|review| diff_notes_strip(card, runtime, review.note)),
+        conflict_strip(card, runtime),
+        find_strip(card, runtime),
+    ];
+    let mut rows = vec![toolbar.into()];
+    rows.extend(strips.map(|strip| match strip {
+        Some(strip) => mapped(strip),
+        None => iced::widget::Space::new().into(),
+    }));
     // Pressing the note takes it away, and saving takes Save, and the
     // keyboard with it.
     let noted = review.is_some() && hidden_whitespace_note(runtime).is_some();
     Some(crate::interaction::focus_fallbacks(
         widget::column::with_children(rows).width(Length::Fill),
         vec![
-            (
-                noted.then(|| whitespace_note_id(card)),
-                toolbar_overflow_id(card),
-            ),
-            (saving.then(|| save_id(card)), toolbar_overflow_id(card)),
+            (noted.then(|| whitespace_note_id(card)), stays.clone()),
+            (saving.then(|| save_id(card)), stays),
         ],
     ))
 }

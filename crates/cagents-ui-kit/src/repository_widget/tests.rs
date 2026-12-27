@@ -18142,6 +18142,48 @@ fn the_diff_header_keeps_its_controls_in_place() {
     }
 }
 
+/// Changing between a file and its changes from the keyboard leaves the
+/// keyboard on the header, though the controls about the changes come and go.
+#[test]
+fn the_keyboard_stays_on_the_header_as_the_diffs_controls_come_and_go() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::widget::{Operation, Tree, operation};
+    use cosmic::iced::advanced::{Layout, layout};
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::dirty_fixture(card);
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(900.0, 400.0));
+    let mut tree = Tree::empty();
+    let more = toolbar_overflow_id(card);
+    let mut focused = |runtime: &RepositoryRuntime, focus: bool| {
+        let mut header = diff_chrome(card, runtime, staging_review(card));
+        tree.diff(header.as_widget_mut());
+        let node = header.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        if focus {
+            let mut focus = operation::focusable::focus::<()>(more.clone());
+            header
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut found = operation::focusable::find_focused();
+        let mut probe = operation::black_box::<_, ()>(&mut found);
+        header
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        drop(probe);
+        match found.finish() {
+            operation::Outcome::Some(id) => Some(id),
+            _ => None,
+        }
+    };
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(focused(&runtime, true), Some(more.clone()));
+    runtime.source_surface = SourceSurface::Diff;
+    assert_eq!(focused(&runtime, false), Some(more.clone()));
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(focused(&runtime, false), Some(more));
+}
+
 /// How a diff is drawn is in the menu, by name and with its state, and so is
 /// the way to the other changed files.
 #[test]

@@ -1350,7 +1350,9 @@ impl Cagents {
         let (label, short) = if !stage {
             ("Unstage file", "Unstage")
         } else if save_first {
-            ("Save and stage", "Save and stage")
+            // The button stays as wide as it was: its tooltip says that
+            // staging saves the edits first.
+            ("Save and stage", "Stage")
         } else if conflict {
             ("Mark resolved", "Mark resolved")
         } else {
