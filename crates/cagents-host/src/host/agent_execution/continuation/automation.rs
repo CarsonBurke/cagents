@@ -603,7 +603,13 @@ impl Continuations {
                 permission_mode: with_registry(host, |registry| {
                     registry.agent_chosen_mode(held.agent.id)
                 })?
-                .or_else(|| held.agent.spec.permission_mode.clone()),
+                // What its process runs in, which a launch spec can name
+                // otherwise.
+                .or_else(|| {
+                    let spec = &held.agent.spec;
+                    let mode = spec.permission_mode.as_deref()?;
+                    Some(crate::chat::permission_mode::process_mode(spec.provider, mode).to_owned())
+                }),
             },
         };
         let lineage = lineage_of(host, chat)?;
