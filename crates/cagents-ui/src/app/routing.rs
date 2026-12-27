@@ -503,13 +503,16 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
         message,
         Message::NewTerminal
             | Message::NewEditor
-            | Message::InspectorToolbar(inspector_toolbar::Action::NewTerminal(_))
+            | Message::InspectorToolbar(
+                inspector_toolbar::Action::NewTerminal(_)
+                    | inspector_toolbar::Action::ViewChanges(_)
+            )
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
             | Message::PreviewLocalFile(_)
-            | Message::ChatUi(chat_ui::Action::OpenUrl(_))
+            | Message::ChatUi(chat_ui::Action::OpenUrl(_) | chat_ui::Action::ReviewTurnEdits(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }
                     | pull_request_ui::Action::OpenChanges { .. }

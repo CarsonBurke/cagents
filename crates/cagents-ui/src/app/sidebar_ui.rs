@@ -1272,10 +1272,9 @@ impl Cagents {
             SidebarAction::CopyCommand { command, .. } => {
                 chat_ui::copy_saying(command, "Copied command")
             }
-            // The publish form opens in the changes list; a chat's summary
-            // shows the list, and the form takes focus, so it is in view.
+            // The publish form opens in the changes list and takes focus, so
+            // it is in view.
             SidebarAction::OpenPublish { key, .. } => {
-                self.context_sections.changes_shown = true;
                 widget::text_input::focus(sidebar::publish_branch_focus_id_for(
                     self.inspector_panel_scope(),
                     &key,

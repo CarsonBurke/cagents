@@ -574,19 +574,6 @@ impl State {
             .find(|worktree| worktree.pull_request == Some(row.number))
     }
 
-    /// The pull request whose row shows the edited worktree that is on
-    /// `branch` at a path `at` accepts.
-    pub(super) fn pull_request_on(&self, branch: &str, at: impl Fn(&Path) -> bool) -> Option<u64> {
-        self.rows()
-            .iter()
-            .find(|row| {
-                self.worktree_of(row).is_some_and(|worktree| {
-                    worktree.branch.as_deref() == Some(branch) && at(&worktree.path)
-                })
-            })
-            .map(|row| row.number)
-    }
-
     /// The edited worktrees no listed row shows: those whose branch heads
     /// no pull request the conversation worked on.
     pub(super) fn worktrees_alone(&self) -> impl Iterator<Item = &ConversationWorktree> + '_ {
@@ -1955,9 +1942,9 @@ fn menu_entries(
         let above = entries.len();
         if openable {
             entries.push(item(
-                "Show changes",
-                Icon::Changes,
-                Action::ShowChanges {
+                "View changes",
+                Icon::Diff,
+                Action::OpenChanges {
                     card,
                     path: path.to_path_buf(),
                 },
