@@ -28,6 +28,15 @@ pub(super) fn execute_with_context(
         AutomationCommand::Decline { id, revision } => {
             return proposals::resolve(id, revision, false, context);
         }
+        AutomationCommand::Trigger {
+            id,
+            input,
+            stdin,
+            source,
+            request_id,
+        } => {
+            return execute_trigger(id, input, stdin, source, request_id, context);
+        }
         command => command,
     };
     let authority = &context.authority;
@@ -269,7 +278,98 @@ fn when_human(when: &cagents::automations::When) -> String {
         | cagents::automations::When::StewardQueue { .. } => {
             when.event_summary().unwrap_or_default().to_owned()
         }
+        cagents::automations::When::External { .. }
+        | cagents::automations::When::ShellCommand { .. } => {
+            super::format::plain(&when.trigger_summary())
+        }
     }
+}
+
+fn execute_trigger(
+    id: Uuid,
+    input: Option<String>,
+    stdin: bool,
+    source: Option<String>,
+    request_id: Option<Uuid>,
+    context: &ServiceRequestContext,
+) -> Result<CommandOutput, AppError> {
+    use std::io::Read;
+    person_only(
+        context,
+        "An inherited agent capability cannot trigger bots externally",
+    )?;
+    let input = if stdin {
+        let mut bytes = Vec::new();
+        std::io::stdin()
+            .take((cagents::automations::MAX_TRIGGER_INPUT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| AppError::new("io", format!("Cannot read trigger input: {error}")))?;
+        if bytes.len() > cagents::automations::MAX_TRIGGER_INPUT_BYTES {
+            return Err(AppError::new(
+                "invalid_request",
+                format!(
+                    "Trigger input exceeds {} bytes",
+                    cagents::automations::MAX_TRIGGER_INPUT_BYTES
+                ),
+            ));
+        }
+        let buf = String::from_utf8(bytes)
+            .map_err(|_| AppError::new("invalid_request", "Trigger input must be valid UTF-8"))?;
+        Some(buf)
+    } else {
+        input
+    };
+    let external = cagents::automations::ExternalTrigger { input, source };
+    external
+        .validate()
+        .map_err(|message| AppError::new("invalid_request", message))?;
+    let mut client = context.connect()?;
+    let saved = match client
+        .automation_with_visibility(context.authority.clone(), Request::Show { id })
+        .map_err(protocol_error)?
+    {
+        Response::Automation(saved) => saved,
+        _ => {
+            return Err(AppError::new(
+                "protocol",
+                "The daemon did not return the saved bot",
+            ));
+        }
+    };
+    if !saved.enabled {
+        return Err(AppError::new(
+            "invalid_request",
+            "This bot is paused. Enable it before triggering it externally.",
+        ));
+    }
+    let req_id = request_id.unwrap_or_else(Uuid::new_v4);
+    let reply = client
+        .automation_with_visibility(
+            context.authority.clone(),
+            Request::RunNow {
+                id,
+                execution_revision: saved.execution_revision,
+                request: req_id,
+                confirmed: true,
+                shown_command: saved
+                    .definition
+                    .command
+                    .as_ref()
+                    .and_then(|command| command.revision),
+                external: Some(external),
+            },
+        )
+        .map_err(protocol_error)?;
+    Ok(response_output(
+        "automation.trigger",
+        reply,
+        false,
+        false,
+        context.hosted_agent(),
+        "",
+        0,
+        now_ms(),
+    ))
 }
 
 /// `automation`, its revisions and configuration, why it is paused, and what
@@ -291,6 +391,19 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         cagents::hidden_text::shown_line(&automation.definition.name).into_owned(),
         format!("Starts: {}", when_human(&automation.definition.when)),
     ];
+    for extra in &automation.definition.bot.extra_triggers {
+        lines.push(format!("Trigger: {}", when_human(extra)));
+    }
+    if automation.definition.bot.pinned || automation.definition.bot.project_agnostic {
+        let mut flags = Vec::new();
+        if automation.definition.bot.pinned {
+            flags.push("pinned");
+        }
+        if automation.definition.bot.project_agnostic {
+            flags.push("project-agnostic");
+        }
+        lines.push(format!("Bot: {}", flags.join(", ")));
+    }
     let agent = &automation.definition.agent;
     let mut agent_line = format!("Agent: {}", agent.provider.executable());
     if let Some(model) = &agent.model {
@@ -897,6 +1010,9 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
 fn firing_human(firing: &cagents::automations::Firing, now_ms: u64) -> String {
     use cagents::automations::FiringState;
     let mut lines = vec![format!("{}\t{}", firing.id, firing.state_label())];
+    if let Some(source) = &firing.trigger_source {
+        lines.push(format!("Trigger: {}", super::format::plain(source)));
+    }
     if firing.waits_for().is_some() {
         lines.extend(firing.note().map(str::to_owned));
     } else if !firing.state.is_active() {
@@ -1019,6 +1135,9 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
             },
         ),
         AutomationCommand::Proposal { id, .. } => ("automation.proposal", Request::Proposal { id }),
+        AutomationCommand::Trigger { .. } => {
+            unreachable!("trigger is handled before request()")
+        }
         AutomationCommand::Proposals { .. }
         | AutomationCommand::Approve { .. }
         | AutomationCommand::Decline { .. } => {
@@ -1098,6 +1217,7 @@ fn request(command: AutomationCommand) -> Result<(&'static str, Request), AppErr
                 request: request_id,
                 confirmed: confirm,
                 shown_command: command_revision,
+                external: None,
             },
         ),
         AutomationCommand::Cancel { id, firing } => {
@@ -1172,6 +1292,10 @@ fn fill_in(definition: &mut Value, here: Option<&str>) {
     fields
         .entry("session_mode")
         .or_insert_with(|| json!(SessionMode::Fresh));
+    let project_agnostic = fields
+        .get("project_agnostic")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let Some(agent) = fields.get_mut("agent").and_then(Value::as_object_mut) else {
         return;
     };
@@ -1185,12 +1309,19 @@ fn fill_in(definition: &mut Value, here: Option<&str>) {
     else {
         return;
     };
-    // Naming one of the two names the other.
+    // Naming one of the two names the other; project-agnostic bots without an
+    // explicit folder let the daemon assign their bot workspace directory.
     let folder = target
         .get("directory")
         .or_else(|| target.get("repository"))
         .cloned()
-        .or_else(|| here.map(Value::from));
+        .or_else(|| {
+            if project_agnostic {
+                Some(Value::from(""))
+            } else {
+                here.map(Value::from)
+            }
+        });
     if let Some(folder) = folder {
         for field in ["repository", "directory"] {
             target.entry(field).or_insert_with(|| folder.clone());
@@ -1226,6 +1357,9 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
             "visibility",
             "builtin",
             "command",
+            "pinned",
+            "project_agnostic",
+            "extra_triggers",
         ] {
             if known.get(field).is_none() {
                 known[field] = Value::Null;
@@ -1250,6 +1384,7 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
 mod tests {
     use super::*;
     use crate::control::tests::definition_in_help;
+    use cagents::automations::When;
 
     #[test]
     fn readable_automation_lists_have_headers_empty_states_and_plain_values() {
@@ -1274,6 +1409,12 @@ mod tests {
             event: None,
             command: None,
             builtin: None,
+            pinned: false,
+            project_agnostic: false,
+            trigger_label: None,
+            trigger_count: 0,
+            channel: None,
+            reuse_agent: None,
         };
         let human = list_human(
             std::slice::from_ref(&entry),
@@ -1368,6 +1509,7 @@ mod tests {
             precheck: None,
             visibility: Some(Visibility::Headless),
             builtin: None,
+            bot: Default::default(),
             command: None,
         }
     }
@@ -1437,6 +1579,7 @@ mod tests {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         let id = "00000000-0000-0000-0000-000000000001";
         assert_eq!(
@@ -1479,6 +1622,7 @@ mod tests {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         let id = "00000000-0000-0000-0000-000000000001\tFailed\tNightly review";
         let facts = "Started by hand · Requested 1 min ago · Ended 59 sec ago · /repo";
@@ -1622,6 +1766,7 @@ mod tests {
             stopped_by: None,
             command: None,
             agreed_command: None,
+            trigger_source: None,
         };
         let page = HistoryPage {
             firings: vec![firing],
@@ -1891,6 +2036,7 @@ mod tests {
                 request: retry.parse().unwrap(),
                 confirmed: true,
                 shown_command: None,
+                external: None,
             }
         );
         arguments.extend(["--command-revision", "4"]);
@@ -2380,6 +2526,7 @@ mod tests {
             stopped_by: None,
             agreed_command: None,
             command: None,
+            trigger_source: None,
         };
         let run_now = |firing: Firing| {
             response_output(
@@ -2618,6 +2765,12 @@ mod tests {
             event: None,
             builtin: None,
             command: None,
+            pinned: false,
+            project_agnostic: false,
+            trigger_label: None,
+            trigger_count: 0,
+            channel: None,
+            reuse_agent: None,
         };
         let next = Occurrence {
             due_ms: 120_000 + 7_200_000,
@@ -2768,6 +2921,7 @@ mod tests {
             stopped_by: None,
             agreed_command: None,
             command: None,
+            trigger_source: None,
         };
         let truncated_result = ResultSummary {
             text: "Summary...".into(),
@@ -3062,6 +3216,7 @@ mod tests {
             stopped_by: None,
             agreed_command: None,
             command: None,
+            trigger_source: None,
         };
         let mut detail = test_detail(firing, None);
         detail.definition = definition;
@@ -3114,5 +3269,53 @@ mod tests {
         let mut replaced = edit.to_vec();
         replaced.extend(["--definition", "-"]);
         assert!(parse(&replaced).unwrap().reads_stdin());
+    }
+
+    #[test]
+    fn bot_alias_and_trigger_command_parse_and_format_triggers() {
+        let id = Uuid::from_u128(7).to_string();
+        let listed = parse(&["cagents", "bot", "list"]).unwrap();
+        assert!(matches!(listed, AutomationCommand::List { .. }));
+        let listed_plural = parse(&["cagents", "bots", "list"]).unwrap();
+        assert!(matches!(listed_plural, AutomationCommand::List { .. }));
+
+        let trigger = parse(&[
+            "cagents",
+            "bot",
+            "trigger",
+            &id,
+            "--input",
+            "New WhatsApp message",
+            "--source",
+            "wacli-ai",
+        ])
+        .unwrap();
+        assert!(!trigger.reads_stdin());
+        assert!(matches!(
+            trigger,
+            AutomationCommand::Trigger {
+                id: parsed_id,
+                input: Some(ref msg),
+                stdin: false,
+                source: Some(ref src),
+                ..
+            } if parsed_id == Uuid::from_u128(7)
+                && msg == "New WhatsApp message"
+                && src == "wacli-ai"
+        ));
+
+        let stdin_trigger = parse(&["cagents", "bot", "trigger", &id, "--stdin"]).unwrap();
+        assert!(stdin_trigger.reads_stdin());
+
+        let ext = When::External {
+            label: Some("wacli-ai".into()),
+        };
+        assert_eq!(when_human(&ext), "wacli-ai");
+        let cmd = When::ShellCommand {
+            command: "wacli-ai poll".into(),
+            interval_seconds: 30,
+            timeout_seconds: 15,
+        };
+        assert!(when_human(&cmd).contains("wacli-ai poll"));
     }
 }

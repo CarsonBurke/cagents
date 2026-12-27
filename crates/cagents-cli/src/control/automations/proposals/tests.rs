@@ -81,6 +81,7 @@ fn proposal(state: ProposalState) -> Proposal {
         }),
         visibility: Some(Visibility::Headfull),
         builtin: None,
+        bot: Default::default(),
         command: None,
     };
     Proposal {

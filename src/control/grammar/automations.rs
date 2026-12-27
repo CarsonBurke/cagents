@@ -239,6 +239,26 @@ pub enum AutomationCommand {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=200))]
         limit: u64,
     },
+    /// Trigger an enabled bot externally with optional input or stdin payload.
+    #[command(
+        after_help = "Fires an enabled bot immediately with optional event input.\nExample:\n  echo \"@ai check deploy\" | cagents bot trigger <BOT_ID> --source \"WhatsApp\" --stdin"
+    )]
+    Trigger {
+        /// The stable bot ID.
+        id: Uuid,
+        /// Inline trigger payload passed to the bot.
+        #[arg(long, conflicts_with = "stdin")]
+        input: Option<String>,
+        /// Read trigger payload from standard input.
+        #[arg(long)]
+        stdin: bool,
+        /// Human-readable trigger source label (e.g. "WhatsApp · Alex").
+        #[arg(long)]
+        source: Option<String>,
+        /// Stable retry UUID; reuse it when retrying the same trigger.
+        #[arg(long)]
+        request_id: Option<Uuid>,
+    },
 }
 
 fn parse_page_limit(value: &str) -> Result<usize, String> {
@@ -261,6 +281,7 @@ impl AutomationCommand {
                 definition: Some(definition),
                 ..
             } => standard_input(definition),
+            Self::Trigger { stdin: true, .. } => true,
             _ => false,
         }
     }

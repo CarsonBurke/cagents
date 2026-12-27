@@ -389,8 +389,8 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: CandidateCommand,
     },
-    /// Manage recurring work the background service runs, and its history.
-    #[command(alias = "automations")]
+    /// Manage persistent bots and recurring automations, their triggers, and history.
+    #[command(alias = "automations", alias = "bot", alias = "bots")]
     Automation {
         #[command(subcommand)]
         command: AutomationCommand,
