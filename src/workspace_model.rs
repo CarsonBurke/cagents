@@ -254,7 +254,9 @@ impl Serialize for ModelChannel {
 
 impl<'de> Deserialize<'de> for ModelChannel {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::deserialize(deserializer)
+        let mut channel = Self::deserialize(deserializer)?;
+        drop_cut_mark(&mut channel.title, channel.title_source);
+        Ok(channel)
     }
 }
 
@@ -379,8 +381,9 @@ pub struct Renamed {
 mod conversation_titles;
 pub use conversation_titles::{
     ChatNames, NEW_CHAT, UNNAMED_CONVERSATION, channel_title, channel_title_from_prompt,
-    channel_title_from_prompt_with_images, image_placeholder_prompt, is_unnamed_chat, names_task,
-    request_title, request_title_with_images, title_from_next_request,
+    channel_title_from_prompt_with_images, drop_cut_mark, image_placeholder_prompt,
+    is_unnamed_chat, names_task, request_title, request_title_with_images, title_from_next_request,
+    without_cut_mark,
 };
 
 /// The identity of a registry that has never been created.
@@ -1517,6 +1520,37 @@ impl Drop for LockedDirectory {
 mod tests {
     use super::*;
     use crate::model::ChannelTitleSource;
+
+    /// Earlier versions cut a long prompt's channel title with an ellipsis;
+    /// read back, from disk or a daemon of that version, it ends at its word.
+    /// A name someone gave keeps whatever it ends in.
+    #[test]
+    fn a_channel_title_cut_by_an_earlier_version_reads_without_its_ellipsis() {
+        let channel = ModelChannel::created(
+            ChannelId::new(),
+            PathBuf::from("/repo"),
+            String::new(),
+            ChannelTitleSource::Prompt,
+            None,
+        );
+        let mut saved = serde_json::to_value(&channel).unwrap();
+        for (source, title, read) in [
+            (
+                "Prompt",
+                "Work out why the first paint…",
+                "Work out why the first paint",
+            ),
+            ("Prompt", "Wait for it …", "Wait for it"),
+            ("Prompt", "Fix the login", "Fix the login"),
+            ("Manual", "To be continued…", "To be continued…"),
+            ("Provider", "Summary…", "Summary…"),
+        ] {
+            saved["title"] = title.into();
+            saved["title_source"] = source.into();
+            let channel: ModelChannel = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(channel.title, read, "{source}: {title}");
+        }
+    }
 
     /// Daemons of other versions refuse in the same words, so the literal is
     /// the contract rather than the constant.

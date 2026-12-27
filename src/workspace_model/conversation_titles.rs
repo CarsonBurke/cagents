@@ -126,6 +126,23 @@ pub fn request_title(prompt: &str) -> Option<String> {
     request_title_with_images(prompt, false)
 }
 
+/// `title` without the ellipsis an earlier version ended a short form with
+/// where it cut it. A title fades where it overflows now, so a saved one
+/// reads as if it had been cut at its last word.
+pub fn without_cut_mark(title: &str) -> &str {
+    title.strip_suffix('…').map_or(title, str::trim_end)
+}
+
+/// Drops [`without_cut_mark`]'s ellipsis from a channel's `title` that was
+/// cut from a prompt, the only titles cagents cut, as it reads a channel
+/// saved or sent by an earlier version.
+pub fn drop_cut_mark(title: &mut String, source: crate::model::ChannelTitleSource) {
+    if source == crate::model::ChannelTitleSource::Prompt {
+        let kept = without_cut_mark(title).len();
+        title.truncate(kept);
+    }
+}
+
 /// [`request_title`] for a prompt with independently known image attachments.
 pub fn request_title_with_images(prompt: &str, has_image: bool) -> Option<String> {
     let mut lines = candidates(prompt, has_image).peekable();
@@ -192,6 +209,10 @@ fn cut_short(title: &str) -> String {
             .map_or(title.len(), |(end, _)| end);
         return title[..end].trim_end().to_owned();
     };
+    if kept.len() == title.len() {
+        // Whole, it reads as written.
+        return title.to_owned();
+    }
     while let Some((before, last)) = kept.rsplit_once(' ')
         && before.chars().count() >= SHORT_LEAST
         && LINKING_WORDS.contains(&last.to_ascii_lowercase().as_str())
@@ -1143,6 +1164,11 @@ mod tests {
             (
                 "Review abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
                 "Review abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+            ),
+            // Whole, a request keeps its last word whatever it is.
+            (
+                "Find out what the default number of retries for uploads is",
+                "Find out what the default number of retries for uploads is",
             ),
         ] {
             let short = request_title(prompt).unwrap();

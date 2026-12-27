@@ -3314,8 +3314,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   - A **red mark** with **failed**, **crashed** or **cut off**: a chat's last
     turn went wrong. A row with both shows both. A turn you stopped yourself is
     never marked.
-  - A **small dot**: something finished, and you haven't looked at it. The row's tooltip says how much is new. Unread work isn't listed
-    under **Show projects needing attention**, which is for the first two.
+  - A **small dot**: something finished, and you haven't looked at it. The
+    row's tooltip says how much is new. Unread work isn't listed under
+    **Show projects needing attention**, which is for the first two.
 - With panes side by side, a pane you aren't in has a yellow frame while its
   agent waits for you or its last turn went wrong.
 - A failed mark outlasts looking at the chat, closing the window and restarting,
