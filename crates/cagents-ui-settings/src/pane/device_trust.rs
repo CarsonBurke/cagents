@@ -108,7 +108,8 @@ fn device_settings<'a>(device: &str, answers: &DeviceAnswers<'a>) -> Vec<Setting
     ]
 }
 
-const KEYWORDS: &str = "trust folder workspace MCP hooks security trust_projects_in_chats";
+pub(super) const KEYWORDS: &str =
+    "trust folder workspace MCP hooks variables helpers security trust_projects_in_chats";
 
 /// What a reset in a window that works with `device` does to trust. This
 /// computer's stays as it is unless its settings are `unreadable`.
@@ -125,7 +126,7 @@ pub fn reset_trust_detail(device: &str, unreadable: bool) -> String {
 /// The master switch in words, where `off` is what chats do when it's off.
 pub(super) fn detail(off: &str) -> String {
     format!(
-        "Uses the permission rules, tools and settings a project brings. When off, {off}, unless you already trusted the project in the agent. Claude Code runs a project’s hooks, variables, helpers and most MCP servers without asking; to stop them, turn the project off. In a terminal, the agent asks you itself."
+        "Uses the permission rules, tools and settings a project brings. When off, {off}, but Claude Code still runs a project’s hooks and most MCP servers until you turn it off."
     )
 }
 
@@ -159,7 +160,7 @@ fn switches<'a>(
             setting_field(
                 "Trusted projects",
                 format!(
-                    "New chats on {device} leave out what a project you turn off brings, even if you trusted it in the agent. Muse, Antigravity and Oh My Pi can still run some of it."
+                    "New chats on {device} leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it."
                 ),
                 project_rows(projects, enabled),
             )

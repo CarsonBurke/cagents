@@ -511,18 +511,13 @@ pub fn editor_options<'a, Message: Clone + 'static>(
     vec![
         toggle(
             "Save files automatically",
-            "If a file also changed on disk, you choose which version to keep.",
+            "If a file also changed on disk, you choose which to keep.",
             auto_save,
             on_save,
         )
         .keywords("Auto-save auto_save"),
-        toggle(
-            "Close brackets and quotes",
-            "Typing an opening one adds the closing one after it.",
-            auto_close,
-            on_close,
-        )
-        .keywords("Auto-close auto_close pairs"),
+        toggle("Close brackets and quotes", "", auto_close, on_close)
+            .keywords("Auto-close auto_close pairs"),
         toggle(
             "Wrap long lines",
             "In editors and diffs.",
@@ -532,14 +527,14 @@ pub fn editor_options<'a, Message: Clone + 'static>(
         .keywords("Word wrap word_wrap"),
         toggle(
             "Wrap Markdown and text",
-            "Even when long lines aren’t wrapped in other files.",
+            "Even when other files aren’t wrapped.",
             wrap.prose,
             on_wrap_prose,
         )
         .keywords("Word wrap word_wrap prose markdown"),
         choice(
             "Code colors",
-            "In editors, diffs and chats. Match app follows the app’s theme.",
+            "In editors, diffs and chats.",
             EditorSyntaxTheme::ALL
                 .iter()
                 .map(|theme| theme.label().to_owned())
