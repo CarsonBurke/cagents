@@ -426,12 +426,19 @@ fn a_codex_ended_for_chat_records_its_terminal_environment_over_the_windows_key(
         )]),
         unset_environment: Default::default(),
     };
+    // The terminal still runs it, so it may be known to have the daemon's
+    // settings, but the shell's must not have been taken down.
+    let origin = host.lock().unwrap().terminal_conversation_origin(
+        Provider::Codex,
+        &thread,
+        &refused_recipe,
+    );
     assert!(
-        host.lock()
-            .unwrap()
-            .terminal_conversation_origin(Provider::Codex, &thread, &refused_recipe)
-            .is_none(),
-        "a refused end_codex must record no terminal conversation origin"
+        !matches!(
+            origin,
+            Some(crate::host::state::TerminalConversationOrigin::Exact(_))
+        ),
+        "a refused end_codex must record no environment of the terminal's"
     );
     home.export("");
 
