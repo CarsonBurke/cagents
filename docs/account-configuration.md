@@ -151,8 +151,9 @@ daemon records the authenticated agent lineage and, when local, its session
 with the reset attempt. A provider can take a few minutes to show a refill it
 has confirmed; the result then says so, with the command that reads the account
 again. The reset you used is no longer listed until the provider reports one
-again. Account linking, default changes, and removal require
-your own system terminal.
+again. An agent with **Full approvals** can also link, restore, archive and
+remove accounts and change the default, as you can from a system terminal; one
+whose approvals are limited can't.
 
 Each attempt has an idempotency key. If the result is uncertain, cagents reads
 the account again and shows the reported state. It never automatically retries
@@ -858,7 +859,7 @@ under `~/.local/share/cagents/accounts/`. The account list in
 replaced configuration directory can lose the list while every home is intact.
 
 To restore a managed home, use its provider and the UUID from its directory
-name. Run the command from a system terminal.
+name. An agent needs Full approvals to run the command.
 
 ```sh
 cagents account restore claude ACCOUNT-UUID
@@ -938,7 +939,8 @@ account of the same provider. The account then appears under **Archived**, where
 interrupted. From a terminal:
 
 Use `account removal-plan` to count saved transcripts on the selected device.
-Then use one of the `account archive` commands from your own system terminal.
+Then use one of the `account archive` commands. An agent needs Full approvals
+to run them.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
 looked up among the archived account's provider. Use the same
 `--device` on each command when the accounts are on another device.

@@ -2656,7 +2656,8 @@ brings that back into view.
 
 cagents keeps the images you attach, up to 4096 of them and 2 GiB on each computer.
 When that is full, new ones are refused; none is deleted by itself. To make room,
-run these in your own terminal on the computer that holds them:
+run these in your own terminal on the computer that holds them, or have an agent
+with **Full approvals** do it:
 
 ```sh
 cagents chat image-assets list

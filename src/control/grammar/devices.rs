@@ -5,7 +5,7 @@ pub enum DeviceCommand {
     List,
     /// Link a saved device to this computer.
     #[command(
-        after_help = "Run it in a system terminal outside cagents. Linking alone lets no agent use the device or see what runs there; add --allow-agents, or run `cagents device allow-agents NAME` later."
+        after_help = "An agent needs Full approvals to run it. Linking alone lets no agent use the device or see what runs there; add --allow-agents, or run `cagents device allow-agents NAME` later."
     )]
     Link {
         /// A device name from devices.json.
@@ -19,7 +19,7 @@ pub enum DeviceCommand {
     /// Let agents on this computer start and drive agents on a linked device,
     /// and list what runs there.
     #[command(
-        after_help = "Run it in a system terminal outside cagents. Agents here can then also list the chats and terminals running there, yours included, with their titles and projects, in `cagents ls --all`. A title can quote a chat's first prompt."
+        after_help = "An agent needs Full approvals to run it. Agents here can then also list the chats and terminals running there, yours included, with their titles and projects, in `cagents ls --all`. A title can quote a chat's first prompt."
     )]
     AllowAgents {
         /// A linked device's name.
@@ -92,8 +92,12 @@ pub enum DeviceCommand {
 }
 
 impl DeviceCommand {
-    /// Whether the command changes which devices sessions can use.
+    /// Whether the command changes a device, or which devices sessions can
+    /// use.
     pub fn changes_access(&self) -> bool {
-        !matches!(self, Self::List | Self::RetireWindow { .. })
+        !matches!(
+            self,
+            Self::List | Self::RetireWindow { .. } | Self::Update { check: true, .. }
+        )
     }
 }

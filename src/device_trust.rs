@@ -426,14 +426,14 @@ const ALLOWING: &str = "That also lets agents here list the chats and terminals 
 /// The refusal a session gets when this computer has no link to `device`.
 pub fn unlinked(device: &str) -> String {
     format!(
-        "{device} is not linked to this computer, so sessions here cannot use it. A person can link it by running `cagents device link {device} --allow-agents` in a system terminal outside cagents. {ALLOWING}"
+        "{device} is not linked to this computer, so sessions here cannot use it. The person, or an agent with Full approvals, can link it with `cagents device link {device} --allow-agents`. {ALLOWING}"
     )
 }
 
 /// The refusal a session gets when a person has not allowed agents on `device`.
 pub fn not_allowed(device: &str) -> String {
     format!(
-        "Agents on this computer are not allowed to use {device}. A person can allow it by running `cagents device allow-agents {device}` in a system terminal outside cagents. {ALLOWING}"
+        "Agents on this computer are not allowed to use {device}. The person, or an agent with Full approvals, can allow it with `cagents device allow-agents {device}`. {ALLOWING}"
     )
 }
 

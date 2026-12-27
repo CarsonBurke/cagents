@@ -122,7 +122,7 @@ fn saved() -> Vec<String> {
 /// What runs on the linked devices agents here may use, as far as the daemon
 /// that refused the handle can say.
 fn listed() -> Vec<DeviceSessions> {
-    super::connect_existing_daemon_client()
+    super::connect_existing_daemon_client(&super::effective_authority())
         .ok()
         .and_then(|mut client| client.elsewhere(Authority::from_environment()).ok()?)
         .unwrap_or_default()

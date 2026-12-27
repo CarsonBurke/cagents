@@ -830,9 +830,9 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
             if case != "user" {
                 assert!(errors.iter().all(|error| {
                     let message = error["error"]["message"].as_str().unwrap();
-                    message.contains("A terminal inside cagents doesn't count: ")
-                        && message.contains(
-                            "a person must run this command from a system terminal outside cagents.",
+                    message.ends_with(OUTSIDE_ONLY)
+                        || message.starts_with(
+                            "Only the person, or an agent with Full approvals on this computer, can ",
                         )
                 }));
             }
