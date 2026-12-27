@@ -101,6 +101,8 @@ fi
 # The release that names the nightly on offer, whose file is nightly/ here.
 if [[ $1 == release && $3 == nightly && $2 != list ]]; then
     named=$FIXTURE/nightly/cagents-nightly.json
+    # gh deletes the file it replaces before it uploads the new one.
+    [[ $2 != upload || ! -e $FIXTURE/nightly-fails-upload ]] || rm -f "$named"
     [[ ! -e $FIXTURE/nightly-fails-$2 ]] || { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
     [[ $2 == create || -d $FIXTURE/nightly ]] || { echo "release not found" >&2; exit 1; }
     case $2 in
@@ -1673,6 +1675,12 @@ exec /usr/bin/git "$@"
         self.assertEqual((self.release("withhold", "0.2.4").returncode, uploads()), (0, 2))
         self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()),
                          {"version": "0.2.3", "withheld": "0.2.4"})
+        # An older one that is withheld later leaves the newer one withheld.
+        self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
+        (self.root / "nightly/cagents-nightly.json").write_text('{"version": "0.2.3", "withheld": "0.2.6"}')
+        self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
+        self.assertEqual(json.loads((self.root / "nightly/cagents-nightly.json").read_text()),
+                         {"version": "0.2.3", "withheld": "0.2.6"})
         # A newer one is none of its business.
         self.name_nightly("0.2.5")
         self.assertEqual(self.release("withhold", "0.2.4").returncode, 0)
@@ -1687,6 +1695,7 @@ exec /usr/bin/git "$@"
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("as it was withheld", result.stdout)
+        self.assertNotIn("scripts/release offer", result.stdout)
         self.assertEqual(self.named_nightly(), "0.2.3")
         self.github_releases(("0.2.30", "nightly"), ("0.2.29", "offered"), latest="0.2.29")
         self.assertEqual(self.release("nightly", "0.2.30").returncode, 0)
@@ -1703,6 +1712,7 @@ exec /usr/bin/git "$@"
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("v0.2.4 was taken back, so nobody is offered it", result.stdout)
+        self.assertNotIn("scripts/release offer", result.stdout)
         self.assertIsNone(self.named_nightly())
 
     def test_a_version_given_up_is_not_offered_to_those_who_get_nightlies(self):

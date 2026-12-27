@@ -532,7 +532,8 @@ write_nightly() {
 }
 
 # Has those who get nightlies offered VERSION, unless they are offered a newer one
-# or it was withheld. With "again", also if it was withheld.
+# or it was withheld. With "again", also if it was withheld. NAMED is what they are
+# offered then.
 offer_nightly() {
     read_nightly || return 1
     if [[ -n $NAMED ]] && ! up_to "$NAMED" "$VERSION"; then
@@ -545,13 +546,14 @@ offer_nightly() {
     fi
     if up_to "$WITHHELD" "$VERSION"; then WITHHELD=''; fi
     [[ $NAMED == "$VERSION" ]] || write_nightly "$VERSION" "$WITHHELD" || return 1
+    NAMED=$VERSION
     printf 'Those who get nightlies are offered %s.\n' "$TAG"
 }
 
 # Has those who get nightlies not offered VERSION, now or by a ship that goes on.
 # If it is what they are offered, they are offered what everybody is.
 withhold_nightly() {
-    local instead
+    local instead withheld
     read_nightly || return 1
     if [[ -z $NAMED ]] || up_to "$NAMED" "$VERSION"; then
         instead=$NAMED
@@ -560,7 +562,9 @@ withhold_nightly() {
             [[ $instead != "$TAG" ]] || fail "everybody is offered $TAG; see docs/releasing.md#taking-a-release-back"
             instead=${instead#v}
         fi
-        [[ $NAMED == "$instead" && $WITHHELD == "$VERSION" ]] || write_nightly "$instead" "$VERSION" || return 1
+        # A newer one that is withheld stays so.
+        withheld=$(printf '%s\n' "$VERSION" "$WITHHELD" | sort -V | tail -n1)
+        [[ $NAMED == "$instead" && $WITHHELD == "$withheld" ]] || write_nightly "$instead" "$withheld" || return 1
     fi
     printf 'Those who get nightlies are not offered %s. Computers that have it keep it.\n' "$TAG"
 }
@@ -628,6 +632,7 @@ ship() {
         body=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json body --jq '.body // ""') || fail "cannot read $TAG on GitHub; run $AGAIN again"
         if [[ $body == *"$OFFERED_MARKER"* ]]; then
             printf '%s was taken back, so nobody is offered it.\n' "$TAG"
+            NAMED=
         else
             offer_nightly || fail "$TAG may not be offered to those who get nightlies yet; run $AGAIN again"
         fi
@@ -636,5 +641,6 @@ ship() {
     step 'Started the next version on main'
     [[ $state == prerelease ]] || return 0
     printf '%s is out as a nightly, %s after ship began.\n' "$TAG" "$(duration "$SECONDS")"
-    print_offer_steps
+    # Withheld or taken back, it is not one to use and offer.
+    [[ $NAMED != "$VERSION" ]] || print_offer_steps
 }

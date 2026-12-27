@@ -554,6 +554,9 @@ fn a_newer_nightly_takes_back_none_before_it() {
     assert_eq!(tree.version(), "0.2.21");
     world.name_nightly(Some(r#"{"version":"0.2.22"}"#));
     assert_eq!(early.taken_back(&tree).unwrap(), None);
+    // The newer one does not work here.
+    early.offer(&mut |_| {}).unwrap_err();
+    assert_eq!(next(&world).as_deref(), Some("0.2.21"));
 }
 
 /// Which nightly is the newest matters less than what was taken back.

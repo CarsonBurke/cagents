@@ -1885,8 +1885,11 @@ make_nightly() {
             printf '%s is a nightly already.\n' "$TAG"
             read_nightly || fail "cannot tell whether $TAG was withheld; run the same command again"
             # One that was never offered to them can have failed its canaries.
-            [[ $WITHHELD != "$VERSION" ]] || offer_nightly again \
-                || fail "$TAG may not be offered to those who get nightlies yet; run the same command again"
+            if [[ $WITHHELD == "$VERSION" ]]; then
+                offer_nightly again || fail "$TAG may not be offered to those who get nightlies yet; run the same command again"
+            elif [[ $NAMED != "$VERSION" ]]; then
+                printf 'Those who get nightlies are offered %s, not %s.\n' "${NAMED:-what everybody is}" "$VERSION"
+            fi
             ;;
         newest)
             read -r previous id < <(jq -r 'map(select(.nightly | not))[-2] // empty | "\(.tag) \(.id)"' <<< "$releases") || :

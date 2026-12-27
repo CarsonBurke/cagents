@@ -317,8 +317,8 @@ impl Stager<'_> {
         let Some(latest) = latest.clone() else {
             return Ok(None);
         };
-        self.read_status(&mut patience)?;
-        let state = self.read_nightly(&mut patience);
+        let state = self.read_status(&mut patience)?;
+        let state = self.read_nightly(state, &mut patience);
         // Somebody pressed a button, here or on another computer, that named
         // the version offered then. Should it be taken back meanwhile, their
         // press does not bring it here all the same.
@@ -508,7 +508,7 @@ impl Stager<'_> {
         let ahead = |latest: &String| newer(version, latest).unwrap_or(false);
         // Whoever asks does not wait long, and only a nightly needs this.
         let state = if latest.as_ref().is_some_and(ahead) {
-            self.read_nightly(&mut patience)
+            self.read_nightly(state, &mut patience)
         } else {
             state
         };
@@ -526,7 +526,7 @@ impl Stager<'_> {
         let Some(status) = self.feed.status(patience)? else {
             return Ok(self.install.state());
         };
-        Ok(self.note(|state| {
+        Ok(self.note(self.install.state(), |state| {
             // Somebody else may have read a newer one meanwhile.
             if status.age() > (state.status_turn, state.status_number) {
                 (state.status_turn, state.status_number) = status.age();
@@ -535,20 +535,19 @@ impl Stager<'_> {
         }))
     }
 
-    /// The same with the nightly that is offered now, if this computer takes
-    /// them. Unless that can be read, the one from before stands.
-    fn read_nightly(&self, patience: &mut Patience) -> State {
+    /// What is `known`, with the nightly that is offered now, if this computer
+    /// takes them. Unless that can be read, the one from before stands.
+    fn read_nightly(&self, known: State, patience: &mut Patience) -> State {
         let nightly = self.early.then(|| self.feed.nightly(patience)).flatten();
-        self.note(|state| {
+        self.note(known, |state| {
             if nightly.is_some() {
                 state.candidate.clone_from(&nightly);
             }
         })
     }
 
-    /// Remembers what the publisher says, and returns everything known.
-    fn note(&self, note: impl Fn(&mut State)) -> State {
-        let known = self.install.state();
+    /// Remembers what the publisher says, and returns it with all that is `known`.
+    fn note(&self, known: State, note: impl Fn(&mut State)) -> State {
         let mut state = known.clone();
         note(&mut state);
         if state == known {
