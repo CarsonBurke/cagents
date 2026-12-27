@@ -775,9 +775,12 @@ impl Cagents {
 
     /// Notes that the row of `path` in the panel in `opener` has just opened
     /// its comparison, now in the focused pane. One opened with the pointer
-    /// leaves nothing to go back to: the keyboard was not on the row.
+    /// leaves nothing to go back to: the keyboard was not on the row. Nor
+    /// does one a chat's View changes opened, whose inspector has no rows.
     pub(super) fn note_review_opener(&mut self, opener: Option<CardId>, path: &RepoPath) {
-        let opener = opener.filter(|_| !crate::interaction::pointer_pressed_last());
+        let opener = opener.filter(|opener| {
+            !crate::interaction::pointer_pressed_last() && self.inspects_checkout(*opener)
+        });
         self.set_review_opener(opener, path);
     }
 

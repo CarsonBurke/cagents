@@ -10,8 +10,9 @@
 //! A chat's inspector holds what its agent is doing, not the checkout's
 //! lists, so View changes opens them in the editor, where they are reviewed
 //! and committed, or, with none to review, the editor's source control,
-//! where the branch is pulled, pushed and published. Every other pane's inspector lists its checkout's changes
-//! and files itself, so it doesn't repeat them with an action.
+//! where the branch is pulled, pushed and published. Every other pane's
+//! inspector lists its checkout's changes and files itself, so it doesn't
+//! repeat them with an action.
 
 use std::borrow::Cow;
 
@@ -96,9 +97,9 @@ pub(super) struct Entry {
     pub(super) title: String,
     /// What it runs, or why it can't run now.
     pub(super) press: Result<Action, Cow<'static, str>>,
-    /// Every editor found, for the editor action, each an item of its own
-    /// in the menu.
-    editors: Vec<(String, String, widget::icon::Handle)>,
+    /// How many editors were found, for the editor action, each an item of
+    /// its own in the menu, which reads them only as it opens.
+    editors: usize,
     /// Whether what it asked for is still under way, as View changes waits
     /// for a read.
     pub(super) busy: bool,
@@ -207,19 +208,18 @@ impl Cagents {
             let in_bar = index < shown;
             if entry.kind == Kind::OpenInEditor && entry.press.is_ok() {
                 let skip = usize::from(in_bar);
-                items.extend(
-                    entry
-                        .editors
-                        .into_iter()
-                        .skip(skip)
-                        .map(|(editor, name, icon)| {
-                            item(
-                                icon,
-                                format!("Open in {name}"),
-                                Ok(Action::OpenInEditor { card, editor }),
-                            )
-                        }),
-                );
+                items.extend((self.sidebar_model.external_editors.iter()).skip(skip).map(
+                    |editor| {
+                        item(
+                            crate::external_editor::icon(editor),
+                            format!("Open in {}", editor.name),
+                            Ok(Action::OpenInEditor {
+                                card,
+                                editor: editor.id.clone(),
+                            }),
+                        )
+                    },
+                ));
             } else if !in_bar {
                 items.push(item(entry.icon, entry.title, entry.press));
             }
@@ -301,40 +301,29 @@ impl Cagents {
                             None => Ok(action),
                         }
                     }),
-                    editors: Vec::new(),
+                    editors: 0,
                     busy: false,
                 },
                 Kind::OpenInEditor => {
-                    let editors: Vec<_> = self
-                        .sidebar_model
-                        .external_editors
-                        .iter()
-                        .map(|editor| {
-                            (
-                                editor.id.clone(),
-                                editor.name.clone(),
-                                crate::external_editor::icon(editor),
-                            )
-                        })
-                        .collect();
+                    let editors = &self.sidebar_model.external_editors;
                     let first = editors.first();
                     Entry {
                         kind,
                         icon: first
-                            .map_or_else(|| Icon::Edit.handle(), |(_, _, icon)| icon.clone()),
+                            .map_or_else(|| Icon::Edit.handle(), crate::external_editor::icon),
                         title: first.map_or_else(
                             || "Open in editor".to_owned(),
-                            |(_, name, _)| format!("Open in {name}"),
+                            |editor| format!("Open in {}", editor.name),
                         ),
                         press: match first {
-                            Some((id, _, _)) => folder(Action::OpenInEditor {
+                            Some(editor) => folder(Action::OpenInEditor {
                                 card,
-                                editor: id.clone(),
+                                editor: editor.id.clone(),
                             }),
                             None if remote => Err(Cow::Borrowed(NO_REMOTE_EDITOR)),
                             None => Err(Cow::Borrowed(NO_EDITOR)),
                         },
-                        editors,
+                        editors: editors.len(),
                         busy: false,
                     }
                 }
@@ -348,7 +337,7 @@ impl Cagents {
                     }
                     .to_owned(),
                     press: folder(Action::ShowFolder(card)),
-                    editors: Vec::new(),
+                    editors: 0,
                     busy: false,
                 },
                 Kind::ViewChanges => Entry {
@@ -371,14 +360,14 @@ impl Cagents {
                             }
                         },
                     ),
-                    editors: Vec::new(),
+                    editors: 0,
                     busy: self.pull_request_inspector.awaits_review_for(card),
                 },
             })
             .map(|mut entry| {
                 if let Some(reason) = &elsewhere {
                     entry.press = Err(Cow::Owned(reason.clone()));
-                    entry.editors.clear();
+                    entry.editors = 0;
                 }
                 entry
             })
@@ -511,7 +500,7 @@ impl Cagents {
 /// Whether `entry` is the editor action with more editors than the one its
 /// icon opens, which the menu lists by name.
 fn holds_other_editors(entry: &Entry) -> bool {
-    entry.kind == Kind::OpenInEditor && entry.press.is_ok() && entry.editors.len() > 1
+    entry.kind == Kind::OpenInEditor && entry.press.is_ok() && entry.editors > 1
 }
 
 /// How many of `entries` the bar shows in `room` controls, and whether it
@@ -825,9 +814,7 @@ mod tests {
             icon: Icon::Terminal.handle(),
             title: String::new(),
             press: Ok(Action::CloseMenu),
-            editors: (0..editors)
-                .map(|index| (index.to_string(), index.to_string(), Icon::Edit.handle()))
-                .collect(),
+            editors,
             busy: false,
         };
         let four = || {

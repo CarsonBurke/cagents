@@ -2736,6 +2736,21 @@ impl Cagents {
                 Message::ContextSection(context_sections::Action::Commit(card)),
             ));
         }
+        // A chat's inspector lists no changes; its bar's View changes opens
+        // them in an editor, where they are committed.
+        if let Some(card) = self.workspace.focused()
+            && let Some(view) = self
+                .inspector_toolbar_entries(card, crate::device::is_remote())
+                .into_iter()
+                .find(|entry| entry.kind == inspector_toolbar::Kind::ViewChanges)
+            && let Ok(action) = view.press
+        {
+            entries.push((
+                view.title,
+                "In an editor beside the chat".into(),
+                Message::InspectorToolbar(action),
+            ));
+        }
         if let Some(project) = self
             .project_in_front()
             .filter(|project| !self.project_elsewhere(*project))
@@ -3567,6 +3582,7 @@ impl Cagents {
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             Message::ContextSection(context_sections::Action::Commit(_)) => Icon::Changes,
+            Message::InspectorToolbar(inspector_toolbar::Action::ViewChanges(_)) => Icon::Diff,
             Message::AccountUi(account_ui::Action::OpenPane) => Icon::Users,
             Message::Palette(Action::OpenSettingsPage(page)) => {
                 cagents_ui_settings::category_icon(*page)

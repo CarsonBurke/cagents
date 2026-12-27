@@ -780,12 +780,21 @@ impl Cagents {
     /// pane's folder.
     pub(super) fn changes_target(&self, card: CardId) -> Option<(PathBuf, Option<String>)> {
         let own = self.quick_action_directory(card);
+        // The listed worktree the pane's folder is in, which may be one of
+        // its subfolders.
+        let holding = own.and_then(|own| self.sidebar_model.worktree_holding(own));
         match self.work_summary(card).scope {
             WorkScope::Worktree { path, label } => {
-                let named = (own != Some(path.as_path())).then_some(label);
-                Some((path, named))
+                let own = holding.is_some() && holding == self.sidebar_model.worktree_at(&path);
+                Some((path, (!own).then_some(label)))
             }
-            WorkScope::Focus | WorkScope::Removed(_) => own.map(|own| (own.to_path_buf(), None)),
+            WorkScope::Focus | WorkScope::Removed(_) => {
+                let path = match holding {
+                    Some(key) => key.canonical_path,
+                    None => own?.to_path_buf(),
+                };
+                Some((path, None))
+            }
         }
     }
 
@@ -814,6 +823,15 @@ impl Cagents {
             ));
             return Task::none();
         };
+        // A folder has no changes to compare, only the files the agent
+        // edited among the others.
+        if self.folder_scope(&worktree) {
+            return self.show_worktree_beside(
+                card,
+                &worktree,
+                context_sections::WorkspaceView::Files,
+            );
+        }
         // A worktree whose read failed, or whose read is out of date, is read
         // again; one being read is waited for.
         let failed = self
@@ -914,7 +932,11 @@ impl Cagents {
             // At once, while what was read is held: nothing may hold it once
             // this press stops waiting for it, until its editor shows it.
             Changes::First(open) => self.dispatch(Message::InspectorSidebar(card, open)),
-            Changes::None => self.show_source_control_beside(card, worktree),
+            Changes::None => self.show_worktree_beside(
+                card,
+                worktree,
+                context_sections::WorkspaceView::SourceControl,
+            ),
             Changes::Unread | Changes::Comparing => {
                 if let Some(failure) = self
                     .source_control_model(worktree)
@@ -935,13 +957,15 @@ impl Cagents {
         }
     }
 
-    /// Shows `worktree`'s source control in an editor beside `card`, the one
-    /// already in the strip on it or a new one: where a worktree with nothing
-    /// to review is still pulled, pushed and published.
-    fn show_source_control_beside(
+    /// Shows `worktree` in an editor beside `card`, the one already in the
+    /// strip on it or a new one, with its inspector on `view`: source control,
+    /// where a worktree with nothing to review is still pulled, pushed and
+    /// published, or a folder's files.
+    fn show_worktree_beside(
         &mut self,
         card: CardId,
         worktree: &ActiveWorktreeKey,
+        view: context_sections::WorkspaceView,
     ) -> Task<Message> {
         let channel = self.repository_target_channel(Some(card));
         let shown = self
@@ -961,8 +985,7 @@ impl Cagents {
                 )
             }
         };
-        self.pane_inspectors
-            .set_workspace_view(editor, context_sections::WorkspaceView::SourceControl);
+        self.pane_inspectors.set_workspace_view(editor, view);
         let inspector = self.reveal_context_section(editor, context_sections::Section::Workspace);
         let read = self.sync_inspector_sources();
         Task::batch([open, inspector, read])
@@ -981,6 +1004,11 @@ impl Cagents {
         else {
             return Task::none();
         };
+        // The person went on to another pane meanwhile: an editor opening
+        // now would take the keyboard from it.
+        if self.workspace.focused() != Some(card) {
+            return Task::none();
+        }
         let changes = self.changes_in(card, &worktree);
         // Still to be read while what holds the worktree reads it without
         // failing; nothing holding it any more, no read is coming.
@@ -2264,6 +2292,57 @@ pub(super) mod tests {
             opened_change(&mut app, chat),
             Some(main.canonical_path.clone())
         );
+    }
+
+    /// A chat in a folder that isn't a Git repository has no changes to
+    /// compare: its turn's Review opens the folder's files in an editor
+    /// beside it, rather than waiting for a comparison no read makes, and
+    /// the bar's View changes says why it can't run.
+    #[test]
+    fn a_folder_chats_review_opens_its_files_beside_it() {
+        use super::super::inspector_toolbar::Kind;
+        let (mut app, Panes { chat, .. }) = conversation_app();
+        app.sidebar_model = crate::sidebar::test_support::panel_model();
+        let notes = PathBuf::from("/notes");
+        app.sidebar_model.projects.push(
+            crate::sidebar::SidebarProject::new(
+                crate::model::ProjectId::new(),
+                crate::repository::RepositoryId::new(),
+                "Notes".into(),
+                notes.clone(),
+                Vec::new(),
+                Vec::new(),
+            )
+            .with_kind(crate::model::ProjectKind::Folder),
+        );
+        let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind else {
+            unreachable!("the pane is a chat")
+        };
+        session.launch.recipe.working_directory = notes.join("drafts");
+        assert_eq!(app.changes_target(chat), Some((notes.clone(), None)));
+        let view_changes = app
+            .inspector_toolbar_entries(chat, false)
+            .into_iter()
+            .find(|entry| entry.kind == Kind::ViewChanges)
+            .expect("a chat's bar has View changes");
+        assert!(
+            view_changes.press.is_err(),
+            "a folder has no changes to view"
+        );
+
+        drop(app.open_worktree_changes(chat, notes.clone()));
+        assert_eq!(app.pull_request_inspector.unread_review, None);
+        let editor = app.workspace.focused().unwrap();
+        assert_ne!(editor, chat);
+        assert!(matches!(
+            &app.card_state(editor).unwrap().kind,
+            CardKind::Repository(view) if view.worktree == notes
+        ));
+        assert_eq!(
+            app.pane_inspectors.workspace_view(editor),
+            Some(context_sections::WorkspaceView::Files)
+        );
+        assert!(app.pane_inspectors.is_open(editor));
     }
 
     /// A worktree whose changes couldn't be read is read again by the next

@@ -2008,6 +2008,8 @@ impl Cagents {
         }
         let panel = (shows_panel && view != WorkspaceView::Search)
             .then(|| self.workspace_panel_for(card, view, source));
+        // The spinner, while a read or a change runs, if it leads the controls.
+        let mut spinner = 0;
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
@@ -2028,6 +2030,7 @@ impl Cagents {
                     busy,
                 ));
             }
+            spinner = leading.len();
             let map_action = move |action| Message::InspectorSidebar(card, action);
             // The card's menu copies the branch of the pane's own checkout.
             let mut copy_branch = panel
@@ -2094,7 +2097,9 @@ impl Cagents {
                     .into(),
             );
         }
-        let taken = controls.len()
+        // The spinner comes and goes with every read, so it never moves an
+        // action into the menu and back: it takes the title's room.
+        let taken = controls.len() - spinner
             + match (choice, whole_switch) {
                 (false, _) => 0,
                 (true, true) => views.len(),
