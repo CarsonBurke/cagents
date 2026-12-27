@@ -91,16 +91,19 @@ pub const READ_ONLY_TOOLS: &str = "Read,Grep,Glob";
 ///   outside its folders, so nobody is asked for more;
 /// - only the tools that read exist, so no rule of the person's runs a
 ///   command or writes a file;
-/// - no MCP server runs, the person's, a project's or a plugin's, nor
-///   Chrome's, whose tools could act just the same;
+/// - no MCP server runs, the person's, a project's, a plugin's or an
+///   account's connectors, nor Chrome's, and no MCP tool is allowed if one
+///   does: their tools could act just the same;
 /// - a project's own settings files are left out: Claude Code runs their
 ///   hooks and helpers without trust, and any agent that writes in the
 ///   project could have put them there.
-pub const READ_ONLY_OPTIONS: [&str; 8] = [
+pub const READ_ONLY_OPTIONS: [&str; 10] = [
     "--permission-mode",
     "dontAsk",
     "--tools",
     READ_ONLY_TOOLS,
+    "--disallowedTools",
+    "mcp__*",
     "--strict-mcp-config",
     "--no-chrome",
     "--setting-sources",

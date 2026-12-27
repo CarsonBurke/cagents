@@ -17603,6 +17603,11 @@ fn a_claude_agent_that_only_reads_is_launched_confined() {
         tools.map(|at| arguments[at + 1].as_str()),
         Some(READ_ONLY_TOOLS)
     );
+    assert!(
+        arguments
+            .windows(2)
+            .any(|pair| pair == ["--disallowedTools", "mcp__*"])
+    );
     for switch in ["--strict-mcp-config", "--no-chrome"] {
         assert!(
             arguments.iter().any(|argument| argument == switch),

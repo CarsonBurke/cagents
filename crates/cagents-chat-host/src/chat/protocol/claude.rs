@@ -4792,6 +4792,12 @@ mod read_only_launch_tests {
                 .any(|pair| pair == ["--tools", READ_ONLY_TOOLS]),
             "{arguments:?}"
         );
+        assert!(
+            arguments
+                .windows(2)
+                .any(|pair| pair == ["--disallowedTools", "mcp__*"]),
+            "{arguments:?}"
+        );
         for switch in ["--strict-mcp-config", "--no-chrome"] {
             assert!(
                 arguments.iter().any(|argument| argument == switch),

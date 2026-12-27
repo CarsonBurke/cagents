@@ -103,6 +103,16 @@ pub fn same_mode(provider: Provider, one: &str, other: &str) -> bool {
     means(one) == means(other)
 }
 
+/// The mode a process launched in the launch spec's `mode` of `provider` runs
+/// in, as it reports and takes it: Claude Code's read-only mode is its
+/// `dontAsk`, launched with what confines it.
+pub fn process_mode(provider: Provider, mode: &str) -> &str {
+    match (provider, mode) {
+        (Provider::Claude, crate::agent::claude::READ_ONLY) => "dontAsk",
+        _ => mode,
+    }
+}
+
 /// Whether an agent of `provider` in `mode` never stops to have an action
 /// approved: it runs them all, or goes on without those it may not run.
 pub fn never_asks(provider: Provider, mode: &str) -> bool {
@@ -482,5 +492,10 @@ mod tests {
         );
         assert!(never_asks(Provider::Claude, claude));
         assert!(!never_asks(Provider::Codex, claude));
+        assert_eq!(process_mode(Provider::Claude, claude), "dontAsk");
+        assert_eq!(process_mode(Provider::Codex, claude), claude);
+        for mode in ["dontAsk", "plan", "never/read-only"] {
+            assert_eq!(process_mode(Provider::Claude, mode), mode);
+        }
     }
 }
