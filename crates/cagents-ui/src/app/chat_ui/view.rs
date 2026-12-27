@@ -5199,7 +5199,9 @@ fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String,
         crate::chat::pricing::RATES_CHECKED
     );
     if estimate.partial {
-        tooltip.push_str(" Some of its usage couldn't be priced exactly, so the real total may differ.");
+        tooltip.push_str(
+            " Some of its usage couldn't be priced exactly, so the real total may differ.",
+        );
     }
     (label, tooltip)
 }

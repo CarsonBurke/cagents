@@ -1854,7 +1854,7 @@ fn a_runs_work_says_what_it_did_and_what_is_left() {
             (
                 "unscanned",
                 None,
-                "Edited files here · Changes not read yet · /unscanned",
+                "Edited files here · Changes not known yet · /unscanned",
             ),
             (
                 "clean",
