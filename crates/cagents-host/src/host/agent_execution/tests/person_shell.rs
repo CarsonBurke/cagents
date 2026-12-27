@@ -381,7 +381,7 @@ fn what_the_person_sends_from_their_shell_is_their_own() {
         authority
     };
     let person = presented(true);
-    let started = submit(&host, &person, request).unwrap();
+    let started = submit(&host, &person, request.clone()).unwrap();
     assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
     let send = |authority: &Authority, key: &str| {
         let accepted = submit(
@@ -416,6 +416,35 @@ fn what_the_person_sends_from_their_shell_is_their_own() {
             "from-an-agent"
         )),
         "an agent CLI in the shell sends as its session"
+    );
+    // So with a new agent's first task: the person's is theirs, and one an
+    // agent CLI in the shell asks for is its session's.
+    let task = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent_request(started.run.id)
+        .unwrap();
+    assert_eq!(task.idempotency_key, request.idempotency_key);
+    let spawned = submit(
+        &host,
+        &presented(false),
+        Submit {
+            idempotency_key: "agent-spawn".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, spawned.run.id).state, State::Succeeded);
+    let task = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent_request(spawned.run.id)
+        .unwrap();
+    assert_eq!(
+        task.idempotency_key,
+        crate::agent_execution::owner_run_key(mine, "agent-spawn")
     );
 }
 

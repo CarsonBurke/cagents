@@ -3470,6 +3470,18 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     )
     .unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    // Asked again, as a caller that lost the answer asks, it finds its agent.
+    let again = submit(
+        &host,
+        &authority,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "child".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!((again.run.id, again.created), (child.run.id, false));
     let follow_up = |authority: &Authority, agent, prompt: &str, key: &str| {
         let accepted = submit(
             &host,
@@ -3520,9 +3532,13 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
     let sent: Vec<_> = sent.lines().collect();
     assert_eq!(sent.len(), 5, "{sent:?}");
     let parent_short = short(parent_session);
+    // The task the session started the agent with is its message too.
     assert!(
-        sent[1].contains("\"Measure the gate\"") && !sent[1].contains("[cagents "),
-        "the task is the agent's own: {}",
+        sent[1].contains(&format!("[cagents message from session {parent_short}"))
+            && sent[1].contains(
+                "; it started you as its agent]\\nMeasure the gate\\n[Your final answer this turn is the result they read]"
+            ),
+        "{}",
         sent[1]
     );
     // Named by the session's title where it has one, after its ID.
@@ -3563,26 +3579,24 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         .filter(|item| item.role == chat::Role::User)
         .map(|item| item.content.clone())
         .collect();
-    assert!(
-        matches!(&prompts[0], chat::ItemContent::Text { text, .. } if text == "Measure the gate"),
-        "{prompts:?}"
-    );
-    let chat::ItemContent::Delivery {
-        kind: chat::DeliveryKind::Message,
-        from,
-        sender,
-        summary,
-        body,
-    } = &prompts[1]
-    else {
-        panic!("the follow-up is the owner's message: {prompts:?}");
-    };
-    // The exact session that sent it.
-    assert_eq!(*sender, parent_short, "{from:?}");
-    assert_eq!(
-        (summary.as_str(), body.as_str()),
-        ("", "Build on the review")
-    );
+    for (prompt, said) in [
+        (&prompts[0], "Measure the gate"),
+        (&prompts[1], "Build on the review"),
+    ] {
+        let chat::ItemContent::Delivery {
+            kind: chat::DeliveryKind::Message,
+            from,
+            sender,
+            summary,
+            body,
+        } = prompt
+        else {
+            panic!("the task and the follow-up are the owner's messages: {prompts:?}");
+        };
+        // The exact session that sent it.
+        assert_eq!(*sender, parent_short, "{from:?}");
+        assert_eq!((summary.as_str(), body.as_str()), ("", said));
+    }
     assert!(
         matches!(&prompts[2], chat::ItemContent::Text { text, .. } if text == "Typed at the console"),
         "{prompts:?}"
@@ -3590,8 +3604,8 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
 }
 
 /// A linked computer's session has none here, yet a prompt it gives an agent
-/// it started is its message, from its computer, and never the person's. Its
-/// first task stays the prompt as written, as a session's here does.
+/// it started is its message, from its computer, and never the person's: its
+/// first task as much as what it sends later.
 #[test]
 fn a_linked_sessions_follow_up_names_its_computer() {
     use crate::{
@@ -3651,11 +3665,22 @@ fn a_linked_sessions_follow_up_names_its_computer() {
         Submit {
             prompt: "Measure the gate".into(),
             idempotency_key: "linked".into(),
-            ..request
+            ..request.clone()
         },
     )
     .unwrap();
     assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let again = submit(
+        &host,
+        &remote,
+        Submit {
+            prompt: "Measure the gate".into(),
+            idempotency_key: "linked".into(),
+            ..request.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!((again.run.id, again.created), (child.run.id, false));
     let follow_up = |prompt: &str, key: &str| Submit {
         name: None,
         destination: Destination::Existing(child.agent.id),
@@ -3704,7 +3729,13 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     let sent: Vec<_> = sent.lines().collect();
     assert_eq!(sent.len(), 5, "{sent:?}");
     let id = short(linked.0);
-    assert!(!sent[1].contains("[cagents "), "{}", sent[1]);
+    assert!(
+        sent[1].contains(&format!(
+            "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nMeasure the gate\\n"
+        )),
+        "{}",
+        sent[1]
+    );
     assert!(
         sent[2].contains(&format!(
             "[cagents message from session {id}; sent from laptop; it started you as its agent]\\nBuild on it\\n"
@@ -3749,7 +3780,7 @@ fn a_linked_sessions_follow_up_names_its_computer() {
     assert_eq!(
         shown,
         [
-            ("", "Measure the gate"),
+            (laptop.as_str(), "Measure the gate"),
             (laptop.as_str(), "Build on it"),
             ("", "Typed at the console"),
             (unknown.as_str(), "Waited"),
@@ -3960,31 +3991,24 @@ fn a_linked_sessions_prompt_is_never_left_bare() {
 }
 
 /// Only an agent session's own follow-up is kept as its message: the
-/// person's has no session, and a sign-in retry repeats the agent's first
-/// task, whoever asked for it.
+/// person's has no session.
 #[test]
 fn only_a_sessions_own_follow_up_is_kept_as_its_message() {
     use crate::agent_execution::{OWNER_RUN_KEY, owner_run_session};
     let session = TerminalId::new();
-    let owned = follow_up_key(Some(session), false, "follow-up".into());
+    let owned = follow_up_key(Some(session), "follow-up".into());
     assert!(owned.starts_with(OWNER_RUN_KEY), "{owned}");
     assert_eq!(owner_run_session(&owned), Some(session));
     // The same request maps to the same key, so a retry finds its run.
-    assert_eq!(
-        owned,
-        follow_up_key(Some(session), false, "follow-up".into())
-    );
-    assert_eq!(follow_up_key(None, false, "typed".into()), "typed");
-    let retry = format!("resume-sign-in:{}", RunId::new());
-    assert_eq!(follow_up_key(Some(session), true, retry.clone()), retry);
-    assert_eq!(owner_run_session(&retry), None);
+    assert_eq!(owned, follow_up_key(Some(session), "follow-up".into()));
+    assert_eq!(follow_up_key(None, "typed".into()), "typed");
     // A key too long to keep beside the session is kept by its digest.
     let long = "k".repeat(256);
-    let kept = follow_up_key(Some(session), false, long.clone());
+    let kept = follow_up_key(Some(session), long.clone());
     assert!(kept.len() <= 256, "{}", kept.len());
     assert_eq!(owner_run_session(&kept), Some(session));
-    assert_eq!(kept, follow_up_key(Some(session), false, long));
-    assert_ne!(kept, follow_up_key(Some(session), false, "k".repeat(255)));
+    assert_eq!(kept, follow_up_key(Some(session), long));
+    assert_ne!(kept, follow_up_key(Some(session), "k".repeat(255)));
 }
 
 #[test]

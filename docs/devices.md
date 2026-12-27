@@ -590,19 +590,21 @@ there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
 
-A prompt it gives one of those agents later, with `agent send`, reaches the
-agent and its chat as that session's message, `sent from` this computer, never
-as something you wrote. The device calls this computer what the link does, and
-**another computer** once it has forgotten the link. A chat still run by a
-background process from an earlier version of cagents, which could not show
-that, does not get the prompt: the run fails and says so. `cagents send` still
-reaches it, and `agent send` does once the chat has been reopened. A device
-whose own cagents is from an earlier version would show the prompt as yours,
-so `agent send` from a session here is refused before anything is sent, until
-you update it with `cagents device update`. What you send yourself from a
-terminal outside cagents still goes. A shell you open inside cagents counts as
-its session here: the same refusal applies, and an updated device shows what
-you send from it as that session's message.
+The task it starts one of those agents with, and a prompt it gives one later
+with `agent send`, reach the agent and its chat as that session's message,
+`sent from` this computer, never as something you wrote. The device calls this
+computer what the link does, and **another computer** once it has forgotten
+the link. A chat still run by a background process from an earlier version of
+cagents, which could not show that, does not get the prompt: the run fails and
+says so. `cagents send` still reaches it, and `agent send` does once the chat
+has been reopened. A device whose own cagents is from an earlier version would
+show the prompt as yours, so `agent send` from a session here is refused
+before anything is sent, until you update it with `cagents device update`.
+Such a device still starts an agent a session here asks for, but shows its
+first task as yours. What you send yourself from a terminal outside cagents
+still goes. A shell you open inside cagents counts as its session here: the
+same refusal applies, and an updated device shows what you send from it as
+that session's message.
 
 A session here can start an agent on the device with a saved command, but can't
 run one on an agent that already exists there: a command's prompt doesn't say

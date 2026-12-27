@@ -707,6 +707,17 @@ impl Registry {
             )
             .optional()
             .map_err(|error| error.to_string())?;
+        // An agent session's request is kept under its session's key; see
+        // `agent_execution::spawn_request`.
+        let stored = match stored {
+            Some(stored) => Some(stored),
+            None => same_callers_acceptance(
+                &self.db,
+                &encode(origin)?,
+                &crate::agent_execution::owner_run_tail_of(key),
+            )?
+            .map(|(request, _, _)| request),
+        };
         stored.as_deref().map(decode).transpose()
     }
 

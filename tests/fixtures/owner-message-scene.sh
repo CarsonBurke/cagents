@@ -16,7 +16,8 @@
 #
 # The person starts a Claude coordinator. Its
 # first turn runs this side's real `cagents agent spawn` as a Bash call, which
-# starts a Codex agent, neon, in the channel "Gate measurement". The person
+# starts a Codex agent, neon, in the channel "Gate measurement", with a task
+# the coordinator wrote. The person
 # then asks the coordinator to pass on a review; its turn runs `cagents agent
 # send neon --prompt-file`, so neon's next prompt is the coordinator's long
 # note. Shots, with the side's prefix:
@@ -216,9 +217,10 @@ if [ "${OWNER_SCENE_RESUMED:-0}" = 1 ]; then
 fi
 shot owner-message
 # Opens the note's row where it is one; the person's own bubble has nothing
-# to open, and the shot shows it as it is.
-if [ "$SIDE" = after ]; then
-    evidence drive click 'Message from' >/dev/null
+# to open, and the shot shows it as it is. The agent's first task, which the
+# coordinator wrote too, is a row of its own above it where it is one.
+if visible 'Message from.*Update from the review'; then
+    evidence drive click 'Update from the review' >/dev/null
     await 'avoid duplicating' 20
 fi
 shot owner-message-open
