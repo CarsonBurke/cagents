@@ -2,7 +2,7 @@
 use super::{Arc, Fence, HashMap, Key, Seam, chat, text};
 use chat::{Item, ItemContent, TRANSCRIPT_PART_BYTES};
 
-pub(super) const ROW_BYTES: usize = 3 * TRANSCRIPT_PART_BYTES;
+pub const ROW_BYTES: usize = 3 * TRANSCRIPT_PART_BYTES;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Block {
@@ -32,8 +32,8 @@ pub struct FenceContext {
 }
 
 impl FenceContext {
-    #[cfg(test)]
-    pub(in crate::app::chat_ui) fn after_prefix(prefix: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn after_prefix(prefix: &str) -> Self {
         let scan = Scan::from_prefix(prefix);
         Self {
             fence: scan.display_fence().expect("prefix ends inside a fence"),
@@ -41,12 +41,12 @@ impl FenceContext {
         }
     }
 
-    #[cfg(test)]
-    pub(in crate::app::chat_ui) fn add_opener(self, body: &str) -> String {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_opener(self, body: &str) -> String {
         self.rewrite(body).0
     }
 
-    pub(in crate::app::chat_ui) fn rewrite(self, body: &str) -> (String, FenceRewrite) {
+    pub fn rewrite(self, body: &str) -> (String, FenceRewrite) {
         let mut fence = self.fence;
         let mut text = String::with_capacity(body.len() + fence.length + 8);
         if self.line == Line::Blank(0) {
@@ -117,7 +117,7 @@ impl FenceContext {
 
 /// The synthetic edits which can invalidate a proven append of raw source.
 #[derive(Clone, Copy)]
-pub(in crate::app::chat_ui) struct FenceRewrite {
+pub struct FenceRewrite {
     opener: Option<Fence>,
     close: Option<(usize, usize)>,
     bytes: usize,
@@ -132,7 +132,7 @@ impl FenceRewrite {
         }
     }
 
-    pub(in crate::app::chat_ui) fn extends(self, previous: Self) -> bool {
+    pub fn extends(self, previous: Self) -> bool {
         self.opener == previous.opener
             && self.bytes >= previous.bytes
             && match previous.close {
@@ -225,7 +225,7 @@ impl Line {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Scan {
+pub struct Scan {
     block: Block,
     line: Line,
 }
@@ -240,14 +240,14 @@ impl Default for Scan {
 }
 
 impl Scan {
-    #[cfg(test)]
-    pub(super) fn from_prefix(body: &str) -> Self {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn from_prefix(body: &str) -> Self {
         let mut scan = Self::default();
         scan.push(body);
         scan
     }
 
-    pub(super) fn push(&mut self, body: &str) {
+    pub fn push(&mut self, body: &str) {
         for line in body.split_inclusive('\n') {
             if let Some(line) = line.strip_suffix('\n') {
                 self.line.push(line.as_bytes());
@@ -304,7 +304,7 @@ pub struct PrefixScan {
 }
 
 impl PrefixScan {
-    pub(super) fn new(
+    pub fn new(
         checkpoint: Scan,
         mut at: usize,
         parts: &[Arc<Item>],
@@ -433,7 +433,7 @@ impl Part {
 }
 
 #[derive(Default)]
-pub(super) struct Page {
+pub struct Page {
     scans: HashMap<Bytes, Part>,
     /// By authoritative source offset so an overlapping page may enter a
     /// fence even when the daemon republishes its part Arcs on append.
@@ -462,20 +462,20 @@ struct Fragment<'a> {
     tail: bool,
 }
 
-pub(super) struct Row {
-    pub(super) last: usize,
-    pub(super) item: Arc<Item>,
-    pub(super) fence: Option<FenceContext>,
-    pub(super) seam: Option<Seam>,
-    pub(super) references: bool,
+pub struct Row {
+    pub last: usize,
+    pub item: Arc<Item>,
+    pub fence: Option<FenceContext>,
+    pub seam: Option<Seam>,
+    pub references: bool,
 }
 
 impl Page {
-    pub(super) fn knows(&self, source: Option<&Key>, at: usize) -> bool {
+    pub fn knows(&self, source: Option<&Key>, at: usize) -> bool {
         source.is_some_and(|key| self.checkpoints.contains_key(&(key.clone(), at)))
     }
 
-    pub(super) fn install_prefix(&mut self, key: &Key, at: usize, scanned: PrefixScan) {
+    pub fn install_prefix(&mut self, key: &Key, at: usize, scanned: PrefixScan) {
         self.checkpoints
             .insert((key.clone(), at), scanned.checkpoint);
         self.scans.extend(
@@ -486,7 +486,7 @@ impl Page {
         );
     }
 
-    pub(super) fn rows(
+    pub fn rows(
         &mut self,
         previous: &mut Self,
         parts: &[Arc<Item>],

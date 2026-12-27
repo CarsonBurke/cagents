@@ -2,17 +2,19 @@
 //! Widget operations run against the mounted UI, which may still show details
 //! when Back is handled. First layout is the point where both the new list and
 //! its content bounds exist; restoration here does not depend on task timing.
-use super::*;
-use iced::advanced::{
-    Clipboard, Layout, Shell, Widget,
-    clipboard::DndDestinationRectangles,
-    layout, mouse, overlay, renderer,
-    widget::{Id, Operation, Tree, operation, tree},
+use cosmic::Element;
+use cosmic::iced::{
+    self, Event, Length, Rectangle, Size, Vector,
+    advanced::{
+        Clipboard, Layout, Shell, Widget,
+        clipboard::DndDestinationRectangles,
+        layout, mouse, overlay, renderer,
+        widget::{Id, Operation, Tree, operation, tree},
+    },
 };
-use iced::{Event, Rectangle, Size, Vector};
 use std::cell::Cell;
 
-pub(super) fn on_mount<'a>(
+pub fn on_mount<'a, Message: 'a>(
     content: Element<'a, Message>,
     id: Id,
     offset: &'a Cell<f32>,
@@ -24,7 +26,7 @@ pub(super) fn on_mount<'a>(
     })
 }
 
-struct Restore<'a> {
+struct Restore<'a, Message> {
     content: Element<'a, Message>,
     id: Id,
     offset: &'a Cell<f32>,
@@ -60,7 +62,7 @@ impl Operation for ScrollOffset<'_> {
     }
 }
 
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_> {
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Restore<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<RestoreState>()
     }

@@ -4,76 +4,81 @@
 //! it cannot provide this contract. The canvas also reports how large it draws
 //! the picture, which only its layout and renderer know, so the toolbar can
 //! show the zoom.
-use super::*;
 use cagents_ui_kit::image_surface::TiledImage;
-use iced::advanced::{
-    Clipboard, Layout, Shell, Widget,
-    image::Renderer as _,
-    layout, renderer,
-    widget::{Operation, Tree, tree},
+use cosmic::Element;
+use cosmic::iced::{
+    self, Event, Length, Point, Rectangle, Size, Vector,
+    advanced::{
+        Clipboard, Layout, Shell, Widget,
+        image::Renderer as _,
+        layout, renderer,
+        widget::{Operation, Tree, tree},
+    },
+    mouse,
+    widget::image::{FilterMethod, viewer},
 };
-use iced::widget::image::{FilterMethod, viewer};
-use iced::{Event, Point, Rectangle, Size, Vector, mouse};
 use std::{cell::Cell, rc::Rc};
 
 /// How the viewer fits a picture before any zoom.
-pub(super) const CONTENT_FIT: iced::ContentFit = iced::ContentFit::Contain;
+pub const CONTENT_FIT: iced::ContentFit = iced::ContentFit::Contain;
 
 /// The zoom and pan the viewer keeps across redraws, and the zoom last
 /// reported to the toolbar.
 #[derive(Default)]
-pub(super) struct View {
+pub struct View {
     /// The completed zoom and pan, without any image pixels.
-    pub(super) state: Cell<viewer::State>,
+    pub state: Cell<viewer::State>,
     /// Pan offset for tiled images whose dimensions exceed one GPU atlas tile.
-    pub(super) tiled_offset: Cell<Vector>,
+    pub tiled_offset: Cell<Vector>,
     /// How large the picture is drawn, in percent of its own size; `None`
     /// until the canvas has measured it.
-    pub(super) percent: Cell<Option<u32>>,
+    pub percent: Cell<Option<u32>>,
     /// The picture's fitted size and the viewer's bounds, as the canvas last
     /// laid them out; `None` until then.
-    pub(super) measure: Cell<Option<(Size, Size)>>,
+    pub measure: Cell<Option<(Size, Size)>>,
 }
 
 impl View {
     /// Whether the picture is drawn fitted to the viewer. A fitted picture
     /// can't pan, so its scale alone decides, within the drift of zooming in
     /// and back out.
-    pub(super) fn fitted(&self) -> bool {
+    pub fn fitted(&self) -> bool {
         (self.state.get().scale() - 1.0).abs() < 1e-3
     }
 }
 
-pub(super) type Geometry = Rc<View>;
+pub type Geometry = Rc<View>;
 
 /// The viewer `content` drawing `handle`, keeping its zoom and pan in
 /// `geometry` and taking the one there again whenever `revision` changes.
-/// A changed drawn size is reported to `host`'s gallery.
-pub(super) fn resettable<'a>(
+/// A changed drawn size is reported via `on_zoom`.
+pub fn resettable<'a, Message: 'a>(
     revision: u64,
     geometry: Geometry,
-    host: ViewerHost,
+    on_zoom: impl Fn(Option<u32>) -> Message + 'a,
     handle: iced::widget::image::Handle,
     content: Element<'a, Message>,
 ) -> Element<'a, Message> {
     Element::new(Canvas {
         revision,
         geometry,
-        host,
+        on_zoom: Box::new(on_zoom),
         handle,
         content,
     })
 }
-struct Canvas<'a> {
+
+struct Canvas<'a, Message> {
     revision: u64,
     geometry: Geometry,
-    host: ViewerHost,
+    on_zoom: Box<dyn Fn(Option<u32>) -> Message + 'a>,
     handle: iced::widget::image::Handle,
     content: Element<'a, Message>,
 }
+
 struct Revision(u64, Geometry);
 
-impl Canvas<'_> {
+impl<Message> Canvas<'_, Message> {
     /// How large `state` draws the picture in `bounds`, in percent of its
     /// own size.
     fn percent(
@@ -90,7 +95,8 @@ impl Canvas<'_> {
         Some((drawn.width / natural.width as f32 * 100.0).round() as u32)
     }
 }
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
+
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Revision>()
     }
@@ -182,7 +188,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
             self.geometry.measure.set(Some((fitted, bounds)));
             let percent = self.percent(renderer, &geometry, bounds);
             if percent.is_some() && percent != self.geometry.percent.get() {
-                shell.publish(action(Action::ImageZoomed(self.host, percent)));
+                shell.publish((self.on_zoom)(percent));
             }
         }
     }
@@ -227,10 +233,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Canvas<'_> {
 /// A GPU-safe tiled pan-and-zoom canvas for images whose dimensions exceed one
 /// GPU atlas tile. Keeps the same zoom/pan/readout contract as [`resettable`]
 /// without ever passing a monolithic oversized texture to the GPU renderer.
-pub(super) fn resettable_tiled<'a>(
+pub fn resettable_tiled<'a, Message: 'a>(
     revision: u64,
     geometry: Geometry,
-    host: ViewerHost,
+    on_zoom: impl Fn(Option<u32>) -> Message + 'a,
     tiled: TiledImage,
     min_scale: f32,
     max_scale: f32,
@@ -238,7 +244,7 @@ pub(super) fn resettable_tiled<'a>(
     Element::new(TiledCanvas {
         revision,
         geometry,
-        host,
+        on_zoom: Box::new(on_zoom),
         tiled,
         min_scale,
         max_scale,
@@ -281,17 +287,17 @@ struct TiledRevision {
     state: TiledState,
 }
 
-struct TiledCanvas {
+struct TiledCanvas<'a, Message> {
     revision: u64,
     geometry: Geometry,
-    host: ViewerHost,
+    on_zoom: Box<dyn Fn(Option<u32>) -> Message + 'a>,
     tiled: TiledImage,
     min_scale: f32,
     max_scale: f32,
     scale_step: f32,
 }
 
-impl TiledCanvas {
+impl<Message> TiledCanvas<'_, Message> {
     fn fitted_size(&self, bounds: Size) -> Size {
         let natural = Size::new(self.tiled.width as f32, self.tiled.height as f32);
         CONTENT_FIT.fit(natural, bounds)
@@ -311,7 +317,7 @@ impl TiledCanvas {
     }
 }
 
-impl Widget<Message, cosmic::Theme, cosmic::Renderer> for TiledCanvas {
+impl<Message> Widget<Message, cosmic::Theme, cosmic::Renderer> for TiledCanvas<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<TiledRevision>()
     }
@@ -456,7 +462,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for TiledCanvas {
             self.geometry.measure.set(Some((fitted, bounds.size())));
             let percent = self.percent(state, bounds.size());
             if percent.is_some() && percent != self.geometry.percent.get() {
-                shell.publish(action(Action::ImageZoomed(self.host, percent)));
+                shell.publish((self.on_zoom)(percent));
             }
         }
     }
@@ -521,25 +527,15 @@ mod tests {
     use super::*;
     #[test]
     fn redraw_keeps_zoom_and_pan_but_fit_and_navigation_reset_them() {
-        use iced::advanced::renderer::Headless;
         use iced::widget::image::{Handle, Viewer, viewer};
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(cosmic::Renderer::new(
-                iced::Font::default(),
-                iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
+        let renderer = crate::tests::headless_renderer();
         let handle = Handle::from_rgba(1, 1, vec![0, 0, 0, 255]);
         let geometry = Geometry::default();
         let element = |revision| {
             resettable(
                 revision,
                 geometry.clone(),
-                ViewerHost::Dialog,
+                |percent| percent,
                 handle.clone(),
                 Viewer::new(handle.clone())
                     .width(Length::Fill)
@@ -589,11 +585,7 @@ mod tests {
         // The wheel tells the toolbar how large the picture is now drawn:
         // the 1 px picture fitted at 200 px, then zoomed in.
         assert!(
-            matches!(
-                messages.as_slice(),
-                [Message::ChatUi(Action::ImageZoomed(ViewerHost::Dialog, Some(percent)))]
-                    if *percent > 20_000
-            ),
+            matches!(messages.as_slice(), [Some(percent)] if *percent > 20_000),
             "{messages:?}"
         );
         assert!(!geometry.fitted());
@@ -629,19 +621,9 @@ mod tests {
 
     #[test]
     fn tiled_canvas_handles_tall_screenshot_zoom_pan_and_reset_without_oversized_textures() {
-        use iced::advanced::renderer::Headless;
         use iced::widget::image::Handle;
 
-        let renderer = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(cosmic::Renderer::new(
-                iced::Font::default(),
-                iced::Pixels(14.0),
-                Some("tiny-skia"),
-            ))
-            .unwrap();
+        let renderer = crate::tests::headless_renderer();
         let handle = Handle::from_rgba(1440, 6000, vec![80u8; 1440 * 6000 * 4]);
         let tiled = TiledImage::from_handle(&handle).expect("tall handle should tile");
         assert!(tiled.is_tiled());
@@ -656,7 +638,7 @@ mod tests {
             resettable_tiled(
                 rev,
                 geometry.clone(),
-                ViewerHost::Dialog,
+                |percent| percent,
                 tiled.clone(),
                 0.1,
                 20.0,
@@ -685,13 +667,7 @@ mod tests {
             &bounds,
         );
         assert!(geometry.state.get().scale() > 1.0);
-        assert!(matches!(
-            messages.as_slice(),
-            [Message::ChatUi(Action::ImageZoomed(
-                ViewerHost::Dialog,
-                Some(_)
-            ))]
-        ));
+        assert!(matches!(messages.as_slice(), [Some(_)]));
 
         // Reset via new revision returns to fitted scale.
         geometry.state.set(viewer::State::default());

@@ -13,7 +13,7 @@ use std::borrow::Cow;
 /// `source` as Markdown whose view shows everything it says, or `None` when
 /// only its own text does. A tag within a line, as in `Vec<String>`, is made
 /// text; other markup the view passes over has no such form.
-pub(super) fn drawable(source: &str) -> Option<Cow<'_, str>> {
+pub fn drawable(source: &str) -> Option<Cow<'_, str>> {
     let shown = tags_as_text(source);
     draws_all(&shown).then_some(shown)
 }

@@ -1492,8 +1492,12 @@ name = "cagents-ui-composer"
 version = "0.0.0"
 dependencies = [
  "cagents",
+ "cagents-source-control",
  "cagents-ui-kit",
  "libcosmic",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1590,6 +1594,7 @@ name = "cagents-ui-transcript"
 version = "0.0.0"
 dependencies = [
  "ab_glyph",
+ "async-channel",
  "blake3",
  "cagents",
  "cagents-ui-kit",
@@ -1599,6 +1604,7 @@ dependencies = [
  "jiff",
  "libc",
  "libcosmic",
+ "memchr",
  "pulldown-cmark",
  "ratex-font",
  "ratex-katex-fonts",
@@ -1610,6 +1616,7 @@ dependencies = [
  "tempfile",
  "tiny-skia 0.11.4",
  "tokio",
+ "tracing",
  "unicase",
  "unicode-linebreak",
  "unicode-segmentation",

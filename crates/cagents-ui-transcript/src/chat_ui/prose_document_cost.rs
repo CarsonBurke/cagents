@@ -1,10 +1,8 @@
 //! What parsing Markdown and publishing it as a prose document cost. Run
 //! alone on fw16, comparing the same optimized build profile and inputs: the
 //! allocator's accounting is process-wide.
-use super::*;
-use markdown::Content;
-use markdown::{Item, Text, census};
-use prose_document::Data;
+use super::markdown::{Content, Item, Text, census};
+use super::prose_document::Data;
 use std::time::Instant;
 
 #[test]
