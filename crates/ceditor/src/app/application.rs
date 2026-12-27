@@ -896,9 +896,14 @@ impl Application for Editor {
                     });
                     Task::batch([task, self.drain(card)])
                 }
-                Message::Repository(RepositoryAction::Review { card, action }) => {
-                    self.handle_review(card, action)
-                }
+                Message::Repository(RepositoryAction::BeginReviewLine {
+                    card,
+                    fence,
+                    anchor,
+                }) => self.handle_review(
+                    card,
+                    pull_request_review::Action::begin_line_comment(fence, anchor),
+                ),
                 Message::Repository(RepositoryAction::ToggleTabFocus { .. })
                 | Message::ToggleTabFocus => {
                     self.tab_moves_focus = !self.tab_moves_focus;
@@ -2830,14 +2835,22 @@ impl Application for Editor {
                 editor.push(toolbar);
                 editor.push(design::horizontal_rule());
             }
+            let tab_id = tab.id;
             editor.push(
                 repository_widget::view_with_review(
-                    tab.id,
+                    tab_id,
                     &tab.runtime,
                     tab.review.is_open().then_some(&tab.review),
                     self.shortcuts.tab_focus(self.tab_moves_focus),
                 )
-                .map(Message::Repository),
+                .map(move |action| match action {
+                    repository_widget::DiffViewAction::Repository(action) => {
+                        Message::Repository(*action)
+                    }
+                    repository_widget::DiffViewAction::Review(action) => {
+                        Message::PullRequestReview(tab_id, action)
+                    }
+                }),
             );
             // The review's own list says so while it is on screen.
             let listed = self.sidebar_mounted()

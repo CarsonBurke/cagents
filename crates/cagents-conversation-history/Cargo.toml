@@ -21,6 +21,7 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false }
+cagents-project-trust = { path = "../cagents-project-trust" }
 jiff = { workspace = true, optional = true }
 libc.workspace = true
 memchr.workspace = true

@@ -1,27 +1,11 @@
 //! Literal user text prepared by the existing admitted transcript worker.
 use super::*;
-
-pub(super) const QUEUE_PREVIEW_BYTES: usize = 480;
-/// Called once at explicit local submission, or for an already bounded
-/// provider queue source. Views receive this small immutable string.
-///
-/// Quoted lines are left to the row's hover; a message of them alone is
-/// named by them.
-pub(super) fn queue_preview(text: &str) -> String {
-    let (quotes, words) = quotes::parts(text);
-    let names;
-    let text = if words.trim().is_empty() {
-        names = quotes
-            .iter()
-            .map(quotes::Quote::name)
-            .collect::<Vec<_>>()
-            .join("; ");
-        &names
-    } else {
-        words.trim()
-    };
-    text[..text.floor_char_boundary(QUEUE_PREVIEW_BYTES)].to_owned()
-}
+#[cfg(test)]
+pub(super) use cagents_ui_transcript::chat_ui::prompt_text::{NOTICE_CHARS, NOTICE_LINES};
+pub(super) use cagents_ui_transcript::chat_ui::prompt_text::{
+    Prepared, PreviewPolicy, QUEUE_PREVIEW_BYTES, preview, queue_preview, quote_index, quote_part,
+    quote_path,
+};
 pub struct QueuePreview {
     pub(super) source: Arc<LocalSource>,
     pub(super) preview: Arc<str>,
@@ -175,193 +159,9 @@ impl Drop for LocalPresentation {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum PreviewPolicy {
-    User,
-    Notice,
-}
-
-/// The part of a sent message's row that its `index`th quote is.
-pub(super) fn quote_part(index: usize) -> String {
-    format!("{QUOTE_PART}{index}")
-}
-
-const QUOTE_PART: &str = "quote-";
-
-/// Which quote `part` is, if [`quote_part`] named it.
-pub(super) fn quote_index(part: &str) -> Option<usize> {
-    part.strip_prefix(QUOTE_PART)?.parse().ok()
-}
-
-/// The block of a message's text that its `index`th quote's lines are, for
-/// selection and Find.
-pub(super) fn quote_path(index: usize) -> [u32; 2] {
-    [10, index as u32]
-}
-
-pub(super) struct Prepared {
-    /// The text in full, without the lines it quotes.
-    pub(super) full: markdown::Text,
-    preview: markdown::Text,
-    /// There is more to show than the preview has.
-    pub(super) long: bool,
-    /// The lines it quotes, which their chips show.
-    pub(super) quotes: Vec<quotes::Quote>,
-    #[cfg(test)]
-    pub(super) created_on: std::thread::ThreadId,
-}
-impl Prepared {
-    pub(super) fn new(body: &str, cancelled: &AtomicBool) -> Result<Box<Self>, String> {
-        Self::with_policy(body, PreviewPolicy::User, cancelled)
-    }
-    pub(super) fn with_policy(
-        body: &str,
-        policy: PreviewPolicy,
-        cancelled: &AtomicBool,
-    ) -> Result<Box<Self>, String> {
-        let check = || {
-            if cancelled.load(Ordering::Acquire) {
-                Err("Message loading was cancelled.".to_owned())
-            } else {
-                Ok(())
-            }
-        };
-        check()?;
-        let mut quotes = Vec::new();
-        let mut body = body;
-        let (preview, long) = match policy {
-            PreviewPolicy::User => {
-                let words;
-                (quotes, words) = quotes::parts(body);
-                if !quotes.is_empty() {
-                    body = words.trim();
-                }
-                preview(body)
-            }
-            PreviewPolicy::Notice => {
-                let long = body.lines().take(view::NOTICE_LINES + 1).count() > view::NOTICE_LINES
-                    || body.chars().nth(view::NOTICE_CHARS).is_some();
-                (
-                    if long {
-                        body.lines()
-                            .take(view::NOTICE_LINES)
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                            .chars()
-                            .take(view::NOTICE_CHARS)
-                            .collect()
-                    } else {
-                        String::new()
-                    },
-                    long,
-                )
-            }
-        };
-        let full = markdown::Text::literal(body.to_owned());
-        full.plain();
-        check()?;
-        full.plain_prefixes();
-        let preview = if long {
-            markdown::Text::literal(preview)
-        } else {
-            full.clone()
-        };
-        preview.plain();
-        preview.plain_prefixes();
-        check()?;
-        Ok(Box::new(Self {
-            full,
-            preview,
-            long,
-            quotes,
-            #[cfg(test)]
-            created_on: std::thread::current().id(),
-        }))
-    }
-    /// Whether it has nothing to show beside the chips of its quotes.
-    pub(super) fn only_quotes(&self) -> bool {
-        !self.quotes.is_empty() && self.full.is_empty()
-    }
-    pub(super) fn shown(&self, expanded: bool) -> &markdown::Text {
-        if !self.long || expanded {
-            &self.full
-        } else {
-            &self.preview
-        }
-    }
-    pub(super) fn retained_bytes(&self) -> usize {
-        // Exposed literal raw/plain backing, not allocator or renderer totals.
-        self.full.len().saturating_mul(2)
-            + if self.long {
-                self.preview.len().saturating_mul(2)
-            } else {
-                0
-            }
-            + self
-                .quotes
-                .iter()
-                .map(quotes::Quote::retained_bytes)
-                .sum::<usize>()
-    }
-}
-
-/// The old preview semantics with a hard bound on the bytes inspected/copied.
-/// More than 2000 characters is already long. Otherwise the complete source
-/// has at most 8000 UTF-8 bytes and the line count is bounded as well.
-/// A collapsed first-12-line preview removes at most twelve CR characters;
-/// 2024 source characters therefore contain its first 2000 output characters.
-pub(super) fn preview(body: &str) -> (String, bool) {
-    let long = body.chars().take(2001).count() > 2000 || body.lines().take(13).count() > 12;
-    if !long {
-        return (body.to_owned(), false);
-    }
-    let bounded: String = body.chars().take(2024).collect();
-    let preview = bounded
-        .lines()
-        .take(12)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .chars()
-        .take(2000)
-        .collect();
-    (preview, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const QUOTE: &str = "About src/a.rs:3, in the staged changes:\n\n```rs\nlet a = 1;\n```\n\n";
-
-    /// A sent message leaves what it quotes to its chips, also opened whole.
-    #[test]
-    fn a_sent_message_leaves_its_quotes_to_their_chips() {
-        let never = AtomicBool::new(false);
-        let asked = format!("{QUOTE}Why one?");
-        let prompt = Prepared::new(&asked, &never).unwrap();
-        assert!(!prompt.long && !prompt.only_quotes());
-        assert_eq!(prompt.quotes.len(), 1);
-        assert_eq!(&*prompt.shown(false).plain(), "Why one?");
-        assert_eq!(&*prompt.shown(true).plain(), "Why one?");
-
-        let question = "One line of a long question.\n".repeat(20);
-        let long = Prepared::new(&format!("{QUOTE}{question}"), &never).unwrap();
-        assert!(long.long);
-        assert_eq!(&*long.shown(false).plain(), super::preview(&question).0);
-        assert_eq!(&*long.shown(true).plain(), question.trim());
-
-        let alone = Prepared::new(QUOTE.trim_end(), &never).unwrap();
-        assert!(alone.only_quotes());
-        let plain = Prepared::new("Just words", &never).unwrap();
-        assert!(!plain.long && !plain.only_quotes());
-        assert_eq!(&*plain.shown(false).plain(), "Just words");
-    }
-
-    #[test]
-    fn a_waiting_message_reads_by_its_words_and_else_by_what_it_quotes() {
-        assert_eq!(queue_preview(&format!("{QUOTE}Why one?\n")), "Why one?");
-        assert_eq!(queue_preview(QUOTE), "src/a.rs, line 3, staged");
-    }
 
     #[test]
     fn compact_queue_previews_keep_meaningful_text_after_whitespace_and_files_only_empty() {
@@ -436,37 +236,5 @@ mod tests {
                 .is_none(),
             "malformed queue length cannot bypass aggregate source limits"
         );
-    }
-
-    #[test]
-    fn bounded_preview_matches_literal_legacy_semantics_at_unicode_and_crlf_boundaries() {
-        for body in [
-            String::new(),
-            "literal **not bold** [no link](https://invalid.test)".into(),
-            "x".repeat(2000),
-            "x".repeat(2001),
-            "👩‍💻".repeat(1000),
-            "line\r\n".repeat(12),
-            "line\r\n".repeat(13),
-            "\r\n".repeat(1000),
-            format!("{}\r\n{}", "x".repeat(1999), "z".repeat(4096)),
-            format!("{}\r\n{}", "x".repeat(2000), "z".repeat(4096)),
-            format!("{}\n{}", "line\r\n".repeat(11), "x".repeat(65_536)),
-            "\r".repeat(65_536),
-        ] {
-            let long = body.lines().count() > 12 || body.chars().count() > 2000;
-            let legacy = if long {
-                body.lines()
-                    .take(12)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-                    .chars()
-                    .take(2000)
-                    .collect()
-            } else {
-                body.clone()
-            };
-            assert_eq!(preview(&body), (legacy, long));
-        }
     }
 }

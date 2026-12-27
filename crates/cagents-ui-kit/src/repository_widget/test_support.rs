@@ -347,3 +347,179 @@ pub async fn finish(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction
     );
     trace
 }
+
+/// A repository runtime positioned on a diff of `notes.txt`, for review
+/// integration tests in `cagents-ui-review`.
+pub fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
+    let mut runtime = RepositoryRuntime::new(RepositoryView {
+        project: crate::model::ProjectId::new(),
+        repository: PathBuf::from("/repo"),
+        worktree: PathBuf::from("/repo"),
+        selected_file: None,
+        reveal: None,
+    });
+    let file = RepositoryFile {
+        path: PathBuf::from("notes.txt"),
+        unstaged: true,
+        status: Some(" M".into()),
+        ..RepositoryFile::default()
+    };
+    runtime.files = FileListState::Ready(vec![file.clone()]);
+    runtime.selected = Some(file);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.diff_basis = DiffBasis::IndexToWorktree;
+    let identity = runtime.current_identity(card, PathBuf::from("notes.txt"));
+    (runtime, identity)
+}
+
+/// Marks the currently open editable document dirty or clean.
+pub fn set_document_dirty(runtime: &mut RepositoryRuntime, dirty: bool) {
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        panic!("the fixture opens a text file");
+    };
+    document.dirty = dirty;
+}
+
+/// Delivers a committed diff result for `path` at `basis`.
+pub fn read_committed_diff(
+    runtime: &mut RepositoryRuntime,
+    card: CardId,
+    path: &str,
+    basis: &DiffBasis,
+    old: &str,
+    new: &str,
+) {
+    drop(runtime.update(RepositoryAction::OpenCommittedFile {
+        card,
+        path: RepoPath::parse(path).unwrap(),
+        old_path: None,
+        basis: basis.clone(),
+    }));
+    let model = crate::diff_view::build_diff(old, new);
+    runtime.set_diff_state(
+        basis.clone(),
+        DiffState::ready(RenderedDiff::Text {
+            model: Arc::new(model),
+            old_label: "HEAD".into(),
+            new_label: "Index".into(),
+        }),
+    );
+}
+
+/// Installs an empty added file comparison on `runtime`.
+pub fn show_empty_added_diff(runtime: &mut RepositoryRuntime) {
+    let rendered = RenderedDiff::from_content(
+        crate::repository::DiffContent::Comparison {
+            old: crate::repository::DiffSide::Absent,
+            new: crate::repository::DiffSide::Text {
+                text: String::new(),
+                bytes: 0,
+                executable: false,
+            },
+            old_label: "HEAD".into(),
+            new_label: "Index".into(),
+        },
+        Path::new("notes.txt"),
+        crate::settings::SyntaxTheme::Auto,
+        Font::MONOSPACE,
+        &CancellationToken::new(),
+    );
+    let basis = runtime.diff_basis.clone();
+    runtime.set_diff_state(basis, DiffState::ready(rendered));
+}
+
+/// Installs a whitespace-ignored diff model on `runtime`'s current basis.
+pub fn set_unspaced_diff(runtime: &mut RepositoryRuntime, old: &str, new: &str) {
+    let model = build_working_diff(
+        Arc::from(old),
+        Arc::from(new),
+        Path::new("notes.txt"),
+        crate::settings::SyntaxTheme::Auto,
+        Font::MONOSPACE,
+        true,
+        &CancellationToken::new(),
+    )
+    .expect("not cancelled");
+    let basis = runtime.diff_basis.clone();
+    runtime.set_diff_state(
+        basis,
+        DiffState::ready(RenderedDiff::Text {
+            model: Arc::new(model),
+            old_label: "Base".into(),
+            new_label: "Head".into(),
+        }),
+    );
+}
+
+/// Whether `runtime` currently holds a Shift-click review-line anchor.
+pub fn has_review_line_anchor(runtime: &RepositoryRuntime) -> bool {
+    runtime.review_line_anchor.is_some()
+}
+
+/// Builds the current async identity for `(card, path)` on `runtime`.
+pub fn current_identity(runtime: &RepositoryRuntime, card: CardId, path: PathBuf) -> AsyncIdentity {
+    runtime.current_identity(card, path)
+}
+
+/// Whether `runtime` currently renders diff text rows on screen.
+pub fn diff_text_visible(runtime: &RepositoryRuntime) -> bool {
+    runtime.diff_text_visible()
+}
+
+/// The gutter line-comment action `DiffReviewContext` offers for `(old, new)`.
+pub fn review_line_action<R: DiffReviewHost>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    review: &R,
+    path: &str,
+    model: &DiffModel,
+    old: Option<u32>,
+    new: Option<u32>,
+) -> Option<RepositoryAction> {
+    DiffReviewContext::new(card, runtime, review, path, model).line_action(old, new)
+}
+
+/// `(has_annotation(old, new), has_leading_annotation)` from `DiffReviewContext`.
+pub fn review_annotation_slots<R: DiffReviewHost>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    review: &R,
+    path: &str,
+    model: &DiffModel,
+    old: Option<u32>,
+    new: Option<u32>,
+) -> (bool, bool) {
+    let context = DiffReviewContext::new(card, runtime, review, path, model);
+    (
+        context.has_annotation(old, new),
+        context.has_leading_annotation(),
+    )
+}
+
+/// Accessibility labels rendered by `view_with_review` for `runtime` and `review`.
+pub fn review_view_labels<R: DiffReviewHost>(
+    card: CardId,
+    runtime: &RepositoryRuntime,
+    review: Option<&R>,
+) -> Vec<String> {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let mut element = view_with_review(card, runtime, review, TabFocus::default());
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 800.0)),
+    );
+    let nodes =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    nodes
+        .root()
+        .iter()
+        .chain(nodes.children())
+        .filter_map(|node| node.node().label().map(str::to_owned))
+        .collect()
+}

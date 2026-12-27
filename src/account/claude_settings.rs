@@ -20,12 +20,14 @@ use crate::agent::Provider;
 /// The file, in a Claude home, that this module reads.
 pub const FILE: &str = "settings.json";
 /// The variable holding a plan's own long-lived token.
-pub(crate) const PLAN_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+pub const PLAN_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// The setting naming a command that prints a key.
 const KEY_HELPER: &str = "apiKeyHelper";
 /// The keys and tokens that can be meant for a gateway.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) const CREDENTIALS: [&str; 3] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", KEY_HELPER];
+pub const CREDENTIALS: [&str; 3] = ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", KEY_HELPER];
+/// Where Claude's own API requests go unless told otherwise; naming it as
+/// `ANTHROPIC_BASE_URL` is not a third-party gateway.
+pub const CLAUDE_ADDRESS: &str = "https://api.anthropic.com";
 /// The object of environment variables Claude Code sets for itself.
 const ENVIRONMENT: &str = "env";
 
@@ -51,8 +53,8 @@ pub(super) const DECIDING: [&str; 12] = [
 /// Where requests go, and what goes with them. They would send the new
 /// sign-in to that address.
 const GATEWAY: [&str; 2] = [ADDRESS, HEADERS];
-pub(crate) const ADDRESS: &str = "ANTHROPIC_BASE_URL";
-pub(crate) const HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
+pub const ADDRESS: &str = "ANTHROPIC_BASE_URL";
+pub const HEADERS: &str = "ANTHROPIC_CUSTOM_HEADERS";
 /// The setting that allows one way to sign in. The Console's, for one, is
 /// charged per use.
 const LOGIN_METHOD: &str = "forceLoginMethod";
@@ -66,7 +68,6 @@ const LOGIN_ORGANIZATION: &str = "forceLoginOrgUUID";
 const HEADERS_HELPER: &str = "customHeadersHelper";
 /// The headers that say who asks, and so who pays. Any other one a gateway
 /// may want goes along with the account's own sign-in.
-#[cfg(any(test, feature = "ui", feature = "host"))]
 const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "x-api-key", "proxy-authorization"];
 /// The settings that leave open who is charged: they have requests, or the
 /// sign-in itself, go through another address, or can put another credential
@@ -75,8 +76,7 @@ const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "x-api-key", "proxy-auth
 const REDIRECTS: [&str; 4] = [ADDRESS, LOGIN_GATEWAY, HEADERS_HELPER, HEADERS];
 /// The variable that names the folder of profiles. The one active in there can
 /// come before the account's sign-in.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) const PROFILES: &str = "ANTHROPIC_CONFIG_DIR";
+pub const PROFILES: &str = "ANTHROPIC_CONFIG_DIR";
 // The names here, and those in `credential_overrides`, are all that the
 // documentation of Claude Code gave for who pays and where requests go, as of
 // 2.1.317: code.claude.com/docs/en/env-vars, and "Authentication and
@@ -86,7 +86,6 @@ pub(crate) const PROFILES: &str = "ANTHROPIC_CONFIG_DIR";
 /// The settings naming a command that signs in to a cloud provider.
 const CLOUD_SIGN_INS: [&str; 3] = ["awsAuthRefresh", "awsCredentialExport", "gcpAuthRefresh"];
 /// The variables that say where a cloud provider's requests go.
-#[cfg(any(feature = "ui", feature = "host"))]
 const CLOUD_ADDRESSES: [&str; 7] = [
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_BEDROCK_MANTLE_BASE_URL",
@@ -97,12 +96,10 @@ const CLOUD_ADDRESSES: [&str; 7] = [
     FOUNDRY_RESOURCE,
 ];
 /// The variable that names the server of a Foundry account by its first part.
-#[cfg(any(feature = "ui", feature = "host"))]
 const FOUNDRY_RESOURCE: &str = "ANTHROPIC_FOUNDRY_RESOURCE";
 /// The variables that say who pays a cloud provider, or that a gateway signs
 /// in to it, among those that only Claude Code reads. The cloud's own, such as
 /// an AWS profile or access key, are for the project's tools too.
-#[cfg(any(feature = "ui", feature = "host"))]
 const CLOUD_PAYERS: [&str; 15] = [
     "AWS_BEARER_TOKEN_BEDROCK",
     "ANTHROPIC_AWS_API_KEY",
@@ -124,7 +121,7 @@ const CLOUD_PAYERS: [&str; 15] = [
 pub(crate) const MODEL: &str = "model";
 /// The settings that name a model. A cloud provider or gateway has names of
 /// its own, which mean nothing to a plan.
-pub(crate) const MODELS: [&str; 10] = [
+pub const MODELS: [&str; 10] = [
     MODEL,
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_MODEL",
@@ -162,7 +159,7 @@ const TOP_LEVEL: [&str; 9] = [
 
 /// The settings in `bytes`, or `None` when they aren't a JSON object. An
 /// empty file sets nothing.
-pub(crate) fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
+pub fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
     let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Some(Map::new());
@@ -171,7 +168,7 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Map<String, Value>> {
 }
 
 /// What `settings` give `name`, even where that is nothing to act on.
-pub(crate) fn value<'a>(settings: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
+pub fn value<'a>(settings: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
     if TOP_LEVEL.contains(&name) {
         settings.get(name)
     } else {
@@ -179,9 +176,14 @@ pub(crate) fn value<'a>(settings: &'a Map<String, Value>, name: &str) -> Option<
     }
 }
 
+/// Whether the variable `name` says where requests go.
+pub fn is_route(name: &str) -> bool {
+    name == ADDRESS || name.starts_with("CLAUDE_CODE_USE_")
+}
+
 /// Whether `settings` gives `name` a value Claude Code would act on. An empty
 /// one is no key, and a cloud provider's switch can be turned off.
-pub(crate) fn is_set(settings: &Map<String, Value>, name: &str) -> bool {
+pub fn is_set(settings: &Map<String, Value>, name: &str) -> bool {
     let text = match value(settings, name) {
         Some(Value::String(text)) => Cow::Borrowed(text.as_str()),
         Some(Value::Number(number)) => Cow::Owned(number.to_string()),
@@ -195,11 +197,10 @@ pub(crate) fn is_set(settings: &Map<String, Value>, name: &str) -> bool {
 pub(super) fn takes_effect(name: &str, text: &str) -> bool {
     let text = text.trim();
     // Claude's own address is no gateway.
-    #[cfg(any(feature = "ui", feature = "host"))]
     if name == ADDRESS
         && text
             .trim_end_matches('/')
-            .eq_ignore_ascii_case(super::probe::CLAUDE_ADDRESS)
+            .eq_ignore_ascii_case(CLAUDE_ADDRESS)
     {
         return false;
     }
@@ -223,8 +224,7 @@ pub(super) fn takes_effect(name: &str, text: &str) -> bool {
 
 /// The settings that say who pays for a chat and where its requests go, and
 /// count for one that is already signed in.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn payer_names() -> impl Iterator<Item = &'static str> {
+pub fn payer_names() -> impl Iterator<Item = &'static str> {
     credential_overrides(Provider::Claude)
         .iter()
         .copied()
@@ -239,8 +239,7 @@ pub(crate) fn payer_names() -> impl Iterator<Item = &'static str> {
 
 /// Whether `name` is one of [`payer_names`] that says nothing of who pays
 /// until a cloud provider [is on](turns_on_a_cloud).
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn needs_a_cloud(name: &str) -> bool {
+pub fn needs_a_cloud(name: &str) -> bool {
     CLOUD_PAYERS.contains(&name)
         || CLOUD_ADDRESSES.contains(&name)
         || CLOUD_SIGN_INS.contains(&name)
@@ -248,8 +247,7 @@ pub(crate) fn needs_a_cloud(name: &str) -> bool {
 
 /// Whether `settings` have a cloud provider do the work, or a profile or
 /// federation rule sign in, which may name a workspace too.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn turns_on_a_cloud(settings: &Map<String, Value>) -> bool {
+pub fn turns_on_a_cloud(settings: &Map<String, Value>) -> bool {
     credential_overrides(Provider::Claude).iter().any(|name| {
         (name.starts_with("CLAUDE_CODE_USE_")
             || matches!(*name, "ANTHROPIC_PROFILE" | "ANTHROPIC_FEDERATION_RULE_ID"))
@@ -259,8 +257,7 @@ pub(crate) fn turns_on_a_cloud(settings: &Map<String, Value>) -> bool {
 
 /// The address `settings` give by `name`, where that is one that says where
 /// requests go. It may hold a password.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn address(settings: &Map<String, Value>, name: &str) -> Option<String> {
+pub fn address(settings: &Map<String, Value>, name: &str) -> Option<String> {
     let address = value(settings, name)?.as_str()?.trim();
     if name == FOUNDRY_RESOURCE {
         Some(format!("https://{address}.services.ai.azure.com"))
@@ -270,8 +267,7 @@ pub(crate) fn address(settings: &Map<String, Value>, name: &str) -> Option<Strin
 }
 
 /// Has `settings` give `name` this `value`.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn put(settings: &mut Map<String, Value>, name: &str, value: Value) {
+pub fn put(settings: &mut Map<String, Value>, name: &str, value: Value) {
     if TOP_LEVEL.contains(&name) {
         settings.insert(name.to_owned(), value);
     } else if let Value::Object(environment) = settings
@@ -328,8 +324,7 @@ fn read(home: &Path) -> Option<Map<String, Value>> {
 }
 
 /// Whether the custom headers `settings` set carry a credential.
-#[cfg(any(test, feature = "ui", feature = "host"))]
-pub(crate) fn sends_a_credential(settings: &Map<String, Value>) -> bool {
+pub fn sends_a_credential(settings: &Map<String, Value>) -> bool {
     settings
         .get(ENVIRONMENT)
         .and_then(|environment| environment.get(HEADERS)?.as_str())
@@ -339,21 +334,18 @@ pub(crate) fn sends_a_credential(settings: &Map<String, Value>) -> bool {
 /// Whether the custom headers `settings` set take the place of the account's
 /// own sign-in. Claude Code sends that beside any other header, as measured
 /// with 2.1.317.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn replaces_the_sign_in(settings: &Map<String, Value>) -> bool {
+pub fn replaces_the_sign_in(settings: &Map<String, Value>) -> bool {
     value(settings, HEADERS)
         .and_then(Value::as_str)
         .is_some_and(|headers| carry(headers, &["authorization"]))
 }
 
 /// Whether custom `headers`, lines of a name and a value, carry a credential.
-#[cfg(any(test, feature = "ui", feature = "host"))]
 pub(super) fn carry_a_credential(headers: &str) -> bool {
     carry(headers, &CREDENTIAL_HEADERS)
 }
 
 /// Whether custom `headers` give one of these `names` a value.
-#[cfg(any(test, feature = "ui", feature = "host"))]
 fn carry(headers: &str, names: &[&str]) -> bool {
     headers.lines().any(|header| {
         header.split_once(':').is_some_and(|(name, value)| {

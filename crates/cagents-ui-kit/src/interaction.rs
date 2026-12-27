@@ -60,9 +60,9 @@ pub use reveal_focus::{
     reveal_group, reveal_group_in_view,
 };
 mod row_focus;
-pub use row_focus::retain_row_focus;
-pub(crate) use row_focus::{
-    Passing, RowKind, RowMark, focus_row, mark_hash, marked_control, passing_control, row_content,
+pub(crate) use row_focus::{Passing, passing_control};
+pub use row_focus::{
+    RowKind, RowMark, focus_row, mark_hash, marked_control, retain_row_focus, row_content,
 };
 mod focus_fallback;
 pub use focus_fallback::{

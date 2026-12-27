@@ -3,13 +3,11 @@
 //! this computer's own answers are neither shown nor written.
 
 use super::*;
-use cagents::{
-    device_service::{
-        Unanswered,
-        project_trust::{Answers, Reply, Request, ask_device},
-    },
-    project_trust,
+use cagents::device_service::{
+    Unanswered,
+    project_trust::{Answers, Reply, Request, ask_device},
 };
+use cagents_project_trust as project_trust;
 use cagents_ui_settings::{DeviceAnswers, Trust};
 
 /// How long a request may take, with the connection it's made on.

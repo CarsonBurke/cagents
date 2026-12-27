@@ -477,7 +477,7 @@ impl Page {
                     popover_item(
                         Icon::Delete.handle(),
                         "Dismiss and delete worktree…",
-                        "Asks first, as deleting any worktree does",
+                        "",
                         Action::Discard {
                             delete_worktree: true,
                         },
@@ -1174,7 +1174,7 @@ impl Page {
                         if unusable {
                             "Not ready to use; set it up in Settings"
                         } else {
-                            "In its worktree and channel"
+                            ""
                         },
                         chosen,
                         Action::Destination(Destination::New(Some(provider))),

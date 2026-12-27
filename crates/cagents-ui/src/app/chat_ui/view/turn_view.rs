@@ -1711,7 +1711,7 @@ impl Runtime {
                 )
             });
             let mut controls = Vec::new();
-            // Already sent, it can only be copied.
+            // Already with the agent, it can only be copied.
             let with_agent = queued.delivery == chat::QueueDelivery::WithAgent;
             if caps.queue_start && !with_agent {
                 controls.push(QueueControl {
@@ -1927,7 +1927,7 @@ impl Runtime {
             return None;
         }
         let count = rows.len();
-        let (label, status) = self.queue_heading(count);
+        let (label, status) = self.queue_heading();
         let status = status.filter(|_| own > 0);
         let send_now = self.send_now_control(transitioning, enter_sends, count, width);
         let padding = [step::GAP_XS, COMPOSER_TOOLBAR_PADDING];
@@ -2096,8 +2096,6 @@ impl Runtime {
                 let says = match row.timing {
                     _ if theirs => true,
                     QueueTiming::Unconfirmed(_) => true,
-                    // Beside others that still wait, it says it does not.
-                    QueueTiming::WithAgent => first.is_some(),
                     _ => waits && (mixed || (place == 1 && !heading_says)),
                 };
                 let ends = QueueRowEnds {
@@ -3200,7 +3198,7 @@ impl Runtime {
         };
         // The answer is kept on the computer the chat runs on.
         let offered =
-            cagents::project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
+            cagents_project_trust::payer::offered(item).filter(|_| !crate::device::is_remote());
         let body = match offered {
             Some((project, entry)) => {
                 let answer = Action::UseProjectPayer(project.to_owned(), entry.to_owned());
