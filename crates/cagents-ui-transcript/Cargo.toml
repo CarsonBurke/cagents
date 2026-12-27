@@ -21,6 +21,7 @@ workspace = true
 # editing the application does not recheck them. Never Ghostty or CEF.
 [features]
 default = []
+development = ["cagents/development", "cagents-ui-kit/development"]
 # Test helpers the application's tests also use.
 test-support = ["cagents/test-support", "cagents-ui-kit/test-support"]
 
@@ -29,9 +30,11 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-pull-request-signals = { path = "../cagents-pull-request-signals" }
 cagents-ui-kit = { path = "../cagents-ui-kit" }
 # Glyph outlines for math, from the KaTeX fonts; the UI graph already has it.
 ab_glyph = "0.2.32"
+async-channel.workspace = true
 blake3.workspace = true
 iced_accessibility.workspace = true
 jiff.workspace = true
@@ -39,6 +42,7 @@ image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ic
 imbl = "7.0.2"
 libc.workspace = true
 libcosmic = { workspace = true, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
+memchr.workspace = true
 pulldown-cmark.workspace = true
 # Math typesetting: RaTeX, a Rust port of KaTeX, with KaTeX's fonts embedded.
 # Without mhchem, whose chemistry notation brings two regex engines.
@@ -48,11 +52,13 @@ ratex-layout = { version = "0.1.16", default-features = false }
 ratex-parser = { version = "0.1.16", default-features = false }
 ratex-types = "0.1.16"
 serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
 # Math rasters; the UI graph already has it, through libcosmic.
 tiny-skia = "0.11.4"
 # `signal` only as the application selects it: built alone, this crate then
 # shares tokio, and libcosmic above it, with the application's lane.
-tokio = { workspace = true, features = ["signal", "sync"] }
+tokio = { workspace = true, features = ["signal", "sync", "time"] }
+tracing.workspace = true
 unicase = "2.9"
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true

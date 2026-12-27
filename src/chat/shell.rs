@@ -15,48 +15,48 @@
 
 /// One command of a pipeline or list, with its words unquoted.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct Simple {
+pub struct Simple {
     /// The command and its arguments, after any `NAME=value` prefixes.
-    pub(crate) argv: Vec<String>,
+    pub argv: Vec<String>,
     /// What the command reads on standard input, where the line says.
-    pub(crate) stdin: Stdin,
+    pub stdin: Stdin,
     /// Whether it runs only if the command before it failed, as after `||`,
     /// so the line does not say that it ran.
-    pub(crate) guarded: bool,
+    pub guarded: bool,
     /// Whether it sends output into a file, which no other field records:
     /// a redirection that writes, past `/dev/null` and a descriptor, its own
     /// or that of a bare redirection beside it, as in `> f; cat a`.
-    pub(crate) writes: bool,
+    pub writes: bool,
     /// Whether something besides its words runs another program: a
     /// substitution in a `NAME=value` prefix, a redirection's target or a
     /// heredoc, or a prefix naming a program the command will start, such
     /// as `LESSOPEN` or `PAGER`; or a bare assignment beside it that
     /// substitutes, as in `X=$(make); cat a`.
-    pub(crate) runs_hidden: bool,
+    pub runs_hidden: bool,
     /// How a command with visible output can hand off to the next command.
-    pub(crate) output_link: OutputLink,
+    pub output_link: OutputLink,
     /// Whether its standard output goes elsewhere than the line's: into a
     /// file, `/dev/null` or another descriptor.
-    pub(crate) hides_output: bool,
+    pub hides_output: bool,
     /// The files its redirections write, as the line names them.
-    pub(crate) targets: Vec<String>,
+    pub targets: Vec<String>,
     /// Whether it runs in the background, as before `&`, alongside what
     /// follows it.
-    pub(crate) background: bool,
+    pub background: bool,
     /// Whether what follows it runs only if it succeeded, as after `&&`,
     /// wherever its output goes.
-    pub(crate) required: bool,
+    pub required: bool,
     /// Whether it is in a subshell, `(…)`, whose operators the line keeps no
     /// record of.
-    pub(crate) grouped: bool,
+    pub grouped: bool,
     /// How many subshells start with it, and how many end with it: what a
     /// `cd` in one changes ends with it.
-    pub(crate) opens: usize,
-    pub(crate) closes: usize,
+    pub opens: usize,
+    pub closes: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum OutputLink {
+pub enum OutputLink {
     #[default]
     None,
     Pipe,
@@ -65,7 +65,7 @@ pub(crate) enum OutputLink {
 
 /// Whether `word` holds a substitution, which runs a command the line names
 /// only as text: `$(…)`, backticks, `<(…)` or `>(…)`.
-pub(crate) fn substitutes(word: &str) -> bool {
+pub fn substitutes(word: &str) -> bool {
     word.contains("$(") || word.contains('`') || word.contains("<(") || word.contains(">(")
 }
 
@@ -86,7 +86,7 @@ const PROGRAM_VARIABLES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) enum Stdin {
+pub enum Stdin {
     /// Inherited, or from somewhere the line does not show.
     #[default]
     Unknown,
@@ -162,8 +162,7 @@ fn unrolled_at(line: &str, depth: usize) -> Option<Vec<Simple>> {
 /// as [`unrolled_commands`] does, also where what reads its output is piped
 /// after it. A word with a space in it is not read: unquoted, a shell splits
 /// it, and the words don't show whether it was.
-#[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn loop_passes(line: &str, depth: usize) -> Option<Vec<Simple>> {
+pub fn loop_passes(line: &str, depth: usize) -> Option<Vec<Simple>> {
     let (simples, _) = list(line, depth)?;
     let splits = simples.iter().any(|simple| {
         simple.argv[0] == "for"
@@ -221,7 +220,7 @@ fn unwrap_scripts(simples: Vec<Simple>, depth: usize, unrolling: bool) -> Option
 
 /// A shell list before expanding its shell wrappers. The optional index is
 /// the command whose status and visible output can describe the whole list.
-pub(crate) fn simple_commands(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
+pub fn simple_commands(line: &str, depth: usize) -> Option<(Vec<Simple>, Option<usize>)> {
     let (simples, result) = list(line, depth)?;
     if simples.iter().any(is_reserved) {
         return None;
@@ -568,7 +567,7 @@ fn substitute(word: &str, name: &str, value: &str) -> String {
 }
 
 /// The script of `sh -c SCRIPT`, `bash -lc SCRIPT` and the like.
-pub(crate) fn script(argv: &[String]) -> Option<&str> {
+pub fn script(argv: &[String]) -> Option<&str> {
     let (program, arguments) = argv.split_first()?;
     if !matches!(
         program.rsplit('/').next(),

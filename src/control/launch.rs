@@ -213,7 +213,7 @@ pub fn spawn_ui_process(command: &mut Command) -> io::Result<Option<String>> {
 
 /// The window program `program`, to run beside this process and outlive it.
 #[cfg(feature = "ui")]
-pub(crate) fn window_program(program: &crate::window_words::Program) -> Command {
+pub fn window_program(program: &crate::window_words::Program) -> Command {
     let mut command = Command::new(&program.program);
     command.args(&program.arguments);
     crate::install_guard::sanitize_child_environment(&mut command);

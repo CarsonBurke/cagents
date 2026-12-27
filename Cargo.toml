@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
+members = [".", "crates/cagents-build-meta", "crates/cagents-cli", "crates/cagents-daemon-process", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-project-trust", "crates/cagents-pull-request-signals", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-automation", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-review", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-ui-work", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -94,7 +94,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c255
 
 [package]
 name = "cagents"
-version = "0.2.22"
+version = "0.2.23"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -133,20 +133,20 @@ host = [
     "dep:hmac",
     "dep:ignore",
     "dep:image",
-    "dep:ksni",
     "dep:memchr",
     "dep:rusqlite",
     "dep:tokio",
     "tokio/net",
     "dep:tracing-subscriber",
     "dep:tungstenite",
-    "dep:zstd",
     # What the daemon's own packages turn on in crates this library uses.
     # Naming it here gives every host command the same library to compile;
     # otherwise each selection of packages resolves, and builds, its own.
     # `check:isolation` compares the commands.
     "dep:percent-encoding",
+    "dep:zbus",
     "dep:zeroize",
+    "dep:zstd",
     "image/gif",
     "image/jpeg",
     "image/webp",
@@ -175,6 +175,9 @@ name = "enrich-shared-terminal-hint"
 required-features = ["ui"]
 
 [dependencies]
+# Build metadata and stated-version helpers shared by the workspace's build
+# scripts and executables.
+cagents-build-meta = { path = "crates/cagents-build-meta" }
 # The phone's stable API, which `cagents daemon bridge --mobile` serves.
 cagents-mobile-api = { path = "crates/mobile-api" }
 # Descriptors, processes, locks and safe filesystem operations, re-exported
@@ -233,6 +236,7 @@ num-traits = { version = "0.2", features = ["i128"], optional = true }
 percent-encoding = { version = "2.3", optional = true }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"], optional = true }
 zeroize = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 semver = { workspace = true, features = ["serde"] }
 serde_bytes = "0.11"
@@ -256,10 +260,12 @@ tungstenite = { workspace = true, features = ["handshake"], optional = true }
 unicode-casefold.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4", "v7"] }
-zstd = { workspace = true, optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-# System tray over D-Bus. macOS has no tray yet.
-ksni = { version = "0.3.6", optional = true }
+# Named by `host` for the features `ashpd` and `ksni` turn on in crates this
+# library uses (`rustix`, `tokio`, `winnow`, `syn`), so every host command
+# compiles one shared library.
+zbus = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
 cagents-install = { path = "crates/cagents-install", features = ["test-support"] }

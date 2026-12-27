@@ -48,9 +48,10 @@ phase = ("metadata" if cargo and sys.argv[1:2] == ["metadata"] else
     "list-all" if "--list" in sys.argv else "test")
 
 def held():
+    # Shared, so that two processes looking at once don't each find the other's.
     with open(os.environ["CAGENTS_BUILD_LOCK"], "a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         return False
@@ -214,16 +215,22 @@ class TestLib(unittest.TestCase):
             (self.root / name).mkdir(mode=0o700)
         (self.root / "crates/cagents-ui").mkdir(parents=True)
         (self.root / "crates/cagents-ui-accounts").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-automation").mkdir(parents=True)
         (self.root / "crates/cagents-ui-composer").mkdir(parents=True)
         (self.root / "crates/cagents-ui-kit").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-review").mkdir(parents=True)
         (self.root / "crates/cagents-ui-settings").mkdir(parents=True)
         (self.root / "crates/cagents-ui-transcript").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-work").mkdir(parents=True)
         (self.root / "crates/cagents-window-keeper").mkdir(parents=True)
         (self.root / "crates/cagents-host").mkdir(parents=True)
+        (self.root / "crates/cagents-daemon-process").mkdir(parents=True)
         (self.root / "crates/cagents-chat-host").mkdir(parents=True)
         (self.root / "crates/cagents-terminal-host").mkdir(parents=True)
         (self.root / "crates/cagents-window-store").mkdir(parents=True)
         (self.root / "crates/cagents-os").mkdir(parents=True)
+        (self.root / "crates/cagents-project-trust").mkdir(parents=True)
+        (self.root / "crates/cagents-pull-request-signals").mkdir(parents=True)
         (self.root / "crates/cagents-cli").mkdir(parents=True)
         (self.root / "crates/cagents-terminal-client").mkdir(parents=True)
         (self.root / "crates/cagents-ui-terminal").mkdir(parents=True)
@@ -295,7 +302,7 @@ class TestLib(unittest.TestCase):
     def held(self):
         with self.lock.open("a") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
                 return True
             return False
@@ -354,10 +361,11 @@ class TestLib(unittest.TestCase):
         self.assert_one_build_then_harness_under_cargo()
 
     def test_isolated_lane_arguments_cwd_profile_and_admission_release(self):
-        for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
+        for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("daemon-process", None), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
                               ("storage-host", None), ("storage-ui", None),
                               ("os", None), ("os-host", None), ("os-ui", None),
-                              ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
+                              ("project-trust", None), ("pull-request-signals", None),
+                              ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-automation", None), ("ui-composer", None), ("ui-kit", None), ("ui-review", None), ("ui-settings", None), ("ui-transcript", None), ("ui-work", None),
                               ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None), ("window-keeper", None)):
             with self.subTest(lane=lane):
                 self.clear()
@@ -365,15 +373,16 @@ class TestLib(unittest.TestCase):
                 result = self.invoke(lane, "module::one", "--test-threads", "2", *extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 events = self.events()
-                package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-accounts": "cagents-ui-accounts", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit",
+                package = {"cli": "cagents-cli", "host": "cagents-host", "daemon-process": "cagents-daemon-process", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-accounts": "cagents-ui-accounts", "ui-automation": "cagents-ui-automation", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit", "ui-review": "cagents-ui-review",
                            "terminal-client": "cagents-terminal-client", "terminal-client-ui": "cagents-terminal-client", "ui-terminal": "cagents-ui-terminal",
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "os": "cagents-os", "os-host": "cagents-os", "os-ui": "cagents-os",
-                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript",
+                           "project-trust": "cagents-project-trust", "pull-request-signals": "cagents-pull-request-signals",
+                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "ui-work": "cagents-ui-work",
                            "window-keeper": "cagents-window-keeper"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
-                options += {"ui-kit": ["--features", "default,test-support,tokio/signal,cagents-window-store/test-support"],
+                options += {"ui-kit": ["--features", "default,test-support,tokio/signal"],
                             "ui-transcript": ["--features", "default,test-support"],
                             "shared-host": ["--features", "host"],
                             "shared-ui": ["--features", "ui"],
@@ -683,23 +692,26 @@ class TestLib(unittest.TestCase):
         self.configure()
         # Built only under cfg(test), an item only tests use looks used; main's
         # build check, of every target, says otherwise.
-        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
-                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
-                          "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-stage", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
+        lanes = {"cli": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-cli", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-mobile-api", "--package", "cagents-window-keeper"],
+                 "host": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-pull-request-signals",
+                          "--package", "cagents-daemon-process", "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-stage", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
                           "--features", "cagents/host"],
-                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
-                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
-                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
+                 "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-build-meta", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository", "--package", "cagents-project-trust", "--package", "cagents-pull-request-signals",
+                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-automation", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-ui-review", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
+                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-ui-work", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]}
-        lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
-        lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
+        lanes["shared-cli"] = lanes["project-trust"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
+        lanes["shared-host"] = lanes["pull-request-signals"] = lanes["daemon-process"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
         lanes["storage-host"] = lanes["os-host"] = lanes["host"]
         lanes["ui"] = lanes["ui-kit"] = lanes["terminal-client-ui"] = lanes["ui-terminal"] = lanes["shared-ui"]
         lanes["storage-ui"] = lanes["os-ui"] = lanes["shared-ui"]
         lanes["ui-accounts"] = ["--locked", "--no-default-features", "--package", "cagents-ui-accounts"]
+        lanes["ui-automation"] = ["--locked", "--no-default-features", "--package", "cagents-ui-automation"]
         lanes["ui-composer"] = ["--locked", "--no-default-features", "--package", "cagents-ui-composer"]
+        lanes["ui-review"] = ["--locked", "--no-default-features", "--package", "cagents-ui-review"]
         lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
         lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
+        lanes["ui-work"] = ["--locked", "--no-default-features", "--package", "cagents-ui-work"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)
@@ -743,6 +755,20 @@ class TestLib(unittest.TestCase):
         env = dict(self.env)
         del env["CAGENTS_BUILD_REMOTE"]
         return env
+
+    def test_only_host_tests_that_may_start_the_daemon_have_it_built(self):
+        for lane, prefix, env, skipped in (
+                ("host", "module::", {}, True),
+                ("host", "host::provider_update_contract::", {}, False),
+                ("host", "module::", {"CAGENTS_TEST_HELPER": "1"}, False),
+                ("chat-host", "module::", {}, False)):
+            with self.subTest(lane=lane, prefix=prefix, env=env):
+                # The fixture's harness has only `module::` tests, so the
+                # other selection runs an exact one with it.
+                names = [] if prefix == "module::" else ["module::one"]
+                result = self.invoke(lane, *names, "--prefix", prefix, env={**self.env, **env})
+                self.assertEqual("without the matched cagentsd" in result.stderr, skipped, result.stderr)
+                self.assertIn("test-lib: running", result.stderr)
 
     def test_on_a_build_host_the_tests_and_their_check_share_one_held_slot(self):
         env = self.on_a_build_host()
@@ -1170,6 +1196,8 @@ json.dump(dict(stopped=stopped, shell=os.getpgrp(), job=job.pid, resumed=resumed
                 self.configure(hold="test")
                 process = self.start("cli", "module::one")
                 self.wait_for(lambda: (self.root / "test.ready").exists(), "the harness")
+                # Cargo records itself once it has started the runner, which may be after the harness is ready.
+                self.wait_for(lambda: self.events("cargo-run"), "Cargo")
                 self.assertEqual(self.events("test")[0]["pid"], self.events("cargo-run")[0]["child"])
                 os.killpg(process.pid, number)
                 self.wait_for(lambda: (self.root / "test.signalled").exists(), "the signal")
@@ -1248,6 +1276,20 @@ class WithoutTests(unittest.TestCase):
         files = {"src/lib.rs": "mod r#type;\n", "src/type.rs": "#[test]\nfn r#move() {}\n"}
         self.assertEqual(self.empty(files, "r#type::", names=["r#type::r#move", "r#type::r#loop"]),
                          {"r#type::r#loop": "type has no function loop"})
+
+    def test_a_modules_own_source_leaves_out_the_modules_inside_it(self):
+        with tempfile.TemporaryDirectory(prefix="cagents-rust-modules-") as directory:
+            library = Path(directory, "lib.rs")
+            library.write_text('const A: &str = "a";\nmod one { const B: &str = "b"; mod two { /* c */ } }\n'
+                               'mod three;\ninclude!("more.rs");\nfn d() {}\n')
+            Path(directory, "three.rs").write_text("fn e() {}\n")
+            Path(directory, "more.rs").write_text("mod four { fn f() {} }\nfn g() {}\n")
+            own = {module.path: module.own_source() for module in rust_modules.Tree(library).modules()}
+        self.assertEqual(own, {
+            "crate": 'const A: &str = "a";\nmod one {}\nmod three;\ninclude!("more.rs");\nfn d() {}\n'
+                     "mod four {}\nfn g() {}\n",
+            "crate::one": ' const B: &str = "b"; mod two {} ', "crate::one::two": " /* c */ ",
+            "crate::three": "fn e() {}\n", "crate::four": " fn f() {} "})
 
     def test_either_of_two_modules_of_one_name_may_have_the_tests(self):
         source = "#[cfg(unix)]\nmod os { #[test] fn f() {} }\n#[cfg(windows)]\nmod os {}\n"

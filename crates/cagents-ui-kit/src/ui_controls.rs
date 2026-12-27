@@ -102,10 +102,10 @@ pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
-#[cfg(test)]
-pub(crate) use popover::focuses;
-pub(crate) use popover::is_escape;
-pub(crate) use popover::popover_scope;
+#[cfg(any(test, feature = "test-support"))]
+pub use popover::focuses;
+pub use popover::is_escape;
+pub use popover::popover_scope;
 pub(crate) use popover::whole_pixel_surface;
 pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,

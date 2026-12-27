@@ -121,6 +121,15 @@ mod tests {
 
     const PROFILE: &str = "mine";
 
+    /// The daemon doesn't ask a helper for it; see
+    /// [`Handle::left_to_do`](crate::chat::runtime::Handle::left_to_do).
+    #[test]
+    fn codex_which_alone_says_what_is_left_runs_in_no_helper() {
+        assert!(!crate::chat::supports_retained_json_lines(
+            crate::agent::Provider::Codex
+        ));
+    }
+
     fn sent<'a>(step: &'a Step, method: &str) -> Vec<&'a Value> {
         step.writes
             .iter()

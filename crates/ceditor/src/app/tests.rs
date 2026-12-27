@@ -109,7 +109,7 @@ fn init_git_fixture(root: &Path) {
 
 #[test]
 fn pr_checkout_confirms_a_pinned_commit_and_keeps_the_original_worktree() {
-    use cagents_ui_kit::pull_request_review::CheckoutTarget;
+    use cagents_ui_review::pull_request_review::CheckoutTarget;
     let repository = git_fixture();
     let root = repository.path();
     let data = tempfile::tempdir().unwrap();
@@ -676,7 +676,7 @@ fn checkout_journal_failure_remains_visible_in_the_dialog() {
         )))),
     );
     app.begin_checkout(
-        cagents_ui_kit::pull_request_review::CheckoutTarget::read_only(
+        cagents_ui_review::pull_request_review::CheckoutTarget::read_only(
             PathBuf::from("/review"),
             1,
             cagents::repository::Oid::parse("a".repeat(40)).unwrap(),
@@ -6696,8 +6696,8 @@ fn add(app: &mut Editor, root: &str, file: Option<&str>) -> CardId {
 
 #[test]
 fn review_alert_waits_for_its_repository_and_ignores_superseded_verification() {
+    use crate::notifications_ui::Action as Observed;
     use cagents::notifications::{Target, review::ReviewRequest};
-    use cagents_ui_kit::notifications_ui::Action as Observed;
     use notification_ui::Action;
     let mut app = editor();
     let request = ReviewRequest {
@@ -7023,8 +7023,8 @@ fn a_shortcut_changed_right_after_a_reset_carries_the_reset() {
 
 #[test]
 fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss() {
+    use crate::notifications_ui::Action as Observed;
     use cagents::notifications::{Target, review::ReviewRequest};
-    use cagents_ui_kit::notifications_ui::Action as Observed;
     use notification_ui::Action;
     let request = ReviewRequest {
         host: "github.com".into(),
@@ -7103,7 +7103,7 @@ fn a_review_alert_without_its_repository_says_so_once_and_is_dropped_by_dismiss(
 
 #[test]
 fn a_review_alert_outage_is_told_once_and_goes_when_the_daemon_is_back() {
-    use cagents_ui_kit::notifications_ui::Action as Observed;
+    use crate::notifications_ui::Action as Observed;
     use notification_ui::Action;
     let mut app = editor();
     let observe = |app: &mut Editor, observed| {
@@ -7141,7 +7141,7 @@ fn a_failed_review_report_is_told_only_when_failures_last() {
     assert_eq!(app.notices_text(), None, "a daemon still restarting");
 
     // Reports have been failing for a minute.
-    let mut outage = cagents_ui_kit::notifications_ui::Outage::default();
+    let mut outage = crate::notifications_ui::Outage::default();
     outage.failed(Instant::now().checked_sub(Duration::from_secs(60)).unwrap());
     app.notifications.report_outage = outage;
     report(&mut app, failed());

@@ -20,12 +20,14 @@ use cagents::{
     instance::WATCH_WINDOW_MODE,
     pinned_process::PinnedProcess,
     terminal_ipc::any_version::Hello,
-    window_host::{self, OwnHost},
     window_words::{self, Facts, Heard, Listener, Program, Speaker, Word},
 };
 
 use super::*;
-use crate::take_over::{self, Hold, Succession, Words};
+use crate::{
+    take_over::{self, Hold, Succession, Words},
+    window_host::{self, OwnHost},
+};
 use follow::Following;
 use leave::{Answer, How, Leaving, Left};
 

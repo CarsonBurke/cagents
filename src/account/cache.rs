@@ -96,7 +96,8 @@ pub struct RoutingEntry {
 impl RoutingEntry {
     /// What `entry` says of an account whose models nothing is known of.
     #[cfg(feature = "host")]
-    pub(super) fn of(entry: Entry) -> Self {
+    #[doc(hidden)]
+    pub fn of(entry: Entry) -> Self {
         Self {
             entry,
             antigravity_quota: None,
@@ -106,6 +107,12 @@ impl RoutingEntry {
 
     pub fn snapshot(&self) -> &super::UsageSnapshot {
         &self.entry.snapshot
+    }
+
+    #[cfg(feature = "host")]
+    #[doc(hidden)]
+    pub fn snapshot_mut(&mut self) -> &mut super::UsageSnapshot {
+        &mut self.entry.snapshot
     }
 
     /// Whether the account offers `model`; see [`CatalogObservation::offers`].
@@ -1358,27 +1365,23 @@ impl Cache {
         super::forecasts::write(&self.directory, &mut forecasts)
     }
 
-    /// Keeps `limits`, which conversations ran into, for a daemon that starts
-    /// later; see [`super::reported_limits`].
+    /// Runs `write` on the cache's directory under its exclusive lock.
     #[cfg(feature = "host")]
-    pub fn keep_reported_limits(
+    #[doc(hidden)]
+    pub fn with_exclusive_dir<T>(
         &self,
-        limits: super::reported_limits::ReportedLimits,
-    ) -> io::Result<()> {
+        write: impl FnOnce(&Path) -> io::Result<T>,
+    ) -> io::Result<T> {
         crate::secure_file::prepare_private_directory(&self.directory)?;
         let _lock = self.lock(libc::LOCK_EX)?;
-        let now = crate::chat::now_ms()
-            .ok_or_else(|| io::Error::other("The system clock is before the Unix epoch"))?;
-        limits.keep(&self.directory, now)
+        write(&self.directory)
     }
 
-    /// The limits that conversations of earlier daemons ran into.
+    /// Where this cache keeps its files.
     #[cfg(feature = "host")]
-    pub fn reported_limits(&self) -> super::reported_limits::ReportedLimits {
-        super::reported_limits::ReportedLimits::kept(
-            &self.directory,
-            crate::chat::now_ms().unwrap_or_default(),
-        )
+    #[doc(hidden)]
+    pub fn directory(&self) -> &Path {
+        &self.directory
     }
 
     /// Path of the usage history file, whose modification time says when

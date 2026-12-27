@@ -1319,20 +1319,27 @@ unittest.main()
         manifests = {
             # The root package's `ui` feature alone builds the widgets.
             "Cargo.toml": '[package]\nname = "cagents"\n[features]\nui = ["dep:widgets"]\n'
-                          '[dependencies]\nwidgets = { package = "cagents-widgets", path = "crates/widgets", '
+                          '[dependencies]\ncagents-build-meta = { path = "crates/build-meta" }\n'
+                          'widgets = { package = "cagents-widgets", path = "crates/widgets", '
                           'optional = true }\n[workspace.dependencies]\n'
                           'ids = { package = "cagents-ids", path = "crates/ids" }\n',
+            "crates/build-meta/Cargo.toml": '[package]\nname = "cagents-build-meta"\n',
             "crates/widgets/Cargo.toml": '[package]\nname = "cagents-widgets"\n',
             "crates/host/Cargo.toml": '[package]\nname = "cagents-host"\n[dependencies]\n'
                                       'shared = { package = "cagents-os", path = "../os" }\nrusqlite = "0.37"\n',
             "crates/os/Cargo.toml": '[package]\nname = "cagents-os"\n',
             "crates/ids/Cargo.toml": '[package]\nname = "cagents-ids"\n',
             "crates/dictate/Cargo.toml": '[package]\nname = "cagents-dictate"\n'
+                                         '[build-dependencies]\ncagents-build-meta = { path = "../build-meta" }\n'
                                          '[target.\'cfg(unix)\'.dependencies]\nids = { workspace = true }\n'
                                          '[target.\'cfg(windows)\'.dependencies]\nwin = { package = "cagents-os", '
                                          'path = "../os" }\n',
-            # The cef lane builds no root package.
-            "crates/browser/Cargo.toml": '[package]\nname = "cagents-browser"\n[dependencies]\n'
+            # The cef and editor lanes build no root package.
+            "crates/ceditor/Cargo.toml": '[package]\nname = "ceditor"\n'
+                                         '[build-dependencies]\ncagents-build-meta = { path = "../build-meta" }\n',
+            "crates/browser/Cargo.toml": '[package]\nname = "cagents-browser"\n'
+                                         '[build-dependencies]\ncagents-build-meta = { path = "../build-meta" }\n'
+                                         '[dependencies]\n'
                                          'cef-dll-sys = { path = "../../vendor/cef-dll-sys" }\n',
             "vendor/cef-dll-sys/Cargo.toml": '[package]\nname = "cef-dll-sys"\n',
             "vendor/cef-dll-sys/build.rs": 'let script = root.join("scripts/cef-dist");\n',
@@ -1659,9 +1666,9 @@ unittest.main()
                 self.assertEqual(self.touched(), self.root_lanes())
 
     def test_files_a_build_script_reads_touch_lanes_without_the_root_package(self):
-        self.cargo_feature("build/checkout_metadata.rs")
-        # ceditor's and the CEF host's build scripts include it too, and the
-        # editor and CEF lanes select them.
+        self.cargo_feature("crates/build-meta/src/checkout_metadata.rs")
+        # ceditor, cagents-dictate, and the CEF host depend on cagents-build-meta
+        # in [build-dependencies], so their lanes are touched alongside root lanes.
         self.assertEqual(self.touched(), self.root_lanes() | {"cef", "dictate", "editor"})
         self.git(self.repo, "reset", "-q", "--hard", "origin/main")
         (self.repo / "scripts/cef-dist").write_text("changed\n")

@@ -23,6 +23,7 @@ mod protobuf;
 mod recorded_mode;
 mod saved;
 mod saved_plan;
+pub(crate) mod session_core;
 mod spill;
 pub(crate) mod stop_causes;
 mod terminal_output;
@@ -105,9 +106,7 @@ fn refuses_for_good(error: &Value) -> bool {
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
-    saved::root().map_or_else(HashSet::new, |root| {
-        crate::update::stopped_turns::load(&root)
-    })
+    saved::root().map_or_else(HashSet::new, |root| crate::stopped_turns::load(&root))
 }
 
 /// The step that shows context a hook added for the model, whichever
@@ -1612,7 +1611,7 @@ pub trait Adapter: Send {
 
 /// Keeps the submitted input alongside the projection shown while it waits.
 /// Most messages fit in the projection, so they need no separate text.
-struct QueuedInput {
+pub(crate) struct QueuedInput {
     preview: super::QueuedMessage,
     full_text: Option<String>,
 }
@@ -1852,14 +1851,17 @@ pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>)
     create_history_for_start(launch).map_err(|error| error.to_string())
 }
 
-/// A reader of about the last `bytes` of a saved Claude conversation. It fails
-/// rather than show a page that needs anything earlier; [`create_history`]
-/// reads those.
-pub fn create_claude_history_ending(
+/// A reader of only the pages of a saved Claude conversation. Unlike
+/// [`create_history`], it doesn't say the conversation's saved title, which
+/// takes a read of the whole transcript however little of it a page needs.
+///
+/// With an `ending`, it reads about that many of the last bytes, and fails
+/// rather than show a page that needs anything earlier; one without reads those.
+pub fn create_claude_history_pages(
     launch: &Launch,
-    bytes: u64,
+    ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
-    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+    claude::create_history_pages(launch, ending).map_err(|error| error.to_string())
 }
 
 /// How much of the end of a Claude transcript of `length` bytes to try before
@@ -1943,6 +1945,9 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod conformance_tests;
 
 #[cfg(test)]
 mod fixture_workspace_tests;

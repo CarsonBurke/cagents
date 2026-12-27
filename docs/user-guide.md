@@ -483,16 +483,19 @@ floats over the side. The sidebar's edge works the same way.
   press either for the folder's details.
 - The icons beneath act on the pane's folder: a new terminal there, your editor,
   and the file manager. In a chat, **View changes** opens what changed in an editor
-  beside it. The **⋯** menu at the end of the line has your other editors, **Copy
-  branch**, and the folder's details: the project, its path and the branch with
-  its upstream.
-- **Source control**, **Files** and **Search** share one section, behind a
-  switch in the inspector's header, or in the section's own when the header
-  names a computer or a folder. A chat's inspector has only the search, while you
-  search. In a terminal or an editor the section opens by default, and
-  folding it there folds it in that pane until cagents restarts. A folder that is
-  not a Git worktree has no **Source control**, and a window of another computer has
-  no **Search**.
+  beside it. In a terminal or an editor, the magnifier searches the files' text,
+  and an arrow appears while there are commits to pull or push. The **⋯** menu at
+  the end of the line has your other editors, **Copy branch**, and the folder's
+  details: the project, its path and the branch with its upstream. While a tab of
+  changes is shown it also has **Fetch**, and on **Changes** it has **Stash
+  changes**, **Amend last commit** and how the changes are listed.
+- One row of tabs switches between the worktree's **Changes**, **Branch**,
+  **History** and **Files**. When the header names a computer or a folder, the
+  tabs' section has a header of its own beneath, whose **⋯** menu has what acts on
+  its worktree. A chat's inspector has only the search, while you search. In a
+  terminal or an editor the section opens by default, and folding it there folds
+  it in that pane until cagents restarts. A folder that is not a Git worktree
+  lists its files without tabs, and a window of another computer has no search.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -508,8 +511,8 @@ floats over the side. The sidebar's edge works the same way.
 
 ### Stage, commit and push
 
-To commit, click the line that counts the changed files, write a **Commit
-subject** and choose the commit button. With nothing staged it commits every
+To commit, open **Changes**, write a **Commit subject** and choose the commit button
+that appears under it. With nothing staged it commits every
 change. To commit only some, point at each of those files first and click the
 **+** that appears to stage it.
 
@@ -521,8 +524,8 @@ moved or made again since, the panel says where the discarded files are kept ins
 They are kept for a week, or until later discards need the space. Unstage a staged
 file with its **−** before you discard it.
 
-To put every change aside for later, new files too, choose **Stash changes** at the
-top of the panel. While **Untracked** is folded, open it first: stashing and
+To put every change aside for later, new files too, choose **Stash changes** in
+the inspector's **⋯** menu. While **Untracked** is folded, open it first: stashing and
 committing every change wait until your new files are listed. Ignored files stay.
 **Stashes**, below the changes, lists what was put aside, by you or by an agent, in
 any worktree of the repository. **Restore** brings one back into the worktree you are
@@ -530,12 +533,13 @@ in and takes it off the list. If you have changes to the same files, commit or s
 those first. If it conflicts with what was committed since, it stays on the list until
 you delete it.
 
-To read each change before staging it, click a file. Above its diff are where it
-is in the list, arrows to the files before and after it, and **Stage file**, or
-`Ctrl+Shift+S`, which stages it and opens the next one. If you edited the file
-there, the button is **Save and stage**. New files come after the changed ones,
-and after the last file the diff stays open. For a file with conflicts the button
-is **Mark resolved**, and in a diff opened from **Staged** it is **Unstage file**.
+To read each change before staging it, click a file. Above its diff are arrows to
+the previous and next change, which go on to the files before and after it and say
+where you are, and **Stage**, or `Ctrl+Shift+S`, which stages the file and opens
+the next one. If you edited the file there, it saves your edits first. New files
+come after the changed ones, and after the last file the diff stays open. For a
+file with conflicts the button is **Mark resolved**, and in a diff opened from
+**Staged** it is **Unstage**.
 
 A file in conflict shows who changed it on each side. **Keep this version** takes one
 side's whole file and marks it resolved; **Undo** in the panel brings the conflict
@@ -554,7 +558,7 @@ cagents is older can't report changes: there an open file says so, and a diff is
 read again every few seconds. If a refresh fails, the last list stays, with the
 reason and **Try again** above it.
 
-**Source control** and **Files** keep how you left each worktree while the window
+The inspector's tabs keep how you left each worktree while the window
 is open: the tab you chose, what you folded and opened, the filter, and the commit
 you were reading.
 
@@ -581,7 +585,7 @@ caret to it and open the diff's menu with the Menu key or **Shift+F10**. For
 some of its lines, select them and press **Space** or **Delete**. The caret then
 moves on to the next change.
 
-The Source control, Files and Search views:
+The inspector's tabs and its search:
 
 - **Files** browses the selected worktree and can list untracked, nonignored
   file names. Files with uncommitted changes carry their Git status, and a
@@ -594,23 +598,24 @@ The Source control, Files and Search views:
   button chooses files by path, such as `src/**, *.rs`, and adds those that are
   ignored or hidden, which are otherwise left out. When there are more matches
   than are listed, or files too large to search, it says so.
-- **Source control** provides diffs, staging, commits, push/publish, fetch/pull, and
-  history. Its views are **Uncommitted** (staged, unstaged, and untracked files),
+- The other tabs provide diffs, staging, commits, push/publish, fetch/pull, and
+  history: **Changes** (staged, unstaged, and untracked files, with how many),
   **Branch** (everything changed since the merge base with the default branch), and
   **History** (commits, their changed files, and diffs against the first parent, or
   the empty tree for an initial commit). Right-click a commit in History to copy
   its ID or its whole message, or to open the **New worktree** dialog with that
-  commit as the base. Uncommitted and Branch show their file counts. The commit
-  form has separate subject and optional description fields.
+  commit as the base. The commit form has a subject, and an optional description
+  once you begin one.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the next
   draft while a commit runs; success clears only the submitted draft. **Amend**
   fills an empty message with the last commit's. If the last commit changes after
   you edit that message, untick **Amend** and tick it again to amend the new one.
-  Beside push is **Fetch**, which asks the remote for new commits, or **Pull** once
-  there are some. If the branch has commits of its own too, Pull asks whether to
-  rebase or merge. When a push is refused because the remote has commits you don't,
-  the same choice appears under the error. Files both sides changed show as
-  conflicts, with **Continue** and **Abort**. Pulling never stashes: Git won't
+  **Fetch** in the **⋯** menu asks the remote for new commits, and **Pull** appears
+  in the header once there are some, in place of push until you have them. If the
+  branch has commits of its own too, Pull asks whether to rebase or merge. When a
+  push is refused because the remote has commits you don't, the same choice appears
+  under the error. Files both sides changed show as conflicts, with **Continue** and
+  **Abort**. Pulling never stashes: Git won't
   rebase until your changes are committed or stashed, and won't merge over a file you
   have changed. Pull also stops before replacing a file Git ignores here with one the
   remote has started tracking. If you amended or rebased commits that were already
@@ -1668,7 +1673,7 @@ answer it, and later scheduled runs are skipped until then. Changing the agent
 sets it back to that agent's default.
 
 **Show more settings** has the agent, its account, model and effort, the name,
-how runs are started and shown, and a command to run first. A saved automation's
+how runs are started, and a command to run first. A saved automation's
 name is at the top of its form instead. Left empty, the name is made from how
 the instructions begin. These settings open by themselves when one of them was
 chosen or still has to be.
@@ -1707,10 +1712,12 @@ Closing that channel doesn't stop the automation: the next run opens a new one.
 If the folder the automation works in is removed or replaced, it pauses until you
 have looked at it.
 
-A run kept in the background is shown in that channel once it waits for you, so
-**Next decision** reaches it. Answering what it asks leaves the chat with the
-automation. Writing a message of your own in it, or opening the run from **Run
-history**, makes the chat yours: it stays, and the next run starts a new one.
+Every run is shown in that channel as it starts, in place of the last one's, and
+**Next decision** reaches one that waits for you. Reading it and answering what it
+asks leave the chat with the automation, and one you are looking at stays until you
+leave it. **Run history** has the earlier ones. Writing a message of your own in a
+run's chat, or opening an earlier run again, makes that chat yours: it stays, and
+the next run starts a new one. So does selecting a run that works in a terminal.
 Closing the tab while the run waits only puts the tab away; **End chat** ends it.
 
 ### When runs start, wait or are skipped
@@ -2209,9 +2216,9 @@ will stop it first and when that resets. To keep the figures of the agent in fro
 in the bar, tick the limits
 you want in the account's details.
 
-Account usage keeps itself current while you look at it, about every ten minutes,
-and each row and menu says how old its figures are. A failed read is retried
-automatically; **Try again** beside the failure asks at once.
+Account usage keeps itself current while you look at it, about every ten minutes.
+Figures that are no longer current are drawn faint and say when they are from. A
+failed read is retried automatically; **Try again** beside the failure asks at once.
 
 The Accounts pane also explains which settings new account homes share or copy.
 See [Account configuration](account-configuration.md) for Claude settings and MCP
@@ -2425,15 +2432,18 @@ the moment an alert is sent can lose or repeat it.
   lines stand folded above what you write: press them to read them, and **×** or
   Delete to take them off. Several can go in one message. Nothing is sent until
   you send it.
+- The **⋯** menu above a diff also has **Side by side**, **Wrap long lines** and
+  the previous and next changed file.
 - Unchanged diff regions fold by default, with context around each change.
   Expand a region from either end or reveal it entirely. Editor settings can
   turn off **Hide unchanged lines in diffs**.
-- **Ignore whitespace** above a diff hides lines whose only change is in spaces,
-  tabs or line endings, such as re-indented code, and says how many it hides.
-  Press that count to show them again. The choice holds for every diff in the
-  editor and the pull request pane until you change it. While it hides changes
-  or matches moved lines differently, you can't stage, revert or copy one change
-  as a patch; staging the whole file always includes everything.
+- **Ignore whitespace** in the **⋯** menu above a diff hides lines whose only
+  change is in spaces, tabs or line endings, such as re-indented code, and says
+  how many it hides. Press that count to show them again. The choice holds for
+  every diff in the editor and the pull request pane until you change it. While
+  it hides changes or matches moved lines differently, you can't stage, revert
+  or copy one change as a patch; staging the whole file always includes
+  everything.
 
 ## Browser panes
 
@@ -2654,7 +2664,8 @@ brings that back into view.
 
 cagents keeps the images you attach, up to 4096 of them and 2 GiB on each computer.
 When that is full, new ones are refused; none is deleted by itself. To make room,
-run these in your own terminal on the computer that holds them:
+run these in your own terminal on the computer that holds them, or have an agent
+with **Full approvals** do it:
 
 ```sh
 cagents chat image-assets list
@@ -3196,11 +3207,12 @@ the window.
 
 Closing a tab never stops a chat. One that is working, waiting for you,
 scheduled, or has something you haven't seen only loses its tab: it stays in
-the sidebar and carries on, and nothing of it is deleted. Click its row there to
-bring the tab back; when you closed several tabs of one channel, each click
-brings back one, first a chat that waits for you. From wherever you are,
-**Ctrl+Shift+Z** brings the tab back, as does going to the chat from a
-notification or search. A chat that is done and that you have seen closes with
+the sidebar and carries on, and nothing of it is deleted. The tab stays closed
+until the chat asks you something or has something you haven't seen; then
+clicking its channel brings it back, as it does when the channel has no other
+tab. **Reopen closed tabs**, in the channel's right-click menu, brings back all
+of them. From wherever you are, **Ctrl+Shift+Z** brings the tab back, as does
+going to the chat from a notification or search. A chat that is done and that you have seen closes with
 its tab; **Ctrl+Shift+Z** or **Resume chat** opens it again. If it had a message
 you didn't send, a notice says the message is kept, and **Reopen** on it brings
 the chat back. Later, find it in **Resume chat**. Opened from a project, it

@@ -520,7 +520,7 @@ workspace store that a newer release converted (see [Daemon](daemon.md)).
 A withdrawn build stays installed, so windows do not offer to download that
 release again; select it to restore it.
 
-Run it from your own terminal; an agent session cannot select. A focused
+Run it from your own terminal. An agent needs Full approvals to select. A focused
 window rechecks the installation every 10 seconds and an unfocused one when it
 regains focus, so a window can briefly keep showing a withdrawn offer.
 Clicking it then is refused with "the installed candidate changed" and changes

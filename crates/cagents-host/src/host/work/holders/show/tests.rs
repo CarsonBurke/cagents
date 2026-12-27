@@ -13,7 +13,7 @@ use crate::{
     github::polling,
     model::ProjectKind,
     repository::{CancellationToken, CommandSpec, ProcessFailure, ProcessOutput},
-    work::{PullRequestState, Relation},
+    work::{PullRequestState, Relation, Review},
     workspace_model::ModelEdit,
 };
 use serde_json::{Value, json};
@@ -187,6 +187,109 @@ fn github_is_asked_about_a_pull_request_listed_a_while_ago() {
     }
     // What it answered is good for a while.
     assert_eq!(github.asked(), ["me/repo#7"]);
+}
+
+/// It is what the project's board says, so nobody has to read that for it,
+/// unless GitHub was asked about the pull request since.
+#[test]
+fn an_open_pull_request_says_whether_it_merges() {
+    let daemon = Daemon::new();
+    let list_as = |more| {
+        let listed = pull_request(7, "me", "fix/login", more);
+        list(&daemon.work, &daemon.repository(), vec![listed]);
+    };
+    let merges = |github: &Arc<GitHub>, subject: &str| {
+        let shown = show(&daemon, github, subject).unwrap();
+        shown.pull_request.unwrap().merges
+    };
+    listed(&daemon, 0);
+    let github = GitHub::with(Vec::new());
+    for (more, expected) in [
+        (
+            json!({"state": "OPEN", "mergeable": "MERGEABLE"}),
+            Some(Merges::Cleanly),
+        ),
+        (
+            json!({"state": "OPEN", "mergeable": "CONFLICTING"}),
+            Some(Merges::WithConflicts),
+        ),
+        (
+            json!({"state": "OPEN", "mergeable": "UNKNOWN"}),
+            Some(Merges::Unknown),
+        ),
+        (
+            json!({"state": "MERGED", "mergeable": "MERGEABLE", "mergedAt": stamp(10)}),
+            None,
+        ),
+    ] {
+        list_as(more);
+        assert_eq!(merges(&github, "#7"), expected);
+        assert_eq!(merges(&github, "fix/login"), expected);
+    }
+    assert!(github.asked().is_empty());
+
+    // The listing is a while old, and GitHub knows better, or not yet.
+    for (now, expected) in [
+        ("CONFLICTING", Merges::WithConflicts),
+        ("UNKNOWN", Merges::Cleanly),
+    ] {
+        let daemon = Daemon::new();
+        listed(&daemon, 2 * LISTED_FOR_MS);
+        list(
+            &daemon.work,
+            &daemon.repository(),
+            vec![pull_request(
+                7,
+                "me",
+                "fix/login",
+                json!({"state": "OPEN", "mergeable": "MERGEABLE"}),
+            )],
+        );
+        let current = json!({"state": "OPEN", "mergeable": now});
+        let github = GitHub::with(vec![printed(7, "me", "fix/login", current)]);
+        let shown = show(&daemon, &github, "#7").unwrap();
+        assert_eq!(shown.pull_request.unwrap().merges, Some(expected), "{now}");
+        assert_eq!(github.asked(), ["me/repo#7"]);
+    }
+}
+
+/// What it said of the pull request alone can be from long before the listing.
+#[test]
+fn the_newer_answer_is_shown_while_github_is_failing() {
+    let reviewed = |mergeable, decision| {
+        let state = json!({"state": "OPEN", "mergeable": mergeable, "reviewDecision": decision});
+        printed(7, "me", "fix/login", state)
+    };
+    for (asked_ago, expected) in [
+        (
+            LISTED_FOR_MS + 1000,
+            (Merges::WithConflicts, Review::ChangesRequested),
+        ),
+        (10 * LISTED_FOR_MS, (Merges::Cleanly, Review::Approved)),
+    ] {
+        let daemon = Daemon::new();
+        listed(&daemon, 2 * LISTED_FOR_MS);
+        let on_board = serde_json::from_value(reviewed("MERGEABLE", "APPROVED")).unwrap();
+        list(&daemon.work, &daemon.repository(), vec![on_board]);
+        let github = GitHub::with(vec![reviewed("CONFLICTING", "CHANGES_REQUESTED")]);
+        show(&daemon, &github, "#7").unwrap();
+        assert_eq!(github.asked(), ["me/repo#7"]);
+
+        daemon
+            .work
+            .age_observations(Duration::from_millis(asked_ago));
+        let down = Arc::new(GitHub {
+            down: true,
+            ..GitHub::default()
+        });
+        let shown = show(&daemon, &down, "#7").unwrap();
+        assert_eq!(down.asked(), ["me/repo#7"]);
+        let pull_request = shown.pull_request.unwrap();
+        let said = pull_request.merges.zip(pull_request.review);
+        assert_eq!(said, Some(expected), "asked {asked_ago} ms ago");
+        // Either way GitHub could not say what it is now.
+        assert!(shown.forge_error.is_some());
+    }
 }
 
 #[test]

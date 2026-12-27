@@ -830,9 +830,9 @@ fn hosted_daemon_lifecycle_refuses_before_routing_and_user_framing_stays_usable(
             if case != "user" {
                 assert!(errors.iter().all(|error| {
                     let message = error["error"]["message"].as_str().unwrap();
-                    message.contains("A terminal inside cagents doesn't count: ")
-                        && message.contains(
-                            "a person must run this command from a system terminal outside cagents.",
+                    message.ends_with(OUTSIDE_ONLY)
+                        || message.starts_with(
+                            "Only the person, or an agent with Full approvals on this computer, can ",
                         )
                 }));
             }
@@ -1255,7 +1255,11 @@ fn a_cagents_terminal_starts_no_window_but_a_window_there_still_opens_others() {
     let name = thread::current().name().unwrap().to_owned();
     let Some(caller) = std::env::var_os(CHILD) else {
         for caller in ["typed", "app", "menu"] {
-            let directory = tempfile::Builder::new().prefix("wt-").tempdir().unwrap();
+            // Sockets go here, whose paths must stay short.
+            let directory = tempfile::Builder::new()
+                .prefix("wt-")
+                .tempdir_in("/var/tmp")
+                .unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
                 .env_clear()

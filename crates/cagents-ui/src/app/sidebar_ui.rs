@@ -524,6 +524,7 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
+            SidebarAction::ReopenTabs(id) => self.reopen_tabs(id),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)
                     .map(|channel| channel.cards.clone()).unwrap_or_default();
@@ -1408,8 +1409,11 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(_)
-            | SidebarAction::SetFilter(_)
+            SidebarAction::SearchChanged(query) => Task::batch([
+                self.save_window_view_soon(),
+                self.settle_device_statuses_search(&query),
+            ]),
+            SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
             SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),

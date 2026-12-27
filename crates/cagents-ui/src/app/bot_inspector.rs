@@ -834,7 +834,7 @@ impl Cagents {
             }),
             controls,
             revealed: None,
-            wraps: false,
+            head: None,
             body,
         })
     }

@@ -225,7 +225,8 @@ pub fn apply_permission_mode(
 /// and, in one that Codex began when the person went back to an earlier
 /// message, the rollout's own. Such a rollout is named
 /// `rollout-<time>-<thread>_<rollout>`, any other `rollout-<time>-<thread>`.
-pub(crate) fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
+#[doc(hidden)]
+pub fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
     fn last_id(text: &str) -> Option<&str> {
         text.get(text.len().checked_sub(36)?..)
     }
@@ -242,7 +243,8 @@ pub(crate) fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
 
 /// Directory entries a rollout search visits before giving up.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) const ROLLOUT_SCAN: usize = 262_144;
+#[doc(hidden)]
+pub const ROLLOUT_SCAN: usize = 262_144;
 
 #[cfg(any(feature = "ui", feature = "host"))]
 const MISSING: &str = "The Codex thread's rollout is missing";
@@ -317,8 +319,10 @@ pub fn archived_rollout(home: &std::path::Path, id: &str) -> Result<PathBuf, Str
 pub struct RolloutHead {
     /// The thread, which stays the same in every rollout of it.
     pub id: Option<String>,
-    pub(crate) history_mode: Option<String>,
-    pub(crate) history_base: Option<HistoryBase>,
+    #[doc(hidden)]
+    pub history_mode: Option<String>,
+    #[doc(hidden)]
+    pub history_base: Option<HistoryBase>,
     subagent_history_start_ordinal: Option<u64>,
 }
 
@@ -330,7 +334,8 @@ pub struct HistoryBase {
     /// Codex's name for it is older than rollouts with an ID of their own.
     #[serde(rename = "thread_id")]
     pub rollout: String,
-    pub(crate) end_ordinal_exclusive: u64,
+    #[doc(hidden)]
+    pub end_ordinal_exclusive: u64,
     pub end_byte_offset: u64,
 }
 
@@ -344,7 +349,8 @@ impl RolloutHead {
 
     /// Like [`Self::read`], for what may only go on from a rollout that says
     /// what it is.
-    pub(crate) fn try_read(rollout: impl std::io::Read) -> std::io::Result<Self> {
+    #[doc(hidden)]
+    pub fn try_read(rollout: impl std::io::Read) -> std::io::Result<Self> {
         use std::io::BufRead as _;
         const BYTES: u64 = 1024 * 1024;
         #[derive(serde::Deserialize)]
@@ -459,7 +465,8 @@ fn indexed_rollout(home: &std::path::Path, id: &str) -> Result<Option<PathBuf>, 
 /// Codex's thread index in the canonical `home`, opened to read, or nothing
 /// where Codex keeps none.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn thread_index(home: &std::path::Path) -> Result<Option<rusqlite::Connection>, String> {
+#[doc(hidden)]
+pub fn thread_index(home: &std::path::Path) -> Result<Option<rusqlite::Connection>, String> {
     use rusqlite::{OpenFlags, config::DbConfig};
     let regular_file = |name: &str| {
         let path = home.join(name);
@@ -609,7 +616,8 @@ fn find_rollouts(
 
 /// Finds the files whose names `wanted` accepts, `depth` directories deep.
 #[cfg(any(feature = "ui", feature = "host"))]
-pub(crate) fn find_files(
+#[doc(hidden)]
+pub fn find_files(
     root: &std::path::Path,
     depth: usize,
     wanted: &dyn Fn(&str) -> bool,

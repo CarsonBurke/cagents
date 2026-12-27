@@ -32,8 +32,6 @@ use std::{
 };
 
 mod daemon_admission;
-#[cfg(feature = "ui")]
-pub mod new_chat;
 mod ui_update_guard;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use ui_update_guard::reserve_standby_legacy_fence;
@@ -97,7 +95,8 @@ const APPLICATION_LOCK_FILE: &str = if IS_DEVELOPMENT {
 } else {
     "cagents-ui.lock"
 };
-const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
+#[doc(hidden)]
+pub const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
     "cagents-development-ui.activate"
 } else {
     "cagents-ui.activate"
@@ -531,7 +530,8 @@ fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 's
 
 /// Observe an existing private lock without creating, repairing, or retaining
 /// it. This is a point-in-time status observation, never launch admission.
-pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
+#[doc(hidden)]
+pub fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     let named = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -563,7 +563,8 @@ pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     Ok(held)
 }
 
-pub(crate) fn update_fence_path() -> io::Result<PathBuf> {
+#[doc(hidden)]
+pub fn update_fence_path() -> io::Result<PathBuf> {
     Ok(daemon_admission::fence_path_in(&runtime_directory()?))
 }
 
@@ -1453,7 +1454,8 @@ fn editor_ready_path(runtime: &Path, pid: u32) -> PathBuf {
 
 /// A shared launch fence for operations that must exclude an update or daemon
 /// admission and report contention immediately.
-pub(crate) fn try_shared_launch_fence() -> io::Result<OwnedLock> {
+#[doc(hidden)]
+pub fn try_shared_launch_fence() -> io::Result<OwnedLock> {
     daemon_admission::shared_launch_fence(&runtime_directory()?, Duration::ZERO, &mut |_| {})
 }
 

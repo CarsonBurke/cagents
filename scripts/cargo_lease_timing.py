@@ -246,7 +246,7 @@ def lane(arguments):
             if name.rpartition("/")[2] == "ui" or name.startswith("cagents-ui"):
                 return "ui"
             if name.rpartition("/")[2] == "host" or name in (
-                    "cagentsd", "cagents-host", "cagents-chat-host", "cagents-terminal-host"):
+                    "cagentsd", "cagents-host", "cagents-daemon-process", "cagents-chat-host", "cagents-terminal-host"):
                 found = "host"
     return found
 

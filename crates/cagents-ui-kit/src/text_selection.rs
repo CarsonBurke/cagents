@@ -34,8 +34,8 @@ pub mod links;
 mod structure;
 
 use links::{LinkStop, StopFocus};
-#[cfg(test)]
-pub(crate) use structure::copied_whole;
+#[cfg(any(test, feature = "test-support"))]
+pub use structure::copied_whole;
 
 /// The shaped text a selection is hit-tested and painted against.
 pub type Paragraph = <Renderer as iced::advanced::text::Renderer>::Paragraph;
@@ -2000,6 +2000,65 @@ pub mod markdown_blocks {
     ) -> Element<'a, Message> {
         structure::table_cell(column, contents)
     }
+}
+
+/// How far a modified Backspace or Delete reaches: the platform's chord
+/// for the adjacent word, or on macOS also Command for the rest of the line.
+///
+/// Ctrl deletes a word on Linux and Option does on macOS, as each system's
+/// own text fields do; iced's editor treats any modified Backspace as a
+/// single character.
+pub(crate) fn deletion_motion_for(
+    modifiers: keyboard::Modifiers,
+    key: &keyboard::Key,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Motion> {
+    use cosmic::iced::widget::text_editor::Motion;
+    use keyboard::{Modifiers, key::Named};
+    let forward = match key.as_ref() {
+        keyboard::Key::Named(Named::Backspace) => false,
+        keyboard::Key::Named(Named::Delete) => true,
+        _ => return None,
+    };
+    let held = modifiers.difference(Modifiers::CAPS_LOCK);
+    let (backward, ahead) = if macos {
+        if held == Modifiers::ALT {
+            (Motion::WordLeft, Motion::WordRight)
+        } else if held == Modifiers::LOGO {
+            (Motion::Home, Motion::End)
+        } else {
+            return None;
+        }
+    } else if held == Modifiers::CTRL {
+        (Motion::WordLeft, Motion::WordRight)
+    } else {
+        return None;
+    };
+    Some(if forward { ahead } else { backward })
+}
+
+/// What Backspace or Delete does with the platform's word or line modifier in
+/// a focused text editor, whose text is `selected` or not; `None` for any
+/// other press.
+pub fn deletion_for<Message>(
+    press: &cosmic::iced::widget::text_editor::KeyPress,
+    selected: bool,
+    macos: bool,
+) -> Option<cosmic::iced::widget::text_editor::Binding<Message>> {
+    use cosmic::iced::widget::text_editor::{Binding, Status};
+    if !matches!(press.status, Status::Focused { .. }) {
+        return None;
+    }
+    let motion = deletion_motion_for(press.modifiers, &press.key, macos)?;
+    let delete = match press.key {
+        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
+        _ => Binding::Backspace,
+    };
+    Some(if selected {
+        delete
+    } else {
+        Binding::Sequence(vec![Binding::Select(motion), delete])
+    })
 }
 
 #[cfg(test)]

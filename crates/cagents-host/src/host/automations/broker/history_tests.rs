@@ -1,3 +1,5 @@
+use super::*;
+
 /// This fixture runs only an owned exit7 shell through the actual same-head
 /// precheck supervisor. It never accepts or dispatches an agent/provider.
 #[test]
@@ -17,7 +19,7 @@ fn retired_precheck_worker_keeps_retry_custody_until_history_ack_commits() {
     };
 
     if agent_execution::tests::isolated(
-        "host::automations::broker::tests::retired_precheck_worker_keeps_retry_custody_until_history_ack_commits",
+        "host::automations::broker::tests::history_tests::retired_precheck_worker_keeps_retry_custody_until_history_ack_commits",
     )
     .is_some()
     {
@@ -433,7 +435,7 @@ fn history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_liv
     use std::os::unix::fs::MetadataExt;
 
     if agent_execution::tests::isolated(
-        "host::automations::broker::tests::history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_live",
+        "host::automations::broker::tests::history_tests::history_delete_failure_rolls_back_but_startup_and_tick_keep_both_outboxes_live",
     )
     .is_some()
     {

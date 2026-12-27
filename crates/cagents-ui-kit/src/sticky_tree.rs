@@ -21,7 +21,7 @@ use cosmic::{Element, Renderer, Theme};
 /// Widget-operation context around the parts of a group whose header pins
 /// over its members, for bringing one of them into view.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum RevealInset {
+pub enum RevealInset {
     /// Around the members, with the header's height.
     Enter(f32),
     /// Around a header while it is pinned: it is in view wherever its list is
@@ -33,12 +33,7 @@ pub(crate) enum RevealInset {
 impl RevealInset {
     /// What to say around a part of `group` at `part`: its `header`, which is
     /// `height` tall, or its members.
-    pub(crate) fn around(
-        header: bool,
-        height: f32,
-        part: Rectangle,
-        group: Rectangle,
-    ) -> Option<Self> {
+    pub fn around(header: bool, height: f32, part: Rectangle, group: Rectangle) -> Option<Self> {
         if header {
             (part.y > group.y).then_some(Self::Pinned)
         } else {
@@ -48,9 +43,9 @@ impl RevealInset {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Viewport(Rc<Cell<f32>>);
+pub struct Viewport(Rc<Cell<f32>>);
 
-pub(crate) struct Row<'a, Message> {
+pub struct Row<'a, Message> {
     pub depth: usize,
     pub directory: bool,
     pub element: Element<'a, Message>,
@@ -58,10 +53,7 @@ pub(crate) struct Row<'a, Message> {
 
 /// Build nested groups from display-order rows. A folder is the header for
 /// exactly its descendants. Callers bound the rows they pass where needed.
-pub(crate) fn rows<'a, Message: 'a>(
-    rows: Vec<Row<'a, Message>>,
-    row_height: f32,
-) -> Element<'a, Message> {
+pub fn rows<'a, Message: 'a>(rows: Vec<Row<'a, Message>>, row_height: f32) -> Element<'a, Message> {
     struct Frame<'a, Message> {
         depth: usize,
         header: Element<'a, Message>,
@@ -111,7 +103,7 @@ pub(crate) fn rows<'a, Message: 'a>(
     viewport(widget::column::with_children(root).into(), position)
 }
 
-pub(crate) fn viewport<'a, Message: 'a>(
+pub fn viewport<'a, Message: 'a>(
     child: Element<'a, Message>,
     position: Viewport,
 ) -> Element<'a, Message> {
@@ -121,7 +113,7 @@ pub(crate) fn viewport<'a, Message: 'a>(
     })
 }
 
-pub(crate) fn group<'a, Message: 'a>(
+pub fn group<'a, Message: 'a>(
     header: Element<'a, Message>,
     descendants: Element<'a, Message>,
     depth: usize,

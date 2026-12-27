@@ -235,6 +235,9 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
+    /// Typing in the sidebar's search paused, so the device's checkouts it
+    /// found can be read.
+    DeviceStatusesSearchSettled,
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
     RepositoryIdentified {
@@ -991,7 +994,7 @@ pub enum Message {
         registry: uuid::Uuid,
         kept: bool,
     },
-    /// The person left a background run's pane that was held only for them.
+    /// The person left a run's pane that was held only for them.
     AutomationPaneLeft,
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),

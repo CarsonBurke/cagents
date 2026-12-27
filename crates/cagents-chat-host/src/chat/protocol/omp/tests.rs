@@ -446,7 +446,7 @@ fn a_message_for_a_turn_that_has_ended_starts_the_next_one() {
             })
             .unwrap();
         assert_eq!(sent.writes[0]["type"], "prompt", "{mode:?}");
-        assert!(adapter.queued.is_empty(), "{mode:?}");
+        assert!(adapter.queue.is_empty(), "{mode:?}");
     }
 }
 
@@ -1717,7 +1717,7 @@ fn captured_legacy_terminal_turn_finishes_after_its_idle_probe_without_prompt_re
         assert!(finished.events.iter().any(|event| matches!(event,
             Event::Execution { run:actual, event:ProviderEvent::Finished { outcome:actual_outcome } }
                 if *actual == run && *actual_outcome == outcome)));
-        assert!(adapter.execution.is_none());
+        assert!(adapter.execution.is_empty());
     }
 }
 
@@ -1726,7 +1726,7 @@ fn correlated_modern_result_wins_over_pending_legacy_probe() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     for (status, outcome) in [("aborted", Kind::Cancelled), ("error", Kind::Failed)] {
         let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let request = adapter.execution.meta().unwrap().request.clone();
         let end = adapter
             .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
             .unwrap();
@@ -1821,10 +1821,7 @@ fn modern_idle_probe_waits_for_the_correlated_cost_cap_result() {
             .collect::<Vec<_>>()
     };
     assert!(finished(&idle).is_empty());
-    assert_eq!(
-        adapter.execution.as_ref().map(|execution| execution.run),
-        Some(run)
-    );
+    assert_eq!(adapter.execution.run_id(), Some(run));
 
     let reason = "Cost cap reached: the next model request was not sent.";
     let receipt = json!({"type":"prompt_result","id":request,"status":"error","agentInvoked":true,
@@ -1837,7 +1834,7 @@ fn modern_idle_probe_waits_for_the_correlated_cost_cap_result() {
             .iter()
             .any(|event| matches!(event, Event::Error { message, .. } if message == reason))
     );
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     assert!(finished(&adapter.receive(receipt).unwrap()).is_empty());
 }
 
@@ -1850,7 +1847,7 @@ fn terminal_run_usage_adds_current_run_once_to_prior_totals() {
         cost_microusd: Some(300),
         ..chat::Usage::default()
     };
-    adapter.execution.as_mut().unwrap().usage_before = before.clone();
+    adapter.execution.meta_mut().unwrap().usage_before = before.clone();
     adapter.usage = before;
     let second =
         json!({"role":"assistant","usage":{"input":50,"output":10,"cost":{"total":0.0001}}});
@@ -2014,7 +2011,7 @@ fn continuing_or_newer_turns_cannot_complete_a_legacy_terminal_probe() {
                 ..
             }
         )));
-        assert!(adapter.execution.as_ref().unwrap().observing());
+        assert!(adapter.execution.meta().unwrap().observing());
         let resumed = adapter.receive(json!({"type":"agent_start"})).unwrap();
         assert!(!resumed.events.contains(&Event::TurnStarted));
         assert!(!resumed.events.contains(&Event::TurnStartConfirmed));
@@ -2119,7 +2116,7 @@ fn legacy_probe_ignores_idle_sample_from_before_maintenance() {
         .unwrap();
     assert!(adapter.compacting());
     let stale = adapter.receive(state_reply(probe, &session)).unwrap();
-    assert!(adapter.activity.is_busy() && adapter.execution.is_some());
+    assert!(adapter.activity.is_busy() && adapter.execution.is_active());
     assert!(
         adapter.compacting(),
         "a stale idle sample ends no compaction"
@@ -2145,14 +2142,14 @@ fn legacy_probe_ignores_idle_sample_from_before_maintenance() {
     assert!(idle.events.iter().any(|event| matches!(event,
         Event::Execution { run: actual, event: ProviderEvent::Finished { outcome: Kind::Succeeded } }
             if *actual == run)));
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 #[test]
 fn legacy_statusless_consumed_prompt_is_correlated_and_finishes_once() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     let (mut adapter, run, _) = captured_legacy_run(true, "stop");
-    let request = adapter.execution.as_ref().unwrap().request.clone();
+    let request = adapter.execution.meta().unwrap().request.clone();
     let unrelated = adapter
         .receive(json!({"type":"prompt_result","id":"old","agentInvoked":false}))
         .unwrap();
@@ -2263,7 +2260,7 @@ fn accepted_prompt_finishes_only_from_its_correlated_prompt_result() {
             ..
         }
     )));
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     let next = crate::model::RunId::new();
     adapter
         .command_for_run(
@@ -2284,8 +2281,8 @@ fn accepted_prompt_finishes_only_from_its_correlated_prompt_result() {
             .iter()
             .any(|event| matches!(event, Event::Execution { .. } | Event::TurnFinished { .. }))
     );
-    assert_eq!(adapter.execution.as_ref().unwrap().run, next);
-    assert!(!adapter.execution.as_ref().unwrap().settled());
+    assert_eq!(adapter.execution.run_id(), Some(next));
+    assert!(!adapter.execution.meta().unwrap().settled());
 }
 
 #[test]
@@ -2293,7 +2290,7 @@ fn exact_result_and_terminal_boundary_publish_one_outcome_in_either_order() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     for result_first in [false, true] {
         let (mut adapter, run, mut message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let request = adapter.execution.meta().unwrap().request.clone();
         let result = json!({"type":"prompt_result","id":request,"agentInvoked":true,
             "status":"error","error":{"message":"Cost cap reached"}});
         let different_result = json!({"type":"prompt_result","id":request,"agentInvoked":true,
@@ -3151,7 +3148,7 @@ fn switching_conversations_preserves_a_finished_legacy_run() {
         (true, true, false, Kind::Interrupted),
     ] {
         let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let request = adapter.execution.meta().unwrap().request.clone();
         let result = json!({"type":"prompt_result","id":request,"status":"completed"});
         if frozen {
             adapter
@@ -3222,7 +3219,7 @@ fn switching_conversations_preserves_a_finished_legacy_run() {
             .unwrap();
         assert!(refused.events.is_empty());
         assert!(refused.writes.is_empty());
-        assert_eq!(adapter.execution.as_ref().unwrap().run, next);
+        assert_eq!(adapter.execution.run_id(), Some(next));
     }
 }
 
@@ -3230,7 +3227,7 @@ fn switching_conversations_preserves_a_finished_legacy_run() {
 fn newer_interactive_turn_finishes_while_older_managed_result_is_pending() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-    let request = adapter.execution.as_ref().unwrap().request.clone();
+    let request = adapter.execution.meta().unwrap().request.clone();
     adapter
         .receive(json!({"type":"agent_end","isTerminal":true,"messages":[message]}))
         .unwrap();
@@ -3248,7 +3245,7 @@ fn newer_interactive_turn_finishes_while_older_managed_result_is_pending() {
         key: None,
         outcome: Kind::Succeeded,
     }));
-    assert!(adapter.execution.as_ref().is_some_and(|old| old.run == run));
+    assert_eq!(adapter.execution.run_id(), Some(run));
 
     let older = adapter
         .receive(json!({"type":"prompt_result","id":request,
@@ -3391,13 +3388,13 @@ fn correlated_failure_events(
     for frame in terminal_frames {
         if frame["type"] == "prompt_result" {
             assert!(
-                adapter.execution.is_some(),
+                adapter.execution.is_active(),
                 "the correlated result path must be live"
             );
         }
         events.extend(adapter.receive(frame).unwrap().events);
     }
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     events
 }
 
@@ -4023,12 +4020,7 @@ fn replay_legacy_extension_recovery(late_failure: bool) {
     let mut queued = state_reply(probe, "session");
     queued["data"]["queuedMessageCount"] = 1.into();
     let queued = adapter.receive(queued).unwrap();
-    assert!(
-        adapter
-            .execution
-            .as_ref()
-            .is_some_and(|execution| execution.run == run)
-    );
+    assert_eq!(adapter.execution.run_id(), Some(run));
     steps.push(queued);
     let probe = adapter.receive(json!({"type":"queue_update"})).unwrap();
     steps.push(
@@ -4183,7 +4175,7 @@ fn failed_prompt_outcome_survives_a_successful_background_loop() {
 fn assert_failed_prompt_outcome_at_terminal(background_loop: bool) {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-    let request = adapter.execution.as_ref().unwrap().request.clone();
+    let request = adapter.execution.meta().unwrap().request.clone();
     let paused = adapter
         .receive(json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}))
         .unwrap();
@@ -4259,7 +4251,7 @@ fn failed_receipt_arriving_after_the_background_loop_finishes_announces_once() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     for (newer_parent, background_failed) in [(false, false), (true, false), (false, true)] {
         let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let request = adapter.execution.meta().unwrap().request.clone();
         for frame in [
             json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
             json!({"type":"agent_start"}),
@@ -4359,7 +4351,7 @@ fn managed_test_prompt() -> (Omp, RunId, Step) {
 fn interrupted_yielded_receipt_cannot_change_the_new_conversations_success() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-    let request = adapter.execution.as_ref().unwrap().request.clone();
+    let request = adapter.execution.meta().unwrap().request.clone();
     adapter
         .receive(json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}))
         .unwrap();
@@ -4926,7 +4918,7 @@ fn settled_prompt_receipt_checks_current_session_activity_without_a_terminal_fra
         (false, false, true),
     ] {
         let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let request = adapter.execution.meta().unwrap().request.clone();
         adapter
             .receive(
                 json!({"type":"agent_end","isTerminal":false,"yielded":true,"messages":[message]}),
@@ -5000,7 +4992,7 @@ fn maintenance_pause_can_settle_without_a_second_agent_end() {
         (true, false, true),
     ] {
         let (mut adapter, run, message) = captured_legacy_run(true, "stop");
-        let request = adapter.execution.as_ref().unwrap().request.clone();
+        let request = adapter.execution.meta().unwrap().request.clone();
         let receipt = json!({"type":"prompt_result","id":request,"status":"completed",
             "agentInvoked":true,"sessionSettled":receipt_settled});
         let pause = json!({"type":"agent_end","isTerminal":false,"yielded":false,
@@ -5143,7 +5135,7 @@ fn legacy_managed_custom_and_mcp_prompts_are_refused_before_dispatch() {
             error.contains(message.split(' ').next().unwrap()),
             "{error}"
         );
-        assert!(adapter.execution.is_none());
+        assert!(adapter.execution.is_empty());
         assert_eq!(
             adapter.command(command()).unwrap().writes[0]["message"],
             message
@@ -5212,7 +5204,7 @@ fn legacy_skill_can_use_a_model_turn_acknowledged_before_start() {
         matches!(confirmation.execution_capture, Some(ExecutionCapture::Confirm(id)) if id == run)
     );
     adapter.receive(json!({"type":"agent_start"})).unwrap();
-    assert!(adapter.execution.as_ref().is_some_and(Execution::capturing));
+    assert!(adapter.execution.meta().is_some_and(Execution::capturing));
 }
 
 #[test]
@@ -5257,7 +5249,7 @@ fn legacy_managed_prompt_starting_with_a_path_is_not_a_slash_command() {
             "{text}"
         );
         assert_eq!(
-            adapter.execution.as_ref().unwrap().slash_receipt_pending,
+            adapter.execution.meta().unwrap().slash_receipt_pending,
             pending,
             "{text}"
         );
@@ -5402,7 +5394,7 @@ fn modern_managed_mcp_prompt_waits_for_its_result() {
         .unwrap();
     // An incomplete follow-up snapshot cannot turn legacy settlement back on.
     adapter.receive(state_reply(probe, "session")).unwrap();
-    assert!(adapter.execution.is_some());
+    assert!(adapter.execution.is_active());
 
     let result = adapter
         .receive(
@@ -5413,7 +5405,7 @@ fn modern_managed_mcp_prompt_waits_for_its_result() {
         run: finished,
         event: crate::agent_execution::ProviderEvent::Finished { outcome: crate::notifications::Kind::Succeeded },
     } if *finished == run)));
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 #[test]
@@ -5494,7 +5486,7 @@ fn modern_direct_prompt_waits_for_its_result_when_idle_precedes_acceptance() {
         .receive(state_reply(&accepted.writes[0], "session"))
         .unwrap();
     assert!(adapter.direct_prompt.is_some());
-    assert!(adapter.execution.is_some());
+    assert!(adapter.execution.is_active());
 
     let result = adapter
         .receive(json!({"type":"prompt_result","id":request,
@@ -5507,7 +5499,7 @@ fn modern_direct_prompt_waits_for_its_result_when_idle_precedes_acceptance() {
         },
     }));
     assert!(adapter.direct_prompt.is_none());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 #[test]
@@ -5649,7 +5641,7 @@ fn prompt_failures_before_agent_start_keep_the_exact_bounded_reason() {
 #[test]
 fn correlated_error_record_stays_with_its_turn_after_a_newer_start() {
     let (mut adapter, _, _) = captured_legacy_run(true, "error");
-    let request = adapter.execution.as_ref().unwrap().request.clone();
+    let request = adapter.execution.meta().unwrap().request.clone();
     let mut events = adapter.receive(json!({"type":"message_end","message":{
         "role":"assistant","content":[],"stopReason":"error","errorMessage":"Original provider reason"
     }})).unwrap().events;
@@ -6171,7 +6163,7 @@ fn an_old_abort_reply_or_idle_probe_cannot_retire_a_newer_turn() {
 fn an_abort_ack_preserves_the_exact_outcome_on_modern_omp() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     let (mut adapter, run, _) = captured_legacy_run(true, "stop");
-    let prompt = adapter.execution.as_ref().unwrap().request.clone();
+    let prompt = adapter.execution.meta().unwrap().request.clone();
     adapter
         .receive(json!({"type":"agent_end","isTerminal":false}))
         .unwrap();
@@ -6494,7 +6486,7 @@ fn a_legacy_stop_between_loops_interrupts_the_paused_managed_run() {
     let (mut adapter, run, _) = captured_legacy_run(true, "stop");
     let idle = stop_legacy_pause(&mut adapter);
     assert!(!adapter.activity.is_busy());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
     assert!(idle.events.contains(&Event::Execution {
         run,
         event: ProviderEvent::Finished {
@@ -6555,7 +6547,7 @@ fn a_legacy_stop_between_loops_holds_sends_for_a_pending_slash_receipt() {
         .receive(json!({"type":"response","command":"prompt","id":id,"success":true}))
         .unwrap();
     adapter.receive(json!({"type":"agent_start"})).unwrap();
-    assert!(adapter.execution.as_ref().unwrap().slash_receipt_pending);
+    assert!(adapter.execution.meta().unwrap().slash_receipt_pending);
 
     let idle = stop_legacy_pause(&mut adapter);
     assert!(idle.events.contains(&Event::Execution {
@@ -6595,7 +6587,7 @@ fn stale_legacy_abort_proof_cannot_settle_a_resumed_managed_turn() {
     use crate::{agent_execution::ProviderEvent, notifications::Kind};
     for acknowledge_before_resume in [false, true] {
         let (mut adapter, run, _) = captured_legacy_run(true, "stop");
-        let prompt = adapter.execution.as_ref().unwrap().request.clone();
+        let prompt = adapter.execution.meta().unwrap().request.clone();
         let interrupt = adapter.command(Command::Interrupt).unwrap();
         adapter
             .receive(json!({"type":"agent_end","isTerminal":false}))
@@ -6638,7 +6630,7 @@ fn stale_legacy_abort_proof_cannot_settle_a_resumed_managed_turn() {
 #[test]
 fn a_legacy_abort_does_not_settle_an_unaccepted_managed_prompt() {
     let (mut adapter, _, _) = captured_legacy_run(false, "stop");
-    let prompt = adapter.execution.as_ref().unwrap().request.clone();
+    let prompt = adapter.execution.meta().unwrap().request.clone();
     adapter
         .receive(json!({"type":"agent_end","isTerminal":false}))
         .unwrap();
@@ -6649,7 +6641,7 @@ fn a_legacy_abort_does_not_settle_an_unaccepted_managed_prompt() {
     assert_eq!(
         adapter
             .execution
-            .as_ref()
+            .meta()
             .map(|execution| execution.request.as_str()),
         Some(prompt.as_str()),
     );
@@ -8414,7 +8406,7 @@ fn omp_dispatches_buffered_queue_fifo_and_start_queued_promotes_an_entry() {
         assert!(step.writes.is_empty());
         assert!(step.prompt_queued);
     }
-    let second_id = adapter.queued[1].input.preview.id.clone();
+    let second_id = adapter.queue[1].input.preview.id.clone();
     let promoted = adapter
         .command(Command::StartQueued { id: second_id })
         .unwrap();
@@ -8435,8 +8427,8 @@ fn omp_dispatches_buffered_queue_fifo_and_start_queued_promotes_an_entry() {
     assert_eq!(next.writes.len(), 1);
     assert_eq!(next.writes[0]["type"], "prompt");
     assert_eq!(next.writes[0]["message"], "second");
-    assert_eq!(adapter.queued.len(), 1);
-    assert_eq!(adapter.queued[0].input.preview.text, "first");
+    assert_eq!(adapter.queue.len(), 1);
+    assert_eq!(adapter.queue[0].input.preview.text, "first");
 }
 
 const SAVED_SESSION: &str = "00000000-0000-4000-8000-000000000001";
@@ -9469,7 +9461,7 @@ fn a_message_is_still_answered_for_after_the_conversation_changes() {
         let (request, _) = hand(&mut adapter, "And the docs", mode);
         let state = adapter.request("get_state");
         adapter.receive(state_reply(&state, "another")).unwrap();
-        assert!(adapter.steers.is_empty() && adapter.queued.is_empty());
+        assert!(adapter.steers.is_empty() && adapter.queue.is_empty());
 
         let step = adapter.receive(answer(&request, refusal)).unwrap();
         let result = settled(&step, &request).expect("the message has its answer");
@@ -9757,7 +9749,7 @@ fn a_new_conversation_gives_back_the_messages_it_dropped() {
                 .iter()
                 .all(|write| !matches!(text(write, "type"), "prompt" | "steer" | "follow_up"))
         );
-        assert!(adapter.steers.is_empty() && adapter.queued.is_empty() && !adapter.queue_held);
+        assert!(adapter.steers.is_empty() && adapter.queue.is_empty() && !adapter.queue.is_held());
 
         let again = change_conversation(&mut adapter, &json!({"sessionId":"third"}));
         assert!(shown(&again).is_empty() && returned_draft(&again).is_none());
@@ -9962,8 +9954,8 @@ fn a_stop_gives_back_what_oh_my_pi_had_not_read_where_it_can() {
     // The steer is returned for the person to resend; the buffered queue stays held.
     assert!(stopped.writes.is_empty());
     assert!(adapter.steers.is_empty());
-    assert_eq!(adapter.queued.len(), 1);
-    assert!(adapter.queue_held);
+    assert_eq!(adapter.queue.len(), 1);
+    assert!(adapter.queue.is_held());
     assert!(!adapter.queued_turn_pending());
 }
 
@@ -10359,11 +10351,15 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
                 .is_err()
         );
         observe_queue(&mut adapter, queues(&[], &[]));
-        assert_eq!(adapter.queued.len(), 2);
+        assert_eq!(adapter.queue.len(), 2);
 
-        // Auth failure holds the queue and emits a persistent provider-error item.
+        // Auth failure holds the queue with SignIn hold and emits a persistent provider-error item.
         let ended = end_failed_turn(&mut adapter, 1, reason);
-        assert!(adapter.queue_held, "{reason}");
+        assert_eq!(
+            adapter.queue.hold_reason(),
+            Some(QueueHold::SignIn),
+            "{reason}"
+        );
         assert!(!adapter.queued_turn_pending(), "{reason}");
         assert!(!adapter.activity.is_busy(), "{reason}");
         assert!(ended.events.iter().any(|event| matches!(
@@ -10381,8 +10377,8 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
         // While idle and held, PromptMode::Queue appends and stays held.
         let q3 = queue_prompt(&mut adapter, "Third follow-up");
         assert!(q3.writes.is_empty() && q3.prompt_queued);
-        assert!(adapter.queue_held);
-        assert_eq!(adapter.queued.len(), 3);
+        assert!(adapter.queue.is_held());
+        assert_eq!(adapter.queue.len(), 3);
 
         // Slash command while held leaves the buffered queue held.
         let slash = adapter
@@ -10394,7 +10390,7 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
             .unwrap();
         assert_eq!(slash.writes[0]["type"], "prompt");
         assert_eq!(slash.writes[0]["message"], "/status");
-        assert!(adapter.queue_held);
+        assert!(adapter.queue.is_held());
         let slash_done = adapter
             .receive(json!({
                 "type": "response",
@@ -10404,7 +10400,7 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
                 "data": {"agentInvoked": false}
             }))
             .unwrap();
-        assert!(adapter.queue_held);
+        assert!(adapter.queue.is_held());
         assert!(!adapter.queued_turn_pending());
         assert!(
             slash_done
@@ -10414,7 +10410,7 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
         );
 
         // RemoveQueued removes Q3 cleanly.
-        let q3_id = adapter.queued[2].input.preview.id.clone();
+        let q3_id = adapter.queue[2].input.preview.id.clone();
         let removed = adapter
             .command(Command::RemoveQueued { id: q3_id.clone() })
             .unwrap();
@@ -10422,12 +10418,12 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
             event,
             Event::QueueRemoval(chat::QueueRemoval { id, removed: true }) if id.as_str() == q3_id
         )));
-        assert_eq!(adapter.queued.len(), 2);
+        assert_eq!(adapter.queue.len(), 2);
 
         // StartQueued on Q2 dispatches Q2 with HeldPrompt custody and never sends twice.
-        let q2_id = adapter.queued[1].input.preview.id.clone();
+        let q2_id = adapter.queue[1].input.preview.id.clone();
         let started = adapter.command(Command::StartQueued { id: q2_id }).unwrap();
-        assert!(!adapter.queue_held);
+        assert!(!adapter.queue.is_held());
         assert_eq!(started.writes.len(), 1);
         assert_eq!(started.writes[0]["type"], "prompt");
         assert_eq!(started.writes[0]["message"], "Second follow-up");
@@ -10465,9 +10461,9 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
     queue_prompt(&mut adapter, "Held 1");
     queue_prompt(&mut adapter, "Held 2");
     end_failed_turn(&mut adapter, 1, "Refresh token has expired");
-    assert!(adapter.queue_held);
+    assert_eq!(adapter.queue.hold_reason(), Some(QueueHold::SignIn));
     let sent_now = adapter.command(Command::SendQueuedNow).unwrap();
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
     assert_eq!(sent_now.writes[0]["type"], "prompt");
     assert_eq!(sent_now.writes[0]["message"], "Held 1");
     let sent_now_id = sent_now.writes[0]["id"].as_str().unwrap().to_owned();
@@ -10480,7 +10476,7 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
         .unwrap();
     adapter.receive(json!({"type": "agent_start"})).unwrap();
     end_failed_turn(&mut adapter, 2, "authentication_error");
-    assert!(adapter.queue_held);
+    assert_eq!(adapter.queue.hold_reason(), Some(QueueHold::SignIn));
     let released = adapter
         .command(Command::Prompt {
             text: "New after hold".into(),
@@ -10488,12 +10484,12 @@ fn omp_auth_failure_holds_buffered_queue_emits_provider_error_and_supports_queue
             mode: PromptMode::Send,
         })
         .unwrap();
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
     assert_eq!(released.writes[0]["type"], "prompt");
     assert_eq!(released.writes[0]["message"], "Held 2");
     adapter.queued_turn_written(held_turn_request(&released));
-    assert_eq!(adapter.queued.len(), 1);
-    assert_eq!(adapter.queued[0].input.preview.text, "New after hold");
+    assert_eq!(adapter.queue.len(), 1);
+    assert_eq!(adapter.queue[0].input.preview.text, "New after hold");
 }
 
 #[test]
@@ -10502,10 +10498,14 @@ fn omp_usage_limit_holds_buffered_queue_and_emits_provider_error() {
         let mut adapter = working_adapter();
         queue_prompt(&mut adapter, "After limit");
         let ended = end_failed_turn(&mut adapter, 5, reason);
-        assert!(adapter.queue_held, "{reason}");
+        assert_eq!(
+            adapter.queue.hold_reason(),
+            Some(QueueHold::Other),
+            "{reason}"
+        );
         assert!(!adapter.queued_turn_pending(), "{reason}");
         assert!(!adapter.activity.is_busy(), "{reason}");
-        assert_eq!(adapter.queued.len(), 1, "{reason}");
+        assert_eq!(adapter.queue.len(), 1, "{reason}");
         assert!(ended.events.iter().any(|event| matches!(
             event,
             Event::Error { message, fatal: false } if message == reason
@@ -10535,7 +10535,7 @@ fn omp_ordinary_failure_auto_advances_buffered_queue_keeping_turn_1_provider_err
     );
     let reason = "Upstream model returned invalid JSON";
     let ended = end_failed_turn(&mut adapter, 10, reason);
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
     assert!(adapter.queued_turn_pending());
     assert!(adapter.activity.is_busy());
     events.extend(ended.events);
@@ -10673,8 +10673,8 @@ fn omp_crash_recovery_queue_user_stop_and_prompt_refusal_error_item_bounds() {
     let long_text = "x".repeat(chat::QueuedMessage::PREVIEW_BYTES + 128);
     queue_prompt(&mut adapter, &long_text);
     queue_prompt(&mut adapter, "Second queued");
-    assert!(!adapter.queued[0].input.preview.editable);
-    assert!(adapter.queued[1].input.preview.editable);
+    assert!(!adapter.queue[0].input.preview.editable);
+    assert!(adapter.queue[1].input.preview.editable);
 
     let stop = adapter.interrupt_by_reader().unwrap();
     assert_eq!(stop.writes[0]["type"], "abort");
@@ -10682,7 +10682,7 @@ fn omp_crash_recovery_queue_user_stop_and_prompt_refusal_error_item_bounds() {
     adapter
         .receive(json!({"type": "agent_end", "isTerminal": true}))
         .unwrap();
-    assert!(adapter.queue_held);
+    assert!(adapter.queue.is_held());
     assert!(!adapter.queued_turn_pending());
 
     // Crash recovery preserves full text (not truncated preview).
@@ -10854,12 +10854,12 @@ fn omp_compaction_defers_and_advances_buffered_queue_cleanly() {
     let mut held = working_adapter();
     queue_prompt(&mut held, "Stay held");
     end_failed_turn(&mut held, 2, "API quota exhausted");
-    assert!(held.queue_held);
+    assert!(held.queue.is_held());
     held.receive(json!({"type": "auto_compaction_start"}))
         .unwrap();
     held.receive(json!({"type": "auto_compaction_end", "result": {"summary": "Compacted"}}))
         .unwrap();
-    assert!(held.queue_held);
+    assert!(held.queue.is_held());
     assert!(!held.queued_turn_pending());
     assert!(!held.activity.is_busy());
 }
@@ -10889,7 +10889,7 @@ fn omp_ordinary_prompt_result_failure_before_agent_start_advances_buffered_queue
             "error": {"message": "Transient tool failure"}
         }))
         .unwrap();
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
     assert!(adapter.queued_turn_pending());
     let second = adapter.prepare_queued_turn().unwrap();
     assert_eq!(second.writes[0]["type"], "prompt");
@@ -10932,7 +10932,7 @@ fn omp_external_follow_ups_are_marked_with_agent_so_send_now_stays_disabled_when
     assert!(!snapshot.send_now_askable());
 
     // Once a locally buffered prompt is present while idle & held, Send now becomes askable.
-    adapter.queue_held = true;
+    adapter.queue.hold(QueueHold::Other);
     let buffered = queue_prompt(&mut adapter, "Local buffered");
     chat::runtime::project_events_for_test(&mut snapshot, buffered.events);
     assert_eq!(snapshot.queued_messages.len(), 2);
@@ -10976,13 +10976,13 @@ fn omp_legacy_managed_run_finishes_on_idle_state_before_advancing_buffered_queue
     // Wait for legacy idle confirmation so the managed run is not orphaned.
     assert_eq!(finished_as(&ended, run), None);
     assert!(!adapter.queued_turn_pending());
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
 
     let idle = adapter
         .receive(state_reply(&write(&ended, "get_state"), "original"))
         .unwrap();
     assert_eq!(finished_as(&idle, run), Some(Kind::Succeeded));
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
     assert!(adapter.queued_turn_pending());
     assert!(adapter.activity.is_busy());
     assert_eq!(
@@ -11049,12 +11049,12 @@ fn omp_prompt_queued_while_pre_start_direct_prompt_stops_stays_held_on_resolutio
         }
         let queued = queue_prompt(&mut adapter, "Queued during stop");
         assert!(queued.writes.is_empty() && queued.prompt_queued);
-        assert!(!adapter.queue_held);
+        assert!(!adapter.queue.is_held());
 
         let mut frame = resolution;
         frame["id"] = id;
         let resolved = adapter.receive(frame).unwrap();
-        assert!(adapter.queue_held);
+        assert!(adapter.queue.is_held());
         assert!(!adapter.queued_turn_pending());
         assert!(!adapter.activity.is_busy());
         assert!(resolved.events.iter().any(|event| matches!(
@@ -11083,7 +11083,7 @@ fn omp_prompt_queued_while_pre_start_direct_prompt_stops_stays_held_on_resolutio
     let _stop = adapter.command(Command::Interrupt).unwrap();
     let queued = queue_prompt(&mut adapter, "Queued while slash stopping");
     assert!(queued.writes.is_empty() && queued.prompt_queued);
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
 
     let resolved = adapter
         .receive(json!({
@@ -11094,7 +11094,7 @@ fn omp_prompt_queued_while_pre_start_direct_prompt_stops_stays_held_on_resolutio
             "data": {"agentInvoked": false}
         }))
         .unwrap();
-    assert!(adapter.queue_held);
+    assert!(adapter.queue.is_held());
     assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
     assert!(resolved.events.iter().any(|event| matches!(
@@ -11137,17 +11137,17 @@ fn prepare_queued_turn_holds_queue_and_keeps_chat_open_when_outcome_fence_fails(
         .receive(json!({"type": "agent_end", "isTerminal": true, "messages": [message]}))
         .unwrap();
     assert!(adapter.queued_turn_pending());
-    assert!(!adapter.queue_held);
+    assert!(!adapter.queue.is_held());
 
     let held = adapter.prepare_queued_turn().unwrap();
     assert!(held.held_prompt.is_none());
     assert!(held.writes.is_empty());
-    assert!(adapter.queue_held);
+    assert!(adapter.queue.is_held());
     assert!(!adapter.queued_turn_pending());
     assert!(!adapter.activity.is_busy());
-    assert_eq!(adapter.queued.len(), 1);
+    assert_eq!(adapter.queue.len(), 1);
     assert_eq!(
-        adapter.queued[0].input.preview.text,
+        adapter.queue[0].input.preview.text,
         "Follow up after save failure"
     );
     assert!(held.events.iter().any(|event| matches!(
@@ -11174,8 +11174,8 @@ fn prepare_queued_turn_holds_queue_and_keeps_chat_open_when_outcome_fence_fails(
 
     std::fs::remove_file(&root).unwrap();
     let sent = adapter.command(Command::SendQueuedNow).unwrap();
-    assert!(!adapter.queue_held);
-    assert!(adapter.queued.is_empty());
+    assert!(!adapter.queue.is_held());
+    assert!(adapter.queue.is_empty());
     assert!(matches!(sent.held_prompt, Some(HeldPrompt::Turn(_))));
     assert_eq!(sent.writes.len(), 1);
     assert_eq!(sent.writes[0]["type"], "prompt");

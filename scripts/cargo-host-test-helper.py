@@ -4,7 +4,8 @@
 Stable Cargo supplies CARGO_BIN_EXE_* to integration tests, not library tests,
 and only for the tested package's own binaries. The daemon's integration tests
 also run the `cagents` command line beside cagentsd. Build both from this
-checkout before running even a narrowed selection of those tests.
+checkout before running even a narrowed selection of those tests, unless the
+caller says that it selects only library tests that start neither.
 The gate calls this before its test build; the offload runs it in the slot before
 Cargo. Neither a guessed target path nor an older daemon is a valid substitute.
 """
@@ -19,12 +20,19 @@ from cargo_artifacts import CargoArtifactError, CargoArtifacts
 
 
 HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
+# Set to 0 by a caller whose selected library tests start neither program, as
+# scripts/test-lib knows of its own. Other tests get both whatever it says: they
+# run the `cagents` beside the daemon that Cargo itself builds for them, and
+# would take one left there by an earlier build for this checkout's.
+BUILDS = "CAGENTS_TEST_HELPER"
 VALUED = {"-p", "--package", "--bin", "--example", "--test", "--bench", "-F", "--features",
           "-j", "--jobs", "--profile", "--target", "--target-dir", "--manifest-path",
           "--message-format", "--color", "--config", "-Z", "--lockfile-path", "--exclude"}
 SELECTION = {"--lib", "--bins", "--bin", "--examples", "--example", "--tests", "--test",
              "--benches", "--bench", "--all-targets", "-p", "--package", "--workspace",
              "--all", "--exclude", "--no-run", "--no-fail-fast", "--message-format"}
+BEYOND_LIBRARY = {"--bins", "--bin", "--examples", "--example", "--tests", "--test", "--benches", "--bench",
+                  "--all-targets"}
 FEATURE_OPTIONS = {"--features", "-F", "--all-features"}
 METADATA = {"--manifest-path", "--config", "--locked", "--offline", "--frozen",
             "--lockfile-path"}
@@ -157,6 +165,9 @@ def prepare(cargo, arguments):
         return None
     parsed = list(options(arguments[1:]))
     if any(name in ("--doc", "--no-run", "--help", "-h") for name, _, _ in parsed):
+        return None
+    named = {name for name, _, _ in parsed}
+    if os.environ.get(BUILDS) == "0" and "--lib" in named and not named & BEYOND_LIBRARY:
         return None
     metadata_args = [word for name, _, words in parsed if name in METADATA for word in words]
     described = subprocess.run([cargo, *toolchain, "metadata", "--format-version", "1",

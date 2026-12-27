@@ -151,6 +151,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ToggleDiffWrap { .. }
                 | RepositoryAction::SetDiffIgnoreWhitespace { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
+                | RepositoryAction::SelectCommittedBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
                 | RepositoryAction::CopyImage { .. }
         ) && std::mem::take(&mut self.toolbar_overflow_open)
@@ -2419,14 +2420,14 @@ impl RepositoryRuntime {
                 let basis = self.diff_basis.clone();
                 self.request_diff(identity, basis, previous_path)
             }
-            RepositoryAction::Review { .. } => Task::none(),
+            RepositoryAction::BeginReviewLine { .. } => Task::none(),
             RepositoryAction::ReviewLine {
                 identity,
                 basis,
-                action,
+                fence,
+                mut anchor,
                 extend,
             } => {
-                let mut action = *action;
                 // Rows kept on screen until this comparison is read number the
                 // lines of the one before it.
                 if !self.accepts_selected(&identity)
@@ -2435,38 +2436,37 @@ impl RepositoryRuntime {
                 {
                     return Task::none();
                 }
-                if let Some(anchor) = review_begin_anchor(&mut action) {
-                    if extend
-                        && anchor.start_line == anchor.line
-                        && let Some(previous) = &mut self.review_line_anchor
-                        && previous.identity == identity
-                        && previous.basis == basis
-                        && previous.origin.path == anchor.path
-                        && previous.origin.side == anchor.side
-                    {
-                        let target = anchor.line;
-                        let origin_start = previous.origin.start_line.min(previous.origin.line);
-                        let origin_end = previous.origin.start_line.max(previous.origin.line);
-                        if target < origin_start {
-                            anchor.start_line = target;
-                            anchor.line = origin_end;
-                        } else {
-                            anchor.start_line = origin_start;
-                            anchor.line = target;
-                        }
-                        previous.active = anchor.clone();
+                if extend
+                    && anchor.start_line == anchor.line
+                    && let Some(previous) = &mut self.review_line_anchor
+                    && previous.identity == identity
+                    && previous.basis == basis
+                    && previous.origin.path == anchor.path
+                    && previous.origin.side == anchor.side
+                {
+                    let target = anchor.line;
+                    let origin_start = previous.origin.start_line.min(previous.origin.line);
+                    let origin_end = previous.origin.start_line.max(previous.origin.line);
+                    if target < origin_start {
+                        anchor.start_line = target;
+                        anchor.line = origin_end;
                     } else {
-                        self.review_line_anchor = Some(ReviewLineAnchor {
-                            identity: identity.clone(),
-                            basis,
-                            origin: anchor.clone(),
-                            active: anchor.clone(),
-                        });
+                        anchor.start_line = origin_start;
+                        anchor.line = target;
                     }
+                    previous.active = anchor.clone();
+                } else {
+                    self.review_line_anchor = Some(ReviewLineAnchor {
+                        identity: identity.clone(),
+                        basis,
+                        origin: anchor.clone(),
+                        active: anchor.clone(),
+                    });
                 }
-                Task::done(RepositoryAction::Review {
+                Task::done(RepositoryAction::BeginReviewLine {
                     card: identity.card,
-                    action,
+                    fence,
+                    anchor,
                 })
             }
             RepositoryAction::DiffAnnotations {

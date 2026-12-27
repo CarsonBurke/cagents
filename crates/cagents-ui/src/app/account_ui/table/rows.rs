@@ -1252,12 +1252,12 @@ pub(super) fn account_cell<'a>(
     if let Some(plan) = account.plan() {
         subtitle.push(short_plan(account.account.provider, &plan).to_owned());
     }
-    // Figures are read again on a schedule rather than streamed, so the row
-    // says, quietly, how old they are. Old ones are drawn faint as well; a
-    // failed check says so beneath the row instead.
+    // Figures keep themselves current; ones that no longer are, drawn faint,
+    // say how old they are. A failed check says so beneath the row instead.
     if account.usage().failure.is_none()
         && let Some(observed) = figures(account)
-            .and_then(|snapshot| crate::ui_controls::recorded_ms(snapshot.observed_at))
+            .and_then(|snapshot| old_since(snapshot, now))
+            .and_then(crate::ui_controls::recorded_ms)
     {
         let ago = crate::ui_controls::Calendar::at_unix_ms(now)
             .recent(observed)
@@ -1632,7 +1632,7 @@ pub(super) fn chart_range<'a>(range: forecast::ChartRange) -> Element<'a, Messag
 /// check failed, or its reading is old or from before a reset.
 pub(super) fn stale(account: &AccountState, now: Millis) -> bool {
     account.usage().failure.is_some()
-        || figures(account).is_some_and(|snapshot| is_stale(snapshot, now))
+        || figures(account).is_some_and(|snapshot| old_since(snapshot, now).is_some())
 }
 
 pub(super) fn actions<'a>(

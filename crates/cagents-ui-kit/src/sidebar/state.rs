@@ -115,10 +115,46 @@ impl SidebarState {
         self.nav.draws_pane_rows()
     }
 
-    /// Whether the list draws `worktree`'s row, scrolled into view or not:
-    /// its project is expanded and the project's checkout display shows it.
-    pub fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        self.nav.draws_worktree_row(project, worktree)
+    /// The checkouts whose rows the list draws, scrolled into view or not.
+    /// The `compact` rail counts those it leaves out for having no news.
+    pub fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        self.nav.drawn_worktrees(project, compact)
+    }
+
+    /// [`Self::drawn_worktrees`] in the order the list draws them, a search's
+    /// best matches first. In the `compact` rail, those it leaves out follow
+    /// the ones it draws.
+    pub fn drawn_worktrees_in_order<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        let nav = &*self.nav;
+        let mut drawn = listed_worktrees(
+            project,
+            nav,
+            &project_filter_query(nav, compact),
+            nav.drawn_worktrees(project, compact),
+        );
+        ordered_members(&mut drawn, project, nav, compact, |worktree| {
+            SelectionRow::Worktree(project.id, worktree.id)
+        });
+        if compact {
+            drawn.sort_by_cached_key(|worktree| {
+                !compact_rail_shows_worktree(nav, project.id, worktree)
+            });
+        }
+        drawn
+    }
+
+    /// Moves whenever which rows the list draws, or how, may have changed on
+    /// this side of the model.
+    pub fn list_revision(&self) -> u64 {
+        SharedRevisioned::revision(&self.nav)
     }
 
     /// The checkout row marked as the one in use, if any.
@@ -1338,6 +1374,20 @@ impl SidebarState {
         if self.nav.workspace_slots != shown {
             self.nav.workspace_slots = shown;
         }
+    }
+
+    /// Notes the channels some of whose chats go on without a tab, whose
+    /// menus offer to reopen them. Cheap and idempotent, as
+    /// [`Self::follow_card`] is.
+    pub fn show_closed_tabs(&mut self, channels: BTreeSet<ChannelId>) {
+        if self.nav.closed_tabs != channels {
+            self.nav.closed_tabs = channels;
+        }
+    }
+
+    /// Whether the menu of `channel`'s row offers to reopen closed tabs.
+    pub fn offers_closed_tabs(&self, channel: ChannelId) -> bool {
+        self.nav.channel_offers(channel).closed_tabs
     }
 
     /// Whether `row` can be opened in a new slot now: a channel or pane,
@@ -3066,6 +3116,7 @@ impl SidebarState {
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::ReopenTabs(_)
             | SidebarAction::MarkWorktreeRead(..)
             | SidebarAction::MarkAllRead
             | SidebarAction::MarkDone(_)

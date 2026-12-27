@@ -696,7 +696,7 @@ pub(super) fn test_helper_executable() -> Result<Option<PathBuf>, String> {
         return Ok(Some(path));
     }
     if crate::test_binary::is_test_binary() {
-        return Err("Actual retained-helper tests require CAGENTS_TEST_RETAINED_ACTOR_HELPER pointing to the same-head cagentsd binary".into());
+        return Err("Actual retained-helper tests require CAGENTS_TEST_RETAINED_ACTOR_HELPER pointing to the same-head cagentsd binary; `test-lib host` has it built for the tests that STARTS_DAEMON in scripts/test-lib lists".into());
     }
     Ok(None)
 }

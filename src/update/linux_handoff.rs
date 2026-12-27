@@ -364,7 +364,7 @@ fn start_finisher(
 /// What the worker of `job` recorded of the conversations before it let the
 /// replacement service start, and when. Nothing where it recorded none.
 #[cfg(feature = "host")]
-pub(super) fn recorded_outcomes(
+pub fn recorded_outcomes(
     state: &Path,
     job: &str,
 ) -> Result<Option<(std::time::SystemTime, Vec<in_flight::Outcome>)>, UpdateError> {

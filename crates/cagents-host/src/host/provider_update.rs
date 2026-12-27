@@ -17,11 +17,10 @@ use crate::{
     account::{
         cache::Cache,
         home::Homes,
-        probe,
+        omp_policy, probe,
         provider_install::{
             ProviderStatus, ProviderUpdateResult,
             managed::{Candidate, Install, Method, storage_limit_bytes},
-            omp_policy,
         },
         registry::Store,
     },

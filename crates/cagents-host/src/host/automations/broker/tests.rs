@@ -3114,19 +3114,20 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
         "a no-run event cannot invent AgentRun attention"
     );
 }
-include!("history_tests.rs");
+#[path = "history_tests.rs"]
+mod history_tests;
 
-/// A run that waited before this daemon adopted it sends no observation that
-/// it does, and one that failed to show it isn't repeated.
+/// One an earlier version kept out of the window has to be there to be
+/// answered.
 #[test]
-fn a_tick_shows_a_background_run_already_waiting() {
+fn a_tick_shows_a_run_already_waiting() {
     use crate::{
         agent_execution::{HostedSession, Update},
         automations::Visibility,
         model::{BootId, CardId, HostIncarnation, HostSessionId, HostSessionProof, TerminalId},
     };
     if agent_execution::tests::isolated(
-        "host::automations::broker::tests::a_tick_shows_a_background_run_already_waiting",
+        "host::automations::broker::tests::a_tick_shows_a_run_already_waiting",
     )
     .is_some()
     {
@@ -3134,7 +3135,7 @@ fn a_tick_shows_a_background_run_already_waiting() {
     }
     let (_directory, host, handle, automation) = manual_precheck_fixture();
     let registry = &handle.0.registry;
-    let (card, run) = {
+    let card = {
         let mut registry = registry.lock().unwrap();
         let mut definition = automation.definition.clone();
         definition.visibility = Some(Visibility::Headless);
@@ -3195,7 +3196,7 @@ fn a_tick_shows_a_background_run_already_waiting() {
         registry
             .update_agent_run(started.id, started.revision, Update::Waiting, 220)
             .unwrap();
-        (CardId::from_uuid(accepted.agent.id.as_uuid()), started.id)
+        CardId::from_uuid(accepted.agent.id.as_uuid())
     };
     let panes = || {
         registry
@@ -3210,13 +3211,6 @@ fn a_tick_shows_a_background_run_already_waiting() {
     assert_eq!(panes(), 1);
     handle.tick(&host).unwrap();
     assert_eq!(panes(), 1);
-    assert!(
-        !registry
-            .lock()
-            .unwrap()
-            .show_waiting_automation_run(run)
-            .unwrap()
-    );
 }
 
 #[test]

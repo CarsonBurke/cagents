@@ -101,7 +101,7 @@ pub(super) fn process_admitted_request(
         ClientRequest::Authenticate { authority } => {
             agents::authenticate(host, client_id, authority)
         }
-        ClientRequest::DeviceTrust { request } => device::trust(host, shared, request),
+        ClientRequest::DeviceTrust { request } => device::trust(host, client_id, shared, request),
         ClientRequest::PeerChallenge => device::peer_challenge(host, client_id),
         ClientRequest::PeerAuthenticate { peer, claim, proof } => {
             device::peer_authenticate(host, client_id, shared, peer, claim, proof)

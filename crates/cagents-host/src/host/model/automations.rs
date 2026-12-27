@@ -633,47 +633,6 @@ fn ensure_automation_pane(
     Ok((pane, true))
 }
 
-/// Whether `agent`'s pane is there only because its run, one its automation
-/// keeps in the background, waited for the person. It goes with that run,
-/// unless the person opened it, which makes the pane theirs.
-fn shown_while_waiting(
-    db: &Connection,
-    agent: &crate::agent_execution::Agent,
-) -> Result<bool, String> {
-    let crate::agent_execution::Origin::Automation { id } = &agent.origin else {
-        return Ok(false);
-    };
-    db.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM {HELD}
-             JOIN automation_firings f ON f.id=held.firing
-             JOIN agent_runs r ON r.id=f.run_id
-             JOIN automation_auto_panes p ON p.agent=r.agent
-             WHERE held.automation=?1 AND r.agent=?2 AND f.auto_open=0 AND p.hidden=0)"
-        ),
-        params![id.to_string(), agent.id.to_string()],
-        |row| row.get(0),
-    )
-    .map_err(|error| error.to_string())
-}
-
-/// Whether `agent` works in a channel kept for automations' own sessions,
-/// which the sidebar has no row for.
-fn in_internal_channel(
-    db: &Connection,
-    agent: &crate::agent_execution::Agent,
-) -> Result<bool, String> {
-    let Some(channel) = agent.channel() else {
-        return Ok(false);
-    };
-    db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM channels WHERE id=?1 AND internal=1)",
-        [channel.to_string()],
-        |row| row.get(0),
-    )
-    .map_err(|error| error.to_string())
-}
-
 /// Records that the daemon, not the person, put `agent`'s pane in the
 /// workspace, so the automation keeps the conversation.
 fn record_automatic_pane(tx: &Transaction<'_>, agent: crate::model::AgentId) -> Result<(), String> {
@@ -714,7 +673,7 @@ impl Registry {
                 &format!(
                     "SELECT f.record FROM {HELD} JOIN automation_firings f
                        ON f.id=held.firing AND f.automation=held.automation
-                     WHERE held.automation=?1 AND f.run_id=?2 AND f.auto_open=1"
+                     WHERE held.automation=?1 AND f.run_id=?2"
                 ),
                 params![id.to_string(), run.to_string()],
                 |row| row.get(0),
@@ -764,57 +723,6 @@ impl Registry {
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(published)
-    }
-
-    /// Shows the conversation of a run its automation keeps in the background
-    /// once that run waits for the person, who otherwise has nothing in the
-    /// workspace to answer it from. The automation still owns the
-    /// conversation, and [`Self::finish_automation_release`] takes the pane
-    /// away again. Returns whether it added one: a pane that is already
-    /// there, or that the person closed, is left as it is.
-    pub(in crate::host) fn show_waiting_automation_run(
-        &mut self,
-        run: crate::model::RunId,
-    ) -> Result<bool, String> {
-        let tx = self
-            .db
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|error| error.to_string())?;
-        let waiting: Option<(String, String)> = tx
-            .query_row(
-                &format!(
-                    "SELECT f.record, g.record FROM automation_firings f
-                     JOIN {HELD} ON held.firing=f.id AND held.automation=f.automation
-                     JOIN agent_runs r ON r.id=f.run_id
-                     JOIN agents g ON g.id=r.agent
-                     WHERE f.run_id=?1 AND f.auto_open=0 AND r.state='waiting'"
-                ),
-                [run.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()
-            .map_err(|error| error.to_string())?;
-        let Some((firing, agent)) = waiting else {
-            return Ok(false);
-        };
-        let firing: Firing = decode(&firing)?;
-        let agent: crate::agent_execution::Agent = decode(&agent)?;
-        if firing.agent != Some(agent.id) {
-            return Err("The waiting automation agent must own this firing".into());
-        }
-        if automation_chat_detached(&tx, agent.id)? || in_internal_channel(&tx, &agent)? {
-            return Ok(false);
-        }
-        // A background run records no console, so even one whose agent works
-        // in a terminal is answered from its conversation.
-        let session = agent.session.as_ref();
-        let shown = super::views::publish_automation_pane(&tx, &agent, &firing.name, session, &[])?
-            .is_some();
-        if shown {
-            record_automatic_pane(&tx, agent.id)?;
-        }
-        tx.commit().map_err(|error| error.to_string())?;
-        Ok(shown)
     }
 
     /// A saved reader may open only the exact, stopped automation
@@ -926,15 +834,6 @@ impl Registry {
         }
         tx.commit().map_err(|error| error.to_string())?;
         Ok(pane)
-    }
-
-    /// Whether `agent`'s conversation is in the workspace only because its
-    /// background run waited for the person, and is still the automation's.
-    pub(in crate::host) fn automation_shown_while_waiting(
-        &self,
-        agent: &crate::agent_execution::Agent,
-    ) -> Result<bool, String> {
-        shown_while_waiting(&self.db, agent)
     }
 
     pub(in crate::host) fn automation_chat_detached(
@@ -1121,12 +1020,11 @@ impl Registry {
         &self,
         id: Uuid,
     ) -> Result<crate::automations::RunDetail, String> {
-        let auto_open: Option<bool> = self
-            .db
+        self.db
             .query_row(
-                "SELECT auto_open FROM automation_firings WHERE id=?1",
+                "SELECT 1 FROM automation_firings WHERE id=?1",
                 [id.to_string()],
-                |row| row.get(0),
+                |_| Ok(()),
             )
             .optional()
             .map_err(|e| e.to_string())?
@@ -1137,13 +1035,6 @@ impl Registry {
             firing.name = definition.name.clone();
         }
         definition.name = firing.name.clone();
-        if let Some(auto_open) = auto_open {
-            definition.visibility = Some(if auto_open {
-                Visibility::Headfull
-            } else {
-                Visibility::Headless
-            });
-        }
         let agent = firing.agent.map(|id| self.agent(id)).transpose()?;
         let run = firing.run.map(|id| self.agent_run(id)).transpose()?;
         if run
@@ -1502,7 +1393,7 @@ impl Registry {
     ) -> Result<bool, String> {
         self.db
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE run_id=?1 AND auto_open=1)",
+                "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE run_id=?1)",
                 [run.to_string()],
                 |row| row.get(0),
             )
@@ -1510,14 +1401,12 @@ impl Registry {
     }
 
     /// A fresh run with an exact workspace pane may leave its conversation
-    /// there after proving the provider stopped. An explicit Open grants the
-    /// same presentation ownership for a run accepted in the background; being
-    /// shown while it waited for the person does not.
+    /// there after proving the provider stopped.
     pub(crate) fn keeps_automation_pane(
         &self,
         agent: &crate::agent_execution::Agent,
     ) -> Result<bool, String> {
-        Ok(super::views::shows_agent(&self.db, agent)? && !shown_while_waiting(&self.db, agent)?)
+        super::views::shows_agent(&self.db, agent)
     }
 
     /// Release a finished firing after an exact cleanup receipt or after its
@@ -1570,11 +1459,6 @@ impl Registry {
                 return Err(
                     "Automation session changed before its ownership could be released".into(),
                 );
-            }
-            if shown_while_waiting(&tx, &agent)? {
-                super::views::hide_automation_pane(&tx, &agent)?;
-                tx.execute("UPDATE metadata SET sequence=sequence+1 WHERE key=0", [])
-                    .map_err(|error| error.to_string())?;
             }
             let definition = read_definition(&tx, automation.id, firing.revision)?;
             // Its chat is let go of as a fresh run's is.
@@ -2189,7 +2073,7 @@ impl Registry {
             agreed_command: None,
             trigger_source: None,
         };
-        insert_firing(&tx, &firing, &key, None)?;
+        insert_firing(&tx, &firing, &key)?;
         if automation.definition.precheck.is_some() {
             history::record_never_launched(&tx, &firing)?;
         }
@@ -2290,12 +2174,7 @@ impl Registry {
             agreed_command: None,
             trigger_source: None,
         };
-        insert_firing(
-            &tx,
-            &firing,
-            &key,
-            Some(automation.definition.visibility.unwrap_or_default() == Visibility::Headfull),
-        )?;
+        insert_firing(&tx, &firing, &key)?;
         // Where the latest can still run, the reader has that run instead.
         if next.due_ms > now_ms {
             super::automation_sign_ins::missed(&tx, &firing, now_ms)?;
@@ -2477,9 +2356,7 @@ impl Registry {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
         definition.settle_account(None);
-        definition
-            .visibility
-            .get_or_insert(crate::automations::Visibility::Headfull);
+        definition.visibility.get_or_insert(Visibility::Headfull);
         if let Some(made) = made_as(&tx, id, &definition)? {
             return Ok(made);
         }
@@ -3291,9 +3168,7 @@ pub(super) fn create_automation_with_id(
     crate::automations::builtin::check(&definition)?;
     settle_question(tx, &mut definition, None);
     fill_in_command(tx, &mut definition, None)?;
-    definition
-        .visibility
-        .get_or_insert(crate::automations::Visibility::Headfull);
+    definition.visibility.get_or_insert(Visibility::Headfull);
     require_project(tx, &definition)?;
     let channel = definition.agent.target.channel();
     let automation = Automation {
@@ -3945,12 +3820,7 @@ impl Registry {
         } else {
             automation.hold(firing.id);
         }
-        history::insert_or_coalesce(
-            &tx,
-            &mut firing,
-            &key,
-            definition.visibility.unwrap_or_default() == Visibility::Headfull,
-        )?;
+        history::insert_or_coalesce(&tx, &mut firing, &key)?;
         if firing.state == FiringState::Skipped
             && matches!(firing.trigger, Trigger::Scheduled { .. })
         {
@@ -4713,12 +4583,6 @@ fn accept_firing(
             if keeps_channel && (creates_agent || rehomed) {
                 keep_channel(tx, automation, &accepted.agent)?;
             }
-            let auto_open =
-                automation.definition.visibility.unwrap_or_default() == Visibility::Headfull;
-            if !auto_open && !creates_agent {
-                super::views::hide_automation_pane(tx, &accepted.agent)?;
-            }
-            write_visibility(tx, firing.id, auto_open)?;
             tx.execute_batch("RELEASE automation_accept")
                 .map_err(|error| error.to_string())?;
             firing.agent = Some(accepted.agent.id);
@@ -5173,15 +5037,12 @@ fn read_firing_key(
     .map(|record| decode(&record))
     .transpose()
 }
-fn insert_firing(
-    tx: &Transaction<'_>,
-    firing: &Firing,
-    key: &str,
-    auto_open: Option<bool>,
-) -> Result<(), String> {
+/// `auto_open` is for the versions that could keep a run out of the window,
+/// which read it.
+fn insert_firing(tx: &Transaction<'_>, firing: &Firing, key: &str) -> Result<(), String> {
     tx.execute("INSERT INTO automation_firings(id,automation,revision,occurrence_key,record,created_ms,state,run_id,previous_firing,auto_open)
-                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,(SELECT id FROM automation_firings WHERE automation=?2 ORDER BY rowid DESC LIMIT 1),?9)",
-        params![firing.id.to_string(), firing.automation.to_string(), firing.revision, key, encode(firing)?, firing.created_ms, encode(&firing.state)?, firing.run.map(|id| id.to_string()), auto_open])
+                VALUES(?1,?2,?3,?4,?5,?6,?7,?8,(SELECT id FROM automation_firings WHERE automation=?2 ORDER BY rowid DESC LIMIT 1),1)",
+        params![firing.id.to_string(), firing.automation.to_string(), firing.revision, key, encode(firing)?, firing.created_ms, encode(&firing.state)?, firing.run.map(|id| id.to_string())])
         .map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -5207,15 +5068,6 @@ fn write_firing(tx: &Transaction<'_>, firing: &Firing) -> Result<(), String> {
     )
     .map_err(|error| error.to_string())?;
     super::automation_sign_ins::settle(tx, firing)
-}
-
-fn write_visibility(tx: &Transaction<'_>, id: Uuid, auto_open: bool) -> Result<(), String> {
-    tx.execute(
-        "UPDATE automation_firings SET auto_open=?2 WHERE id=?1",
-        params![id.to_string(), auto_open],
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(())
 }
 
 #[cfg(test)]

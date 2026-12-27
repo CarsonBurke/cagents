@@ -1,4 +1,6 @@
-// Included in the existing Registry automation tests; no provider or shell runs.
+// Submodule of the Registry automation tests; no provider or shell runs.
+use super::*;
+
 #[test]
 fn precheck_retirement_distinguishes_pending_acknowledged_pruned_and_protected_owners() {
     use history::PrecheckRetirement;
@@ -65,13 +67,13 @@ fn precheck_retirement_distinguishes_pending_acknowledged_pruned_and_protected_o
     );
 }
 
-fn history_occurrence(index: u64) -> Occurrence {
+pub(super) fn history_occurrence(index: u64) -> Occurrence {
     Occurrence {
         due_ms: index * 60_000,
         local: format!("1970-01-01T{:02}:{:02}", index / 60, index % 60),
     }
 }
-fn history_precheck_definition(mut value: Definition) -> Definition {
+pub(super) fn history_precheck_definition(mut value: Definition) -> Definition {
     value.when.schedule_mut().unwrap().pattern = SchedulePattern::Cron {
         expression: "* * * * *".into(),
     };
@@ -82,7 +84,7 @@ fn history_precheck_definition(mut value: Definition) -> Definition {
     });
     value
 }
-fn history_claim_manual(
+pub(super) fn history_claim_manual(
     registry: &mut Registry,
     id: Uuid,
     revision: u64,
@@ -1252,7 +1254,8 @@ fn published_twenty_one_upgrades_history_without_inventing_legacy_cleanup_proof(
         )
         .unwrap();
     let before = registry.model().unwrap();
-    let path = super::super::automation_proposals::published_fixture_from_rows(&registry, 21);
+    let path =
+        super::super::super::automation_proposals::published_fixture_from_rows(&registry, 21);
     drop(registry);
     let registry = Registry::at(&path).unwrap();
     assert_eq!(registry.model().unwrap(), before);
@@ -1285,7 +1288,7 @@ fn published_twenty_one_upgrades_history_without_inventing_legacy_cleanup_proof(
         .db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, super::super::SCHEMA_VERSION);
+    assert_eq!(version, super::super::super::SCHEMA_VERSION);
 }
 
 #[test]
@@ -1298,7 +1301,11 @@ fn retained_history_writer_refuses_future_schema_without_changes() {
     history_stop_precheck(&mut registry, &claim.firing, 11, false);
     registry
         .db
-        .pragma_update(None, "user_version", super::super::SCHEMA_VERSION + 1)
+        .pragma_update(
+            None,
+            "user_version",
+            super::super::super::SCHEMA_VERSION + 1,
+        )
         .unwrap();
     let count = history_count(&registry, automation.id);
     let before = registry.automation_firing(claim.firing.id).unwrap();
@@ -1335,7 +1342,7 @@ fn retained_history_writer_refuses_future_schema_without_changes() {
         .db
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, super::super::SCHEMA_VERSION + 1);
+    assert_eq!(version, super::super::super::SCHEMA_VERSION + 1);
 }
 
 #[test]
@@ -1474,7 +1481,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 agreed_command: None,
                 trigger_source: None,
             };
-            insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger), None).unwrap();
+            insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger)).unwrap();
         }
         automation.id
     }

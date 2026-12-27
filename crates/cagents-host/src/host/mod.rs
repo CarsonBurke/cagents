@@ -2287,7 +2287,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     // Read while the update's own record is there, before a conversation it
     // interrupted opens again and shows who stopped it.
     if saved_state_claim.is_some()
-        && let Err(error) = crate::update::stopped_turns::keep()
+        && let Err(error) = crate::stopped_turns::keep()
     {
         tracing::warn!(%error, "could not keep which turns the update stopped");
     }

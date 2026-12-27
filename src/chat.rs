@@ -43,7 +43,8 @@ mod request_summary;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
-pub(crate) mod shell;
+#[doc(hidden)]
+pub mod shell;
 pub mod step_title;
 pub mod subject;
 pub mod tool_title;
@@ -100,8 +101,7 @@ mod session_launch;
 use session_launch::*;
 #[cfg(feature = "host")]
 pub(crate) use session_launch::{
-    ClaudeSandbox, claude_launch_homes, claude_permission_settings_files,
-    claude_settings_default_mode, claude_settings_sandbox,
+    ClaudeSandbox, claude_settings_default_mode, claude_settings_sandbox,
 };
 #[cfg(feature = "host")]
 pub use session_launch::{
@@ -114,6 +114,9 @@ pub use session_launch::{
     antigravity_configured_bypass, claude_configured_default_mode, fresh_draft_session,
     fresh_session,
 };
+#[cfg(feature = "host")]
+#[doc(hidden)]
+pub use session_launch::{claude_launch_homes, claude_permission_settings_files};
 mod work_hold;
 pub use work_hold::{BackgroundStops, Held, HeldSubagent, WorkHold};
 
@@ -1744,9 +1747,11 @@ pub enum QueueDelivery {
     /// As a turn of its own, once the running one has ended.
     #[default]
     NextTurn,
-    /// Already sent into the running turn, for the agent to read at its next
-    /// step; it can no longer be taken back, moved or removed. Antigravity
-    /// lists a message it was sent mid-turn this way until it reads it.
+    /// Already handed to the running turn or provider process (for example an
+    /// ACP steered message or an OMP external follow-up), which the agent reads
+    /// at its next step. Presented under the unified `"Queued"` / `"Next step"`
+    /// UI while gating out local edit, remove, reorder, and Send now actions
+    /// that cannot act on an already-handed message.
     WithAgent,
 }
 
@@ -5416,7 +5421,13 @@ pub enum OpeningTitle {
     Conversation,
     Image,
     /// The short form of a request; see `workspace_model::request_title`.
-    Prompt(String),
+    Prompt(#[serde(deserialize_with = "short_form")] String),
+}
+
+fn short_form<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let mut title = String::deserialize(deserializer)?;
+    crate::workspace_model::tidy_short_form(&mut title);
+    Ok(title)
 }
 
 impl OpeningTitle {
@@ -5424,7 +5435,7 @@ impl OpeningTitle {
         match self {
             Self::Conversation => crate::workspace_model::UNNAMED_CONVERSATION,
             Self::Image => "Image conversation",
-            Self::Prompt(title) => crate::workspace_model::without_cut_mark(title),
+            Self::Prompt(title) => title,
         }
     }
 

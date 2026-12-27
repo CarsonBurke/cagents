@@ -204,6 +204,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenCard { .. }
         | A::OpenInNewSlot(_)
         | A::OpenPaletteResultInNewSlot(_)
+        // Which tabs are closed is this window's own.
+        | A::ReopenTabs(_)
         // Marking read is this window's own record of what was seen.
         | A::MarkChannelRead(_)
         | A::MarkWorktreeRead(..)
@@ -751,6 +753,7 @@ mod tests {
         }
         for action in [
             SidebarAction::MarkChannelRead(channel),
+            SidebarAction::ReopenTabs(channel),
             SidebarAction::DeleteRow(SelectionRow::Card(card)),
             SidebarAction::ProjectCommand {
                 project_id: there,

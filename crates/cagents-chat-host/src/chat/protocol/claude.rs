@@ -4,6 +4,7 @@
 //! https://unpkg.com/@anthropic-ai/claude-agent-sdk@0.3.236/sdk.d.ts
 use super::change_description;
 use super::saved_plan::SavedPlan;
+use super::session_core::{CompactionGate, RunSlot, execution as run_execution};
 use super::{Adapter, EmbeddedFrame, ProcessSpec, PromptAcknowledgement, QueuedInput, Step};
 use crate::account::{self, LiveReport};
 use crate::agent::Provider;
@@ -13,7 +14,7 @@ use crate::agent::claude::attribution::{
 };
 use crate::agent::claude::{element, model_only_note, stop_record, without_preface};
 use crate::chat;
-use crate::chat::activity::{ParentActivity, RunActivity, TurnBoundary, TurnStart};
+use crate::chat::activity::{ParentActivity, TurnBoundary, TurnStart};
 use crate::chat::{
     AgentAddress, Answer, Attachment, Capabilities, Choice, Command, CommandAction, DeliveryKind,
     Event, Field, Item, ItemContent, Launch, Model, Phase, PromptMode, Request, Role, Skill,
@@ -177,11 +178,13 @@ pub(super) fn create_history_for_start(
     create_inner(launch, None, true, Reading::Whole)
 }
 
-pub(super) fn create_history_ending(
+/// A reader of only the pages of a saved conversation, from about its last
+/// `ending` bytes or from all of it.
+pub(super) fn create_history_pages(
     launch: &Launch,
-    bytes: u64,
+    ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true, Reading::Ending(bytes))
+    create_inner(launch, None, true, Reading::Pages(ending))
 }
 
 pub(super) fn transcript_length(launch: &Launch) -> u64 {
@@ -192,8 +195,8 @@ pub(super) fn transcript_length(launch: &Launch) -> u64 {
         .unwrap_or_default()
 }
 
-/// [`create_history_ending`], whose reader reads the rest of the conversation
-/// once it is asked for a page before that end.
+/// A reader of about the last `bytes` of a saved conversation, which reads the
+/// rest once it is asked for a page before that end.
 pub(super) fn create_history_page(
     launch: &Launch,
     bytes: u64,
@@ -205,9 +208,10 @@ pub(super) fn create_history_page(
 #[derive(Clone, Copy)]
 enum Reading {
     Whole,
-    /// About this many of its last bytes.
-    Ending(u64),
-    /// The same, and the rest once it is asked for.
+    /// Only for its pages: about this many of its last bytes, or all of it.
+    /// Its saved title is not looked for, as that reads the whole transcript.
+    Pages(Option<u64>),
+    /// About this many of its last bytes, and the rest once it is asked for.
     EndingFirst(u64),
     /// None of it, once it is known to be there, when a provider resumes it.
     None,
@@ -534,7 +538,8 @@ fn create_inner(
                 }
                 // A reader with no provider is all that will show it.
                 Reading::Whole | Reading::None => None,
-                Reading::Ending(bytes) | Reading::EndingFirst(bytes) => Some(bytes),
+                Reading::Pages(ending) => ending,
+                Reading::EndingFirst(bytes) => Some(bytes),
             };
             let mut history = History::open(&config, &cwd, id, saved_root, ending)?;
             if let (Reading::EndingFirst(_), Some(ending)) = (reading, &mut history.ending) {
@@ -623,7 +628,10 @@ fn create_inner(
             history_missing,
             saved_root,
             saved_source,
-            titles: super::claude_titles::ClaudeTitles::new(launch),
+            titles: match reading {
+                Reading::Pages(_) => None,
+                _ => super::claude_titles::ClaudeTitles::new(launch),
+            },
             selected: launch_option("--model"),
             reasoning: launch_option("--effort"),
             plans: config.as_deref().map(plan::directory),
@@ -788,7 +796,7 @@ pub(crate) fn apply_subagent_cache(
     recipe: &crate::model::LaunchRecipe,
     inherited: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) {
-    use crate::agent::claude::subagent_cache;
+    use cagents_daemon_process::subagent_cache;
     let launch = crate::model::LaunchRecipe {
         arguments: spec.arguments.clone(),
         working_directory: spec.working_directory.clone(),
@@ -1689,15 +1697,12 @@ struct Claude {
     bypass_refused_as_root: bool,
     /// The mode the launch recipe names.
     launch_mode: Option<String>,
-    /// What became of the courier's last steer, once Claude Code said:
-    /// taken as it starts the message, refused as it drops it.
-    courier_steer: Option<Result<(), crate::chat::runtime::Rejection>>,
+    /// Single-flight courier steer tracking: in-flight state, outcome waiting
+    /// for the actor, refused turn generation, and unrun-at-close behavior.
+    courier: super::session_core::CourierSteerSlot<u64, true>,
     /// The turn ended before taking a message the courier steered in, which
     /// starts the next; the conversation stays busy until it does.
     awaiting_courier: bool,
-    /// The turn in which Claude Code refused a courier steer. That turn takes
-    /// no further one, which the courier delivers after it instead.
-    courier_refused_turn: Option<u64>,
     interruption: Option<StopProgress>,
     /// Unanswered Stops, including recent controls already retired by a
     /// result or the other attempt's answer.
@@ -1750,14 +1755,14 @@ struct Claude {
     deferred_attention: HashMap<u64, DeferredAttention>,
     saved_root: Option<PathBuf>,
     saved_source: Option<saved::Source>,
-    /// Who stopped the conversation's turns, as cagents kept it, with the
-    /// conversation they were read for; see [`Claude::stop_causes`].
-    stop_causes: Option<(String, super::stop_causes::Causes)>,
+    /// Who stopped the conversation's turns, as cagents kept it, cached per
+    /// conversation ID; see [`Claude::stop_causes`].
+    stop_causes: super::session_core::StopCauseCache,
     /// The configuration and working directories the conversation's
     /// transcript is found by.
     transcripts: Option<(PathBuf, PathBuf)>,
     turn_carriers: stop_markers::Carriers,
-    execution: Option<crate::model::RunId>,
+    execution: RunSlot<()>,
     pending: HashMap<String, Value>,
     retired: VecDeque<String>,
     controls: HashMap<String, Value>,
@@ -2044,7 +2049,7 @@ struct Claude {
     /// A compaction boundary arrived, so the provider context that follows
     /// is the summary standing in for the turns before it.
     compaction_summary_due: bool,
-    tracked_compaction: Option<ManualCompaction>,
+    compaction: CompactionGate<ManualCompaction>,
     /// The compaction Claude Code last reported failed, which the status
     /// says until the turn reports something else.
     compaction_failed: bool,
@@ -3725,7 +3730,7 @@ impl Claude {
                 if state == "idle"
                     && (self.turn_start.needs_result()
                         || self.turn_prompt.is_some()
-                        || self.execution.is_some()
+                        || self.execution.is_active()
                         || self.awaiting_courier
                         || self.hand_over.is_some()
                         || !self.pending.is_empty())
@@ -4228,7 +4233,7 @@ impl Claude {
                     // Only the active, root manual command owns this
                     // ordered boundary, never an automatic compaction.
                     if frame["compact_metadata"]["trigger"] == "manual"
-                        && let Some(compaction) = &mut self.tracked_compaction
+                        && let Some(compaction) = self.compaction.requested_mut()
                         && frame["command_uuid"]
                             .as_str()
                             .is_none_or(|id| id == compaction.prompt)

@@ -55,9 +55,9 @@ The daemon keeps which phones the person allowed, by key fingerprint, and how
 much: to follow and answer agents, or also to [start work](#starting-work),
 to [commit, push and open pull requests](#committing-pushing-and-pull-requests)
 and to [merge them](#merging). A phone gets no more than the person was asked
-about: one allowed before phones could merge can't until they allow it again. It changes that only for the person: when
-they pair a phone, answer for one in the desktop's phone menu, or run one of
-these in their own terminal:
+about: one allowed before phones could merge can't until they allow it again. It changes that when the person
+pairs a phone or answers for one in the desktop's phone menu, or when they, or
+an agent with Full approvals, run one of these:
 
 ```sh
 cagents mobile phones                          # each phone and what it may do

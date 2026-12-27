@@ -60,7 +60,7 @@ pub(in crate::host) fn recall_reported_limits(host: &SharedHost) {
         *host
             .reported_limits()
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = cache.reported_limits();
+            .unwrap_or_else(|p| p.into_inner()) = ReportedLimits::kept_in_cache(&cache);
     }
 }
 
@@ -72,7 +72,7 @@ pub(in crate::host) fn keep_reported_limits(host: &SharedHost) {
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     if let Some(cache) = Cache::installation()
-        && let Err(error) = cache.keep_reported_limits(limits)
+        && let Err(error) = limits.keep_in_cache(&cache)
     {
         tracing::debug!(%error, "the limits that conversations ran into could not be kept");
     }
@@ -1131,7 +1131,7 @@ impl AccountSelection {
         }
         let mut recipe = crate::new_agents::policy_recipe(provider, directory);
         account.bind_home(&mut recipe).ok()?;
-        chat::draft_model::configured(&recipe, provider).or_else(|| {
+        crate::project_trust::draft_model_configured(&recipe, provider).or_else(|| {
             self.reading(account)?
                 .default_model(self.now)
                 .map(str::to_owned)

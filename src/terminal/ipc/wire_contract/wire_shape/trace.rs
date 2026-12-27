@@ -32,7 +32,8 @@ use serde::{
 
 use super::{Container, Fields, Shape, Shapes};
 
-/// Keep Work's logical container keys across the move to cagents-repository.
+/// Keep logical container keys stable across module moves (`cagents-repository`
+/// for Work and `ipc::error` / `ipc::snapshot` submodules for terminal IPC).
 /// The keys identify shapes in recorded proofs and never reach the wire.
 fn recorded_container_name(name: &str) -> String {
     let work_name = if name == type_name::<crate::work::Board>() {
@@ -43,10 +44,17 @@ fn recorded_container_name(name: &str) -> String {
         name.strip_prefix("cagents_repository::work::")
             .filter(|name| !name.contains('<'))
     };
-    match work_name {
-        Some(name) => format!("cagents::work::{name}"),
-        None => name.to_owned(),
+    if let Some(name) = work_name {
+        return format!("cagents::work::{name}");
     }
+    name.replace(
+        "cagents::terminal::ipc::error::",
+        "cagents::terminal::ipc::",
+    )
+    .replace(
+        "cagents::terminal::ipc::snapshot::",
+        "cagents::terminal::ipc::",
+    )
 }
 
 impl Shapes {

@@ -220,7 +220,7 @@ pub enum Action {
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// The person has chats and automations in this project use this key or
-    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    /// gateway of its settings; see [`cagents_project_trust::payer`].
     UseProjectPayer(String, String),
     /// That answer was kept, or why not.
     ProjectPayerKept(Result<(), String>),
@@ -1870,8 +1870,8 @@ impl Action {
     }
 
     /// Whether this only reads the conversation or answers what it asks, of
-    /// the actions [`Self::mutation_target`] names. A background run's chat
-    /// stays its automation's through them.
+    /// the actions [`Self::mutation_target`] names. The chat of an
+    /// automation's run stays the automation's through them.
     pub(in crate::app) fn reads_or_answers(&self) -> bool {
         match self {
             Self::Composer(_, action) => !action.is_edit(),

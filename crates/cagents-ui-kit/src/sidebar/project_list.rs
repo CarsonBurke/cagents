@@ -987,7 +987,7 @@ pub fn push_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.push", key.worktree_id)
 }
 
-/// The header's Pull or Fetch.
+/// The header's Pull, or Fetch where it has no menu.
 pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.pull", key.worktree_id)
 }
@@ -2704,19 +2704,23 @@ pub(super) fn member_is_grouped(primary: Option<WorktreeId>, row: SelectionRow) 
     matches!(row, SelectionRow::Worktree(_, id) if Some(id) != primary)
 }
 
+/// Puts the rows drawn under a project's heading in order. The compact rail
+/// has no order of the user's own.
 pub(super) fn ordered_members<T>(
     members: &mut [T],
     project: &SidebarProject,
     nav: &NavigationListState,
+    compact: bool,
     row: impl Fn(&T) -> SelectionRow,
 ) {
-    if nav.query.trim().is_empty() {
+    let query = project_filter_query(nav, compact);
+    if !query.is_empty() {
+        let ranks = navigation_search_ranks(project, &query);
+        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
+    } else if !compact {
         apply_partial_navigation_order(members, &project.navigation_order, |entry| {
             navigation_item(project, row(entry))
         });
-    } else {
-        let ranks = navigation_search_ranks(project, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
@@ -3026,7 +3030,7 @@ pub(super) fn project_view<'a>(
                         false,
                         nav.rows.group_size(SelectionRow::Channel(channel.id)),
                         &nav.query,
-                        nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                        nav.channel_offers(channel.id),
                     ),
                     SelectionRow::Channel(channel.id),
                     nav,
@@ -3076,7 +3080,7 @@ pub(super) fn project_view<'a>(
                 ),
             ));
         }
-        ordered_members(&mut members, entity, nav, |(row, _)| *row);
+        ordered_members(&mut members, entity, nav, false, |(row, _)| *row);
         if has_worktree_group(entity, nav) {
             let primary = primary_worktree_id(entity);
             let (grouped, top): (Vec<_>, Vec<_>) = members
@@ -3201,18 +3205,31 @@ pub(super) fn compact_project_identity(
             });
         let _ = write!(
             description,
-            "\n{}{}: {}",
+            "\n{}{}",
             if selected { "Selected " } else { "" },
             worktree.label(),
+        );
+        let status = if worktree.dirty.is_some() {
             status_summary(
                 worktree.detached,
                 worktree.locked,
                 worktree.dirty.as_ref(),
                 worktree.untracked_omitted,
                 worktree.ahead,
-                worktree.behind
+                worktree.behind,
             )
-        );
+        } else {
+            // A device is asked for the changes of the checkouts on screen
+            // alone; the rest is known without asking.
+            [(worktree.detached, "detached"), (worktree.locked, "locked")]
+                .into_iter()
+                .filter_map(|(holds, name)| holds.then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !status.is_empty() {
+            let _ = write!(description, ": {status}");
+        }
         let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
             .description();
@@ -3317,7 +3334,7 @@ fn compact_project<'a>(
                     true,
                     nav.rows.group_size(SelectionRow::Channel(channel.id)),
                     &nav.query,
-                    nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                    nav.channel_offers(channel.id),
                 ),
                 SelectionRow::Channel(channel.id),
                 nav,
@@ -3367,10 +3384,7 @@ fn compact_project<'a>(
             ),
         ));
     }
-    if !nav.query.trim().is_empty() {
-        let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
-    }
+    ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
     let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
@@ -3413,9 +3427,6 @@ fn compact_project<'a>(
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
     let primary = primary_worktree_id(entity);
-    if nav.worktree_display(entity.id) != crate::settings::SidebarWorktrees::Expanded {
-        members.sort_by_key(|(row, _)| member_is_grouped(primary, *row));
-    }
     let mut group_pending = expanded && has_worktree_group(entity, nav);
     for (row, member) in members {
         if group_pending && member_is_grouped(primary, row) {
@@ -4173,7 +4184,7 @@ pub(super) fn channel_view(
     compact: bool,
     selection_count: Option<usize>,
     query: &str,
-    new_slot: bool,
+    offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let deletion = channel.deletion.as_ref();
@@ -4292,7 +4303,7 @@ pub(super) fn channel_view(
         crate::interaction::tooltip_described(
             action,
             deletion_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
+                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
                 deletion,
             ),
             // The name says all the tip does; so for a pane's row too.
@@ -4310,7 +4321,7 @@ pub(super) fn channel_view(
             inert,
             selection_count,
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            new_slot,
+            offers,
         )),
         channel.id,
         !inert,
@@ -4799,7 +4810,7 @@ fn in_progress_row(
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+            nav.channel_offers(channel.id),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
@@ -4925,6 +4936,16 @@ pub fn opaque_row_fill(
     design::mix(ground, ink, alpha)
 }
 
+/// What a channel's row offers besides what every channel's does, from what
+/// the window shows now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChannelOffers {
+    /// It can be opened in a new slot of the workspace.
+    pub(super) new_slot: bool,
+    /// Some of its chats go on without the tab the person closed.
+    pub(super) closed_tabs: bool,
+}
+
 /// The commands a channel row offers on right-click.
 ///
 /// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
@@ -4935,7 +4956,7 @@ fn channel_context_controls(
     modal_open: bool,
     selection_count: Option<usize>,
     unfinished: bool,
-    new_slot: bool,
+    offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
@@ -4974,6 +4995,16 @@ fn channel_context_controls(
         }
         if selection_count == Some(1) {
             entries.insert(2, Item::Divider);
+            if offers.closed_tabs {
+                entries.insert(
+                    2,
+                    Item::Button(
+                        REOPEN_TABS_LABEL.into(),
+                        Some(Icon::Undo.handle()),
+                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
+                    ),
+                );
+            }
             if unfinished {
                 entries.insert(
                     2,
@@ -4984,7 +5015,7 @@ fn channel_context_controls(
                     ),
                 );
             }
-            if new_slot {
+            if offers.new_slot {
                 entries.insert(0, Item::Divider);
                 entries.insert(
                     0,
@@ -5014,7 +5045,11 @@ pub(super) struct ChannelContextCommand(
 pub(super) const MARK_READ_LABEL: &str = "Mark as read";
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
-pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
+pub const MARK_DONE_LABEL: &str = "Mark as done";
+
+/// What a channel's menu calls putting back the tabs of its chats that go on
+/// without one.
+pub(super) const REOPEN_TABS_LABEL: &str = "Reopen closed tabs";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";
@@ -5091,6 +5126,7 @@ pub(super) enum ChannelMenuCommand {
     Rename,
     MarkRead,
     MarkDone,
+    ReopenTabs,
 }
 
 impl widget::menu::Action for ChannelContextCommand {
@@ -5100,6 +5136,7 @@ impl widget::menu::Action for ChannelContextCommand {
         match self.2 {
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
+            ChannelMenuCommand::ReopenTabs => return SidebarAction::ReopenTabs(self.0),
             ChannelMenuCommand::MarkDone => {
                 return SidebarAction::MarkDone(SelectionRow::Channel(self.0));
             }

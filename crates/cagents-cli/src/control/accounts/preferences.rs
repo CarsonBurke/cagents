@@ -23,8 +23,7 @@ pub(super) fn execute(
     called: Option<&str>,
 ) -> Result<CommandOutput, AppError> {
     let mut client = control_daemon_client()?;
-    // Bind the real caller before preferences reads/writes. Device operations
-    // remain user-only under the existing daemon token policy.
+    // The daemon decides by the caller's own authority.
     execute_with(&mut client, provider, selection, called)
 }
 

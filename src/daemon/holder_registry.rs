@@ -173,7 +173,8 @@ impl Process {
 /// [`Process::read`] needs it everywhere, and [`super::codex_temp`] in
 /// every lane that builds it.
 #[cfg(any(target_os = "linux", feature = "host", feature = "ui"))]
-pub(crate) fn exited_as_absent(error: io::Error) -> io::Error {
+#[doc(hidden)]
+pub fn exited_as_absent(error: io::Error) -> io::Error {
     if error.raw_os_error() == Some(libc::ESRCH) {
         io::Error::new(io::ErrorKind::NotFound, error)
     } else {
@@ -1567,8 +1568,9 @@ fn observe_records(
 
 /// What this boot's records name.
 #[cfg(feature = "host")]
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(super) struct Registered {
+pub struct Registered {
     pub holders: Vec<Process>,
     /// Those whose holder has died. Its session can run on.
     pub orphaned: Vec<Record>,
@@ -1579,7 +1581,8 @@ pub(super) struct Registered {
 
 /// What the records under `runtime` name, of every kind and version.
 #[cfg(feature = "host")]
-pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
+#[doc(hidden)]
+pub fn holders(runtime: &Path) -> io::Result<Registered> {
     let boot = crate::daemon::read_boot_id()?;
     let mut registered = Registered::default();
     for kind in [Kind::Terminal, Kind::Native] {
@@ -1712,12 +1715,27 @@ fn discover_inner(
         }
         // A holder that could not be read may still serve its terminal, so its
         // record stays and reaching it decides.
-        if record.holder_absent_from(inspect(record.holder.pid)) {
+        let found = inspect(record.holder.pid);
+        let found_start = found.as_ref().ok().map(|process| process.start);
+        let error = found.as_ref().err().map(ToString::to_string);
+        if record.holder_absent_from(found) {
             // Candidate intake grants no mutation authority over the other
             // package's evidence, including an unresolved orphan root.
             if record.application == crate::instance::APPLICATION_ID && ended_with_holder(&record) {
                 record.remove(directory);
             }
+            // A holder that finishes removes its own record.
+            tracing::warn!(
+                name: "holder_process_gone",
+                terminal = %record.terminal,
+                ?kind,
+                pid = record.holder.pid,
+                recorded_start = record.holder.start,
+                ?found_start,
+                ?error,
+                record_left = path.exists(),
+                "a holder's process is gone, so nothing can be taken up from it"
+            );
             continue;
         }
         records.push(record);

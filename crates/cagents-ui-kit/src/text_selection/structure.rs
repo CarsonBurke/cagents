@@ -453,8 +453,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Placed<'_, Message> {
 }
 
 /// What copying all of `view` gives, for the tests of each Markdown view.
-#[cfg(test)]
-pub(crate) fn copied_whole<Message>(view: Element<'_, Message>) -> String {
+#[cfg(any(test, feature = "test-support"))]
+pub fn copied_whole<Message>(view: Element<'_, Message>) -> String {
     use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
     let mut ui = UserInterface::build(view, Size::new(900.0, 600.0), Cache::new(), &mut renderer);

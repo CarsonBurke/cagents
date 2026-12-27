@@ -1,6 +1,7 @@
 //! Operations on this device: its files, accounts, providers and trusted peers.
 
 use super::*;
+use crate::host::agent_execution::terminals::Act;
 
 /// Performs one operation on this device. What runs long gives up `shared`
 /// first, and anything else keeps it until the operation is done.
@@ -299,12 +300,33 @@ fn conversation_history(
 
 pub(super) fn trust(
     host: &SharedHost,
+    client_id: ClientId,
     shared: Option<Shared<'_>>,
     request: crate::device_trust::Request,
 ) -> Result<RequestOutcome, ProtocolError> {
     drop(shared);
-    let reply = crate::host::device_trust::process(host, request)?;
-    Ok((ServerResponse::DeviceTrust(reply), Vec::new(), false))
+    use crate::device_trust::Request;
+    let act = match &request {
+        Request::Links => None,
+        Request::SaveLink { device, .. } => Some(("link_device", device.clone())),
+        Request::SetAgentsAllowed {
+            device,
+            allowed: true,
+        } => Some(("allow_agents_on_device", device.clone())),
+        Request::SetAgentsAllowed {
+            device,
+            allowed: false,
+        } => Some(("deny_agents_on_device", device.clone())),
+        Request::RemoveLink { device } => Some(("unlink_device", device.clone())),
+        Request::RegisterPeer { label, .. } => Some(("register_computer", label.clone())),
+        Request::ForgetPeer { peer } => Some(("forget_computer", peer.to_string())),
+    }
+    .map(|(name, subject)| Act::begin(host, client_id, name, subject));
+    let reply = crate::host::device_trust::process(host, request);
+    if let Some(act) = act {
+        act.end_with(&reply);
+    }
+    Ok((ServerResponse::DeviceTrust(reply?), Vec::new(), false))
 }
 
 pub(super) fn peer_challenge(

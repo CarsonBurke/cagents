@@ -3993,7 +3993,7 @@ mod tests {
         // An event definition, which only this capability carries, at the
         // built-in's version 1 it was recorded with: recorded frames are
         // immutable, and a later version of the default must not change them.
-        let definition = builtin::default_at(
+        let mut definition = builtin::default_at(
             builtin::PERMISSION_REVIEWER,
             1,
             crate::agent_execution::Target {
@@ -4003,6 +4003,8 @@ mod tests {
             },
         )
         .unwrap();
+        // It was kept out of the window then; every run is shown now.
+        definition.visibility = Some(crate::automations::Visibility::Headless);
         let operation = Request::Create {
             id: None,
             definition,
@@ -4282,6 +4284,8 @@ mod tests {
                     draft: true,
                     checks: Some(CheckOutcome::Passing),
                     review: Some(Review::Required),
+                    // As recorded: daemons up to 0.2.22 don't say.
+                    merges: None,
                 }),
                 others: vec![Contributor {
                     relation: Relation::Reviewed,

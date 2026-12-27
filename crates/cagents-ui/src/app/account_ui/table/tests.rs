@@ -1285,13 +1285,11 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
         );
         assert!(!texts.iter().any(|(text, _)| text == "Check failed"));
         assert!(!texts.iter().any(|(text, _)| text == "Available"));
-        // Current figures keep themselves so: nothing offers a check,
-        // and the row says quietly how old they are.
+        // Current figures keep themselves so: nothing offers a check or
+        // says how old they are.
         assert!(!texts.iter().any(|(text, _)| text == "Try again"));
         assert!(
-            texts
-                .iter()
-                .any(|(text, _)| text.ends_with("Updated just now")),
+            !texts.iter().any(|(text, _)| text.contains("Updated ")),
             "{width}: {texts:?}"
         );
     }

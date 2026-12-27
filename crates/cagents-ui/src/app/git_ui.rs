@@ -1035,8 +1035,10 @@ impl Cagents {
     /// row (branch, dirty count, ahead/behind, and ref comparisons) updates
     /// immediately even if the user switched away from `key` before the
     /// mutation finished or `git_watch` is degraded/unattached. On a remote
-    /// device window, wakes and triggers the remote status read (or a project
-    /// reload for operations that can change branch or detached state).
+    /// device window, has the device read this checkout again, or every one
+    /// of the project after a transfer that moved the references they are
+    /// compared with (and reloads the project for operations that can change
+    /// branch or detached state).
     pub(super) fn refresh_git_after_mutation(
         &mut self,
         key: &ActiveWorktreeKey,
@@ -1093,11 +1095,11 @@ impl Cagents {
                     Task::none()
                 }
                 MutationRefresh::WorktreeOnly | MutationRefresh::References => {
-                    self.device_ui.statuses.wake(key.project_id);
+                    self.owe_device_statuses_after(key, kind);
                     self.read_device_statuses(key.project_id, false)
                 }
                 MutationRefresh::BranchAndReferences => {
-                    self.device_ui.statuses.wake(key.project_id);
+                    self.owe_device_statuses_after(key, kind);
                     self.device_project_load_task(
                         repository,
                         key.project_id,
@@ -1120,26 +1122,31 @@ impl Cagents {
         self.start_git_reads()
     }
 
-    /// The checkouts whose rows are drawn: in the sidebar, and every one
-    /// while a Worktrees pane is on screen.
-    fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {
-        let pane = self.work_ui.shows_worktrees()
+    /// Whether a Worktrees pane, which draws every checkout, is on screen.
+    pub(super) fn shows_worktrees_pane(&self) -> bool {
+        self.work_ui.shows_worktrees()
             && self.durable.cards.iter().any(|card| {
                 card.kind == CardKind::Work
                     && card.existence.is_open()
                     && self.workspace.visibility(card.id) == Some(VisibilityClass::Visible)
-            });
+            })
+    }
+
+    /// The checkouts whose rows are drawn: in the sidebar, and every one
+    /// while a Worktrees pane is on screen.
+    fn shown_worktrees(&self) -> HashSet<(ProjectId, WorktreeId)> {
+        let pane = self.shows_worktrees_pane();
+        let compact = self.projects_sidebar_mode() == SidebarMode::Compact;
         self.sidebar_model
             .projects
             .iter()
             .flat_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .filter(move |worktree| {
-                        pane || self.sidebar_state.draws_worktree_row(project, worktree)
-                    })
-                    .map(move |worktree| (project.id, worktree.id))
+                let drawn = if pane {
+                    project.worktrees.iter().collect()
+                } else {
+                    self.sidebar_state.drawn_worktrees(project, compact)
+                };
+                drawn.into_iter().map(|worktree| (project.id, worktree.id))
             })
             .collect()
     }

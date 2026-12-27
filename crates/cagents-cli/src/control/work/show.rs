@@ -16,7 +16,7 @@ use cagents::{
     work::{
         Board, PullRequestState, Request, Response, Scope,
         holders::{Contributor, Standing},
-        show::{Asked, Occupant, Shown, Subject},
+        show::{Asked, Merges, Occupant, Shown, Subject},
     },
 };
 use cagents_work_client::{BOARD_TIMEOUT, FRESH_BOARD_TIMEOUT};
@@ -42,7 +42,7 @@ pub(super) fn show(
     let show_all = show_all_command(&program, subject, project.as_deref());
     let mut daemon = Daemon::connect(context, false)?;
     let shown = read(&mut daemon, Subject::parse(subject), project, context)?;
-    let mergeable = read_mergeable(&mut daemon, &shown);
+    let mergeable = mergeable(&shown, |project| read_board(&mut daemon, project));
     let now_ms = cagents::chat::now_ms().unwrap_or_default();
     Ok(format::listing_output(
         "work.show",
@@ -80,42 +80,32 @@ fn show_all_command(program: &str, subject: &str, project: Option<&Path>) -> Str
     command
 }
 
-/// Whether the shown open pull request merges cleanly, read from the project's
-/// cached Work board without rescanning. Returns `None` for closed or merged
-/// pull requests, pull requests off the board, or if the board could not be
-/// read.
-fn read_mergeable(daemon: &mut Daemon, shown: &Shown) -> Option<bool> {
+/// Whether the shown open pull request merges without conflicts, where that is
+/// known. A daemon up to 0.2.22 doesn't say, and then `board` reads the cached
+/// Work board of its project for it. One of no open project has no answer.
+fn mergeable(shown: &Shown, board: impl FnOnce(&Path) -> Option<Board>) -> Option<bool> {
     let place = shown.project.as_ref()?;
     let pull = shown.pull_request.as_ref()?;
     if pull.state != Some(PullRequestState::Open) {
         return None;
     }
-    let Response::Board(board) = daemon
-        .send(
-            Request::Board {
-                scope: Scope::Project(place.repository.clone()),
-                fresh: false,
-            },
-            BOARD_TIMEOUT,
-        )
-        .ok()?
-    else {
-        return None;
+    let merges = match pull.merges {
+        Some(merges) => merges,
+        None => Merges::on(&board(&place.repository)?, &place.repository, pull.number),
     };
-    board_mergeable(&board, &place.repository, pull.number)
+    merges.cleanly()
 }
 
-fn board_mergeable(board: &Board, project: &Path, number: u64) -> Option<bool> {
-    board.items.iter().find_map(|item| {
-        let pull = item.pull_request.as_ref()?;
-        if item.project.as_path() != project
-            || pull.number != number
-            || pull.state != PullRequestState::Open
-        {
-            return None;
-        }
-        pull.mergeable
-    })
+/// The cached Work board of `project`, if it can be read.
+fn read_board(daemon: &mut Daemon, project: &Path) -> Option<Board> {
+    let request = Request::Board {
+        scope: Scope::Project(project.to_owned()),
+        fresh: false,
+    };
+    match daemon.send(request, BOARD_TIMEOUT).ok()? {
+        Response::Board(board) => Some(board),
+        _ => None,
+    }
 }
 
 /// What the daemon says of `subject`, in the project a command covers.

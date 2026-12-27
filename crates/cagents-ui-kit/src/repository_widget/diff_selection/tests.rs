@@ -2,6 +2,7 @@
 //! view as the pointer and keyboard would drive it.
 use super::*;
 use crate::diff_view::build_diff;
+use crate::repository_widget::tests::StubDiffReview;
 use cosmic::iced::advanced::clipboard::Kind;
 use cosmic::iced::advanced::mouse;
 use cosmic::iced::keyboard::{self, key::Named};
@@ -66,7 +67,7 @@ impl Pane {
 
     fn sent(&mut self, event: Event) -> Vec<RepositoryAction> {
         let mut ui: UserInterface<'_, _, cosmic::Theme, _> = UserInterface::build(
-            diff_surface(self.card, &self.runtime, None),
+            diff_surface(self.card, &self.runtime),
             SIZE,
             self.cache.take().expect("a cache between events"),
             &mut self.renderer,
@@ -94,7 +95,7 @@ impl Pane {
     pub(in crate::repository_widget) fn pixels(&mut self, theme: &cosmic::Theme) -> Vec<u8> {
         use cosmic::iced::advanced::renderer::{Headless as _, Style};
         let mut ui = UserInterface::build(
-            diff_surface(self.card, &self.runtime, None),
+            diff_surface(self.card, &self.runtime),
             SIZE,
             self.cache.take().expect("a cache between events"),
             &mut self.renderer,
@@ -116,7 +117,7 @@ impl Pane {
     /// The pane as assistive technologies read it now.
     fn nodes(&mut self) -> Vec<(NodeId, Node)> {
         let ui: UserInterface<'_, _, cosmic::Theme, _> = UserInterface::build(
-            diff_surface(self.card, &self.runtime, None),
+            diff_surface(self.card, &self.runtime),
             SIZE,
             self.cache.take().expect("a cache between events"),
             &mut self.renderer,
@@ -550,7 +551,12 @@ fn asking_an_agent_quotes_the_selected_lines() {
     assert!(quote.contains("\n    let new = 2;\n"), "{quote}");
     // Two for the lines and two for their change, three copies, two for
     // elsewhere and two for the text, with a line between each.
-    assert_eq!(pane.runtime.diff_text_menu(pane.card, None).len(), 14);
+    assert_eq!(
+        pane.runtime
+            .diff_text_menu::<view::NoReview, _>(pane.card, None, std::convert::identity)
+            .len(),
+        14
+    );
 }
 
 /// The menu stages or reverts the change the caret is in, so the keyboard
@@ -1072,11 +1078,18 @@ fn a_hunk_is_named_by_its_lines() {
 #[test]
 fn the_menu_comments_on_the_selected_lines() {
     use crate::github::ReviewDiffSide::{Left, Right};
-    use crate::pull_request_review::test_support::loaded;
     let mut pane = Pane::new(BEFORE, AFTER);
-    let review = crate::pull_request_review::discussion_ui::test_support::ready();
-    // The same comparison, as the pull request's.
-    let basis = loaded(vec![], vec![]).range.basis();
+    let basis = DiffBasis::PullRequest {
+        number: 1,
+        base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
+        head: Oid::parse("1".repeat(40)).unwrap(),
+        merge_base: Oid::parse("2".repeat(40)).unwrap(),
+    };
+    let review = StubDiffReview {
+        authority: true,
+        current: Some(basis.clone()),
+        has_annotation: false,
+    };
     for (shown, _) in &mut pane.runtime.diffs {
         *shown = basis.clone();
     }
@@ -1101,17 +1114,20 @@ fn the_menu_comments_on_the_selected_lines() {
             "file.rs",
             pane.runtime.diff_model().unwrap(),
         );
-        let Some(RepositoryAction::ReviewLine { mut action, .. }) =
+        let Some(RepositoryAction::ReviewLine { anchor, .. }) =
             context.comment_action(side, first, last)
         else {
             panic!("a comment begins");
         };
-        let anchor = review_begin_anchor(&mut action).unwrap();
         assert_eq!(
             (anchor.side, anchor.start_line, anchor.line),
             (side, u64::from(first), u64::from(last))
         );
-        let entries = |review| pane.runtime.diff_text_menu(pane.card, review).len();
+        let entries = |review: Option<DiffReviewContext<'_, StubDiffReview>>| {
+            pane.runtime
+                .diff_text_menu(pane.card, review, std::convert::identity)
+                .len()
+        };
         assert_eq!(
             entries(Some(context)),
             entries(None) + 2,
@@ -1119,7 +1135,11 @@ fn the_menu_comments_on_the_selected_lines() {
         );
     }
 
-    let unread = crate::pull_request_review::test_support::state().0;
+    let unread = StubDiffReview {
+        authority: false,
+        current: None,
+        has_annotation: false,
+    };
     let context = DiffReviewContext::new(
         pane.card,
         &pane.runtime,
@@ -1623,7 +1643,11 @@ fn the_menu_shows_the_keys_of_selected_lines_only() {
         let entries = pane.runtime.change_entries();
         assert_eq!(entries[0].0, "Stage 1 added line");
         assert_eq!(entries[1].0, "Revert 1 added line");
-        let menu = pane.runtime.diff_text_menu(pane.card, None);
+        let menu = pane.runtime.diff_text_menu::<view::NoReview, _>(
+            pane.card,
+            None,
+            std::convert::identity,
+        );
         [0, 1].map(|entry| menu[entry].preferred_width())
     };
     let (caret, selected) = (widths(0), widths(1));

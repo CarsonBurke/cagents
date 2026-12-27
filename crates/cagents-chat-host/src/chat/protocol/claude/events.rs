@@ -349,11 +349,10 @@ impl Claude {
                 stop_requests,
                 deferred_attention,
                 suggestion_turn,
-                courier_refused_turn,
+                // Owed to the courier, which takes it after this frame.
+                courier,
                 between_turn_stop_generation,
                 interruption,
-                // Owed to the courier, which takes it after this frame.
-                courier_steer,
                 // Settled above, or below once everything else is gone.
                 activity,
                 login,
@@ -364,7 +363,7 @@ impl Claude {
                 queued,
                 attached_files,
                 awaiting_courier,
-                tracked_compaction,
+                compaction,
                 // The reader's still, and listed again below.
                 held,
                 held_for_restart,
@@ -508,7 +507,7 @@ impl Claude {
         self.settle_awaiting_courier(step);
         // Whoever asked for a compaction hears that it went unconfirmed: no
         // later result can confirm it for a conversation that is gone.
-        if self.tracked_compaction.take().is_some() {
+        if self.compaction.take_requested().is_some() {
             step.compaction = Some(crate::agent_execution::CompactionOutcome::Unconfirmed(
                 "Claude reset the conversation before confirming compaction".into(),
             ));
@@ -629,12 +628,12 @@ impl Claude {
         if frame["parent_tool_use_id"].is_null() {
             self.fast_mode_metadata(&frame, &mut step);
         }
-        if let Some(run) = self.execution
+        if let Some(run) = self.execution.run_id()
             && matches!(kind, "assistant" | "stream_event" | "result")
             && !child
             && self.matches_turn_command(&frame)
         {
-            RunActivity::Scope.publish(run, &mut step.events);
+            run_execution::publish_scope(run, &mut step.events);
         }
         if !child && matches!(kind, "assistant" | "stream_event" | "result") {
             self.answered(&mut step);
@@ -1384,11 +1383,11 @@ impl Claude {
                     }
                 });
                 result_error = self.login.closing(result_error);
-                if self.tracked_compaction.as_ref().is_some_and(|compaction| {
+                if self.compaction.requested().is_some_and(|compaction| {
                     frame["command_uuid"]
                         .as_str()
                         .is_none_or(|id| id == compaction.prompt)
-                }) && let Some(compaction) = self.tracked_compaction.take()
+                }) && let Some(compaction) = self.compaction.take_requested()
                 {
                     use crate::agent_execution::CompactionOutcome::{
                         Completed, Failed, Unconfirmed,
@@ -1430,9 +1429,9 @@ impl Claude {
                     } else {
                         Kind::Succeeded
                     };
-                    let execution = self.execution.take();
+                    let execution = self.execution.take().map(|active| active.run);
                     if let Some(run) = execution {
-                        RunActivity::Settled.publish(run, &mut step.events);
+                        run_execution::publish_settled(run, &mut step.events);
                     }
                     // A late acknowledgement can only change the outcome
                     // of an abort-shaped error or a named abort.
@@ -1595,11 +1594,11 @@ impl Claude {
                     }
                     if dropped
                         && self
-                            .tracked_compaction
-                            .as_ref()
+                            .compaction
+                            .requested()
                             .is_some_and(|compact| compact.prompt == id)
                     {
-                        self.tracked_compaction = None;
+                        self.compaction.reset();
                         step.compaction = Some(crate::agent_execution::CompactionOutcome::Failed(
                             "Claude discarded the compaction command".into(),
                         ));
@@ -1636,7 +1635,7 @@ impl Claude {
                                 submission.courier && !submission.released
                             })
                         {
-                            self.courier_steer = Some(Ok(()));
+                            self.courier.accept();
                         }
                         if state == "started"
                             && (self.submissions.contains_key(id)

@@ -12108,7 +12108,13 @@ mod repository_clone_navigation {
 
     fn position(app: &Cagents, card: CardId) -> String {
         let chords = crate::shortcut_hints::EditorChords::default();
-        app.diff_review(card, &chords).stepper.unwrap().position
+        let review = app.diff_review(card, &chords);
+        let position = review.stepper.unwrap().position;
+        match review.note {
+            Some(note) if position.is_empty() => note.label.to_owned(),
+            Some(note) => format!("{} \u{b7} {position}", note.label),
+            None => position,
+        }
     }
 
     /// An agent stages and commits the file being read. The pane says so, stays
@@ -14964,21 +14970,17 @@ mod repository_clone_navigation {
     }
 }
 
-mod window_restore {
-    include!("window_restore_tests.rs");
-}
+#[path = "window_restore_tests.rs"]
+mod window_restore;
 
-mod home_admission {
-    include!("home_admission_tests.rs");
-}
+#[path = "home_admission_tests.rs"]
+mod home_admission;
 
-mod repository_clone_lsp_ownership {
-    include!("repository_clone_lsp_ownership_tests.rs");
-}
+#[path = "repository_clone_lsp_ownership_tests.rs"]
+mod repository_clone_lsp_ownership;
 
-pub(super) mod navigation_saves {
-    include!("navigation_save_tests.rs");
-}
+#[path = "navigation_save_tests.rs"]
+pub(super) mod navigation_saves;
 
 #[test]
 fn pane_title_rename_task_persists_the_override_for_window_reload() {

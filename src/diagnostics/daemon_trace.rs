@@ -117,7 +117,8 @@ fn start(mut recorder: Recorder) -> io::Result<(Events, Writer)> {
 
 /// Appends that a stop left `pid` running. The daemon's helpers have no
 /// subscriber, so this writes for itself, from whichever process stopped it.
-pub(crate) fn record_left_running(pid: i32, reason: &'static str) {
+#[doc(hidden)]
+pub fn record_left_running(pid: i32, reason: &'static str) {
     // A test must not write to the log of whoever runs it.
     if cfg!(any(test, feature = "test-support")) {
         return;

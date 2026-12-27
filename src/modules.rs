@@ -49,9 +49,6 @@ pub mod daemon;
 #[cfg(feature = "ui")]
 #[doc(hidden)]
 pub mod daemon_health;
-#[cfg(any(feature = "ui", feature = "host"))]
-#[doc(hidden)]
-pub mod damaged_database;
 #[doc(hidden)]
 pub use cagents_os::descriptor;
 pub use cagents_os::descriptor_frame;
@@ -90,6 +87,8 @@ pub use cagents_os::fs_safety;
 pub use cagents_os::fs_watch;
 pub use cagents_os::git_marker;
 pub use cagents_os::heap;
+#[doc(hidden)]
+pub use cagents_os::loopback as os_loopback;
 // The CLI links this and `repository` for the phone's bridge, which asks the
 // daemon's Git; their tests run in the lanes that run Git themselves.
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
@@ -123,8 +122,12 @@ pub mod notifications;
 #[doc(hidden)]
 pub mod path_watch;
 pub mod performance;
-// UI unit tests that exercise private repository and review-cache paths use
+// UI unit tests that exercise private repository paths use
 // the window store source directly to avoid a dependency back to this crate.
+#[cfg(all(test, feature = "ui"))]
+#[allow(dead_code)]
+#[path = "../crates/cagents-window-store/src/damaged_database.rs"]
+mod damaged_database;
 #[cfg(all(test, feature = "ui"))]
 #[path = "persistence_fixture.rs"]
 mod persistence;
@@ -135,13 +138,10 @@ pub use cagents_os::process;
 pub mod project_catalog;
 pub mod project_location;
 pub mod project_sessions;
-pub mod project_trust;
 pub mod prompt_data;
 pub mod proposals;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod pull_request_checkout;
-#[cfg(any(feature = "ui", feature = "host"))]
-pub mod pull_request_signals;
 pub use cagents_os::recovery_authority;
 #[cfg(any(feature = "ui", feature = "host", not(test)))]
 pub mod repository;
@@ -152,8 +152,6 @@ pub mod revision;
 pub use cagents_os::secure_file;
 mod selected_file_path;
 pub mod serving_version;
-#[cfg(feature = "host")]
-pub mod session_environment;
 pub mod settings;
 pub mod terminal;
 #[cfg(any(test, feature = "test-support"))]
@@ -169,16 +167,13 @@ pub mod test_tracing;
 pub mod transcript_cache;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub mod transcript_location;
-#[cfg(feature = "host")]
-pub mod tray;
 pub mod unified_diff;
 pub mod update;
 pub mod upgrade;
 pub mod usage;
-use cagents_os::user_runtime;
+#[doc(hidden)]
+pub use cagents_os::user_runtime;
 pub mod git_lock;
-#[cfg(feature = "ui")]
-pub mod window_host;
 pub mod work;
 pub mod worktree_cleanup;
 pub use cagents_os::window_words;
