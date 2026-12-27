@@ -38,7 +38,8 @@ pub struct State {
     pub failed: Vec<Failed>,
     /// Versions their publisher took back.
     pub withdrawn: Vec<Withdrawn>,
-    /// The version that is offered only to those who want it early.
+    /// The nightly offered to those who want them, as last seen. 0.2.20 and
+    /// 0.2.21 read it under this name too.
     pub candidate: Option<String>,
     /// The turn and the number of the newest signed status seen, so that an
     /// old one cannot be passed off as new.

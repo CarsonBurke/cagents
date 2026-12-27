@@ -40,7 +40,7 @@ usage() {
         '       scripts/publish-release --version VERSION --promote SHA256 [--bridge DIR] [--summaries FILE]' \
         '       scripts/publish-release --version VERSION --offer SHA256 --canaries FILE [--bridge DIR]' \
         'Validate an existing local bundle and publish it through authenticated gh.' \
-        'Publishing makes a nightly, a prerelease which only those who name the version get. --offer then offers it to everybody.' \
+        'Publishing makes a nightly, a prerelease which nobody is offered by that alone. --offer then offers it to everybody.' \
         '--draft uploads and verifies it as a draft release, and publishes nothing.' \
         '--expect-metadata SHA256 checks that the draft input is the metadata signed by the Release workflow.' \
         "--promote SHA256 publishes VERSION's existing draft, uploading nothing: it downloads the draft, verifies it" \
@@ -1399,7 +1399,7 @@ if [[ $ON_GITHUB == offer ]]; then
 fi
 # Publication sets the body again, so a summary that landed on main after
 # the draft was left still reaches the release. It is a nightly then, which
-# only those who name its version get, until somebody offers it to everybody.
+# only those who name its version get, until its canaries passed.
 gh api --hostname github.com --method PATCH "repos/$REPOSITORY/releases/$RELEASE_ID" \
     -F draft=false -F prerelease=true -f make_latest=false -f "name=$(release_title "$TAG" nightly)" \
     -F "body=@$NOTES" --jq .html_url

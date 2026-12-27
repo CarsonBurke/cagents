@@ -865,6 +865,29 @@ fn self_managed_release_checks_keep_wake_subscription_and_catch_up_after_sleep()
     assert!(!app.update_check_due_at(Some(attempt_boot + CHECK_INTERVAL), CHECK_INTERVAL));
 }
 
+/// The service reads the choice from the settings file, so it is asked only
+/// once that is saved, and the window forgets what it found before.
+#[test]
+fn choosing_nightlies_looks_again_at_once() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.update_ui.service_gets_versions = true;
+    stands(&mut app, serde_json::json!({"here": {"running": "0.2.20"}}));
+    app.update_ui.result = Some(UpdateState::Current {
+        version: "0.2.20".into(),
+    });
+    drop(app.update(Message::SettingsChanged {
+        field: SettingsField::EarlyUpdates,
+        value: "true".into(),
+    }));
+    assert!(app.settings.early_updates);
+    assert!(!app.face_check_in_flight(), "not before it is saved");
+    drop(app.update_update_ui(Action::NightliesChosen));
+    assert!(app.face_check_in_flight());
+    assert!(app.update_ui.result.is_none());
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Checking for updates…");
+}
+
 #[test]
 fn check_times_read_as_elapsed_time() {
     let now = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);

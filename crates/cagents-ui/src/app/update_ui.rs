@@ -322,6 +322,8 @@ pub enum Action {
     },
     /// The background service answered a manual request to check again.
     ServiceCheckAsked(Result<(), String>),
+    /// The person turned nightlies on or off, and that is saved.
+    NightliesChosen,
 }
 
 #[derive(Clone, Hash)]
@@ -1973,9 +1975,10 @@ impl Cagents {
         self.update_ui.check_origin = origin;
         self.update_ui.last_attempt = Some(std::time::Instant::now());
         self.update_ui.last_attempt_boot = crate::process::clock::since_boot().ok();
-        cosmic::task::future(async {
-            let result = tokio::task::spawn_blocking(|| {
-                crate::update::check(&crate::update::CancellationToken::default())
+        let nightlies = self.settings.early_updates;
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::update::check(nightlies, &crate::update::CancellationToken::default())
                     .map_err(|error| error.to_string())
             })
             .await
@@ -2268,6 +2271,17 @@ impl Cagents {
                 self.service_check_answered(result);
                 Task::none()
             }
+            Action::NightliesChosen => {
+                // What was found before may not be offered any more.
+                if !self.update_ui.updating() {
+                    self.update_ui.result = None;
+                }
+                if self.service_updates() {
+                    self.ask_service_to_check()
+                } else {
+                    self.start_update_check(CheckOrigin::About)
+                }
+            }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
@@ -2526,11 +2540,14 @@ impl Cagents {
                 if !crate::update::discovers_releases() {
                     return Self::spawn_apply_release(*cached);
                 }
+                let nightlies = self.settings.early_updates;
                 cosmic::task::future(async move {
-                    let refreshed = refresh_feed_bounded(APPLY_FEED_REFRESH_TIMEOUT, |cancel| {
-                        crate::update::check(&cancel).map_err(|error| error.to_string())
-                    })
-                    .await;
+                    let refreshed =
+                        refresh_feed_bounded(APPLY_FEED_REFRESH_TIMEOUT, move |cancel| {
+                            crate::update::check(nightlies, &cancel)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await;
                     Message::UpdateUi(Action::ApplyRefreshed { cached, refreshed })
                 })
             }

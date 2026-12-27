@@ -198,8 +198,8 @@ pub struct Stager<'a> {
     /// everybody yet. Nobody asked to run it, so one that did not work here
     /// stays refused.
     pub first: Option<&'a str>,
-    /// Whether this computer also takes versions that their publisher does not
-    /// offer to everybody yet.
+    /// Whether this computer also takes nightlies, which are not offered to
+    /// everybody.
     pub early: bool,
 }
 
@@ -509,25 +509,30 @@ impl Stager<'_> {
     /// them now. Without a word from them, what they said before stands.
     fn read_status(&self, patience: &mut Patience) -> Result<State> {
         let status = self.feed.status(patience)?;
-        // Not before that, which can take minutes.
-        let mut state = self.install.state();
-        let Some(status) = status else {
-            return Ok(state);
+        let nightly = if self.early {
+            self.feed.nightly(patience)?
+        } else {
+            None
         };
-        let newer = |state: &State| status.age() > (state.status_turn, state.status_number);
-        if !newer(&state) {
-            return Ok(state);
-        }
         let note = |state: &mut State| {
             // Somebody else may have read a newer one meanwhile.
-            if !newer(state) {
-                return;
+            if let Some(status) = &status
+                && status.age() > (state.status_turn, state.status_number)
+            {
+                (state.status_turn, state.status_number) = status.age();
+                state.withdrawn = status.withdrawn(self.feed.target);
             }
-            (state.status_turn, state.status_number) = status.age();
-            state.withdrawn = status.withdrawn(self.feed.target);
-            state.candidate.clone_from(&status.candidate);
+            if nightly.is_some() {
+                state.candidate.clone_from(&nightly);
+            }
         };
+        // Not before the answers, which can take minutes.
+        let known = self.install.state();
+        let mut state = known.clone();
         note(&mut state);
+        if state == known {
+            return Ok(state);
+        }
         let noted = self
             .install
             .lock()

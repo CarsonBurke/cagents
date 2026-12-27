@@ -1126,6 +1126,14 @@ fn settings_category_controls<'a>(
                 )
                 .keywords("automatic checks check_for_updates"),
             );
+            fields.push(
+                toggle(
+                    SettingsField::EarlyUpdates,
+                    "Newer versions that few people have used yet. If you turn this off, you keep the version you have until a newer one is out for everyone.",
+                    draft.early_updates,
+                )
+                .keywords("early prerelease beta channel stable early_updates"),
+            );
             if updates.face.is_none() {
                 fields.push(
                     toggle(

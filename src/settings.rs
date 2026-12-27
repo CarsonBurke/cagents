@@ -1288,8 +1288,8 @@ pub struct AppSettings {
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
-    /// Whether this computer also takes new versions that are not offered to
-    /// everybody yet. For the ones a release is tried out on first.
+    /// Whether this computer also takes nightlies: new versions that are not
+    /// offered to everybody yet.
     #[serde(default)]
     pub early_updates: bool,
     /// Schedule updates for provider CLIs enrolled in this cagents instance.

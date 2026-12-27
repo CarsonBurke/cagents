@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 const METADATA: &str = "release-metadata-2.json";
 const STATUS: &str = "download/update-status/cagents-update-status.json";
+const NIGHTLY: &str = "download/nightly/cagents-nightly.json";
 pub(crate) const TARGET: &str = "x86_64-unknown-linux-gnu";
 
 /// Publishes releases, and can be told to misbehave.
@@ -172,6 +173,15 @@ impl World {
         let words = json!({"turn": turn, "key": public(key)});
         envelope["key"] = enveloped(Purpose::StatusKey, &self.key, words);
         self.publish_status(&envelope);
+    }
+
+    /// Publishes `bytes` as the name of the newest nightly, or takes it away.
+    pub(crate) fn name_nightly(&self, bytes: Option<&str>) {
+        let mut files = self.server.files.borrow_mut();
+        match bytes {
+            Some(bytes) => files.insert(NIGHTLY.into(), bytes.into()),
+            None => files.remove(NIGHTLY),
+        };
     }
 
     /// Makes a release that is published already the one for everybody.

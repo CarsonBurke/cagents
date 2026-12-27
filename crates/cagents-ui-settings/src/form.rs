@@ -153,6 +153,7 @@ pub enum SettingsField {
     SendProblemsBack,
     TrustProjectsInChats,
     CheckForUpdates,
+    EarlyUpdates,
     EditorSyntaxTheme,
     Confirm(settings::Confirmation),
     /// Whether a provider is in use, as `AppSettings::uses_provider` reads it.
@@ -478,6 +479,7 @@ impl SettingsField {
             Self::SendProblemsBack => "Send problems back to the agent",
             Self::TrustProjectsInChats => "Trust your projects in chats",
             Self::CheckForUpdates => "Check for updates automatically",
+            Self::EarlyUpdates => "Get nightly versions",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
                 "Closing a chat that is working"
@@ -575,7 +577,9 @@ impl SettingsField {
             | Self::EditorFontSize
             | Self::DiffHideUnchanged
             | Self::DiffIgnoreWhitespace => SettingsCategory::Editor,
-            Self::CheckForUpdates | Self::RelaunchAgentsOnUpgrade => SettingsCategory::About,
+            Self::CheckForUpdates | Self::EarlyUpdates | Self::RelaunchAgentsOnUpgrade => {
+                SettingsCategory::About
+            }
             Self::Experiment(_) => SettingsCategory::Experimental,
             Self::LinkOpenDestination
             | Self::LinkOpenGesture
@@ -887,6 +891,7 @@ pub struct SettingsDraft {
     pub(crate) send_problems_back: bool,
     pub(crate) trust_projects_in_chats: bool,
     pub(crate) check_for_updates: bool,
+    pub(crate) early_updates: bool,
     pub(crate) candidates_enabled: bool,
     pub(crate) terminal_keeps_shell_keys: bool,
     pub(crate) focus_follows_mouse: bool,
@@ -1066,6 +1071,7 @@ impl SettingsDraft {
             send_problems_back: settings.send_problems_back,
             trust_projects_in_chats: settings.trust_projects_in_chats,
             check_for_updates: settings.check_for_updates,
+            early_updates: settings.early_updates,
             candidates_enabled: settings.candidates_enabled,
             terminal_keeps_shell_keys: settings.terminal_keeps_shell_keys,
             editor_syntax_theme: settings.editor_syntax_theme,
@@ -1191,6 +1197,7 @@ impl SettingsDraft {
                 self.credit_cagents_in_commits = value == "true"
             }
             SettingsField::CheckForUpdates => self.check_for_updates = value == "true",
+            SettingsField::EarlyUpdates => self.early_updates = value == "true",
             SettingsField::CandidatesEnabled => self.candidates_enabled = value == "true",
             SettingsField::TerminalKeepsShellKeys => {
                 self.terminal_keeps_shell_keys = value == "true"
@@ -1725,6 +1732,10 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.check_for_updates = enabled)
             .map_err(|_| "Choose whether to check for updates automatically.".to_owned()),
+        SettingsField::EarlyUpdates => value
+            .parse::<bool>()
+            .map(|enabled| next.early_updates = enabled)
+            .map_err(|_| "Choose whether to get nightly versions.".to_owned()),
         SettingsField::CandidatesEnabled => value
             .parse::<bool>()
             .map(|enabled| next.set_candidates_enabled(enabled))
