@@ -121,6 +121,14 @@ impl SidebarState {
         self.nav.draws_worktree_row(project, worktree)
     }
 
+    /// The checkouts [`Self::draws_worktree_row`] holds for.
+    pub fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> impl Iterator<Item = &'a SidebarWorktree> {
+        self.nav.drawn_worktrees(project)
+    }
+
     /// The checkout row marked as the one in use, if any.
     pub fn selected_checkout(&self) -> Option<(ProjectId, WorktreeId)> {
         self.nav.selected_checkout()

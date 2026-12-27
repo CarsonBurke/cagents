@@ -3927,6 +3927,41 @@ impl NavigationListState {
         self.project_expanded(project.id) && self.shows_worktree(project, worktree)
     }
 
+    /// The checkouts [`Self::draws_worktree_row`] holds for, found without
+    /// asking it of each one: a folded group draws two of a thousand.
+    fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> impl Iterator<Item = &'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        let display = self.worktree_display(project.id);
+        let expanded = self.project_expanded(project.id);
+        let every = expanded
+            && match display {
+                SidebarWorktrees::Hidden => false,
+                SidebarWorktrees::Expanded => true,
+                SidebarWorktrees::Grouped => self.worktree_group_expanded(project),
+            };
+        let folded = expanded && !every && display == SidebarWorktrees::Grouped;
+        let position = |found: &dyn Fn(&SidebarWorktree) -> bool| {
+            folded
+                .then(|| project.worktrees.iter().position(found))
+                .flatten()
+        };
+        let primary = position(&|worktree| project.is_primary_worktree(&worktree.path));
+        let selected = self
+            .selected_worktree(project)
+            .and_then(|id| position(&|worktree| worktree.id == id))
+            .filter(|selected| primary != Some(*selected));
+        let all = if every { &project.worktrees[..] } else { &[] };
+        all.iter().chain(
+            [primary, selected]
+                .into_iter()
+                .flatten()
+                .map(|row| &project.worktrees[row]),
+        )
+    }
+
     /// The checkout row marked as the one in use, if any.
     fn selected_checkout(&self) -> Option<(ProjectId, WorktreeId)> {
         match self.drawn_selection() {

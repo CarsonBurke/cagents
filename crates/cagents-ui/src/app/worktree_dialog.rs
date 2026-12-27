@@ -259,7 +259,7 @@ pub struct WorktreeDialog {
     /// Names this opening of the dialog, so that an answer to an earlier one
     /// about the same repository isn't taken for its own.
     pub(super) id: uuid::Uuid,
-    project_id: ProjectId,
+    pub(super) project_id: ProjectId,
     repository: PathBuf,
     pub(super) draft: WorktreeDraft,
     /// Optional per-project prefix prepended to new branch names.

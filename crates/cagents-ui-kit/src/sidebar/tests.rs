@@ -24707,3 +24707,46 @@ fn escape_clears_files_filter_when_non_empty_and_propagates_when_empty() {
         );
     }
 }
+
+/// Finding the drawn checkouts at once agrees with asking of each.
+#[test]
+fn the_drawn_checkouts_are_those_whose_rows_are_drawn() {
+    use crate::settings::SidebarWorktrees;
+    let entity = project();
+    let id = entity.id;
+    let last = entity.worktrees.last().unwrap().id;
+    assert!(entity.worktrees.len() > 1);
+    for display in SidebarWorktrees::ALL {
+        for (open, group, selected) in [
+            (true, false, false),
+            (true, false, true),
+            (true, true, true),
+            (false, true, true),
+        ] {
+            let mut state = SidebarState::default();
+            state.nav.sidebar_worktrees = display;
+            state.nav.worktree_display_overrides.insert(id, display);
+            if !open {
+                state.nav.collapsed_projects.insert(id);
+            }
+            if group {
+                state.nav.expanded_worktree_groups.insert(id);
+            }
+            state.nav.selection = selected.then_some(SidebarSelection::Worktree {
+                project_id: id,
+                worktree_id: last,
+            });
+            let drawn = state
+                .drawn_worktrees(&entity)
+                .map(|worktree| worktree.id)
+                .collect::<HashSet<_>>();
+            let each = entity
+                .worktrees
+                .iter()
+                .filter(|worktree| state.draws_worktree_row(&entity, worktree))
+                .map(|worktree| worktree.id)
+                .collect::<HashSet<_>>();
+            assert_eq!(drawn, each, "{display:?} {open} {group} {selected}");
+        }
+    }
+}
