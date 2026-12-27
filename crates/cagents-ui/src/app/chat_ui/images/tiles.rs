@@ -70,41 +70,61 @@ pub(in crate::app::chat_ui) fn file_name(content: &ItemContent) -> Option<&str> 
     })
 }
 
-/// Button styling for a gallery image tile: an accent-stroked ring on hover,
-/// press, and keyboard focus so the highlight remains clearly visible against
-/// light-theme tiles as well as dark ones.
+/// Button styling for a gallery image tile: an opaque thumbnail fills the
+/// tile interior, so hover, press, and keyboard focus (never after a click)
+/// draw a subtle neutral border instead of an accent ring.
 fn tile_button_style() -> cosmic::theme::Button {
     let appearance = |focused: bool, theme: &cosmic::Theme| {
-        crate::ui_controls::focus_ring_within(design::button_style(), focused, theme)
+        let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+        widget::button::Style {
+            border_width: if keyboard_focused {
+                design::BORDER_WIDTH
+            } else {
+                0.0
+            },
+            border_color: if keyboard_focused {
+                design::focus_edge(theme)
+            } else {
+                iced::Color::TRANSPARENT
+            },
+            ..design::button_style()
+        }
     };
     cosmic::theme::Button::Custom {
         active: Box::new(appearance),
         disabled: Box::new(move |theme| appearance(false, theme)),
-        hovered: Box::new(move |focused, theme| widget::button::Style {
-            background: Some(iced::Background::Color(crate::ui_controls::hover_fill(
-                theme,
-            ))),
-            border_width: design::BORDER_WIDTH,
-            border_color: design::accent_color(theme),
-            ..appearance(focused, theme)
+        hovered: Box::new(move |focused, theme| {
+            let keyboard_focused = focused && !crate::interaction::pointer_pressed_last();
+            widget::button::Style {
+                background: Some(iced::Background::Color(crate::ui_controls::hover_fill(
+                    theme,
+                ))),
+                border_width: design::BORDER_WIDTH,
+                border_color: if keyboard_focused {
+                    design::focus_edge(theme)
+                } else {
+                    design::field_edge_hovered(theme)
+                },
+                ..appearance(focused, theme)
+            }
         }),
         pressed: Box::new(move |focused, theme| widget::button::Style {
             background: Some(iced::Background::Color(crate::ui_controls::pressed_fill(
                 theme,
             ))),
             border_width: design::BORDER_WIDTH,
-            border_color: design::accent_color(theme),
+            border_color: design::focus_edge(theme),
             ..appearance(focused, theme)
         }),
     }
 }
 
-/// The line under a tile that names its picture's file. It gives way in the
-/// middle, as names such as `settings-page-before.png` and
-/// `settings-page-after.png` differ at their end.
+/// The line under a tile that names its picture's file. It fades at its
+/// start, as pictures side by side are often named alike up to their end,
+/// such as `settings-page-before.png` and `settings-page-after.png`.
 fn caption(name: String) -> crate::ui_controls::FadeText<'static> {
     crate::ui_controls::FadeText::caption(name)
-        .edge(crate::ui_controls::FadeEdge::Middle)
+        .edge(crate::ui_controls::FadeEdge::Start)
         .width(Length::Fill)
 }
 
@@ -448,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn a_caption_too_long_for_its_tile_keeps_both_ends_of_the_name() {
+    fn a_caption_too_long_for_its_tile_is_shaped_whole_to_fade() {
         use iced::advanced::{layout, widget::Tree};
         type TextState = iced::advanced::widget::text::State<
             <cosmic::Renderer as iced::advanced::text::Renderer>::Paragraph,
@@ -456,11 +476,12 @@ mod tests {
         let shown = |name: &str| {
             let mut line: Element<'_, Message> = caption(name.to_owned()).into();
             let mut tree = Tree::new(line.as_widget());
-            line.as_widget_mut().layout(
+            let node = line.as_widget_mut().layout(
                 &mut tree,
                 &crate::app::tests::headless_renderer(),
                 &layout::Limits::new(iced::Size::ZERO, iced::Size::new(TILE_WIDTH / 2.0, 100.0)),
             );
+            assert!(node.size().width <= TILE_WIDTH / 2.0 + 0.5, "{node:?}");
             let buffer = tree.children[0]
                 .state
                 .downcast_ref::<TextState>()
@@ -473,17 +494,14 @@ mod tests {
                 .map(|glyph| &run.text[glyph.start..glyph.end])
                 .collect::<String>()
         };
-        let before = shown("dashboard-settings-page-narrow-before.png");
-        let after = shown("dashboard-settings-page-narrow-after.png");
-        assert!(
-            before.starts_with("dash") && before.ends_with("re.png"),
-            "{before}"
-        );
-        assert!(
-            after.starts_with("dash") && after.ends_with("er.png"),
-            "{after}"
-        );
-        assert!(before.len() < "dashboard-settings-page-narrow-before.png".len());
+        // Held to the tile, the name keeps every glyph, so what overflows
+        // fades and no ellipsis stands in for it.
+        for name in [
+            "dashboard-settings-page-narrow-before.png",
+            "dashboard-settings-page-narrow-after.png",
+        ] {
+            assert_eq!(shown(name), name);
+        }
     }
 
     #[test]
@@ -495,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn tile_button_style_draws_visible_accent_ring_in_light_and_dark_themes() {
+    fn tile_button_style_draws_neutral_focus_and_hover_in_light_and_dark_themes() {
         let cosmic::theme::Button::Custom {
             active,
             hovered,
@@ -512,15 +530,18 @@ mod tests {
 
             let focused = active(true, &theme);
             assert_eq!(focused.border_width, design::BORDER_WIDTH);
-            assert_eq!(focused.border_color, accent);
+            assert_eq!(focused.border_color, design::focus_edge(&theme));
+            assert_ne!(focused.border_color, accent);
 
             let hover = hovered(false, &theme);
             assert_eq!(hover.border_width, design::BORDER_WIDTH);
-            assert_eq!(hover.border_color, accent);
+            assert_eq!(hover.border_color, design::field_edge_hovered(&theme));
+            assert_ne!(hover.border_color, accent);
 
             let down = pressed(false, &theme);
             assert_eq!(down.border_width, design::BORDER_WIDTH);
-            assert_eq!(down.border_color, accent);
+            assert_eq!(down.border_color, design::focus_edge(&theme));
+            assert_ne!(down.border_color, accent);
         }
     }
 

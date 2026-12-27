@@ -6,8 +6,8 @@
 //! count stacked itself under its icon, a spinner sat beside the glyph and a
 //! count wrapped onto a second line, so no two rows had the same silhouette.
 //! Every rail row is now one fixed cell, and its status can only appear at one
-//! of two fixed corners: news at the top right, activity, or a failure beside
-//! more pressing news, at the bottom right.
+//! of two fixed corners: news at the top right, or, while there is none,
+//! activity at the bottom right. Only a count of rows shares its cell.
 //! Badges are drawn over the cell rather than laid out in it, so they never
 //! move the glyph and never wrap. Each kind of news has its own shape as well
 //! as its own colour, the shapes the expanded sidebar uses for the same
@@ -56,8 +56,7 @@ const _: () = assert!(DISC <= CELL_HEIGHT / 2.0);
 /// The top-right badge: the one piece of news most worth acting on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum News {
-    /// Unread updates: a dot. An expanded row says it with a bold title,
-    /// which the rail does not draw.
+    /// Unread updates: a dot.
     Unread,
     /// A problem with the row itself that needs the user: a deletion that
     /// failed, a project that cannot be reached. The expanded sidebar's
@@ -72,7 +71,7 @@ pub(super) enum News {
     Count(usize),
 }
 
-/// What the bottom-right badge shows: whose work goes on, or a failure.
+/// What the bottom-right badge shows: whose work goes on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Activity {
     /// An agent, in the expanded sidebar's working colour: the accent, since
@@ -83,13 +82,9 @@ pub(super) enum Activity {
     /// No work now, but an idle chat its provider will run again by itself:
     /// the expanded sidebar's muted loop mark.
     Scheduled,
-    /// A failure, where an agent waiting for the user has the corner above.
-    /// It outranks work going on beside it.
-    Failed,
 }
 
-/// Everything a rail cell may pin to its glyph. Both corners are independent,
-/// so an agent that is working in a channel with unread news shows both.
+/// What a rail cell pins to its glyph.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Badges {
     pub news: Option<News>,
@@ -97,28 +92,27 @@ pub(super) struct Badges {
 }
 
 impl Badges {
-    /// The rail's reading of an attention summary. One badge has room for one
-    /// thing, so it shows what most needs the user: an agent waiting on them,
-    /// then a failed run, then unread news. Something failed beside an agent
-    /// that waits takes the other corner. The tooltip and the
+    /// The rail's reading of an attention summary: the mark an expanded row
+    /// ends in, whose state is the most pressing. The tooltip and the
     /// accessible name still give the whole summary.
     pub fn attention(summary: AttentionSummary) -> Self {
-        let news = match summary.state() {
-            Some(AttentionState::Unread | AttentionState::Working) | None => {
-                (summary.unread != 0).then_some(News::Unread)
-            }
-            Some(state) => Some(News::Agent(state)),
+        Self::state(summary.state())
+    }
+
+    /// The mark of a folded project's tile, which speaks for every row under
+    /// it; see [`AttentionSummary::folded_header_state`].
+    pub fn folded(summary: AttentionSummary) -> Self {
+        Self::state(summary.folded_header_state())
+    }
+
+    fn state(state: Option<AttentionState>) -> Self {
+        let (news, activity) = match state {
+            None => (None, None),
+            Some(AttentionState::Working) => (None, Some(Activity::Agent)),
+            Some(AttentionState::Unread) => (Some(News::Unread), None),
+            Some(state) => (Some(News::Agent(state)), None),
         };
-        let failed = summary.failure().is_some()
-            && !matches!(news, Some(News::Agent(AttentionState::Failed)));
-        Self {
-            news,
-            activity: if failed {
-                Some(Activity::Failed)
-            } else {
-                (summary.working != 0).then_some(Activity::Agent)
-            },
-        }
+        Self { news, activity }
     }
 
     /// Marks a row whose idle chats the provider will run again by
@@ -161,13 +155,17 @@ impl Badges {
         Self::default().warned(true)
     }
 
-    /// Puts a problem with the row itself, if there is one, before any news
-    /// its rows have. Work under way keeps its own corner.
-    pub fn warned(mut self, problem: bool) -> Self {
+    /// Puts a problem with the row itself, if there is one, before anything
+    /// its rows have to say.
+    pub fn warned(self, problem: bool) -> Self {
         if problem {
-            self.news = Some(News::Warning);
+            Self {
+                news: Some(News::Warning),
+                activity: None,
+            }
+        } else {
+            self
         }
-        self
     }
 }
 
@@ -253,8 +251,6 @@ fn news_badge<'a>(news: News) -> Element<'a, SidebarAction> {
                 .into(),
             design::warning_color,
         ),
-        // Its own box sets it off from the glyph, so it takes the whole disc.
-        News::Agent(state) if state.waits_on_user() => super::attention_mark(state, DISC as u16),
         News::Agent(state) => status_disc(
             super::attention_mark(state, STATUS_GLYPH),
             state.look().tone.color(),
@@ -309,13 +305,11 @@ fn activity_badge<'a>(activity: Activity) -> Element<'a, SidebarAction> {
     let ink: fn(&cosmic::Theme) -> Color = match activity {
         Activity::Agent => design::activity_color,
         Activity::App | Activity::Scheduled => design::muted_icon_color,
-        Activity::Failed => AttentionState::Failed.look().tone.color(),
     };
     let mark = match activity {
         Activity::Scheduled => widget::icon(Icon::Repeat.handle())
             .size(STATUS_GLYPH)
             .into(),
-        Activity::Failed => super::attention_mark(AttentionState::Failed, STATUS_GLYPH),
         Activity::Agent | Activity::App => crate::ui_controls::activity_spinner(SPINNER, ink),
     };
     status_disc(mark, ink)
@@ -434,7 +428,17 @@ fn tile_style<const SELECTED: bool, const PINS: bool>() -> theme::Button {
     theme::Button::Custom {
         active: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.0, false)),
         disabled: Box::new(|theme| appearance(theme, false, SELECTED, PINS, 0.0, true)),
-        hovered: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.07, false)),
+        hovered: Box::new(|focused, theme| {
+            let keyboard_fill = !SELECTED && focused && !crate::interaction::pointer_pressed_last();
+            appearance(
+                theme,
+                focused,
+                SELECTED,
+                PINS,
+                if keyboard_fill { 0.0 } else { 0.07 },
+                false,
+            )
+        }),
         pressed: Box::new(|focused, theme| appearance(theme, focused, SELECTED, PINS, 0.1, false)),
     }
 }
@@ -454,9 +458,24 @@ mod tests {
 
     #[test]
     fn a_tile_that_pins_is_ringed_inside_itself() {
-        assert_eq!(ring(&tile_style::<false, false>()), (true, false));
-        assert_eq!(ring(&tile_style::<false, true>()), (false, true));
-        assert_eq!(ring(&tile_style::<true, true>()), (false, true));
+        let dark = cosmic::Theme::dark();
+        let hc = cosmic::Theme::dark_hc();
+        let ring_in = |style: &theme::Button, theme: &cosmic::Theme| {
+            let theme::Button::Custom { active, .. } = style else {
+                unreachable!();
+            };
+            let focused = active(true, theme);
+            (focused.outline_width > 0.0, focused.border_width > 0.0)
+        };
+        // Unselected tiles on normal themes use the soft neutral focus fill
+        // with no edge; selected tiles and high contrast use a neutral edge
+        // outside (normal) or inside (pinning).
+        assert_eq!(ring(&tile_style::<false, false>()), (false, false));
+        assert_eq!(ring(&tile_style::<false, true>()), (false, false));
+        assert_eq!(ring_in(&tile_style::<true, false>(), &dark), (true, false));
+        assert_eq!(ring_in(&tile_style::<true, true>(), &dark), (false, true));
+        assert_eq!(ring_in(&tile_style::<false, false>(), &hc), (true, false));
+        assert_eq!(ring_in(&tile_style::<false, true>(), &hc), (false, true));
     }
 
     #[test]
@@ -467,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn badges_keep_news_and_activity_on_separate_corners() {
+    fn a_cell_shows_work_before_the_news_it_may_yet_add_to() {
         let badges = Badges::attention(AttentionSummary {
             unread: 3,
             working: 1,
@@ -475,8 +494,17 @@ mod tests {
             waiting: 0,
             ..AttentionSummary::default()
         });
-        assert_eq!(badges.news, Some(News::Unread));
+        assert_eq!(badges.news, None);
         assert_eq!(badges.activity, Some(Activity::Agent));
+        assert_eq!(badges.warned(true), Badges::warning());
+        // A folded project's tile puts news first, as its header does.
+        let folded = Badges::folded(AttentionSummary {
+            unread: 3,
+            working: 1,
+            ..AttentionSummary::default()
+        });
+        assert_eq!(folded.news, Some(News::Unread));
+        assert_eq!(folded.activity, None);
     }
 
     /// Waiting and failed differ in shape, not only in a colour some themes
@@ -492,7 +520,7 @@ mod tests {
             ..AttentionSummary::default()
         });
         assert_eq!(waiting.news, Some(News::Agent(AttentionState::Waiting)));
-        assert_eq!(waiting.activity, Some(Activity::Failed));
+        assert_eq!(waiting.activity, None, "the tooltip tells of the failure");
         let failed = Badges::attention(AttentionSummary {
             unread: 2,
             failed: 1,

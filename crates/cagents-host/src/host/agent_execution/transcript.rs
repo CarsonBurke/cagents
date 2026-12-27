@@ -1198,7 +1198,7 @@ impl Source {
     fn read_claude<T>(&self, read: impl Fn(&mut Claude) -> Result<T, String>) -> Result<T, String> {
         let length = std::fs::metadata(self.path()?).map_or(0, |metadata| metadata.len());
         for bytes in chat::protocol::claude_history_endings(length) {
-            let ending = chat::protocol::create_claude_history_ending(&self.launch, bytes)
+            let ending = chat::protocol::create_claude_history_pages(&self.launch, Some(bytes))
                 .and_then(Claude::new)
                 .and_then(|mut history| read(&mut history));
             match ending {
@@ -1206,9 +1206,9 @@ impl Source {
                 Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
             }
         }
-        read(&mut Claude::new(chat::protocol::create_history(
-            &self.launch,
-        )?)?)
+        read(&mut Claude::new(
+            chat::protocol::create_claude_history_pages(&self.launch, None)?,
+        )?)
     }
 
     /// When the provider last saved this conversation, in Unix milliseconds.
@@ -2265,7 +2265,7 @@ mod tests {
                     _ => None,
                 })
         };
-        assert_eq!(summary("theirs"), Some(chat::STOPPED_NOTICE));
+        assert_eq!(summary("theirs"), Some(chat::STOPPED_UNATTRIBUTED_NOTICE));
         assert_eq!(summary("updated"), Some(chat::STOPPED_BY_UPDATE_NOTICE));
     }
 
@@ -3567,8 +3567,9 @@ mod tests {
         );
     }
 
-    /// The newest page of a long Claude conversation, read from its end and
-    /// then as every page was read before: from an index of the whole file.
+    /// The newest page of a long Claude conversation, read from its end, then
+    /// as a window opens it, which also looks for its title in the whole file,
+    /// and then from an index of the whole file.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "opt-in transcript measurement"]
@@ -3631,6 +3632,15 @@ mod tests {
                 .unwrap()
                 .1
         });
+        // A shorter one is read whole either way.
+        if let Some(ending) = chat::protocol::claude_history_endings(bytes).next() {
+            let titled = measure("from the end, and its title", &|| {
+                let history =
+                    chat::protocol::create_claude_history_page(&source.launch, ending).unwrap();
+                page(&mut Claude::new(history).unwrap(), &query, |_| None).unwrap()
+            });
+            assert_eq!(end, titled);
+        }
         let whole = measure("whole file", &|| {
             let history = chat::protocol::create_history(&source.launch).unwrap();
             page(&mut Claude::new(history).unwrap(), &query, |_| None).unwrap()

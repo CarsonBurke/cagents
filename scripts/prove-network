@@ -3,12 +3,15 @@
 
 Each computer is a private user of scripts/rehearse-update with an installation
 and a background service of its own, and `ssh` between them starts the command
-as the other user. Nothing here reaches a real installation, or the network.
+as the other user. Nothing here reaches a real installation.
 
     prove-network --install DIR --feed DIR [SCENARIO ...]
+    prove-network --install DIR --published VERSION [SCENARIO ...]
 
 DIR of --install holds the release they start with (archive, SHA256SUMS,
 install.sh), and --feed the newer one they find (see scripts/release feed).
+Published releases read no such folder. With --published each of them asks
+GitHub, as people's do, where VERSION has to be the one everybody is offered.
 What the chats and terminals lose meanwhile is scripts/prove-update's part.
 """
 
@@ -100,9 +103,10 @@ class Computer:
         return self.rehearse("env", f"CAGENTS_DAEMON_TRIAL_SECONDS={TRIAL_SECONDS}", "cagents", *arguments, **options)
 
     def install(self, release, version, feed):
+        """Installs `version`. It finds newer ones in `feed`, or on GitHub if that is None."""
         self.rehearse("init")
         # The installer starts a service, which reads the feed it started with.
-        self.rehearse("feed", feed)
+        self.rehearse("feed", "--github" if feed is None else feed)
         self.rehearse("install", release, version, Path(release) / "install.sh")
         self.rehearse("stop-daemon")
         ssh = self.root / "bin/ssh"
@@ -162,9 +166,9 @@ class Network:
     """The linked computers of one person, all of them on the version from before."""
 
     def __init__(self, options):
-        self.old, self.new = version_in(options.install), newest_in(options.feed)
+        self.old, self.new = version_in(options.install), options.published or newest_in(options.feed)
         if number(self.old) >= number(self.new):
-            raise ValueError(f"the feed's {self.new} isn't newer than {self.old}")
+            raise ValueError(f"{self.new}, which they are to find, isn't newer than {self.old}")
         self.options = options
         self.computers = [Computer(name) for name in NAMES]
         # Whoever kills this cleans them up with scripts/rehearse-update.
@@ -180,7 +184,7 @@ class Network:
             return list(pool.map(action, computers))
 
     def build(self):
-        feed = Path(self.options.feed).resolve()
+        feed = self.options.feed and Path(self.options.feed).resolve()
         with self.timed("install_ms"):
             self.each(lambda computer: computer.install(self.options.install, self.old, feed))
         environments = {computer.name: computer.environment() for computer in self.computers}
@@ -427,7 +431,9 @@ def main(argv=None):
                                      formatter_class=argparse.RawDescriptionHelpFormatter,
                                      epilog="\n".join(f"  {name:14}{it.__doc__}" for name, it in SCENARIOS.items()))
     parser.add_argument("--install", metavar="DIR", required=True, help="the release they start with")
-    parser.add_argument("--feed", metavar="DIR", required=True, help="where they find the newer one")
+    newer = parser.add_mutually_exclusive_group(required=True)
+    newer.add_argument("--feed", metavar="DIR", help="where they find the newer one")
+    newer.add_argument("--published", metavar="VERSION", help="the newer one, which GitHub offers everybody")
     parser.add_argument("--keep", action="store_true", help="keep the private users' directories")
     parser.add_argument("--report", metavar="FILE", help="write what was measured here")
     parser.add_argument("scenarios", nargs="*", metavar="SCENARIO", help="default: all of them")

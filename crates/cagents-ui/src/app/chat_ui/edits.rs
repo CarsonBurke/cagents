@@ -589,7 +589,7 @@ impl Runtime {
                         files(more)
                     ))
                     .compact()
-                    .description("Opens this pane's changes list in the inspector")
+                    .description("Opens this folder's changes in an editor beside the chat")
                     .on_press(action(Action::ReviewTurnEdits(target)))
                     .into(),
                 );

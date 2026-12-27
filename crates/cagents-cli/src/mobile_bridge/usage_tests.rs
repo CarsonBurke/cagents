@@ -105,8 +105,8 @@ fn the_accounts_are_those_the_desktop_lists_with_every_limit() {
     assert_eq!(
         left,
         [
-            ("5-hour", 0, false),
             ("Weekly", 0, false),
+            ("5-hour", 0, false),
             ("Opus", 50, true)
         ]
     );

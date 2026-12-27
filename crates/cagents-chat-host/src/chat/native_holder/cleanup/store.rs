@@ -54,6 +54,14 @@ pub(super) struct Store(Connection);
 
 impl Store {
     pub(super) fn open(directory: &Path, write: bool) -> Result<Option<Self>, String> {
+        Self::open_with_busy_timeout(directory, write, BUSY_TIMEOUT)
+    }
+
+    fn open_with_busy_timeout(
+        directory: &Path,
+        write: bool,
+        busy_timeout: Duration,
+    ) -> Result<Option<Self>, String> {
         let path = directory.join(FILE_NAME);
         if write {
             crate::secure_file::prepare_private_sqlite_file(&path).map_err(message)?;
@@ -74,7 +82,7 @@ impl Store {
             access | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(message)?;
-        connection.busy_timeout(BUSY_TIMEOUT).map_err(message)?;
+        connection.busy_timeout(busy_timeout).map_err(message)?;
         if write {
             // In WAL mode, `synchronous=NORMAL` avoids fsync on ordinary
             // transaction commits (matching process-crash durability in the
@@ -90,9 +98,9 @@ impl Store {
         // Two writers racing on a brand-new rollback-journal file can both
         // upgrade SHARED -> RESERVED inside `PRAGMA journal_mode = WAL`, which
         // SQLite resolves immediately with SQLITE_BUSY without invoking
-        // `busy_timeout`. Retry busy initialization up to `BUSY_TIMEOUT` and
+        // `busy_timeout`. Retry busy initialization up to `busy_timeout` and
         // skip setting WAL once another writer won.
-        let initialized = retry_busy(|| -> Result<bool, InitError> {
+        let initialized = retry_busy(busy_timeout, || -> Result<bool, InitError> {
             match version(&connection)? {
                 1 => Ok(true),
                 0 if !write => Ok(false),
@@ -124,7 +132,15 @@ impl Store {
     }
 
     pub(super) fn writer(directory: &Path) -> Result<Self, String> {
-        Self::open(directory, true)?.ok_or("The native close receipt store is unavailable".into())
+        Self::writer_with_busy_timeout(directory, BUSY_TIMEOUT)
+    }
+
+    pub(super) fn writer_with_busy_timeout(
+        directory: &Path,
+        busy_timeout: Duration,
+    ) -> Result<Self, String> {
+        Self::open_with_busy_timeout(directory, true, busy_timeout)?
+            .ok_or("The native close receipt store is unavailable".into())
     }
 
     pub(super) fn owner(
@@ -457,8 +473,11 @@ fn is_busy(error: &rusqlite::Error) -> bool {
     )
 }
 
-fn retry_busy<T>(mut op: impl FnMut() -> Result<T, InitError>) -> Result<T, String> {
-    let deadline = Instant::now() + BUSY_TIMEOUT;
+fn retry_busy<T>(
+    busy_timeout: Duration,
+    mut op: impl FnMut() -> Result<T, InitError>,
+) -> Result<T, String> {
+    let deadline = Instant::now() + busy_timeout;
     let mut delay = Duration::from_millis(5);
     loop {
         match op() {
@@ -645,5 +664,66 @@ mod tests {
                 "published receipt for {terminal} must be readable"
             );
         }
+    }
+
+    #[test]
+    fn writer_with_busy_timeout_bounds_sqlite_busy_wait() {
+        let directory = crate::test_fixture::tempdir().unwrap();
+        let boot = BootId::from("test-boot".to_owned());
+        let proof = HostSessionProof {
+            boot_id: boot.clone(),
+            host_session_id: crate::model::HostSessionId::new("test-session"),
+            host_incarnation: crate::model::HostIncarnation::new("test"),
+        };
+        let terminal = TerminalId::new();
+        let holder = Process { pid: 42, start: 42 };
+        let receipt = Receipt {
+            record: Record {
+                version: 4,
+                terminal,
+                kind: crate::daemon::holder_registry::Kind::Native,
+                application: crate::instance::APPLICATION_ID.into(),
+                boot: boot.clone(),
+                holder: holder.clone(),
+                root: holder.clone(),
+                build: None,
+            },
+            proof,
+            sources: vec![[7_u8; 32]],
+            archive_head: None,
+            paired_closed: true,
+            paired_holder: None,
+            codex_parked: None,
+        };
+
+        let mut blocker = Store::writer(directory.path()).unwrap();
+        let tx = blocker
+            .0
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+
+        let slice = Duration::from_millis(120);
+        let mut writer = Store::writer_with_busy_timeout(directory.path(), slice).unwrap();
+        let configured: i64 = writer
+            .0
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(configured, 120);
+
+        let started = Instant::now();
+        let busy = writer.publish(&receipt, ReceiptKind::Exact).unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "bounded busy timeout should fail promptly, got {busy}"
+        );
+
+        tx.commit().unwrap();
+        assert!(writer.publish(&receipt, ReceiptKind::Exact).unwrap());
+        assert!(
+            blocker
+                .owner(&boot, terminal, &holder, ReceiptKind::Exact)
+                .unwrap()
+                .is_some()
+        );
     }
 }

@@ -527,8 +527,9 @@ available here until it is saved or discarded.
 ## Agents on a device
 
 An agent running in cagents on this computer can start and drive agents on a
-saved device, once you allow it. Link the device and allow agents yourself, from
-a system terminal outside cagents or, on Linux, a shell you opened in cagents:
+saved device, once it is allowed. Link the device and allow agents from a system
+terminal outside cagents or, on Linux, a shell you opened in cagents, or ask an
+agent with **Full approvals** to:
 
 ```console
 cagents device link build-host --allow-agents
@@ -590,19 +591,21 @@ there as you. An agent it starts on the device is a session of that device, so
 it may use the device's own links to further devices if a person there allowed
 them.
 
-A prompt it gives one of those agents later, with `agent send`, reaches the
-agent and its chat as that session's message, `sent from` this computer, never
-as something you wrote. The device calls this computer what the link does, and
-**another computer** once it has forgotten the link. A chat still run by a
-background process from an earlier version of cagents, which could not show
-that, does not get the prompt: the run fails and says so. `cagents send` still
-reaches it, and `agent send` does once the chat has been reopened. A device
-whose own cagents is from an earlier version would show the prompt as yours,
-so `agent send` from a session here is refused before anything is sent, until
-you update it with `cagents device update`. What you send yourself from a
-terminal outside cagents still goes. A shell you open inside cagents counts as
-its session here: the same refusal applies, and an updated device shows what
-you send from it as that session's message.
+The task it starts one of those agents with, and a prompt it gives one later
+with `agent send`, reach the agent and its chat as that session's message,
+`sent from` this computer, never as something you wrote. The device calls this
+computer what the link does, and **another computer** once it has forgotten
+the link. A chat still run by a background process from an earlier version of
+cagents, which could not show that, does not get the prompt: the run fails and
+says so. `cagents send` still reaches it, and `agent send` does once the chat
+has been reopened. A device whose own cagents is from an earlier version would
+show the prompt as yours, so `agent send` from a session here is refused
+before anything is sent, until you update it with `cagents device update`.
+Such a device still starts an agent a session here asks for, but shows its
+first task as yours. What you send yourself from a terminal outside cagents
+still goes. A shell you open inside cagents counts as its session here: the
+same refusal applies, and an updated device shows what you send from it as
+that session's message.
 
 A session here can start an agent on the device with a saved command, but can't
 run one on an agent that already exists there: a command's prompt doesn't say
@@ -657,14 +660,13 @@ relays mail, and the listing says to update it.
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |
 | `cagents device unlink NAME` | Forgets the link here and on the device. |
 
-Only a person may link, allow, deny or unlink: in cagents, the CLI takes these
-commands only from a shell where [your own commands](#agents-on-a-device) act as
-you, and refuses them from anything else there, so an agent cannot grant itself
-a device through cagents.
-Like every session scope, this is cagents' own interface, not an
-operating-system sandbox: an agent with a shell and your SSH keys can already
-act as you on the device. A session that tries a device it may not use is told
-so, with the command a person can run, rather than a connection error.
+In cagents, the CLI takes `link`, `allow-agents`, `deny-agents`, `unlink` and
+`update` from a shell where [your own commands](#agents-on-a-device) act as you,
+and from an agent with **Full approvals** on this computer, which runs as you
+with your SSH keys and nothing asking it. An agent whose approvals are limited is
+refused them, except `update --check`, which changes nothing, and so is a
+session of a linked computer. A session that tries a device it may not use is
+told so, with the command that allows it, rather than a connection error.
 
 Linking stores a random key in `device-trust.json`, readable only by you, in
 each daemon's data directory. A session's own capability never leaves this

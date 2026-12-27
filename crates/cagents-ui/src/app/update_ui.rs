@@ -26,6 +26,8 @@ pub(super) struct State {
     result: Option<UpdateState>,
     job: Option<UpdateJob>,
     checking: bool,
+    /// Whether the last check that started looked for nightlies too.
+    checked_nightlies: bool,
     applying: bool,
     polling: bool,
     poll_again: bool,
@@ -64,6 +66,9 @@ pub(super) struct State {
     last_checked: Option<std::time::SystemTime>,
     /// When the last check started, whether or not it reached the server.
     last_attempt: Option<std::time::Instant>,
+    /// When the last check started on the boot clock, which keeps counting
+    /// while the computer sleeps.
+    last_attempt_boot: Option<Duration>,
     /// Background checks that failed in a row, which spaces out the next.
     check_failures: u32,
     /// Why the last check the user asked for, or About ran, failed. A
@@ -317,6 +322,10 @@ pub enum Action {
         pressed: Button,
         answer: Result<Option<crate::update::direct::Answer>, String>,
     },
+    /// The background service answered a manual request to check again.
+    ServiceCheckAsked(Result<(), String>),
+    /// The person turned nightlies on or off, and the save of that has ended.
+    NightliesChosen,
 }
 
 #[derive(Clone, Hash)]
@@ -1512,14 +1521,54 @@ impl Cagents {
         Subscription::batch([progress, installation, self.update_news()])
     }
 
+    /// Whether this window schedules its own periodic background release
+    /// checks on a timer that pauses while the computer sleeps.
+    pub(super) fn watches_release_checks(&self, installed: bool) -> bool {
+        installed && self.checks_by_itself() && !self.update_ui.updating()
+    }
+
+    /// Whether a self-managed background release check is due at `now_boot`
+    /// after waking from a sleep of `slept`.
+    fn update_check_due_at(&self, now_boot: Option<Duration>, slept: Duration) -> bool {
+        if !self.checks_by_itself() || self.update_ui.checking || self.update_ui.updating() {
+            return false;
+        }
+        let interval = background_check_interval(self.update_ui.check_failures);
+        match (self.update_ui.last_attempt_boot, now_boot) {
+            (Some(attempt), Some(now)) => now.saturating_sub(attempt) >= interval,
+            _ => self
+                .update_ui
+                .last_attempt
+                .is_none_or(|attempt| attempt.elapsed().saturating_add(slept) >= interval),
+        }
+    }
+
+    /// Catches up a self-managed release check when the computer slept past
+    /// its next scheduled check or retry interval.
+    pub(super) fn update_check_computer_woke(&mut self, slept: Duration) -> Task<Message> {
+        if !self.update_check_due_at(crate::process::clock::since_boot().ok(), slept) {
+            return Task::none();
+        }
+        self.start_update_check(CheckOrigin::Background)
+    }
+
     /// Whether About coming into view should look for a release: automatic
     /// checks are on and the last attempt is over [`ABOUT_STALE`] old.
     fn about_check_due(&self) -> bool {
+        self.about_check_due_at(crate::process::clock::since_boot().ok())
+    }
+
+    fn about_check_due_at(&self, now_boot: Option<Duration>) -> bool {
         self.checks_by_itself()
-            && self
+            && (self
                 .update_ui
                 .last_attempt
                 .is_none_or(|attempt| attempt.elapsed() >= ABOUT_STALE)
+                || self
+                    .update_ui
+                    .last_attempt_boot
+                    .zip(now_boot)
+                    .is_some_and(|(attempt, now)| now.saturating_sub(attempt) >= ABOUT_STALE))
     }
 
     /// Whether a Settings pane the user can see shows the About page.
@@ -1927,9 +1976,12 @@ impl Cagents {
         }
         self.update_ui.check_origin = origin;
         self.update_ui.last_attempt = Some(std::time::Instant::now());
-        cosmic::task::future(async {
-            let result = tokio::task::spawn_blocking(|| {
-                crate::update::check(&crate::update::CancellationToken::default())
+        self.update_ui.last_attempt_boot = crate::process::clock::since_boot().ok();
+        let nightlies = self.settings.early_updates;
+        self.update_ui.checked_nightlies = nightlies;
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::update::check(nightlies, &crate::update::CancellationToken::default())
                     .map_err(|error| error.to_string())
             })
             .await
@@ -2006,9 +2058,8 @@ impl Cagents {
             }
         };
         let detail = match (state.last_checked, self.settings.check_for_updates) {
-            _ if quiet => {
-                "A source build does not download releases; install cagents to update it.".into()
-            }
+            // The status says that checks are off.
+            _ if quiet => String::new(),
             (Some(checked), automatic) => {
                 let last = if check_failed {
                     "Last successful check"
@@ -2050,14 +2101,15 @@ impl Cagents {
             // Still retrying quietly, but the person may ask now.
             Some("Try again")
         };
+        let can_check = !development && !state.checking && !state.updating();
         UpdateSummary {
-            face: self.face_summary(&status, check_label),
+            face: self.face_summary(&status, failed, check_label, can_check),
             status,
             failed,
             noticed,
             check_label,
             open_log,
-            can_check: !development && !state.checking && !state.updating(),
+            can_check,
             apply_blocker: available
                 .as_ref()
                 .and_then(|_| self.window_update_blocker()),
@@ -2183,7 +2235,15 @@ impl Cagents {
                 }
                 self.start_update_check(CheckOrigin::Background)
             }
-            Action::CheckNow => self.start_update_check(CheckOrigin::Person),
+            Action::CheckNow => {
+                if self.face_check_in_flight() {
+                    Task::none()
+                } else if self.can_retry_service_check() {
+                    self.ask_service_to_check()
+                } else {
+                    self.start_update_check(CheckOrigin::Person)
+                }
+            }
             Action::AboutShown => {
                 if !self.about_check_due() {
                     return Task::none();
@@ -2209,6 +2269,30 @@ impl Cagents {
                 self.update_answered(&pressed, answer);
                 Task::none()
             }
+            Action::ServiceCheckAsked(result) => {
+                self.service_check_answered(result);
+                Task::none()
+            }
+            Action::NightliesChosen => {
+                // The save failed, which a notice says. Nothing reads the choice.
+                if self.settings_persistence.base.early_updates != self.settings.early_updates {
+                    return Task::none();
+                }
+                // What was found before may not be offered any more.
+                if !self.update_ui.updating() {
+                    self.update_ui.result.take_if(|found| {
+                        matches!(
+                            found,
+                            UpdateState::Available { .. } | UpdateState::InstallerAvailable { .. }
+                        )
+                    });
+                }
+                if self.service_updates() {
+                    self.ask_service_to_check()
+                } else {
+                    self.start_update_check(CheckOrigin::About)
+                }
+            }
             Action::OpenReleaseNotes(url) => match Url::parse(&url) {
                 Ok(url) => self.open_external_url(url),
                 Err(error) => {
@@ -2223,6 +2307,10 @@ impl Cagents {
             Action::Checked(result) => {
                 self.update_ui.checking = false;
                 let origin = std::mem::take(&mut self.update_ui.check_origin);
+                // Somebody chose otherwise since it started.
+                if self.update_ui.checked_nightlies != self.settings.early_updates {
+                    return self.start_update_check(origin);
+                }
                 match result {
                     Ok(result) => {
                         self.update_ui.last_checked = Some(std::time::SystemTime::now());
@@ -2467,11 +2555,14 @@ impl Cagents {
                 if !crate::update::discovers_releases() {
                     return Self::spawn_apply_release(*cached);
                 }
+                let nightlies = self.settings.early_updates;
                 cosmic::task::future(async move {
-                    let refreshed = refresh_feed_bounded(APPLY_FEED_REFRESH_TIMEOUT, |cancel| {
-                        crate::update::check(&cancel).map_err(|error| error.to_string())
-                    })
-                    .await;
+                    let refreshed =
+                        refresh_feed_bounded(APPLY_FEED_REFRESH_TIMEOUT, move |cancel| {
+                            crate::update::check(nightlies, &cancel)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await;
                     Message::UpdateUi(Action::ApplyRefreshed { cached, refreshed })
                 })
             }

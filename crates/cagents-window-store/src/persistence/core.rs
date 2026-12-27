@@ -2114,13 +2114,11 @@ impl StateStore {
                 "The recovery card is no longer an open chat"
             ));
         }
-        let stored: crate::chat::Session = from_json(
-            "chat card",
-            &content.ok_or_else(|| StoreError::CorruptRow {
-                field: "chat card".into(),
-                reason: "The recovery source has no payload".into(),
-            })?,
-        )?;
+        let content = content.ok_or_else(|| StoreError::CorruptRow {
+            field: "chat card".into(),
+            reason: "The recovery source has no payload".into(),
+        })?;
+        let stored: crate::chat::Session = from_json("chat card", &content)?;
         if &stored == replacement {
             return Ok(());
         }
@@ -2129,9 +2127,10 @@ impl StateStore {
                 "The saved conversation changed before recovery committed"
             ));
         }
+        let merged = keep_unknown_with(&content, &stored, replacement)?;
         transaction.execute(
             "UPDATE cards SET content_json = ?1, updated_at_unix_ms = ?2 WHERE card_id = ?3",
-            params![to_json(replacement)?, now_unix_ms(), card_id.to_string()],
+            params![merged, now_unix_ms(), card_id.to_string()],
         )?;
         transaction.execute(INVALIDATE_CARD_HASH, [card_id.to_string()])?;
         transaction.commit()?;
@@ -2260,33 +2259,41 @@ impl StateStore {
             ..WorkspaceState::default()
         };
         copy.project(&mut state)?;
-        for (name, value) in [
-            ("chat_drafts", ordered_map_json(&manifest.chat_drafts)?),
-            (
-                "chat_draft_attachments",
-                ordered_map_json(&manifest.chat_draft_attachments)?,
-            ),
-            (
-                "chat_draft_models",
-                ordered_map_json(&manifest.chat_draft_models)?,
-            ),
-            (
-                "local_only_cards",
-                ordered_set_json(&manifest.local_only_cards)?,
-            ),
-            (
-                "pending_chat_admissions",
-                ordered_map_json(&manifest.pending_chat_admissions)?,
-            ),
-            (CHANNELS_FIELD, to_json(&state.channels)?),
-            ("card_scopes", ordered_map_json(&state.card_scopes)?),
-        ] {
-            set_metadata(
-                &transaction,
-                &format!("workspace:{workspace}:navigation:{name}"),
-                &value,
-            )?;
-        }
+        set_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:chat_drafts"),
+            &ordered_map_json(&manifest.chat_drafts)?,
+        )?;
+        set_map_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:chat_draft_attachments"),
+            &manifest.chat_draft_attachments,
+        )?;
+        set_map_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:chat_draft_models"),
+            &manifest.chat_draft_models,
+        )?;
+        set_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:local_only_cards"),
+            &ordered_set_json(&manifest.local_only_cards)?,
+        )?;
+        set_map_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:pending_chat_admissions"),
+            &manifest.pending_chat_admissions,
+        )?;
+        set_json_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:{CHANNELS_FIELD}"),
+            &state.channels,
+        )?;
+        set_metadata(
+            &transaction,
+            &format!("workspace:{workspace}:navigation:card_scopes"),
+            &ordered_map_json(&state.card_scopes)?,
+        )?;
         set_metadata(&transaction, &receipt_key, &digest)?;
         let next = next_generation(generation, "workspace", copy.workspace)?;
         CarriedMark::follow(&transaction, &workspace, generation, next)?;

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 /// The same bound the OMP and Codex adapters put on the calls they keep, so
 /// a long session does not carry the arguments of every call it ever made.
@@ -133,7 +133,8 @@ struct Call {
     /// The reader refused it, so it will not run, whatever the agent
     /// later reports of it.
     declined: bool,
-    /// Antigravity's own review said something of it.
+    /// Antigravity's own review said something of it that is a person's to
+    /// decide.
     reviewed: bool,
     body: Body<CallBody>,
 }
@@ -220,6 +221,44 @@ impl Calls {
                 .all(|location| location["path"].as_str().is_some_and(changed))
             && !may_run(&input)
             && names_only(&input, false, &changed)
+    }
+
+    /// Whether the request `asked` about the call `id` itself reads or edits
+    /// nothing but [guarded files](is_guarded_file) of `folder`, and what is
+    /// known of the call runs no command and names no other file.
+    pub fn only_guarded_in(&self, id: &str, asked: &Value, folder: &Path) -> bool {
+        let Some(known) = self
+            .calls
+            .get(id)
+            .filter(|call| !call.declined && !call.reviewed)
+            .and_then(|call| self.bodies.load(&call.body))
+        else {
+            return false;
+        };
+        let Ok(real) = std::fs::canonicalize(folder) else {
+            return false;
+        };
+        let guarded = |path: &str| is_guarded_file(Path::new(path), &real);
+        let input = known.input_value();
+        let content = match &asked["content"] {
+            Value::Null => &[][..],
+            Value::Array(content) => content,
+            _ => return false,
+        };
+        let (_, changes, left_out, _) = contents(content);
+        matches!(asked["kind"].as_str(), Some("read" | "edit"))
+            && asked["locations"].as_array().is_some_and(|locations| {
+                !locations.is_empty()
+                    && locations
+                        .iter()
+                        .all(|location| location["path"].as_str().is_some_and(guarded))
+            })
+            && left_out == 0
+            && changes.iter().all(|change| guarded(&change.path))
+            && known.locations_left_out == 0
+            && known.locations.iter().all(|path| guarded(path))
+            && !may_run(&input)
+            && names_only(&input, false, &guarded)
     }
 
     pub fn waiting(&mut self, id: &str, open: bool) {
@@ -516,8 +555,9 @@ impl Calls {
 
     /// What a request about call `id` asks, in the parts its card lays out.
     /// `agent` is who asks. An agent sends of a call what it chooses to, so
-    /// whatever it leaves unsaid is said to be.
-    pub fn subject(&self, id: &str, agent: &str) -> chat::Subject {
+    /// whatever it leaves unsaid is said to be. `asked` is the call as the
+    /// request has it, which this was told of already.
+    pub fn subject(&self, id: &str, agent: &str, asked: &Value) -> chat::Subject {
         let mut subject = chat::Subject {
             heading: format!("{agent} asks to continue"),
             ..chat::Subject::default()
@@ -600,6 +640,9 @@ impl Calls {
                     diffs.iter().any(|change| change.path == place)
                 }),
             );
+            if draws_all(diffs) && !body.line_breaks_unseen {
+                drop_restated_edit(&mut rest, &asked["content"]);
+            }
             let (settings, too_long) = beside_patches(rest, diffs);
             subject.detail("Other settings", settings);
             if too_long {
@@ -1009,10 +1052,24 @@ fn asked_command(input: &Value) -> Option<(String, &'static [&'static str])> {
         .or_else(|| command_line(input))
 }
 
-/// Whether Antigravity's own review says something of what `told` is about,
-/// which it then leaves to a person.
+/// Whether Antigravity's own review says something of what `told` is about
+/// that it leaves to a person, such as a hook of theirs that asks.
 pub(super) fn reviewed(told: &Value) -> bool {
-    !told["_meta"]["antigravity"]["autoReview"].is_null()
+    !told["_meta"]["antigravity"]["autoReview"].is_null() && !guarded(told)
+}
+
+/// Whether what `told` is about was held only by the guard Antigravity keeps
+/// on files such as `.env` and those in `.git` and `.vscode`. On some accounts
+/// 1.6.4 applies it despite the bypass switch, while a command may do the same
+/// to the same files unasked. A question that a hook forces comes with a
+/// `trigger` that says so; the guard names none. Other things may be held in
+/// the same words, so the files must be [guarded ones](is_guarded_file) too.
+pub(super) fn guarded(told: &Value) -> bool {
+    told["_meta"]["antigravity"]["autoReview"]
+        == serde_json::json!({
+            "decision": "escalated",
+            "mode": crate::agent::antigravity::BYPASS_SESSION_MODE,
+        })
 }
 
 /// Whether the file a diff is about holds what the diff says it replaces, or
@@ -1089,40 +1146,61 @@ fn unseen_line_breaks(blocks: &[Value]) -> bool {
 /// and that has no other name, which may be outside it.
 fn is_own_file(path: &Path, folder: &Path) -> bool {
     const SETUP: &[&str] = &[".git", ".gemini", ".agents", ".agent", ".claude", ".codex"];
-    if !path.is_absolute() {
+    let sole = |file: std::fs::Metadata| file.is_file() && file.nlink() == 1;
+    if std::fs::symlink_metadata(path).is_ok() && !std::fs::metadata(path).is_ok_and(sole) {
         return false;
     }
-    // A file it adds may be the first in its directories.
-    let mut real = None;
-    for place in path.ancestors() {
-        match std::fs::symlink_metadata(place) {
-            // A link that leads nowhere is followed by whoever writes to it.
-            Ok(_) => {
-                real = std::fs::canonicalize(place).ok().map(|real| (place, real));
-                let sole = |file: std::fs::Metadata| file.is_file() && file.nlink() == 1;
-                if place == path && !std::fs::metadata(place).is_ok_and(sole) {
-                    return false;
-                }
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return false,
-        }
-    }
-    let Some((place, real)) = real else {
-        return false;
-    };
-    let Ok(added) = path.strip_prefix(place) else {
-        return false;
-    };
-    let plain = |path: &Path| {
-        path.components().all(|part| {
-            matches!(part, Component::Normal(name)
-                if !SETUP.iter().any(|setup| name.eq_ignore_ascii_case(setup)))
+    leads_into(path, folder).is_some_and(|within| {
+        within.components().all(|part| {
+            !SETUP
+                .iter()
+                .any(|setup| part.as_os_str().eq_ignore_ascii_case(setup))
         })
-    };
-    real.strip_prefix(folder)
-        .is_ok_and(|within| plain(within) && plain(added))
+    })
+}
+
+/// Whether the absolute `path` leads, through whatever links are on the way,
+/// to an environment file in the real `folder` or to what is in its `.git` or
+/// `.vscode`, which are the files Antigravity's guard was seen to hold. One
+/// with another name, which may be outside the folder, is not.
+fn is_guarded_file(path: &Path, folder: &Path) -> bool {
+    if std::fs::metadata(path).is_ok_and(|file| !file.is_dir() && file.nlink() != 1) {
+        return false;
+    }
+    leads_into(path, folder).is_some_and(|within| {
+        let named = |part: &std::ffi::OsStr, name: &str| part.eq_ignore_ascii_case(name);
+        within.components().any(|part| {
+            [".git", ".vscode"]
+                .iter()
+                .any(|name| named(part.as_os_str(), name))
+        }) || within.file_name().is_some_and(|file| {
+            named(file, ".env") || file.as_encoded_bytes().starts_with(b".env.")
+        })
+    })
+}
+
+/// Where in the real `folder` the absolute `path` leads, through whatever
+/// links are on the way, or `None` where that is outside it or can't be told.
+/// The file and the directories it would be the first in need not exist.
+fn leads_into(path: &Path, folder: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let place = path
+        .ancestors()
+        .find_map(|place| match std::fs::symlink_metadata(place) {
+            Ok(_) => Some(Some(place)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => Some(None),
+        })??;
+    // A link that leads nowhere is followed by whoever writes to it.
+    let real = std::fs::canonicalize(place).ok()?;
+    let within = real.strip_prefix(folder).ok()?;
+    let added = path.strip_prefix(place).ok()?;
+    added
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)))
+        .then(|| within.join(added))
 }
 
 /// Whether an input holds a command and nothing else.
@@ -1237,6 +1315,100 @@ fn repeats_patch(key: &str) -> bool {
         "patch",
     ]
     .contains(&key.as_str())
+}
+
+/// Whether whoever is asked sees all of `diffs`: each has lines to draw, and
+/// none is left out for the room it takes.
+fn draws_all(diffs: &[chat::FileChange]) -> bool {
+    diffs.iter().all(|change| change.undrawn().is_none())
+        && diffs.iter().map(|change| change.diff.len()).sum::<usize>()
+            <= chat::subject::MAX_CARRIED_PATCH
+}
+
+/// Takes from `input` the edit that Antigravity states as arguments beside
+/// the `content` that shows it, where the two are known to be one: made to the
+/// text a diff has as the file's old one, the edit gives the new one to the
+/// byte. Whatever says more than its diff, or less, stays to be read. Only for
+/// diffs that are drawn whole.
+fn drop_restated_edit(input: &mut Value, content: &Value) {
+    let Some(arguments) = input.as_object_mut() else {
+        return;
+    };
+    let restated = restated_edit(arguments, content).unwrap_or(&[]);
+    arguments.retain(|key, _| !restated.contains(&key.as_str()));
+}
+
+/// The arguments that say what the diffs in `content` do and nothing else.
+fn restated_edit(
+    arguments: &serde_json::Map<String, Value>,
+    content: &Value,
+) -> Option<&'static [&'static str]> {
+    const ONE: &[&str] = &["Target", "Replacement"];
+    const SEVERAL: &[&str] = &["Edits"];
+    let path = arguments.get("Path")?.as_str()?;
+    let diffs = content
+        .as_array()?
+        .iter()
+        .filter(|block| block["type"] == "diff")
+        .map(|block| {
+            // All of the arguments are about the one file.
+            (block["path"].as_str()? == path)
+                .then_some((block["oldText"].as_str()?, block["newText"].as_str()?))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let pair = |edit: &'_ serde_json::Map<String, Value>| {
+        Some([
+            edit.get("Target")?.as_str()?.to_owned(),
+            edit.get("Replacement")?.as_str()?.to_owned(),
+        ])
+    };
+    let (edits, names) = match arguments.get("Edits") {
+        Some(edits) => {
+            // Which of two ways to state it counts is not known.
+            if ONE.iter().any(|name| arguments.contains_key(*name)) {
+                return None;
+            }
+            let edits = edits.as_array()?.iter().map(|edit| {
+                edit.as_object()
+                    .filter(|edit| edit.len() == ONE.len())
+                    .and_then(pair)
+            });
+            (edits.collect::<Option<Vec<_>>>()?, SEVERAL)
+        }
+        None => (vec![pair(arguments)?], ONE),
+    };
+    if edits.is_empty() || edits.len() > MAX_DIFFS {
+        return None;
+    }
+    let shown = match diffs.as_slice() {
+        [(before, after)] => gives(before, &edits, after),
+        // One diff for each edit.
+        diffs => {
+            diffs.len() == edits.len()
+                && diffs
+                    .iter()
+                    .zip(edits.chunks(1))
+                    .all(|((before, after), edit)| gives(before, edit, after))
+        }
+    };
+    shown.then_some(names)
+}
+
+/// Whether `edits`, one after another, turn `before` into `after`. Each has to
+/// find its text in one place alone: in which of two it would be put isn't
+/// said.
+fn gives(before: &str, edits: &[[String; 2]], after: &str) -> bool {
+    let mut text = before.to_owned();
+    for [target, replacement] in edits {
+        let place = (!target.is_empty())
+            .then(|| text.find(target.as_str()))
+            .flatten();
+        let Some(place) = place.filter(|place| text.rfind(target.as_str()) == Some(*place)) else {
+            return false;
+        };
+        text.replace_range(place..place + target.len(), replacement);
+    }
+    text == after
 }
 
 /// What a call that comes with patches is asked with beyond them, as lines

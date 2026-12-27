@@ -17,10 +17,6 @@ use cosmic::{Element, Renderer, Theme};
 use crate::design;
 
 mod highlighted;
-mod two_lines;
-pub use two_lines::MeasuredWidth;
-#[cfg(test)]
-pub(crate) use two_lines::SHAPED;
 
 /// How far into the text the fade reaches.
 ///
@@ -43,17 +39,13 @@ pub enum FadeEdge {
     #[default]
     End,
     /// The text ends at the trailing edge and fades at the leading one:
-    /// paths, which are told apart by their last components.
-    Start,
-    /// The text keeps both its ends and gives way in the middle, where an
-    /// ellipsis stands for what is left out: a line whose start and end each
-    /// say something the other cannot, such as `author · base ← head`, or a
-    /// file name whose tail and extension tell it from its siblings.
+    /// paths, which are told apart by their last components, and names
+    /// that share their start with a neighbour's.
     ///
-    /// Two halves fading into each other read as a smudge in the middle of
-    /// a word, so this edge is elided at whole glyphs instead. A line held
-    /// to a [`FadeText::limit`], or with marks, fades at its end.
-    Middle,
+    /// No edge gives way in the middle: two halves fading into each other
+    /// read as a smudge in a word, and an ellipsis there is a cut. The
+    /// accessible name holds what the fade hides.
+    Start,
 }
 
 impl FadeEdge {
@@ -62,21 +54,19 @@ impl FadeEdge {
     ///
     /// A path, or a rename `old → new`, is told apart by its end, the file it
     /// names, so it gives way at its start. A bare name, as a tree draws under
-    /// its folder, is read from its start but told from its siblings by its
-    /// end: `report_v1.md` and `report_v2.md`, a timestamp, the extension. It
-    /// keeps both, eliding the middle.
+    /// its folder, is read from its start, as any name is, so it gives way at
+    /// its end; its icon already says what kind of file it is.
     pub fn for_file(label: &str) -> Self {
         if label.contains(['/', '\\', '\u{2192}']) {
             Self::Start
         } else {
-            Self::Middle
+            Self::End
         }
     }
 }
 
 /// One line of UI text that fades at its edge when it overflows, instead of
-/// being cut short with an ellipsis, except in the middle (see
-/// [`FadeEdge::Middle`]). Given [`FadeText::lines`], a few lines
+/// being cut short with an ellipsis. Given [`FadeText::lines`], a few lines
 /// that wrap, the last fading at its end where there is more.
 ///
 /// The fade is an alpha ramp on the glyphs themselves, not a gradient painted
@@ -106,6 +96,9 @@ pub struct FadeText<'a> {
     lines: usize,
     marks: Vec<Mark>,
     accessible_name: Option<String>,
+    continues: bool,
+    selectable: bool,
+    struck: bool,
 }
 
 /// A stretch of a line set apart from the rest: drawn in a colour of its
@@ -217,12 +210,15 @@ pub fn fade_text<'a>(content: impl Into<Cow<'a, str>>) -> FadeText<'a> {
         lines: 1,
         marks: Vec::new(),
         accessible_name: None,
+        continues: false,
+        selectable: false,
+        struck: false,
     }
 }
 
 /// A file or folder's name in a file list, as body text giving way at the
 /// edge [`FadeEdge::for_file`] picks for it as drawn: a tree's bare name keeps
-/// its start and its tail, a flat list's path keeps its end.
+/// its start, a flat list's path keeps its end.
 pub fn file_label<'a>(label: impl Into<Cow<'a, str>>) -> FadeText<'a> {
     let label = label.into();
     let edge = FadeEdge::for_file(&label);
@@ -238,7 +234,7 @@ pub fn file_name_room<'a, Message: 'a>(label: &'a str) -> Element<'a, Message> {
             let name = label.rsplit(['/', '\\']).next().unwrap_or(label);
             (FADE, name)
         }
-        FadeEdge::Middle | FadeEdge::End => (0.0, label),
+        FadeEdge::End => (0.0, label),
     };
     cosmic::widget::container(file_label(name))
         .padding(cosmic::iced::Padding {
@@ -335,7 +331,8 @@ impl<'a> FadeText<'a> {
     /// Shows at most `chars` characters (grapheme clusters, so an emoji or
     /// an accented letter is never split), fading out the last of them when
     /// there were more, for a label held to a budget of its own rather than
-    /// to the room its row has left.
+    /// to the room its row has left. At [`FadeEdge::Start`] it keeps the last
+    /// of them instead, and fades the first.
     pub fn limit(mut self, chars: usize) -> Self {
         self.limit = Some(chars);
         self
@@ -367,17 +364,6 @@ impl<'a> FadeText<'a> {
     pub fn lines(mut self, lines: usize) -> Self {
         self.lines = lines.max(1);
         self
-    }
-
-    /// The text across its row: on one line, as it is without this, or over
-    /// two lines each `line` high where its row has the height for both, with
-    /// an ellipsis where even those do not hold it. The row decides which, by
-    /// the height it gives, so what else is in it never adds a line.
-    ///
-    /// The two lines are shaped when they are drawn. [`FadeText::limit`],
-    /// [`FadeText::whole`] and [`FadeText::least`] apply only to the one.
-    pub fn two_lines_of<Message: 'a>(self, line: f32) -> Element<'a, Message> {
-        two_lines::element(self, line)
     }
 
     /// Sets the stretches of the text at `ranges`, byte ranges in order, in
@@ -423,6 +409,30 @@ impl<'a> FadeText<'a> {
         self
     }
 
+    /// Fades at its edge even where it fits, when `more` holds: for a text
+    /// already cut short of its whole before it got here, such as a preview
+    /// bounded for memory or an excerpt that starts partway into its line.
+    pub fn continues(mut self, more: bool) -> Self {
+        self.continues = more;
+        self
+    }
+
+    /// Lets the text be selected and copied, and stops keyboard focus on it
+    /// so it can be from the keyboard too: diagnostic detail someone pastes
+    /// into a report or a search. It fades as it would otherwise, its
+    /// selection and focus ring included. Not for a text with marks.
+    pub fn selectable(mut self) -> Self {
+        self.selectable = true;
+        self
+    }
+
+    /// Strikes the text through, line by line, the strike fading with the
+    /// words it crosses: something done or withdrawn, still read as context.
+    pub fn struck(mut self) -> Self {
+        self.struck = true;
+        self
+    }
+
     /// Overrides the accessible label read out by assistive technology while
     /// keeping the drawn text unchanged.
     pub fn accessible_name(mut self, name: impl Into<String>) -> Self {
@@ -431,39 +441,53 @@ impl<'a> FadeText<'a> {
     }
 
     fn into_faded<Message: 'a>(self, cut: bool, name: AccessibleName) -> Element<'a, Message> {
-        use cosmic::iced::core::text::{Ellipsize, EllipsizeHeightLimit};
         let wraps = self.lines > 1;
-        // The shaper elides the middle at whole glyphs and lays the line out
-        // as wide as what it keeps, so the line fits and is drawn whole.
-        let elides = !wraps && !cut && self.edge == FadeEdge::Middle;
-        let mut line = self
-            .role
-            .text(self.content)
-            .wrapping(if wraps {
-                Wrapping::WordOrGlyph
-            } else {
-                Wrapping::None
-            })
-            .ellipsize(if elides {
-                Ellipsize::Middle(EllipsizeHeightLimit::Lines(1))
-            } else {
-                Ellipsize::None
-            })
-            .shaping(self.shaping)
-            .width(self.width)
-            // The colour is applied by the fade, step by step.
-            .class(cosmic::theme::Text::Default);
-        if let Some(size) = self.size {
-            line = line.size(size);
-        }
-        if let Some(line_height) = self.line_height {
-            line = line.line_height(line_height);
-        }
-        if let Some(font) = self.font {
-            line = line.font(font);
-        }
+        let wrapping = if wraps {
+            Wrapping::WordOrGlyph
+        } else {
+            Wrapping::None
+        };
+        let line: Element<'a, Message> = if self.selectable {
+            let (size, line_height, font) = self.role.format();
+            // Selectable text sends nothing, so it is built for a message
+            // that cannot be, which any line's message stands in for.
+            let line: Element<'a, std::convert::Infallible> =
+                cosmic::widget::selectable_text(self.content)
+                    .focus_stop(true)
+                    .size(self.size.unwrap_or(size))
+                    .line_height(self.line_height.unwrap_or(line_height))
+                    .font(self.font.unwrap_or(font))
+                    .wrapping(wrapping)
+                    .shaping(self.shaping)
+                    .width(self.width)
+                    // The colour is applied by the fade, step by step.
+                    .class(cosmic::theme::Text::Default)
+                    .into();
+            line.map(|never| match never {})
+        } else {
+            let mut line = self
+                .role
+                .text(self.content)
+                .wrapping(wrapping)
+                .shaping(self.shaping)
+                .width(self.width)
+                // The colour is applied by the fade, step by step.
+                .class(cosmic::theme::Text::Default);
+            if let Some(size) = self.size {
+                line = line.size(size);
+            }
+            if let Some(line_height) = self.line_height {
+                line = line.line_height(line_height);
+            }
+            if let Some(font) = self.font {
+                line = line.font(font);
+            }
+            line.into()
+        };
         Element::new(Faded {
-            line: line.into(),
+            line,
+            selectable: self.selectable,
+            struck: self.struck,
             class: Some(self.class),
             edge: self.edge,
             name,
@@ -478,6 +502,10 @@ impl<'a> FadeText<'a> {
 impl<'a, Message: 'a> From<FadeText<'a>> for Element<'a, Message> {
     fn from(text: FadeText<'a>) -> Self {
         if !text.marks.is_empty() {
+            debug_assert!(
+                !text.selectable && !text.struck,
+                "highlighted text is neither selectable nor struck through"
+            );
             return highlighted::element(text);
         }
         let content = if text.lines > 1 {
@@ -488,11 +516,12 @@ impl<'a, Message: 'a> From<FadeText<'a>> for Element<'a, Message> {
         // What a budget cuts from the drawing is still read out.
         let explicit = text.accessible_name.clone();
         let name = text.limit.map(|_| content.clone().into_owned());
-        let (content, cut) = within(content, text.limit);
+        let (content, cut) = within(content, text.limit, text.edge);
         let name = match explicit.or_else(|| name.filter(|_| cut)) {
             Some(full) => AccessibleName::Full(full),
             None => AccessibleName::Text,
         };
+        let cut = cut || text.continues;
         FadeText { content, ..text }.into_faded(cut, name)
     }
 }
@@ -514,15 +543,42 @@ fn one_line(content: Cow<'_, str>) -> Cow<'_, str> {
     )
 }
 
-/// `content` held to `limit` grapheme clusters, and whether any were cut. A cut
-/// leaves no trailing space for the fade to spend itself on.
-fn within(content: Cow<'_, str>, limit: Option<usize>) -> (Cow<'_, str>, bool) {
-    let Some((end, _)) = limit.and_then(|limit| content.grapheme_indices(true).nth(limit)) else {
+/// `content` held to `limit` grapheme clusters, the first of them or, giving
+/// way at [`FadeEdge::Start`], the last, and whether any were cut. A cut
+/// leaves no space at the cut edge for the fade to spend itself on.
+fn within(content: Cow<'_, str>, limit: Option<usize>, edge: FadeEdge) -> (Cow<'_, str>, bool) {
+    let Some(limit) = limit else {
         return (content, false);
     };
+    let kept = if edge == FadeEdge::Start {
+        let mut back = content.grapheme_indices(true).rev();
+        let start = match limit.checked_sub(1) {
+            Some(last) => match back.nth(last) {
+                Some((start, _)) => start,
+                None => return (content, false),
+            },
+            None => content.len(),
+        };
+        if start == 0 {
+            return (content, false);
+        }
+        start..content.len()
+    } else {
+        let Some((end, _)) = content.grapheme_indices(true).nth(limit) else {
+            return (content, false);
+        };
+        0..end
+    };
+    fn trim(text: &str, edge: FadeEdge) -> &str {
+        if edge == FadeEdge::Start {
+            text.trim_start()
+        } else {
+            text.trim_end()
+        }
+    }
     let kept = match content {
-        Cow::Borrowed(text) => Cow::Borrowed(text[..end].trim_end()),
-        Cow::Owned(text) => Cow::Owned(text[..end].trim_end().to_owned()),
+        Cow::Borrowed(text) => Cow::Borrowed(trim(&text[kept], edge)),
+        Cow::Owned(text) => Cow::Owned(trim(&text[kept], edge).to_owned()),
     };
     (kept, true)
 }
@@ -535,6 +591,11 @@ enum AccessibleName {
 
 struct Faded<'a, Message> {
     line: Element<'a, Message>,
+    /// The line is selectable text, which draws its own selection and focus
+    /// ring.
+    selectable: bool,
+    /// The line is struck through.
+    struck: bool,
     /// The text colour, or the inherited one when the line brings its own.
     class: Option<cosmic::theme::Text>,
     edge: FadeEdge,
@@ -596,6 +657,113 @@ struct LastLine {
 type TextState = cosmic::iced::advanced::widget::text::State<
     <Renderer as cosmic::iced::advanced::text::Renderer>::Paragraph,
 >;
+
+/// The state of the text `tree` draws, whether plain or selectable: selectable
+/// text with a context menu keeps its text's state beneath its own.
+fn text_state(tree: &Tree) -> Option<&TextState> {
+    let text = tree::Tag::of::<TextState>();
+    if tree.tag == text {
+        return Some(tree.state.downcast_ref::<TextState>());
+    }
+    match tree.children.as_slice() {
+        [inner] if inner.tag == text => Some(inner.state.downcast_ref::<TextState>()),
+        _ => None,
+    }
+}
+
+/// How far a selectable text's keyboard focus ring stands off its letters, as
+/// [`cosmic::widget::selectable_text`] draws it.
+const FOCUS_RING_GAP: f32 = 3.0;
+
+/// The keyboard focus ring a selectable text draws around itself, drawn for a
+/// faded one, whose own would be clipped away with the steps of its fade.
+fn focus_ring(renderer: &mut Renderer, theme: &Theme, bounds: Rectangle) {
+    let cosmic = theme.cosmic();
+    let on: cosmic::iced::Color = theme.current_container().on.into();
+    let edge = if cosmic.is_high_contrast {
+        on
+    } else {
+        cosmic::iced::Color {
+            a: on.a * 0.36,
+            ..on
+        }
+    };
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: bounds.expand(FOCUS_RING_GAP),
+            border: cosmic::iced::Border {
+                color: edge,
+                width: 1.0,
+                radius: cosmic.corner_radii.radius_s.into(),
+            },
+            ..renderer::Quad::default()
+        },
+        cosmic::iced::Color::TRANSPARENT,
+    );
+}
+
+/// Where a struck line's strike runs on each line `buffer` shows, at most
+/// `lines` of them, from the text's top left: through the middle of the line
+/// box, across its ink, as iced strikes rich text through.
+fn strikes(
+    buffer: &cosmic::iced::advanced::graphics::text::cosmic_text::Buffer,
+    lines: usize,
+) -> Vec<Rectangle> {
+    buffer
+        .layout_runs()
+        .take(lines)
+        .filter_map(|run| {
+            let ink = run
+                .glyphs
+                .iter()
+                .filter(|glyph| {
+                    run.text
+                        .get(glyph.start..glyph.end)
+                        .is_some_and(|text| !text.chars().all(char::is_whitespace))
+                })
+                .fold(None::<(f32, f32)>, |ink, glyph| {
+                    let (start, end) = (glyph.x, glyph.x + glyph.w);
+                    Some(match ink {
+                        Some((from, to)) => (from.min(start), to.max(end)),
+                        None => (start, end),
+                    })
+                })?;
+            Some(Rectangle {
+                x: ink.0,
+                y: run.line_top + run.line_height / 2.0,
+                width: ink.1 - ink.0,
+                height: 1.0,
+            })
+        })
+        .collect()
+}
+
+/// Draws `text`, one line `natural` wide, from `position` through `slot`,
+/// fading at its end where it does not fit, as a [`FadeText`] does: for a
+/// widget that draws its own text, such as a picker's trigger and menu,
+/// rather than holding a [`FadeText`] as a child. Measure `natural` once, as
+/// the text changes, rather than as it is drawn.
+pub(crate) fn fill_faded(
+    renderer: &mut Renderer,
+    text: cosmic::iced::advanced::text::Text<String>,
+    position: cosmic::iced::Point,
+    color: cosmic::iced::Color,
+    slot: Rectangle,
+    natural: f32,
+) {
+    use cosmic::iced::advanced::text::Renderer as _;
+    if Drawn::of(natural, slot.width, false, false) == Drawn::Whole {
+        renderer.fill_text(text, position, color, slot);
+        return;
+    }
+    for region in regions(slot, FadeEdge::End, natural) {
+        let color = cosmic::iced::Color {
+            a: color.a * region.alpha,
+            ..color
+        };
+        renderer.fill_text(text.clone(), position, color, region.clip);
+    }
+}
 
 /// How a line is drawn in the room it was given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -716,9 +884,7 @@ fn regions(bounds: Rectangle, edge: FadeEdge, natural: f32) -> Vec<Region> {
         }))
     };
     match edge {
-        // A middle that is faded rather than elided is a line cut to a
-        // budget or one with marks; it fades at its end, as a name does.
-        FadeEdge::End | FadeEdge::Middle => side(bounds, Side::End, 0.0).collect(),
+        FadeEdge::End => side(bounds, Side::End, 0.0).collect(),
         FadeEdge::Start => side(bounds, Side::Start, back).collect(),
     }
 }
@@ -769,6 +935,82 @@ fn last_line(
     })
 }
 
+/// One clip a line is drawn through, at what share of its colour's alpha,
+/// and how far across it is moved back for it.
+type Piece = (Rectangle, f32, f32);
+
+impl<Message> Faded<'_, Message> {
+    /// The clips the line is drawn through in `bounds`, as `measured`: the
+    /// viewport alone for a line drawn whole, none for one left out, and for
+    /// one that fades, the part drawn whole and each step of the fade.
+    fn pieces(&self, measured: Measured, bounds: Rectangle, viewport: &Rectangle) -> Vec<Piece> {
+        if self.lines > 1 {
+            let Some(last) = measured.last else {
+                return vec![(*viewport, 1.0, 0.0)];
+            };
+            // The lines above the last are drawn whole, and nothing below
+            // the last line's box.
+            let top = bounds.y + last.top;
+            let above = Rectangle {
+                height: top - viewport.y,
+                ..*viewport
+            };
+            // The last line fades over the end of its own words, which a
+            // wrap leaves short of the right edge, toward the side its
+            // text is read to.
+            let (start, end) = if last.rtl {
+                (bounds.x + last.ink.0, viewport.x + viewport.width)
+            } else {
+                (viewport.x, bounds.x + last.ink.1)
+            };
+            let ink = Rectangle {
+                x: bounds.x + last.ink.0,
+                width: last.ink.1 - last.ink.0,
+                y: top,
+                height: last.height,
+            };
+            let side = if last.rtl { Side::Start } else { Side::End };
+            let (solid, fade) = split(ink, side);
+            // The solid part runs out to the viewport away from the fade, so
+            // ink that overhangs the line's start is kept.
+            let solid = match side {
+                Side::End => Rectangle {
+                    x: start,
+                    width: solid.x + solid.width - start,
+                    ..solid
+                },
+                Side::Start => Rectangle {
+                    width: end - solid.x,
+                    ..solid
+                },
+            };
+            return [(above, 1.0, 0.0), (solid, 1.0, 0.0)]
+                .into_iter()
+                .chain(steps(fade, side).map(|(clip, alpha)| (clip, alpha, 0.0)))
+                .collect();
+        }
+        match Drawn::of(measured.natural, bounds.width, self.cut, self.whole) {
+            Drawn::Nothing => Vec::new(),
+            // Text that fits is drawn as any text is, clipped only to the
+            // viewport, so ink above or below its line box is kept.
+            Drawn::Whole => vec![(*viewport, 1.0, 0.0)],
+            // Each clip bounds the line across only; up and down the
+            // viewport decides, as it does for text that fits.
+            Drawn::Faded => regions(bounds, self.edge, measured.natural)
+                .into_iter()
+                .map(|region| {
+                    let clip = Rectangle {
+                        y: viewport.y,
+                        height: viewport.height,
+                        ..region.clip
+                    };
+                    (clip, region.alpha, region.shift)
+                })
+                .collect(),
+        }
+    }
+}
+
 impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<Measured>()
@@ -805,7 +1047,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         // whatever room it is laid out in. Anything else is measured by
         // laying it out with all the room it wants first; unwrapped text
         // only re-flows for that, it is not shaped again.
-        let plain = line.tag == tree::Tag::of::<TextState>();
+        let plain = text_state(line).is_some();
         if self.lines > 1 && plain {
             // Wrapped over every line it takes, so the paragraph knows
             // whether there are more than it shows; only the line box is
@@ -813,9 +1055,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             let room =
                 layout::Limits::new(limits.min(), Size::new(limits.max().width, f32::INFINITY));
             let node = self.line.as_widget_mut().layout(line, renderer, &room);
-            let buffer = line
-                .state
-                .downcast_ref::<TextState>()
+            let buffer = text_state(line)
+                .expect("plain text")
                 .paragraph
                 .raw()
                 .buffer();
@@ -841,8 +1082,8 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         });
         let node = self.line.as_widget_mut().layout(line, renderer, limits);
         let natural = unbounded.unwrap_or_else(|| {
-            line.state
-                .downcast_ref::<TextState>()
+            text_state(line)
+                .expect("plain text")
                 .paragraph
                 .min_bounds()
                 .width
@@ -893,6 +1134,25 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
         );
     }
 
+    /// The line's own overlay, such as the menu selectable text opens where
+    /// it has no popup to open it in.
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<cosmic::iced::advanced::overlay::Element<'b, Message, Theme, Renderer>> {
+        self.line.as_widget_mut().overlay(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
+    }
+
     fn mouse_interaction(
         &self,
         tree: &Tree,
@@ -931,11 +1191,28 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
             .and_then(|class| theme.style(class).color)
             .unwrap_or(style.text_color);
         let measured = *tree.state.downcast_ref::<Measured>();
+        let pieces = self.pieces(measured, bounds, viewport);
+        let faded = pieces.len() > 1;
+        let text = text_state(&tree.children[0]);
+        // A selection's wash and a focus ring are quads, which a clip given
+        // to the text does not hold, so each step of a fade would paint them
+        // again. Each step of a focused selectable line is drawn in a layer
+        // of its own instead, within the line's bounds; the ring, outside
+        // them, is drawn once afterwards.
+        let decorated = faded && self.selectable && text.is_some_and(TextState::is_focused);
         // Draws the line through `clip`, at `alpha` of its colour, moved
         // back by `shift`.
         let draw = |renderer: &mut Renderer, clip: Rectangle, alpha: f32, shift: f32| {
             let Some(clip) = clip.intersection(viewport) else {
                 return;
+            };
+            let clip = if decorated {
+                match clip.intersection(&bounds) {
+                    Some(clip) => clip,
+                    None => return,
+                }
+            } else {
+                clip
             };
             let style = renderer::Style {
                 text_color: cosmic::iced::Color {
@@ -944,91 +1221,61 @@ impl<Message> Widget<Message, Theme, Renderer> for Faded<'_, Message> {
                 },
                 ..*style
             };
-            renderer.with_translation(Vector::new(-shift, 0.0), |renderer| {
-                // The clip is given before the move, which applies to it too.
-                let clip = clip + Vector::new(shift, 0.0);
-                self.line.as_widget().draw(
-                    &tree.children[0],
-                    renderer,
-                    theme,
-                    &style,
-                    layout,
-                    cursor,
-                    &clip,
-                );
-            });
-        };
-        if self.lines > 1 {
-            let Some(last) = measured.last else {
-                draw(renderer, *viewport, 1.0, 0.0);
-                return;
+            let line = |renderer: &mut Renderer| {
+                renderer.with_translation(Vector::new(-shift, 0.0), |renderer| {
+                    // The clip is given before the move, which applies to it too.
+                    let clip = clip + Vector::new(shift, 0.0);
+                    self.line.as_widget().draw(
+                        &tree.children[0],
+                        renderer,
+                        theme,
+                        &style,
+                        layout,
+                        cursor,
+                        &clip,
+                    );
+                });
             };
-            // The lines above the last are drawn whole, and nothing below
-            // the last line's box.
-            let top = bounds.y + last.top;
-            draw(
-                renderer,
-                Rectangle {
-                    height: top - viewport.y,
-                    ..*viewport
-                },
-                1.0,
-                0.0,
-            );
-            // The last line fades over the end of its own words, which a
-            // wrap leaves short of the right edge, toward the side its
-            // text is read to.
-            let (start, end) = if last.rtl {
-                (bounds.x + last.ink.0, viewport.x + viewport.width)
+            if decorated {
+                renderer.with_layer(clip, line);
             } else {
-                (viewport.x, bounds.x + last.ink.1)
-            };
-            let ink = Rectangle {
-                x: bounds.x + last.ink.0,
-                width: last.ink.1 - last.ink.0,
-                y: top,
-                height: last.height,
-            };
-            let side = if last.rtl { Side::Start } else { Side::End };
-            let (solid, fade) = split(ink, side);
-            // The solid part runs out to the viewport away from the fade, so
-            // ink that overhangs the line's start is kept.
-            let solid = match side {
-                Side::End => Rectangle {
-                    x: start,
-                    width: solid.x + solid.width - start,
-                    ..solid
-                },
-                Side::Start => Rectangle {
-                    width: end - solid.x,
-                    ..solid
-                },
-            };
-            draw(renderer, solid, 1.0, 0.0);
-            for (step, alpha) in steps(fade, side) {
-                draw(renderer, step, alpha, 0.0);
+                line(renderer);
             }
-            return;
+        };
+        for &(clip, alpha, shift) in &pieces {
+            draw(renderer, clip, alpha, shift);
         }
-        let drawn = Drawn::of(measured.natural, bounds.width, self.cut, self.whole);
-        if drawn == Drawn::Nothing {
-            return;
+        if decorated && text.is_some_and(TextState::is_keyboard_focused) {
+            focus_ring(renderer, theme, bounds);
         }
-        // Text that fits is drawn as any text is, clipped only to the
-        // viewport, so ink above or below its line box is kept.
-        if drawn == Drawn::Whole {
-            draw(renderer, *viewport, 1.0, 0.0);
-            return;
-        }
-        // Each clip bounds the line across only; up and down the viewport
-        // decides, as it does for text that fits.
-        for region in regions(bounds, self.edge, measured.natural) {
-            let clip = Rectangle {
-                y: viewport.y,
-                height: viewport.height,
-                ..region.clip
-            };
-            draw(renderer, clip, region.alpha, region.shift);
+        if self.struck
+            && let Some(text) = text
+        {
+            for strike in strikes(text.paragraph.raw().buffer(), self.lines) {
+                // On a whole pixel row where it is drawn, so it stays sharp.
+                let strike = Rectangle {
+                    y: (strike.y + bounds.y).round(),
+                    ..strike + Vector::new(bounds.x, 0.0)
+                };
+                for &(clip, alpha, shift) in &pieces {
+                    let Some(part) = (strike - Vector::new(shift, 0.0))
+                        .intersection(&clip)
+                        .and_then(|part| part.intersection(viewport))
+                    else {
+                        continue;
+                    };
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: part,
+                            ..renderer::Quad::default()
+                        },
+                        cosmic::iced::Color {
+                            a: color.a * alpha,
+                            ..color
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -1087,17 +1334,69 @@ mod tests {
 
     #[test]
     fn a_budget_cuts_by_character_and_says_so() {
+        let end = FadeEdge::End;
         assert!(matches!(
-            within("Short".into(), Some(8)),
+            within("Short".into(), Some(8), end),
             (Cow::Borrowed("Short"), false)
         ));
-        assert!(matches!(within("Exactly8".into(), Some(8)), (_, false)));
-        let (kept, cut) = within("feature/a much longer branch".into(), Some(10));
+        assert!(matches!(
+            within("Exactly8".into(), Some(8), end),
+            (_, false)
+        ));
+        let (kept, cut) = within("feature/a much longer branch".into(), Some(10), end);
         assert_eq!((kept.as_ref(), cut), ("feature/a", true));
-        assert!(matches!(within("Unbounded".into(), None), (_, false)));
+        assert!(matches!(within("Unbounded".into(), None, end), (_, false)));
         // A flag is one character to the reader, two to Rust.
-        let (kept, cut) = within("ab\u{1F1EB}\u{1F1F7}cd".into(), Some(3));
+        let (kept, cut) = within("ab\u{1F1EB}\u{1F1F7}cd".into(), Some(3), end);
         assert_eq!((kept.as_ref(), cut), ("ab\u{1F1EB}\u{1F1F7}", true));
+    }
+
+    /// A line that gives way at its start keeps its end, as a path keeps
+    /// the file it names, and fades into it.
+    #[test]
+    fn a_budget_at_the_start_keeps_the_end() {
+        let start = FadeEdge::Start;
+        assert!(matches!(
+            within("src/lib.rs".into(), Some(10), start),
+            (Cow::Borrowed("src/lib.rs"), false)
+        ));
+        let (kept, cut) = within("a long path src/lib.rs".into(), Some(11), start);
+        assert_eq!((kept.as_ref(), cut), ("src/lib.rs", true));
+        let (kept, cut) = within("ab\u{1F1EB}\u{1F1F7}cd".into(), Some(3), start);
+        assert_eq!((kept.as_ref(), cut), ("\u{1F1EB}\u{1F1F7}cd", true));
+        assert!(matches!(
+            within("Anything".into(), Some(0), start),
+            (_, true)
+        ));
+    }
+
+    /// A struck step that wraps is struck through on each line it shows,
+    /// across its words and through the middle of each line's box, and not
+    /// on the lines it holds back.
+    #[test]
+    fn a_struck_text_is_struck_on_each_line_it_shows() {
+        let renderer = headless_renderer();
+        let words = "Audit every call site that creates or mutates token refresh state \
+                     across all of the workspaces, including the ones only the daemon reaches";
+        let mut line: Element<'_, ()> = fade_text(words).lines(2).struck().width(160.0).into();
+        let mut tree = Tree::new(line.as_widget());
+        line.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(160.0, 400.0)),
+        );
+        let text = text_state(&tree.children[0]).expect("plain text");
+        let buffer = text.paragraph.raw().buffer();
+        assert!(buffer.layout_runs().count() > 2, "it wraps past its lines");
+        let struck = strikes(buffer, 2);
+        assert_eq!(struck.len(), 2);
+        for (strike, run) in struck.iter().zip(buffer.layout_runs()) {
+            assert_eq!(strike.height, 1.0);
+            assert!(strike.width > 0.0 && strike.x >= 0.0, "{strike:?}");
+            assert!(strike.x + strike.width <= 160.0 + 0.5, "{strike:?}");
+            let middle = run.line_top + run.line_height / 2.0;
+            assert!((strike.y - middle).abs() < 0.01, "{strike:?} {middle}");
+        }
     }
 
     #[test]
@@ -1115,15 +1414,14 @@ mod tests {
 
     #[test]
     fn a_file_label_keeps_what_tells_it_apart() {
-        // A tree draws a bare name under its folder: its start is what is
-        // read, its tail what tells `run_v1.py` from `run_v2.py`.
+        // A tree draws a bare name under its folder, read from its start.
         for name in [
             "sepclip_stream_intentional_v1.py",
             "credit_assignment_1793598180.npz",
             "README.md",
             "Makefile",
         ] {
-            assert_eq!(FadeEdge::for_file(name), FadeEdge::Middle, "{name}");
+            assert_eq!(FadeEdge::for_file(name), FadeEdge::End, "{name}");
         }
         // A path and a rename are told apart by the file at their end.
         for label in [
@@ -1134,7 +1432,7 @@ mod tests {
         }
         // The label is drawn at that edge.
         let label = file_label("run_v1.py");
-        assert_eq!(label.edge, FadeEdge::Middle);
+        assert_eq!(label.edge, FadeEdge::End);
         assert_eq!(label.content, "run_v1.py");
     }
 
@@ -1207,7 +1505,7 @@ mod tests {
             height: 18.0,
         };
         let natural = 320.0;
-        for edge in [FadeEdge::End, FadeEdge::Start, FadeEdge::Middle] {
+        for edge in [FadeEdge::End, FadeEdge::Start] {
             let mut regions = regions(bounds, edge, natural);
             regions.sort_by(|a, b| a.clip.x.total_cmp(&b.clip.x));
             let mut at = bounds.x;
@@ -1225,16 +1523,11 @@ mod tests {
         };
         assert!(shifts(FadeEdge::End).iter().all(|shift| *shift == 0.0));
         assert!(shifts(FadeEdge::Start).iter().all(|shift| *shift == 120.0));
-        // Nothing fades in the middle of a line: a middle that is not
-        // elided fades at its end.
-        assert_eq!(
-            regions(bounds, FadeEdge::Middle, natural),
-            regions(bounds, FadeEdge::End, natural)
-        );
     }
 
-    /// What a single line shows in `room`, as shaped, with `…` where the
-    /// shaper set its ellipsis, and the width it was measured at.
+    /// What a single line shapes in `room`, with `…` for any glyph the
+    /// shaper added that is none of the line's own text, and the width it
+    /// was measured at.
     fn shown(line: FadeText<'_>, room: f32) -> (String, f32) {
         let mut line: Element<'_, ()> = line.into();
         let renderer = headless_renderer();
@@ -1255,7 +1548,6 @@ mod tests {
         let run = buffer.layout_runs().next().expect("one line");
         let mut text = String::new();
         for glyph in run.glyphs {
-            // The ellipsis covers none of the line's own text.
             if glyph.start == glyph.end {
                 text.push('\u{2026}');
             } else {
@@ -1266,22 +1558,20 @@ mod tests {
     }
 
     #[test]
-    fn a_long_file_name_keeps_its_start_and_its_tail_around_an_ellipsis() {
-        let name = "overnight_macro_plan_20261207.md";
-        let (whole, natural) = shown(file_label(name).width(Length::Fill), 2000.0);
-        assert_eq!(whole, name);
-        let room = (natural * 0.6).round();
-        let (elided, width) = shown(file_label(name).width(Length::Fill), room);
-        assert!(width <= room + 0.5, "measured {width} in {room}");
-        let (head, tail) = elided.split_once('\u{2026}').expect(&elided);
-        assert!(name.starts_with(head) && head.len() > 4, "{elided}");
-        assert!(name.ends_with(tail) && tail.ends_with("07.md"), "{elided}");
-        // A path still gives way at its start, by fading.
-        let (path, _) = shown(
-            file_label("notes/overnight_macro_plan_20261207.md").width(Length::Fill),
-            room,
-        );
-        assert!(!path.contains('\u{2026}'), "{path}");
+    fn a_long_file_name_is_shaped_whole_and_fades_rather_than_elided() {
+        for name in [
+            "overnight_macro_plan_20261207.md",
+            "notes/overnight_macro_plan_20261207.md",
+        ] {
+            let (whole, natural) = shown(file_label(name).width(Length::Fill), 2000.0);
+            assert_eq!(whole, name);
+            let room = (natural * 0.6).round();
+            let (held, width) = shown(file_label(name).width(Length::Fill), room);
+            // The slot is held to the room while the line keeps every glyph,
+            // so what overflows is faded, and nothing stands in for it.
+            assert_eq!(held, name, "in {room}");
+            assert!(width > room, "measured {width} in {room}");
+        }
     }
 
     /// The last line a wrapped text shows in `room`, held to `lines`.
@@ -1377,7 +1667,7 @@ mod tests {
             height: 20.0,
         };
         let natural = 120.0;
-        for edge in [FadeEdge::End, FadeEdge::Start, FadeEdge::Middle] {
+        for edge in [FadeEdge::End, FadeEdge::Start] {
             let regions = regions(bounds, edge, natural);
             let reach = regions
                 .iter()

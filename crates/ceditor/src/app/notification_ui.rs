@@ -1,7 +1,7 @@
 //! Standalone editor routing for the shared daemon notification broker.
 use super::*;
+use crate::notifications_ui;
 use cagents::notifications::{self, Target, review::ReviewRequest};
-use cagents_ui_kit::notifications_ui;
 
 #[derive(Debug, Clone)]
 pub enum Action {

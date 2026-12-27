@@ -426,7 +426,14 @@ fn an_interrupted_agent_lost_with_its_helper_is_closed() {
     lost.end_helper();
     let store = registry(&lost.host).unwrap();
     let origin = store.lock().unwrap().agent(lost.run.agent).unwrap().origin;
-    let closed = close_owned(&lost.host, &origin, lost.run.agent, None).unwrap();
+    let closed = close_owned(
+        &lost.host,
+        &origin,
+        lost.run.agent,
+        None,
+        chat::StopCause::Cagents,
+    )
+    .unwrap();
     assert!(closed.closed);
     assert!(lost.host.lock().unwrap().chat_spawning.is_empty());
 }
@@ -502,7 +509,15 @@ fn closing_a_lost_agent_leaves_its_open_history_page() {
         .agent(lost.run.agent)
         .unwrap()
         .origin;
-    let close = |lost: &Lost| close_owned(&lost.host, &origin, lost.run.agent, None);
+    let close = |lost: &Lost| {
+        close_owned(
+            &lost.host,
+            &origin,
+            lost.run.agent,
+            None,
+            chat::StopCause::Cagents,
+        )
+    };
     let refused = close(&lost);
     lost.end_helper();
     assert!(refused.is_err(), "its helper still ran: {refused:?}");

@@ -37,6 +37,8 @@ pub(super) fn close_attached(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         attached(&state, client, chat_id).and_then(|record| CloseTarget::capture(&state, record))
     }?;
+    // A window closes it at the person's word.
+    target.decide_close_cause(chat::StopCause::Person);
     if for_good {
         close_for_good(host, target)
     } else {
@@ -74,7 +76,7 @@ pub(in crate::host) struct Unanswered {
     sending: Option<Sending>,
     tried: bool,
     /// Where the message writes to the chat, to lift a Stop once accepted.
-    wrote: Option<(SharedHost, TerminalId, unfinished::Stops)>,
+    wrote: Option<(SharedHost, ClientId, TerminalId, unfinished::Stops)>,
 }
 
 impl Unanswered {
@@ -84,7 +86,8 @@ impl Unanswered {
         // refused, or is that sending, so its refusal is of them all.
         match self.answer.settle() {
             Ok(()) => {
-                if let Some((host, chat_id, stops)) = self.wrote {
+                if let Some((host, client, chat_id, stops)) = self.wrote {
+                    host.held_followups().sent(chat_id, client);
                     unfinished::wrote(&host, chat_id, unfinished::Who::Person, stops);
                 }
                 torture_fault::hit_if(
@@ -360,7 +363,7 @@ pub(super) fn begin_chat_command(
             })
         }) {
             chat::runtime::Delivery::Unanswered(unanswered) if aside => {
-                let wrote = writes.then(|| (Arc::clone(host), chat_id, stops));
+                let wrote = writes.then(|| (Arc::clone(host), client, chat_id, stops));
                 // One already sent under its key was noted then.
                 if let Some(again) = sending.take_if(|_| !tried.get()) {
                     again.withdraw();
@@ -411,6 +414,7 @@ pub(super) fn begin_chat_command(
         )
     })?;
     if writes {
+        host.held_followups().sent(chat_id, client);
         unfinished::wrote(host, chat_id, unfinished::Who::Person, stops);
     }
     if let Some(mode) = set_mode {
@@ -743,6 +747,12 @@ pub(super) fn prepare_resume(
         } else {
             retirement.final_queue(&ended)
         };
+    }
+    // An orphaned Codex holder whose app-server already exited cannot be
+    // restored. Release it (retaining its close receipt) so `has_native_owner`
+    // clears and resume proceeds from disk instead of looping forever.
+    if !retirement.is_classified() {
+        native_recovery::release_exited_codex_owner_for_start(host, &ended).map_err(setup_error)?;
     }
     // A present owner must be restored, not replaced. Missing evidence
     // is never proof of a completed close; a runtime record left by a
@@ -1430,6 +1440,7 @@ pub(super) fn process_inner(
                 (closed, _) => closed,
             }?;
             if for_good {
+                host.held_followups().closed(chat_id);
                 super::super::schedules::closed(host, chat_id);
             }
             Ok(closed)

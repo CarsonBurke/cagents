@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/cagents-cli", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
+members = [".", "crates/cagents-build-meta", "crates/cagents-cli", "crates/cagents-daemon-process", "crates/cagents-chat-host", "crates/cagents-host", "crates/cagents-terminal-host", "crates/cagents-terminal-client", "crates/cagents-work-client", "crates/cagents-fixture-workspace", "crates/cagents-os", "crates/cagents-ids", "crates/cagents-install", "crates/cagents-repository", "crates/cagents-project-trust", "crates/cagents-pull-request-signals", "crates/cagents-git-watch", "crates/cagents-source-control", "crates/cagents-stage", "crates/cagents-conversation-history", "crates/cagents-window-store", "crates/cagents-window-keeper", "crates/cagents-ui", "crates/cagents-ui-accounts", "crates/cagents-ui-automation", "crates/cagents-ui-composer", "crates/cagents-ui-kit", "crates/cagents-ui-review", "crates/cagents-ui-settings", "crates/cagents-ui-transcript", "crates/cagents-ui-terminal", "crates/cagents-ui-work", "crates/cagents-dictate", "crates/cagents-browser", "crates/ceditor", "crates/browser-import", "crates/iced-contracts", "crates/cosmic-text-contracts", "crates/mobile-api", "crates/ghostty-vt-sys", "crates/ghostty-vt", "vendor/iced-wgpu"]
 # A plain Cargo invocation selects the shared library and the CLI.
 default-members = [".", "crates/cagents-cli"]
 resolver = "3"
@@ -94,7 +94,7 @@ libcosmic = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c255
 
 [package]
 name = "cagents"
-version = "0.2.20"
+version = "0.2.23"
 edition = "2024"
 rust-version = "1.93"
 license = "MIT"
@@ -133,20 +133,20 @@ host = [
     "dep:hmac",
     "dep:ignore",
     "dep:image",
-    "dep:ksni",
     "dep:memchr",
     "dep:rusqlite",
     "dep:tokio",
     "tokio/net",
     "dep:tracing-subscriber",
     "dep:tungstenite",
-    "dep:zstd",
     # What the daemon's own packages turn on in crates this library uses.
     # Naming it here gives every host command the same library to compile;
     # otherwise each selection of packages resolves, and builds, its own.
     # `check:isolation` compares the commands.
     "dep:percent-encoding",
+    "dep:zbus",
     "dep:zeroize",
+    "dep:zstd",
     "image/gif",
     "image/jpeg",
     "image/webp",
@@ -175,6 +175,9 @@ name = "enrich-shared-terminal-hint"
 required-features = ["ui"]
 
 [dependencies]
+# Build metadata and stated-version helpers shared by the workspace's build
+# scripts and executables.
+cagents-build-meta = { path = "crates/cagents-build-meta" }
 # The phone's stable API, which `cagents daemon bridge --mobile` serves.
 cagents-mobile-api = { path = "crates/mobile-api" }
 # Descriptors, processes, locks and safe filesystem operations, re-exported
@@ -233,6 +236,7 @@ num-traits = { version = "0.2", features = ["i128"], optional = true }
 percent-encoding = { version = "2.3", optional = true }
 tracing-log = { version = "0.2", default-features = false, features = ["log-tracer", "std"], optional = true }
 zeroize = { workspace = true, optional = true }
+zstd = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 semver = { workspace = true, features = ["serde"] }
 serde_bytes = "0.11"
@@ -256,10 +260,12 @@ tungstenite = { workspace = true, features = ["handshake"], optional = true }
 unicode-casefold.workspace = true
 url = { workspace = true, features = ["serde"] }
 uuid = { workspace = true, features = ["serde", "v4", "v7"] }
-zstd = { workspace = true, optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
-# System tray over D-Bus. macOS has no tray yet.
-ksni = { version = "0.3.6", optional = true }
+# Named by `host` for the features `ashpd` and `ksni` turn on in crates this
+# library uses (`rustix`, `tokio`, `winnow`, `syn`), so every host command
+# compiles one shared library.
+zbus = { workspace = true, features = ["tokio"], optional = true }
 
 [dev-dependencies]
 cagents-install = { path = "crates/cagents-install", features = ["test-support"] }
@@ -277,6 +283,27 @@ debug = "line-tables-only"
 # ThinLTO optimizes across codegen units and crates, so Cargo's default
 # 16 codegen units parallelize LLVM across every workspace and dependency
 # crate without giving up cross-unit inlining.
+#
+# Measured against `lto = false` (per-crate thin-local LTO) at 554b7211b40d
+# (0.2.21): keep `lto = "thin"`. Because `lto = "thin"` defers full machine
+# codegen on `.rlib` dependencies until the final binary link, switching to
+# `lto = false` makes the large workspace and dependency `.rlib` crates
+# 1.6-2.6x slower to compile and leaves the slowest Apple Silicon shard (`ui`,
+# macos-15) slower rather than under 25 min: cold 33.99m -> 36.78m Cargo
+# (35m49s -> 39m37s job); warm workspace rebuild (est. from cold `lto = false`
+# timings, since changing `lto` invalidates the warm cache) 4488 -> ~4685
+# core-s (24.95m -> ~26.1m Cargo; `bin "cagents-ui"` drops 730s -> 75s, but
+# `cagents` + `cagents-ui-kit` + `cagents-ui` lib grow more). Apple Silicon
+# `core` shard improves (26.7m -> ~22.6m est. warm Cargo), Linux `full-ui`
+# improves warm (16.3m -> ~12.0m est.) while `editor` regresses (cold 12.8m ->
+# 18.6m, warm 8.0m -> ~9.0m est.). Sizes and v0.2.20 -> 0.2.21 update fetches
+# barely move (Linux installed +0.11%, fetch 120.57 -> 120.30 MB / -0.22%;
+# macOS installed +1.12%, fetch 78.16 -> 78.94 MB / +0.99%). In 4 alternating
+# Linux runtime pairs (400-turn chat, 4 streaming chats, 200 lines/s ANSI
+# terminal), startup and `cagentsd`/`cagents` are flat within repeat noise,
+# while `cagents-ui` frame render medians grow +4.9-7.2% (mean 2.09 -> 2.23 ms,
+# p50 2.18 -> 2.33 ms, p95 3.62 -> 3.80 ms, p99 4.28 -> 4.48 ms) and UI CPU
+# grows +5.0% (3.90 -> 4.10 s over 20s; main thread 3.26 -> 3.42 s).
 lto = "thin"
 
 # Production builds for this workstation: release identity and optimization,

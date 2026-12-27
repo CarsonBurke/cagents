@@ -103,6 +103,16 @@ pub fn same_mode(provider: Provider, one: &str, other: &str) -> bool {
     means(one) == means(other)
 }
 
+/// The mode a process launched in the launch spec's `mode` of `provider` runs
+/// in, as it reports and takes it: Claude Code's read-only mode is its
+/// `dontAsk`, launched with what confines it.
+pub fn process_mode(provider: Provider, mode: &str) -> &str {
+    match (provider, mode) {
+        (Provider::Claude, crate::agent::claude::READ_ONLY) => "dontAsk",
+        _ => mode,
+    }
+}
+
 /// Whether an agent of `provider` in `mode` never stops to have an action
 /// approved: it runs them all, or goes on without those it may not run.
 pub fn never_asks(provider: Provider, mode: &str) -> bool {
@@ -110,6 +120,7 @@ pub fn never_asks(provider: Provider, mode: &str) -> bool {
     skips_approvals(mode)
         || mode == "dontAsk"
         || (provider == Provider::Codex && (mode == "never" || mode.starts_with("never/")))
+        || (provider == Provider::Claude && mode == crate::agent::claude::READ_ONLY)
 }
 
 /// Whether a new agent's launch spec can start `provider` in its draft mode
@@ -208,6 +219,7 @@ pub fn label(provider: Provider, mode: &str) -> &str {
         return label;
     }
     match (provider, mode) {
+        (Provider::Claude, crate::agent::claude::READ_ONLY) => "Read only, never ask",
         (Provider::Muse, "manual") => "Ask before unmatched",
         (Provider::Muse, "auto") => "Ask on request",
         (Provider::Muse, "dontAsk") => "Deny unmatched",
@@ -281,6 +293,9 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         return description;
     }
     match (provider, mode) {
+        (Provider::Claude, crate::agent::claude::READ_ONLY) => {
+            "Read files; refuse anything else without asking"
+        }
         // The name people may know it by from Claude Code. The phone shows
         // this line too, so it stays short.
         (Provider::Claude, "dontAsk") => {
@@ -460,6 +475,27 @@ mod tests {
                 description(Provider::Codex, spec_mode(Provider::Codex, &mode)),
                 description(Provider::Codex, &mode)
             );
+        }
+    }
+
+    /// Claude Code's read-only mode reads as Codex's does, and never asks.
+    #[test]
+    fn claude_read_only_is_named_as_codex_read_only_never_asking() {
+        let claude = crate::agent::claude::READ_ONLY;
+        assert_eq!(
+            label(Provider::Claude, claude),
+            label(Provider::Codex, "never/read-only")
+        );
+        assert_eq!(
+            spec_description(Provider::Claude, claude),
+            description(Provider::Codex, "never/read-only")
+        );
+        assert!(never_asks(Provider::Claude, claude));
+        assert!(!never_asks(Provider::Codex, claude));
+        assert_eq!(process_mode(Provider::Claude, claude), "dontAsk");
+        assert_eq!(process_mode(Provider::Codex, claude), claude);
+        for mode in ["dontAsk", "plan", "never/read-only"] {
+            assert_eq!(process_mode(Provider::Claude, mode), mode);
         }
     }
 }

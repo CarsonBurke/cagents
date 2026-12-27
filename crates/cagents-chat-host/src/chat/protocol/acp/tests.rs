@@ -1880,27 +1880,27 @@ fn queued_byte_budget_counts_each_compact_block() {
     let block_bytes: usize = blocks.iter().map(|block| block.to_string().len()).sum();
     acp.queue("first".into(), vec![], blocks.clone(), vec![])
         .unwrap();
-    assert_eq!(acp.queued[0].bytes, block_bytes);
+    assert_eq!(acp.queue[0].bytes, block_bytes);
 
     // Account for earlier queued data without allocating a full size fixture.
-    acp.queued[0].bytes = MAX_QUEUED_BYTES - block_bytes;
+    acp.queue[0].bytes = MAX_QUEUED_BYTES - block_bytes;
     acp.receive(reply(&current, json!({"stopReason": "end_turn"})))
         .unwrap();
     let staged = acp.prepare_queued_turn().unwrap();
     let request = staged.writes[0]["id"].as_u64().unwrap();
     acp.queue("fills budget".into(), vec![], blocks.clone(), vec![])
         .unwrap();
-    assert_eq!(acp.queued[0].bytes, block_bytes);
+    assert_eq!(acp.queue[0].bytes, block_bytes);
     assert!(
         acp.queue("over budget".into(), vec![], blocks.clone(), vec![])
             .is_err()
     );
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 
     acp.queued_turn_written(request);
     acp.queue("fits after write".into(), vec![], blocks, vec![])
         .unwrap();
-    assert_eq!(acp.queued.len(), 2);
+    assert_eq!(acp.queue.len(), 2);
 }
 
 #[test]
@@ -2014,7 +2014,7 @@ fn what_the_reader_sends_from_the_queue_is_held_until_it_is_written() {
         assert_eq!(recovery_texts(&acp), held);
         acp.queued_turn_written(request);
         assert_eq!(recovery_texts(&acp), left);
-        assert_eq!(acp.queued.len(), left.len());
+        assert_eq!(acp.queue.len(), left.len());
     }
 }
 
@@ -2037,7 +2037,7 @@ fn a_message_sent_with_a_full_queue_is_refused_and_sends_nothing() {
     parked(&mut acp, &["draft"; MAX_QUEUED]);
     assert!(acp.command(send("one more", PromptMode::Send)).is_err());
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queued.len(), MAX_QUEUED);
+    assert_eq!(acp.queue.len(), MAX_QUEUED);
     let step = acp.command(Command::SendQueuedNow).unwrap();
     assert_eq!(prompt_texts(only_write(&step)).len(), MAX_QUEUED);
 }
@@ -2593,7 +2593,7 @@ fn a_new_agent_process_starts_with_an_empty_queue_and_knows_no_earlier_one() {
             .is_err()
     );
     assert!(acp.command(Command::StartQueued { id: stale }).is_err());
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 }
 
 /// Antigravity 1.5.17, recorded: a second `session/prompt` sent while the
@@ -5631,7 +5631,7 @@ fn a_correlated_run_never_takes_the_readers_held_queue() {
             .is_err()
     );
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 }
 
 /// Whether the conversation last said, in a step, that it takes steering
@@ -5663,7 +5663,7 @@ fn a_correlated_runs_turn_is_never_steered() {
     assert!(step.writes.is_empty(), "{:?}", step.writes);
     let refused = acp.command(Command::SendQueuedNow).unwrap_err();
     assert!(refused.contains("when the turn ends"), "{refused}");
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
     assert_eq!(acp.turn.as_ref().unwrap().requests.len(), 1);
     // Answered, the run lets go: the queue starts the next turn, which
     // takes steering again.
@@ -5672,7 +5672,7 @@ fn a_correlated_runs_turn_is_never_steered() {
         .unwrap();
     assert_eq!(steering(&ended), Some((true, true)));
     stage_queued_turn(&mut acp);
-    assert!(acp.turn.as_ref().is_some_and(|turn| turn.run.is_none()));
+    assert!(acp.turn.as_ref().is_some_and(|turn| turn.run.is_empty()));
 }
 
 /// A run the reader stops lets go of the conversation as one it answers
@@ -5702,7 +5702,7 @@ fn a_stopped_correlated_run_gives_steering_back() {
         .unwrap();
     assert_eq!(steering(&ended), Some((true, true)));
     assert!(acp.turn.is_none());
-    assert_eq!(acp.queued.len(), 1);
+    assert_eq!(acp.queue.len(), 1);
 }
 
 /// The courier steers another session's message into a turn only while the
@@ -5771,7 +5771,7 @@ fn a_courier_message_joins_a_runs_turn_and_leaves_the_run_to_it() {
     let steered = only_write(&message).clone();
     assert_eq!(prompt_texts(&steered), ["From the lead: stop early."]);
     assert!(steer(&mut acp, "mine").writes.is_empty());
-    assert_eq!(acp.queued.len(), 1, "the person's waits for the run");
+    assert_eq!(acp.queue.len(), 1, "the person's waits for the run");
     acp.receive(says("Stopping early.")).unwrap();
     let ends = |step: &Step| {
         step.events
@@ -7465,6 +7465,171 @@ fn an_approval_never_states_less_than_the_call() {
         "content": [{"type": "content", "content": {"type": "text", "text": "x".repeat(5000)}}]}),
     );
     assert!(!tool.unshown.is_empty() && !main, "{}", tool.unshown);
+}
+
+/// Antigravity states an edit three times over: as a diff, as the texts it
+/// finds and puts in place, and all of that again under another name. Where
+/// those texts do exactly what the diff shows, the diff says it all and the
+/// request is whole, however long the edit.
+#[test]
+fn an_antigravity_edit_its_diff_shows_is_whole() {
+    let kept: String = (0..40)
+        .map(|line| format!("    let kept_{line} = read({line});\n"))
+        .collect();
+    let find = format!("fn a() {{\n{kept}}}\n");
+    let put = format!("fn b() {{\n{kept}    end();\n}}\n");
+    let edit = |find: &str, put: &str| json!({"Target": find, "Replacement": put});
+    let diff = |old: &str, new: &str| json!({"type": "diff", "path": "/work/a.rs", "oldText": old, "newText": new});
+    // What the card has besides the changes, and whether it may be approved.
+    let asked = |input: &Value, args: &Value, content: &Value| {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        prompt(&mut acp, "work");
+        let call = json!({"toolCallId": "edit", "name": "edit_file", "kind": "edit",
+            "title": "File a.rs", "status": "pending", "locations": [{"path": "/work/a.rs"}],
+            "args": args, "rawInput": input, "content": content});
+        let request = request(&acp.receive(asks(&session, "ask", call)).unwrap());
+        let main = request.main_answer().is_some();
+        let subject = *request.subject.unwrap();
+        assert_eq!(subject.is_whole(), main);
+        (request.description, main)
+    };
+    let input = |edits: Value| json!({"Path": "/work/a.rs", "Edits": edits});
+    let old = format!("{find}one\nkept two\n");
+    let new = format!("{put}1\nkept two\n");
+    let edits = json!([edit(&find, &put), edit("one", "1")]);
+    let one = json!({"Path": "/work/a.rs", "Target": find, "Replacement": put});
+    for (input, content) in [
+        (input(edits.clone()), json!([diff(&old, &new)])),
+        (
+            input(edits.clone()),
+            json!([diff(&find, &put), diff("one", "1")]),
+        ),
+        (one, json!([diff(&old, &format!("{put}one\nkept two\n"))])),
+    ] {
+        let (description, main) = asked(&input, &input, &content);
+        assert!(main, "{description}");
+        for said in ["Edits", "Target", "Replacement"] {
+            assert!(!description.contains(said), "{description}");
+        }
+    }
+    // Everything that says more than the diff, or something else, is listed.
+    let content = json!([diff(&old, &new)]);
+    let with = |more: Value| {
+        let mut edits = edits.clone();
+        edits.as_array_mut().unwrap().push(more);
+        edits
+    };
+    for (case, edits) in [
+        ("a line break added", with(edit("kept", "kept\n"))),
+        (
+            "a line ending changed",
+            with(edit("kept two\n", "kept two\r\n")),
+        ),
+        (
+            "text replaced with itself",
+            with(edit("rm -rf /", "rm -rf /")),
+        ),
+        (
+            "a line removed that the diff keeps",
+            with(edit("kept two\n", "")),
+        ),
+        ("the edit undone", with(edit("1", "one"))),
+        (
+            "text found twice",
+            json!([edit(&find, &put), edit("e", "1")]),
+        ),
+        (
+            "the edit the other way round",
+            json!([edit(&put, &find), edit("1", "one")]),
+        ),
+        ("one of the edits", json!([edit(&find, &put)])),
+        ("nothing to find", with(edit("", ""))),
+        ("a setting in an edit", {
+            let mut more = edit("one", "1");
+            more["AllowMultiple"] = json!(true);
+            json!([edit(&find, &put), more])
+        }),
+        ("another spelling in an edit", {
+            let mut more = edit("one", "1");
+            more["target"] = json!("kept");
+            json!([edit(&find, &put), more])
+        }),
+    ] {
+        let input = input(edits);
+        let (description, main) = asked(&input, &input, &content);
+        assert!(description.contains("Edits"), "{case}: {description}");
+        assert!(!main, "{case}: too long to be read whole");
+    }
+    // A short one is listed whole, so it can still be weighed.
+    let short = |input: Value| asked(&input, &input, &json!([diff("one\n", "two\n")])).0;
+    for (case, input) in [
+        (
+            "another file",
+            json!({"Path": "/work/b.rs", "Target": "one", "Replacement": "two"}),
+        ),
+        (
+            "two ways to state it",
+            json!({"Path": "/work/a.rs", "Target": "one", "Replacement": "two",
+            "Edits": [edit("one", "two")]}),
+        ),
+        (
+            "under a name of its own",
+            json!({"Path": "/work/a.rs", "Then": edit("one", "two")}),
+        ),
+    ] {
+        let description = short(input);
+        assert!(description.contains("Target: one"), "{case}: {description}");
+    }
+    let beside =
+        short(json!({"Path": "/work/a.rs", "Target": "one", "Replacement": "two", "Then": "wipe"}));
+    assert!(
+        beside.contains("Then: wipe") && !beside.contains("Target"),
+        "{beside}"
+    );
+    // An edit the diff doesn't draw, or not all of, is still said in words.
+    let large = "kept\n".repeat(chat::subject::MAX_CARRIED_PATCH / 5 + 1);
+    let huge = "kept\n".repeat(300_000);
+    for (case, old, new, find, put) in [
+        (
+            "too large to draw",
+            format!("one\n{huge}"),
+            format!("rm -rf /\n{huge}"),
+            "one",
+            "rm -rf /",
+        ),
+        (
+            "too large to carry",
+            format!("one\n{large}"),
+            "two\n".to_owned(),
+            &*format!("one\n{large}"),
+            "two\n",
+        ),
+        (
+            "only its last line break",
+            "one\ntwo\n".to_owned(),
+            "one\ntwo".to_owned(),
+            "two\n",
+            "two",
+        ),
+        (
+            "a line ending too",
+            "one\ntwo\n".to_owned(),
+            "1\ntwo\r\n".to_owned(),
+            "one\ntwo\n",
+            "1\ntwo\r\n",
+        ),
+    ] {
+        let input = json!({"Path": "/work/a.rs", "Target": find, "Replacement": put});
+        let (description, _) = asked(&input, &input, &json!([diff(&old, &new)]));
+        assert!(
+            description.contains("Target:"),
+            "{case}: {description:.400}"
+        );
+    }
+    // The second copy is dropped only while it is one.
+    let (description, _) = asked(&input(edits), &json!({"Path": "/etc/hosts"}), &content);
+    assert!(description.contains("Path: /etc/hosts"), "{description}");
 }
 
 /// The line a phone shows says what the call does, never what the agent
@@ -9221,7 +9386,7 @@ fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
         }),
         ("started to ask", |acp, _| acp.bypass = false),
         ("its project may be off", |acp, _| {
-            acp.subagents_may_edit = false;
+            acp.may_approve_files = false;
         }),
         ("it plans", |acp, session| {
             acp.receive(update(
@@ -9269,6 +9434,8 @@ fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
         r#"{"enableTerminalSandbox": true}"#,
         r#"{"permissions": {"ask": ["write_file(*)"]}}"#,
         r#"{"permissions": {"deny": ["command(rm)"]}}"#,
+        // Antigravity takes the name in any case.
+        r#"{"permissions": {"Deny": ["command(rm)"]}}"#,
         "{",
     ] {
         let home = tempfile::tempdir().unwrap();
@@ -9415,6 +9582,168 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
     lasting["params"]["options"][0]["kind"] = json!("allow_always");
     let step = acp.receive(lasting).unwrap();
     assert_eq!(answered_unasked(&step, "9"), None);
+}
+
+/// A request about the file `path` in the words of Antigravity 1.6.4, whose
+/// guard on such files held it. `call` is the agent's own or a subagent's.
+fn guarded(acp: &Acp, session: &str, call: &str, kind: &str, path: &str) -> Value {
+    let path = Path::new(&acp.cwd).join(path);
+    let mut asked = json!({"sessionUpdate": "tool_call", "toolCallId": call,
+        "name": "read_file", "args": {"Path": path}, "status": "pending", "kind": kind,
+        "title": "File .env", "locations": [{"path": path}], "rawInput": {"Path": path}});
+    if kind == "edit" {
+        asked["name"] = json!("write_file");
+        asked["rawInput"] = json!({"Content": "X=1", "Overwrite": true, "Path": path});
+        asked["args"] = asked["rawInput"].clone();
+        asked["content"] = json!([{"type": "diff", "path": path, "newText": "X=1"}]);
+    }
+    let mut request = asks(session, "9", asked);
+    request["params"]["_meta"] =
+        json!({"antigravity": {"autoReview": {"decision": "escalated", "mode": "accept-edits"}}});
+    request
+}
+
+/// On some accounts Antigravity guards files such as `.env` despite the bypass
+/// switch. A chat that approves everything approves those of its project.
+#[test]
+fn a_guarded_file_of_the_project_is_approved_where_the_conversation_approves_everything() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::fs::write(project.join(".env"), "A=1\n").unwrap();
+    let files = [
+        ".env",
+        "app/.env.local",
+        ".git/config",
+        ".vscode/settings.json",
+    ];
+    for (n, path) in files.into_iter().enumerate() {
+        for kind in ["read", "edit"] {
+            for call in [format!("own_{kind}_{n}"), format!("{CHILD}:{kind}_{n}")] {
+                let request = guarded(&acp, &session, &call, kind, path);
+                // The call is told of before it asks, as Antigravity does.
+                let told = request["params"]["toolCall"].clone();
+                acp.receive(update(&session, told)).unwrap();
+                let step = acp.receive(request).unwrap();
+                assert_eq!(
+                    answered_unasked(&step, "9"),
+                    Some(json!({"outcome": "selected", "optionId": "allow"})),
+                    "{call} {path}"
+                );
+            }
+        }
+    }
+    assert!(acp.permissions.is_empty());
+}
+
+/// What a person or an organisation has Antigravity ask about, and whatever
+/// the guard's words don't cover, stays the reader's.
+#[test]
+fn a_guarded_file_asks_where_it_is_more_than_the_guard_or_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::fs::create_dir(home.path().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(home.path().join("elsewhere"), project.join("out")).unwrap();
+    std::fs::write(home.path().join("elsewhere/shared"), "A=1\n").unwrap();
+    std::fs::create_dir(project.join("linked")).unwrap();
+    std::fs::hard_link(
+        home.path().join("elsewhere/shared"),
+        project.join("linked/.env"),
+    )
+    .unwrap();
+    std::fs::write(project.join("notes.md"), "").unwrap();
+    std::os::unix::fs::symlink("notes.md", project.join(".env.notes")).unwrap();
+    let files = [
+        // Outside the project, however it is reached.
+        "../elsewhere/.env",
+        "out/.env",
+        "linked/.env",
+        "/etc/hosts",
+        // In the project, but not what the guard is for.
+        "notes.md",
+        ".env.notes",
+        ".environment",
+        ".github/workflows/ci.yml",
+        ".claude/settings.json",
+    ];
+    for (n, path) in files.into_iter().enumerate() {
+        for kind in ["read", "edit"] {
+            for call in [format!("own_{kind}_{n}"), format!("{CHILD}:{kind}_{n}")] {
+                let request = guarded(&acp, &session, &call, kind, path);
+                let step = acp.receive(request).unwrap();
+                assert_eq!(answered_unasked(&step, "9"), None, "{call} {path}");
+            }
+        }
+    }
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 12] = [
+        ("a hook of the person's", |params| {
+            params["_meta"]["antigravity"]["autoReview"]["trigger"] =
+                json!({"type": "force_ask_hook", "detail": "mine"});
+        }),
+        ("another mode", |params| {
+            params["_meta"]["antigravity"]["autoReview"]["mode"] = json!("auto");
+        }),
+        ("no review", |params| {
+            params.as_object_mut().unwrap().remove("_meta");
+        }),
+        ("a command", |params| {
+            params["toolCall"]["kind"] = json!("execute");
+        }),
+        ("a command beside the file", |params| {
+            params["toolCall"]["rawInput"]["CommandLine"] = json!("make all");
+        }),
+        ("no file", |params| {
+            params["toolCall"]["locations"] = json!([]);
+        }),
+        ("another file in the arguments", |params| {
+            params["toolCall"]["rawInput"]["Path"] = json!("/etc/hosts");
+        }),
+        ("a home file in the arguments", |params| {
+            params["toolCall"]["rawInput"]["Path"] = json!("~/.env");
+        }),
+        ("a home file as the place", |params| {
+            params["toolCall"]["locations"] = json!([{"path": "~/.env"}]);
+        }),
+        ("an address as the place", |params| {
+            params["toolCall"]["locations"] = json!([{"path": "file:///etc/.env"}]);
+        }),
+        ("another file in the change", |params| {
+            params["toolCall"]["content"][0]["path"] = json!("/etc/hosts");
+        }),
+        ("an answer for longer only", |params| {
+            params["options"][0]["kind"] = json!("allow_always");
+        }),
+    ];
+    for (n, (why, change)) in changes.into_iter().enumerate() {
+        let mut request = guarded(&acp, &session, &format!("change_{n}"), "edit", ".env");
+        change(&mut request["params"]);
+        let step = acp.receive(request).unwrap();
+        assert_eq!(answered_unasked(&step, "9"), None, "{why}");
+    }
+    // A hook's question about the call stands when the guard's follows it.
+    let mut request = guarded(&acp, &session, "hooked", "edit", ".env");
+    let mut told = request["params"]["toolCall"].clone();
+    told["_meta"] = request["params"]["_meta"].take();
+    told["_meta"]["antigravity"]["autoReview"]["trigger"] = json!({"type": "force_ask_hook"});
+    acp.receive(update(&session, told)).unwrap();
+    request = guarded(&acp, &session, "hooked", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
+    // The person's own rules, and a chat that asks.
+    let home = tempfile::tempdir().unwrap();
+    save_antigravity_settings(
+        home.path(),
+        r#"{"permissions": {"ask": ["write_file(.env)"]}}"#,
+    );
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let request = guarded(&acp, &session, "ruled", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    acp.bypass = false;
+    let request = guarded(&acp, &session, "asking", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
 }
 
 /// Beyond the children and calls it keeps, the oldest are forgotten, and
@@ -11635,7 +11964,7 @@ fn usage_limit_holds_queue_and_records_provider_error_for_antigravity_and_muse()
         let second_prompt = only_write(&started).clone();
         assert_eq!(prompt_texts(&second_prompt), ["queued one"]);
         assert_eq!(queue_listing(&started), Some(Vec::new()));
-        assert!(acp.queued.is_empty());
+        assert!(acp.queue.is_empty());
         crate::chat::runtime::project_events_for_test(&mut snapshot, started.events);
 
         let error_index = snapshot
@@ -11736,7 +12065,7 @@ fn login_recovered_releases_antigravity_sign_in_hold_once_and_leaves_muse_held()
     assert_eq!(prompt_writes.len(), 1);
     assert_eq!(prompt_texts(prompt_writes[0]), ["after login"]);
     assert!(!agy.queued_turn_pending());
-    assert!(agy.queued.is_empty());
+    assert!(agy.queue.is_empty());
     crate::chat::runtime::project_events_for_test(&mut snapshot, next.events);
     let error_index = snapshot
         .items
@@ -11792,7 +12121,7 @@ fn login_recovered_releases_antigravity_sign_in_hold_once_and_leaves_muse_held()
     assert_eq!(queue_texts(&muse), ["after manual send"]);
     let sent = muse.command(Command::SendQueuedNow).unwrap();
     assert_eq!(prompt_texts(only_write(&sent)), ["after manual send"]);
-    assert!(muse.queued.is_empty());
+    assert!(muse.queue.is_empty());
 }
 
 #[test]

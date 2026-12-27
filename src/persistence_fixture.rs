@@ -17,6 +17,9 @@ mod chat_terminal_handoff;
 mod damaged;
 #[path = "../crates/cagents-window-store/src/persistence/held_queue.rs"]
 mod held_queue;
+#[path = "../crates/cagents-window-store/src/persistence/keep_unknown.rs"]
+mod keep_unknown;
+use keep_unknown::*;
 #[path = "../crates/cagents-window-store/src/persistence/load.rs"]
 mod load;
 #[path = "../crates/cagents-window-store/src/persistence/project_owners.rs"]
@@ -26,9 +29,6 @@ mod project_owners;
 mod pull_request_memory;
 #[path = "../crates/cagents-window-store/src/persistence/refusal.rs"]
 mod refusal;
-#[cfg(feature = "ui")]
-#[path = "../crates/cagents-window-store/src/persistence/review_cache.rs"]
-mod review_cache;
 #[path = "../crates/cagents-window-store/src/persistence/schema.rs"]
 mod schema;
 #[cfg(feature = "ui")]

@@ -882,6 +882,161 @@ fn automation_cli_runs_headless_precheck_once_and_keeps_history_after_restart_an
 }
 
 #[test]
+#[cfg(debug_assertions)]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn precheck_claim_survives_sigkill_before_launch() {
+    if retained_fixture::run_isolated() {
+        return;
+    }
+    let mut fixture = Fixture::unstarted(Duration::from_secs(10));
+    fixture.init_project("main", false);
+    let arm = fixture.root.path().join("torture.arm");
+    let receipt = fixture.root.path().join("torture.receipt");
+    fixture.start_daemon_with(|command| {
+        command
+            .env(
+                "CAGENTS_TORTURE_KILL_AT",
+                "automation_after_claim_before_launch",
+            )
+            .env("CAGENTS_TORTURE_ARM_FILE", &arm)
+            .env("CAGENTS_TORTURE_RECEIPT_FILE", &receipt);
+    });
+    let project = fixture.root.path().join("project");
+    fixture.cli(&["project", "open", project.to_str().unwrap()]);
+    let definition = json!({
+        "name": "Pre-launch crash fixture",
+        "prompt": "must never launch a provider",
+        "agent": {
+            "provider": "Omp",
+            "account": null,
+            "target": {"repository": project, "directory": project, "channel": null},
+            "surface": "Chat",
+            "model": null,
+            "permission_mode": null
+        },
+        "schedule": {"pattern": {"daily": {"hour": 3, "minute": 0}}, "timezone": "UTC"},
+        "session_mode": "fresh",
+        "precheck": {
+            "command": "printf 'checked\\n' >> observations; exit 1",
+            "timeout_seconds": 5
+        }
+    });
+    let path = fixture.root.path().join("definition.json");
+    fs::write(&path, serde_json::to_vec(&definition).unwrap()).unwrap();
+    let created = fixture.cli(&[
+        "automation",
+        "create",
+        "--definition",
+        path.to_str().unwrap(),
+    ]);
+    let id = created["automation"]["id"].as_str().unwrap().to_owned();
+    let revision = created["automation"]["execution_revision"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let request_id = uuid::Uuid::new_v4().to_string();
+
+    // Arm the exact pre-launch boundary right before triggering run-now.
+    fs::write(&arm, b"armed\n").unwrap();
+    let crashed = fixture.output(&[
+        "--no-start",
+        "automation",
+        "run-now",
+        &id,
+        "--execution-revision",
+        &revision,
+        "--request-id",
+        &request_id,
+        "--confirm",
+    ]);
+    assert!(
+        !crashed.status.success(),
+        "run-now must fail when the daemon dies by SIGKILL before launch: {crashed:?}"
+    );
+    fixture.wait_for_sigkill();
+
+    // Confirm the daemon died at the exact fault instant with no precheck
+    // executed and no lease written on disk.
+    let receipt_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&receipt).expect("torture fault receipt")).unwrap();
+    assert_eq!(
+        receipt_json["instant"],
+        "automation_after_claim_before_launch"
+    );
+    assert!(
+        !arm.exists(),
+        "one-shot torture arm file must be consumed before SIGKILL"
+    );
+    assert!(
+        !project.join("observations").exists(),
+        "precheck must not have run before SIGKILL"
+    );
+    let prechecks = fixture.data_directory().join("automation-prechecks");
+    if prechecks.exists() {
+        for entry in fs::read_dir(&prechecks).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !entry.path().join("lease").exists(),
+                "no precheck lease may exist before launch: {}",
+                entry.path().display()
+            );
+        }
+    }
+
+    // Start a fresh unarmed daemon: recovery runs the check once by itself.
+    fixture.start_daemon();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let firing = loop {
+        let history = fixture.cli_until(&["automation", "history", &id], deadline);
+        let entries = history["history"]["firings"].as_array().unwrap();
+        if let Some(entry) = entries.first() {
+            assert_ne!(
+                entry["state"], "interrupted",
+                "unlaunched claim must recover instead of becoming interrupted: {history}"
+            );
+            if entry["state"] == "skipped" {
+                let shown = fixture.cli_until(&["automation", "show", &id], deadline);
+                if shown["automation"]["active_firing"].is_null() {
+                    assert!(shown["automation"]["blocked"].is_null(), "{shown}");
+                    break entry["id"].as_str().unwrap().to_owned();
+                }
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "recovered precheck did not settle: {history}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        fs::read_to_string(project.join("observations")).unwrap(),
+        "checked\n",
+        "precheck must run exactly once after restart"
+    );
+    let replayed = fixture.cli(&[
+        "automation",
+        "run-now",
+        &id,
+        "--execution-revision",
+        &revision,
+        "--request-id",
+        &request_id,
+        "--confirm",
+    ]);
+    assert_eq!(replayed["firing"]["id"], firing);
+    assert_eq!(
+        fs::read_to_string(project.join("observations")).unwrap(),
+        "checked\n"
+    );
+    let stopped = fixture.cli(&["daemon", "stop", "--require-empty"]);
+    assert_eq!(stopped["stopped"], true, "{stopped}");
+    fixture.wait_for_stopped_daemon();
+}
+
+#[test]
 fn automation_cli_lifecycle_audit_pages_durable_receipts_without_running_a_provider() {
     let mut fixture = Fixture::with_soft_limit_and_branch(None, "lifecycle-fixture");
     let project = fixture.root.path().join("project");

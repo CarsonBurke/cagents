@@ -381,7 +381,7 @@ fn what_the_person_sends_from_their_shell_is_their_own() {
         authority
     };
     let person = presented(true);
-    let started = submit(&host, &person, request).unwrap();
+    let started = submit(&host, &person, request.clone()).unwrap();
     assert_eq!(settled(&host, started.run.id).state, State::Succeeded);
     let send = |authority: &Authority, key: &str| {
         let accepted = submit(
@@ -416,6 +416,35 @@ fn what_the_person_sends_from_their_shell_is_their_own() {
             "from-an-agent"
         )),
         "an agent CLI in the shell sends as its session"
+    );
+    // So with a new agent's first task: the person's is theirs, and one an
+    // agent CLI in the shell asks for is its session's.
+    let task = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent_request(started.run.id)
+        .unwrap();
+    assert_eq!(task.idempotency_key, request.idempotency_key);
+    let spawned = submit(
+        &host,
+        &presented(false),
+        Submit {
+            idempotency_key: "agent-spawn".into(),
+            ..request
+        },
+    )
+    .unwrap();
+    assert_eq!(settled(&host, spawned.run.id).state, State::Succeeded);
+    let task = registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .agent_request(spawned.run.id)
+        .unwrap();
+    assert_eq!(
+        task.idempotency_key,
+        crate::agent_execution::owner_run_key(mine, "agent-spawn")
     );
 }
 
@@ -1710,6 +1739,25 @@ fn a_chat_goes_on_in_the_narrower_mode_somebody_chose_in_its_terminal() {
     std::fs::write(&live.transcript, "{\"permissionMode\": cut\n").unwrap();
     assert_eq!(bypassing().as_deref(), Some("manual"));
     assert_eq!(planning(), None);
+    // Nor does a record that has another name as well, except for a mode that
+    // allows less than asking.
+    live.is_written_to_in("bypassPermissions");
+    let other_name = directory.path().join("record.jsonl");
+    std::fs::hard_link(&live.transcript, &other_name).unwrap();
+    assert_eq!(bypassing().as_deref(), Some("manual"));
+    assert_eq!(planning(), None);
+    live.is_written_to_in("plan");
+    assert_eq!(bypassing().as_deref(), Some("plan"));
+    std::fs::remove_file(&other_name).unwrap();
+    live.is_written_to_in("bypassPermissions");
+    assert_eq!(bypassing(), None);
+
+    // Not every Claude Code says which conversation its process holds.
+    let says = format!("sessions/{}.json", live.process.0);
+    std::fs::remove_file(live.config.join(says)).unwrap();
+    assert_eq!(bypassing(), None);
+    live.is_written_to_in("plan");
+    assert_eq!(bypassing().as_deref(), Some("plan"));
 }
 
 /// Claude Code in a terminal, which only stays open there. It lists what

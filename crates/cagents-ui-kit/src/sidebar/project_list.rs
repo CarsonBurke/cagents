@@ -928,7 +928,7 @@ pub fn push_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.push", key.worktree_id)
 }
 
-/// The header's Pull or Fetch.
+/// The header's Pull, or Fetch where it has no menu.
 pub fn pull_focus_id(scope: PanelScope, key: &ActiveWorktreeKey) -> Id {
     scope.entity("panel.pull", key.worktree_id)
 }
@@ -1176,7 +1176,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     );
     for project in &mut projects {
         if props.names_alike.contains(&project.project.id) {
-            project.name_edge = crate::ui_controls::FadeEdge::Middle;
+            project.name_edge = crate::ui_controls::FadeEdge::Start;
         }
     }
     let query = project_filter_query(nav, compact);
@@ -1201,7 +1201,6 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         )
     });
     let sticky_viewport = row_interaction::StickyViewport::default();
-    let titles = long_titles::RowLog::default();
     if projects.is_empty() && unavailable.is_empty() {
         let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
         return project_scroll(
@@ -1228,7 +1227,6 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             },
             nav.filter,
             sticky_viewport,
-            titles,
         );
     }
 
@@ -1278,7 +1276,6 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     selection,
                     modal_open,
                     sticky_viewport.clone(),
-                    &titles,
                 ));
                 ids.push(Some(project_id));
             }
@@ -1325,7 +1322,6 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .into(),
         nav.filter,
         sticky_viewport,
-        titles,
     )
 }
 
@@ -1370,26 +1366,22 @@ pub(super) fn project_scroll(
     content: Element<'_, SidebarAction>,
     filter: SidebarFilter,
     viewport: row_interaction::StickyViewport,
-    titles: long_titles::RowLog,
 ) -> Element<'_, SidebarAction> {
     // Rows passing either edge fade into the pane, but while a project
     // header is pinned the top edge is the header's, which fades what passes
     // under it. The fade wraps the filtered scroll, whose direct child must
     // stay the scrollable: it swaps that child's state between filters.
     crate::interaction::overflow_fade_y_under_headers(
-        long_titles::steady(
-            RowInteraction::filtered_scroll(
-                widget::scrollable(content)
-                    .id(stable_id("projects.scroll"))
-                    .direction(sidebar_scroll_direction())
-                    .class(cosmic::style::iced::Scrollable::Minimal)
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .into(),
-                filter,
-                viewport,
-            ),
-            titles,
+        RowInteraction::filtered_scroll(
+            widget::scrollable(content)
+                .id(stable_id("projects.scroll"))
+                .direction(sidebar_scroll_direction())
+                .class(cosmic::style::iced::Scrollable::Minimal)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            filter,
+            viewport,
         ),
         pane_fill,
     )
@@ -1595,9 +1587,6 @@ pub(super) struct RowGrid {
     /// The rail renders one centred glyph per row, with its status pinned to
     /// the glyph's corners; see [`rail`].
     compact: bool,
-    /// Whether the row is as tall as its title needs, up to two lines, rather
-    /// than one height; see [`long_titles`].
-    grows: bool,
 }
 
 /// One row's content while its slots are being filled.
@@ -1608,7 +1597,6 @@ impl RowGrid {
         Self {
             kind: RowKind::Project,
             compact,
-            grows: false,
         }
     }
 
@@ -1616,14 +1604,7 @@ impl RowGrid {
         Self {
             kind: RowKind::Child,
             compact,
-            grows: false,
         }
-    }
-
-    /// The grid of a row inside a [`long_titles::row`], which it fills.
-    const fn growing(mut self, grows: bool) -> Self {
-        self.grows = grows && !self.compact;
-        self
     }
 
     pub(super) fn gutter(self) -> f32 {
@@ -1632,37 +1613,9 @@ impl RowGrid {
 
     fn height(self) -> Length {
         match self.kind {
-            _ if self.grows => Length::Fill,
             RowKind::Project => Length::Fixed(PROJECT_HEADER_HEIGHT),
             RowKind::Child => Length::Fixed(WORKTREE_ROW_HEIGHT),
         }
-    }
-
-    /// How tall what stands beside the title is: the whole of a row of one
-    /// height, and the first line's part of one that grows.
-    fn band(self) -> Length {
-        if self.grows {
-            Length::Fixed(WORKTREE_ROW_HEIGHT)
-        } else {
-            Length::Fill
-        }
-    }
-
-    /// Where `band` sits in the row.
-    fn band_align(self) -> Alignment {
-        if self.grows {
-            Alignment::Start
-        } else {
-            Alignment::Center
-        }
-    }
-
-    /// A fact about the row after its content, beside the title's first line.
-    fn beside_title<'a>(
-        self,
-        fact: impl Into<Element<'a, SidebarAction>>,
-    ) -> Element<'a, SidebarAction> {
-        widget::container(fact).center_y(self.band()).into()
     }
 
     /// The scroll viewport's own inset, rail included.
@@ -1686,12 +1639,7 @@ impl RowGrid {
     }
 
     /// Leading icon slot, then the label across the rest of the row, ended
-    /// by the live indicator while there is one.
-    ///
-    /// Durable badges - primary, detached, locked, dirty, checks - are pushed
-    /// after this and inherit the gutter: they are facts about a worktree
-    /// rather than live activity, so they neither compete with the indicator
-    /// nor move when an agent wakes up.
+    /// by the row's one mark while there is one.
     fn content<'a>(
         self,
         icon: impl Into<Element<'a, SidebarAction>>,
@@ -1699,13 +1647,13 @@ impl RowGrid {
         status: Option<Element<'a, SidebarAction>>,
     ) -> RowContent<'a> {
         let mut content = widget::row::with_capacity(3)
-            .align_y(self.band_align())
+            .align_y(Alignment::Center)
             .height(Length::Fill)
             .spacing(self.gutter())
             .push(
                 widget::container(icon)
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                    .center_y(self.band()),
+                    .center_y(Length::Fill),
             );
         match (label, self.kind) {
             (Some(label), RowKind::Child) => {
@@ -1729,40 +1677,6 @@ impl RowGrid {
             (None, _) => {}
         }
         content
-    }
-
-    /// The title of a row that grows, with `words`, what its stopped chats
-    /// left unfinished, and its status after the first line.
-    ///
-    /// The status keeps its column while there is none, as the row's height
-    /// was decided for: one that arrives moves no word of the title. Words
-    /// are there only while nothing runs, and shorten the title.
-    fn growing_label<'a>(
-        self,
-        label: Element<'a, SidebarAction>,
-        words: Option<&str>,
-        status: Option<Element<'a, SidebarAction>>,
-    ) -> Element<'a, SidebarAction> {
-        let width = if words.is_some() && status.is_none() {
-            0.0
-        } else {
-            ROW_STATUS_WIDTH
-        };
-        let words = words.map(|words| {
-            widget::container(unfinished_words(words))
-                .padding(Padding::ZERO.right(if width > 0.0 { self.gutter() } else { 0.0 }))
-                .into()
-        });
-        let marks = widget::row::with_children(vec![
-            slot(words),
-            at_least(slot(status), width, Alignment::Center),
-        ])
-        .align_y(Alignment::Center);
-        crate::ui_controls::row_end(label, Some(marks.into()))
-            .gap(self.gutter())
-            .height(Length::Fill)
-            .marks_within(WORKTREE_ROW_HEIGHT)
-            .into()
     }
 
     /// A rail row's content: its glyph and corner badges, and nothing else.
@@ -1889,12 +1803,7 @@ pub(super) fn project_identity_row(
 ) -> Element<'static, SidebarAction> {
     let chrome = &project.chrome;
     let grid = RowGrid::project(compact);
-    let label = (!compact).then(|| {
-        with_unfinished(
-            project_name_label(project, query, details.name_edge),
-            Unfinished::shown(details.unfinished, details.attention),
-        )
-    });
+    let label = (!compact).then(|| project_name_label(project, query, details.name_edge));
     let mut name = chrome.heading_name.to_string();
     if let Some(contents) = details.contents {
         name.push_str(", ");
@@ -1949,6 +1858,7 @@ pub(super) fn project_identity_row(
     for line in details
         .contents
         .into_iter()
+        .chain((!attention.is_empty()).then_some(attention.as_str()))
         .chain(details.unfinished.map(|left| &*left.described))
         .chain(details.background)
     {
@@ -1986,8 +1896,9 @@ pub(super) fn project_heading_action(
 /// The project's name, on one line, fading rather than wrapping so a long
 /// name cannot change a header's height.
 ///
-/// Where that would leave two projects reading the same, `edge` keeps both
-/// ends of the name instead; see [`names_alike_at_the_start`].
+/// Where that would leave two projects reading the same, `edge` fades its
+/// start instead, keeping the end that tells them apart; see
+/// [`names_alike_at_the_start`].
 fn project_name_label(
     project: &SidebarProject,
     query: &str,
@@ -2018,8 +1929,8 @@ fn name_label(
 /// narrow one: fading the end off either would leave them reading alike.
 ///
 /// An estimate, since the names are not laid out yet. It errs towards
-/// keeping both ends, which costs a name that would have read apart little,
-/// and a name that fits is drawn whole either way.
+/// keeping the end, as names alike at their start differ at it, and a name
+/// that fits is drawn whole either way.
 pub(super) fn names_alike_at_the_start(
     projects: &[SidebarProject],
     width: f32,
@@ -2685,8 +2596,8 @@ pub(super) fn worktree_group_row(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let label = with_unfinished(label.into(), Unfinished::shown(unfinished, attention));
-        let status = attention_status(attention, StatusTooltip::Row, FailureWord::Hidden)
+        let status = unfinished_status(unfinished, attention)
+            .or_else(|| attention_status(attention, StatusTooltip::Row))
             .or_else(|| scheduled.map(|_| scheduled_status()))
             .map(|status| {
                 widget::container(status.element)
@@ -2695,7 +2606,7 @@ pub(super) fn worktree_group_row(
             });
         grid.content(
             worktree_icon().icon().size(CHILD_ROW_ICON_SIZE),
-            Some(label),
+            Some(label.into()),
             status,
         )
         .push(
@@ -2750,19 +2661,23 @@ pub(super) fn member_is_grouped(primary: Option<WorktreeId>, row: SelectionRow) 
     matches!(row, SelectionRow::Worktree(_, id) if Some(id) != primary)
 }
 
+/// Puts the rows drawn under a project's heading in order. The compact rail
+/// has no order of the user's own.
 pub(super) fn ordered_members<T>(
     members: &mut [T],
     project: &SidebarProject,
     nav: &NavigationListState,
+    compact: bool,
     row: impl Fn(&T) -> SelectionRow,
 ) {
-    if nav.query.trim().is_empty() {
+    let query = project_filter_query(nav, compact);
+    if !query.is_empty() {
+        let ranks = navigation_search_ranks(project, &query);
+        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
+    } else if !compact {
         apply_partial_navigation_order(members, &project.navigation_order, |entry| {
             navigation_item(project, row(entry))
         });
-    } else {
-        let ranks = navigation_search_ranks(project, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|entry| ranks.get(&row(entry)).copied().unwrap_or(usize::MAX));
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
@@ -2857,11 +2772,9 @@ pub(super) fn project_view<'a>(
     selection: Option<SidebarSelection>,
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
-    titles: &long_titles::RowLog,
 ) -> Element<'static, SidebarAction> {
     let entity = project.project;
     let nav = project.nav;
-    let titles = nav.channel_titles_wrap().then_some(titles);
     let chrome = &entity.chrome;
     let project_id = entity.id;
     if let Some(stand_in) = entity.stand_in() {
@@ -2996,7 +2909,20 @@ pub(super) fn project_view<'a>(
     // the project path.
     // Folded, the header speaks for every row under it, so its unread mark
     // stands for their work; open, the rows show their own.
-    let indicator = if expanded {
+    let indicator = if let Some(left) = unfinished
+        && let Some(status) = unfinished_status(unfinished, header_attention)
+    {
+        // The mark stands for the header's news as well, which it hides.
+        let news = Unfinished::news(unfinished, header_attention);
+        Some(crate::interaction::tooltip(
+            status.element,
+            if news.is_empty() {
+                left.described.to_string()
+            } else {
+                format!("{}\n{news}", left.described)
+            },
+        ))
+    } else if expanded {
         attention_indicator(header_attention)
     } else {
         folded_project_indicator(header_attention)
@@ -3061,8 +2987,7 @@ pub(super) fn project_view<'a>(
                         false,
                         nav.rows.group_size(SelectionRow::Channel(channel.id)),
                         &nav.query,
-                        nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
-                        titles,
+                        nav.channel_offers(channel.id),
                     ),
                     SelectionRow::Channel(channel.id),
                     nav,
@@ -3112,7 +3037,7 @@ pub(super) fn project_view<'a>(
                 ),
             ));
         }
-        ordered_members(&mut members, entity, nav, |(row, _)| *row);
+        ordered_members(&mut members, entity, nav, false, |(row, _)| *row);
         if has_worktree_group(entity, nav) {
             let primary = primary_worktree_id(entity);
             let (grouped, top): (Vec<_>, Vec<_>) = members
@@ -3237,18 +3162,31 @@ pub(super) fn compact_project_identity(
             });
         let _ = write!(
             description,
-            "\n{}{}: {}",
+            "\n{}{}",
             if selected { "Selected " } else { "" },
             worktree.label(),
+        );
+        let status = if worktree.dirty.is_some() {
             status_summary(
                 worktree.detached,
                 worktree.locked,
                 worktree.dirty.as_ref(),
                 worktree.untracked_omitted,
                 worktree.ahead,
-                worktree.behind
+                worktree.behind,
             )
-        );
+        } else {
+            // A device is asked for the changes of the checkouts on screen
+            // alone; the rest is known without asking.
+            [(worktree.detached, "detached"), (worktree.locked, "locked")]
+                .into_iter()
+                .filter_map(|(holds, name)| holds.then_some(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        if !status.is_empty() {
+            let _ = write!(description, ": {status}");
+        }
         let worktree_news = nav
             .worktree_attention(project.id, worktree.id)
             .description();
@@ -3289,7 +3227,7 @@ pub(super) fn compact_project_identity(
                 chip,
                 badge
                     .map_or_else(rail::Badges::default, |summary| {
-                        rail::Badges::attention(nav.shown_attention(summary))
+                        rail::Badges::folded(nav.shown_attention(summary))
                     })
                     .warned(unreadable)
                     .scheduled(scheduled.is_some()),
@@ -3353,8 +3291,7 @@ fn compact_project<'a>(
                     true,
                     nav.rows.group_size(SelectionRow::Channel(channel.id)),
                     &nav.query,
-                    nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
-                    None,
+                    nav.channel_offers(channel.id),
                 ),
                 SelectionRow::Channel(channel.id),
                 nav,
@@ -3404,10 +3341,7 @@ fn compact_project<'a>(
             ),
         ));
     }
-    if !nav.query.trim().is_empty() {
-        let ranks = navigation_search_ranks(entity, &fold(nav.query.trim()));
-        members.sort_by_cached_key(|(row, _)| ranks.get(row).copied().unwrap_or(usize::MAX));
-    }
+    ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
     let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
@@ -3450,9 +3384,6 @@ fn compact_project<'a>(
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(entity.id), nav, !modal_open);
     let primary = primary_worktree_id(entity);
-    if nav.worktree_display(entity.id) != crate::settings::SidebarWorktrees::Expanded {
-        members.sort_by_key(|(row, _)| member_is_grouped(primary, *row));
-    }
     let mut group_pending = expanded && has_worktree_group(entity, nav);
     for (row, member) in members {
         if group_pending && member_is_grouped(primary, row) {
@@ -3751,10 +3682,12 @@ pub(super) fn worktree_glyph_tone(pull_request: Option<PullRequestTone>, ink: Ro
 /// finished.
 pub(super) fn channel_status(
     attention: AttentionSummary,
+    unfinished: Option<&Unfinished>,
     chats: usize,
     scheduled: Option<&str>,
 ) -> Option<RowStatus<SidebarAction>> {
-    attention_status(attention, StatusTooltip::Row, FailureWord::Shown)
+    unfinished_status(unfinished, attention)
+        .or_else(|| attention_status(attention, StatusTooltip::Row))
         .or_else(|| scheduled.map(|_| scheduled_status()))
         .or_else(|| {
             (chats > 1).then(|| {
@@ -3771,32 +3704,94 @@ pub(super) fn channel_status(
         })
 }
 
-/// The one live indicator a worktree or checkout row shows in its reserved
-/// slot. Every attention state outranks the loop mark, which asks nothing of
-/// the user; without it a looping chat's row reads as finished between runs.
-pub(super) fn worktree_status(row_state: &WorktreeRowState) -> Option<RowStatus<SidebarAction>> {
-    match worktree_indicator(row_state)? {
-        // The row tooltip describes the checkout and its schedule. Live
-        // attention still needs the mark's own tooltip.
-        // The row's name says the same news and its agent's state, so the
-        // mark is not read again after it.
-        WorktreeIndicator::Attention(summary) => {
-            attention_status(summary, StatusTooltip::Mark, FailureWord::Shown).map(|status| {
-                RowStatus {
-                    element: crate::ui_controls::decorative(status.element),
-                    width_bound: status.width_bound,
-                }
-            })
-        }
-        WorktreeIndicator::Scheduled => Some(scheduled_status()),
+/// The one mark at the end of a worktree or checkout row: the most pressing
+/// thing about it. What needs the user comes first, then what its agents do,
+/// then its branch's review and checks, then the rest. Only what an agent
+/// left running gives way to a review or a failed check. The row's tooltip and
+/// accessible name say all of it.
+pub(super) fn worktree_status(
+    worktree: &SidebarWorktree,
+    row_state: &WorktreeRowState,
+    primary: bool,
+    show_changes_icons: bool,
+) -> Option<RowStatus<SidebarAction>> {
+    let live = worktree_indicator(row_state);
+    let attention = live.map_or_else(Default::default, WorktreeIndicator::attention);
+    let indicators = worktree_indicators(worktree);
+    let pull_request = indicators.pull_request;
+    let checks = pull_request.and_then(SidebarPullRequest::active_checks);
+    // Something left running asks nothing of anyone and can go on for days,
+    // so it gives way to what the branch is held up by.
+    let held_up = checks == Some(CheckStatus::Failing)
+        || pull_request.is_some_and(SidebarPullRequest::review_requested);
+    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention)
+        .or_else(|| unfinished_status(row_state.unfinished.as_ref(), attention))
+        .or_else(|| {
+            attention_status(attention, StatusTooltip::Row)
+                .filter(|_| !(held_up && attention.state() == Some(AttentionState::Background)))
+        })
+    {
+        return Some(status);
     }
+    let mark = |icon, label: &str, tone| status_icon(icon, label.to_owned(), tone);
+    let element = if let Some(pr) = pull_request.filter(|pr| pr.review_requested()) {
+        mark(
+            Icon::ReviewRequired,
+            if pr.review_requested_again {
+                "Your review was requested again"
+            } else {
+                "Your review is requested"
+            },
+            BadgeTone::Neutral,
+        )
+    } else if let Some(checks @ (CheckStatus::Failing | CheckStatus::Pending)) = checks {
+        check_indicator(checks)
+    } else if live == Some(WorktreeIndicator::Scheduled) {
+        return Some(scheduled_status());
+    } else if let Some(label) = indicators.dirty.filter(|_| show_changes_icons) {
+        mark(Icon::Changes, label, BadgeTone::Neutral)
+    } else if checks == Some(CheckStatus::Passing) {
+        check_indicator(CheckStatus::Passing)
+    } else if worktree.locked {
+        mark(Icon::Lock, "Locked worktree", BadgeTone::Neutral)
+    } else if worktree.detached {
+        mark(Icon::Info, "Detached HEAD", BadgeTone::Neutral)
+    } else if primary {
+        mark(Icon::Home, MAIN_CHECKOUT, BadgeTone::Neutral)
+    } else {
+        return None;
+    };
+    Some(RowStatus {
+        element,
+        width_bound: ROW_STATUS_WIDTH,
+    })
 }
 
-/// Which of its states a worktree row's slot shows; see [`worktree_status`].
+/// What a project's own checkout is called, among its worktrees.
+const MAIN_CHECKOUT: &str = "Main checkout";
+
+/// What a worktree row's chats have to say; see [`worktree_status`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WorktreeIndicator {
     Attention(AttentionSummary),
     Scheduled,
+}
+
+impl WorktreeIndicator {
+    fn attention(self) -> AttentionSummary {
+        match self {
+            Self::Attention(summary) => summary,
+            Self::Scheduled => AttentionSummary::default(),
+        }
+    }
+}
+
+/// A worktree row's live state in words, all of it, though its mark shows
+/// only the most pressing part or gives way to something else.
+fn worktree_news(row_state: &WorktreeRowState) -> String {
+    let attention =
+        worktree_indicator(row_state).map_or_else(Default::default, WorktreeIndicator::attention);
+    Unfinished::news(row_state.unfinished.as_ref(), attention)
 }
 
 pub(super) fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator> {
@@ -3861,27 +3856,6 @@ pub fn attention_mark<'a, Message: Clone + 'a>(
             .center(Length::Fixed(f32::from(size)))
             .into()
         }
-        // What asks the person for something is a filled box among glyphs
-        // drawn in line, so it is found by its shape before its colour.
-        attention::Mark::Glyph(icon) if state.waits_on_user() => widget::container(
-            widget::icon(icon.handle()).size((f32::from(size) * 0.7).round() as u16),
-        )
-        .center(Length::Fixed(f32::from(size)))
-        .class(theme::Container::custom(|theme| {
-            cosmic::iced::widget::container::Style {
-                icon_color: Some(design::on_attention_fill(theme)),
-                background: Some(cosmic::iced::Background::Color(design::attention_fill(
-                    theme,
-                ))),
-                border: cosmic::iced::Border {
-                    color: design::attention_edge(theme),
-                    width: design::BORDER_WIDTH,
-                    radius: 4.0.into(),
-                },
-                ..Default::default()
-            }
-        }))
-        .into(),
         attention::Mark::Glyph(icon) => widget::container(widget::icon(icon.handle()).size(size))
             .class(theme::Container::custom(move |theme| {
                 cosmic::iced::widget::container::Style {
@@ -3904,14 +3878,13 @@ pub fn status_glyph<'a, Message: Clone + 'a>(glyph: Icon, size: u16) -> Element<
 
 /// A row's live state at its trailing end, or nothing when there is none.
 ///
-/// What asks the user for something sits at the very end, where every row's
-/// state does, with a failure's mark before it when there is both: neither
-/// hides the other. Unread news is a dot, and only where nothing more
-/// pressing takes its place. The tooltip says the whole summary, counts too.
+/// It is one mark, the most pressing state's: what asks the user for
+/// something, then a failure, and unread news only where nothing else takes
+/// its place. The tooltip says the whole summary, counts too.
 pub fn attention_indicator<Message: Clone + 'static>(
     summary: AttentionSummary,
 ) -> Option<Element<'static, Message>> {
-    attention_status(summary, StatusTooltip::Mark, FailureWord::Hidden).map(|status| status.element)
+    attention_status(summary, StatusTooltip::Mark).map(|status| status.element)
 }
 
 /// Like [`attention_indicator`], for a single pane (such as a workspace tab or
@@ -3920,8 +3893,7 @@ pub fn attention_indicator<Message: Clone + 'static>(
 pub fn pane_attention_indicator<Message: Clone + 'static>(
     summary: AttentionSummary,
 ) -> Option<Element<'static, Message>> {
-    attention_status(summary, StatusTooltip::PaneMark, FailureWord::Hidden)
-        .map(|status| status.element)
+    attention_status(summary, StatusTooltip::PaneMark).map(|status| status.element)
 }
 
 /// A folded project header's state at its end: as [`attention_indicator`],
@@ -3930,7 +3902,7 @@ pub fn pane_attention_indicator<Message: Clone + 'static>(
 fn folded_project_indicator(summary: AttentionSummary) -> Option<Element<'static, SidebarAction>> {
     summary
         .folded_header_state()
-        .map(|state| status_of(summary, state, StatusTooltip::Mark, FailureWord::Hidden).element)
+        .map(|state| status_of(summary, state, StatusTooltip::Mark).element)
 }
 
 /// Which tooltip describes the status when the pointer rests on its mark.
@@ -3938,15 +3910,6 @@ pub(super) enum StatusTooltip {
     Row,
     Mark,
     PaneMark,
-}
-
-/// Whether a failure's mark has its word, such as "crashed", before it. A
-/// chat's own row has; a header that speaks for many rows, and a tab, whose
-/// title needs the room, have the mark alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FailureWord {
-    Shown,
-    Hidden,
 }
 
 /// What a row draws at its end, with the most room it can take there, for a
@@ -3968,11 +3931,10 @@ impl<Message> RowStatus<Message> {
 pub(super) fn attention_status<Message: Clone + 'static>(
     summary: AttentionSummary,
     tooltip: StatusTooltip,
-    word: FailureWord,
 ) -> Option<RowStatus<Message>> {
     summary
         .state()
-        .map(|state| status_of(summary, state, tooltip, word))
+        .map(|state| status_of(summary, state, tooltip))
 }
 
 /// What a row with `summary` draws at its end for `state`, the state it
@@ -3981,57 +3943,19 @@ fn status_of<Message: Clone + 'static>(
     summary: AttentionSummary,
     state: AttentionState,
     tooltip: StatusTooltip,
-    word: FailureWord,
 ) -> RowStatus<Message> {
-    // Each mark keeps the slot's own width, so it lines up with the mark on
-    // the next row, and a filled one takes all of it.
-    let slot = |state: AttentionState| {
-        let size = if state.waits_on_user() {
-            ROW_STATUS_WIDTH as u16
-        } else {
-            ROW_ICON_SIZE
-        };
-        widget::container(attention_mark(state, size))
-            .center_x(Length::Fixed(ROW_STATUS_WIDTH))
-            .into()
-    };
     let failure = summary
         .failure()
         .filter(|_| state == AttentionState::Failed || state.waits_on_user());
-    let mut marks: Vec<Element<'static, Message>> = Vec::with_capacity(3);
-    let mut width_bound = ROW_STATUS_WIDTH;
-    if let Some(failure) = failure {
-        if word == FailureWord::Shown {
-            width_bound += design::caption_width_bound(failure.word()) + STATUS_GAP;
-            marks.push(
-                design::caption(failure.word())
-                    .class(theme::Text::Custom(design::destructive_text))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into(),
-            );
-        }
-        if state != AttentionState::Failed {
-            width_bound += ROW_STATUS_WIDTH + STATUS_GAP;
-            marks.push(slot(AttentionState::Failed));
-        }
-    }
-    marks.push(slot(state));
-    let indicator: Element<'static, Message> = if marks.len() == 1 {
-        marks.remove(0)
-    } else {
-        widget::row::with_children(marks)
-            .spacing(STATUS_GAP)
-            .align_y(Alignment::Center)
-            .into()
-    };
+    let indicator = in_slot(attention_mark(state, ROW_ICON_SIZE));
     RowStatus {
         element: match tooltip {
             // The row's own name says it, in the summary's words, so it is
             // not read again after it.
             StatusTooltip::Row => crate::ui_controls::decorative(indicator),
             StatusTooltip::Mark => {
-                // One state has its own words; with news or a second state
-                // beside it, each is counted.
+                // One state has its own words; with news or a failure it
+                // stands for as well, each is counted.
                 let alone =
                     summary.unread == 0 && (failure.is_none() || state == AttentionState::Failed);
                 let tip = match failure {
@@ -4046,31 +3970,57 @@ fn status_of<Message: Clone + 'static>(
                 crate::interaction::tooltip(indicator, tip)
             }
         },
-        width_bound,
+        width_bound: ROW_STATUS_WIDTH,
     }
 }
 
-/// Between a failure's word, its mark and the more urgent mark beside it.
-pub(super) const STATUS_GAP: f32 = space::XS;
-
-/// A deletion under way takes the reserved slot: it is the one live thing
-/// about the row, and outranks whatever the row was doing before.
-fn deleting_indicator() -> Element<'static, SidebarAction> {
-    crate::interaction::tooltip(
-        crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::muted_icon_color),
-        "Deleting…",
-    )
+/// `mark` in the width of a row's status slot, so it lines up with the mark
+/// on the next row.
+fn in_slot<Message: 'static>(mark: Element<'static, Message>) -> Element<'static, Message> {
+    widget::container(mark)
+        .center_x(Length::Fixed(ROW_STATUS_WIDTH))
+        .into()
 }
 
-/// A failed deletion is a fact about the row until it is retried, so it is a
-/// badge after the reserved slot and leaves live activity where it was. The
-/// rail shows it as a warning badge instead; see [`rail_deletion_badges`].
-fn deletion_failed_badge(reason: &str) -> Element<'static, SidebarAction> {
-    status_icon(Icon::Warning, reason.to_owned(), BadgeTone::Warning)
+/// The mark of a row whose stopped chats left something that neither a
+/// failure nor a limit is, while nothing more pressing goes on there. The
+/// row's tooltip and name say what.
+fn unfinished_status(
+    unfinished: Option<&Unfinished>,
+    attention: AttentionSummary,
+) -> Option<RowStatus<SidebarAction>> {
+    Unfinished::shows(unfinished, attention).then(|| RowStatus {
+        element: crate::ui_controls::decorative(in_slot(attention_mark(
+            AttentionState::Unconfirmed,
+            ROW_ICON_SIZE,
+        ))),
+        width_bound: ROW_STATUS_WIDTH,
+    })
 }
 
-/// A rail row's badges: a deletion under way or failed takes them over, as it
-/// takes over the expanded row's status slot; otherwise its live attention.
+/// The mark of a row's deletion. One under way is the one live thing about
+/// the row, and outranks whatever the row was doing before. A failed one is
+/// for the user to answer, so only an agent waiting for them outranks it.
+/// The row's tooltip and name say which it is, and why it failed.
+fn deletion_status(
+    deletion: Option<&RowDeletion>,
+    attention: AttentionSummary,
+) -> Option<RowStatus<SidebarAction>> {
+    let mark = match deletion? {
+        RowDeletion::Deleting => {
+            crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::muted_icon_color)
+        }
+        RowDeletion::Failed { .. } if attention.waits_on_user() => return None,
+        RowDeletion::Failed { .. } => toned_icon(Icon::Warning, BadgeTone::Warning),
+    };
+    Some(RowStatus {
+        element: crate::ui_controls::decorative(in_slot(mark)),
+        width_bound: ROW_STATUS_WIDTH,
+    })
+}
+
+/// A rail row's badge: its deletion's where that takes the expanded row's
+/// status slot, see [`deletion_status`]; otherwise its live attention.
 pub(super) fn rail_deletion_badges(
     deletion: Option<&RowDeletion>,
     attention: AttentionSummary,
@@ -4078,20 +4028,18 @@ pub(super) fn rail_deletion_badges(
 ) -> rail::Badges {
     match deletion {
         Some(RowDeletion::Deleting) => rail::Badges::busy(),
-        Some(RowDeletion::Failed { .. }) => rail::Badges::warning(),
-        None => rail::Badges::attention(attention).scheduled(scheduled),
+        Some(RowDeletion::Failed { .. }) if !attention.waits_on_user() => rail::Badges::warning(),
+        _ => rail::Badges::attention(attention).scheduled(scheduled),
     }
 }
 
-/// A row's tooltip. The rail has no room for the expanded row's "Deleting…"
-/// caption or its failure badge, so its tooltip says what they would.
-fn rail_tooltip(
+/// A row's tooltip, with the deletion its mark stands for.
+fn deletion_tooltip(
     tooltip: &str,
     deletion: Option<&RowDeletion>,
-    compact: bool,
 ) -> crate::interaction::TipBody<'static> {
     let tip = crate::interaction::RichTip::new(tooltip.to_owned());
-    match deletion.filter(|_| compact) {
+    match deletion {
         Some(RowDeletion::Deleting) => tip.note("Deleting…").into(),
         Some(RowDeletion::Failed {
             reason,
@@ -4124,41 +4072,31 @@ struct FailedDeletionAnswers {
     dismiss_id: Id,
 }
 
-/// Mounts a row with the trailing answers a failed deletion offers.
-fn with_failed_deletion_answers(
-    row: Element<'static, SidebarAction>,
+/// The controls that answer a row's failed deletion, for [`with_end_controls`].
+/// `None` for a row whose deletion hasn't failed.
+fn failed_deletion_controls(
     deletion: Option<&RowDeletion>,
-    grid: RowGrid,
     label: &str,
     answers: FailedDeletionAnswers,
-) -> Element<'static, SidebarAction> {
+) -> Option<Vec<Element<'static, SidebarAction>>> {
     let Some(RowDeletion::Failed {
         can_keep, review, ..
-    }) = deletion.filter(|_| !grid.compact)
+    }) = deletion
     else {
-        return row;
+        return None;
     };
-    let height = if grid.grows {
-        Length::Fill
-    } else {
-        Length::Shrink
-    };
-    let answer = |answer| widget::container(answer).center_y(Length::Fixed(WORKTREE_ROW_HEIGHT));
-    let mut row = widget::row::with_capacity(3)
-        .height(height)
-        .push(row)
-        .push(answer(icon_action(
-            Icon::Refresh,
-            if *review {
-                format!("Review deleting {label} again")
-            } else {
-                format!("Retry deleting {label}")
-            },
-            answers.retry,
-            answers.retry_id,
-        )));
+    let mut controls = vec![end_control(
+        Icon::Refresh,
+        if *review {
+            format!("Review deleting {label} again")
+        } else {
+            format!("Retry deleting {label}")
+        },
+        answers.retry,
+        answers.retry_id,
+    )];
     if *can_keep {
-        row = row.push(answer(icon_action(
+        controls.push(end_control(
             Icon::Close,
             if *review {
                 format!("Keep {label}")
@@ -4167,9 +4105,9 @@ fn with_failed_deletion_answers(
             },
             answers.dismiss,
             answers.dismiss_id,
-        )));
+        ));
     }
-    row.into()
+    Some(controls)
 }
 
 /// A row's accessible name with the deletion it is part of.
@@ -4194,8 +4132,6 @@ fn with_deletion_name(
 }
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
-/// With `titles`, the list's log of rows whose heights differ, a title that
-/// doesn't fit takes a second line.
 pub(super) fn channel_view(
     project: &SidebarProject,
     channel: &SidebarChannel,
@@ -4205,11 +4141,9 @@ pub(super) fn channel_view(
     compact: bool,
     selection_count: Option<usize>,
     query: &str,
-    new_slot: bool,
-    titles: Option<&long_titles::RowLog>,
+    offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
-    let titles = titles.filter(|_| !compact);
-    let grid = RowGrid::child(compact).growing(titles.is_some());
+    let grid = RowGrid::child(compact);
     let deletion = channel.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = channel_ink(channel, listing);
@@ -4242,7 +4176,7 @@ pub(super) fn channel_view(
         .into()
     });
     let mut indicator_width = 0.0;
-    let mut content = if compact {
+    let content = if compact {
         grid.rail(
             glyph,
             rail_deletion_badges(deletion, attention, channel.scheduled.is_some()),
@@ -4253,45 +4187,22 @@ pub(super) fn channel_view(
             query,
             CHILD_ROW_TEXT_SIZE,
             ink.text_class(),
-            TitleWeight::news(channel.unread),
+            TitleWeight::Row,
         );
-        let words =
-            Unfinished::shown(channel.unfinished.as_ref(), channel.attention).filter(|_| !deleting);
-        let (indicator, width) = match deletion {
-            Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
-            // The mark and its badge show who is there, and the tooltip
-            // lists them, so the row's end keeps to news.
-            _ if has_members => RowStatus::split(
-                attention_status(attention, StatusTooltip::Row, FailureWord::Shown)
-                    .or_else(|| channel.scheduled.as_ref().map(|_| scheduled_status())),
-            ),
-            _ => RowStatus::split(channel_status(
-                attention,
-                channel.chats,
-                channel.scheduled.as_deref(),
-            )),
-        };
+        let (indicator, width) =
+            RowStatus::split(deletion_status(deletion, attention).or_else(|| {
+                channel_status(
+                    attention,
+                    channel.unfinished.as_ref(),
+                    // The mark and its badge show who is there, and the
+                    // tooltip lists them, so the row's end keeps to news.
+                    if has_members { 0 } else { channel.chats },
+                    channel.scheduled.as_deref(),
+                )
+            }));
         indicator_width = width;
-        if grid.grows {
-            let title = title.two_lines_of(TITLE_LINE);
-            grid.content(glyph, None, None)
-                .push(grid.growing_label(title, words, indicator))
-        } else {
-            let label = with_unfinished(title.width(Length::Fill).into(), words);
-            grid.content(glyph, Some(label), indicator)
-        }
+        grid.content(glyph, Some(title.width(Length::Fill).into()), indicator)
     };
-    if !compact {
-        match deletion {
-            Some(RowDeletion::Deleting) => {
-                content = content.push(grid.beside_title(design::caption("Deleting…")))
-            }
-            Some(RowDeletion::Failed { reason, .. }) => {
-                content = content.push(grid.beside_title(deletion_failed_badge(reason)))
-            }
-            None => {}
-        }
-    }
     // A channel on its way out is not somewhere to go, nor something to
     // delete twice.
     let inert = modal_open || deleting;
@@ -4312,66 +4223,66 @@ pub(super) fn channel_view(
             row_open(navigation::Current::Channel(project, channel)),
             inert,
         ));
-    let action = row_quick_delete(
+    let controls = failed_deletion_controls(
+        deletion,
+        &channel.title,
+        FailedDeletionAnswers {
+            retry: gated(
+                SidebarAction::RetryChannelDeletion {
+                    channel_id: channel.id,
+                },
+                modal_open,
+            ),
+            retry_id: entity_id("channel.retry-delete", channel.id),
+            dismiss: gated(
+                SidebarAction::DismissChannelDeletion {
+                    channel_id: channel.id,
+                },
+                modal_open,
+            ),
+            dismiss_id: entity_id("channel.dismiss-delete", channel.id),
+        },
+    )
+    .unwrap_or_else(|| {
+        vec![end_control(
+            Icon::Delete,
+            channel.delete_name.to_string(),
+            gated(
+                SidebarAction::DeleteChannel {
+                    channel_id: channel.id,
+                },
+                inert,
+            ),
+            channel.delete_id.clone(),
+        )]
+    });
+    let action = with_end_controls(
         crate::interaction::tooltip_described(
             action,
-            rail_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
+            deletion_tooltip(
+                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
                 deletion,
-                compact,
             ),
             // The name says all the tip does; so for a pane's row too.
             "",
         ),
-        &channel.delete_name,
-        gated(
-            SidebarAction::DeleteChannel {
-                channel_id: channel.id,
-            },
-            inert,
-        ),
-        channel.delete_id.clone(),
+        controls,
         grid,
         channel.selected,
         indicator_width,
     );
-    let row = crate::reorder::channel_target(
-        grid.mount(with_failed_deletion_answers(
-            channel_context_controls(
-                action,
-                channel.id,
-                inert,
-                selection_count,
-                channel.unfinished.as_ref().is_some_and(|left| left.settles),
-                new_slot,
-            ),
-            deletion,
-            grid,
-            &channel.title,
-            FailedDeletionAnswers {
-                retry: gated(
-                    SidebarAction::RetryChannelDeletion {
-                        channel_id: channel.id,
-                    },
-                    modal_open,
-                ),
-                retry_id: entity_id("channel.retry-delete", channel.id),
-                dismiss: gated(
-                    SidebarAction::DismissChannelDeletion {
-                        channel_id: channel.id,
-                    },
-                    modal_open,
-                ),
-                dismiss_id: entity_id("channel.dismiss-delete", channel.id),
-            },
+    crate::reorder::channel_target(
+        grid.mount(channel_context_controls(
+            action,
+            channel.id,
+            inert,
+            selection_count,
+            channel.unfinished.as_ref().is_some_and(|left| left.settles),
+            offers,
         )),
         channel.id,
         !inert,
-    );
-    match titles {
-        Some(log) => long_titles::row(row, channel.id, &channel.title, log),
-        None => row,
-    }
+    )
 }
 
 /// A child row's leading glyph, in the row's tone.
@@ -4422,28 +4333,28 @@ pub(super) fn titled_label(
     .into()
 }
 
-/// `label` with `words`, what the row's stopped chats left unfinished, at the
-/// end of its room. The words keep theirs and the title fades sooner: most
-/// titles are longer than the row, so words that waited for room to spare
-/// would seldom show.
-fn with_unfinished(
-    label: Element<'static, SidebarAction>,
-    words: Option<&str>,
-) -> Element<'static, SidebarAction> {
-    let Some(words) = words else { return label };
-    widget::row::with_children(vec![label, unfinished_words(words)])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into()
-}
-
-/// What a row's stopped chats left unfinished, in the row.
-fn unfinished_words(words: &str) -> Element<'static, SidebarAction> {
-    // The row's name says them.
-    crate::ui_controls::decorative(
-        design::caption(words.to_owned()).wrapping(cosmic::iced::widget::text::Wrapping::None),
-    )
+/// Leading glyph for an unchanneled pane row: its provider mark where known,
+/// drawn with the same box and ink as a channel row, else its pane icon.
+fn pane_glyph(card: &SidebarCard, ink: RowInk, compact: bool) -> Element<'static, SidebarAction> {
+    if let Some(provider) = card.provider {
+        let mut members = members::Members::default();
+        members.add_lead(members::Member::Agent(
+            provider,
+            crate::agent::standing::Standing::Idle,
+        ));
+        if let Some(mark) = members::view(
+            &members,
+            if compact {
+                members::Ground::Rail
+            } else {
+                members::Ground::Row
+            },
+            ink,
+        ) {
+            return mark;
+        }
+    }
+    child_glyph(card.icon(), GlyphTone::Ink(ink), compact)
 }
 
 /// One pane the Attention list names on its own row: its kind, its title and
@@ -4461,7 +4372,7 @@ pub(super) fn card_view(
     let listing = nav.card_listing(card);
     let ink = RowInk::Full.listed(listing);
     let checkout = card.checkout(project);
-    let glyph = child_glyph(card.icon(), GlyphTone::Ink(ink), compact);
+    let glyph = pane_glyph(card, ink, compact);
     let shown = nav.shown_attention(card.attention);
     let scheduled = nav.row_schedule(ChatRow::Card(card.id));
     let unfinished = nav.row_unfinished(ChatRow::Card(card.id));
@@ -4474,17 +4385,15 @@ pub(super) fn card_view(
     } else {
         grid.content(
             glyph,
-            Some(with_unfinished(
-                titled_label(
-                    &card.title,
-                    checkout,
-                    &nav.query,
-                    ink,
-                    TitleWeight::news(card.attention.unread != 0),
-                ),
-                Unfinished::shown(unfinished, card.attention),
+            Some(titled_label(
+                &card.title,
+                checkout,
+                &nav.query,
+                ink,
+                TitleWeight::Row,
             )),
-            attention_status(shown, StatusTooltip::Row, FailureWord::Shown)
+            unfinished_status(unfinished, shown)
+                .or_else(|| attention_status(shown, StatusTooltip::Row))
                 .or_else(|| scheduled.map(|_| scheduled_status()))
                 .map(|status| status.element),
         )
@@ -4510,6 +4419,14 @@ pub(super) fn card_view(
         || card.title.clone(),
         |checkout| format!("{} · {checkout}", card.title),
     );
+    if let Some(provider) = card
+        .provider
+        .map(crate::agent::Provider::label)
+        .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+    {
+        tip.push_str(" · ");
+        tip.push_str(provider);
+    }
     if !told.is_empty() {
         tip.push('\n');
         tip.push_str(&told);
@@ -4676,9 +4593,7 @@ pub(super) fn in_progress_section(
     let content = if compact {
         grid.rail(glyph, rail::Badges::in_progress(agents, collapsed))
     } else {
-        // The count follows the label, as the Worktrees header's does. Folded,
-        // a spinner in the indicator slot says the hidden rows are still at
-        // work.
+        // The count follows the label, as the Worktrees header's does.
         let label = widget::row::with_children(vec![
             design::body("Working").into(),
             crate::ui_controls::count_badge(agents.to_string(), Default::default()),
@@ -4687,15 +4602,21 @@ pub(super) fn in_progress_section(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let indicator = collapsed.then(|| {
-            crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::activity_color)
-        });
-        grid.content(
-            Icon::AgentWorking.handle().icon().size(CHILD_ROW_ICON_SIZE),
-            Some(label.into()),
-            indicator,
-        )
-        .push(
+        // Folded, the spinner says the hidden rows are still at work. Open,
+        // each has its own, and the header's stands still.
+        let mark: Element<'static, SidebarAction> = if collapsed {
+            crate::ui_controls::activity_spinner(
+                f32::from(CHILD_ROW_ICON_SIZE),
+                design::activity_color,
+            )
+        } else {
+            Icon::AgentWorking
+                .handle()
+                .icon()
+                .size(CHILD_ROW_ICON_SIZE)
+                .into()
+        };
+        grid.content(mark, Some(label.into()), None).push(
             widget::container(glyph)
                 .center_x(Length::Fixed(ROW_ICON_WIDTH))
                 .center_y(Length::Fill),
@@ -4746,27 +4667,67 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
-    let (kind, title, icon, attention, selected, id, action) = match row.item {
-        InProgressItem::Channel(channel) => (
-            "channel",
-            &channel.title,
-            Icon::Channel,
-            channel.attention,
-            channel.selected,
-            channel.open_id.clone(),
-            row_open(navigation::Current::Channel(row.project, channel)),
-        ),
-        InProgressItem::Card(card) => (
-            "pane",
-            &card.title,
-            card.icon(),
-            card.attention,
-            drawn_followed_card == Some(card.id),
-            card.open_id.clone(),
-            row_open(navigation::Current::Card(row.project, card)),
-        ),
-    };
-    let glyph = child_glyph(icon, GlyphTone::Ink(RowInk::Full), compact);
+    let (kind, title, glyph, tip_header, members_tip, tip_news, attention, selected, id, action) =
+        match row.item {
+            InProgressItem::Channel(channel) => {
+                let glyph = members::view(
+                    &channel.members,
+                    if compact {
+                        members::Ground::Rail
+                    } else {
+                        members::Ground::Row
+                    },
+                    RowInk::Full,
+                )
+                .unwrap_or_else(|| {
+                    child_glyph(Icon::Channel, GlyphTone::Ink(RowInk::Full), compact)
+                });
+                let (members_tip, tip_news) = if channel.members.is_empty() {
+                    (None, channel.attention.description())
+                } else {
+                    let described = channel.members.summary();
+                    (
+                        Some(channel.members.description()),
+                        channel.attention.without(described).description(),
+                    )
+                };
+                (
+                    "channel",
+                    &channel.title,
+                    glyph,
+                    format!("{} · {place}", channel.title),
+                    members_tip,
+                    tip_news,
+                    channel.attention,
+                    channel.selected,
+                    channel.open_id.clone(),
+                    row_open(navigation::Current::Channel(row.project, channel)),
+                )
+            }
+            InProgressItem::Card(card) => {
+                let mut tip_header = format!("{} · {place}", card.title);
+                if let Some(provider) = card
+                    .provider
+                    .map(crate::agent::Provider::label)
+                    .filter(|provider| !card.title.eq_ignore_ascii_case(provider))
+                {
+                    tip_header.push_str(" · ");
+                    tip_header.push_str(provider);
+                }
+                (
+                    "pane",
+                    &card.title,
+                    pane_glyph(card, RowInk::Full, compact),
+                    tip_header,
+                    None,
+                    card.attention.description(),
+                    card.attention,
+                    drawn_followed_card == Some(card.id),
+                    card.open_id.clone(),
+                    row_open(navigation::Current::Card(row.project, card)),
+                )
+            }
+        };
     let content = if compact {
         grid.rail(glyph, rail::Badges::attention(attention))
     } else {
@@ -4777,10 +4738,9 @@ fn in_progress_row(
                 Some(&place),
                 &nav.query,
                 RowInk::Full,
-                TitleWeight::news(attention.unread != 0),
+                TitleWeight::Row,
             )),
-            attention_status(attention, StatusTooltip::Row, FailureWord::Shown)
-                .map(|status| status.element),
+            attention_status(attention, StatusTooltip::Row).map(|status| status.element),
         )
     };
     let news = attention.description();
@@ -4789,7 +4749,15 @@ fn in_progress_row(
         .id(id)
         .name(format!("Open {kind} {title} in {place}, {news}"))
         .on_press_maybe(gated(action, modal_open));
-    let tip = format!("{title} · {place}\n{news}");
+    let mut tip = tip_header;
+    if let Some(members) = members_tip {
+        tip.push('\n');
+        tip.push_str(&members);
+    }
+    if !tip_news.is_empty() {
+        tip.push('\n');
+        tip.push_str(&tip_news);
+    }
     let tip = with_new_slot_hint(Cow::Owned(tip), nav.opens_in_new_slot(row.row())).into_owned();
     let control = grid.mount(crate::interaction::tooltip_described(control, tip, ""));
     let control = match row.item {
@@ -4799,7 +4767,7 @@ fn in_progress_row(
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+            nav.channel_offers(channel.id),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
@@ -4813,43 +4781,51 @@ fn in_progress_row(
     RowInteraction::selectable(control, row.row(), nav, !modal_open)
 }
 
-/// Keep the row's primary button and its destructive quick action separate.
-/// An expanded row shows the button on hover or focus, over the end of the
+/// One quick action at the end of a row; see [`with_end_controls`].
+fn end_control(
+    icon: Icon,
+    label: String,
+    action: Option<SidebarAction>,
+    id: Id,
+) -> Element<'static, SidebarAction> {
+    let control = centered_icon_button(icon, ICON_CONTROL_SIZE, WORKTREE_ROW_HEIGHT)
+        .class(sidebar_button_style(false))
+        .id(id)
+        .name(label.clone())
+        .on_press_maybe(action);
+    crate::interaction::tooltip(control, label)
+}
+
+/// Keep the row's primary button and its quick actions separate.
+/// An expanded row shows the actions on hover or focus, over the end of the
 /// row on the row's own hovered fill, `selected` saying whether that is the
 /// selected row's. The content keeps its whole width either way, so nothing
 /// in the row moves when the pointer enters it. The rail has no room for the
-/// action at all.
+/// actions at all.
 ///
 /// The fill reaches `covers` in from the row's content edge where that is
-/// further than the button, so a status wider than its reserved slot, such
-/// as a long unread count, is hidden whole rather than peeking out beside
-/// the button.
-fn row_quick_delete(
+/// further than the buttons, so a status wider than its reserved slot, such
+/// as a long chat count, is hidden whole rather than peeking out beside
+/// them.
+fn with_end_controls(
     content: Element<'static, SidebarAction>,
-    label: &str,
-    action: Option<SidebarAction>,
-    id: Id,
+    controls: Vec<Element<'static, SidebarAction>>,
     grid: RowGrid,
     selected: bool,
     covers: f32,
 ) -> Element<'static, SidebarAction> {
-    // A rail cell is one glyph wide: a hover-revealed delete would land on
-    // the badges and next to the glyph a press means to open. The row's
-    // context menu and the Delete key still reach it.
+    // A rail cell is one glyph wide: a hover-revealed control would land on
+    // the badge and next to the glyph a press means to open. The row's
+    // context menu and the Delete key still reach deletion.
     if grid.compact {
         return content;
     }
-    let control = centered_icon_button(Icon::Delete, ICON_CONTROL_SIZE, WORKTREE_ROW_HEIGHT)
-        .class(sidebar_button_style(false))
-        .id(id)
-        .name(label.to_owned())
-        .on_press_maybe(action);
-    let width = quick_delete_width(covers) + QUICK_DELETE_LEAD;
-    let ground = widget::container(crate::interaction::tooltip(control, label.to_owned()))
+    let width = end_controls_width(controls.len(), covers) + END_CONTROLS_LEAD;
+    let ground = widget::container(widget::row::with_children(controls))
         .align_right(width)
         .height(grid.height())
-        .align_y(grid.band_align())
-        .class(hovered_row_end(selected, width, QUICK_DELETE_LEAD));
+        .align_y(Alignment::Center)
+        .class(hovered_row_end(selected, width, END_CONTROLS_LEAD));
     let controls = widget::container(ground)
         .align_right(Length::Fill)
         .height(grid.height())
@@ -4857,14 +4833,17 @@ fn row_quick_delete(
     RowInteraction::actions(content, controls, 0.0)
 }
 
-/// How far [`row_quick_delete`]'s fill fades in over the title before the
+/// How far [`with_end_controls`]'s fill fades in over the title before the
 /// part of it that covers: as far as a title that runs out of room fades.
-pub(super) const QUICK_DELETE_LEAD: f32 = crate::interaction::OVERFLOW_FADE;
+pub(super) const END_CONTROLS_LEAD: f32 = crate::interaction::OVERFLOW_FADE;
 
-/// How far in from a row's end [`row_quick_delete`]'s opaque fill reaches
-/// over a status `covers` wide at the end of the row's content.
-pub(super) fn quick_delete_width(covers: f32) -> f32 {
-    ICON_CONTROL_SIZE.max(ROW_GUTTER + covers).ceil()
+/// How far in from a row's end [`with_end_controls`]'s opaque fill reaches
+/// for `count` controls, over a status `covers` wide at the end of the row's
+/// content.
+pub(super) fn end_controls_width(count: usize, covers: f32) -> f32 {
+    (count as f32 * ICON_CONTROL_SIZE)
+        .max(ROW_GUTTER + covers)
+        .ceil()
 }
 
 /// The opaque fill of a hovered row's trailing end: the row's hovered fill
@@ -4914,6 +4893,16 @@ pub fn opaque_row_fill(
     design::mix(ground, ink, alpha)
 }
 
+/// What a channel's row offers besides what every channel's does, from what
+/// the window shows now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChannelOffers {
+    /// It can be opened in a new slot of the workspace.
+    pub(super) new_slot: bool,
+    /// Some of its chats go on without the tab the person closed.
+    pub(super) closed_tabs: bool,
+}
+
 /// The commands a channel row offers on right-click.
 ///
 /// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
@@ -4924,7 +4913,7 @@ fn channel_context_controls(
     modal_open: bool,
     selection_count: Option<usize>,
     unfinished: bool,
-    new_slot: bool,
+    offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
@@ -4963,6 +4952,16 @@ fn channel_context_controls(
         }
         if selection_count == Some(1) {
             entries.insert(2, Item::Divider);
+            if offers.closed_tabs {
+                entries.insert(
+                    2,
+                    Item::Button(
+                        REOPEN_TABS_LABEL.into(),
+                        Some(Icon::Undo.handle()),
+                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
+                    ),
+                );
+            }
             if unfinished {
                 entries.insert(
                     2,
@@ -4973,7 +4972,7 @@ fn channel_context_controls(
                     ),
                 );
             }
-            if new_slot {
+            if offers.new_slot {
                 entries.insert(0, Item::Divider);
                 entries.insert(
                     0,
@@ -5003,7 +5002,11 @@ pub(super) struct ChannelContextCommand(
 pub(super) const MARK_READ_LABEL: &str = "Mark as read";
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
-pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
+pub const MARK_DONE_LABEL: &str = "Mark as done";
+
+/// What a channel's menu calls putting back the tabs of its chats that go on
+/// without one.
+pub(super) const REOPEN_TABS_LABEL: &str = "Reopen closed tabs";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";
@@ -5080,6 +5083,7 @@ pub(super) enum ChannelMenuCommand {
     Rename,
     MarkRead,
     MarkDone,
+    ReopenTabs,
 }
 
 impl widget::menu::Action for ChannelContextCommand {
@@ -5089,6 +5093,7 @@ impl widget::menu::Action for ChannelContextCommand {
         match self.2 {
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
+            ChannelMenuCommand::ReopenTabs => return SidebarAction::ReopenTabs(self.0),
             ChannelMenuCommand::MarkDone => {
                 return SidebarAction::MarkDone(SelectionRow::Channel(self.0));
             }
@@ -5107,24 +5112,29 @@ impl widget::menu::Action for ChannelContextCommand {
 
 pub(super) fn worktree_accessible_name(
     worktree: &SidebarWorktree,
-    WorktreeRowState {
-        attention,
+    primary: bool,
+    row_state: &WorktreeRowState,
+) -> Cow<'static, str> {
+    let WorktreeRowState {
         has_panes,
         scheduled,
         unfinished,
         background,
         ..
-    }: &WorktreeRowState,
-) -> Cow<'static, str> {
+    } = row_state;
     let mut name = if *has_panes {
         worktree.chrome.accessible_name.to_string()
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
     };
+    if primary {
+        name.push_str(", ");
+        name.push_str(MAIN_CHECKOUT);
+    }
     // Every agent in it, counted by what it is doing, as channel and pane
     // rows count theirs: three working are not one, and one waiting doesn't
     // hide the rest at work.
-    let news = Unfinished::news(unfinished.as_ref(), *attention);
+    let news = worktree_news(row_state);
     if !news.is_empty() {
         name.push_str(", ");
         name.push_str(&news);
@@ -5209,15 +5219,12 @@ pub(super) fn worktree_view(
         && worktree
             .pull_request()
             .is_some_and(|pr| pr.state == Some(WorktreePullRequestState::Merged));
-    // A worktree's badges follow its status, so the delete covers them as
-    // well as the end of its name.
     let grid = RowGrid::child(compact);
     let deletion = worktree.deletion.as_ref();
     let deleting = deletion == Some(&RowDeletion::Deleting);
     let ink = row_state.ink();
-    // How much of the row's end its status takes, with what follows it.
     let mut status_width = 0.0_f32;
-    let mut content = if compact {
+    let content = if compact {
         // The rail is for live news only. Dirty changes and pending checks are
         // durable facts about the worktree, kept in its tooltip and accessible
         // name and in the expanded row; drawn here they made every worktree
@@ -5239,15 +5246,14 @@ pub(super) fn worktree_view(
             query,
             CHILD_ROW_TEXT_SIZE,
             deletion_ink(ink, deletion).text_class(),
-            TitleWeight::news(agent_update && !deleting),
+            TitleWeight::Row,
         );
-        let words =
-            Unfinished::shown(row_state.unfinished.as_ref(), attention).filter(|_| !deleting);
-        let label = with_unfinished(label, words);
-        let (indicator, width) = match deletion {
-            Some(RowDeletion::Deleting) => (Some(deleting_indicator()), ROW_STATUS_WIDTH),
-            _ => RowStatus::split(worktree_status(&row_state)),
-        };
+        let (indicator, width) = RowStatus::split(worktree_status(
+            worktree,
+            &row_state,
+            primary,
+            show_changes_icons,
+        ));
         status_width = width;
         let glyph = if deleting {
             worktree_glyph_muted(CHILD_ROW_ICON_SIZE).into()
@@ -5256,82 +5262,6 @@ pub(super) fn worktree_view(
         };
         grid.content(glyph, Some(label), indicator)
     };
-    if !compact {
-        match deletion {
-            Some(RowDeletion::Deleting) => content = content.push(design::caption("Deleting…")),
-            Some(RowDeletion::Failed { reason, .. }) => {
-                content = content.push(deletion_failed_badge(reason))
-            }
-            None => {}
-        }
-    }
-    // Durable attributes, after the live status: each is a fact about the
-    // worktree rather than live activity, so none of them moves while an agent
-    // starts or stops working. The rail has no room for any of them, and a
-    // worktree on its way out has no use for them.
-    // Without a status the delete covers the last badge, as it always has;
-    // with one it reaches in over them all, since a status half covered, such
-    // as a failure's word, says something else.
-    let mut followed_by = |badge: f32| {
-        if status_width > 0.0 {
-            status_width += grid.gutter() + badge;
-        }
-    };
-    let icon = f32::from(ROW_ICON_SIZE);
-    if !compact && !deleting {
-        let indicators = worktree_indicators(worktree);
-        if show_changes_icons && let Some(label) = indicators.dirty {
-            content = content.push(status_icon(
-                Icon::Changes,
-                label.to_owned(),
-                BadgeTone::Neutral,
-            ));
-            followed_by(icon);
-        }
-        if let Some(pr) = indicators.pull_request.filter(|pr| pr.review_requested()) {
-            content = content.push(crate::interaction::tooltip(
-                design::caption(if pr.review_requested_again {
-                    "Review again"
-                } else {
-                    "Review"
-                }),
-                if pr.review_requested_again {
-                    "Your review was requested again"
-                } else {
-                    "Your review is requested"
-                },
-            ));
-            followed_by(design::caption_width_bound("Review again"));
-        }
-        if let Some(checks) = indicators
-            .pull_request
-            .and_then(SidebarPullRequest::active_checks)
-            && matches!(
-                checks,
-                CheckStatus::Failing | CheckStatus::Pending | CheckStatus::Passing
-            )
-        {
-            content = content.push(check_indicator(checks));
-            followed_by(icon);
-        }
-        if primary {
-            content = content.push(status_icon(Icon::Home, "Main checkout", BadgeTone::Neutral));
-            followed_by(icon);
-        }
-        if worktree.detached {
-            content = content.push(status_icon(Icon::Info, "Detached HEAD", BadgeTone::Neutral));
-            followed_by(icon);
-        }
-        if worktree.locked {
-            content = content.push(status_icon(
-                Icon::Lock,
-                "Locked worktree",
-                BadgeTone::Neutral,
-            ));
-            followed_by(icon);
-        }
-    }
-
     let selected = selection
         == Some(SidebarSelection::Worktree {
             project_id,
@@ -5344,7 +5274,7 @@ pub(super) fn worktree_view(
         .control(content, selected)
         .id(worktree_row_id("worktree.open", project_id, worktree.id))
         .name(with_deletion_name(
-            worktree_accessible_name(worktree, &row_state),
+            worktree_accessible_name(worktree, primary, &row_state),
             "worktree",
             &chrome.label,
             deletion,
@@ -5356,11 +5286,17 @@ pub(super) fn worktree_view(
     let action: Element<'static, SidebarAction> = action.into();
     let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
     if !deleting {
-        for line in row_state
-            .unfinished
-            .as_ref()
-            .map(|left| left.described.to_string())
+        let news = worktree_news(&row_state);
+        for line in primary
+            .then(|| MAIN_CHECKOUT.to_owned())
             .into_iter()
+            .chain((!news.is_empty()).then_some(news))
+            .chain(
+                row_state
+                    .unfinished
+                    .as_ref()
+                    .map(|left| left.described.to_string()),
+            )
             .chain(row_state.background.as_deref().map(str::to_owned))
             .chain(scheduled.map(scheduled_line))
         {
@@ -5371,55 +5307,11 @@ pub(super) fn worktree_view(
     }
     let action = crate::interaction::tooltip_described(
         action,
-        rail_tooltip(&tooltip, deletion, compact),
+        deletion_tooltip(&tooltip, deletion),
         chrome.description.to_string(),
     );
-    let action = if quick_delete {
-        row_quick_delete(
-            action,
-            &chrome.delete_name,
-            gated(
-                SidebarAction::ProjectCommand {
-                    project_id,
-                    worktree_id: Some(worktree.id),
-                    command: ProjectCommand::Delete,
-                },
-                inert,
-            ),
-            worktree_row_id("worktree.delete", project_id, worktree.id),
-            grid,
-            selected,
-            status_width,
-        )
-    } else {
-        action
-    };
-    grid.mount(with_failed_deletion_answers(
-        context_controls(
-            action,
-            project_id,
-            Some(worktree.id),
-            inert,
-            true,
-            worktree.branch.is_some(),
-            github,
-            ProjectMenus {
-                primary,
-                known_pull_request: worktree.pull_request().is_some(),
-                unborn: worktree.unborn,
-                ..menus
-            },
-            selection_count,
-            RowOffers {
-                unread: row_state.unread,
-                unfinished: row_state
-                    .unfinished
-                    .as_ref()
-                    .is_some_and(|left| left.settles),
-            },
-        ),
+    let controls = failed_deletion_controls(
         deletion,
-        grid,
         &chrome.label,
         FailedDeletionAnswers {
             retry: gated(
@@ -5438,6 +5330,50 @@ pub(super) fn worktree_view(
                 modal_open,
             ),
             dismiss_id: worktree_row_id("worktree.dismiss-delete", project_id, worktree.id),
+        },
+    )
+    .or_else(|| {
+        quick_delete.then(|| {
+            vec![end_control(
+                Icon::Delete,
+                chrome.delete_name.to_string(),
+                gated(
+                    SidebarAction::ProjectCommand {
+                        project_id,
+                        worktree_id: Some(worktree.id),
+                        command: ProjectCommand::Delete,
+                    },
+                    inert,
+                ),
+                worktree_row_id("worktree.delete", project_id, worktree.id),
+            )]
+        })
+    });
+    let action = match controls {
+        Some(controls) => with_end_controls(action, controls, grid, selected, status_width),
+        None => action,
+    };
+    grid.mount(context_controls(
+        action,
+        project_id,
+        Some(worktree.id),
+        inert,
+        true,
+        worktree.branch.is_some(),
+        github,
+        ProjectMenus {
+            primary,
+            known_pull_request: worktree.pull_request().is_some(),
+            unborn: worktree.unborn,
+            ..menus
+        },
+        selection_count,
+        RowOffers {
+            unread: row_state.unread,
+            unfinished: row_state
+                .unfinished
+                .as_ref()
+                .is_some_and(|left| left.settles),
         },
     ))
 }

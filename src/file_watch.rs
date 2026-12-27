@@ -1,7 +1,7 @@
 //! Learning that files changed, on the computer the window works with.
 //!
 //! A window on this computer watches paths itself ([`paths`]). A device
-//! window holds one request open to the device's daemon ([`device`]), which
+//! window holds one request open to the device's daemon (via `cagents_ui_kit::file_watch::device`), which
 //! watches them there and answers when one changed: nothing crosses the link
 //! while nothing happens. The request says what the window last knew of each
 //! path, so a change made while the link was down is reported when it is back.
@@ -9,13 +9,7 @@
 //! [`Request`] and [`Reply`] cross the wire as JSON inside
 //! [`WatchFiles`](crate::terminal_ipc::named::WatchFiles).
 
-#[cfg(feature = "ui")]
-pub mod device;
 pub mod paths;
-#[cfg(feature = "ui")]
-mod window;
-#[cfg(feature = "ui")]
-pub use window::FileWatch;
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -50,7 +44,8 @@ impl Target {
 
     /// Why no computer watches this target, if none does. A window finds out
     /// before it asks, since a device refuses the whole request over one.
-    fn refusal(&self) -> Option<String> {
+    #[doc(hidden)]
+    pub fn refusal(&self) -> Option<String> {
         let path = self.path();
         let watchable = path.is_absolute()
             && !path

@@ -85,6 +85,7 @@ pub(super) mod inventory;
 mod paired_close;
 pub(in crate::host) mod pane_start;
 pub(in crate::host) mod presentation;
+pub(in crate::host) use presentation::StartMode;
 pub(super) mod queue_transfer;
 pub(super) mod retained_actor;
 #[cfg(test)]
@@ -114,6 +115,7 @@ pub(super) mod settings_watch;
 mod start_retryability_tests;
 #[cfg(test)]
 mod startup_tests;
+pub(in crate::host) mod transcript_flush;
 #[cfg(test)]
 mod transcript_retention_tests;
 #[cfg(test)]
@@ -303,13 +305,12 @@ impl Record {
         stream.returning_to = None;
     }
 
-    /// See [`presentation::ChatStream::mode_known`].
-    pub(in crate::host) fn mode_known(&self) -> bool {
-        self.stream().mode_known
+    pub(in crate::host) fn start_mode(&self) -> StartMode {
+        self.stream().start_mode.clone()
     }
 
-    pub(in crate::host) fn set_mode_known(&self, known: bool) {
-        self.stream().mode_known = known;
+    pub(in crate::host) fn set_start_mode(&self, start: StartMode) {
+        self.stream().start_mode = start;
     }
 
     /// See [`presentation::ChatStream::starts_unnoted`].
@@ -957,6 +958,13 @@ fn changed_for_instance(
             }
             return;
         }
+        if matches!(
+            &update,
+            Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
+        ) && let Some(flush) = host.services().transcript_flush()
+        {
+            flush.changed(id, stream.current_session().launch);
+        }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {
                 super::unfinished::activity(&host, &stream.current_session(), *state);
@@ -983,6 +991,15 @@ fn changed_for_instance(
             && let Some(work) = host.services().work()
         {
             work.activity_changed(id);
+        }
+        #[cfg(target_os = "macos")]
+        if matches!(&update, Update::Activity { state, .. } if state.at_rest())
+            && stream
+                .handle
+                .actor_identity()
+                .is_some_and(|identity| identity.record.predates_macos_watch_fix())
+        {
+            capacity::provider_retirement::wake();
         }
         if matches!(
             &update,
@@ -1422,6 +1439,37 @@ pub(super) fn active_model(host: &SharedHost, chat_id: TerminalId) -> Option<Ser
         revision,
         model,
     })
+}
+
+/// Account usage reports and pending side answers a retained helper already
+/// published, replayed after `ChatAttached` so pre-attach adoption cannot lose
+/// them before a subscriber connects.
+pub(super) fn retained_attachment_reports(
+    host: &SharedHost,
+    chat_id: TerminalId,
+) -> Vec<ServerMessage> {
+    let Some(stream) = host.chat_presentation().stream(chat_id) else {
+        return Vec::new();
+    };
+    let handle = stream.lock().handle.clone();
+    let mut messages = Vec::new();
+    for report in handle.retained_account_reports() {
+        if let Update::AccountUsage {
+            report,
+            observed_at,
+        } = report
+        {
+            messages.push(ServerMessage::ChatAccountUsage {
+                chat_id,
+                report,
+                observed_at,
+            });
+        }
+    }
+    for answer in handle.retained_side_answers() {
+        messages.push(ServerMessage::ChatSideAnswer { chat_id, answer });
+    }
+    messages
 }
 
 fn current_session_snapshot(
@@ -3227,24 +3275,19 @@ impl RetainedStart {
         {
             action();
         }
-        let patience = if self.upgrade_restart {
-            OPENING_IN_UPDATE
+        let deadline = if self.upgrade_restart {
+            Instant::now() + OPENING_IN_UPDATE
         } else {
-            opening_patience(host, self.source.id)
+            opening_deadline(host, self.source.id)
         };
-        let ready = confirm_saved_conversation(
-            &self.handle,
-            &self.expected,
-            true,
-            Instant::now() + patience,
-            || {
+        let ready =
+            confirm_saved_conversation(&self.handle, &self.expected, true, deadline, || {
                 crate::daemon::termination_requested()
                     || host
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .shutting_down()
-            },
-        );
+            });
         self.finish(host, ready)
     }
 
@@ -3412,20 +3455,27 @@ fn saved_conversation_status(
 /// before the client that asked stops waiting for the reply; see
 /// `CHAT_ATTACH_TIMEOUT` in `chat::client`.
 const OPENING_SAVED: Duration = Duration::from_secs(55);
-/// The same for the successor of an automatic account switch, whose client has
-/// already waited up to `ACCOUNT_SWITCH_PATIENCE` for the original.
+/// The same for the successor of an account switch the daemon makes by itself.
+/// One that a client asked for has what is left of `ACCOUNT_SWITCH_LIMIT`.
 const OPENING_MOVED: Duration = Duration::from_secs(25);
 /// The same while an update restores its conversations one after another. No
 /// window can connect meanwhile, and the update counts 30 seconds for each.
 const OPENING_IN_UPDATE: Duration = Duration::from_secs(15);
 
-/// How long to wait for conversation `id` to open, by who waits for it.
-fn opening_patience(host: &SharedHost, id: TerminalId) -> Duration {
+/// Until when to wait for conversation `id` to open, by who waits for it.
+fn opening_deadline(host: &SharedHost, id: TerminalId) -> Instant {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.account_moves.values().any(|moved| *moved == id) {
-        OPENING_MOVED
-    } else {
-        OPENING_SAVED
+    let original = state
+        .account_moves
+        .iter()
+        .find_map(|(original, moved)| (*moved == id).then_some(original));
+    match original {
+        Some(original) => state
+            .account_move_deadlines
+            .get(original)
+            .copied()
+            .unwrap_or_else(|| Instant::now() + OPENING_MOVED),
+        None => Instant::now() + OPENING_SAVED,
     }
 }
 
@@ -3844,6 +3894,12 @@ pub(super) struct CloseTarget {
 }
 
 impl CloseTarget {
+    /// Who closes the chat, which a turn the close stops says; see
+    /// [`Handle::decide_close_cause`].
+    pub(super) fn decide_close_cause(&self, by: chat::StopCause) {
+        self.handle.decide_close_cause(by);
+    }
+
     fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
         if state.shutting_down() || state.chat_handoffs.contains_key(&record.session().id) {
             return Err(unavailable(

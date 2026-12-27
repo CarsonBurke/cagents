@@ -220,7 +220,7 @@ pub enum Action {
     /// The person chose whether to trust the project a draft asks about.
     AnswerProjectTrust(Target, bool),
     /// The person has chats and automations in this project use this key or
-    /// gateway of its settings; see [`cagents::project_trust::payer`].
+    /// gateway of its settings; see [`cagents_project_trust::payer`].
     UseProjectPayer(String, String),
     /// That answer was kept, or why not.
     ProjectPayerKept(Result<(), String>),
@@ -348,6 +348,8 @@ pub enum Action {
     /// Opens or closes a finished exchange's fold, the work between its
     /// prompt and its answer, by the fold's key.
     ToggleFold(Target, String),
+    /// Folds or unfolds the pinned Plan card above the transcript.
+    TogglePlan(Target),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -404,6 +406,13 @@ pub enum Action {
     /// Brings forward the tab of the agent whose ID starts with the given
     /// one, as the CLI printed it when a conversation started the agent.
     OpenAgent(String),
+    /// What was asked of an agent in the list of the conversation at `target`,
+    /// if all of it ended without being sent.
+    UnstartedAgentRead {
+        target: Target,
+        agent: crate::model::AgentId,
+        read: Result<Option<Box<crate::agent_execution::Submitted>>, String>,
+    },
     /// Where the session that the link's ID, or start of one, names is.
     SessionResolved(String, Result<session_links::Destination, String>),
     SessionLinkOpened(Result<(), String>),
@@ -1178,6 +1187,7 @@ impl Action {
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
             Self::ToggleFold(..) => "ToggleFold",
+            Self::TogglePlan(..) => "TogglePlan",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",
@@ -1198,6 +1208,7 @@ impl Action {
             Self::Unfold(..) => "Unfold",
             Self::OpenSession(..) => "OpenSession",
             Self::OpenAgent(..) => "OpenAgent",
+            Self::UnstartedAgentRead { .. } => "UnstartedAgentRead",
             Self::SessionResolved(..) => "SessionResolved",
             Self::SessionLinkOpened(..) => "SessionLinkOpened",
             Self::SessionLinkWindowBackend(..) => "SessionLinkWindowBackend",
@@ -1501,6 +1512,7 @@ impl Action {
             | Self::ToggleTurn(..)
             | Self::OpenTurn(..)
             | Self::ToggleFold(..)
+            | Self::TogglePlan(..)
             | Self::SelectSubagent(..)
             | Self::AgentsFinished(..)
             | Self::AgentsMore(..)
@@ -1733,6 +1745,7 @@ impl Action {
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
             | Self::FailureCopied(..)
+            | Self::UnstartedAgentRead { .. }
             | Self::SessionResolved(..)
             | Self::SessionLinkOpened(..)
             | Self::SessionLinkWindowBackend(..)
@@ -1857,8 +1870,8 @@ impl Action {
     }
 
     /// Whether this only reads the conversation or answers what it asks, of
-    /// the actions [`Self::mutation_target`] names. A background run's chat
-    /// stays its automation's through them.
+    /// the actions [`Self::mutation_target`] names. The chat of an
+    /// automation's run stays the automation's through them.
     pub(in crate::app) fn reads_or_answers(&self) -> bool {
         match self {
             Self::Composer(_, action) => !action.is_edit(),

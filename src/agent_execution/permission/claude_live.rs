@@ -87,7 +87,7 @@ impl Ceiling {
         let Some((Provider::Claude, arguments)) = Provider::launched(recipe) else {
             return baseline;
         };
-        let conversation = match LiveConversation::of(recipe, arguments, pid, start) {
+        let conversation = match LiveConversation::of(recipe, arguments, pid, start, None) {
             Ok(Some(conversation)) => conversation,
             Ok(None) => return baseline,
             Err(_) => return baseline.within(Self::unknown()),
@@ -112,12 +112,17 @@ impl Ceiling {
 }
 
 /// The permission mode that the live Claude Code process `(pid, start)`, which
-/// `recipe` launched in a terminal, had when somebody last wrote to it.
-pub fn claude_terminal_mode(recipe: &LaunchRecipe, (pid, start): (i32, u64)) -> LiveModeOutcome {
+/// `recipe` launched in a terminal, had when somebody last wrote to it. Where
+/// it doesn't say which conversation it holds, that is the one `known`.
+pub fn claude_terminal_mode(
+    recipe: &LaunchRecipe,
+    (pid, start): (i32, u64),
+    known: Option<&str>,
+) -> LiveModeOutcome {
     let Some((Provider::Claude, arguments)) = Provider::launched(recipe) else {
         return LiveModeOutcome::NoFreshMode;
     };
-    match LiveConversation::of(recipe, arguments, pid, start) {
+    match LiveConversation::of(recipe, arguments, pid, start, known) {
         Ok(Some(conversation)) => read_live_claude_mode(
             &conversation.transcript,
             &conversation.id,
@@ -138,19 +143,21 @@ struct LiveConversation {
 }
 
 impl LiveConversation {
-    /// The one that the process `(pid, start)` holds, or `None` where it names
-    /// none or has written nothing yet. Fails where its transcript can't be
-    /// told.
+    /// The one that the process `(pid, start)` holds, which is the one `known`
+    /// where it names none. `None` where that isn't known either, or nothing is
+    /// written yet. Fails where its transcript can't be told.
     fn of(
         recipe: &LaunchRecipe,
         arguments: &[String],
         pid: i32,
         start: u64,
+        known: Option<&str>,
     ) -> Result<Option<Self>, ClaudeTranscriptError> {
         let Some((_, session_root)) = crate::chat::claude_launch_homes(recipe) else {
             return Ok(None);
         };
-        let Some(id) = resolve_session_id(&session_root, arguments, pid, start) else {
+        let named = resolve_session_id(&session_root, arguments, pid, start);
+        let Some(id) = named.or_else(|| known.map(str::to_owned)) else {
             return Ok(None);
         };
         let Ok(canonical_cwd) = fs::canonicalize(&recipe.working_directory) else {
@@ -572,7 +579,9 @@ fn is_strictly_readonly_allow_rule(rule: &str) -> bool {
 /// Reads a settings file non-blockingly and with a hard byte bound, returning
 /// `Ok(None)` when absent, `Ok(Some(bytes))` for a regular file within the
 /// limit, and `Err(())` for FIFOs, unreadable files, or oversized files.
-pub(crate) fn read_regular_settings_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
+#[doc(hidden)]
+#[allow(clippy::result_unit_err)]
+pub fn read_regular_settings_bounded(path: &Path) -> Result<Option<Vec<u8>>, ()> {
     #[cfg(unix)]
     let open = {
         use std::os::unix::fs::OpenOptionsExt;

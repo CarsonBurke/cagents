@@ -7603,6 +7603,7 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
                 },
                 13,
                 false,
+                None,
             )
             .unwrap(),
         (true, false)
@@ -7624,6 +7625,7 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
                 },
                 14,
                 true,
+                None,
             )
             .unwrap(),
         (true, true)
@@ -7693,6 +7695,7 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
                 },
                 22,
                 false,
+                None,
             )
             .unwrap(),
         (true, false)
@@ -7711,6 +7714,7 @@ fn mid_turn_provider_exit_and_note_interrupted_process_gone_free_same_boot_slots
                 },
                 23,
                 false,
+                None,
             )
             .unwrap(),
         (true, false)

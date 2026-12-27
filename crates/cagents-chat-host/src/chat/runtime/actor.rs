@@ -6,8 +6,16 @@ use super::*;
 fn held_prompt_write(writes: &[serde_json::Value], request: u64) -> Result<usize, String> {
     writes
         .iter()
-        .position(|frame| frame["method"] == "session/prompt" && frame["id"] == request)
-        .ok_or_else(|| "Missing the write of an ACP prompt held for recovery".into())
+        .position(|frame| {
+            (frame["method"] == "session/prompt" && frame["id"] == request)
+                || (frame["type"] == "prompt"
+                    && frame["id"]
+                        .as_str()
+                        .and_then(|id| id.rsplit_once('-'))
+                        .and_then(|(_, seq)| seq.parse::<u64>().ok())
+                        == Some(request))
+        })
+        .ok_or_else(|| "Missing the write of a prompt held for recovery".into())
 }
 
 impl Actor {
@@ -348,7 +356,7 @@ impl Actor {
                 let unstopped = !interrupt_sent
                     || self.adapter.unstopped_turn_runs() && !self.only_a_later_turn_runs();
                 if busy && !courier_only && unstopped && self.pending.is_empty() {
-                    match self.adapter.interrupt_for_close() {
+                    match self.begin_close_interrupt() {
                         Ok(step) => {
                             // A provider that names a turn only once it has
                             // started holds the stop until then, and sends it
@@ -1273,6 +1281,25 @@ impl Actor {
                 ActorCommand::Interrupt { run, .. } => *run,
                 _ => None,
             };
+            // Who the stop this asks for is by, where it is one. The
+            // person's Stop in the window reaches the conversation as the
+            // reader's own command.
+            let stops_turn = matches!(
+                command,
+                ActorCommand::Interrupt { .. }
+                    | ActorCommand::InterruptTurn { .. }
+                    | ActorCommand::Provider {
+                        command: Command::Interrupt,
+                        ..
+                    }
+            );
+            let stop_by = match &command {
+                ActorCommand::Interrupt { by, .. } | ActorCommand::InterruptTurn { by, .. } => {
+                    by.clone()
+                }
+                _ if reader_interrupt => Some(crate::chat::StopCause::Person),
+                _ => None,
+            };
             let owner_interrupt = match command {
                 ActorCommand::Interrupt {
                     by_owner: true,
@@ -1586,6 +1613,7 @@ impl Actor {
                             run,
                             including_subagents,
                             by_owner: _,
+                            by: _,
                         } => {
                             if run.is_some_and(|run| self.execution.active() != Some(run)) {
                                 let _ = refuse(RUN_NO_LONGER_ACTIVE.into());
@@ -1593,7 +1621,7 @@ impl Actor {
                             }
                             including_subagents
                         }
-                        ActorCommand::InterruptTurn { generation } => {
+                        ActorCommand::InterruptTurn { generation, by: _ } => {
                             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                             let turn = active_parent_turn(&state);
                             if turn != Some(generation) || self.execution.active().is_some() {
@@ -1832,6 +1860,16 @@ impl Actor {
                     // A message only given to the provider's queue has
                     // started nothing that would end again.
                     let starts_turn = starts_turn && !step.prompt_queued;
+                    // A stop no one is named for is no earlier one's, and a
+                    // turn this starts isn't the turn an earlier stop was
+                    // for, even one that ended without a marker.
+                    if stops_turn {
+                        let currently_busy =
+                            self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+                        self.stops.note_stop(stop_by, currently_busy);
+                    } else if starts_turn {
+                        self.stops.note_turn_started();
+                    }
                     let prompt_request = match &step.prompt_acknowledgement {
                         Some(PromptAcknowledgement::Pending(request)) if interactive_prompt => {
                             Some(request.clone())
@@ -2432,11 +2470,15 @@ impl Actor {
         }
         let step = self.adapter.prepare_queued_turn()?;
         self.pending_scheduled_turn = false;
-        self.project_queued_turn(step)
+        if matches!(step.held_prompt, Some(HeldPrompt::Turn(_))) {
+            self.project_queued_turn(step)
+        } else {
+            self.apply_step(step, None)
+        }
     }
 
-    /// Starts a turn with messages from the ACP queue. Their transcript rows
-    /// belong to the prompt's write until its last byte is written.
+    /// Starts a turn with messages from an adapter-held queue. Their transcript
+    /// rows belong to the prompt's write until its last byte is written.
     pub(super) fn project_queued_turn(&mut self, step: Step) -> Result<(), String> {
         let Step {
             writes,
@@ -2457,7 +2499,7 @@ impl Actor {
             held_prompt: Some(HeldPrompt::Turn(request)),
         } = step
         else {
-            return Err("Unexpected provider effects in an ACP queued turn".into());
+            return Err("Unexpected provider effects in a queued turn".into());
         };
         let prompt = held_prompt_write(&writes, request)?;
         let pending_len = self.pending.len();
@@ -2635,6 +2677,37 @@ impl Actor {
         self.receipt_retries.observe_lookup(lookup, Instant::now());
     }
 
+    /// Starts a close-time interrupt on the adapter and records `close_cause`
+    /// in stop attribution so both pipe and WebSocket transports attribute
+    /// close stops identically.
+    pub(super) fn begin_close_interrupt(&mut self) -> Result<Step, String> {
+        let step = self.adapter.interrupt_for_close()?;
+        // Whoever closed the chat stopped its turn, and a later one it stops
+        // too. A close no one was named for says no one did.
+        let cause = self
+            .close_cause
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let busy = self.state.lock().unwrap_or_else(|p| p.into_inner()).busy;
+        self.stops.note_stop(cause, busy);
+        Ok(step)
+    }
+
+    /// Says who stopped the turn on the stop marker the provider draws, which
+    /// knows only that it stopped: the one who asked for the stop under way,
+    /// or the one already found for a marker drawn again. The adapter keeps
+    /// it with the conversation, so reading the conversation back says it
+    /// too. A stop no one here asked for, such as one in the provider's own
+    /// window, stays no one's.
+    pub(super) fn attribute_stops(&mut self, events: &mut [Event]) {
+        let adapter = &mut self.adapter;
+        let reach = adapter.stop_reach();
+        self.stops.attribute_events(events, reach, |marker, cause| {
+            adapter.remember_stop(marker, cause)
+        });
+    }
+
     pub(super) fn settle_execution(
         &mut self,
         run: crate::model::RunId,
@@ -2664,6 +2737,7 @@ impl Actor {
         // transcript shows it: a prompt cagents or another agent sent is
         // theirs, never the person's words.
         self.recognize_live_items(&mut step.events);
+        self.attribute_stops(&mut step.events);
         if let Some(outcome) = step.compaction {
             self.settle_compaction(outcome);
         }
@@ -2796,7 +2870,12 @@ impl Actor {
             }
         }
         let follow_ups = step.follow_ups;
-        for mut event in step.events {
+        let mut step_events = step.events.into_iter();
+        let mut deferred_idle: Option<String> = None;
+        while let Some(mut event) = step_events.next() {
+            let starting_busy = !suppress_current_notification
+                && matches!(event, Event::TurnStarted | Event::TurnAdopted)
+                && step_becomes_busy_after(step_events.as_slice());
             if suppress_current_notification
                 && let Event::TurnFinished {
                     key: Some(key),
@@ -2974,19 +3053,56 @@ impl Actor {
                     {
                         continue;
                     }
+                    if let Event::Status {
+                        busy: false,
+                        detail,
+                    } = event
+                    {
+                        self.pending_scheduled_turn = false;
+                        self.resident_dirty |= self.retained_observer.is_some();
+                        deferred_idle = Some(detail);
+                        continue;
+                    }
+                    let mut flushed_idle = None;
+                    match &event {
+                        Event::Status { busy: true, .. } | Event::Reset { .. } => {
+                            deferred_idle = None;
+                        }
+                        Event::Exited { .. }
+                        | Event::Error { fatal: true, .. }
+                        | Event::PromptSuggestion { .. } => {
+                            flushed_idle = deferred_idle.take();
+                        }
+                        Event::TurnStarted | Event::TurnAdopted => {
+                            if starting_busy {
+                                deferred_idle = None;
+                            } else {
+                                flushed_idle = deferred_idle.take();
+                            }
+                        }
+                        _ => {}
+                    }
                     let content = matches!(&event, Event::TurnFinished { .. })
                         .then(|| frame_contents.pop_front())
                         .flatten();
-                    self.apply_with_attention(event, content, true);
+                    self.apply_with_attention(event, content, true, starting_busy, flushed_idle);
                 }
             } else if let Some(event) = authority {
                 if suppress_current_notification {
                     continue;
                 }
+                let mut flushed_idle = None;
+                if matches!(event, Event::TurnStarted | Event::TurnAdopted) {
+                    if starting_busy {
+                        deferred_idle = None;
+                    } else {
+                        flushed_idle = deferred_idle.take();
+                    }
+                }
                 let content = matches!(&event, Event::TurnFinished { .. })
                     .then(|| frame_contents.pop_front())
                     .flatten();
-                self.apply_with_attention(event, content, true);
+                self.apply_with_attention(event, content, true, starting_busy, flushed_idle);
             }
             if self.retained > STATE_LIMIT {
                 frame_error.get_or_insert_with(|| {
@@ -3000,10 +3116,14 @@ impl Actor {
         }
         if let Some(detail) = step.released_reservation {
             self.apply(Event::Waiting(false));
-            self.apply(Event::Status {
+            let mut idle = Event::Status {
                 busy: false,
                 detail,
-            });
+            };
+            self.place_in_turn(&mut idle, &[]);
+            if let Event::Status { detail, .. } = idle {
+                deferred_idle = Some(detail);
+            }
         }
         if !addresses.is_empty() && self.agent_addresses.learn(addresses) {
             (self.notify)(Update::AgentAddresses(self.agent_addresses.list()));
@@ -3016,6 +3136,11 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = confirmed;
         }
+        // Commit any deferred idle transition together with `finished_at` once
+        // every event in this step (including trailing Error, TurnFinished,
+        // Subagent, or Exited) has projected, so no concurrent reader observes
+        // `busy == false` before failure/outcome/finished_at are on record.
+        self.finish_step_idle(deferred_idle);
         // The provider's final usage/items may follow its settlement in this
         // same frame. Freeze only after applying the whole frame, then publish
         // its final outcome (which may arrive in a much later frame).
@@ -3099,7 +3224,7 @@ impl Actor {
     }
     pub(super) fn apply(&mut self, mut event: Event) {
         self.place_in_turn(&mut event, &[]);
-        self.apply_with_attention(event, None, false);
+        self.apply_with_attention(event, None, false, false, None);
     }
     /// Follows `event` into the parent turn, ahead of the store keeping it,
     /// placing a reader's message in it; `follow_ups` names the messages the
@@ -3123,7 +3248,7 @@ impl Actor {
     /// it outlives the resident window.
     pub(super) fn record_note(&mut self, item: super::super::Item) -> Result<(), String> {
         for event in self.store_event(Event::Item(item), false)? {
-            self.apply_with_attention(event, None, true);
+            self.apply_with_attention(event, None, true, false, None);
         }
         // The provider may say nothing for a while that would publish it.
         self.publish_activity();
@@ -3143,11 +3268,40 @@ impl Actor {
         }
         Ok(events)
     }
+    fn finish_step_idle(&mut self, deferred_idle: Option<String>) {
+        let shared_state = self.state.clone();
+        let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
+        let mut changed = false;
+        if let Some(detail) = deferred_idle {
+            self.project_resident_event(
+                &mut state,
+                Event::Status {
+                    busy: false,
+                    detail,
+                },
+                true,
+            );
+            self.resident_dirty |= self.retained_observer.is_some();
+            changed = true;
+        }
+        if self.attention.finish(&mut state, observed_at()) {
+            self.resident_dirty = true;
+            changed = true;
+        }
+        if changed {
+            let error_changed = self.account_projection(&mut state);
+            drop(state);
+            self.notify_projection(false, error_changed);
+        }
+    }
+
     pub(super) fn apply_with_attention(
         &mut self,
         event: Event,
         content: Option<crate::notifications::Content>,
         preview_observed: bool,
+        starting_busy: bool,
+        flushed_idle: Option<String>,
     ) {
         if matches!(&event, Event::Session { .. })
             && let Some(policy) = self.adapter.provider_metadata().codex_idle_policy()
@@ -3213,28 +3367,32 @@ impl Actor {
             let starting = matches!(event, Event::TurnStarted | Event::TurnAdopted);
             if !starting {
                 self.pending_scheduled_turn = false;
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.parent_turn_active = false;
-                // An outcome can come late, for a turn before this one, so
-                // only the turn settling says that it ended.
-                if matches!(event, Event::TurnSettled) {
-                    end_confirmed_turn(&mut state);
-                }
-                if let Event::TurnFinished { outcome, .. } = &event
-                    && record_turn_outcome(&mut state, *outcome)
+                let evidence = self.attention.apply(&event);
                 {
-                    // An outcome after the conversation came to rest changes
-                    // what it says without any other event to publish it.
-                    state.generation = state.generation.saturating_add(1);
-                    self.resident_dirty = true;
-                    self.dirty = true;
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.parent_turn_active = false;
+                    // An outcome can come late, for a turn before this one, so
+                    // only the turn settling says that it ended.
+                    if matches!(event, Event::TurnSettled) {
+                        end_confirmed_turn(&mut state);
+                    }
+                    if let Event::TurnFinished { outcome, .. } = &event
+                        && record_turn_outcome(&mut state, *outcome)
+                    {
+                        // An outcome after the conversation came to rest changes
+                        // what it says without any other event to publish it.
+                        state.generation = state.generation.saturating_add(1);
+                        self.resident_dirty = true;
+                        self.dirty = true;
+                    }
                 }
+                if let Some(evidence) = evidence {
+                    (self.notify)(Update::AttentionContext { evidence, content });
+                }
+                return;
             }
             if let Some(evidence) = self.attention.apply(&event) {
                 (self.notify)(Update::AttentionContext { evidence, content });
-            }
-            if !starting {
-                return;
             }
         }
         if reset {
@@ -3244,14 +3402,38 @@ impl Actor {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = None;
         }
+        let mark_busy = starting_busy && matches!(event, Event::TurnStarted | Event::TurnAdopted);
+        let settle_attention = matches!(
+            event,
+            Event::Exited { .. }
+                | Event::Error { fatal: true, .. }
+                | Event::PromptSuggestion { .. }
+        );
         let diagnostic_store = child_changed.then(|| self.store.clone());
         let mut diagnostic_store = diagnostic_store
             .as_ref()
             .map(|store| store.lock().unwrap_or_else(|p| p.into_inner()));
         let shared_state = self.state.clone();
         let mut state = shared_state.lock().unwrap_or_else(|p| p.into_inner());
-        let count_stands = self.retained <= STATE_LIMIT && lengthens_child_item(&state, &event);
+        let count_stands = self.retained <= STATE_LIMIT
+            && (lengthens_child_item(&state, &event) || repeats_identity(&state, &event));
+        if let Some(detail) = flushed_idle {
+            self.project_resident_event(
+                &mut state,
+                Event::Status {
+                    busy: false,
+                    detail,
+                },
+                true,
+            );
+        }
         let name_changed = self.project_resident_event(&mut state, event, preview_observed);
+        if mark_busy {
+            state.busy = true;
+        }
+        if settle_attention && self.attention.finish(&mut state, observed_at()) {
+            self.resident_dirty = true;
+        }
         if let Some(store) = &mut diagnostic_store {
             if reset {
                 // The Store resets before resident state. Invalidate again
@@ -3651,6 +3833,24 @@ impl Actor {
     }
 }
 
+/// Whether the remaining events in the current `Step` mark the conversation
+/// busy before going idle, resetting, or exiting. Keeping `state.busy = true`
+/// inside the same lock acquisition as `Event::TurnStarted` / `TurnAdopted`
+/// prevents concurrent readers from seeing an incremented `turn_generation` or
+/// cleared `finished_at` while the conversation still reports idle.
+fn step_becomes_busy_after(events: &[Event]) -> bool {
+    for event in events {
+        match event {
+            Event::Status { busy: true, .. } => return true,
+            Event::Status { busy: false, .. } | Event::Reset { .. } | Event::Exited { .. } => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// What trimming aims for. It counts text before encoding, which can come to a
 /// little more, and leaves room for what follows.
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
@@ -3671,6 +3871,14 @@ fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
         .iter()
         .find(|agent| agent.id == *id)
         .is_some_and(|agent| agent.items.iter().any(|item| item.id == *item_id))
+}
+
+/// Whether `event` only names the conversation the chat already has, as Claude
+/// does before the content of every frame, and so for every word it streams.
+/// It leaves what [`presentation_bytes`] counts as it was.
+fn repeats_identity(state: &Snapshot, event: &Event) -> bool {
+    matches!(event, Event::Session { id, title: None }
+        if state.session_id.as_deref() == Some(id.as_str()))
 }
 
 /// How much a chat keeps in memory besides its transcript, which is on disk.
@@ -3789,6 +3997,26 @@ mod trim_tests {
     }
 
     #[test]
+    fn only_a_repeat_of_the_conversations_name_is_not_counted() {
+        let named = |id: &str, title: Option<&str>| Event::Session {
+            id: id.into(),
+            title: title.map(str::to_owned),
+        };
+        let mut state = Snapshot::default();
+        let mut apply = |event: Event| {
+            let before = presentation_bytes(&mut state);
+            let skipped = repeats_identity(&state, &event);
+            apply_event(&mut state, &mut BTreeMap::new(), event);
+            (skipped, presentation_bytes(&mut state) != before)
+        };
+        assert_eq!(apply(named("first", None)), (false, true));
+        assert_eq!(apply(named("first", None)), (true, false));
+        assert_eq!(apply(named("first", Some("A title"))), (false, true));
+        assert_eq!(apply(named("first", None)), (true, false));
+        assert_eq!(apply(named("another", None)), (false, true));
+    }
+
+    #[test]
     fn a_chat_with_many_refused_calls_and_queued_messages_stays_within_its_limit() {
         let input = |byte: &str| Some(byte.repeat(PermissionDenial::INPUT_LIMIT));
         let mut state = Snapshot {
@@ -3829,5 +4057,43 @@ mod trim_tests {
         assert!(!state.queued_messages.last().unwrap().editable);
 
         assert!(!trim_presentation(&mut Snapshot::default(), 1));
+    }
+
+    #[test]
+    fn step_becomes_busy_after_is_positional_and_stops_at_idle_reset_or_exit() {
+        assert!(step_becomes_busy_after(&[
+            Event::TurnStartConfirmed,
+            Event::Status {
+                busy: true,
+                detail: "Working".into(),
+            },
+        ]));
+        assert!(!step_becomes_busy_after(&[]));
+        assert!(!step_becomes_busy_after(&[
+            Event::Status {
+                busy: false,
+                detail: "Done".into(),
+            },
+            Event::Status {
+                busy: true,
+                detail: "Later".into(),
+            },
+        ]));
+        assert!(!step_becomes_busy_after(&[
+            Event::Reset {
+                reason: "reset".into(),
+            },
+            Event::Status {
+                busy: true,
+                detail: "Later".into(),
+            },
+        ]));
+        assert!(!step_becomes_busy_after(&[
+            Event::Exited { code: Some(0) },
+            Event::Status {
+                busy: true,
+                detail: "Later".into(),
+            },
+        ]));
     }
 }

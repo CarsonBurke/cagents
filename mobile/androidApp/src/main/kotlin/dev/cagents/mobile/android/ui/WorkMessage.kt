@@ -74,12 +74,19 @@ internal fun namesWork(item: WorkItem, session: String, all: List<WorkItem>): St
  * waits for an answer is answered in its chat, where all it asks shows.
  */
 @Composable
-internal fun MessageBar(agents: List<Session>, enabled: Boolean, onAnswer: (Session) -> Unit, onStart: (() -> Unit)?, onMessage: (Session) -> Unit) {
+internal fun MessageBar(
+    agents: List<Session>,
+    enabled: Boolean,
+    onAnswer: (Session) -> Unit,
+    onStart: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    onMessage: (Session) -> Unit,
+) {
     val only = agents.singleOrNull()
     val choose = { agent: Session -> if (agent.waiting) onAnswer(agent) else onMessage(agent) }
     var choosing by remember { mutableStateOf(false) }
     if (agents.isEmpty() && onStart == null) return
-    Box(Modifier.fillMaxWidth().clearOfSides().padding(horizontal = 16.dp).padding(top = 8.dp)) {
+    Box(modifier) {
         Surface(
             onClick = { if (only != null) choose(only) else if (agents.isEmpty()) onStart?.invoke() else choosing = true },
             enabled = enabled,

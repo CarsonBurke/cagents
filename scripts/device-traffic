@@ -1,0 +1,248 @@
+#!/usr/bin/python3
+"""Say what a window and a device's daemon sent each other over a recorded link.
+
+A fixture device records its links while its `link-recordings` directory exists
+(docs/fixtures.md, "A device"). This reads those recordings, takes the streams
+apart and names every message from the recorded wire format, so a change can be
+compared by its requests, bytes and round trips. It prints message names, sizes
+and times, never contents.
+"""
+
+import argparse
+import collections
+import json
+import pathlib
+import struct
+import sys
+import zlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+FORMATS = ROOT / "tests/fixtures/wire-formats"
+PIECE = struct.Struct(">dBI")
+HELLO, DATA = 1, 5
+CONTROL = {2: "stream open", 3: "stream opened", 4: "stream refused", 7: "stream eof", 8: "stream close"}
+GREETING = b"cagents-multiplex"
+
+
+class Reader:
+    """Postcard, read by a recorded format."""
+
+    def __init__(self, data, containers):
+        self.data, self.at, self.containers = data, 0, containers
+
+    def varint(self):
+        value = shift = 0
+        while True:
+            byte = self.data[self.at]
+            self.at += 1
+            value |= (byte & 0x7F) << shift
+            if byte < 0x80:
+                return value
+            shift += 7
+
+    def take(self, count):
+        taken = self.data[self.at : self.at + count]
+        if len(taken) != count:
+            raise IndexError("the message ends early")
+        self.at += count
+        return taken
+
+    def read(self, form):
+        if isinstance(form, str):
+            return self.scalar(form)
+        ((kind, inner),) = form.items()
+        if kind == "Container":
+            return self.read(self.containers[inner])
+        if kind == "Newtype":
+            return self.read(inner)
+        if kind == "Struct":
+            return {name: self.read(field) for name, field in inner}
+        if kind == "Tuple":
+            return [self.read(field) for field in inner]
+        if kind == "Option":
+            return self.read(inner) if self.take(1) == b"\x01" else None
+        if kind == "Seq":
+            return [self.read(inner) for _ in range(self.varint())]
+        if kind == "Map":
+            key, value = inner if isinstance(inner, list) else (inner["key"], inner["value"])
+            return [(self.read(key), self.read(value)) for _ in range(self.varint())]
+        if kind == "Enum":
+            name, content = inner[self.varint()]
+            return name if content == "Unit" else (name, self.read(content))
+        raise ValueError(f"an unknown form, {kind}")
+
+    def scalar(self, form):
+        if form == "Unit":
+            return None
+        if form in ("Str", "Bytes"):
+            return bytes(self.take(self.varint()))
+        if form == "Bool":
+            return self.take(1) == b"\x01"
+        if form in ("U8", "I8"):
+            return self.take(1)[0]
+        if form in ("F32", "F64"):
+            return struct.unpack("<f" if form == "F32" else "<d", self.take(4 if form == "F32" else 8))[0]
+        if form == "Char":
+            return bytes(self.take(self.varint()))
+        return self.varint()
+
+
+def named(value, depth=3):
+    """The variants that say what kind of message this is."""
+    names = []
+    while depth and value is not None:
+        depth -= 1
+        if isinstance(value, dict):
+            value = next((value[key] for key in ("response", "operation", "reply") if key in value), None)
+            continue
+        if isinstance(value, tuple):
+            names.append(value[0])
+            value = value[1]
+            continue
+        if isinstance(value, str):
+            names.append(value)
+        break
+    return "/".join(names)
+
+
+class Formats:
+    def __init__(self):
+        newest = max(FORMATS.glob("[0-9]*.json"), key=lambda path: int(path.stem))
+        self.baseline = json.loads(newest.read_text())
+
+    def message(self, side, payload):
+        """What a message is called, the request it belongs to and its body."""
+        reader = Reader(payload, self.baseline["containers"])
+        if payload[:1] == b"\0":
+            reader.at = 1
+            reader.varint()
+            request = reader.varint()
+            for _ in range(3):
+                reader.take(reader.varint())
+            body = reader.at
+            return reader.take(reader.varint()).decode(), request, payload[body:]
+        reader.varint()
+        envelope = self.baseline["containers"][self.baseline[side]["Container"]]["Struct"]
+        request = title = None
+        body = 0
+        for name, form in envelope[1:]:
+            if name == "request_id":
+                request = reader.read(form)
+            elif name in ("request", "message"):
+                body = reader.at
+                try:
+                    title = named(reader.read(form), 6)
+                except (IndexError, KeyError, ValueError, struct.error, TypeError):
+                    title = "undecoded"
+            else:
+                reader.read(form)
+        return title, request, payload[body:]
+
+
+class Stream:
+    """One daemon connection's bytes in both directions."""
+
+    def __init__(self):
+        self.buffers = (bytearray(), bytearray())
+        self.began = [None, None]
+
+    def feed(self, direction, data, at):
+        buffer = self.buffers[direction]
+        if not buffer:
+            self.began[direction] = at
+        buffer += data
+        while len(buffer) >= 4:
+            length = int.from_bytes(buffer[:4], "big")
+            if len(buffer) < 4 + length:
+                return
+            yield self.began[direction], at, bytes(buffer[4 : 4 + length])
+            del buffer[: 4 + length]
+            self.began[direction] = at
+
+
+def pieces(path):
+    data = path.read_bytes()
+    at = 0
+    while at + PIECE.size <= len(data):
+        when, direction, length = PIECE.unpack_from(data, at)
+        at += PIECE.size
+        yield when, direction, data[at : at + length]
+        at += length
+
+
+def messages(path, formats, wire):
+    """Every message of one recorded link, in order, as (began, ended,
+    direction, stream, name, request, size, digest of its body)."""
+    halves = (bytearray(), bytearray())
+    multiplexed = None
+    streams = {}
+    for when, direction, data in pieces(path):
+        wire.append((when, direction, data))
+        half = halves[direction]
+        half += data
+        if multiplexed is None:
+            if direction == 0 and len(half) < 9 + len(GREETING):
+                continue
+            multiplexed = half[0] == HELLO and half[9 : 9 + len(GREETING)] == GREETING
+        if not multiplexed:
+            continue
+        while len(half) >= 9:
+            kind = half[0]
+            stream = int.from_bytes(half[1:5], "big")
+            length = int.from_bytes(half[5:9], "big")
+            if len(half) < 9 + length:
+                break
+            payload = bytes(half[9 : 9 + length])
+            del half[: 9 + length]
+            if kind == DATA:
+                for began, ended, message in streams.setdefault(stream, Stream()).feed(direction, payload, when):
+                    side = "server" if direction else "client"
+                    name, request, body = formats.message(side, message)
+                    yield began, ended, direction, stream, name, request, len(message) + 4, zlib.crc32(body)
+            elif kind in CONTROL:
+                yield when, when, direction, stream, CONTROL[kind], None, 9 + length, 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("recordings", type=pathlib.Path, help="a device's link-recordings directory, or one recording")
+    parser.add_argument("--from", dest="start", type=float, default=0, metavar="SECONDS", help="skip this much from the first byte")
+    parser.add_argument("--for", dest="length", type=float, default=float("inf"), metavar="SECONDS", help="read this much")
+    parser.add_argument("--timeline", action="store_true", help="list every message instead of totals")
+    arguments = parser.parse_args()
+    paths = sorted(arguments.recordings.iterdir()) if arguments.recordings.is_dir() else [arguments.recordings]
+    formats, wire, found = Formats(), [], []
+    for number, path in enumerate(paths):
+        found += [(*message, number) for message in messages(path, formats, wire)]
+    if not wire:
+        sys.exit("nothing was recorded")
+    first = min(when for when, _, _ in wire) + arguments.start
+    last = first + arguments.length
+    found = sorted((message for message in found if first <= message[1] < last), key=lambda message: message[1])
+    asked = {}
+    totals = collections.defaultdict(lambda: [0, 0, 0, set()])
+    for began, ended, direction, stream, name, request, size, digest, link in found:
+        if arguments.timeline:
+            asked_at = asked.get((link, stream, request)) if direction else None
+            took = f"  {(ended - asked_at) * 1000:.0f} ms" if asked_at and request is not None else ""
+            print(f"{ended - first:9.3f} {link}:{stream:<4} {'<' if direction else '>'} {size:>9} {name}{took}")
+        if not direction and request is not None:
+            asked[link, stream, request] = began
+        total = totals[direction, name]
+        total[0] += 1
+        total[1] += size
+        total[2] = max(total[2], size)
+        total[3].add(digest)
+    if arguments.timeline:
+        return
+    seconds = min(last, max(when for when, _, _ in wire)) - first
+    for direction, label in enumerate(("to the device", "from the device")):
+        raw = b"".join(data for when, way, data in wire if way == direction and first <= when < last)
+        print(f"{label}: {len(raw):,} bytes, {len(zlib.compress(raw, 6)):,} compressed, in {seconds:.0f} s")
+        rows = [(size, count, largest, len(distinct), name) for (way, name), (count, size, largest, distinct) in totals.items() if way == direction]
+        for size, count, largest, distinct, name in sorted(rows, reverse=True):
+            print(f"  {size:>11,} bytes {count:>6} x {name} (largest {largest:,}, {distinct} distinct)")
+
+
+if __name__ == "__main__":
+    main()

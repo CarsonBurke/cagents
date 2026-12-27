@@ -116,13 +116,18 @@ pub(in crate::host) fn close_worktree_sessions(
         let _shared = gate.shared();
         check_close_open(host, deadline)?;
         check().map_err(refusal)?;
-        super::super::agent_execution::close_owned(host, &agent.origin, agent.id, None).map_err(
-            |error| {
-                refusal(format!(
-                    "A stopped agent in this worktree couldn't be closed: {error}"
-                ))
-            },
-        )?;
+        super::super::agent_execution::close_owned(
+            host,
+            &agent.origin,
+            agent.id,
+            None,
+            crate::chat::StopCause::Person,
+        )
+        .map_err(|error| {
+            refusal(format!(
+                "A stopped agent in this worktree couldn't be closed: {error}"
+            ))
+        })?;
     }
     close_owned(host, client_id, None, &scope, || {
         check_close_open(host, deadline)?;
@@ -432,6 +437,7 @@ fn close_owned(
                 continue;
             }
         };
+        target.decide_close_cause(crate::chat::StopCause::Person);
         match chat::close_for_good(host, target) {
             Err(error)
                 if host

@@ -33,7 +33,8 @@ use super::RuntimePaths;
 use crate::{instance, process::stat::parent_of};
 
 const DAEMON_EXECUTABLE: &str = "cagentsd";
-pub(super) const MAX_ANCESTORS: usize = 1024;
+#[doc(hidden)]
+pub const MAX_ANCESTORS: usize = 1024;
 
 /// Newline-separated runtime directories of the daemons hosting the session
 /// that started a development instance; see the module documentation.
@@ -158,7 +159,8 @@ fn runs_daemon_executable(process: &Path) -> bool {
     fs::read_link(process.join("exe")).is_ok_and(|executable| daemon_executable(&executable))
 }
 
-pub(super) fn daemon_executable(executable: &Path) -> bool {
+#[doc(hidden)]
+pub fn daemon_executable(executable: &Path) -> bool {
     executable.file_name().is_some_and(|name| {
         let name = name.as_bytes();
         name.strip_suffix(b" (deleted)").unwrap_or(name) == DAEMON_EXECUTABLE.as_bytes()

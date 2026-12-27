@@ -117,20 +117,29 @@ pub fn enclosing(lines: &[Rectangle]) -> Option<Rectangle> {
     lines.iter().copied().reduce(|all, line| all.union(&line))
 }
 
-/// Outlines the link that has the keyboard, on each of the `lines` it is on.
+/// Highlights the link that has keyboard focus, on each of the `lines` it is
+/// on, using the soft neutral focus fill (and a neutral edge in high contrast).
 pub fn draw_focus(renderer: &mut Renderer, theme: &Theme, lines: &[Rectangle], origin: Vector) {
+    if crate::interaction::pointer_pressed_last() {
+        return;
+    }
+    let hc = theme.cosmic().is_high_contrast;
     for line in lines {
         renderer.fill_quad(
             renderer::Quad {
                 bounds: (*line + origin).expand(design::BORDER_WIDTH),
                 border: Border {
-                    color: design::accent_color(theme),
-                    width: design::BORDER_WIDTH,
+                    color: if hc {
+                        design::focus_edge(theme)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                    width: if hc { design::BORDER_WIDTH } else { 0.0 },
                     radius: design::RADIUS_XS.into(),
                 },
                 ..Default::default()
             },
-            Color::TRANSPARENT,
+            design::focus_fill(theme),
         );
     }
 }

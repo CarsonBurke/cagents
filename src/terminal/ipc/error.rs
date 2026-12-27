@@ -1,6 +1,7 @@
-// Included into `crate::terminal::ipc` so `ProtocolErrorCode` preserves its
-// canonical `std::any::type_name` path required by historical `wire_contract`
-// compatibility snapshots.
+use serde::{Deserialize, Serialize};
+
+use super::{DAEMON_BUSY, FailureClass, RemovedAccount, failure, peer_encoding};
+use crate::model::HostSessionProof;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ProtocolError {

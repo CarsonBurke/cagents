@@ -273,8 +273,8 @@ fn usage(provider: Provider, entry: Option<&Entry>, now: u64) -> api::AccountUsa
         detail,
         back_at: snapshot.back_at(now),
         windows: snapshot
-            .windows
-            .iter()
+            .ordered_windows()
+            .into_iter()
             .map(|window| api::UsageWindow {
                 label: window.label.clone(),
                 left_percent: left_percent(window.used),

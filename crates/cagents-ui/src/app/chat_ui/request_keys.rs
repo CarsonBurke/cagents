@@ -270,11 +270,13 @@ impl Runtime {
             && !self.has_open_menu()
             && self.image_viewer.is_none()
             && self.side_question.is_none()
+            && self.find.is_none()
             && self.selected_subagent.is_none()
             && !self
                 .dictation
                 .as_ref()
                 .is_some_and(dictation::Pane::is_session)
+            && self.snapshot.requests.is_empty()
             && self.waiting_for_keys().is_none()
     }
 
@@ -730,6 +732,8 @@ mod tests {
                 target,
                 cache: Cache::new(),
             };
+            // Its first message was sent long ago.
+            chat.runtime().queue_key_rests.set(None);
             chat.asks(requests);
             chat
         }
@@ -1622,11 +1626,24 @@ mod tests {
         chat.types("Half a message");
         assert_eq!(enter_asks(&chat), ["Submit"]);
 
-        // An approval that waits is what the reader may be answering.
+        // An approval that waits is what the reader may be answering, even
+        // while the answer is still in flight.
         let mut chat = queued();
         chat.asks(&[approval("one")]);
         assert!(chat.runtime().can_send_now());
         assert!(!enter_asks(&chat).contains(&"SendQueueByKey"));
+        chat.rests_no_more();
+        let serial = chat.serial("one");
+        chat.does(Action::RefuseRequest(chat.target, serial));
+        assert!(chat.sent().is_some());
+        assert!(chat.runtime().waiting_for_keys().is_none());
+        assert!(!chat.runtime().snapshot.requests.is_empty());
+        chat.rests_no_more();
+        assert!(!chat.runtime().send_key_sends_queue());
+        assert!(!enter_asks(&chat).contains(&"SendQueueByKey"));
+
+        // An open Find bar is above the conversation too.
+        assert!(!sends(|runtime| runtime.find = Some("needle".into())));
     }
 
     /// What is typed after the frame the key was read in is sent as written.
@@ -2622,9 +2639,14 @@ mod tests {
     #[test]
     fn an_escape_that_closed_something_in_the_chat_stops_nothing_pressed_again() {
         type Case = (&'static str, fn(&mut Chat), fn(&Runtime) -> bool);
-        let cases: [Case; 3] = [
+        let cases: [Case; 4] = [
             (
                 "chat-find",
+                |chat| chat.does(Action::Find(chat.target, "docs".into())),
+                |runtime| runtime.find.is_some(),
+            ),
+            (
+                "chat-composer",
                 |chat| chat.does(Action::Find(chat.target, "docs".into())),
                 |runtime| runtime.find.is_some(),
             ),
@@ -2665,6 +2687,69 @@ mod tests {
             let later = asks_for(&mut window, Named::Escape);
             assert!(later.contains(&"Interrupt"), "case {index}: {later:?}");
         }
+    }
+
+    /// An image open over the transcript closes on Escape before an open Find
+    /// bar behind it; a rested second Escape or an Escape from outside the
+    /// panes leaves Find open, and once rested an uncaptured Escape in the
+    /// pane closes Find and returns the keyboard to the composer.
+    #[test]
+    fn escape_closes_image_viewer_before_open_chat_find() {
+        let mut chat = Chat::asked(&[]);
+        new_chat_scope_tests::add_project(&mut chat.app, "acme-api", "/workspace/acme-api");
+        chat.does(Action::Find(chat.target, "docs".into()));
+        let attachment = Attachment {
+            path: "/pictures/checkout-1.png".into(),
+            reference: Some(chat::ImageReference {
+                id: uuid::Uuid::from_u128(1),
+                number: 1,
+                device: uuid::Uuid::from_u128(1000),
+                name: "checkout.png".into(),
+                sha256: "a".repeat(64),
+                extension: "png".into(),
+            }),
+        };
+        let gallery = images::Gallery::attachment(
+            None,
+            attachment,
+            iced::widget::image::Handle::from_rgba(1, 1, vec![255; 4]),
+        );
+        let (card, composer) = (chat.card, chat.composer());
+        let actions = card_control_id(card, "chat-actions");
+        chat.runtime_mut()
+            .show_image(gallery, Some(actions.clone()));
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let mut window = Keyboard::new(&mut chat.app);
+        window.focus(&images::viewer_focus(card));
+        window.press(Named::Escape);
+        assert!(chat_runtime(window.app, card).image_viewer.is_none());
+        assert!(chat_runtime(window.app, card).find.is_some());
+        assert_eq!(window.focused(), Some(actions.clone()));
+
+        // A quick second Escape on an unwrapped control inside the pane is
+        // still rested and leaves Find open.
+        window.press(Named::Escape);
+        assert!(chat_runtime(window.app, card).find.is_some());
+        assert_eq!(window.focused(), Some(actions.clone()));
+
+        // Escape on a sidebar control (with sidebar search closed) neither
+        // closes Find in the pane nor steals focus into the composer.
+        rested(&mut window, card);
+        let sidebar_toggle = sidebar::search_toggle_focus_id();
+        window.focus(&sidebar_toggle);
+        assert_eq!(window.focused(), Some(sidebar_toggle.clone()));
+        window.press(Named::Escape);
+        assert!(chat_runtime(window.app, card).find.is_some());
+        assert_eq!(window.focused(), Some(sidebar_toggle));
+
+        // Once rested and focused inside the pane, an uncaptured Escape
+        // closes Find without interrupting the busy turn.
+        window.focus(&actions);
+        assert_eq!(window.focused(), Some(actions));
+        window.press(Named::Escape);
+        assert!(chat_runtime(window.app, card).find.is_none());
+        assert!(chat_runtime(window.app, card).commands.is_idle());
+        assert_eq!(window.focused(), Some(composer));
     }
 
     /// The name of a control, and what puts it in a chat.

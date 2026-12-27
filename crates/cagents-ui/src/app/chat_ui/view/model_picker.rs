@@ -45,7 +45,7 @@ pub(in crate::app::chat_ui) fn advertised_default<'a>(
 }
 
 /// Provider identifiers stay in the protocol; people see these names everywhere.
-pub(in crate::app::chat_ui) fn effort_label(effort: &str) -> Cow<'_, str> {
+pub(in crate::app) fn effort_label(effort: &str) -> Cow<'_, str> {
     match effort {
         "low" => "Low".into(),
         "medium" => "Medium".into(),
@@ -55,6 +55,116 @@ pub(in crate::app::chat_ui) fn effort_label(effort: &str) -> Cow<'_, str> {
         "minimal" => "Minimal".into(),
         "none" => "None".into(),
         _ => effort.into(),
+    }
+}
+
+/// Reasoning effort suffixes an ACP combined model identifier may carry when a
+/// cached catalog entry does not list its levels yet.
+const KNOWN_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max", "minimal", "none"];
+
+/// The human model name and, where `model` was a combined ACP model+effort
+/// identifier such as `gemini-4-neon-xhigh`, the split effort token.
+pub(in crate::app) fn resolve_model_label_parts<'a>(
+    provider: Provider,
+    model: &'a str,
+    catalogs: impl IntoIterator<Item = &'a [chat::Model]>,
+) -> (Cow<'a, str>, Option<&'a str>) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return (Cow::Borrowed(trimmed), None);
+    }
+    let lists: Vec<&'a [chat::Model]> = catalogs.into_iter().collect();
+    for models in &lists {
+        if let Some(listed) = crate::chat::draft_model::listed(models, trimmed) {
+            return (Cow::Borrowed(&listed.label), None);
+        }
+        if trimmed.eq_ignore_ascii_case("default")
+            && let Some(listed) = models.iter().find(|entry| entry.id == "default")
+        {
+            return (Cow::Borrowed(&listed.label), None);
+        }
+    }
+    if provider.speaks_acp() {
+        for models in &lists {
+            for listed in *models {
+                if listed.id == "default" {
+                    continue;
+                }
+                let matches_base = |base: &str| base.eq_ignore_ascii_case(&listed.id);
+                let split = if !listed.reasoning.is_empty() {
+                    crate::chat::acp_levels::split(trimmed, &listed.reasoning, matches_base)
+                } else {
+                    crate::chat::acp_levels::split(trimmed, KNOWN_EFFORTS, matches_base)
+                };
+                if let Some((_, level)) = split {
+                    return (Cow::Borrowed(&listed.label), Some(level));
+                }
+            }
+        }
+    }
+    (Cow::Borrowed(trimmed), None)
+}
+
+/// The human name `catalogs` give `model` on `provider`, or `model` itself
+/// when no catalog names it.
+pub(in crate::app) fn resolve_model_label<'a>(
+    provider: Provider,
+    model: &'a str,
+    catalogs: impl IntoIterator<Item = &'a [chat::Model]>,
+) -> Cow<'a, str> {
+    match resolve_model_label_parts(provider, model, catalogs) {
+        (label, Some(level)) => Cow::Owned(format!("{label} · {}", effort_label(level))),
+        (label, None) => label,
+    }
+}
+
+/// Snapshot of known provider model catalogs shared with chat views so agent
+/// lists and transcript cards name models of any provider in human words.
+#[derive(Debug, Default)]
+pub(in crate::app) struct ModelCatalogs {
+    version: u64,
+    by_provider: BTreeMap<Provider, Vec<chat::Model>>,
+}
+
+impl ModelCatalogs {
+    pub(in crate::app) fn new(
+        version: u64,
+        by_provider: BTreeMap<Provider, Vec<chat::Model>>,
+    ) -> Self {
+        Self {
+            version,
+            by_provider,
+        }
+    }
+
+    pub(in crate::app) fn version(&self) -> u64 {
+        self.version
+    }
+
+    pub(in crate::app) fn label_parts_with<'a>(
+        &'a self,
+        provider: Provider,
+        model: &'a str,
+        extra: &'a [chat::Model],
+    ) -> (Cow<'a, str>, Option<&'a str>) {
+        let catalogs = (!extra.is_empty())
+            .then_some(extra)
+            .into_iter()
+            .chain(self.by_provider.get(&provider).map(Vec::as_slice));
+        resolve_model_label_parts(provider, model, catalogs)
+    }
+
+    pub(in crate::app) fn label_with<'a>(
+        &'a self,
+        provider: Provider,
+        model: &'a str,
+        extra: &'a [chat::Model],
+    ) -> Cow<'a, str> {
+        let catalogs = (!extra.is_empty())
+            .then_some(extra)
+            .into_iter()
+            .chain(self.by_provider.get(&provider).map(Vec::as_slice));
+        resolve_model_label(provider, model, catalogs)
     }
 }
 

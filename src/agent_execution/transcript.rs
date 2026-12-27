@@ -498,7 +498,11 @@ impl Builder {
                 body,
             } => Some(Content::Delivery {
                 kind: *kind,
-                from: if from.is_empty() && !sender.is_empty() {
+                // A stop's marker says who stopped the turn in its words, so
+                // it isn't told as a notice from them.
+                from: if chat::is_stopped_notice(&item.content) {
+                    String::new()
+                } else if from.is_empty() && !sender.is_empty() {
                     chat::delivery_sender(from, sender)
                 } else {
                     from.clone()

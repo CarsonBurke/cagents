@@ -119,7 +119,7 @@ impl Adapter for Codex {
             && !self.queue_stale
             && !self.awaits_answer()
             && self.requests.is_empty()
-            && self.execution.is_none()
+            && self.execution.is_empty()
     }
 
     fn mode_pending(&self) -> bool {
@@ -179,6 +179,10 @@ impl Adapter for Codex {
         Ok(Some(step))
     }
 
+    fn remember_stop(&mut self, marker: &str, by: &crate::chat::StopCause) {
+        self.keep_stop_cause(marker, by);
+    }
+
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
         let stopped = self.command(Command::Interrupt);
         self.stop_with_goal(stopped, "user")
@@ -223,11 +227,11 @@ impl Adapter for Codex {
         let inactive = crate::chat::runtime::RUN_NO_LONGER_ACTIVE;
         let execution = self
             .execution
-            .as_ref()
+            .active()
             .filter(|execution| execution.run == run)
             .ok_or(inactive)?;
         let mut step = Step::default();
-        if let Some(turn) = execution.turn.clone() {
+        if let Some(turn) = execution.meta.turn.clone() {
             self.send_interrupt(turn, &mut step)?;
         } else if self.starting_turn() {
             self.held_stop = HeldStop::Waiting;
@@ -339,7 +343,7 @@ impl Adapter for Codex {
     }
 
     fn compaction_pending(&self) -> bool {
-        self.compaction_starting
+        self.compaction.pending()
             || self
                 .pending
                 .values()
@@ -351,6 +355,16 @@ impl Adapter for Codex {
             .values()
             .any(|pending| matches!(pending, Pending::GoalStop { until: Some(_), .. }))
             || self.unwanted_turn_runs()
+    }
+
+    fn stop_reach(&self) -> StopReach {
+        if self.turn().is_some() && self.interrupted_turn.as_deref() == self.turn() {
+            StopReach::Reached
+        } else if self.stop_unconfirmed() {
+            StopReach::Open
+        } else {
+            StopReach::Missed
+        }
     }
 
     fn outcome_deadline(&self) -> Option<std::time::Instant> {
@@ -386,7 +400,7 @@ impl Adapter for Codex {
     }
 
     fn compacting(&self) -> bool {
-        self.compaction_item.as_ref().is_some_and(|(turn, _)| {
+        self.compaction.running().is_some_and(|(turn, _)| {
             self.activity.is_busy() && self.turn_boundary.current() == Some(turn)
         })
     }
@@ -411,10 +425,8 @@ impl Adapter for Codex {
         };
         self.ready
             && self.direct_input
-            && Some(turn) != self.courier_refused_turn.as_deref()
+            && self.courier.can_steer(Some(turn))
             && !self.turn_missed_the_mode()
-            && !self.courier_steer_pending()
-            && self.courier_steer.is_none()
             // Such a turn may run in another mode than the chat's.
             && self.unconfirmed.is_none()
             && !self.compaction_admission_pending()
@@ -451,18 +463,16 @@ impl Adapter for Codex {
         )?;
         self.submissions
             .steered(turn, client, sent_request(&step, "turn/steer")?, None);
+        self.courier.begin();
         Ok(step)
     }
 
     fn courier_steer_pending(&self) -> bool {
-        self.pending
-            .values()
-            .any(|pending| matches!(pending, Pending::CourierSteer { .. }))
-            || self.submissions.courier_unread()
+        self.courier.is_in_flight()
     }
 
     fn take_courier_steer(&mut self) -> Option<Result<(), crate::chat::runtime::Rejection>> {
-        self.courier_steer.take()
+        self.courier.take_outcome()
     }
 
     fn compaction_admission_pending(&self) -> bool {
@@ -492,16 +502,19 @@ impl Adapter for Codex {
         command: Command,
     ) -> Result<Step, String> {
         self.has_mode_for(&command)?;
-        let (
-            None,
-            Command::Prompt {
-                text,
-                attachments,
-                mode: mode @ PromptMode::Send,
-            },
-        ) = (&self.execution, command)
+        run_execution::admit_run(
+            "Codex",
+            &command,
+            self.execution.is_active() || self.activity.is_busy(),
+            false,
+        )?;
+        let Command::Prompt {
+            text,
+            attachments,
+            mode,
+        } = command
         else {
-            return Err("A correlated Codex run requires one idle direct prompt".into());
+            unreachable!("admit_run only accepts a direct Send prompt");
         };
         if !self.ready {
             return Err("Codex native connection is not ready".into());
@@ -524,19 +537,15 @@ impl Adapter for Codex {
             frame["params"]["clientUserMessageId"] = json!(message);
         }
         self.submissions.renamed(&request, &message);
-        self.execution = Some(Execution {
+        self.execution.start(
             run,
-            request: request.clone(),
-            turn: None,
-            early: BTreeMap::new(),
-        });
-        step.events.insert(
-            0,
-            RunActivity::Started {
-                key: format!("codex:{message}"),
-            }
-            .event(run),
+            Execution {
+                request: request.clone(),
+                turn: None,
+                early: BTreeMap::new(),
+            },
         );
+        run_execution::publish_started(run, format!("codex:{message}"), &mut step.events);
         self.keep_back(&mut step);
         Ok(step)
     }
@@ -713,7 +722,7 @@ impl Adapter for Codex {
                 if self.stop_unconfirmed() { return Err(STILL_STOPPING.into()); }
                 if !self.capabilities().compact || self.activity.is_busy() || self.compaction_admission_pending() { return Err("Codex compaction requires an idle, writable thread".into()); }
                 self.call(&mut step, "thread/compact/start", json!({"threadId":self.thread}), Pending::Compact)?;
-                self.compaction_starting = true;
+                self.compaction.request(());
                 self.compaction_attribution_lost |= self.tracked_compaction.is_some();
                 self.tracked_compaction = Some(TrackedCompaction::default());
             }

@@ -598,16 +598,19 @@ fn shift_tab_and_tab_reach_loaded_answer_and_attached_pictures() {
         "Tab returns through both pictures to the composer"
     );
 
+    let theme = cosmic::Theme::dark();
     let focused_style = cosmic::widget::button::Catalog::active(
-        &cosmic::Theme::dark(),
+        &theme,
         true,
         false,
-        &crate::ui_controls::control_style(false, None),
+        &crate::ui_controls::media_control_style(),
     );
     assert!(
-        focused_style.outline_width > 0.0 && focused_style.outline_color.a > 0.0,
-        "focused picture button draws an accent focus ring: {focused_style:?}"
+        focused_style.outline_width > 0.0
+            && focused_style.outline_color == design::focus_edge(&theme),
+        "focused picture button shows a neutral focus edge outside the image: {focused_style:?}"
     );
+    assert_ne!(focused_style.outline_color, design::accent_color(&theme));
 }
 
 /// Shift+Tab and Tab also reach a loaded picture inside a longer answer whose

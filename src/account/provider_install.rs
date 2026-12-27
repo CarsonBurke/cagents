@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 use crate::agent::Provider;
 
 pub mod managed;
-#[cfg(feature = "host")]
-pub mod omp_policy;
 
 #[cfg(feature = "host")]
 mod inspection;

@@ -524,6 +524,7 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
+            SidebarAction::ReopenTabs(id) => self.reopen_tabs(id),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)
                     .map(|channel| channel.cards.clone()).unwrap_or_default();
@@ -929,8 +930,10 @@ impl Cagents {
             // `apply` already cleared the pending discard, and the
             // dialog it was driving is gone with it.
             | SidebarAction::CancelDiscard
-            | SidebarAction::DismissDiscardUndo { .. }
             | SidebarAction::CancelGitConfirmation => Task::none(),
+            SidebarAction::DismissDiscardUndo { key, recovery } => {
+                source_control_binding::dismiss_kept_discard(key.canonical_path, recovery)
+            }
             SidebarAction::RequestStageConflictMarkers { .. }
             | SidebarAction::RequestAbortOperation { .. }
             | SidebarAction::RequestDropStash { .. } => {
@@ -1270,10 +1273,9 @@ impl Cagents {
             SidebarAction::CopyCommand { command, .. } => {
                 chat_ui::copy_saying(command, "Copied command")
             }
-            // The publish form opens in the changes list; a chat's summary
-            // shows the list, and the form takes focus, so it is in view.
+            // The publish form opens in the changes list and takes focus, so
+            // it is in view.
             SidebarAction::OpenPublish { key, .. } => {
-                self.context_sections.changes_shown = true;
                 widget::text_input::focus(sidebar::publish_branch_focus_id_for(
                     self.inspector_panel_scope(),
                     &key,
@@ -1382,8 +1384,11 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(_)
-            | SidebarAction::SetFilter(_)
+            SidebarAction::SearchChanged(query) => Task::batch([
+                self.save_window_view_soon(),
+                self.settle_device_statuses_search(&query),
+            ]),
+            SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),
             SidebarAction::ToggleInProgress | SidebarAction::ListHover(_) => Task::none(),

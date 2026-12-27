@@ -1112,6 +1112,12 @@ pub struct AgentStanding {
     pub session: TerminalId,
     /// A [`Standing::name`](crate::agent::standing::Standing::name).
     pub standing: String,
+    /// What it asked to save or schedule that waits for the person, in a line
+    /// such as `Save the command “Release notes”`. Its provider knows nothing
+    /// of it, so it is among no pending requests, and it is decided only in
+    /// the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_request: Option<String>,
 }
 
 impl Operation for AgentStandings {
@@ -3934,7 +3940,7 @@ mod tests {
         // An event definition, which only this capability carries, at the
         // built-in's version 1 it was recorded with: recorded frames are
         // immutable, and a later version of the default must not change them.
-        let definition = builtin::default_at(
+        let mut definition = builtin::default_at(
             builtin::PERMISSION_REVIEWER,
             1,
             crate::agent_execution::Target {
@@ -3944,6 +3950,8 @@ mod tests {
             },
         )
         .unwrap();
+        // It was kept out of the window then; every run is shown now.
+        definition.visibility = Some(crate::automations::Visibility::Headless);
         let operation = Request::Create {
             id: None,
             definition,
@@ -4223,6 +4231,8 @@ mod tests {
                     draft: true,
                     checks: Some(CheckOutcome::Passing),
                     review: Some(Review::Required),
+                    // As recorded: daemons up to 0.2.22 don't say.
+                    merges: None,
                 }),
                 others: vec![Contributor {
                     relation: Relation::Reviewed,
@@ -5253,6 +5263,7 @@ mod tests {
         let reply = AgentStandingsReply(vec![AgentStanding {
             session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
             standing: Standing::Failed(Failure::CutOff).name().into(),
+            saved_request: None,
         }]);
         let response = NamedEnvelope::new(319, 47, proof, feature, &reply).unwrap();
         assert_eq!(
@@ -5260,6 +5271,24 @@ mod tests {
             reply
         );
         check_recorded_frames(feature, &framed, &response);
+    }
+
+    /// A client reads what an agent asked to save, and an older one the rest.
+    #[test]
+    fn an_agent_standing_names_the_saved_request_it_waits_on() {
+        #[derive(Deserialize)]
+        struct Older {
+            standing: String,
+        }
+        let waits = AgentStanding {
+            session: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+            standing: "approval".into(),
+            saved_request: Some("Save the command “Release notes”".into()),
+        };
+        let sent = serde_json::to_string(&waits).unwrap();
+        assert_eq!(serde_json::from_str::<AgentStanding>(&sent).unwrap(), waits);
+        let older: Older = serde_json::from_str(&sent).unwrap();
+        assert_eq!(older.standing, "approval");
     }
 
     #[test]

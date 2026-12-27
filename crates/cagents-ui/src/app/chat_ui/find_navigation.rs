@@ -5,7 +5,7 @@ use std::{
     sync::{PoisonError, Weak},
 };
 
-pub(super) mod whole;
+pub(super) use cagents_ui_transcript::chat_ui::find_whole as whole;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IntentEpoch(u64);
@@ -1358,7 +1358,11 @@ impl Cagents {
             return Task::none();
         };
         if query.is_empty() {
-            return self.find_typed(target, query);
+            return Task::batch([
+                self.find_typed(target, query),
+                iced::widget::operation::focus(card_control_id(target.card, "chat-find"))
+                    .map(cosmic::Action::App),
+            ]);
         }
         let navigation = &mut runtime.find_navigation;
         navigation.draft = Some(query);
@@ -1462,7 +1466,7 @@ impl Cagents {
         // Where no list offers matches in commands and output, going on is
         // the only way to them.
         let whole = &runtime.find_navigation.whole;
-        if runtime.find_list_open() || !whole.has_room() || whole.len() == 0 {
+        if runtime.find_list_open() || !whole.has_room() || whole.is_empty() {
             runtime.find_navigation.whole.step_in_list(forward);
         } else {
             runtime.find_navigation.whole.step(forward);
@@ -1495,7 +1499,7 @@ impl Cagents {
         runtime.find_navigation.asked();
         // With no match listed, the last line is the only one there is.
         let whole = &runtime.find_navigation.whole;
-        let listed = runtime.find_list_open() && whole.len() > 0;
+        let listed = runtime.find_list_open() && !whole.is_empty();
         let awaited = runtime.find_navigation.list == List::Open && whole.awaits_first();
         if !listed && !awaited {
             return self.find_step(target, false);
@@ -1808,7 +1812,7 @@ impl Cagents {
                 navigation.steps = navigation.steps_here();
                 navigation.entry = None;
             }
-            let others = navigation.whole.len() > 0 || navigation.whole.more().is_some();
+            let others = !navigation.whole.is_empty() || navigation.whole.more().is_some();
             if past != 0 && others {
                 return self.find_leave_row(target, past);
             }
@@ -2615,7 +2619,7 @@ impl Runtime {
             List::Away => false,
             List::Open => true,
             // Nothing came of what was to be taken.
-            List::Taken => whole.len() == 0 && whole.settled(),
+            List::Taken => whole.is_empty() && whole.settled(),
         };
         if !open || self.find.as_ref().is_none_or(String::is_empty) || !whole.has_room() {
             return None;
@@ -2721,7 +2725,7 @@ impl Runtime {
     fn mark_ticks(&self) {
         let whole = &self.find_navigation.whole;
         // Until the window is searched again its places are not known.
-        if whole.len() > 0 && !whole.window_searched() {
+        if !whole.is_empty() && !whole.window_searched() {
             return;
         }
         let around = if self.selected_subagent.is_some() {
@@ -3823,6 +3827,40 @@ impl Highlight {
 }
 pub(super) type HighlightResult = Ready<Result<Highlight, RawFailure>>;
 impl Cagents {
+    /// Escape on a chat pane with Find open closes Find once nothing drawn
+    /// over the transcript, such as a menu or an open image, answers it first.
+    /// A control that took the key, such as the Find field or the composer,
+    /// answers it itself.
+    pub(in crate::app) fn pane_find_key(
+        &mut self,
+        event: &iced::keyboard::Event,
+        captured: bool,
+    ) -> Option<(Task<Message>, Projection)> {
+        if captured
+            || !is_escape_press(event)
+            || self.input_focus.input_trace.escaped_outside_panes()
+        {
+            return None;
+        }
+        let card = self.workspace.focused()?;
+        if !self.card_holds_keyboard(card) {
+            return None;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        runtime.find.as_ref()?;
+        if runtime.pressed_again() {
+            crate::interaction::spend_answer_key();
+            return Some((Task::none(), Projection::Unchanged));
+        }
+        let target = runtime.target;
+        Some((
+            self.handle_chat_ui(Action::CloseFind(target)),
+            Projection::Full,
+        ))
+    }
+
     pub(super) fn find_highlight(&mut self, target: Target, id: u64) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();

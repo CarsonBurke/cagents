@@ -1,0 +1,52 @@
+[package]
+name = "cagents-ui-review"
+# Not a product: the release version lives on the packages that ship executables.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+# The pull-request review pane and GitHub Markdown viewer. They build on the
+# shared library and the UI kit without depending on the application, so
+# editing them does not recompile cagents-ui and panes that never show a review
+# never build them.
+[features]
+default = []
+# Test helpers the application and standalone editor tests also use.
+test-support = ["cagents/test-support", "cagents-ui-kit/test-support", "dep:tempfile"]
+
+[lib]
+bench = false
+
+[dependencies]
+cagents = { path = "../..", default-features = false, features = ["ui"] }
+cagents-ui-kit = { path = "../cagents-ui-kit" }
+iced_accessibility.workspace = true
+image = { workspace = true, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+jiff.workspace = true
+libcosmic = { workspace = true, features = ["a11y", "markdown", "multi-window", "surface-message", "tokio", "wgpu", "winit", "xdg-portal"] }
+pulldown-cmark.workspace = true
+regex.workspace = true
+serde = { workspace = true, features = ["derive", "rc"] }
+serde_json.workspace = true
+tempfile = { workspace = true, optional = true }
+# Match the application's runtime features so focused checks reuse its
+# Tokio-dependent build artifacts.
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tracing.workspace = true
+unicode-segmentation.workspace = true
+url = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v4"] }
+
+[dev-dependencies]
+cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
+cagents-ui-kit = { path = "../cagents-ui-kit", features = ["test-support"] }
+directories.workspace = true
+png.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

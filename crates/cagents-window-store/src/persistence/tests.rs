@@ -14,6 +14,7 @@ use super::*;
 #[cfg(feature = "host")]
 #[path = "../../../../tests/support/cleared_claude_recovery.rs"]
 mod cleared_claude_recovery;
+mod keep_unknown;
 mod worktree_setup;
 
 /// The refusal storage attributed to `card`: within a failed snapshot, or

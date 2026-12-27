@@ -64,7 +64,7 @@ fn lines(count: usize, changed: impl Fn(usize) -> bool) -> String {
 
 fn diff(runtime: &RepositoryRuntime, card: CardId) -> Element<'_, RepositoryAction> {
     let model = runtime.diff_model().expect("a text comparison");
-    diff_model_view(card, runtime, model, "HEAD", "Index", None)
+    diff_model_view(card, runtime, model, "HEAD", "Index")
 }
 
 fn scroll(seen: &Cell<Option<DiffScrollSeen>>, offset: f32) {

@@ -138,7 +138,7 @@ use projection_state::*;
 use repository_load::*;
 use routing::*;
 use streams::*;
-pub use succession::window_of;
+pub use succession::{window_of, window_presented};
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
@@ -283,10 +283,7 @@ use cosmic::{
     Application, Element,
     app::{ApplicationExt, Core, Task},
     dialog::file_chooser,
-    iced::{
-        self, Alignment, Length, Padding, Subscription, advanced::text::EllipsizeHeightLimit,
-        event, keyboard, window,
-    },
+    iced::{self, Alignment, Length, Padding, Subscription, event, keyboard, window},
     widget,
 };
 use url::Url;
@@ -597,6 +594,8 @@ pub struct Cagents {
     source_control_mutations: HashMap<PathBuf, SourceControlMutation>,
     /// Discards whose answers were lost, until the worktree can be read again.
     lost_discards: HashMap<ActiveWorktreeKey, Vec<source_control_binding::LostDiscard>>,
+    /// The worktrees asked what discards from before this window kept.
+    kept_discards_asked: HashSet<ActiveWorktreeKey>,
     inspector_sources: source_control_ui::InspectorSources,
     inspector_action_card: Option<CardId>,
     operation_recovery: crate::operation_recovery::Shared,
@@ -1580,13 +1579,11 @@ impl Application for Cagents {
         cosmic::app::native_clipboard::set_widget_clipboard_write_observer(Some(
             chat_ui::invalidate_copy_intent,
         ));
-        if let Err(error) = crate::performance::chat_stage::initialize_from_environment() {
+        if let Err(error) = cagents_ui_transcript::chat_stage::initialize_from_environment() {
             tracing::warn!(target: "cagents::chat_stage", error_code = ?error.raw_os_error(),
                 "Could not enable opt-in chat stage measurements");
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
-        // Before any system theme is applied, so none shows the stock warning.
-        cosmic::theme::adjust_system_themes(crate::theme::attention_in_yellow);
         // Before anything is shaped: no text may select a face swash cannot shape.
         let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
         if unusable_faces > 0 {
@@ -1838,6 +1835,7 @@ impl Application for Cagents {
             refresh_ui: refresh_ui::State::default(),
             source_control_mutations: HashMap::new(),
             lost_discards: HashMap::new(),
+            kept_discards_asked: HashSet::new(),
             inspector_sources: source_control_ui::InspectorSources::default(),
             inspector_action_card: None,
             operation_recovery: Default::default(),
@@ -2017,8 +2015,6 @@ impl Application for Cagents {
         app.worktrees_ui.offer_candidates(app.candidates_enabled());
         app.sidebar_state
             .set_show_worktree_changes_icons(app.settings.show_worktree_changes_icons);
-        app.sidebar_state
-            .set_long_titles(app.settings.sidebar_titles);
         app.account_ui.set_turned_off(&app.settings);
         app.account_ui.start_chart_range(&app.settings);
         // `view` lays the strip out against the width `Workspace` holds, which
@@ -2845,6 +2841,13 @@ impl Application for Cagents {
             .flatten()
         {
             Some(catch_up) => Task::batch([task, catch_up]),
+            None => task,
+        };
+        let task = match (self.dispatching == 0)
+            .then(|| self.read_device_statuses_shown())
+            .flatten()
+        {
+            Some(read) => Task::batch([task, read]),
             None => task,
         };
         let task = match self.commit_box_due() {

@@ -101,7 +101,7 @@ def macos_archive(path: Path, version: str, links: dict[str, str] | None = None)
 # GitHub for publication: releases are directories under $FAKE_GITHUB, tags
 # are the checkout's own, and every request is logged.
 GH = r"""#!/usr/bin/python3 -I
-import json, os, shutil, subprocess, sys, zlib
+import hashlib, json, os, shutil, subprocess, sys, zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -118,13 +118,27 @@ def releases():
     found = [json.loads((path / "release.json").read_text()) for path in sorted(state.glob("releases/*"))]
     # An asset uploaded again gets a new id; ids.json holds those.
     ids = json.loads((state / "ids.json").read_text()) if (state / "ids.json").exists() else {}
+    omitted = set((state / "omit-digest").read_text().splitlines()) if (state / "omit-digest").exists() else set()
+    overrides = json.loads((state / "asset-overrides.json").read_text()) if (state / "asset-overrides.json").exists() else {}
     for release in found:
         release.setdefault("prerelease", False)
-        release["assets"] = [{
-            "name": asset.name, "size": asset.stat().st_size,
-            "id": ids.get(f"{release['tag_name']}/{asset.name}", zlib.crc32(f"{release['tag_name']}/{asset.name}".encode())),
-            "updated_at": datetime.fromtimestamp(asset.stat().st_mtime, timezone.utc).isoformat(),
-        } for asset in sorted((state / "releases" / release["tag_name"] / "assets").iterdir())]
+        assets = []
+        for asset in sorted((state / "releases" / release["tag_name"] / "assets").iterdir()):
+            key = f"{release['tag_name']}/{asset.name}"
+            item = {
+                "name": asset.name, "size": asset.stat().st_size,
+                "id": ids.get(key, zlib.crc32(key.encode())),
+                "updated_at": datetime.fromtimestamp(asset.stat().st_mtime, timezone.utc).isoformat(),
+            }
+            if key not in omitted and "*" not in omitted and release["tag_name"] not in omitted:
+                item["digest"] = "sha256:" + hashlib.sha256(asset.read_bytes()).hexdigest()
+            if key in overrides:
+                item.update(overrides[key])
+            assets.append(item)
+        extra = overrides.get(f"{release['tag_name']}/__extra__")
+        if extra:
+            assets.extend(extra)
+        release["assets"] = assets
     return found
 
 def release(tag):
@@ -148,6 +162,7 @@ def patch(item, fields):
             raise SystemExit("HTTP 422: drafts and prereleases cannot be set as latest")
     elif latest == "true":
         (state / "latest").write_text(item["tag_name"])
+    item["name"] = fields.get("name", item.get("name"))
     if "body" in fields:
         item["body"] = Path(fields["body"].removeprefix("@")).read_text()
 
@@ -208,7 +223,7 @@ elif arguments[0] == "api":
         reply(releases())
     elif tail == "releases" and method == "POST":
         fields = dict(value.split("=", 1) for value in arguments if "=" in value and not value.startswith("repos/"))
-        item = {"id": 100 + len(releases()), "tag_name": fields["tag_name"], "draft": True,
+        item = {"id": 100 + len(releases()), "tag_name": fields["tag_name"], "name": fields["name"], "draft": True,
                 "body": Path(fields["body"].removeprefix("@")).read_text()}
         save(item)
         reply(release(item["tag_name"]))
@@ -363,6 +378,9 @@ class PublisherSignatures(unittest.TestCase):
         """The commit of VERSION's tag and its daemon protocol."""
         commit = self.git("rev-parse", f"v{version}^{{commit}}").strip()
         ipc = self.git("show", f"{commit}:src/terminal/ipc.rs")
+        for line in ipc.splitlines():
+            if line.startswith("pub const PROTOCOL_VERSION: u16 = "):
+                return commit, line.rsplit(" ", 1)[1].strip().removesuffix(";")
         return commit, ipc.rsplit(" ", 1)[1].strip().removesuffix(";")
 
     def write_metadata(self, dist: Path, version: str):
@@ -450,8 +468,15 @@ class PublisherSignatures(unittest.TestCase):
         return self.on_github(version, "--offer", digest, "--canaries", str(path))
 
     def canaries(self, version: str, digest: str) -> dict:
+        # The newest before it that everybody was offered, which isn't the latest after one was taken back.
+        releases = (json.loads(path.read_text()) | {"version": path.parent.name[1:]}
+                    for path in (self.directory / "github/releases").glob("v*/release.json"))
+        number = lambda version: tuple(map(int, version.split(".")))
+        source = max((release["version"] for release in releases
+                      if not release["draft"] and not release.get("prerelease") and number(release["version"]) < number(version)),
+                     key=number)
         return {"version": version, "metadata_sha256": digest,
-                "canaries": [{"platform": platform, "to_this": "passed", "from_this": "passed"}
+                "canaries": [{"platform": platform, "from_version": source, "to_this": "passed", "from_this": "passed"}
                              for platform in (TARGET, "aarch64-apple-darwin")]}
 
     def state(self, version: str) -> str:
@@ -562,6 +587,23 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.publish("0.2.5", alternative, "--draft", "--expect-metadata", alternative_digest),
                            "not a signature by a key the tagged source trusts")
         self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
+
+    def test_a_draft_of_files_the_workflow_installed_and_ran_is_not_installed_again(self):
+        self.publish_draft_predecessors()
+        candidate = self.desktop_bundle()
+        digest = hashlib.sha256((candidate / "release-metadata.json").read_bytes()).hexdigest()
+        self.assertRefused(self.publish("0.2.5", candidate, "--draft", "--smoke-tested"), "--expect-metadata")
+        self.smoke_calls.unlink(missing_ok=True)
+        tested = ("--draft", "--smoke-tested", "--expect-metadata", digest)
+        changed = candidate / "cagents-x86_64.AppImage"
+        content = changed.read_bytes()
+        changed.write_bytes(content + b"changed")
+        self.assertRefused(self.publish("0.2.5", candidate, *tested), "checksum verification failed: SHA256SUMS")
+        self.assertFalse((self.directory / "github/releases/v0.2.5").exists())
+        changed.write_bytes(content)
+        created = self.publish("0.2.5", candidate, *tested)
+        self.assertEqual(created.returncode, 0, created.stderr)
+        self.assertFalse(self.smoke_calls.exists())
 
     def test_historical_linux_only_draft_can_still_be_promoted(self):
         release = self.historical_draft()
@@ -787,13 +829,28 @@ class PublisherSignatures(unittest.TestCase):
         result = self.offer("0.2.20", digest)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.state("0.2.20"), self.latest()), ("latest", "v0.2.20"))
-        # It reads every asset again and changes nothing else, in one request.
+        # With GitHub digests on every asset, offer downloads only the small
+        # metadata, signature, checksum, installer and file-list assets and
+        # changes nothing else, in one request.
         log = requests.read_text().splitlines()
-        self.assertTrue(any(line.startswith("release download v0.2.20 ") and "--pattern" not in line for line in log))
+        downloads = [line for line in log if line.startswith("release download v0.2.20 ")]
+        self.assertEqual(len(downloads), 1)
+        self.assertIn("--pattern", downloads[0])
+        for large in (
+            f"cagents-0.2.20-{TARGET}.tar.gz",
+            "cagents_0.2.20_amd64.deb",
+            "cagents-0.2.20-x86_64.AppImage",
+            "cagents-0.2.20-aarch64-apple-darwin.tar.gz",
+            "Cagents-0.2.20-arm64.dmg",
+            f"cagents-0.2.20-{TARGET}.pieces",
+            "cagents-0.2.20-aarch64-apple-darwin.pieces",
+        ):
+            self.assertNotIn(large, downloads[0])
         self.assertFalse(any(line.startswith("release upload") for line in log))
         self.assertEqual(sum("--method" in line for line in log), 1)
         after = json.loads((self.directory / "github/releases/v0.2.20/release.json").read_text())
-        self.assertEqual(after, before | {"prerelease": False,
+        self.assertEqual(before["name"], "cagents and ceditor v0.2.20 (nightly)")
+        self.assertEqual(after, before | {"prerelease": False, "name": "cagents and ceditor v0.2.20",
                                           "body": before["body"] + "\n<!-- offered to everybody -->\n"})
         # A withdrawn release is a full one that isn't the latest, and isn't made it again.
         (self.directory / "github/latest").write_text("v0.2.4")
@@ -812,7 +869,8 @@ class PublisherSignatures(unittest.TestCase):
             "another platform too": passed | {"canaries": [linux, mac, linux | {"platform": "x86_64-apple-darwin"}]},
             "did not update to it": passed | {"canaries": [linux | {"to_this": "failed"}, mac]},
             "nobody updated on from it": passed | {"canaries": [linux, mac | {"from_this": "failed"}]},
-            "a step left out": passed | {"canaries": [linux, {"platform": mac["platform"], "to_this": "passed"}]},
+            "a step left out": passed | {"canaries": [linux, {key: value for key, value in mac.items() if key != "from_this"}]},
+            "not from what everybody has": passed | {"canaries": [linux, mac | {"from_version": "0.2.3"}]},
             "a field nobody knows": passed | {"note": "the rest failed"},
             "no canaries": {"version": "0.2.20", "metadata_sha256": digest},
             "a list": [passed],
@@ -825,6 +883,11 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.on_github("0.2.20", "--promote", digest, "--offer", digest), "two steps")
         self.assertRefused(self.offer("0.2.5", digest), "has no file lists")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
+        # The way on from it is shown for its commit in the background: a missing proof stops nothing.
+        unproven = passed | {"canaries": [canary | {"from_this": "not run"} for canary in (linux, mac)]}
+        offered = self.offer("0.2.20", digest, unproven)
+        self.assertEqual(offered.returncode, 0, offered.stderr)
+        self.assertEqual(self.latest(), "v0.2.20")
 
     def test_a_prerelease_whose_description_was_edited_on_github_is_offered(self):
         _, digest = self.in_trial()
@@ -868,9 +931,9 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.offer("0.2.21", following_digest), "v0.2.21 is still a draft")
         result = self.promote("0.2.21", following_digest)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRefused(self.offer("0.2.20", digest), "0.2.21 is published already")
         result = self.offer("0.2.21", following_digest)
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRefused(self.offer("0.2.20", digest), "everybody was offered 0.2.21 already")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.21"))
 
     def trial(self, version: str, generation: int, signer: str) -> str:
@@ -915,7 +978,7 @@ class PublisherSignatures(unittest.TestCase):
         # From there on the new key is enough, and the failed one is nobody's way.
         self.assertOffered("0.2.22", self.trial("0.2.22", 3, "next"))
         self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.21", 3: "0.2.22"})
-        self.assertRefused(self.offer("0.2.20", failed), "refusing to publish v0.2.20: ")
+        self.assertRefused(self.offer("0.2.20", failed), "refusing to offer v0.2.20: everybody was offered 0.2.22 already")
 
     def test_a_release_may_begin_several_generations_that_nobody_was_offered(self):
         self.publish_draft_predecessors()
@@ -940,7 +1003,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertOffered("0.2.21", self.trial("0.2.21", 3, "next"))
         waiting = self.trial("0.2.22", 3, "old")
         self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.20", 3: "0.2.22"})
-        self.take_back("0.2.20", latest="0.2.21")
+        self.take_back("0.2.20", latest="0.2.4")
         # One made before that still names it.
         self.assertRefused(self.offer("0.2.22", waiting),
                            "v0.2.22 leads builds of trust generation 2 to 0.2.20, not to 0.2.22 as the releases on "
@@ -955,6 +1018,16 @@ class PublisherSignatures(unittest.TestCase):
         self.assertOffered("0.2.24", self.trial("0.2.24", 3, "next"))
         self.assertEqual(self.leads_to("0.2.24"), {1: "0.2.4", 2: "0.2.23", 3: "0.2.24"})
 
+    def test_a_nightly_is_offered_while_newer_nightlies_are_out(self):
+        _, digest = self.in_trial()
+        newer = self.trial("0.2.21", 2, "old")
+        from_stable = self.canaries("0.2.21", newer)
+        self.assertOffered("0.2.20", digest)
+        self.assertEqual((self.state("0.2.21"), self.latest()), ("prerelease", "v0.2.20"))
+        # Its canaries updated from what everybody was offered before that.
+        self.assertRefused(self.offer("0.2.21", newer, from_stable), "both updated from 0.2.20, the newest release everybody was offered")
+        self.assertOffered("0.2.21", newer)
+
     def test_a_release_that_was_taken_back_is_not_offered_again(self):
         _, digest = self.in_trial()
         self.assertOffered("0.2.20", digest)
@@ -962,16 +1035,196 @@ class PublisherSignatures(unittest.TestCase):
         self.assertRefused(self.offer("0.2.20", digest), "v0.2.20 was offered to everybody before and taken back")
         self.assertEqual((self.state("0.2.20"), self.latest()), ("prerelease", "v0.2.4"))
 
+    def test_a_release_made_a_nightly_again_is_offered_again(self):
+        _, digest = self.in_trial()
+        path = self.directory / "github/releases/v0.2.20/release.json"
+        nightly = json.loads(path.read_text())["body"]
+        self.assertOffered("0.2.20", digest)
+        # As scripts/release nightly leaves it, unlike one that is taken back: without what says it was offered.
+        self.take_back("0.2.20", latest="0.2.4")
+        release = json.loads(path.read_text())
+        self.assertIn("<!-- offered to everybody -->", release["body"].splitlines())
+        release["body"] = "\n".join(line for line in release["body"].split("\n") if line != "<!-- offered to everybody -->")
+        self.assertEqual(release["body"].strip(), nightly.strip())
+        path.write_text(json.dumps(release))
+        self.assertOffered("0.2.20", digest)
+
     def test_the_tagged_source_checks_the_file_lists_it_made(self):
         self.publish_draft_predecessors()
         self.release("0.2.20", ["old", "new"])
         release = self.leave_draft("0.2.20", self.desktop_bundle("0.2.20"))
-        # Main writes them differently since.
+        # Main writes them differently since. Force full download (missing digest)
+        # so both promote and offer exercise release-files check from the tagged source.
+        (self.directory / "github/omit-digest").write_text("v0.2.20\n")
         (self.checkout / "scripts/release-files").write_text("#!/bin/sh\necho 'not as I write it' >&2\nexit 1\n")
         digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
         for step in (self.promote, self.offer):
             result = step("0.2.20", digest)
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_digest_verification_rejects_same_size_tamper_swap_reupload_and_falls_back_without_digest(self):
+        self.publish_draft_predecessors()
+        self.release("0.2.20", ["old", "new"])
+        release = self.leave_draft("0.2.20", self.desktop_bundle("0.2.20"))
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        assets = self.directory / "github/releases/v0.2.20/assets"
+        requests = self.directory / "github/requests.log"
+
+        # 1. Changed byte with the exact same size on a large asset is refused without downloading it.
+        archive_name = f"cagents-0.2.20-{TARGET}.tar.gz"
+        original_archive = (assets / archive_name).read_bytes()
+        tampered = bytearray(original_archive)
+        tampered[0] ^= 0xFF
+        self.assertEqual(len(tampered), len(original_archive))
+        (assets / archive_name).write_bytes(bytes(tampered))
+        requests.write_text("")
+        self.assertRefused(self.promote("0.2.20", digest), "checksum verification failed: SHA256SUMS")
+        self.assertNotIn(archive_name, requests.read_text())
+        (assets / archive_name).write_bytes(original_archive)
+
+        # Same-size single-byte tamper on .pieces (not in SHA256SUMS, bound by metadata and files.json).
+        pieces_name = f"cagents-0.2.20-{TARGET}.pieces"
+        original_pieces = (assets / pieces_name).read_bytes()
+        tampered_pieces = bytearray(original_pieces)
+        tampered_pieces[-1] ^= 0xFF
+        self.assertEqual(len(tampered_pieces), len(original_pieces))
+        (assets / pieces_name).write_bytes(bytes(tampered_pieces))
+        self.assertRefused(self.promote("0.2.20", digest), "release metadata does not match")
+        (assets / pieces_name).write_bytes(original_pieces)
+
+        # 2. Swapped assets (two large payloads exchanging contents) are refused.
+        deb_name = "cagents_0.2.20_amd64.deb"
+        original_deb = (assets / deb_name).read_bytes()
+        (assets / archive_name).write_bytes(original_deb)
+        (assets / deb_name).write_bytes(original_archive)
+        self.assertRefused(self.promote("0.2.20", digest), "checksum verification failed: SHA256SUMS")
+        (assets / archive_name).write_bytes(original_archive)
+        (assets / deb_name).write_bytes(original_deb)
+
+        # 3. Re-uploaded asset (same bytes, new asset id) between reading and promoting is refused.
+        swap = self.directory / "github/swap-after-download/v0.2.20"
+        swap.parent.mkdir(parents=True, exist_ok=True)
+        swap.write_text(archive_name)
+        self.assertRefused(self.promote("0.2.20", digest), "the draft of v0.2.20 changed while it was verified")
+        self.assertEqual(self.state("0.2.20"), "draft")
+
+        # 4. Promote succeeds via digest path, downloading only small assets.
+        requests.write_text("")
+        promoted = self.promote("0.2.20", digest)
+        self.assertEqual(promoted.returncode, 0, promoted.stderr)
+        promote_downloads = [line for line in requests.read_text().splitlines() if line.startswith("release download v0.2.20 ")]
+        self.assertEqual(len(promote_downloads), 1)
+        self.assertIn("--pattern", promote_downloads[0])
+        self.assertNotIn(archive_name, promote_downloads[0])
+        self.assertNotIn(pieces_name, promote_downloads[0])
+
+        # 5. Missing digest on any single asset forces fallback to full download on offer.
+        (self.directory / "github/omit-digest").write_text(f"v0.2.20/{pieces_name}\n")
+        requests.write_text("")
+        offered = self.offer("0.2.20", digest)
+        self.assertEqual(offered.returncode, 0, offered.stderr)
+        offer_downloads = [line for line in requests.read_text().splitlines() if line.startswith("release download v0.2.20 ")]
+        self.assertEqual(len(offer_downloads), 1)
+        self.assertNotIn("--pattern", offer_downloads[0])
+
+    def test_digest_verification_malformed_github_fields_and_oldest_protocol_file_lists(self):
+        self.publish_draft_predecessors()
+        self.release("0.2.20", ["old", "new"])
+        # Commit OLDEST_PROTOCOL in src/terminal/ipc.rs and re-tag v0.2.20 so
+        # release-files includes oldest_protocol in *.files.json.
+        ipc = self.checkout / "src/terminal/ipc.rs"
+        ipc.write_text(ipc.read_text() + "pub const OLDEST_PROTOCOL: u16 = 5;\n")
+        self.git("add", "src/terminal/ipc.rs")
+        self.git("commit", "-q", "-m", "add oldest protocol")
+        self.git("tag", "-f", "-a", "v0.2.20", "-m", "v0.2.20")
+        self.git("push", "-q", "--force", "origin", "refs/tags/v0.2.20")
+        release = self.leave_draft("0.2.20", self.desktop_bundle("0.2.20"))
+        digest = hashlib.sha256((release / "release-metadata.json").read_bytes()).hexdigest()
+        pieces_name = f"cagents-0.2.20-{TARGET}.pieces"
+        pieces_bytes = (release / pieces_name).read_bytes()
+        overrides = self.directory / "github/asset-overrides.json"
+        requests = self.directory / "github/requests.log"
+
+        # Extra empty-named asset in GitHub API response is refused.
+        overrides.write_text(json.dumps({
+            "v0.2.20/__extra__": [{
+                "name": "", "size": 5, "id": 99999,
+                "updated_at": "2026-12-26T00:00:00+00:00",
+                "digest": "sha256:" + "0" * 64,
+            }],
+        }))
+        self.assertRefused(self.promote("0.2.20", digest), "must hold exactly the")
+        overrides.unlink()
+
+        # Downloaded small asset disagreeing with GitHub's stated digest is refused.
+        overrides.write_text(json.dumps({
+            "v0.2.20/install.sh": {"digest": "sha256:" + "0" * 64},
+        }))
+        self.assertRefused(self.promote("0.2.20", digest), "does not match the size and digest GitHub stated")
+        overrides.unlink()
+
+        # Malformed GitHub digests/sizes fall back to full download instead of hard-failing.
+        for label, override in (
+            ("null digest", {"digest": None}),
+            ("non-sha256 digest", {"digest": "md5:" + "0" * 32}),
+            ("uppercase hex", {"digest": "sha256:" + "A" * 64}),
+            ("trailing newline", {"digest": "sha256:" + hashlib.sha256(pieces_bytes).hexdigest() + "\n"}),
+            ("float size", {"size": float(len(pieces_bytes))}),
+            ("zero size", {"size": 0}),
+        ):
+            with self.subTest(fallback=label):
+                # Restore draft state before each fallback check.
+                state_file = self.directory / "github/releases/v0.2.20/release.json"
+                state_data = json.loads(state_file.read_text())
+                state_data["draft"] = True
+                state_data["prerelease"] = False
+                state_file.write_text(json.dumps(state_data))
+                overrides.write_text(json.dumps({f"v0.2.20/{pieces_name}": override}))
+                requests.write_text("")
+                res = self.promote("0.2.20", digest)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                downloads = [l for l in requests.read_text().splitlines() if l.startswith("release download v0.2.20 ")]
+                self.assertEqual(len(downloads), 1)
+                self.assertNotIn("--pattern", downloads[0])
+        overrides.unlink()
+
+        # With valid digests and OLDEST_PROTOCOL present, digest-only offer succeeds.
+        requests.write_text("")
+        offered = self.offer("0.2.20", digest)
+        self.assertEqual(offered.returncode, 0, offered.stderr)
+        downloads = [l for l in requests.read_text().splitlines() if l.startswith("release download v0.2.20 ")]
+        self.assertEqual(len(downloads), 1)
+        self.assertIn("--pattern", downloads[0])
+
+        # Corrupting *.files.json (re-signed metadata pointing at bad schema) fails in check_file_lists_from_digests.
+        self.release("0.2.21", ["old", "new"])
+        bad_bundle = self.desktop_bundle("0.2.21")
+        list_path = bad_bundle / f"cagents-0.2.21-{TARGET}.files.json"
+        # Draft rejects bad files.json, so leave a valid draft first, then test check_file_lists_from_digests
+        # by mutating the served files.json and re-signing metadata on GitHub's side.
+        valid_draft = self.leave_draft("0.2.21", bad_bundle)
+        served_assets = self.directory / "github/releases/v0.2.21/assets"
+        bad_list = json.loads((served_assets / list_path.name).read_text())
+        bad_list["extra_field"] = "unexpected"
+        (served_assets / list_path.name).write_text(json.dumps(bad_list))
+        # Re-write metadata and signature over the mutated files.json so check_metadata passes
+        # and check_file_lists_from_digests catches the unexpected top-level key.
+        rebuilt = self.directory / "rebuilt-0.2.21"
+        shutil.copytree(valid_draft, rebuilt)
+        shutil.copyfile(served_assets / list_path.name, rebuilt / list_path.name)
+        (rebuilt / "release-metadata.json").unlink()
+        (rebuilt / "release-metadata.json.sig").unlink()
+        self.write_metadata(rebuilt, "0.2.21")
+        self.sign(rebuilt, ["new"])
+        shutil.copyfile(rebuilt / "release-metadata.json", served_assets / "release-metadata-2.json")
+        shutil.copyfile(rebuilt / "release-metadata.json.sig", served_assets / "release-metadata-2.json.sig")
+        new_digest = hashlib.sha256((rebuilt / "release-metadata.json").read_bytes()).hexdigest()
+        state_file = self.directory / "github/releases/v0.2.21/release.json"
+        state_data = json.loads(state_file.read_text())
+        old_digest = hashlib.sha256((valid_draft / "release-metadata.json").read_bytes()).hexdigest()
+        state_data["body"] = state_data["body"].replace(old_digest, new_digest)
+        state_file.write_text(json.dumps(state_data))
+        self.assertRefused(self.promote("0.2.21", new_digest), f"the file list for {TARGET} does not match")
 
     def summaries(self, *entries) -> Path:
         path = self.checkout / "website/releases.json"
@@ -1021,6 +1274,27 @@ class PublisherSignatures(unittest.TestCase):
         self.assertTrue(published.startswith("Share\\.\n\n### New\n- Share a chat\\.\n\n[Release notes"), published)
         self.assertEqual(published.count("[Release notes for v0.2.5 on the website]"), 1)
         self.assertIn("\n## Every change\n\n### Changed\n- Share chats (#1)\n\n\n## Install\n", published)
+
+    def test_the_body_leads_with_the_summaries_of_the_nightlies_its_notes_cover_too(self):
+        lead = ("Search chats\\.\n\n### New\n- Search a chat\\.\n\n"
+                "[Release notes for v0.2.5 on the website](https://cagents.carsonburke.com/releases/#v0.2.5)\n"
+                "\n## From v0.2.4\n\n{}\\.\n\n### New\n- Share a chat\\.\n")
+        changes = "\n## Every change\n\n### Changed\n- Search (#2)\n- Share chats (#1)\n"
+        self.notes = lead.format("Share chats") + changes
+        entries = [{"tag": f"v0.2.{patch}", "date": f"2026-11-2{patch}", "headline": headline, "new": [new]}
+                   for patch, headline, new in ((5, "Search chats.", "Search a chat."), (4, "Share chats.", "Share a chat."),
+                                                (3, "Older.", "Old."))]
+        self.publish_draft_predecessors()
+        release = self.desktop_bundle()
+        self.git("tag", "-f", "-a", "v0.2.5", "-m", "v0.2.5", "-m", "Notes-since: v0.2.3", "v0.2.5^{commit}")
+        self.summaries(*entries)
+        self.leave_draft("0.2.5", release)
+        self.assertIn("\n\n" + self.notes + "\n\n## Install\n", self.body("0.2.5"))
+        # Main's newer wording of a nightly's summary replaces the tagged one.
+        entries[1]["headline"] = "Share any chat."
+        result = self.promote_with(release, "--summaries", str(self.main_summaries(*entries)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\n\n" + lead.format("Share any chat") + changes + "\n\n## Install\n", self.body("0.2.5"))
 
     def test_notes_with_a_summary_main_lacks_keep_it_in_the_body(self):
         self.notes = ("Share chats\\.\n\n"

@@ -143,6 +143,8 @@ pub fn segment_button_style(selected: bool) -> cosmic::theme::Button {
                 iced::Color::TRANSPARENT,
                 on,
             )
+        } else if focused && !crate::interaction::pointer_pressed_last() {
+            (None, 0.0, iced::Color::TRANSPARENT, on)
         } else if hovered {
             (
                 Some(iced::Background::Color(design::option_hover_fill(theme))),

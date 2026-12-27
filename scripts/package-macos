@@ -120,6 +120,7 @@ esac
 for command in cc codesign gzip install mktemp otool plutil shasum sort strip tar touch; do
     command -v "$command" >/dev/null 2>&1 || fail "required command not found: $command"
 done
+[ -x /usr/bin/python3 ] || fail 'required command not found: /usr/bin/python3'
 if [ "$DMG" -eq 1 ]; then
     command -v hdiutil >/dev/null 2>&1 || fail 'required command not found: hdiutil'
 fi
@@ -149,12 +150,26 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 # The Info.plist AppKit and the privacy prompts read for an executable that
-# runs outside a bundle, linked into it as __TEXT,__info_plist.
+# runs outside a bundle, linked into it as __TEXT,__info_plist. Keyed by a
+# content hash inside TARGET_DIR so unchanged plists keep Cargo fresh across
+# warm builds while any edit to embedded-Info.plist or VERSION forces relink.
 embedded_plist() {
+    plist_dir=$TARGET_DIR/cagents-macos-plist
+    plist_tmp=$WORK_DIR/$1.plist
     sed -e "s/@IDENTIFIER@/$1/" -e "s/@VERSION@/$BUNDLE_VERSION/" \
-        "$ROOT_DIR/packaging/macos/embedded-Info.plist" > "$WORK_DIR/$1.plist"
-    plutil -lint -s "$WORK_DIR/$1.plist" || fail "invalid embedded Info.plist for $1"
-    printf '%s\n' "$WORK_DIR/$1.plist"
+        "$ROOT_DIR/packaging/macos/embedded-Info.plist" > "$plist_tmp"
+    plutil -lint -s "$plist_tmp" || fail "invalid embedded Info.plist for $1"
+    plist_hash=$(shasum -a 256 "$plist_tmp" | awk '{print substr($1, 1, 16)}')
+    [ -n "$plist_hash" ] || fail "could not hash embedded Info.plist for $1"
+    plist_path=$plist_dir/$1-$plist_hash.plist
+    install -d -m 0755 "$plist_dir"
+    if [ ! -f "$plist_path" ] || ! cmp -s "$plist_tmp" "$plist_path"; then
+        for stale in "$plist_dir/$1-"*.plist; do
+            [ -e "$stale" ] && [ "$stale" != "$plist_path" ] && rm -f -- "$stale" || :
+        done
+        cp -- "$plist_tmp" "$plist_path"
+    fi
+    printf '%s\n' "$plist_path"
 }
 
 # Builds one executable with `cargo rustc`, which passes LINK_ARGS to the
@@ -230,7 +245,6 @@ if [ -n "$PREBUILT" ]; then
     DICTATE_BINARY=$PREBUILT/cagents-dictate
 else
     command -v cargo >/dev/null 2>&1 || fail 'required command not found: cargo'
-    [ -x /usr/bin/python3 ] || fail 'required command not found: /usr/bin/python3'
     # As in package-linux.sh: build metadata names the archive and what the
     # binaries report, and a bare version takes the checkout's own.
     if [ "${VERSION#*+}" != "$VERSION" ]; then
@@ -242,6 +256,27 @@ else
     unset CAGENTS_BUILD_METADATA_SUPPLIED
     MACOSX_DEPLOYMENT_TARGET=$MINIMUM_SYSTEM_VERSION
     export MACOSX_DEPLOYMENT_TARGET
+    if [ -z "${CARGO_BUILD_JOBS:-}" ]; then
+        # Release ThinLTO holds bitcode alongside its LLVM workers; allow one
+        # job per 2 GiB of RAM up to the core count (3 on 7 GiB hosted runners,
+        # overriding .cargo/config.toml's workstation cap of 2 while keeping
+        # ThinLTO strictly jobserver-bounded).
+        ram_bytes=$(sysctl -n hw.memsize 2>/dev/null || printf '0')
+        ncpu=$(sysctl -n hw.logicalcpu 2>/dev/null || printf '1')
+        case $ram_bytes in ''|*[!0-9]*) ram_bytes=0 ;; esac
+        case $ncpu in ''|*[!0-9]*|0) ncpu=1 ;; esac
+        ram_gib=$((ram_bytes / 1073741824))
+        if [ "$ram_gib" -gt 0 ]; then
+            mem_jobs=$((ram_gib / 2))
+            [ "$mem_jobs" -ge 1 ] || mem_jobs=1
+            if [ "$mem_jobs" -lt "$ncpu" ]; then
+                CARGO_BUILD_JOBS=$mem_jobs
+            else
+                CARGO_BUILD_JOBS=$ncpu
+            fi
+            export CARGO_BUILD_JOBS
+        fi
+    fi
     TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
     TIMINGS_DIR=
     if [ -n "${CAGENTS_RELEASE_CARGO_TIMINGS_DIR:-}" ]; then
@@ -349,11 +384,44 @@ for binary in cagents-ui cagents-dictate; do
         || fail "$binary has no embedded Info.plist"
 done
 
+# Every packaged executable must honor the single deployment floor declared in
+# install-macos.sh, whichever macOS runner image (macos-15 or macos-26) built it.
+verify_deployment_floor() {
+    /usr/bin/python3 -I - "$MINIMUM_MACOS_MAJOR" "$@" <<'PY'
+import re
+import subprocess
+import sys
+
+floor = (int(sys.argv[1]), 0, 0)
+for path in sys.argv[2:]:
+    out = subprocess.check_output(["otool", "-arch", "arm64", "-l", path], text=True)
+    versions = []
+    for block in re.split(r"(?m)^Load command \d+\s*$", out):
+        fields = dict(re.findall(r"(?m)^[ \t]*(cmd|minos|version)[ \t]+(\S+)", block))
+        key = {"LC_BUILD_VERSION": "minos", "LC_VERSION_MIN_MACOSX": "version"}.get(fields.get("cmd"))
+        if key:
+            raw = fields.get(key, "")
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", raw):
+                sys.exit(f"{path}: invalid or missing macOS deployment version")
+            versions.append(tuple(map(int, (raw + ".0.0").split(".")[:3])))
+    if not versions:
+        sys.exit(f"{path}: no macOS deployment versions found")
+    newest = max(versions)
+    if newest > floor:
+        minimum = ".".join(map(str, newest if newest[2] else newest[:2]))
+        sys.exit(f"{path}: requires macOS {minimum}, package declares {sys.argv[1]}.0")
+PY
+}
+
 # The launcher is part of the release, so it carries the same deployment
 # target and is signed with the bundle that names it.
 cc -O2 -Wall -Wextra -Werror -mmacosx-version-min="$MINIMUM_SYSTEM_VERSION" \
     -o "$APP_DIR/Contents/MacOS/Cagents" "$ROOT_DIR/packaging/macos/launcher.c" \
     || fail 'could not build the Cagents.app launcher'
+verify_deployment_floor \
+    "$BIN_DIR/cagents" "$BIN_DIR/cagentsd" "$BIN_DIR/cagents-ui" \
+    "$BIN_DIR/cagents-dictate" "$APP_DIR/Contents/MacOS/Cagents" \
+    || fail 'packaged binary exceeds macOS deployment floor'
 sed -e "s/@VERSION@/$BUNDLE_VERSION/g" -e "s/@MINIMUM_SYSTEM_VERSION@/$MINIMUM_SYSTEM_VERSION/" \
     "$ROOT_DIR/packaging/macos/Info.plist" > "$APP_DIR/Contents/Info.plist"
 plutil -lint -s "$APP_DIR/Contents/Info.plist" || fail 'invalid Cagents.app Info.plist'
@@ -426,6 +494,8 @@ if [ "$DMG" -eq 1 ]; then
     cc -O2 -Wall -Wextra -Werror -mmacosx-version-min="$MINIMUM_SYSTEM_VERSION" -DCAGENTS_DISK_IMAGE \
         -o "$DMG_APP/Contents/MacOS/Cagents" "$ROOT_DIR/packaging/macos/launcher.c" \
         || fail 'could not build the disk image launcher'
+    verify_deployment_floor "$DMG_APP/Contents/MacOS/Cagents" \
+        || fail 'disk image launcher exceeds macOS deployment floor'
     install -m 0644 "$ROOT_DIR/packaging/macos/first-launch" "$DMG_RESOURCES/first-launch"
     printf '%s\n' "$VERSION" > "$DMG_RESOURCES/release-version"
     install -m 0644 "$DIST_DIR/$ARCHIVE_NAME" "$DIST_DIR/$INSTALLER_NAME" \

@@ -32,8 +32,6 @@ use std::{
 };
 
 mod daemon_admission;
-#[cfg(feature = "ui")]
-pub mod new_chat;
 mod ui_update_guard;
 #[cfg(all(target_os = "macos", feature = "host"))]
 pub(crate) use ui_update_guard::reserve_standby_legacy_fence;
@@ -97,7 +95,8 @@ const APPLICATION_LOCK_FILE: &str = if IS_DEVELOPMENT {
 } else {
     "cagents-ui.lock"
 };
-const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
+#[doc(hidden)]
+pub const ACTIVATION_SOCKET_FILE: &str = if IS_DEVELOPMENT {
     "cagents-development-ui.activate"
 } else {
     "cagents-ui.activate"
@@ -531,7 +530,8 @@ fn caused_by<T: std::error::Error + 'static>(error: &(dyn std::error::Error + 's
 
 /// Observe an existing private lock without creating, repairing, or retaining
 /// it. This is a point-in-time status observation, never launch admission.
-pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
+#[doc(hidden)]
+pub fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     let named = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -563,7 +563,8 @@ pub(crate) fn private_lock_is_held(path: &Path) -> io::Result<bool> {
     Ok(held)
 }
 
-pub(crate) fn update_fence_path() -> io::Result<PathBuf> {
+#[doc(hidden)]
+pub fn update_fence_path() -> io::Result<PathBuf> {
     Ok(daemon_admission::fence_path_in(&runtime_directory()?))
 }
 
@@ -597,13 +598,25 @@ pub struct WindowLease {
     _state: Option<state_claim::StateClaim>,
     _legacy_fence: OwnedLock,
     _slot: OwnedLock,
+    trial_takeover: bool,
 }
 
 impl WindowLease {
+    /// Whether this lease was admitted for a verified trial window takeover.
+    pub fn is_trial_takeover(&self) -> bool {
+        self.trial_takeover
+    }
+
     /// Take this window's lease, waiting quietly while a starting daemon
     /// holds the launch fence. See [`WindowLease::acquire_waiting`].
     pub fn acquire(new_window: bool, requested: Option<&str>) -> io::Result<Self> {
         Self::acquire_waiting(new_window, requested, &mut |_| {})
+    }
+
+    /// Take this window's lease during a daemon-verified window takeover while
+    /// a trial version is running ahead of `current`.
+    pub fn acquire_for_takeover(slot: &str) -> io::Result<Self> {
+        Self::acquire_waiting_with(false, Some(slot), &mut |_| {}, true)
     }
 
     /// Take this window's lease. While a starting daemon holds the launch
@@ -616,8 +629,21 @@ impl WindowLease {
         requested: Option<&str>,
         waiting: &mut dyn FnMut(Duration),
     ) -> io::Result<Self> {
+        Self::acquire_waiting_with(new_window, requested, waiting, false)
+    }
+
+    fn acquire_waiting_with(
+        new_window: bool,
+        requested: Option<&str>,
+        waiting: &mut dyn FnMut(Duration),
+        takeover: bool,
+    ) -> io::Result<Self> {
         #[cfg(target_os = "macos")]
-        let publication = crate::install_guard::admit_darwin_state_access()?;
+        let publication = if takeover {
+            crate::install_guard::admit_darwin_trial_state_access()?
+        } else {
+            crate::install_guard::admit_darwin_state_access()?
+        };
         #[cfg(target_os = "macos")]
         let require_state = publication.is_some();
         #[cfg(not(target_os = "macos"))]
@@ -643,7 +669,7 @@ impl WindowLease {
             }
         };
         let runtime = runtime_directory()?;
-        let (lease, slot) = Self::acquire_waiting_in(
+        let (mut lease, slot) = Self::acquire_waiting_in(
             &runtime,
             claims.as_deref(),
             require_state,
@@ -652,6 +678,7 @@ impl WindowLease {
             daemon_admission::admission_wait_timeout(),
             waiting,
         )?;
+        lease.trial_takeover = takeover;
         if let Some(device) = crate::device::selected() {
             let mut identity = owned_lock(
                 &runtime.join(device_identity_file_name(&slot)),
@@ -781,6 +808,7 @@ impl WindowLease {
                             _state: state,
                             _legacy_fence: legacy,
                             _slot: lock,
+                            trial_takeover: false,
                         },
                         slot,
                     ));
@@ -1426,7 +1454,8 @@ fn editor_ready_path(runtime: &Path, pid: u32) -> PathBuf {
 
 /// A shared launch fence for operations that must exclude an update or daemon
 /// admission and report contention immediately.
-pub(crate) fn try_shared_launch_fence() -> io::Result<OwnedLock> {
+#[doc(hidden)]
+pub fn try_shared_launch_fence() -> io::Result<OwnedLock> {
     daemon_admission::shared_launch_fence(&runtime_directory()?, Duration::ZERO, &mut |_| {})
 }
 

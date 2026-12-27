@@ -348,8 +348,14 @@ fn hear(state: &mut State, wanted: Wanted, press: String, has: bool) -> Result<b
         state.count(press.clone());
     }
     if !state.presses.contains(&press) {
+        let tries = if waits {
+            state.wanted.as_ref().map_or(0, |now| now.tries)
+        } else {
+            0
+        };
         state.want(Wanted {
             press: Some(press),
+            tries,
             ..wanted
         });
         return Ok(true);

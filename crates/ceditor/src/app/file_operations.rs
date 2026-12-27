@@ -235,7 +235,7 @@ impl Editor {
             if !absolute.starts_with(root) && !affects_open_buffer && !affects_pending {
                 return None;
             }
-            if tab.mutation.is_some() || tab.pending_file.is_some() {
+            if tab.mutation.is_some() || tab.pending_file.is_some() || tab.carried_text.is_some() {
                 return Some("Wait for pending file or Git operations to finish first.");
             }
             (affects_open_buffer
@@ -593,10 +593,21 @@ impl Editor {
         if let Some(language) = Self::tab_language(tab) {
             tab.runtime.restore_language_choice(&path, language);
         }
-        tab.carried_text = tab
-            .runtime
-            .take_unsaved_text()
-            .map(|unsaved| (path.clone(), unsaved));
+        let current_path = tab
+            .pending_file
+            .as_ref()
+            .map(|pending| pending.path.clone())
+            .or_else(|| tab.runtime.selected_path().map(Path::to_path_buf));
+        let taken = tab.runtime.take_unsaved_text();
+        tab.carried_text = match (taken, tab.carried_text.take()) {
+            (Some(unsaved), _) => Some((path.clone(), unsaved)),
+            (None, Some((carried_path, unsaved)))
+                if current_path.as_deref() == Some(carried_path.as_path()) =>
+            {
+                Some((path.clone(), unsaved))
+            }
+            (None, other) => other,
+        };
         let task = repository_task(
             tab.runtime
                 .update(RepositoryAction::BackToFiles { card: tab.id }),
@@ -1450,10 +1461,15 @@ impl Editor {
             return Task::none();
         };
         // Still on its way.
-        if tab.pending_file.is_some() || tab.runtime.selected_path().is_none() {
+        if tab.pending_file.is_some() {
             return Task::none();
         }
         if tab.runtime.selected_path() == Some(path.as_path()) {
+            // The selected file is still being read (for example, a watcher
+            // event arrived during the initial read and queued a re-read).
+            if tab.runtime.document_opening() {
+                return Task::none();
+            }
             let (path, unsaved) = tab.carried_text.take().expect("checked above");
             if tab.runtime.carry_unsaved_text(&path, &unsaved) {
                 return Task::none();

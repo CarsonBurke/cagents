@@ -547,6 +547,8 @@ pub(super) struct Described {
     /// and the repository that is in.
     pub(super) head: Option<GitHubRepoKey>,
     pub(super) finished_at_unix_ms: Option<u64>,
+    /// When it was read alone, which can be long ago while GitHub is failing.
+    pub(super) looked_up_at_unix_ms: Option<u64>,
     /// Why GitHub could not be asked just now. Without a reason, having no
     /// `pull_request` means that GitHub shows none, which it also says of a
     /// repository that was deleted or that this account can't see.
@@ -560,8 +562,24 @@ impl From<&crate::github::PullRequest> for Described {
             branch: Some(found.head_ref_name.clone()),
             head: found.head_repository_key(),
             finished_at_unix_ms: finished_at(found),
+            looked_up_at_unix_ms: None,
             error: None,
         }
+    }
+}
+
+impl Described {
+    /// Whether this answer about the pull request alone is newer than what the
+    /// board lists for it, read at `listed_at` as `read` says.
+    pub(super) fn is_newer_than(
+        &self,
+        listed: &crate::github::PullRequest,
+        read: Option<Read>,
+        listed_at: Option<u64>,
+    ) -> bool {
+        self.pull_request.as_ref().is_some_and(|found| {
+            is_newer_than_listed(found, self.looked_up_at_unix_ms, listed, read, listed_at)
+        })
     }
 }
 
@@ -1304,10 +1322,32 @@ enum Newest<'a> {
     Observed(&'a Observed, &'a PullRequest),
 }
 
-/// The newer of what the board lists for `key` and what a lookup found. The
-/// later `updatedAt` is newer, whichever was read last, since the listing may
-/// be shared or lag; checks move without it, so of equal ones the later read
-/// is.
+/// Whether `found`, which a lookup of the pull request itself read at
+/// `looked_up_at`, is newer than what the board lists for it, read at
+/// `listed_at` as `read` says. The later `updatedAt` is newer, whichever was
+/// read last, since the listing may be shared or lag; checks move without it,
+/// so of equal ones the later read is.
+fn is_newer_than_listed(
+    found: &PullRequest,
+    looked_up_at: Option<u64>,
+    listed: &crate::github::PullRequest,
+    read: Option<Read>,
+    listed_at: Option<u64>,
+) -> bool {
+    let updated = |at: &str| at.parse::<jiff::Timestamp>().ok();
+    let other_account = read
+        .zip(found.read)
+        .is_some_and(|(read, found)| read.reader != found.reader);
+    if other_account {
+        // What another account saw says nothing of this one's, so the
+        // account in use now is the one to show.
+        looked_up_at > listed_at
+    } else {
+        (updated(&found.updated_at), looked_up_at) > (updated(&listed.updated_at), listed_at)
+    }
+}
+
+/// The newer of what the board lists for `key` and what a lookup found.
 fn newest<'a>(
     project: Option<&'a ProjectFacts>,
     key: &PullRequestKeyOrd,
@@ -1322,7 +1362,6 @@ fn newest<'a>(
         .and_then(|observation| Some((observation, observation.pull_request.as_ref()?)));
     match (listed, observation) {
         (Some((project, listed)), Some((observation, found))) => {
-            let updated = |at: &str| at.parse::<jiff::Timestamp>().ok();
             let read = project
                 .snapshot
                 .as_deref()
@@ -1330,17 +1369,7 @@ fn newest<'a>(
             let listed_at = read.map(|read| read.at_unix_ms);
             let listed_at = listed_at.or(project.synced_at_unix_ms);
             let looked_up_at = observation.observed_at_unix_ms;
-            let other_account = read
-                .zip(found.read)
-                .is_some_and(|(read, found)| read.reader != found.reader);
-            let newer = if other_account {
-                // What another account saw says nothing of this one's, so
-                // the account in use now is the one to show.
-                looked_up_at > listed_at
-            } else {
-                (updated(&found.updated_at), looked_up_at)
-                    > (updated(&listed.updated_at), listed_at)
-            };
+            let newer = is_newer_than_listed(found, looked_up_at, listed, read, listed_at);
             Some(if newer {
                 Newest::Observed(observation, found)
             } else {
@@ -1431,6 +1460,16 @@ impl Handle {
         if unlocated {
             self.input_changed(conversation);
         }
+    }
+
+    /// What is known of `sessions` beside what their providers report changed,
+    /// so the board and who holds its work are told again at once.
+    pub(in crate::host) fn standings_changed(&self, sessions: &[TerminalId]) {
+        for &session in sessions {
+            self.0.holders.wake(session);
+        }
+        self.0.send_back.signal.notify();
+        self.0.publisher.notify();
     }
 
     pub(in crate::host) fn input_changed(&self, conversation: TerminalId) {
@@ -2303,6 +2342,7 @@ impl Handle {
             branch,
             head,
             finished_at_unix_ms: read.finished_at_unix_ms,
+            looked_up_at_unix_ms: read.observed_at_unix_ms,
             error,
         }
     }
@@ -2312,6 +2352,9 @@ impl Handle {
     pub(super) fn age_observations(&self, by: Duration) {
         for read in self.conversations().observed.values_mut() {
             read.checked = read.checked.and_then(|checked| checked.checked_sub(by));
+            read.observed_at_unix_ms = read
+                .observed_at_unix_ms
+                .map(|at| at.saturating_sub(u64::try_from(by.as_millis()).unwrap()));
         }
     }
 

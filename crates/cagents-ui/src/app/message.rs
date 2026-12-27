@@ -108,6 +108,11 @@ pub enum Message {
         lost: Vec<source_control_binding::LostDiscard>,
         result: Result<Vec<crate::repository::SavedDiscard>, String>,
     },
+    /// What discards from before this window kept.
+    KeptDiscardsRead {
+        key: ActiveWorktreeKey,
+        result: Result<crate::repository::KeptDiscards, String>,
+    },
     /// Undoing the discard `recovery` names finished.
     SourceControlDiscardUndone {
         key: ActiveWorktreeKey,
@@ -230,6 +235,9 @@ pub enum Message {
         project_id: ProjectId,
         result: Result<Vec<(PathBuf, StatusSnapshot)>, String>,
     },
+    /// Typing in the sidebar's search paused, so the device's checkouts it
+    /// found can be read.
+    DeviceStatusesSearchSettled,
     /// The GitHub repository an opening project's remotes name, ahead of
     /// what gh says of it.
     RepositoryIdentified {
@@ -516,6 +524,15 @@ pub enum Message {
     },
     /// A surface's scale changed. Only the main window's counts.
     WindowScaleFactorChanged(window::Id, f32),
+    /// A surface's first native geometry. `position`, when reported (macOS,
+    /// X11), is in display logical coordinates (`outer_position / display_scale`,
+    /// independent of the in-app `ui_scale`), whereas `size` is in UI logical
+    /// coordinates.
+    WindowOpened {
+        window: window::Id,
+        position: Option<iced::Point>,
+        size: iced::Size,
+    },
     /// A surface's logical size. Only the main window's is the size the
     /// application lays itself out in.
     WindowResized {
@@ -848,9 +865,11 @@ pub enum Message {
     },
     /// Opens or closes the focused pane's inspector.
     ToggleContextInspector,
-    /// Closes the inspector of every pane in the strip if any is open, and
-    /// opens them all otherwise.
+    /// Closes every pane's inspector if any in the strip is open, and opens
+    /// them all otherwise.
     ToggleAllInspectors,
+    /// Opens or closes every pane's inspector, as a press leaves this one's.
+    ToggleInspectorsFrom(CardId),
     /// Opens or closes this pane's inspector.
     TogglePaneInspector(CardId),
     /// Collapses this pane's inspector from over its content.
@@ -974,7 +993,7 @@ pub enum Message {
         registry: uuid::Uuid,
         kept: bool,
     },
-    /// The person left a background run's pane that was held only for them.
+    /// The person left a run's pane that was held only for them.
     AutomationPaneLeft,
     /// The saved commands: their cached list and the pane's Commands view.
     Commands(command_ui::Action),

@@ -528,6 +528,11 @@ impl<'a, Message: 'a + Clone> Widget<Message, crate::Theme, crate::Renderer>
                     style.border_width = focused.border_width;
                     style.border_color = focused.border_color;
                 }
+                // A soft focus fill applied to a quiet button must stay
+                // visible while it is disabled so keyboard focus is never lost.
+                if focused.background != resting.background {
+                    style.background = focused.background;
+                }
                 style
             } else {
                 disabled

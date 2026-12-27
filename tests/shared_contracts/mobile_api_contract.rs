@@ -1020,6 +1020,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     }),
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1529,6 +1530,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: false,
                     terminal_watchable: true,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1560,6 +1562,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1591,6 +1594,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),
@@ -1655,6 +1659,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: Some(vec![Project {
                     id: "/home/person/cagents/.git".into(),
@@ -1708,6 +1713,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         agent: None,
                         watchable: true,
                         terminal_watchable: false,
+                        saved_request: None,
                     },
                     Session {
                         id: "5c0e9b7a-1d2f-4a3b-8c4d-6e7f8a9b0c1d".into(),
@@ -1739,6 +1745,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                         agent: None,
                         watchable: true,
                         terminal_watchable: false,
+                        saved_request: None,
                     },
                 ],
                 projects: None,
@@ -1806,6 +1813,41 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     failure: None,
                     limit: None,
                     active_at: Some(1_700_000_000_000),
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                    saved_request: None,
+                }],
+                projects: None,
+            })),
+        ),
+        (
+            "event sessions with a saved request",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Write the release notes".into()),
+                    project: None,
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: None,
+                    activity: Activity::Waiting,
+                    waiting_for: Some(WaitingFor::Approval),
+                    background: None,
+                    standing: None,
+                    request: None,
+                    saved_request: Some(
+                        "Decide on your computer: Save the command “Release notes”".into(),
+                    ),
+                    exited: false,
+                    failure: None,
+                    limit: None,
+                    active_at: None,
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
@@ -3199,6 +3241,82 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             }),
         ),
         (
+            "welcome steward",
+            server(ServerLine::Welcome(Welcome {
+                computers: Vec::new(),
+                api: 1,
+                server_version: "0.3.5".into(),
+                host: Some("desktop".into()),
+                conversation_details: true,
+                service: None,
+                now: None,
+                features: vec![
+                    Feature::ConversationDetails,
+                    Feature::StartWork,
+                    Feature::Work,
+                    Feature::Steward,
+                ],
+                push: None,
+                withheld: Vec::new(),
+            })),
+        ),
+        (
+            "work.stewarding",
+            request(
+                87,
+                Call::ReadStewarding {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.steward",
+            request(
+                87,
+                Call::StewardWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "work.unsteward",
+            request(
+                87,
+                Call::UnstewardWork {
+                    item: "5f0c6b7e5a108d4f2a8e3c554b8e9d2a".into(),
+                },
+            ),
+        ),
+        (
+            "ok work stewarding",
+            server(ServerLine::Ok {
+                id: 87,
+                reply: Reply {
+                    stewarding: Some(Box::new(Stewarding {
+                        state: Some(StewardState::Queued),
+                        text: "Steward: Queued 2".into(),
+                        notes: vec!["“Nightly” takes it when its turn comes".into()],
+                        can_mark: false,
+                        can_remove: true,
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
+            "ok work stewarding of one not in the queue",
+            server(ServerLine::Ok {
+                id: 87,
+                reply: Reply {
+                    stewarding: Some(Box::new(Stewarding {
+                        can_mark: true,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            }),
+        ),
+        (
             "welcome history",
             server(ServerLine::Welcome(Welcome {
                 computers: Vec::new(),
@@ -3688,6 +3806,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     agent: None,
                     watchable: true,
                     terminal_watchable: false,
+                    saved_request: None,
                 }],
                 projects: None,
             })),

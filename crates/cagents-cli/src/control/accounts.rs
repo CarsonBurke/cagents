@@ -32,7 +32,7 @@ pub(super) fn hosted_refusal(command: &AccountCommand) -> Option<AppError> {
         | AccountCommand::RemovalPlan { .. }
         | AccountCommand::Archive { .. } => Some(AppError::new(
             "permission_denied",
-            "Account changes require your own terminal. A terminal inside cagents doesn't count: a person must run this command from a system terminal outside cagents.",
+            needs_full_approvals("change accounts"),
         )),
         _ => None,
     }
@@ -320,7 +320,7 @@ fn human(
             for remaining in &account.remaining {
                 lines.push(format!(
                     "  {}: {}% left; {}{}",
-                    remaining.window.label,
+                    cagents::account::display_window_label(&remaining.window),
                     cagents::account::percent_left(remaining.window.used),
                     match remaining.window.resets_at.filter(|at| *at >= 0) {
                         Some(at) => {

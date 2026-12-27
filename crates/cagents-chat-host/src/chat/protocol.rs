@@ -23,7 +23,9 @@ mod protobuf;
 mod recorded_mode;
 mod saved;
 mod saved_plan;
+pub(crate) mod session_core;
 mod spill;
+pub(crate) mod stop_causes;
 mod terminal_output;
 
 pub use acp::AntigravityTranscriptHome;
@@ -104,9 +106,7 @@ fn refuses_for_good(error: &Value) -> bool {
 /// The stops updates made, which their providers record as they would the
 /// person's own.
 fn turns_stopped_by_updates() -> HashSet<String> {
-    saved::root().map_or_else(HashSet::new, |root| {
-        crate::update::stopped_turns::load(&root)
-    })
+    saved::root().map_or_else(HashSet::new, |root| crate::stopped_turns::load(&root))
 }
 
 /// The step that shows context a hook added for the model, whichever
@@ -840,6 +840,19 @@ pub enum ExecutionCapture {
     },
 }
 
+/// What a stop does to a turn the provider began by itself after the turn it was
+/// asked during, or between two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReach {
+    /// The turn is none of the stop's.
+    Missed,
+    /// The turn may be the stop's to end: whose it is, or whether the provider
+    /// took the stop, isn't known yet.
+    Open,
+    /// The stop was sent to the turn.
+    Reached,
+}
+
 #[derive(Debug)]
 pub struct HistoryAppend {
     pub after: Option<String>,
@@ -856,6 +869,24 @@ pub struct ServerIdentity {
     pub user_agent: String,
     pub canonical_home: PathBuf,
     pub reported_home: String,
+}
+impl ServerIdentity {
+    /// Whether both are what one server said of itself, to whichever clients.
+    ///
+    /// Codex ends its user agent with the name and version of the client that
+    /// asks, as in "cagents/0.179.0 (Linux; x86_64) unknown (cagents; 0.2.21)",
+    /// so the next version of cagents hears another one from the same server.
+    /// Its system can also be updated beneath it. The program and its version,
+    /// which come first, stay the server's own for as long as it runs.
+    pub fn is_same_server(&self, other: &Self) -> bool {
+        fn program(identity: &ServerIdentity) -> Option<&str> {
+            identity.user_agent.split_whitespace().next()
+        }
+        self.canonical_home == other.canonical_home
+            && self.reported_home == other.reported_home
+            && program(self).is_some()
+            && program(self) == program(other)
+    }
 }
 /// What became of a stop an adapter held, unsent, until the provider named
 /// the turn it was for.
@@ -1331,6 +1362,11 @@ pub trait Adapter: Send {
     fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
         self.command(Command::LoadEarlier).map(Some)
     }
+    /// Keeps that `by` stopped the turn whose marker is `marker`, so that the
+    /// marker says so wherever the conversation is read again. A provider
+    /// whose transcript leaves no such marker keeps nothing.
+    fn remember_stop(&mut self, _marker: &str, _by: &crate::chat::StopCause) {}
+
     /// A Stop requested through the chat surface. Adapters report reader
     /// attribution only for an exact Stop they can confirm.
     fn interrupt_by_reader(&mut self) -> Result<Step, String> {
@@ -1405,6 +1441,11 @@ pub trait Adapter: Send {
     /// with it, so it waits.
     fn stop_unconfirmed(&self) -> bool {
         false
+    }
+    /// What the last stop does to the turn under way, when that turn began
+    /// after the one it was asked during had ended.
+    fn stop_reach(&self) -> StopReach {
+        StopReach::Missed
     }
     /// Whether the provider says it is compacting the conversation now, by
     /// itself or when asked to: the snapshot's `compacting`, which tells the
@@ -1606,7 +1647,7 @@ pub trait Adapter: Send {
 
 /// Keeps the submitted input alongside the projection shown while it waits.
 /// Most messages fit in the projection, so they need no separate text.
-struct QueuedInput {
+pub(crate) struct QueuedInput {
     preview: super::QueuedMessage,
     full_text: Option<String>,
 }
@@ -1846,14 +1887,17 @@ pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>)
     create_history_for_start(launch).map_err(|error| error.to_string())
 }
 
-/// A reader of about the last `bytes` of a saved Claude conversation. It fails
-/// rather than show a page that needs anything earlier; [`create_history`]
-/// reads those.
-pub fn create_claude_history_ending(
+/// A reader of only the pages of a saved Claude conversation. Unlike
+/// [`create_history`], it doesn't say the conversation's saved title, which
+/// takes a read of the whole transcript however little of it a page needs.
+///
+/// With an `ending`, it reads about that many of the last bytes, and fails
+/// rather than show a page that needs anything earlier; one without reads those.
+pub fn create_claude_history_pages(
     launch: &Launch,
-    bytes: u64,
+    ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
-    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+    claude::create_history_pages(launch, ending).map_err(|error| error.to_string())
 }
 
 /// How much of the end of a Claude transcript of `length` bytes to try before
@@ -1937,6 +1981,9 @@ pub fn align_resume_identity(launch: &mut Launch) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod conformance_tests;
 
 #[cfg(test)]
 mod fixture_workspace_tests;

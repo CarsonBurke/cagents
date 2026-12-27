@@ -37,6 +37,7 @@ who knows one still finds what they want.
   channel says which chats close, where to open them again, and what is gone.
 - Give a value the way people say it: "Half the window", not "0.5×".
 - A setting needs a sentence beneath it only when that sentence would change
-  what someone chooses. A greyed control says what would make it usable.
+  what someone chooses. Make it one short sentence and leave the rest to the
+  guides. A greyed control says what would make it usable.
 - An error says what to do next. Identifiers, protocol names and file
   descriptors belong in the log.

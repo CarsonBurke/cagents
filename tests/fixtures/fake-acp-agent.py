@@ -180,6 +180,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
   quota-hangs        Antigravity's `/usage` stalls until the probe times out
   quota-gemini-exhausted      Antigravity's Gemini pool has reached its limit
   quota-third-party-exhausted Antigravity's Claude and GPT pool has reached its limit
+  quota-usage.json   custom Antigravity `/usage` groups JSON (buckets may pass
+                     `remaining` and `reset_in` seconds relative to now)
   child-command-seconds  hold an approved subagent command for 0 to 30 seconds
                          (default 2), to capture its live state
 
@@ -317,6 +319,13 @@ def send(value):
     with out_lock:
         sys.stdout.write(json.dumps(value) + "\n")
         sys.stdout.flush()
+
+
+def keep(stream):
+    """Has the disk keep a record as Muse does. The daemon does so for the database
+    that Antigravity writes, which these files stand in for."""
+    stream.flush()
+    os.fsync(stream.fileno())
 
 
 def noise(text):
@@ -506,6 +515,7 @@ class Session:
                   "payload": payload}
         with open_fixture_write("session log", self.muse_folder() / "session.jsonl", "a") as log:
             log.write(json.dumps(record) + "\n")
+            keep(log)
 
     def hold_presence(self):
         """Locks the conversation as the agent does while it has it open."""
@@ -543,6 +553,7 @@ class Session:
         if path is not None:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
+                keep(saved)
 
     def modes(self):
         modes = AGY_MODES if SHAPE == "agy" else MUSE_MODES
@@ -1756,6 +1767,7 @@ class Agent:
                              "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
         with atomic_fixture_write("FAKE_ACP_STATE", Path(STATE) / "index.json") as saved:
             json.dump(index, saved)
+            keep(saved)
 
 
 def work_diffs(name, arguments):
@@ -1822,18 +1834,43 @@ def antigravity_usage():
                 "remaining_fraction": remaining,
                 "reset_time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))}
 
-    gemini = 0.0 if marked("quota-gemini-exhausted") else 0.81
-    third_party = 0.0 if marked("quota-third-party-exhausted") else 0.42
-    groups = [
-        {"name": "Gemini Models", "buckets": [
-            bucket("gemini", "weekly", gemini, 4 * 86400),
-            bucket("gemini", "5h", 0.65, 2 * 3600),
-        ]},
-        {"name": "Claude and GPT models", "buckets": [
-            bucket("3p", "weekly", third_party, 5 * 86400),
-            bucket("3p", "5h", 0.14, 3 * 3600),
-        ]},
-    ]
+    custom = Path(MARKS) / "quota-usage.json"
+    if custom.is_file():
+        spec = json.loads(custom.read_text())
+        names = {"5h": "Five Hour Limit Remaining", "weekly": "Weekly Limit Remaining"}
+        groups = []
+        for group in spec.get("groups", []):
+            buckets = []
+            for entry in group.get("buckets", []):
+                window = entry["window"]
+                remaining = float(entry.get("remaining_fraction", entry.get("remaining", 1.0)))
+                if "reset_time" in entry:
+                    reset_time = entry["reset_time"]
+                else:
+                    reset_in = float(entry.get("reset_in", 0))
+                    reset = now + reset_in if remaining < 1 else 0
+                    reset_time = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(reset))
+                buckets.append({
+                    "id": entry["id"],
+                    "name": entry.get("name") or names.get(window, window),
+                    "window": window,
+                    "remaining_fraction": remaining,
+                    "reset_time": reset_time,
+                })
+            groups.append({"name": group["name"], "buckets": buckets})
+    else:
+        gemini = 0.0 if marked("quota-gemini-exhausted") else 0.81
+        third_party = 0.0 if marked("quota-third-party-exhausted") else 0.42
+        groups = [
+            {"name": "Gemini Models", "buckets": [
+                bucket("gemini", "weekly", gemini, 4 * 86400),
+                bucket("gemini", "5h", 0.65, 2 * 3600),
+            ]},
+            {"name": "Claude and GPT models", "buckets": [
+                bucket("3p", "weekly", third_party, 5 * 86400),
+                bucket("3p", "5h", 0.14, 3 * 3600),
+            ]},
+        ]
     send({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": groups}}})
     return 0
 

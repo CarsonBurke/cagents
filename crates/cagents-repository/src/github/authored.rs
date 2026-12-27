@@ -1,7 +1,9 @@
 //! The Work board's listing of the user's own pull requests. The initial
 //! request reads the viewer and both searches, then the open search pages
-//! through the remaining review and check state.
-use std::collections::HashSet;
+//! through the remaining review and check state. A listing read not long after
+//! another compares with it instead: one request says what each open pull
+//! request's checks come to, and only those that moved are listed again.
+use std::collections::{BTreeMap, HashSet};
 
 use super::*;
 
@@ -40,13 +42,44 @@ const MORE_CHECKS: &str = concat!(
 /// Open pull requests read per request. Each brings its review and check
 /// state, so a page at a time bounds what one query asks GitHub to compute.
 const OPEN_PAGE: usize = 10;
+/// Those summarized at a time. A page is one request of one point either way,
+/// and one of fifty has taken GitHub half the ten seconds it allows.
+const SUMMARY_PAGE: usize = 25;
+
+/// How the viewer's open pull requests are read: the operation that asks for
+/// the first page of them, the one for each further page, what both select of
+/// each beside its identity, and how many a page holds.
+struct OpenRead {
+    first: &'static str,
+    further: &'static str,
+    state: &'static str,
+    page: usize,
+}
+
+const LISTED: OpenRead = OpenRead {
+    first: "CagentsAuthoredPullRequests",
+    further: "CagentsAuthoredOpenPullRequests",
+    state: REVIEW,
+    page: OPEN_PAGE,
+};
+const SUMMARIZED: OpenRead = OpenRead {
+    first: "CagentsAuthoredSummaries",
+    further: "CagentsAuthoredSummariesPage",
+    state: SUMMARY,
+    page: SUMMARY_PAGE,
+};
+
 /// The search of the viewer's open pull requests, one page of them from
-/// `$openCursor`, with their review and check state.
-fn open_search() -> String {
+/// `$openCursor`, with `state` of each beside its identity.
+fn open_search(state: &str) -> String {
     format!(
-        "open:search(query:$open,type:ISSUE,first:$openLimit,after:$openCursor){{pageInfo{{hasNextPage endCursor}} nodes{{...on PullRequest{{{IDENTITY} {REVIEW}}}}}}}"
+        "open:search(query:$open,type:ISSUE,first:$openLimit,after:$openCursor){{pageInfo{{hasNextPage endCursor}} nodes{{...on PullRequest{{{IDENTITY} {state}}}}}}}"
     )
 }
+/// Review state and what the checks come to, without naming them: how many
+/// there are of each kind in each state. GitHub counts them far faster than it
+/// lists them, so one request asks about many pull requests.
+const SUMMARY: &str = "mergeable mergeStateStatus reviewDecision commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:1){totalCount checkRunCountsByState{state count} statusContextCountsByState{state count}}}}}}";
 /// Pages of checks read for one pull request, the first included: a
 /// thousand checks. GitHub's state of the rollup covers any beyond.
 const CHECK_PAGES: usize = 10;
@@ -72,12 +105,45 @@ impl<E: ProcessExecutor> GitHubService<E> {
         all: u16,
         cancellation: &CancellationToken,
     ) -> Result<AuthoredPullRequests, GitHubError> {
+        self.read_authored(repository, open, all, None, cancellation)
+    }
+
+    /// As [`Self::authored_pull_requests`], reading again only the checks that
+    /// moved since `known` was listed. An open pull request keeps those it had
+    /// while GitHub dates it the same, at the same commit, and counts as many
+    /// checks in each state. Runs only finish within a commit, so the same
+    /// counts are the same checks, but for two run again that trade places
+    /// between reads: a caller lists every check now and then.
+    pub fn authored_pull_requests_since(
+        &self,
+        repository: &GitHubRepoKey,
+        open: u16,
+        all: u16,
+        known: &[PullRequest],
+        cancellation: &CancellationToken,
+    ) -> Result<AuthoredPullRequests, GitHubError> {
+        self.read_authored(repository, open, all, Some(known), cancellation)
+    }
+
+    fn read_authored(
+        &self,
+        repository: &GitHubRepoKey,
+        open: u16,
+        all: u16,
+        known: Option<&[PullRequest]>,
+        cancellation: &CancellationToken,
+    ) -> Result<AuthoredPullRequests, GitHubError> {
         repository.validate()?;
         let open = usize::from(open.clamp(1, 100));
-        let first_page = open.min(OPEN_PAGE);
+        let reading = if known.is_some() {
+            &SUMMARIZED
+        } else {
+            &LISTED
+        };
         let query = format!(
-            "query CagentsAuthoredPullRequests($owner:String!,$name:String!,$open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{nameWithOwner}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
-            open_search()
+            "query {}($owner:String!,$name:String!,$open:String!,$all:String!,$openLimit:Int!,$allLimit:Int!,$openCursor:String){{viewer{{login}} repository(owner:$owner,name:$name){{nameWithOwner}} {} all:search(query:$all,type:ISSUE,first:$allLimit){{nodes{{...on PullRequest{{{IDENTITY}}}}}}}}}",
+            reading.first,
+            open_search(reading.state)
         );
         let search = format!(
             "repo:{}/{} is:pr author:@me sort:updated-desc",
@@ -93,7 +159,10 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 ("name", repository.name.as_str().into()),
                 ("open", open_query.as_str().into()),
                 ("all", search.into()),
-                ("openLimit", GraphQlValue::Int(first_page as i64)),
+                (
+                    "openLimit",
+                    GraphQlValue::Int(open.min(reading.page) as i64),
+                ),
                 ("allLimit", GraphQlValue::Int(all.clamp(1, 100).into())),
             ],
             cancellation,
@@ -115,8 +184,19 @@ impl<E: ProcessExecutor> GitHubService<E> {
             .ok_or_else(|| {
                 GitHubError::Inspection("GitHub returned no all-state pull request search".into())
             })?;
-        let mut open =
-            self.read_open_pages(repository, &open_query, open, &viewer, data, cancellation)?;
+        let mut open = self.read_open_pages(
+            repository,
+            reading,
+            &open_query,
+            open,
+            &viewer,
+            data,
+            cancellation,
+        )?;
+        let kept = match known {
+            Some(known) => self.read_moved_checks(repository, known, &mut open, cancellation)?,
+            None => BTreeMap::new(),
+        };
         let mut failed_check_pages = HashSet::new();
         for node in &mut open {
             if let Err(error) = self.read_more_checks(repository, node, None, cancellation) {
@@ -125,7 +205,15 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 failed_check_pages.extend(number);
             }
         }
-        let open = decode_authored(open, true, repository)?;
+        let mut open = decode_authored(open, true, repository)?;
+        for pull_request in &mut open {
+            if let Some(known) = kept.get(&pull_request.number) {
+                pull_request.summary.clone_from(&known.summary);
+                pull_request
+                    .status_check_rollup
+                    .clone_from(&known.status_check_rollup);
+            }
+        }
         let all = decode_authored(all, false, repository)?;
         super::record_discovered_pull_requests(
             repository,
@@ -141,9 +229,77 @@ impl<E: ProcessExecutor> GitHubService<E> {
         })
     }
 
+    /// Lists and describes again those of the summarized pull requests in
+    /// `nodes` whose checks moved since `known`, and returns of `known` the
+    /// ones the others keep theirs from.
+    fn read_moved_checks<'a>(
+        &self,
+        repository: &GitHubRepoKey,
+        known: &'a [PullRequest],
+        nodes: &mut [serde_json::Value],
+        cancellation: &CancellationToken,
+    ) -> Result<BTreeMap<u64, &'a PullRequest>, GitHubError> {
+        let known = known
+            .iter()
+            .map(|known| (known.number, known))
+            .collect::<BTreeMap<_, _>>();
+        let mut kept = BTreeMap::new();
+        let mut moved = Vec::new();
+        for node in nodes {
+            let number = listed_number(node)?;
+            match known.get(&number) {
+                Some(known) if keeps_checks(node, known) => {
+                    kept.insert(number, *known);
+                }
+                _ => moved.push((number, node)),
+            }
+        }
+        for batch in moved.chunks_mut(OPEN_PAGE) {
+            let names = (0..batch.len())
+                .map(|index| format!("p{index}"))
+                .collect::<Vec<_>>();
+            let mut variables = vec![
+                ("owner", repository.owner.as_str().into()),
+                ("name", repository.name.as_str().into()),
+            ];
+            let mut parameters = String::new();
+            let mut objects = String::new();
+            for (name, (number, _)) in names.iter().zip(&*batch) {
+                let number = i32::try_from(*number)
+                    .map_err(|_| GitHubError::Inspection(INVALID_NUMBER.into()))?;
+                variables.push((name.as_str(), GraphQlValue::Int(number.into())));
+                parameters.push_str(&format!(",${name}:Int!"));
+                objects.push_str(&format!(
+                    " {name}:pullRequest(number:${name}){{{IDENTITY} {REVIEW}}}"
+                ));
+            }
+            let mut data = self.graphql(
+                repository,
+                &format!(
+                    "query CagentsAuthoredChecks($owner:String!,$name:String!{parameters}){{repository(owner:$owner,name:$name){{{}}}}}",
+                    objects.trim_start()
+                ),
+                variables,
+                cancellation,
+            )?;
+            for (name, (number, node)) in names.iter().zip(batch) {
+                let listed = data
+                    .pointer_mut(&format!("/repository/{name}"))
+                    .map(serde_json::Value::take)
+                    .unwrap_or_default();
+                if listed_number(&listed)? != *number {
+                    return Err(GitHubError::Inspection(INVALID_NUMBER.into()));
+                }
+                **node = listed;
+            }
+        }
+        Ok(kept)
+    }
+
     fn read_open_pages(
         &self,
         repository: &GitHubRepoKey,
+        reading: &OpenRead,
         search: &str,
         limit: usize,
         viewer: &str,
@@ -151,15 +307,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
         cancellation: &CancellationToken,
     ) -> Result<Vec<serde_json::Value>, GitHubError> {
         let query = format!(
-            "query CagentsAuthoredOpenPullRequests($open:String!,$openLimit:Int!,$openCursor:String){{viewer{{login}} {}}}",
-            open_search()
+            "query {}($open:String!,$openLimit:Int!,$openCursor:String){{viewer{{login}} {}}}",
+            reading.further,
+            open_search(reading.state)
         );
         let mut nodes = Vec::with_capacity(limit);
         let mut numbers = HashSet::new();
         let mut cursors = HashSet::new();
         // The search can move while paging. Allow one extra page for overlap
         // while bounding the requests even if subsequent pages add no rows.
-        for pages_left in (1..=limit.div_ceil(OPEN_PAGE) + 1).rev() {
+        for pages_left in (1..=limit.div_ceil(reading.page) + 1).rev() {
             let page: Connection<serde_json::Value> = serde_json::from_value(
                 data.get_mut("open")
                     .map(serde_json::Value::take)
@@ -171,13 +328,11 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 ))
             })?;
             for node in page.nodes {
-                let Some(number) = node.get("number") else {
+                // A search result that is not a pull request selects no fields.
+                if node.get("number").is_none() {
                     continue;
-                };
-                let number = number.as_u64().ok_or_else(|| {
-                    GitHubError::Inspection("GitHub returned an invalid pull request number".into())
-                })?;
-                if numbers.insert(number) {
+                }
+                if numbers.insert(listed_number(&node)?) {
                     nodes.push(node);
                     if nodes.len() == limit {
                         return Ok(nodes);
@@ -203,7 +358,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                     ("open", search.into()),
                     (
                         "openLimit",
-                        GraphQlValue::Int((limit - nodes.len()).min(OPEN_PAGE) as i64),
+                        GraphQlValue::Int((limit - nodes.len()).min(reading.page) as i64),
                     ),
                     ("openCursor", cursor.into()),
                 ],
@@ -295,6 +450,64 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
         Ok(())
     }
+}
+
+const INVALID_NUMBER: &str = "GitHub returned an invalid pull request number";
+
+fn listed_number(node: &serde_json::Value) -> Result<u64, GitHubError> {
+    node["number"]
+        .as_u64()
+        .ok_or_else(|| GitHubError::Inspection(INVALID_NUMBER.into()))
+}
+
+/// Whether `known` lists every check of an open pull request that `node`, a
+/// row read with [`SUMMARY`], only counts, and describes it as it still is.
+fn keeps_checks(node: &serde_json::Value, known: &PullRequest) -> bool {
+    let Some(listed) = known.status_check_rollup.as_deref() else {
+        return false;
+    };
+    let rollup = node.pointer("/commits/nodes/0/commit/statusCheckRollup");
+    let verdict = rollup.and_then(|rollup| rollup["state"].as_str());
+    known.state.0 == "OPEN"
+        && !known.head_ref_oid.is_empty()
+        && node["headRefOid"].as_str() == Some(known.head_ref_oid.as_str())
+        && node["updatedAt"].as_str() == Some(known.updated_at.as_str())
+        && verdict
+            == known
+                .status_check_state
+                .as_ref()
+                .map(|state| state.0.as_str())
+        && !known.has_unlisted_checks()
+        && rollup.map(counted_checks).unwrap_or_default() == listed_checks(listed)
+}
+
+/// How many check runs and how many commit statuses are in each state, as
+/// GitHub counts them.
+type CheckCounts<'a> = [BTreeMap<&'a str, u64>; 2];
+
+fn counted_checks(rollup: &serde_json::Value) -> CheckCounts<'_> {
+    ["checkRunCountsByState", "statusContextCountsByState"].map(|field| {
+        rollup["contexts"][field]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|counted| Some((counted["state"].as_str()?, counted["count"].as_u64()?)))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    })
+}
+
+/// The same of a list of them.
+fn listed_checks(listed: &[PullRequestCheckRollup]) -> CheckCounts<'_> {
+    let mut counts = CheckCounts::default();
+    for check in listed {
+        let kind = match check {
+            PullRequestCheckRollup::CheckRun { .. } => 0,
+            PullRequestCheckRollup::StatusContext { .. } => 1,
+        };
+        *counts[kind].entry(check.state().0.as_str()).or_default() += 1;
+    }
+    counts
 }
 
 fn viewer_login(data: &serde_json::Value) -> Result<&str, GitHubError> {
@@ -874,6 +1087,241 @@ mod tests {
         let (listing, commands) = read(vec![first, last]);
         assert_eq!(listing.open.len(), 13);
         assert_eq!(commands.len(), 2);
+    }
+
+    /// A forge with `rows`, each its number, commit, date and checks, that
+    /// answers a full listing, a comparison or one of moved checks, noting
+    /// which and, of the last, the numbers asked about.
+    struct Counting {
+        rows: Vec<(u64, char, &'static str, Vec<serde_json::Value>)>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl ProcessExecutor for Counting {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            let arguments = command
+                .arguments
+                .iter()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>();
+            let query = arguments
+                .iter()
+                .find_map(|argument| argument.strip_prefix("query=query "))
+                .unwrap();
+            let operation = query.split('(').next().unwrap();
+            let further = operation == "CagentsAuthoredSummariesPage";
+            let compares = further || operation == "CagentsAuthoredSummaries";
+            let row =
+                |(number, commit, updated, checks): &(u64, char, &str, Vec<serde_json::Value>)| {
+                    let mut row = node(*number, "OPEN");
+                    row["headRefOid"] = commit.to_string().repeat(40).into();
+                    row["updatedAt"] = (*updated).into();
+                    let mut contexts = serde_json::json!({"totalCount": checks.len()});
+                    if compares {
+                        let count = |kind: &str| {
+                            let mut counts = serde_json::Map::new();
+                            counts.insert("STALE".into(), 0.into());
+                            for check in checks.iter().filter(|check| check["__typename"] == kind) {
+                                let state = ["conclusion", "state", "status"]
+                                    .iter()
+                                    .find_map(|field| check[*field].as_str())
+                                    .unwrap();
+                                let before = counts.get(state).and_then(|count| count.as_u64());
+                                counts.insert(state.into(), (before.unwrap_or(0) + 1).into());
+                            }
+                            counts
+                            .into_iter()
+                            .map(|(state, count)| {
+                                serde_json::json!({"state": state, "count": count})
+                            })
+                            .collect::<Vec<_>>()
+                        };
+                        contexts["checkRunCountsByState"] = count("CheckRun").into();
+                        contexts["statusContextCountsByState"] = count("StatusContext").into();
+                    } else {
+                        row["body"] = format!("What {number} does.").into();
+                        contexts["nodes"] = checks.clone().into();
+                    }
+                    row["commits"] = serde_json::json!({"nodes": [{"commit": {"statusCheckRollup":
+                        if checks.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::json!({"state": "PENDING", "contexts": contexts})
+                        }
+                    }}]});
+                    row
+                };
+            let (asked, data) = if operation == "CagentsAuthoredChecks" {
+                let numbers = arguments
+                    .iter()
+                    .filter_map(|argument| argument.split_once('='))
+                    .filter(|(name, _)| name[1..].parse::<usize>().is_ok())
+                    .collect::<Vec<_>>();
+                let found = numbers
+                    .iter()
+                    .map(|(name, number)| {
+                        let found = self.rows.iter().find(|row| row.0.to_string() == *number);
+                        ((*name).to_owned(), row(found.unwrap()))
+                    })
+                    .collect::<serde_json::Map<_, _>>();
+                let numbers = numbers.iter().map(|(_, number)| *number);
+                (
+                    format!("checks {}", numbers.collect::<Vec<_>>().join(" ")),
+                    serde_json::json!({"repository": found}),
+                )
+            } else {
+                let given = |name: &str| {
+                    arguments
+                        .iter()
+                        .find_map(|argument| argument.strip_prefix(name)?.parse::<usize>().ok())
+                };
+                let from = given("openCursor=").unwrap_or(0);
+                let to = from + given("openLimit=").unwrap();
+                let rows = self.rows.iter().skip(from).take(to - from).map(row);
+                let next = (to < self.rows.len()).then(|| to.to_string());
+                (
+                    match (compares, further) {
+                        (true, true) => "comparison page",
+                        (true, false) => "comparison",
+                        _ => "listing",
+                    }
+                    .to_owned(),
+                    serde_json::json!({
+                        "viewer": {"login": "me"},
+                        "open": open_page_with_nodes(rows.collect(), next.as_deref()),
+                        "all": {"nodes": []},
+                    }),
+                )
+            };
+            self.asked.lock().unwrap().push(asked);
+            Answer(
+                Mutex::default(),
+                serde_json::json!({"data": data}).to_string(),
+            )
+            .execute(command, cancellation)
+        }
+    }
+
+    #[test]
+    fn a_comparison_lists_only_the_checks_that_moved() {
+        const THEN: &str = "2026-11-12T00:00:00Z";
+        const NOW: &str = "2026-11-12T01:00:00Z";
+        let run = |name: &str, status: &str, conclusion: Option<&str>| {
+            serde_json::json!({"__typename": "CheckRun", "name": name,
+                "status": status, "conclusion": conclusion})
+        };
+        let gate = || {
+            serde_json::json!({"__typename": "StatusContext", "context": "gate",
+                "state": "PENDING"})
+        };
+        let passed = || run("ci", "COMPLETED", Some("SUCCESS"));
+        let running = || run("ci", "IN_PROGRESS", None);
+        let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let read = |rows, known: Option<&[PullRequest]>| {
+            let forge = Arc::new(Counting {
+                rows,
+                asked: Mutex::default(),
+            });
+            let service = GitHubService::new("gh", forge.clone());
+            let token = CancellationToken::new();
+            let listing = match known {
+                Some(known) => {
+                    service.authored_pull_requests_since(&repository, 50, 100, known, &token)
+                }
+                None => service.authored_pull_requests(&repository, 50, 100, &token),
+            }
+            .unwrap();
+            let asked = std::mem::take(&mut *forge.asked.lock().unwrap());
+            (listing.open, asked)
+        };
+
+        let before = vec![
+            (1, 'a', THEN, vec![passed(), gate()]),
+            (2, 'a', THEN, vec![running(), gate()]),
+            (3, 'a', THEN, vec![passed()]),
+            (4, 'a', THEN, vec![passed()]),
+            (5, 'a', THEN, vec![]),
+        ];
+        let (known, asked) = read(before.clone(), None);
+        assert_eq!(asked, ["listing"]);
+
+        // Nothing moved, though a gate pends: all there is to know still is.
+        let (same, asked) = read(before, Some(&known));
+        assert_eq!(asked, ["comparison"]);
+        assert_eq!(same, known);
+
+        // A check finished, a push, a comment and a new pull request.
+        let after = vec![
+            (1, 'a', THEN, vec![passed(), gate()]),
+            (2, 'a', THEN, vec![passed(), gate()]),
+            (3, 'b', NOW, vec![running()]),
+            (4, 'a', NOW, vec![passed()]),
+            (5, 'a', THEN, vec![]),
+            (6, 'a', NOW, vec![running()]),
+        ];
+        let (compared, asked) = read(after.clone(), Some(&known));
+        assert_eq!(asked, ["comparison", "checks 2 3 4 6"]);
+        assert_eq!(compared, read(after.clone(), None).0);
+
+        // A list that lacks a check, or none at all, is read again.
+        let mut partial = compared;
+        partial[0].status_check_rollup.as_mut().unwrap().pop();
+        partial[1].status_check_rollup = None;
+        let (whole, asked) = read(after.clone(), Some(&partial));
+        assert_eq!(asked, ["comparison", "checks 1 2"]);
+        assert_eq!(whole, read(after, None).0);
+    }
+
+    #[test]
+    fn moved_checks_are_listed_a_page_at_a_time() {
+        let forge = Arc::new(Counting {
+            rows: (1..=23).map(|number| (number, 'a', "", vec![])).collect(),
+            asked: Mutex::default(),
+        });
+        let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let listing = GitHubService::new("gh", forge.clone())
+            .authored_pull_requests_since(&repository, 50, 100, &[], &CancellationToken::new())
+            .unwrap();
+        assert_eq!(listing.open.len(), 23);
+        let asked = forge.asked.lock().unwrap();
+        assert_eq!(asked[0], "comparison");
+        let batches = asked[1..]
+            .iter()
+            .map(|asked| asked.split(' ').count() - 1)
+            .collect::<Vec<_>>();
+        assert_eq!(batches, [10, 10, 3]);
+    }
+
+    #[test]
+    fn a_comparison_reads_every_page_of_open_pull_requests() {
+        let running = serde_json::json!({"__typename": "CheckRun", "name": "ci",
+            "status": "IN_PROGRESS", "conclusion": null});
+        let forge = Arc::new(Counting {
+            rows: (1..=60)
+                .map(|number| (number, 'a', "", vec![running.clone()]))
+                .collect(),
+            asked: Mutex::default(),
+        });
+        let repository = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let service = GitHubService::new("gh", forge.clone());
+        let token = CancellationToken::new();
+        let known = service
+            .authored_pull_requests_since(&repository, 50, 100, &[], &token)
+            .unwrap();
+        forge.asked.lock().unwrap().clear();
+        let again = service
+            .authored_pull_requests_since(&repository, 50, 100, &known.open, &token)
+            .unwrap();
+        assert_eq!(
+            *forge.asked.lock().unwrap(),
+            ["comparison", "comparison page"]
+        );
+        assert_eq!(again.open.len(), 50);
+        assert_eq!(again, known);
     }
 
     #[test]

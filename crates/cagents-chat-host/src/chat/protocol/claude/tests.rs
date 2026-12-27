@@ -95,7 +95,7 @@ fn only_streamed_text_announces_no_command() {
     // As a live agent's run: every frame then also names its session and run.
     let mut adapter = Claude {
         ready: true,
-        execution: Some(crate::model::RunId::new()),
+        execution: RunSlot::with_active(crate::model::RunId::new(), ()),
         ..Claude::default()
     };
     let mut announces = |mut frame: Value| {
@@ -748,7 +748,7 @@ fn child_result_settles_only_its_exact_task_without_settling_parent_or_siblings(
     let run = crate::model::RunId::new();
     let mut adapter = Claude {
         activity: busy_activity(),
-        execution: Some(run),
+        execution: RunSlot::with_active(run, ()),
         interruption: Some(StopProgress::Pending),
         ..Default::default()
     };
@@ -780,7 +780,7 @@ fn child_result_settles_only_its_exact_task_without_settling_parent_or_siblings(
     let failure = "You've hit your limit · resets 1:30pm (America/Los_Angeles)";
     let step = adapter.receive(json!({"type":"result","uuid":"child-result","parent_tool_use_id":"failed-child","is_error":true,"errors":[failure],"usage":{"input_tokens":999},"permission_denials":[{"tool_use_id":"colliding-edit","tool_name":"Edit","decision_reason":"Child edit was refused"}]})).unwrap();
     assert!(adapter.activity.is_busy());
-    assert_eq!(adapter.execution, Some(run));
+    assert_eq!(adapter.execution.run_id(), Some(run));
     assert_eq!(adapter.interruption, Some(StopProgress::Pending));
     assert_eq!(adapter.attention_generation, generation);
     assert_eq!(adapter.usage.input_tokens, 0);
@@ -4255,9 +4255,9 @@ fn a_courier_steer_joins_the_running_turn_outside_the_persons_queue() {
     adapter.interruption = Some(StopProgress::Pending);
     assert!(!adapter.courier_steers());
     adapter.interruption = None;
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     assert!(adapter.courier_steers());
-    adapter.execution = None;
+    adapter.execution.take();
     assert!(adapter.courier_steer(Command::SendQueuedNow).is_err());
     // The person's own steer still joins their queue.
     adapter
@@ -4328,12 +4328,12 @@ fn a_courier_message_leaves_a_run_to_its_own_turn() {
             assert!(finished(&taken).is_empty());
             assert_eq!(adapter.take_courier_steer(), Some(Ok(())));
         }
-        assert_eq!(adapter.execution, Some(run));
+        assert_eq!(adapter.execution.run_id(), Some(run));
         let ended = adapter
             .receive(json!({"type":"result","uuid":"r","subtype":"success","is_error":false}))
             .unwrap();
         assert_eq!(finished(&ended), [(run, Kind::Succeeded)]);
-        assert_eq!(adapter.execution, None);
+        assert_eq!(adapter.execution.run_id(), None);
         assert_eq!(adapter.activity.is_busy(), !taken_in_turn);
         if !taken_in_turn {
             adapter.receive(lifecycle(&message, "started")).unwrap();
@@ -4515,7 +4515,7 @@ fn a_stop_recorded_while_a_courier_message_waits_on_the_answer_shows_within_a_mo
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     let notice = |item: &Item| {
         matches!(&item.content,
-            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE)
     };
     let message = |item: &Item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes"));
     let mut adapter = Claude {
@@ -4705,7 +4705,7 @@ fn a_held_stop_notice_is_never_drawn_once_the_conversation_or_its_record_is_gone
     let lifecycle = |id: &Value, state: &str| json!({"type":"command_lifecycle","command_uuid":id,"state":state});
     let notice = |event: &Event| {
         matches!(event, Event::Item(item) if matches!(&item.content,
-            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE))
+            ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE))
     };
     for gone in [
         json!({"type":"conversation_reset"}),
@@ -5097,7 +5097,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
             .iter()
             .filter(|item| {
                 matches!(&item.content,
-                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE)
+                ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE)
             })
             .count();
         assert_eq!(notices, 1, "{case}: {events:?}");
@@ -5126,7 +5126,7 @@ fn a_stop_frees_the_conversation_of_a_courier_message_claude_code_let_go() {
                 &|item| matches!(&item.content, ItemContent::Text { text, .. } if text.contains("Release notes")),
             );
             let notice = position(
-                &|item| matches!(&item.content, ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_NOTICE),
+                &|item| matches!(&item.content, ItemContent::Delivery { summary, .. } if summary == chat::STOPPED_UNATTRIBUTED_NOTICE),
             );
             assert!(
                 message
@@ -5298,9 +5298,10 @@ fn a_courier_message_claude_code_took_is_delivered_only_as_it_starts() {
         adapter.take_courier_steer(),
         Some(Err(Rejection::Unacknowledged(_)))
     ));
-    assert_ne!(
-        adapter.courier_refused_turn,
-        Some(adapter.attention_generation)
+    assert!(
+        adapter
+            .courier
+            .can_steer(Some(&adapter.attention_generation))
     );
 
     // Let go of at a Stop, it stays delivered: it is answered at once, and
@@ -19659,9 +19660,9 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     assert_eq!(
         stops(&frames, Vec::new()),
         [
-            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("theirs:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
             shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
-            shown("theirs-later:0", chat::STOPPED_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
         ]
     );
 
@@ -19675,7 +19676,7 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     assert_eq!(
         stops(&frames, vec![made_way]),
         [
-            shown("theirs:0", chat::STOPPED_NOTICE),
+            shown("theirs:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
             shown("update:0", chat::STOPPED_BY_UPDATE_NOTICE),
             shown("theirs-later:0", chat::CUT_SHORT_NOTICE),
         ]
@@ -19689,7 +19690,7 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     };
     assert_eq!(
         stops(&[prompt("updated"), answer], vec![receipt]),
-        [shown("saved:stopped", chat::STOPPED_NOTICE)]
+        [shown("saved:stopped", chat::STOPPED_UNATTRIBUTED_NOTICE)]
     );
 
     // So does their stop of work that ran later without a prompt, where the
@@ -19698,8 +19699,8 @@ fn a_saved_stop_says_whether_an_update_or_the_person_made_it() {
     assert_eq!(
         stops(&frames, Vec::new()),
         [
-            shown("theirs:0", chat::STOPPED_NOTICE),
-            shown("theirs-later:0", chat::STOPPED_NOTICE),
+            shown("theirs:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
+            shown("theirs-later:0", chat::STOPPED_UNATTRIBUTED_NOTICE),
         ]
     );
 }

@@ -10,7 +10,7 @@ use super::*;
 pub struct PushPreview {
     /// The one address Git sends it to, once `pushInsteadOf` and the like
     /// are applied; `None` where there isn't exactly one. It may hold what
-    /// signs in there.
+    /// signs in there, which a window on another computer isn't sent.
     pub address: Option<String>,
     /// None of the addresses it is sent to is the one the remote is fetched
     /// from, so its tracking branches say nothing of what is there.

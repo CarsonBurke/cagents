@@ -353,7 +353,7 @@ impl Back {
 #[serde(default)]
 pub struct Unfit {
     pub program: PathBuf,
-    /// One clause for a person, such as "it ended (signal: 11)".
+    /// One clause for a person, such as "it ended unexpectedly".
     pub reason: String,
 }
 
@@ -456,11 +456,31 @@ fn end_with_parent(told: bool) -> io::Result<()> {
 struct Channel(UnixStream);
 
 impl Channel {
+    /// Confirms that an inherited descriptor is a connected Unix stream
+    /// channel, even if the peer already exited after writing its initial
+    /// frame and kept descriptors into the socket buffer.
+    fn verify_connected(channel: &UnixStream) -> io::Result<()> {
+        match channel.peer_addr() {
+            Ok(_) => Ok(()),
+            // Darwin returns EINVAL from getpeername once the peer closes its
+            // end of a socketpair (SS_CANTRCVMORE | SS_CANTSENDMORE), and
+            // ENOTCONN if disconnected before this process starts. LOCAL_PEERCRED
+            // stays readable only on a Unix stream socket that was connected.
+            #[cfg(target_os = "macos")]
+            Err(error) if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOTCONN)) => {
+                channel.local_addr()?;
+                crate::pinned_process::peer_uid(channel)?;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Takes the channel this process was started with, and leaves nothing on
     /// standard input.
     fn from_stdin() -> io::Result<Self> {
         let channel = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-        channel.peer_addr()?;
+        Self::verify_connected(&channel)?;
         let null = File::open("/dev/null")?;
         // SAFETY: standard input is this process's own, and the copy above is
         // the one that is used.
@@ -976,16 +996,22 @@ impl Service {
     }
 
     fn parent(channel: Channel) -> io::Result<Self> {
-        let pid = peer_credentials(&channel.0)?.pid;
-        let process = match PinnedProcess::socket_peer(&channel.0, pid) {
-            Ok(process) => Some(process),
-            Err(error)
-                if error.kind() == io::ErrorKind::NotFound
-                    // Which one says that it was reaped depends on the kernel.
-                    || matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) =>
-            {
-                None
-            }
+        let process = match peer_credentials(&channel.0) {
+            Ok(peer) => match PinnedProcess::socket_peer(&channel.0, peer.pid) {
+                Ok(process) => Some(process),
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        // Which one says that it was reaped depends on the kernel.
+                        || matches!(error.raw_os_error(), Some(libc::ESRCH | libc::EINVAL)) =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+            // Darwin stops answering LOCAL_PEERPID once the peer has closed its
+            // end of the socketpair, even while its initial frame still waits.
+            #[cfg(target_os = "macos")]
+            Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => None,
             Err(error) => return Err(error),
         };
         Ok(Self {
@@ -1250,10 +1276,13 @@ impl Service {
                     }
                 }
                 Some((_, Heard::Ended(status))) => {
-                    return Ok(Warmed::Refused(format!(
-                        "it ended before it was ready{}",
-                        how(status)
-                    )));
+                    if let Some(status) = status {
+                        tracing::warn!(%status, "the next daemon ended before it was ready");
+                        eprintln!(
+                            "cagentsd supervisor: the next daemon ended before it was ready ({status})"
+                        );
+                    }
+                    return Ok(Warmed::Refused(ended_before_ready(status)));
                 }
                 Some((_, Heard::Silent)) => {
                     return Ok(Warmed::Refused("it can't be heard".into()));
@@ -1382,6 +1411,10 @@ impl Service {
                     }
                 }
                 Some((_, Heard::Ended(status))) => {
+                    if let Some(status) = status {
+                        tracing::warn!(%status, "the new daemon ended during its trial");
+                        eprintln!("cagentsd supervisor: the new daemon ended ({status})");
+                    }
                     return Ok(Proved::Failed(format!("it ended{}", how(status)).into()));
                 }
                 Some((_, Heard::Silent)) => {
@@ -1390,7 +1423,7 @@ impl Service {
                 None if health.healthy => break,
                 None if self.served.is_some() => {
                     return Ok(Proved::Failed(
-                        "it didn't say that everything goes on".into(),
+                        "it didn't finish restoring your sessions".into(),
                     ));
                 }
                 None => return Ok(Proved::Failed("it didn't serve in time".into())),
@@ -1435,6 +1468,12 @@ impl Service {
                 return Ok(Some(Proved::Settled));
             }
             Warmed::Without(Outcome::Died(status)) => {
+                if let Some(status) = status {
+                    tracing::warn!(%status, "the new daemon ended while handing back");
+                    eprintln!(
+                        "cagentsd supervisor: the new daemon ended while handing back ({status})"
+                    );
+                }
                 old.kill()?;
                 return Ok(Some(Proved::Failed(
                     format!("it ended{}", how(status)).into(),
@@ -1586,8 +1625,17 @@ fn trial() -> Duration {
 fn how(status: Option<ExitStatus>) -> String {
     match status {
         Some(status) if needs_newer(status) => format!(": {NEEDS_NEWER}"),
-        Some(status) => format!(" ({status})"),
-        None => String::new(),
+        _ => " unexpectedly".into(),
+    }
+}
+
+/// Why a warming daemon ended before becoming ready.
+fn ended_before_ready(status: Option<ExitStatus>) -> String {
+    match status {
+        Some(status) if needs_newer(status) => {
+            format!("it ended before it was ready: {NEEDS_NEWER}")
+        }
+        _ => "it ended before it was ready".into(),
     }
 }
 
@@ -1837,6 +1885,14 @@ impl Successor {
         self.go.trial.is_some()
     }
 
+    /// Verify that the supervisor-handed lease descriptor owns the runtime's
+    /// daemon lock and records a prior live daemon session.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn validate_lease(&self, paths: &RuntimePaths) -> io::Result<()> {
+        daemon::lease_handoff::validate_supervised_lease(&self.kept.lock, paths)
+            .map_err(io::Error::other)
+    }
+
     pub(crate) fn expects(&self) -> Option<Expected> {
         if self.go.trial.is_some() {
             return Some(Expected::ByTrial(self.go.replaces.clone()));
@@ -2015,6 +2071,10 @@ struct LineState {
     /// A version that was excused from doubt, so a put-off retry still marks it
     /// as tried again rather than looping forever.
     excused: Option<PathBuf>,
+    /// The last program whose replacement was explicitly put off before hand-off
+    /// (for example because an installer held the launch fence), so the try
+    /// counter does not charge put-offs.
+    put_off: Option<PathBuf>,
     /// Asked for while this daemon is on trial. Its turn comes once this one is
     /// healthy.
     after_trial: Option<PathBuf>,
@@ -2108,6 +2168,7 @@ impl LineState {
     fn want(&mut self, replace: Replace) {
         self.after_trial = None;
         self.keep_after_trial = false;
+        self.put_off = None;
         if !self.supervised {
             self.unfit = Some(Unfit {
                 program: replace.program,
@@ -2190,6 +2251,21 @@ impl Line {
         }
     }
 
+    /// Whether [`Self::replace`] would accept `program` right now without
+    /// mutating state.
+    pub(crate) fn can_replace(&self, program: &Path) -> Result<(), CantReplace> {
+        let state = self.lock();
+        if !state.supervised {
+            return Err(CantReplace::Unsupervised);
+        }
+        if let Some(underway) = state.underway()
+            && !same_program(underway, program)
+        {
+            return Err(CantReplace::Underway);
+        }
+        Ok(())
+    }
+
     /// Has `program` take this daemon's place, which goes on serving until
     /// that one is ready. A daemon on trial has to be healthy first. Between
     /// two supervisors, the next one is told.
@@ -2256,6 +2332,30 @@ impl Line {
     /// another is asked for.
     pub(crate) fn unfit(&self) -> Option<Unfit> {
         self.lock().unfit.clone()
+    }
+
+    /// The program currently in doubt, if this daemon returned to verify
+    /// whether missing work was its own fault.
+    pub(crate) fn doubted_program(&self) -> Option<PathBuf> {
+        self.lock()
+            .doubted
+            .as_ref()
+            .map(|unfit| unfit.program.clone())
+    }
+
+    /// Whether `program` was already excused in this daemon run, so a `put_off`
+    /// retry does not count a second automatic try.
+    pub(crate) fn is_excused(&self, program: &Path) -> bool {
+        self.lock()
+            .excused
+            .as_deref()
+            .is_some_and(|excused| same_program(excused, program))
+    }
+
+    /// Returns and clears the program whose replacement was last put off before
+    /// hand-off, if any.
+    pub(crate) fn take_put_off(&self) -> Option<PathBuf> {
+        self.lock().put_off.take()
     }
 
     /// How this daemon does while it is on trial.
@@ -2480,6 +2580,7 @@ impl Line {
         if let Some(Replace { program, .. }) = state.wanted.take() {
             tracing::warn!(program = %program.display(), %reason, "another version doesn't take this daemon's place");
             state.excused = None;
+            state.put_off = None;
             state.unfit = Some(Unfit { program, reason });
         }
     }
@@ -2487,7 +2588,10 @@ impl Line {
     /// Forgets the program that was to take this daemon's place. Whoever still
     /// wants it asks again.
     fn put_off(&self) {
-        self.change().wanted = None;
+        let mut state = self.change();
+        if let Some(Replace { program, .. }) = state.wanted.take() {
+            state.put_off = Some(program);
+        }
     }
 }
 
@@ -2517,6 +2621,22 @@ impl Line {
 
     pub(crate) fn keep_requested(&self) -> bool {
         self.lock().keep_after_trial
+    }
+
+    /// Simulates the supervisor putting off the pending replacement.
+    pub(crate) fn is_put_off(&self) {
+        self.put_off();
+    }
+
+    /// Clears the pending replacement without marking it put off, simulating a
+    /// daemon restart that lost the in-memory replacement attempt.
+    pub(crate) fn clear_wanted_for_test(&self) {
+        self.change().wanted = None;
+    }
+
+    /// Marks `program` as excused in this daemon for tests.
+    pub(crate) fn is_excused_for_test(&self, program: PathBuf) {
+        self.change().excused = Some(program);
     }
 }
 
@@ -3114,7 +3234,7 @@ mod tests {
             back: Some(Back {
                 unfit: Unfit {
                     program: "/versions/two/bin/cagentsd".into(),
-                    reason: "a running session wasn't taken up".into(),
+                    reason: "a running chat or terminal couldn't carry over".into(),
                 },
                 missing: Note {
                     sessions: vec![uuid::Uuid::nil()],
@@ -3181,7 +3301,7 @@ mod tests {
         assert_eq!(line.wanted(), None);
         assert_eq!(
             line.unfit().unwrap().reason,
-            "a running session wasn't taken up"
+            "a running chat or terminal couldn't carry over"
         );
     }
 
@@ -3387,5 +3507,51 @@ mod tests {
         };
         let frame = serde_json::to_vec(&word).unwrap();
         assert_eq!(daemon::supervision::LEAVING[4..], frame);
+    }
+
+    #[test]
+    fn how_hides_raw_exit_and_signal_details_except_newer_store() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let exit_one = ExitStatus::from_raw(1 << 8);
+        let segv = ExitStatus::from_raw(11);
+        let newer = ExitStatus::from_raw(i32::from(daemon::NEWER_STORE_EXIT) << 8);
+
+        assert_eq!(how(None), " unexpectedly");
+        assert_eq!(how(Some(exit_one)), " unexpectedly");
+        assert_eq!(how(Some(segv)), " unexpectedly");
+        assert_eq!(how(Some(newer)), format!(": {NEEDS_NEWER}"));
+
+        assert_eq!(ended_before_ready(None), "it ended before it was ready");
+        assert_eq!(
+            ended_before_ready(Some(exit_one)),
+            "it ended before it was ready"
+        );
+        assert_eq!(
+            ended_before_ready(Some(segv)),
+            "it ended before it was ready"
+        );
+        assert_eq!(
+            ended_before_ready(Some(newer)),
+            format!("it ended before it was ready: {NEEDS_NEWER}")
+        );
+    }
+
+    #[test]
+    fn inherited_channel_accepts_a_peer_that_already_closed() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        drop(theirs);
+        Channel::verify_connected(&ours).unwrap();
+        let service = Service::parent(Channel(ours)).unwrap();
+        assert!(service.channel.is_some());
+
+        let directory = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(directory.path().join("unconnected.sock")).unwrap();
+        let as_stream = UnixStream::from(OwnedFd::from(listener));
+        assert!(Channel::verify_connected(&as_stream).is_err());
+
+        let file = File::open("/dev/null").unwrap();
+        let as_stream = UnixStream::from(OwnedFd::from(file));
+        assert!(Channel::verify_connected(&as_stream).is_err());
     }
 }

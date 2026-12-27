@@ -747,6 +747,10 @@ impl AssistantError {
         })
     }
 
+    pub(super) fn with_key(key: String, reason: String) -> Self {
+        Self { key, reason }
+    }
+
     pub(super) fn into_item(self) -> Item {
         let mut item = Item {
             // Buffered live frames can repeat an assistant reply from history.
@@ -762,6 +766,18 @@ impl AssistantError {
         };
         chat::failure::mark_provider_error(crate::agent::Provider::Omp, &mut item);
         item
+    }
+}
+
+pub(super) fn omp_queue_hold(reason: &str) -> Option<super::QueueHold> {
+    match chat::failure::Failure::parse(crate::agent::Provider::Omp, reason)
+        .map(|failure| failure.kind)
+    {
+        Some(chat::failure::FailureKind::Authentication) => Some(super::QueueHold::SignIn),
+        Some(
+            chat::failure::FailureKind::AccountLimit | chat::failure::FailureKind::NoAllowance,
+        ) => Some(super::QueueHold::Other),
+        _ => None,
     }
 }
 

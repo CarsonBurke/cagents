@@ -1,14 +1,14 @@
-//! A background automation run is shown because it waits for the person, whose
-//! answer leaves the conversation with the automation.
+//! Answering an automation's run that waits for the person leaves the
+//! conversation with the automation.
 use super::*;
-use crate::{automations::Visibility, model::CardId};
+use crate::model::CardId;
 
 const WINDOW: u64 = 17;
 
 #[test]
-fn answering_a_waiting_background_run_leaves_it_with_its_automation() {
+fn answering_a_waiting_run_leaves_it_with_its_automation() {
     if isolated(
-        "host::agent_execution::tests::waiting_automation::answering_a_waiting_background_run_leaves_it_with_its_automation",
+        "host::agent_execution::tests::waiting_automation::answering_a_waiting_run_leaves_it_with_its_automation",
     )
     .is_some()
     {
@@ -18,21 +18,6 @@ fn answering_a_waiting_background_run_leaves_it_with_its_automation() {
     request.prompt = "ASK_PERMISSION before running".into();
     let store = registry(&host).unwrap();
     let automation = automation_fixture(&host, &request);
-    let mut definition = automation.definition.clone();
-    definition.visibility = Some(Visibility::Headless);
-    let automation = {
-        let mut store = store.lock().unwrap();
-        let (_, identity) = store.automation_for_start(automation.id).unwrap();
-        store
-            .edit_automation(
-                automation.id,
-                automation.revision,
-                definition,
-                now(),
-                identity,
-            )
-            .unwrap()
-    };
     let accepted = claim_fixture(&host, &automation);
     let agent = accepted.agent.id;
     dispatch_accepted(&host, accepted).unwrap();
@@ -45,7 +30,7 @@ fn answering_a_waiting_background_run_leaves_it_with_its_automation() {
                 .unwrap()
                 .is_some()
         },
-        "the waiting background run was not shown",
+        "the run was not shown",
     );
     let Some(HostedSession::Chat(session)) = store.lock().unwrap().agent(agent).unwrap().session
     else {

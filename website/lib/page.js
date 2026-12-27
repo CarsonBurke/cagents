@@ -6,7 +6,7 @@ import { featureCard, features, renderFeature, renderHub } from "./features.js";
 import { keepFlagsWhole } from "./html.js";
 import { renderLayout } from "./layout.js";
 import { renderArrowLinks } from "./links.js";
-import { renderPerformancePage } from "./performance.js";
+import { memoryChart, renderPerformancePage } from "./performance.js";
 import { renderReleasesPage } from "./releases.js";
 import { renderPage } from "./screens.js";
 import { docsFor, renderDocPage, renderDocsIndex, renderDocsSearch, renderDocsTasks } from "./docs.js";
@@ -17,13 +17,13 @@ import { renderHeroPhone } from "./phone.js";
 import { renderHeroWindow, renderThemeShowcase } from "./themes.js";
 
 const renderers = {
-  home: (html, { screens, release }) =>
-    renderHomeSeo(renderPage(html, { screens }).replace("<!--hero-window-->", () => renderHeroWindow()).replace("<!--hero-phone-->", () => renderHeroPhone(`/${features.mobile.path}`)).replace(/<!--theme-showcase-->([\s\S]*?)<!--\/theme-showcase-->/, (_, head) => renderThemeShowcase(head)), release, Object.values(features).map(({ summary }) => summary)),
+  home: (html, { root, screens, release }) =>
+    renderHomeSeo(renderPage(html, { screens }).replace("<!--memory-chart-->", () => memoryChart(root)).replace("<!--hero-window-->", () => renderHeroWindow()).replace("<!--hero-phone-->", () => renderHeroPhone(`/${features.mobile.path}`)).replace(/<!--theme-showcase-->([\s\S]*?)<!--\/theme-showcase-->/, (_, head) => renderThemeShowcase(head)), release, Object.values(features).map(({ summary }) => summary)),
   download: (html, { root, release }) =>
     renderDownloadSeo(renderDownloadPage(html, { root, release }), release, Object.values(features).map(({ summary }) => summary)),
   features: (html) => renderHub(html),
   releases: (html, { releases }) => renderReleasesPage(html, releases),
-  performance: (html) => renderPerformancePage(html),
+  performance: (html, { root }) => renderPerformancePage(html, root),
   docs: (html, { root, releasedGuides }) => html
     .replace("<!--docs-search-->", () => renderDocsSearch())
     .replace("<!--docs-tasks-->", () => renderDocsTasks(docsFor(root, releasedGuides).tasks))

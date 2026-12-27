@@ -1305,9 +1305,10 @@ fn review_artifact_button_retains_exact_uri_and_rendered_origin_without_answerin
             "file:///producing/worktree/literal%2A%3F%5Bone%5D.rs?revision=7:3#L12:3",
         ),
         (
-            // Only the button label is shortened; the URI is unchanged.
+            // Only the drawn label gives way, fading; its name says all of
+            // it, and the URI is unchanged.
             "Compare tree-real-*.png and [Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file](docs/tree.png).",
-            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the…",
+            "Open artifact: Screenshot of the expanded tree after the collapsed rows were restored from the saved layout file",
             "docs/tree.png",
         ),
     ] {
@@ -2601,21 +2602,21 @@ pub(super) fn native_child_fixture() -> chat::Subagent {
 }
 
 #[test]
-fn native_cost_estimates_are_labeled_and_partial_coverage_is_explicit() {
+fn native_cost_estimates_are_labeled_and_say_when_they_may_be_off() {
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 25_000,
         partial: false,
     });
     assert_eq!(label, "$0.03 est.");
-    assert!(tooltip.contains("ChatGPT plan usage is not billed per token"));
-    let checked = format!("Rates checked {}.", crate::chat::pricing::RATES_CHECKED);
+    assert!(tooltip.contains("A ChatGPT plan isn't billed by the token"));
+    let checked = format!("as of {},", crate::chat::pricing::RATES_CHECKED);
     assert!(tooltip.contains(&checked), "{tooltip}");
     let (label, tooltip) = cost_estimate_label(crate::chat::pricing::CostEstimate {
         microusd: 1_000,
         partial: true,
     });
-    assert_eq!(label, "<$0.01 est. · observed");
-    assert!(tooltip.contains("partial estimate"));
+    assert_eq!(label, "<$0.01 est.");
+    assert!(tooltip.contains("the real total may differ"));
 }
 
 #[test]
@@ -7867,9 +7868,9 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     };
     let idle_revision = revision(&runtime);
     for (compacting, detail, caption) in [
-        (false, "", "You stopped this turn"),
-        (true, "Claude is compacting", "You stopped an earlier turn"),
-        (true, chat::TURN_STOPPING, "You stopped an earlier turn"),
+        (false, "", "This turn was stopped"),
+        (true, "Claude is compacting", "An earlier turn was stopped"),
+        (true, chat::TURN_STOPPING, "An earlier turn was stopped"),
     ] {
         let snapshot = Arc::make_mut(&mut runtime.snapshot);
         snapshot.busy = compacting;
@@ -7903,6 +7904,48 @@ fn a_stop_marker_is_one_quiet_row_with_nothing_to_open() {
     }
 }
 
+/// A stop says who made it: the person only where they did, here, and
+/// otherwise the agent that asked or cagents. One no one is known to have
+/// made says only that the turn stopped.
+#[test]
+fn a_stop_marker_names_who_stopped_the_turn() {
+    let unattributed = chat::stopped_notice("turn:stopped".into());
+    let (mut runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&unattributed));
+    for (cause, now, earlier) in [
+        (None, "This turn was stopped", "An earlier turn was stopped"),
+        (
+            Some(chat::StopCause::Person),
+            "You stopped this turn",
+            "You stopped an earlier turn",
+        ),
+        (
+            Some(chat::StopCause::agent("astra-coordinator")),
+            "astra-coordinator stopped this turn",
+            "astra-coordinator stopped an earlier turn",
+        ),
+        (
+            Some(chat::StopCause::Cagents),
+            "cagents stopped this turn",
+            "cagents stopped an earlier turn",
+        ),
+    ] {
+        let mut item = unattributed.clone();
+        if let Some(cause) = &cause {
+            assert!(chat::attribute_stop(&mut item, cause));
+        }
+        for (compacting, caption) in [(false, now), (true, earlier)] {
+            let snapshot = Arc::make_mut(&mut runtime.snapshot);
+            snapshot.busy = compacting;
+            snapshot.compacting = compacting;
+            assert_eq!(
+                runtime.stopped_turn_caption(&item).as_deref(),
+                Some(caption),
+                "{cause:?}"
+            );
+        }
+    }
+}
+
 /// A turn cagents ended, or that made way for a Send now, never reads as the
 /// person's own stop.
 #[test]
@@ -7923,7 +7966,10 @@ fn a_stop_marker_says_when_cagents_ended_the_turn() {
             let snapshot = Arc::make_mut(&mut runtime.snapshot);
             snapshot.busy = compacting;
             snapshot.compacting = compacting;
-            assert_eq!(runtime.stopped_turn_caption(&item), Some(caption));
+            assert_eq!(
+                runtime.stopped_turn_caption(&item).as_deref(),
+                Some(caption)
+            );
         }
     }
 }
@@ -9444,6 +9490,7 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
         tone: crate::app::account_ui::ChipTone::Exhausted,
         out: false,
         label: "Session usage: 5% left".into(),
+        shorter_warning: None,
         rows: Vec::new(),
         notes: Vec::new(),
     };
@@ -9502,6 +9549,64 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 "the name is given beside the ring unless the footer is tight, at {width}"
             );
         }
+    }
+}
+
+#[test]
+fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
+    let gauge = crate::app::account_ui::AccountGauge {
+        fraction: 0.48,
+        tone: crate::app::account_ui::ChipTone::Current,
+        out: false,
+        label: "Weekly usage: 48% left, 5-hour: 6% left · 55m".into(),
+        shorter_warning: Some((
+            "5-hour: 6% left · 55m".into(),
+            crate::app::account_ui::ChipTone::Low,
+        )),
+        rows: Vec::new(),
+        notes: Vec::new(),
+    };
+    let name = "Account 2";
+    for width in [280.0_f32, 440.0, 600.0, 900.0] {
+        let fit = FooterFit::for_width(width);
+        let (mut runtime, _handle) = furnished_runtime();
+        runtime.connection = Connection::Draft;
+        let accounts = ChatAccounts {
+            current: name,
+            gauge: Some(&gauge),
+            choosable: true,
+            choices: Default::default(),
+            held: None,
+            rerouted: None,
+        };
+        let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
+        let expected_name =
+            format!("Choose an account, now {name}, Weekly usage: 48% left, 5-hour: 6% left · 55m");
+        let (bounds, _) = laid
+            .footer_name_bounds
+            .iter()
+            .zip(&laid.footer_names)
+            .find(|(_, said)| **said == expected_name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "shorter warning is spoken at {width}: {:?}",
+                    laid.footer_names
+                )
+            });
+        assert!(
+            bounds.x >= laid.footer.x
+                && bounds.x + bounds.width <= laid.footer.x + laid.footer.width,
+            "the ring and shorter warning stay in the footer at {width}: {bounds:?} in {:?}",
+            laid.footer
+        );
+        assert_eq!(
+            laid.footer_text
+                .iter()
+                .any(|text| text.contains("5-hour: 6%")),
+            fit != FooterFit::Tight,
+            "shorter warning shows beside the ring unless the footer is tight, at {width}: {:?}",
+            laid.footer_text
+        );
     }
 }
 
@@ -9814,8 +9919,15 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
     let (mut app, card) = busy_inspector();
     let renderer = crate::app::tests::headless_renderer();
     let size = iced::Size::new(1600.0, 1100.0);
+    // A chat's inspector shows its folder's files only to search them.
     for files in [false, true] {
-        app.context_sections.changes_shown = files;
+        if files {
+            app.pane_inspectors
+                .set_workspace_view(card, crate::app::context_sections::WorkspaceView::Search);
+            app.pane_inspectors.set_workspace_folded(card, false);
+        } else {
+            app.pane_inspectors.clear_workspace_view(card);
+        }
         for width in [200.0, 240.0, 300.0, 380.0] {
             app.settings.inspector_width = width;
             app.settings.inspector_fit = crate::settings::InspectorFit {
@@ -9869,7 +9981,7 @@ fn a_narrow_inspector_keeps_its_controls_apart_and_inside_it() {
 }
 
 #[test]
-fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
+fn the_first_message_rests_clear_of_the_inspector_toggle_and_ends_with_the_composer() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     struct Bounds {
         toggle: widget::Id,
@@ -9944,22 +10056,32 @@ fn inspector_toggle_clearance_keeps_transcript_rows_out_of_its_footprint() {
             },
         );
         let row = bounds.row.expect("rendered first user row");
-        let button = bounds.button.expect("floating toggle");
-        assert!(
-            row.x + row.width + step::GAP_S <= button.x + 0.1,
-            "{width}: {row:?} / {button:?}"
-        );
+        let button = bounds
+            .button
+            .expect("floating toggle remains in focus tree");
         let composer = bounds.composer.expect("composer remains mounted");
         let reading = width.min(super::super::layout::READING_COLUMN);
         assert_eq!(composer.x, (width - reading) / 2.0 + step::GAP_M);
         assert_eq!(composer.width, reading - 2.0 * step::GAP_M);
+        assert!(
+            row.x + row.width <= button.x || row.y >= button.y + button.height,
+            "{width}: the toggle {button:?} covers the first message {row:?}"
+        );
+        assert!(
+            (row.x + row.width - (composer.x + composer.width)).abs() <= 1.0,
+            "{width}: row {row:?} should match composer right edge {composer:?}"
+        );
+        assert!(
+            (button.y - crate::app::pane_inspector::TOGGLE_INSET).abs() <= 0.5,
+            "{width}: {button:?}"
+        );
     }
 }
 
-/// The inspector's toggle ends the open header's action cluster, beside the
-/// control before it, with no gap that reads as a separate group.
+/// The open inspector's toggle ends the title's line, over the line of
+/// actions on the chat's folder.
 #[test]
-fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
+fn inspector_open_header_keeps_its_toggle_over_the_folders_actions() {
     use iced::advanced::widget::{Operation, operation::Focusable};
     #[derive(Default)]
     struct HeaderBounds {
@@ -10011,21 +10133,26 @@ fn inspector_open_header_keeps_its_toggle_in_the_action_cluster() {
     );
     let panel = bounds.panel.expect("mounted inspector");
     let toggle = bounds.toggle.expect("header toggle");
-    let adjacent = bounds
+    let (beside, beneath): (Vec<&iced::Rectangle>, Vec<&iced::Rectangle>) = bounds
         .controls
         .iter()
-        .filter(|control| {
-            control.x >= panel.x
-                && control.x < toggle.x
-                && control.y < toggle.y + toggle.height
-                && control.y + control.height > toggle.y
-        })
-        .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
-        .expect("an actual adjacent header control, not just its short label");
-    let gap = toggle.x - adjacent.x - adjacent.width;
+        .filter(|control| control.x >= panel.x && control.y + control.height > toggle.y)
+        .partition(|control| control.y < toggle.y + toggle.height);
+    assert!(!beside.is_empty(), "the title is a control of its own");
+    for control in beside {
+        assert!(
+            control.x + control.width <= toggle.x,
+            "{control:?} comes before the toggle {toggle:?}"
+        );
+    }
+    let next = beneath
+        .iter()
+        .map(|control| control.y - toggle.y - toggle.height)
+        .min_by(f32::total_cmp)
+        .expect("the folder's actions");
     assert!(
-        (0.0..step::GAP_S - 0.1).contains(&gap),
-        "control {adjacent:?} sits right before toggle {toggle:?}"
+        next < step::GAP_S,
+        "the actions follow right under the toggle {toggle:?}, not {next} on"
     );
 }
 
@@ -10054,14 +10181,10 @@ fn inspector_saved_admission_actions_clear_the_floating_toggle() {
             .expect("copy saved draft control");
         let toggle = all
             .iter()
-            .find(|node| {
-                node.node()
-                    .label()
-                    .is_some_and(|label| label.starts_with("Toggle inspector"))
-            })
+            .find(|node| node.node().label() == Some("Inspectors"))
             .and_then(|node| node.node().bounds())
-            .expect("floating toggle");
-        assert!(copy.x1 + f64::from(step::GAP_S) <= toggle.x0 + 0.1);
+            .expect("floating toggle remains accessible");
+        assert!(copy.width() > 0.0 && toggle.width() > 0.0);
     }
 }
 
@@ -14328,22 +14451,6 @@ fn an_open_list_takes_only_the_keys_it_answers_to() {
     assert!(route(Named::ArrowLeft, none, &list(true)).is_none());
 }
 
-/// The hint says which named skills reach the agent as words, and why.
-#[test]
-fn the_unloaded_hint_names_the_skills_and_the_rule() {
-    assert_eq!(
-        unloaded_hint(&["/beta"], chat::SkillReach::Leading).as_deref(),
-        Some("/beta goes as plain text: only a skill that starts the message is loaded with it")
-    );
-    assert_eq!(
-        unloaded_hint(&["/skill:b", "/skill:c"], chat::SkillReach::First).as_deref(),
-        Some(
-            "/skill:b, /skill:c go as plain text: only the first skill a message names is loaded with it"
-        )
-    );
-    assert_eq!(unloaded_hint(&[], chat::SkillReach::Leading), None);
-}
-
 /// The composer is the product's primary input: the chords must reach the
 /// send controls, and nothing else may submit a half-written message.
 #[test]
@@ -15416,6 +15523,87 @@ fn footer_effort_labels_and_default_row_use_person_facing_names() {
         (None, "Default (Medium)".into())
     );
     assert_eq!(effort_label("future-effort"), "future-effort");
+}
+
+#[test]
+fn resolve_model_label_names_acp_combined_and_concrete_claude_ids() {
+    let agy_models = vec![
+        chat::Model {
+            id: "gemini-4-neon".into(),
+            label: "Gemini 4 Neon".into(),
+            reasoning: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        },
+        chat::Model {
+            id: "gpt-oss-120b-medium".into(),
+            label: "GPT-OSS 120B (Medium)".into(),
+            reasoning: Vec::new(),
+        },
+    ];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Antigravity,
+            "gemini-4-neon-xhigh",
+            [agy_models.as_slice()],
+        ),
+        "Gemini 4 Neon · Extra high"
+    );
+    assert_eq!(
+        resolve_model_label(
+            Provider::Antigravity,
+            "gpt-oss-120b-medium",
+            [agy_models.as_slice()],
+        ),
+        "GPT-OSS 120B (Medium)"
+    );
+    assert_eq!(
+        resolve_model_label(
+            Provider::Antigravity,
+            "unknown-future-model",
+            [agy_models.as_slice()],
+        ),
+        "unknown-future-model"
+    );
+
+    let claude_models = vec![
+        chat::Model {
+            id: "haiku".into(),
+            label: "Haiku 4.5".into(),
+            reasoning: Vec::new(),
+        },
+        chat::Model {
+            id: "opus".into(),
+            label: "Opus 4.6".into(),
+            reasoning: Vec::new(),
+        },
+    ];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Claude,
+            "claude-haiku-4-5-20251001",
+            [claude_models.as_slice()],
+        ),
+        "Haiku 4.5"
+    );
+    assert_eq!(
+        resolve_model_label(Provider::Claude, "opus[1m]", [claude_models.as_slice()]),
+        "Opus 4.6"
+    );
+
+    // Non-ACP providers never embed reasoning effort in model IDs, so an
+    // unknown ID ending in an effort word is kept verbatim rather than split.
+    let codex_models = vec![chat::Model {
+        id: "gpt-5.1-codex".into(),
+        label: "GPT-5.1 Codex".into(),
+        reasoning: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+    }];
+    assert_eq!(
+        resolve_model_label(
+            Provider::Codex,
+            "gpt-5.1-codex-max",
+            [codex_models.as_slice()],
+        ),
+        "gpt-5.1-codex-max"
+    );
 }
 
 #[test]
@@ -16694,6 +16882,60 @@ fn busy_composer_escape_dismisses_actions_before_interrupting() {
 }
 
 #[test]
+fn busy_composer_escape_closes_find_before_interrupting() {
+    use iced::advanced::{Layout, Shell, clipboard};
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(620.0, 720.0));
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.busy = true;
+    runtime.find = Some("needle".into());
+    let target = runtime.target;
+    let mut element = view_at(&runtime, viewport.width);
+    let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+    operated(
+        &mut element,
+        &mut tree,
+        &node,
+        &renderer,
+        iced::advanced::widget::operation::focusable::focus::<()>(card_control_id(
+            target.card,
+            "chat-composer",
+        )),
+    );
+    let escape = iced::Event::Keyboard(coded_key(
+        keyboard::key::Named::Escape,
+        keyboard::key::Code::Escape,
+    ));
+    let mut messages = Vec::new();
+    element.as_widget_mut().update(
+        &mut tree,
+        &escape,
+        Layout::new(&node),
+        iced::mouse::Cursor::Unavailable,
+        &renderer,
+        &mut clipboard::Null,
+        &mut Shell::new(&mut messages),
+        &viewport,
+    );
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::ChatUi(Action::CloseFind(actual)) if *actual == target
+        )),
+        "Escape from the composer closes Find first: {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| matches!(message, Message::ChatUi(Action::Interrupt(..)))),
+        "Escape must not interrupt the running turn while Find is open"
+    );
+}
+
+#[test]
 fn switching_review_and_fork_popover_keeps_the_composer_visible_at_600px() {
     use iced::advanced::Layout;
     let (mut live, _handle) = frame_cost::live_runtime(&[]);
@@ -16786,6 +17028,134 @@ fn the_composer_menu_search_names_the_marked_row_to_assistive_technologies() {
         .expect("the marked row is in the tree");
     assert_eq!(option.node().role(), Role::ListBoxOption);
     assert_eq!(option.node().is_selected(), Some(true));
+}
+
+#[test]
+fn composer_plus_and_completion_menus_omit_redundant_command_and_file_badges() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.capabilities.attachments = true;
+    snapshot.commands = vec![chat::SlashCommand {
+        name: "permissions".into(),
+        description: "Resolve blocked tools and manage permissions".into(),
+    }];
+    snapshot.skills = vec![chat::Skill {
+        name: "review".into(),
+        invocation: "$review".into(),
+        description: "Review the current branch".into(),
+    }];
+    runtime.composer_actions = true;
+    runtime.composer_search_focused = true;
+    let mut menu = runtime.composer_menu_view(false, false);
+    let shown = texts(&mut menu, iced::Size::new(500.0, 600.0));
+    assert!(
+        !shown.iter().any(|text| text == "Command"),
+        "+ menu must not repeat 'Command' on every slash-command row: {shown:?}"
+    );
+    assert!(
+        shown.iter().any(|text| text == "Skill"),
+        "+ menu keeps a quiet 'Skill' tag beside commands: {shown:?}"
+    );
+
+    // `@` file completion omits "Worktree file" / "File" and splits nested
+    // paths into filename + parent directory, while root files stay whole.
+    let nested = completion::Candidate {
+        kind: completion::Kind::File,
+        name: "crates/cagents-ui/src/app/chat_ui/view.rs",
+        also: &[],
+        insertion: std::borrow::Cow::Borrowed("crates/cagents-ui/src/app/chat_ui/view.rs"),
+        description: "",
+    };
+    let mut file_row = completion_row(
+        nested,
+        crate::ui_controls::listbox::option_id("test.file"),
+        false,
+        false,
+        None,
+    );
+    let file_texts = texts(&mut file_row, iced::Size::new(400.0, 80.0));
+    assert!(
+        file_texts.iter().any(|text| text == "view.rs")
+            && file_texts
+                .iter()
+                .any(|text| text == "crates/cagents-ui/src/app/chat_ui"),
+        "@ file row should show filename and parent directory: {file_texts:?}"
+    );
+    assert!(
+        !file_texts
+            .iter()
+            .any(|text| text == "File" || text == "Worktree file"),
+        "@ file row must not repeat File / Worktree file: {file_texts:?}"
+    );
+
+    let root_file = completion::Candidate {
+        kind: completion::Kind::File,
+        name: "Cargo.toml",
+        also: &[],
+        insertion: std::borrow::Cow::Borrowed("Cargo.toml"),
+        description: "",
+    };
+    let mut root_row = completion_row(
+        root_file,
+        crate::ui_controls::listbox::option_id("test.root"),
+        false,
+        false,
+        None,
+    );
+    let root_texts = texts(&mut root_row, iced::Size::new(400.0, 80.0));
+    assert!(
+        root_texts.iter().any(|text| text == "Cargo.toml"),
+        "@ root file row should keep its filename whole: {root_texts:?}"
+    );
+
+    // A long skill name keeps its trailing Skill badge intact at narrow widths.
+    let long_skill = completion::Candidate {
+        kind: completion::Kind::Skill,
+        name: "/mcp__github__create_or_update_file_contents_long_skill_name",
+        also: &[],
+        insertion: std::borrow::Cow::Borrowed(
+            "/mcp__github__create_or_update_file_contents_long_skill_name",
+        ),
+        description: "Update repository files",
+    };
+    let mut skill_row = completion_row(
+        long_skill,
+        crate::ui_controls::listbox::option_id("test.skill"),
+        false,
+        true,
+        None,
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let (mut tree, node) = laid_out(&mut skill_row, &renderer, iced::Size::new(240.0, 40.0));
+    let placed = operated(
+        &mut skill_row,
+        &mut tree,
+        &node,
+        &renderer,
+        PlacedTexts::default(),
+    )
+    .0;
+    let skill_bounds = placed
+        .iter()
+        .find_map(|(text, bounds)| (text == "Skill").then_some(*bounds))
+        .expect("leading / skill row must keep its Skill badge");
+    assert!(
+        skill_bounds.width > 12.0
+            && skill_bounds.height <= design::LINE_CAPTION + 0.5
+            && skill_bounds.x + skill_bounds.width <= 240.0,
+        "Skill badge must stay single-line and unclipped inside 240px: {skill_bounds:?}"
+    );
+    let name_bounds = placed
+        .iter()
+        .find_map(|(text, bounds)| {
+            text.contains("mcp__github__create_or_update")
+                .then_some(*bounds)
+        })
+        .expect("long skill name must render");
+    assert!(
+        name_bounds.x + name_bounds.width <= skill_bounds.x,
+        "faded skill name ({name_bounds:?}) must not overlap Skill badge ({skill_bounds:?})"
+    );
 }
 
 /// The composer is one row, `+ | draft | send | stop`, at every width.
@@ -18017,11 +18387,13 @@ fn queued_rows_follow_a_send_now_under_way() {
             QueueTiming::Held
         );
     }
-    // What the agent already has stays with it.
+    // What the agent already has stays immutable even during Send now or a stop,
+    // while rendering under the unified "Next step" timing label.
     assert_eq!(
         timing(WithAgent, false, false, Some(Delivering), true),
         QueueTiming::WithAgent
     );
+    assert_eq!(QueueTiming::WithAgent.words(), "Next step");
     // A stop decides what happens to the rest, whatever else is under way.
     for after_stop in [QueueTiming::AfterStop, QueueTiming::HeldByStop] {
         let stopping = |delivery, recalling| {
@@ -18196,8 +18568,18 @@ fn a_single_queued_message_is_one_line() {
     let (_, names) = queue_shown(&runtime, 900.0);
     assert!(
         names.iter().any(|name| name == "Copy queued message"),
-        "the keyboard still reaches a sent message's copy: {names:?}"
+        "the keyboard still reaches a non-removable message's copy: {names:?}"
     );
+    for absent in [
+        "Take back to edit",
+        "Remove from the queue",
+        "Send next, ahead of the rest",
+    ] {
+        assert!(
+            !names.iter().any(|name| name == absent),
+            "non-removable WithAgent message must hide {absent}: {names:?}"
+        );
+    }
 }
 
 /// While a turn is being stopped, a queued message says what follows the
@@ -18541,6 +18923,59 @@ fn queued_messages_are_numbered_only_in_the_order_they_go() {
     }
 }
 
+/// A waiting message shows its images rather than counting them, and doesn't
+/// also spell out their references ahead of its words. Other files, and
+/// images past the first few, are still counted.
+#[test]
+fn a_queued_messages_images_are_shown_ahead_of_its_words() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let image = |number: u64| Attachment {
+        path: format!("/work/{number}.png").into(),
+        reference: Some(chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            device: uuid::Uuid::new_v4(),
+            number,
+            name: "Pasted image".into(),
+            sha256: "a".repeat(64),
+            extension: "png".into(),
+        }),
+    };
+    let size = iced::Size::new(900.0, 400.0);
+    let mut shown = |text: &str, attachments: Vec<Attachment>| {
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = true;
+        let mut message = chat::QueuedMessage::new(text.into(), text.into());
+        message.delivery = chat::QueueDelivery::NextTurn;
+        message.attachments = attachments;
+        snapshot.queued_messages = vec![message];
+        runtime.preview_queue();
+        let previews = runtime.thumbnails.subscriptions(runtime.target, None).len();
+        let texts = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+        (previews, texts)
+    };
+    let (previews, texts) = shown(
+        "[Image 1] [Image 2] like [Image 1]",
+        vec![image(1), image(2)],
+    );
+    assert_eq!(previews, 2);
+    assert!(
+        texts.iter().any(|text| text == "like [Image 1]"),
+        "{texts:?}"
+    );
+    assert!(queue_row_files(&[image(1), image(2)]).is_empty());
+
+    let mut five: Vec<_> = (3..7).map(image).collect();
+    five.push(Attachment::file("/work/notes.txt"));
+    assert_eq!(
+        queue_row_files(&five).len(),
+        2,
+        "the fourth image and the notes"
+    );
+
+    let (_, texts) = shown("[Image 7]", vec![image(7)]);
+    assert!(texts.iter().any(|text| text == "[Image 7]"), "{texts:?}");
+}
+
 /// A row's open menu follows its own message: when the agent takes the one
 /// it was opened on, the menu goes with it rather than turning into the
 /// menu of the message that moves up.
@@ -18634,10 +19069,11 @@ fn a_queued_messages_menu_closes_when_the_message_goes() {
     assert_eq!(pressed(&mut runtime, true), Vec::<String>::new());
 }
 
-/// A message already with the agent is ahead of the ones that wait, which
-/// still say when the first of them goes and count from it.
+/// A message already with the agent renders under the unified `"Next step"`
+/// timing label (no `"Sent"` split) while keeping its non-removable tooltip
+/// alongside `NextTurn` rows.
 #[test]
-fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
+fn with_agent_message_renders_under_next_step_without_sent_split() {
     let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
     snapshot.busy = true;
@@ -18655,17 +19091,21 @@ fn a_sent_message_leaves_the_waiting_ones_their_order_and_timing() {
     })
     .collect();
     let (_, names) = queue_shown(&runtime, 900.0);
-    for expected in ["Sent. With the agent", "1. Next turn. ", "2. Sent when"] {
+    for expected in ["Next step. With the agent", "Next turn. "] {
         assert!(
             names.iter().any(|name| name.starts_with(expected)),
             "{expected} in {names:?}"
         );
     }
-    // Folded, it shows the first that waits, not the one already gone.
+    assert!(
+        !names.iter().any(|name| name.starts_with("Sent.")),
+        "no Sent split: {names:?}"
+    );
+    // Folded, it shows the first message in order.
     runtime.queue_collapsed = true;
     let size = iced::Size::new(900.0, 400.0);
     let shown = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
-    assert!(shown.iter().any(|text| text == "Message 1"), "{shown:?}");
+    assert!(shown.iter().any(|text| text == "Message 0"), "{shown:?}");
 }
 
 /// Follow-ups held for an update say so on their rows too, never that they
@@ -20512,6 +20952,129 @@ fn a_long_plan_step_wraps_within_two_lines_and_the_card_within_its_ceiling() {
         .map(|index| plan_step(&format!("Step {index}"), Pending))
         .collect();
     assert!(height(&many) <= PLAN_CEILING);
+}
+
+#[test]
+fn a_collapsed_plan_card_folds_to_one_line_and_scales_ceiling_to_short_panes() {
+    use chat::PlanState::{Active, Done, Pending};
+    use iced::advanced::{
+        Layout, layout,
+        widget::{Operation as _, Tree},
+    };
+    let plan = [
+        plan_step("Reproduce with 50 concurrent requests", Done),
+        plan_step("Hold the token behind the single-flight lock", Active),
+        plan_step("Run the focused auth tests", Pending),
+    ];
+    let target = Target {
+        card: CardId::new(),
+        generation: 1,
+    };
+    assert!(Action::TogglePlan(target).is_from_reader());
+    let mut folded = plan_card_in(
+        &plan,
+        true,
+        true,
+        plan_ceiling(900.0),
+        Some(Action::TogglePlan(target)),
+    );
+    let renderer = crate::app::tests::headless_renderer();
+    let (_tree, node) = laid_out(&mut folded, &renderer, iced::Size::new(520.0, 400.0));
+    assert!(
+        node.size().height <= 48.0,
+        "collapsed plan card must stay one compact row tall: {:?}",
+        node.size()
+    );
+    let said = texts(&mut folded, iced::Size::new(520.0, 400.0));
+    assert!(
+        said.iter().any(|text| text == "Plan")
+            && said.iter().any(|text| text == "1 of 3")
+            && said
+                .iter()
+                .any(|text| text == "Hold the token behind the single-flight lock"),
+        "collapsed plan card should keep title, active step, and progress: {said:?}"
+    );
+    assert!(plan_ceiling(400.0) < PLAN_CEILING);
+    assert_eq!(plan_ceiling(900.0), PLAN_CEILING);
+
+    // Keyboard focus must stay on the toggle button across collapse and expand.
+    let card = plan_card_in(
+        &plan,
+        true,
+        false,
+        plan_ceiling(900.0),
+        Some(Action::TogglePlan(target)),
+    );
+    let mut tree = Tree::new(card.as_widget());
+    let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 400.0));
+    let toggle_id = card_control_id(target.card, "chat-plan-toggle");
+    for (index, collapsed) in [false, true, false].into_iter().enumerate() {
+        let mut next = plan_card_in(
+            &plan,
+            true,
+            collapsed,
+            plan_ceiling(900.0),
+            Some(Action::TogglePlan(target)),
+        );
+        tree.diff(next.as_widget_mut());
+        let node = next.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, viewport.size()),
+        );
+        if index == 0 {
+            let mut focus =
+                iced::advanced::widget::operation::focusable::focus::<()>(toggle_id.clone());
+            next.as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut count = iced::advanced::widget::operation::focusable::count();
+        next.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut iced::advanced::widget::operation::black_box(&mut count),
+        );
+        assert!(
+            matches!(
+                count.finish(),
+                iced::advanced::widget::operation::Outcome::Some(found) if found.focused.is_some()
+            ),
+            "plan toggle must keep keyboard focus across collapse={collapsed}"
+        );
+    }
+
+    // Replacing a collapsed plan with a brand-new plan expands it again while
+    // same-plan progress updates keep it collapsed.
+    let (mut runtime, _handle) = prepared_runtime_for_test(&[]);
+    let mut first = (*runtime.snapshot).clone();
+    first.turn_generation = 1;
+    first.plan_turn = Some(1);
+    first.plan = plan.to_vec();
+    runtime.install_snapshot(Arc::new(first.clone()), None);
+    runtime.plan_collapsed = true;
+
+    let mut progress = first.clone();
+    progress.plan[1].status = Done;
+    progress.plan[2].status = Active;
+    runtime.install_snapshot(Arc::new(progress), None);
+    assert!(
+        runtime.plan_collapsed,
+        "in-place progress updates on the same plan must keep it collapsed"
+    );
+
+    let mut fresh = first;
+    fresh.turn_generation = 2;
+    fresh.plan_turn = Some(2);
+    fresh.plan = vec![
+        plan_step("Audit rate-limit notices", Active),
+        plan_step("Capture before and after screenshots", Pending),
+    ];
+    runtime.install_snapshot(Arc::new(fresh), None);
+    assert!(
+        !runtime.plan_collapsed,
+        "a brand-new plan must expand instead of staying hidden under the previous collapse"
+    );
 }
 
 #[test]

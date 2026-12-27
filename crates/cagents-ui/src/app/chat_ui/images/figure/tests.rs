@@ -1082,10 +1082,14 @@ fn hiding_a_conversation_drops_loads_in_flight_and_asks_again_once_shown() {
 }
 
 #[test]
-fn long_names_and_addresses_are_cut_with_an_ellipsis() {
+fn a_tooltips_address_is_cut_with_an_ellipsis_and_a_name_only_bounded() {
     assert_eq!(clipped("mockup", 6), "mockup");
     assert_eq!(clipped("mockups", 6), "mocku…");
     assert_eq!(clipped(&"é".repeat(500), TIP).chars().count(), TIP);
+    // A link fades its name, so the name it is given ends in no ellipsis.
+    assert_eq!(first("mockups", 6), "mockup");
+    assert_eq!(first("mockup", 6), "mockup");
+    assert_eq!(first(&"é".repeat(500), TIP).chars().count(), TIP);
 }
 
 #[test]

@@ -331,6 +331,7 @@ fn a_schedule_that_cannot_be_saved_is_kept_and_saved_later() {
     let mut work = Work {
         store: Store::in_memory(),
         schedules: BTreeMap::new(),
+        pending: BTreeMap::new(),
         unsaved: BTreeSet::new(),
         shown: HashMap::new(),
         run_refused: HashMap::new(),
@@ -413,6 +414,149 @@ fn the_store_keeps_each_lineages_schedule_until_it_is_empty() {
     assert_eq!(store.load().unwrap(), BTreeMap::from([(lineage, kept)]));
     store.remove(lineage).unwrap();
     assert!(store.load().unwrap().is_empty());
+}
+
+#[test]
+fn pending_fire_round_trips_keeps_empty_row_alive_and_does_not_resurrect() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite3");
+    let store = Store::open(&path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let lineage = Lineage(TerminalId::new());
+    let actor_instance = uuid::Uuid::new_v4();
+
+    let mut schedule = Schedule::default();
+    let once = create(&mut schedule, "0 0 1 1 *", false);
+    let recurring = create(&mut schedule, "*/5 * * * *", true);
+    let wakeup_item = Wakeup {
+        at: NOW,
+        reason: "watching".into(),
+        prompt: "check".into(),
+        missed: false,
+    };
+
+    // 1. All Claimed variants and both PendingFireStage variants round-trip
+    //    even when the schedule itself is empty (row stays alive).
+    for (stage, claimed) in [
+        (PendingFireStage::Sending, Claimed::OneShot(once.clone())),
+        (PendingFireStage::Retrying, Claimed::Wakeup(wakeup_item)),
+        (
+            PendingFireStage::Sending,
+            Claimed::Recurring {
+                id: recurring.id.clone(),
+                previous_next_at: recurring.next_at,
+                advanced_next_at: recurring.next_at.map(|at| at + 5 * MINUTE),
+                prompt: recurring.prompt.clone(),
+            },
+        ),
+    ] {
+        let pending = PendingFire {
+            stage,
+            claimed,
+            actor_instance,
+            once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+        };
+        store
+            .save_with_pending(lineage, None, Some(&pending))
+            .unwrap();
+        let loaded = store.load_with_pending().unwrap();
+        assert!(loaded.schedules.is_empty());
+        assert_eq!(loaded.pending.get(&lineage), Some(&pending));
+
+        // Row must still deserialize cleanly as a plain Schedule (downgrade safety).
+        let raw: String = db
+            .query_row("SELECT record FROM schedules", [], |row| row.get(0))
+            .unwrap();
+        let parsed: Schedule = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.is_empty());
+    }
+
+    // 2. Clearing pending on an empty schedule deletes the SQLite row.
+    store.save_with_pending(lineage, None, None).unwrap();
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM schedules", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+
+    // 3. Clearing pending on a non-empty schedule strips `$.pending_fire`
+    //    without letting `over_stored` resurrect it, while preserving other
+    //    unknown future fields.
+    let kept = Schedule {
+        kept: true,
+        ..schedule
+    };
+    let pending = PendingFire {
+        stage: PendingFireStage::Sending,
+        claimed: Claimed::OneShot(once),
+        actor_instance,
+        once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+    };
+    store
+        .save_with_pending(lineage, Some(&kept), Some(&pending))
+        .unwrap();
+    db.execute(
+        "UPDATE schedules SET record = json_set(record, '$.future_field', 'keep-me')",
+        [],
+    )
+    .unwrap();
+
+    store.save_with_pending(lineage, Some(&kept), None).unwrap();
+    let raw: String = db
+        .query_row("SELECT record FROM schedules", [], |row| row.get(0))
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(json["future_field"], "keep-me");
+    assert!(
+        json.get("pending_fire").is_none(),
+        "over_stored must not resurrect a cleared $.pending_fire: {json}"
+    );
+    let loaded = store.load_with_pending().unwrap();
+    assert_eq!(loaded.schedules.get(&lineage), Some(&kept));
+    assert!(loaded.pending.is_empty());
+}
+
+#[test]
+fn corrupt_or_unknown_pending_fire_is_ignored_without_losing_schedule() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("schedules.sqlite3");
+    let store = Store::open(&path).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let lineage = Lineage(TerminalId::new());
+    let mut schedule = Schedule::default();
+    create(&mut schedule, "*/10 * * * *", true);
+    store.save(lineage, &schedule).unwrap();
+    let kept = Schedule {
+        kept: true,
+        ..schedule
+    };
+
+    // Unknown future pending_fire shape fails closed without dropping Schedule.
+    db.execute(
+        "UPDATE schedules SET record = json_set(record, '$.pending_fire', json('{\"stage\":\"future_stage\",\"v\":99}'))",
+        [],
+    )
+    .unwrap();
+    // An unrelated corrupt non-JSON row must not abort loading valid rows.
+    db.execute(
+        "INSERT INTO schedules(lineage, record) VALUES (?1, ?2)",
+        rusqlite::params![TerminalId::new().to_string(), "{not-json"],
+    )
+    .unwrap();
+    let loaded = store.load_with_pending().unwrap();
+    assert_eq!(loaded.schedules.get(&lineage), Some(&kept));
+    assert!(loaded.pending.is_empty());
+
+    // Saving again cleanly strips the unreadable pending_fire.
+    store.save(lineage, &kept).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT record FROM schedules WHERE lineage = ?1",
+            [lineage.0.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert!(json.get("pending_fire").is_none());
 }
 
 /// The service with live conversations: an actor whose fake provider records
@@ -2909,5 +3053,1318 @@ mod service {
             Held::STOPPED
         );
         request(&fixture.host, &authority, create("something else")).unwrap();
+    }
+
+    struct RetainedConversation {
+        id: TerminalId,
+        actor_instance: uuid::Uuid,
+        handle: chat::runtime::Handle,
+        helper: chat::runtime::ScriptedHelper,
+        session: chat::Session,
+    }
+
+    impl Fixture {
+        /// A live retained `takes_once` chat backed by [`ScriptedHelper`].
+        fn retained_chat(&self) -> RetainedConversation {
+            let id = TerminalId::new();
+            let proof = self.host.proof().clone();
+            let launch = chat::Launch {
+                provider: Provider::Claude,
+                recipe: LaunchRecipe {
+                    program: "/bin/sh".into(),
+                    arguments: vec!["-c".into(), "true".into()],
+                    working_directory: self.directory.path().into(),
+                    environment: BTreeMap::new(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(uuid::Uuid::new_v4().to_string()),
+                draft_model: None,
+            };
+            let source = chat::Session {
+                id,
+                proof: Some(proof),
+                terminal: None,
+                native_continuity: chat::NativeContinuity::RetainedClaudeActor {
+                    protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+                },
+                owned_codex_listener: None,
+                launch: launch.clone(),
+            };
+            let (handle, helper) = chat::runtime::Handle::fixture_scripted(
+                &source,
+                Err("fixture has no account".into()),
+            );
+            helper.script.lock().unwrap().stops_schedule = true;
+            handle.refresh_retained_state().unwrap();
+            let actor_instance = handle.surviving_once_actor().expect("takes_once helper");
+            let session =
+                completion_wake_record(&self.host, id, actor_instance, handle.clone(), launch);
+            assert!(handle.stops_schedule());
+            assert!(handle.takes_courier());
+            RetainedConversation {
+                id,
+                actor_instance,
+                handle,
+                helper,
+                session,
+            }
+        }
+
+        fn retained_authority(&self, chat: &RetainedConversation) -> Authority {
+            agent_execution::registry(&self.host)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .register_agent_authority(&HostedSession::Chat(chat.session.clone()))
+                .unwrap()
+        }
+    }
+
+    fn due_one_shot_job(prompt: &str, now: u64) -> ScheduledJob {
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut job) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: "* * * * *".into(),
+                prompt: prompt.into(),
+                recurring: false,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created job");
+        };
+        job.next_at = Some(now - 1);
+        job
+    }
+
+    #[test]
+    fn crash_before_send_on_surviving_helper_recovers_and_fires_once_with_same_once_name() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. Sole one-shot job: crash right after commit_fire persisted
+        //    (empty schedule, PendingFire::Sending) before reaching the helper.
+        let once = due_one_shot_job("recover once", now);
+        let once_name = format!("sched:{}", uuid::Uuid::new_v4());
+        let sending = PendingFire {
+            stage: PendingFireStage::Sending,
+            claimed: Claimed::OneShot(once.clone()),
+            actor_instance: chat.actor_instance,
+            once_name: once_name.clone(),
+        };
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(lineage, None, Some(&sending))
+            .unwrap();
+
+        // Restart #1 while offline: reconcile_pending queries taken_and_pending,
+        // restores the one-shot job and persists PendingFire::Retrying with the
+        // exact same (actor_instance, once_name) in one SQLite write.
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        assert!(restarted.work().pending[&lineage].recovered);
+        restarted.look(&fixture.host, false).unwrap();
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+        assert_eq!(
+            chat.helper
+                .script
+                .lock()
+                .unwrap()
+                .calls_of("taken_or_pending"),
+            1
+        );
+        let on_disk = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert_eq!(on_disk.schedules[&lineage].jobs, vec![once.clone()]);
+        assert_eq!(
+            on_disk.pending.get(&lineage),
+            Some(&PendingFire {
+                stage: PendingFireStage::Retrying,
+                claimed: Claimed::OneShot(once),
+                actor_instance: chat.actor_instance,
+                once_name: once_name.clone(),
+            })
+        );
+
+        // Crash #2 before fire(): Restart #2 loads Retrying, confirms still
+        // untaken, and fires ONCE reusing the exact same `once_name`, then
+        // deletes the SQLite row.
+        let restarted_again = Handle::open(&fixture.host, &path).unwrap();
+        restarted_again.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert_eq!(script.scheduled_runs[0].0, vec![once_name.clone()]);
+            assert!(script.scheduled_runs[0].1.contains("recover once"));
+        }
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+
+        // 2. Wakeup crash-before-send recovers and fires once with same name.
+        chat.helper.script.lock().unwrap().scheduled_runs.clear();
+        let wakeup_item = Wakeup {
+            at: now - 1,
+            reason: "loop".into(),
+            prompt: "recover wakeup".into(),
+            missed: false,
+        };
+        let wake_once = format!("sched:{}", uuid::Uuid::new_v4());
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::Wakeup(wakeup_item),
+                    actor_instance: chat.actor_instance,
+                    once_name: wake_once.clone(),
+                }),
+            )
+            .unwrap();
+        let restarted_wake = Handle::open(&fixture.host, &path).unwrap();
+        restarted_wake.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert_eq!(script.scheduled_runs[0].0, vec![wake_once]);
+            assert!(script.scheduled_runs[0].1.contains("recover wakeup"));
+        }
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    #[test]
+    fn crash_after_send_before_clear_dedups_via_taken_without_duplicate_fire() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. Sending stage where helper already recorded `once_name` as taken:
+        //    reconcile_pending clears pending_fire and never fires again.
+        let once = due_one_shot_job("already ran", now);
+        let once_name = format!("sched:{}", uuid::Uuid::new_v4());
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .taken_names
+            .push(once_name.clone());
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(once.clone()),
+                    actor_instance: chat.actor_instance,
+                    once_name,
+                }),
+            )
+            .unwrap();
+
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        restarted.look(&fixture.host, true).unwrap();
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+
+        // 2. Retrying stage where a late input settled as taken before a 2nd
+        //    crash: reconcile_pending consumes the restored item and clears
+        //    pending_fire with zero duplicate fire.
+        let retrying_name = format!("sched:{}", uuid::Uuid::new_v4());
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .taken_names
+            .push(retrying_name.clone());
+        let restored_schedule = Schedule {
+            jobs: vec![once.clone()],
+            kept: true,
+            ..Schedule::default()
+        };
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                Some(&restored_schedule),
+                Some(&PendingFire {
+                    stage: PendingFireStage::Retrying,
+                    claimed: Claimed::OneShot(once),
+                    actor_instance: chat.actor_instance,
+                    once_name: retrying_name,
+                }),
+            )
+            .unwrap();
+
+        let restarted_two = Handle::open(&fixture.host, &path).unwrap();
+        restarted_two.look(&fixture.host, true).unwrap();
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    #[test]
+    fn in_flight_pending_defers_and_pre_taken_or_pending_helper_dedups_via_already_taken() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. Modern helper reporting `once_name` still in-flight (`pending`):
+        //    reconcile_pending defers with a short recheck, skips unrelated
+        //    jobs on the same lineage, and clears once it settles as taken.
+        let in_flight_job = due_one_shot_job("still in flight", now);
+        let other_job = due_one_shot_job("waits behind in flight", now);
+        let in_flight_name = format!("sched:{}", uuid::Uuid::new_v4());
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .pending_names
+            .push(in_flight_name.clone());
+        let remaining = Schedule {
+            jobs: vec![other_job.clone()],
+            kept: true,
+            ..Schedule::default()
+        };
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                Some(&remaining),
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(in_flight_job),
+                    actor_instance: chat.actor_instance,
+                    once_name: in_flight_name.clone(),
+                }),
+            )
+            .unwrap();
+
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        let next = restarted.look(&fixture.host, true).unwrap();
+        assert!(next <= PENDING_RECHECK);
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+        assert!(restarted.work().pending[&lineage].recovered);
+
+        // Once the helper settles `in_flight_name` as taken, recovery clears
+        // `pending_fire` without duplicating `in_flight_job` and then fires
+        // `other_job`.
+        {
+            let mut script = chat.helper.script.lock().unwrap();
+            script.pending_names.clear();
+            script.taken_names.push(in_flight_name);
+        }
+        restarted.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert!(
+                script.scheduled_runs[0]
+                    .1
+                    .contains("waits behind in flight")
+            );
+        }
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap()
+                .pending
+                .is_empty()
+        );
+
+        // 2. Pre-`taken_or_pending` helper fallback + `ALREADY_TAKEN` on retry:
+        //    `"taken_or_pending"` returns UNKNOWN_METHOD, fallback `"taken"`
+        //    does not list an in-flight input, so recovery restores with
+        //    Retrying reusing the exact `once_name`. When fire() resends that
+        //    `once_name`, the helper returns ALREADY_TAKEN, which maps to
+        //    Fired::Ran { confirmed: true } with zero duplicate execution.
+        chat.helper.script.lock().unwrap().scheduled_runs.clear();
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .input_names_received
+            .clear();
+        let legacy_job = due_one_shot_job("legacy dedup", now);
+        let legacy_name = format!("sched:{}", uuid::Uuid::new_v4());
+        {
+            let mut script = chat.helper.script.lock().unwrap();
+            script.predates_taken_or_pending = true;
+            script.pending_names.push(legacy_name.clone());
+        }
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(legacy_job),
+                    actor_instance: chat.actor_instance,
+                    once_name: legacy_name.clone(),
+                }),
+            )
+            .unwrap();
+
+        let restarted_legacy = Handle::open(&fixture.host, &path).unwrap();
+        restarted_legacy.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert!(
+                script.scheduled_runs.is_empty(),
+                "ALREADY_TAKEN must prevent duplicate execution"
+            );
+            assert!(
+                script
+                    .input_names_received
+                    .iter()
+                    .any(|names| names == &[legacy_name.clone()]),
+                "retry must reuse the exact persisted once_name"
+            );
+        }
+        assert!(restarted_legacy.work().run_refused.is_empty());
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    #[test]
+    fn dead_or_replaced_helper_fails_closed_while_startup_adoption_defers() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        let once = due_one_shot_job("defer during adoption", now);
+        let once_name = format!("sched:{}", uuid::Uuid::new_v4());
+        let pending = PendingFire {
+            stage: PendingFireStage::Sending,
+            claimed: Claimed::OneShot(once),
+            actor_instance: chat.actor_instance,
+            once_name: once_name.clone(),
+        };
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(lineage, None, Some(&pending))
+            .unwrap();
+
+        // 1. While startup/chat adoption is still in flight and the helper is
+        //    not yet in `chats`, reconcile_pending defers instead of clearing.
+        let saved_record = fixture.host.lock().unwrap().chats.remove(&chat.id).unwrap();
+        let spawning_id = TerminalId::new();
+        fixture
+            .host
+            .lock()
+            .unwrap()
+            .chat_spawning
+            .insert(spawning_id, chat.session.clone());
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        let next = restarted.look(&fixture.host, true).unwrap();
+        assert!(next <= PENDING_RECHECK);
+        assert!(restarted.work().pending.contains_key(&lineage));
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap()
+                .pending
+                .contains_key(&lineage)
+        );
+
+        // Once adoption finishes and the helper arrives in `chats`, it recovers
+        // and fires once with the preserved `once_name`.
+        {
+            let mut state = fixture.host.lock().unwrap();
+            state.chat_spawning.remove(&spawning_id);
+            state.chats.insert(chat.id, saved_record);
+        }
+        restarted.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert_eq!(script.scheduled_runs[0].0, vec![once_name]);
+        }
+
+        // 2. Absent helper after startup finishes fails closed: clears pending
+        //    without restoring `Sending`.
+        let absent_once = due_one_shot_job("never restore on dead helper", now);
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(absent_once),
+                    actor_instance: chat.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        fixture.host.lock().unwrap().chats.remove(&chat.id);
+        let restarted_dead = Handle::open(&fixture.host, &path).unwrap();
+        restarted_dead.look(&fixture.host, true).unwrap();
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+
+        // 3. Replaced helper (different `actor_instance`) fails closed without
+        //    restoring `Sending` or firing on the replacement.
+        let replacement = fixture.retained_chat();
+        let replacement_lineage = Lineage(replacement.id);
+        let stale_once = due_one_shot_job("stale actor", now);
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                replacement_lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(stale_once),
+                    actor_instance: uuid::Uuid::new_v4(),
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        let restarted_replaced = Handle::open(&fixture.host, &path).unwrap();
+        restarted_replaced.look(&fixture.host, true).unwrap();
+        assert!(
+            replacement
+                .helper
+                .script
+                .lock()
+                .unwrap()
+                .scheduled_runs
+                .is_empty()
+        );
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+
+        // 4. Matching helper marked `lost_helper` fails closed without
+        //    restoring `Sending`.
+        let lost_once = due_one_shot_job("lost helper", now);
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                replacement_lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(lost_once),
+                    actor_instance: replacement.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        replacement.handle.fixture_lose_helper();
+        let restarted_lost = Handle::open(&fixture.host, &path).unwrap();
+        restarted_lost.look(&fixture.host, true).unwrap();
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    #[test]
+    fn user_stop_delete_or_wakeup_replace_clears_pending_fire_before_recovery() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let authority = fixture.retained_authority(&chat);
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. Stopping an unrelated job preserves pending_fire; stopping the
+        //    matching job clears it so recovery never resurrects it.
+        let pending_job = due_one_shot_job("stop pending", now);
+        let unrelated_job = due_one_shot_job("unrelated", now);
+        let schedule_with_unrelated = Schedule {
+            jobs: vec![unrelated_job.clone()],
+            kept: true,
+            ..Schedule::default()
+        };
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                Some(&schedule_with_unrelated),
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(pending_job.clone()),
+                    actor_instance: chat.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        fixture
+            .host
+            .services()
+            .set_schedules(Some(restarted.clone()));
+
+        stop(&fixture.host, chat.id, &Stop::Job(unrelated_job.id)).unwrap();
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap()
+                .pending
+                .contains_key(&lineage),
+            "stopping an unrelated job must preserve pending_fire"
+        );
+        stop(&fixture.host, chat.id, &Stop::Job(pending_job.id)).unwrap();
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap()
+                .pending
+                .is_empty()
+        );
+        restarted.look(&fixture.host, true).unwrap();
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+
+        // 2. Agent Request::Delete on a recovered Sending one-shot deletes it
+        //    once and prevents recovery from resurrecting it.
+        let delete_job = due_one_shot_job("delete pending", now);
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(delete_job.clone()),
+                    actor_instance: chat.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        let restarted_del = Handle::open(&fixture.host, &path).unwrap();
+        fixture
+            .host
+            .services()
+            .set_schedules(Some(restarted_del.clone()));
+        assert_eq!(
+            request(
+                &fixture.host,
+                &authority,
+                Request::Delete {
+                    id: delete_job.id.clone(),
+                },
+            ),
+            Ok(Outcome::Deleted {
+                id: delete_job.id.clone(),
+            })
+        );
+        assert_eq!(
+            request(
+                &fixture.host,
+                &authority,
+                Request::Delete {
+                    id: delete_job.id.clone(),
+                },
+            ),
+            Err(format!("No scheduled job with id '{}'", delete_job.id))
+        );
+        restarted_del.look(&fixture.host, true).unwrap();
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+
+        // 3. Replacing a recovered Sending wakeup clears the old pending_fire
+        //    and keeps only the replacement wakeup.
+        let old_wakeup = Wakeup {
+            at: now - 1,
+            reason: "old".into(),
+            prompt: "old wakeup".into(),
+            missed: false,
+        };
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::Wakeup(old_wakeup),
+                    actor_instance: chat.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        let restarted_wake = Handle::open(&fixture.host, &path).unwrap();
+        fixture
+            .host
+            .services()
+            .set_schedules(Some(restarted_wake.clone()));
+        request(&fixture.host, &authority, wakeup("replacement wakeup")).unwrap();
+        let loaded = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(loaded.pending.is_empty());
+        assert_eq!(
+            loaded.schedules[&lineage]
+                .wakeup
+                .as_ref()
+                .map(|w| w.prompt.as_str()),
+            Some("replacement wakeup")
+        );
+        restarted_wake.look(&fixture.host, true).unwrap();
+        assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+    }
+
+    #[test]
+    fn unacknowledged_fire_keeps_live_pending_fire_until_turn_starts() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        let once = due_one_shot_job("unacked once", now);
+        fixture.service.work().save(
+            lineage,
+            Schedule {
+                jobs: vec![once],
+                kept: true,
+                ..Schedule::default()
+            },
+        );
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .unacknowledged_scheduled_runs = Some("uncertain delivery".into());
+
+        // First tick: fire() gets Rejection::Unacknowledged, keeping
+        // PendingFire::Sending on disk with recovered == false.
+        fixture.service.look(&fixture.host, true).unwrap();
+        assert!(fixture.service.work().schedules.is_empty());
+        {
+            let work = fixture.service.work();
+            let entry = work
+                .pending
+                .get(&lineage)
+                .expect("unacknowledged fire must retain pending_fire");
+            assert!(!entry.recovered);
+            assert_eq!(entry.fire.stage, PendingFireStage::Sending);
+        }
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap()
+                .pending
+                .contains_key(&lineage)
+        );
+
+        // Second tick on the same live daemon: reconcile_pending must NOT
+        // query or touch `recovered == false` entries.
+        fixture.service.look(&fixture.host, true).unwrap();
+        assert_eq!(
+            chat.helper
+                .script
+                .lock()
+                .unwrap()
+                .calls_of("taken_or_pending"),
+            0,
+            "live unacknowledged pending_fire must not be reconciled by live daemon"
+        );
+
+        // Once the scheduled turn starts, settle() clears pending_fire on disk.
+        {
+            let mut script = chat.helper.script.lock().unwrap();
+            script.turn = 1;
+            script.scheduled_turn = Some(true);
+        }
+        chat.handle.refresh_retained_state().unwrap();
+        fixture.service.look(&fixture.host, true).unwrap();
+        assert!(fixture.service.work().pending.is_empty());
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap()
+                .pending
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn refusal_clears_fresh_pending_fire_and_preserves_reused_retrying_once_name() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // 1. Fresh fire refused by helper restores the job and clears
+        //    pending_fire from both memory and disk.
+        let fresh = due_one_shot_job("refused fresh", now);
+        fixture.service.work().save(
+            lineage,
+            Schedule {
+                jobs: vec![fresh.clone()],
+                kept: true,
+                ..Schedule::default()
+            },
+        );
+        chat.helper.script.lock().unwrap().refuse_scheduled_runs = Some("provider busy".into());
+        fixture.service.look(&fixture.host, true).unwrap();
+        assert_eq!(fixture.service.work().schedules[&lineage].jobs, vec![fresh]);
+        assert!(fixture.service.work().pending.is_empty());
+        let loaded = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert_eq!(loaded.schedules[&lineage].jobs.len(), 1);
+        assert!(loaded.pending.is_empty());
+
+        // 2. Recovered Retrying fire transiently refused preserves Retrying and
+        //    its exact once_name so the subsequent retry still sends it.
+        let retrying_job = due_one_shot_job("refused retrying", now);
+        let retrying_name = format!("sched:{}", uuid::Uuid::new_v4());
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(retrying_job.clone()),
+                    actor_instance: chat.actor_instance,
+                    once_name: retrying_name.clone(),
+                }),
+            )
+            .unwrap();
+        let restarted = Handle::open(&fixture.host, &path).unwrap();
+        restarted.look(&fixture.host, true).unwrap();
+        assert_eq!(
+            restarted.work().schedules[&lineage].jobs,
+            vec![retrying_job.clone()]
+        );
+        let loaded = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert_eq!(
+            loaded.pending.get(&lineage),
+            Some(&PendingFire {
+                stage: PendingFireStage::Retrying,
+                claimed: Claimed::OneShot(retrying_job),
+                actor_instance: chat.actor_instance,
+                once_name: retrying_name.clone(),
+            })
+        );
+
+        // Once the refusal clears, the retry fires ONCE with the exact same name.
+        chat.helper.script.lock().unwrap().refuse_scheduled_runs = None;
+        restarted.work().run_refused.clear();
+        restarted.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert_eq!(script.scheduled_runs[0].0, vec![retrying_name]);
+        }
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    fn snapshot_sqlite(from: &Path, to: &Path) {
+        let db = rusqlite::Connection::open(from).unwrap();
+        db.execute("VACUUM INTO ?1", [to.to_str().unwrap()])
+            .unwrap();
+    }
+
+    fn due_recurring_job(prompt: &str, now: u64) -> ScheduledJob {
+        let cron = ["0 0 1 1 *", "0 0 1 7 *"]
+            .into_iter()
+            .find(|cron| next_after(cron, now).is_some_and(|next| next > now + MINUTE))
+            .unwrap();
+        let mut schedule = Schedule::default();
+        let Outcome::Created(mut job) = apply(
+            &mut schedule,
+            Request::Create {
+                cron: cron.into(),
+                prompt: prompt.into(),
+                recurring: true,
+            },
+            now,
+        )
+        .unwrap() else {
+            panic!("expected created recurring job");
+        };
+        job.next_at = Some(now - 1);
+        job
+    }
+
+    #[test]
+    fn real_fire_crash_before_send_recovers_one_shot_wakeup_and_recurring_once() {
+        let fixture = Fixture::new();
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        let one_shot = due_one_shot_job("real crash one-shot", now);
+        let wakeup_item = Wakeup {
+            at: now - 1,
+            reason: "loop".into(),
+            prompt: "real crash wakeup".into(),
+            missed: false,
+        };
+        let recurring = due_recurring_job("real crash recurring", now);
+
+        for (label, initial, expected_prompt, is_recurring) in [
+            (
+                "one-shot",
+                Schedule {
+                    jobs: vec![one_shot],
+                    kept: true,
+                    ..Schedule::default()
+                },
+                "real crash one-shot",
+                false,
+            ),
+            (
+                "wakeup",
+                Schedule {
+                    wakeup: Some(wakeup_item),
+                    kept: true,
+                    ..Schedule::default()
+                },
+                "real crash wakeup",
+                false,
+            ),
+            (
+                "recurring",
+                Schedule {
+                    jobs: vec![recurring],
+                    kept: true,
+                    ..Schedule::default()
+                },
+                "real crash recurring",
+                true,
+            ),
+        ] {
+            chat.helper.script.lock().unwrap().scheduled_runs.clear();
+            chat.helper.script.lock().unwrap().taken_names.clear();
+            let path1 = fixture.directory.path().join(format!("{label}-d1.sqlite3"));
+            let crash_path = fixture
+                .directory
+                .path()
+                .join(format!("{label}-crash.sqlite3"));
+
+            let daemon1 = Handle::open(&fixture.host, &path1).unwrap();
+            daemon1.work().save(lineage, initial);
+
+            // Pause Daemon #1 at the exact commit-before-send boundary: after
+            // `commit_fire` wrote to SQLite and before the helper admits input.
+            let held = chat.helper.hold_next_input();
+            let committed_once_name = std::thread::scope(|scope| {
+                let host = &fixture.host;
+                let worker = scope.spawn(|| daemon1.look(host, true).unwrap());
+                let decide = held
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("real fire() must send RunScheduled to helper");
+
+                snapshot_sqlite(&path1, &crash_path);
+                let snapped = Store::open(&crash_path)
+                    .unwrap()
+                    .load_with_pending()
+                    .unwrap();
+                let pending = snapped
+                    .pending
+                    .get(&lineage)
+                    .expect("Daemon #1 must commit PendingFire::Sending before send");
+                assert_eq!(pending.stage, PendingFireStage::Sending);
+                assert_eq!(pending.actor_instance, chat.actor_instance);
+                if is_recurring {
+                    assert!(matches!(pending.claimed, Claimed::Recurring { .. }));
+                    assert!(
+                        snapped.schedules[&lineage].jobs[0].next_at.unwrap() > now,
+                        "recurring job must already be advanced on disk before send"
+                    );
+                } else {
+                    assert!(
+                        snapped.schedules.is_empty(),
+                        "sole {label} must already be consumed on disk before send"
+                    );
+                }
+                assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+                assert!(chat.helper.script.lock().unwrap().taken_names.is_empty());
+
+                let once_name = pending.once_name.clone();
+                // Abort Daemon #1 cleanly without admitting the input.
+                decide
+                    .send(Err("simulated crash before helper admission".into()))
+                    .unwrap();
+                worker.join().unwrap();
+                once_name
+            });
+
+            assert!(chat.helper.script.lock().unwrap().scheduled_runs.is_empty());
+
+            // Daemon #2 starts on the exact crash-instant SQLite snapshot and
+            // must recover and execute the occurrence once with the same name.
+            let daemon2 = Handle::open(&fixture.host, &crash_path).unwrap();
+            daemon2.look(&fixture.host, true).unwrap();
+            {
+                let script = chat.helper.script.lock().unwrap();
+                assert_eq!(
+                    script.scheduled_runs.len(),
+                    1,
+                    "{label} must execute exactly once after crash-before-send"
+                );
+                assert_eq!(script.scheduled_runs[0].0, vec![committed_once_name]);
+                assert!(script.scheduled_runs[0].1.contains(expected_prompt));
+            }
+            let after = Store::open(&crash_path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap();
+            assert!(after.pending.is_empty());
+            if is_recurring {
+                assert_eq!(after.schedules[&lineage].jobs.len(), 1);
+                assert!(after.schedules[&lineage].jobs[0].next_at.unwrap() > now);
+            } else {
+                assert!(after.schedules.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn real_fire_crash_after_send_before_clear_dedups_one_shot_and_recurring() {
+        let fixture = Fixture::new();
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        let one_shot = due_one_shot_job("real after-send one-shot", now);
+        let recurring = due_recurring_job("real after-send recurring", now);
+
+        for (label, initial, is_recurring) in [
+            (
+                "after-one-shot",
+                Schedule {
+                    jobs: vec![one_shot],
+                    kept: true,
+                    ..Schedule::default()
+                },
+                false,
+            ),
+            (
+                "after-recurring",
+                Schedule {
+                    jobs: vec![recurring],
+                    kept: true,
+                    ..Schedule::default()
+                },
+                true,
+            ),
+        ] {
+            chat.helper.script.lock().unwrap().scheduled_runs.clear();
+            chat.helper.script.lock().unwrap().taken_names.clear();
+            let path1 = fixture.directory.path().join(format!("{label}-d1.sqlite3"));
+            let crash_path = fixture
+                .directory
+                .path()
+                .join(format!("{label}-crash.sqlite3"));
+
+            let daemon1 = Handle::open(&fixture.host, &path1).unwrap();
+            daemon1.work().save(lineage, initial);
+
+            // Let the helper admit and execute RunScheduled, then hold the
+            // receipt before Daemon #1 can clear `$.pending_fire` on disk.
+            let held = chat.helper.hold_next_input();
+            std::thread::scope(|scope| {
+                let host = &fixture.host;
+                let worker = scope.spawn(|| daemon1.look(host, true).unwrap());
+                let decide = held
+                    .recv_timeout(crate::test_timing::EVENTUALLY)
+                    .expect("real fire() must send RunScheduled");
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                decide.send(Ok(Some(release_rx))).unwrap();
+
+                until("helper never admitted RunScheduled", || {
+                    chat.helper.script.lock().unwrap().scheduled_runs.len() == 1
+                });
+                snapshot_sqlite(&path1, &crash_path);
+
+                let snapped = Store::open(&crash_path)
+                    .unwrap()
+                    .load_with_pending()
+                    .unwrap();
+                let pending = snapped
+                    .pending
+                    .get(&lineage)
+                    .expect("pending_fire must still be on disk before Daemon #1 clears it");
+                assert_eq!(pending.stage, PendingFireStage::Sending);
+                assert_eq!(
+                    chat.helper.script.lock().unwrap().scheduled_runs[0].0,
+                    vec![pending.once_name.clone()]
+                );
+
+                release_tx.send(()).unwrap();
+                worker.join().unwrap();
+            });
+
+            // Daemon #2 boots from the crash snapshot while helper already
+            // took `once_name`: must clear pending_fire with ZERO duplicate.
+            let daemon2 = Handle::open(&fixture.host, &crash_path).unwrap();
+            daemon2.look(&fixture.host, true).unwrap();
+            assert_eq!(
+                chat.helper.script.lock().unwrap().scheduled_runs.len(),
+                1,
+                "{label} must never fire a second time after crash-after-send"
+            );
+            let after = Store::open(&crash_path)
+                .unwrap()
+                .load_with_pending()
+                .unwrap();
+            assert!(after.pending.is_empty());
+            if is_recurring {
+                assert_eq!(after.schedules[&lineage].jobs.len(), 1);
+                assert!(after.schedules[&lineage].jobs[0].next_at.unwrap() > now);
+            } else {
+                assert!(after.schedules.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn completed_reachable_helper_restores_untaken_clears_taken_and_fails_closed_on_error() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // Mark provider exited while helper socket remains reachable.
+        chat.helper.script.lock().unwrap().exited = true;
+        chat.handle.refresh_retained_state().unwrap();
+        assert!(chat.handle.is_completed());
+
+        // 1. Untaken Sending on a completed reachable helper restores the
+        //    one-shot job into schedules (clearing pending_fire) so it is kept
+        //    as missed for user resume instead of permanently lost.
+        let untaken = due_one_shot_job("keep missed on exit", now);
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(untaken.clone()),
+                    actor_instance: chat.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        let daemon1 = Handle::open(&fixture.host, &path).unwrap();
+        daemon1.look(&fixture.host, true).unwrap();
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert_eq!(after.schedules[&lineage].jobs, vec![untaken.clone()]);
+        assert!(after.pending.is_empty());
+
+        // 2. Taken Retrying on a completed reachable helper consumes the
+        //    restored job and clears pending_fire so resuming never doubles it.
+        let taken_name = format!("sched:{}", uuid::Uuid::new_v4());
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .taken_names
+            .push(taken_name.clone());
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                Some(&Schedule {
+                    jobs: vec![untaken.clone()],
+                    kept: true,
+                    ..Schedule::default()
+                }),
+                Some(&PendingFire {
+                    stage: PendingFireStage::Retrying,
+                    claimed: Claimed::OneShot(untaken),
+                    actor_instance: chat.actor_instance,
+                    once_name: taken_name,
+                }),
+            )
+            .unwrap();
+        let daemon2 = Handle::open(&fixture.host, &path).unwrap();
+        daemon2.look(&fixture.host, true).unwrap();
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+
+        // 3. Query error on a completed helper (e.g. socket already shut down)
+        //    fails closed immediately rather than deferring forever.
+        chat.helper.script.lock().unwrap().fail_taken_or_pending =
+            Some("exited helper socket gone".into());
+        let lost_on_exit = due_one_shot_job("fail closed on gone socket", now);
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                None,
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(lost_on_exit),
+                    actor_instance: chat.actor_instance,
+                    once_name: format!("sched:{}", uuid::Uuid::new_v4()),
+                }),
+            )
+            .unwrap();
+        let daemon3 = Handle::open(&fixture.host, &path).unwrap();
+        let next = daemon3.look(&fixture.host, true).unwrap();
+        assert!(next > PENDING_RECHECK);
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    #[test]
+    fn unacknowledged_fire_reconciles_after_firing_window_expires() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        let once = due_one_shot_job("unacked expires", now);
+        fixture.service.work().save(
+            lineage,
+            Schedule {
+                jobs: vec![once],
+                kept: true,
+                ..Schedule::default()
+            },
+        );
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .unacknowledged_scheduled_runs = Some("uncertain delivery".into());
+
+        fixture.service.look(&fixture.host, true).unwrap();
+        let once_name = fixture.service.work().pending[&lineage]
+            .fire
+            .once_name
+            .clone();
+        assert!(!fixture.service.work().pending[&lineage].recovered);
+
+        // Expire the FIRING_MS window without a turn starting: settle() must
+        // flip `recovered = true` instead of leaking a live `Sending` row.
+        chat.helper
+            .script
+            .lock()
+            .unwrap()
+            .unacknowledged_scheduled_runs = None;
+        fixture
+            .service
+            .work()
+            .firing
+            .get_mut(&lineage)
+            .unwrap()
+            .since = now.saturating_sub(FIRING_MS + 1);
+        let next = fixture.service.look(&fixture.host, true).unwrap();
+        assert!(next <= PENDING_RECHECK);
+        assert!(fixture.service.work().pending[&lineage].recovered);
+
+        // Next look reconciles via `taken_and_pending`, restores, and fires
+        // once with the exact same `once_name`, then cleans up SQLite.
+        fixture.service.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert_eq!(script.scheduled_runs[0].0, vec![once_name]);
+            assert!(script.scheduled_runs[0].1.contains("unacked expires"));
+        }
+        assert!(fixture.service.work().pending.is_empty());
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
+    }
+
+    #[test]
+    fn retrying_item_fires_before_earlier_due_item_preserving_once_name() {
+        let fixture = Fixture::new();
+        let path = fixture.directory.path().join(FILE_NAME);
+        let chat = fixture.retained_chat();
+        let lineage = Lineage(chat.id);
+        let now = chat::now_ms().unwrap();
+
+        // An earlier due job (e.g. un-missed via `run_missed`) coexists with a
+        // later Retrying job whose `once_name` is still pending on a
+        // pre-`taken_or_pending` helper.
+        let mut earlier = due_one_shot_job("earlier unmissed job", now);
+        earlier.next_at = Some(now - MINUTE);
+        let mut retrying = due_one_shot_job("retrying job", now);
+        retrying.next_at = Some(now - 1_000);
+        let retrying_name = format!("sched:{}", uuid::Uuid::new_v4());
+        {
+            let mut script = chat.helper.script.lock().unwrap();
+            script.predates_taken_or_pending = true;
+            script.pending_names.push(retrying_name.clone());
+        }
+        Store::open(&path)
+            .unwrap()
+            .save_with_pending(
+                lineage,
+                Some(&Schedule {
+                    jobs: vec![earlier.clone()],
+                    kept: true,
+                    ..Schedule::default()
+                }),
+                Some(&PendingFire {
+                    stage: PendingFireStage::Sending,
+                    claimed: Claimed::OneShot(retrying),
+                    actor_instance: chat.actor_instance,
+                    once_name: retrying_name.clone(),
+                }),
+            )
+            .unwrap();
+
+        // First look: reconcile_pending restores `retrying` with Retrying and
+        // `retrying_name`; settle() prioritizes `retrying` ahead of `earlier`,
+        // sends `retrying_name`, receives ALREADY_TAKEN, and clears it without
+        // overwriting `retrying_name` or double-firing.
+        let daemon = Handle::open(&fixture.host, &path).unwrap();
+        daemon.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert!(
+                script.scheduled_runs.is_empty(),
+                "retrying item must run before earlier item and dedup via ALREADY_TAKEN"
+            );
+            assert!(
+                script
+                    .input_names_received
+                    .iter()
+                    .any(|names| names == &[retrying_name.clone()])
+            );
+        }
+        assert_eq!(daemon.work().schedules[&lineage].jobs, vec![earlier]);
+        assert!(daemon.work().pending.is_empty());
+
+        // Second look: now that `retrying` settled, `earlier` fires normally.
+        daemon.look(&fixture.host, true).unwrap();
+        {
+            let script = chat.helper.script.lock().unwrap();
+            assert_eq!(script.scheduled_runs.len(), 1);
+            assert!(script.scheduled_runs[0].1.contains("earlier unmissed job"));
+        }
+        let after = Store::open(&path).unwrap().load_with_pending().unwrap();
+        assert!(after.schedules.is_empty());
+        assert!(after.pending.is_empty());
     }
 }

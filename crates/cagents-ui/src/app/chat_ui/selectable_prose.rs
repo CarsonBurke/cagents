@@ -2324,8 +2324,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             return;
         }
         let state = tree.state.downcast_ref::<State>();
-        self.draw_text(state, renderer, theme, defaults, layout, viewport);
         state.draw_link_focus(renderer, theme, layout.position() - Point::ORIGIN);
+        self.draw_text(state, renderer, theme, defaults, layout, viewport);
     }
     fn update(
         &mut self,

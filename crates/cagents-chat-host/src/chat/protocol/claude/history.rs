@@ -25,7 +25,7 @@ impl<E: Into<super::super::SetupError>> From<E> for Unindexed {
 }
 
 fn stopped_by_updates(saved_root: Option<&Path>) -> HashSet<String> {
-    saved_root.map_or_else(HashSet::new, crate::update::stopped_turns::load)
+    saved_root.map_or_else(HashSet::new, crate::stopped_turns::load)
 }
 
 impl History {

@@ -252,6 +252,7 @@ NODE_LOAD_ERROR = re.compile(r"# (\w*Error: .*)")
 # As the compilers, Gradle and the source checks say it.
 ERROR = re.compile(r"(e: |error(\[\w+\])?: |> Task .* FAILED$|.* > .* FAILED$|Execution failed for )")
 STEP, STEP_FAILED = "##[group]Run ", "##[error]"
+RUNNER_SHUTDOWN = "The runner has received a shutdown signal."
 
 
 def node_lines(lines):
@@ -309,6 +310,8 @@ def failure_lines(log):
     lines = [said(line) for line in log.splitlines()]
     verdict = rust_verdict(log)
     found = verdict_lines(verdict) if verdict else None
+    if found is None and any(line.startswith(f"{STEP_FAILED}{RUNNER_SHUTDOWN}") for line in lines):
+        found = ["not judged: the runner received a shutdown signal"]
     if found is None:
         found, start = [], 0
         for index, line in enumerate(lines):

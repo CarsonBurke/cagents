@@ -696,7 +696,7 @@ impl Codex {
         let courier = self.submissions.courier_unread();
         self.submissions.recorded(client);
         if courier && !self.submissions.courier_unread() {
-            self.courier_steer = Some(Ok(()));
+            self.courier.accept();
         }
     }
 
@@ -756,7 +756,7 @@ impl Codex {
                         Some(None) => {
                             blocked = "A hook blocked a message from another agent";
                             // Codex took it, and it would be blocked again.
-                            self.courier_steer = Some(Ok(()));
+                            self.courier.accept();
                         }
                         None => {}
                     }
@@ -777,16 +777,19 @@ impl Codex {
                         }
                         (Some(_), None) => {}
                         (None, stopped) => {
-                            self.courier_steer = Some(match stopped {
-                                None => Ok(()),
-                                Some(_) if known => Err(Rejection::Refused(
-                                    "Codex was stopped before it read the message".into(),
-                                )),
-                                Some(_) => Err(Rejection::Unacknowledged(
-                                    "Codex stopped without saying whether it read the message"
-                                        .into(),
-                                )),
-                            });
+                            self.courier.settle(
+                                match stopped {
+                                    None => Ok(()),
+                                    Some(_) if known => Err(Rejection::Refused(
+                                        "Codex was stopped before it read the message".into(),
+                                    )),
+                                    Some(_) => Err(Rejection::Unacknowledged(
+                                        "Codex stopped without saying whether it read the message"
+                                            .into(),
+                                    )),
+                                },
+                                None,
+                            );
                         }
                     }
                 }

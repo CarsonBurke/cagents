@@ -23,6 +23,7 @@ libc.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 cagents = { path = "../..", default-features = false, features = ["test-support"] }

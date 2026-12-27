@@ -1097,6 +1097,13 @@ mod tests {
         let runtime = chat_runtime(&app, card);
         assert!(matches!(runtime.saved_view, Some(SavedView::Unavailable)));
         assert_eq!(runtime.empty_page(), EmptyPage::NeedsConnection);
+        // While disconnected and showing the recovery notice below, the empty
+        // transcript omits the contradictory "once ... connects" caption.
+        let said = shown(&app, card);
+        assert!(
+            !said.contains("appears here once"),
+            "disconnected empty chat must not say 'appears here once ... connects': {said}"
+        );
         // It isn't asked for again until the chat has tried to connect again.
         drop(app.open_saved_views());
         assert!(matches!(
@@ -1433,7 +1440,7 @@ mod tests {
         let (mut app, card, _) = unconnected(Provider::Claude);
         assert!(chat_runtime(&app, card).connection_failure().is_some());
         chat_runtime_mut(&mut app, card).closed_elsewhere = true;
-        app.reconcile_chat_failure_presentations();
+        app.reconcile_shown_chats();
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.failure_ui.incidents.len(), 1);
         assert!(!runtime.failure_ui.incidents[0].active_recovery);

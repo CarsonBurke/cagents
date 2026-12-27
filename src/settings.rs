@@ -218,38 +218,6 @@ impl PullRequestCopyFormat {
     }
 }
 
-/// How the Projects sidebar draws a channel's title that is longer than its
-/// row: over a second line, or on one line that fades at its end.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SidebarTitles {
-    #[default]
-    TwoLines,
-    OneLine,
-}
-
-impl SidebarTitles {
-    pub const ALL: [Self; 2] = [Self::TwoLines, Self::OneLine];
-
-    pub const fn key(self) -> &'static str {
-        match self {
-            Self::TwoLines => "two_lines",
-            Self::OneLine => "one_line",
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::TwoLines => "Two lines",
-            Self::OneLine => "One line",
-        }
-    }
-
-    pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|titles| titles.key() == key)
-    }
-}
-
 const fn default_ui_scale() -> f32 {
     1.0
 }
@@ -426,11 +394,19 @@ const fn default_show_status_bar() -> bool {
     true
 }
 
+const fn default_show_reset_countdown() -> bool {
+    true
+}
+
 const fn default_show_worktree_changes_icons() -> bool {
     true
 }
 
 const fn default_inspector_open_by_default() -> bool {
+    true
+}
+
+const fn default_inspector_toggle_every_pane() -> bool {
     true
 }
 
@@ -621,8 +597,8 @@ impl ComposerStatusBarItem {
     /// says it all.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::Permissions => "A blocked action still shows here when this is off.",
-            Self::Schedule => "A missed run that needs your decision shows either way.",
+            Self::Permissions => "Blocked actions always show.",
+            Self::Schedule => "A missed run that needs you always shows.",
             Self::Branch | Self::Account | Self::Model | Self::Context | Self::Cost => "",
         }
     }
@@ -976,15 +952,9 @@ impl Experiment {
     /// One sentence on what turning it on changes, in the person's terms.
     pub const fn description(self) -> &'static str {
         match self {
-            Self::MultiDeviceWindow => {
-                "List the channels of every connected computer in one sidebar, each marked with its computer, instead of opening a window per computer."
-            }
-            Self::WorkspaceView => {
-                "Keep a set of panes from any channel side by side, and change them one at a time."
-            }
-            Self::SidebarCheckouts => {
-                "List each project’s worktrees in the sidebar, with a button to show or hide them."
-            }
+            Self::MultiDeviceWindow => "Lists every computer’s channels in one sidebar.",
+            Self::WorkspaceView => "Keeps panes from any channel side by side.",
+            Self::SidebarCheckouts => "Lists them under each project.",
         }
     }
 
@@ -1235,6 +1205,10 @@ pub struct AppSettings {
     /// What account allowance labels and gauges show throughout the app.
     #[serde(default)]
     pub account_usage_display: AccountUsageDisplay,
+    /// Whether a chat's account picker says how long each account's leading
+    /// limit, its week, has until it resets.
+    #[serde(default = "default_show_reset_countdown")]
+    pub show_reset_countdown: bool,
     /// How many days back and ahead the Accounts pane's usage charts reach,
     /// as last picked there. One this build doesn't offer reads as its own
     /// default.
@@ -1256,9 +1230,6 @@ pub struct AppSettings {
     /// source-control data and agent activity indicators intact.
     #[serde(default = "default_show_worktree_changes_icons")]
     pub show_worktree_changes_icons: bool,
-    /// How many lines a long channel title takes in the Projects sidebar.
-    #[serde(default)]
-    pub sidebar_titles: SidebarTitles,
     /// Whether the inspector lists the pull requests a channel only
     /// mentioned, below those it worked on. Off, because a mention says
     /// little about what the channel did.
@@ -1272,6 +1243,10 @@ pub struct AppSettings {
     /// that pane's. On: the inspector shows what the agent does and where.
     #[serde(default = "default_inspector_open_by_default")]
     pub inspector_open_by_default: bool,
+    /// Whether the inspector toggle in a pane's corner opens or closes every
+    /// pane's inspector rather than that pane's alone.
+    #[serde(default = "default_inspector_toggle_every_pane")]
+    pub inspector_toggle_every_pane: bool,
     /// Legacy preference retained for settings-file compatibility, and read
     /// by nothing: an inspector no longer leads with an activity block that
     /// it could hide. What its agent is doing shows on the pane's tab, its
@@ -1309,7 +1284,7 @@ pub struct AppSettings {
     pub send_problems_back: bool,
     /// Whether a native chat trusts the project it starts in, so its provider
     /// loads what the project brings. On by default. The daemon reads it from
-    /// this file at each start; see [`crate::project_trust`].
+    /// this file at each start; see `cagents_project_trust`.
     #[serde(default = "default_trust_projects_in_chats")]
     pub trust_projects_in_chats: bool,
     /// Whether to trust a project, by the path cagents records it under,
@@ -1323,8 +1298,8 @@ pub struct AppSettings {
     /// every few hours. A check the user asks for runs either way.
     #[serde(default = "default_check_for_updates")]
     pub check_for_updates: bool,
-    /// Whether this computer also takes new versions that are not offered to
-    /// everybody yet. For the ones a release is tried out on first.
+    /// Whether this computer also takes nightlies: new versions that are not
+    /// offered to everybody yet.
     #[serde(default)]
     pub early_updates: bool,
     /// Schedule updates for provider CLIs enrolled in this cagents instance.
@@ -1652,15 +1627,16 @@ impl Default for AppSettings {
             panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
+            show_reset_countdown: default_show_reset_countdown(),
             usage_history_days: default_usage_history_days(),
             context_usage_display: default_context_usage_display(),
             composer_status_bar: ComposerStatusBar::default(),
             usage_preview_rows: HashMap::new(),
             show_worktree_changes_icons: default_show_worktree_changes_icons(),
-            sidebar_titles: SidebarTitles::default(),
             show_mentioned_pull_requests: false,
             pull_request_copy_format: PullRequestCopyFormat::default(),
             inspector_open_by_default: default_inspector_open_by_default(),
+            inspector_toggle_every_pane: default_inspector_toggle_every_pane(),
             inspector_show_activity: default_inspector_show_activity(),
             inspector_show_work: default_inspector_show_work(),
             relaunch_agents_on_upgrade: default_relaunch_agents_on_upgrade(),

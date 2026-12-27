@@ -1,5 +1,70 @@
 use super::retained_save_tests::Checkout;
 use crate::diff_view::DiffSyntax;
+
+/// Minimal [`DiffReviewHost`] for unit tests inside `cagents-ui-kit`.
+#[derive(Default)]
+pub(super) struct StubDiffReview {
+    pub(super) authority: bool,
+    pub(super) current: Option<DiffBasis>,
+    pub(super) has_annotation: bool,
+}
+
+impl DiffReviewHost for StubDiffReview {
+    type Action = ();
+
+    fn waits_to_open(&self) -> bool {
+        false
+    }
+    fn shown_part(&self, _: &Path, _: &DiffBasis) -> Option<DiffShownPart> {
+        None
+    }
+    fn show_whole_action(&self, _: RepoPath, _: bool) {}
+    fn select_file_action(&self, _: RepoPath) {}
+    fn has_discussion_authority(&self) -> bool {
+        self.authority
+    }
+    fn read_only_comment_refusal(&self) -> &'static str {
+        "Read-only until GitHub answers"
+    }
+    fn is_current(&self, basis: &DiffBasis) -> bool {
+        self.current.as_ref() == Some(basis)
+    }
+    fn has_annotation(&self, _: &str, _: Option<u32>, _: Option<u32>, _: bool) -> bool {
+        self.has_annotation
+    }
+    fn has_leading_annotation(&self, _: &str, _: [usize; 2]) -> bool {
+        false
+    }
+    fn leading_annotation<'a>(&'a self, _: &'a str, _: [usize; 2]) -> Element<'a, ()> {
+        iced::widget::Space::new().into()
+    }
+    fn annotation<'a>(
+        &'a self,
+        _: &'a str,
+        _: Option<u32>,
+        _: Option<u32>,
+        _: bool,
+    ) -> Element<'a, ()> {
+        iced::widget::Space::new().into()
+    }
+    fn line_comment_fence(&self) -> ReviewLineFence {
+        ReviewLineFence {
+            generation: 1,
+            authority_revision: 1,
+        }
+    }
+    fn discussions_within(
+        &self,
+        _: &str,
+        _: std::ops::RangeInclusive<u32>,
+        _: std::ops::RangeInclusive<u32>,
+    ) -> usize {
+        0
+    }
+    fn annotation_revision(&self) -> (u64, u64) {
+        (0, 0)
+    }
+}
 /// Only Save-owning tests use this physical read fixture. The returned
 /// Checkout owns the original checkout and its recovery parent throughout every lazy Task lifetime.
 fn save_fixture(
@@ -84,114 +149,6 @@ fn save_warning_fixture(card: CardId) -> (Checkout, RepositoryRuntime) {
 
 async fn finish_navigation_task(runtime: &mut RepositoryRuntime, task: Task<RepositoryAction>) {
     drop(super::test_support::finish(runtime, task).await);
-}
-
-#[tokio::test]
-async fn folder_editor_navigation_survives_saved_file_and_sqlite_restart() {
-    if super::test_support::isolated_test(
-        "repository_widget::tests::folder_editor_navigation_survives_saved_file_and_sqlite_restart",
-    ) {
-        return;
-    }
-    use crate::model::{CardKind, CardState, WorkspaceState};
-    use crate::persistence::{SnapshotBase, StateStore};
-    let directory = Checkout::new();
-    let root = directory.path().canonicalize().unwrap();
-    std::fs::write(root.join("notes.txt"), "first\nsecond\nthird\n").unwrap();
-    let card = CardId::new();
-    let view = RepositoryView {
-        project: ProjectId::new(),
-        repository: root.clone(),
-        worktree: root.clone(),
-        selected_file: None,
-        reveal: None,
-    };
-    let mut runtime = RepositoryRuntime::new_directory(view.clone());
-    let task = runtime.update(RepositoryAction::OpenFile {
-        card,
-        path: "notes.txt".into(),
-    });
-    finish_navigation_task(&mut runtime, task).await;
-    let task = runtime.update(RepositoryAction::EditorAction {
-        card,
-        action: text_editor::Action::Edit(text_editor::Edit::Insert('!')),
-    });
-    drop(task);
-    assert!(runtime.configure_save_recovery(Default::default(), vec![root.clone()]));
-    let task = runtime.request_save(card, false);
-    finish_navigation_task(&mut runtime, task).await;
-    assert!(!runtime.is_dirty());
-    let DocumentState::Editable(document) = &mut runtime.document else {
-        panic!("editable file");
-    };
-    document.content.set_cursor(text_editor::Cursor {
-        position: text_editor::Position { line: 2, column: 3 },
-        selection: Some(text_editor::Position { line: 1, column: 2 }),
-    });
-    document
-        .content
-        .restore_scroll_position(text_editor::ScrollPosition {
-            line: 1,
-            vertical: 2.5,
-            horizontal: 7.0,
-        });
-    let navigation = runtime.navigation().unwrap();
-    assert!(
-        runtime.descriptor.selected_file.is_none(),
-        "folder mode remains a browser"
-    );
-    let mut workspace = WorkspaceState::default();
-    workspace.cards.push(CardState {
-        id: card,
-        generation: 0,
-        title: "Folder".into(),
-        width_fraction: 1.0,
-        existence: crate::model::Existence::Open,
-        kind: CardKind::Repository(view.clone()),
-    });
-    workspace
-        .repository_navigation
-        .insert(card, navigation.clone());
-    let store = StateStore::open(
-        root.join("navigation.sqlite3"),
-        crate::model::BootId::new("editor-navigation-test"),
-    )
-    .unwrap();
-    store
-        .save_workspace(
-            &workspace,
-            SnapshotBase {
-                workspace: 0,
-                cards: &std::collections::BTreeMap::new(),
-            },
-        )
-        .unwrap();
-    let restored = store.load_workspace(workspace.id, None).unwrap().unwrap();
-    assert_eq!(restored.repository_navigation[&card], navigation);
-    let mut reopened = RepositoryRuntime::new_directory(view);
-    reopened.restore_navigation(&restored.repository_navigation[&card]);
-    let task = reopened.initial_load(card);
-    assert_eq!(
-        reopened.navigation(),
-        Some(navigation.clone()),
-        "a snapshot during hydration retains the pending caret"
-    );
-    finish_navigation_task(&mut reopened, task).await;
-    assert_eq!(reopened.selected_path(), Some(Path::new("notes.txt")));
-    assert_eq!(reopened.navigation(), Some(navigation));
-    let DocumentState::Editable(document) = &reopened.document else {
-        panic!("restored editor");
-    };
-    assert_eq!(
-        document.content.text(),
-        std::fs::read_to_string(root.join("notes.txt")).unwrap()
-    );
-    assert!(!reopened.is_dirty());
-    assert_eq!(
-        reopened.take_restored_editor_focus(card),
-        Some(editor_focus_id(card))
-    );
-    assert!(reopened.take_restored_editor_focus(card).is_none());
 }
 
 #[tokio::test]
@@ -528,7 +485,6 @@ fn shell_toolbar_actions_stay_in_the_header_when_find_is_open() {
         ),
         &crate::shortcut_hints::EditorChords::default(),
         TabFocus::default(),
-        [false; 2],
         |_| ShellMessage::Repository,
     )
     .unwrap();
@@ -2374,96 +2330,6 @@ fn a_push_before_the_first_rows_keeps_where_a_comparison_starts() {
     }
 }
 
-/// Only the new side of what changed since a file was viewed is the pull
-/// request's, so only its lines take a comment, and Git is asked for it as a
-/// comparison every device's cagents knows.
-#[test]
-fn a_comparison_since_viewed_takes_comments_on_new_lines_only() {
-    use crate::pull_request_review::{Action, test_support as review_support};
-    let card = CardId::new();
-    let (mut runtime, _) = diff_runtime(card);
-    let (mut review, _) = review_support::state();
-    drop(review.update(Action::Open(review_support::target(1))));
-    let loaded = review_support::loaded(
-        vec![review_support::entry("a.rs", ChangeKind::Modified)],
-        vec![],
-    );
-    let range = loaded.range.clone();
-    review_support::finish_load(&mut review, loaded);
-    let since = |head: &Oid| DiffBasis::PullRequestSince {
-        number: range.number,
-        head: head.clone(),
-        viewed: fixture_oid(2),
-    };
-    let model = crate::diff_view::build_diff("old\n", "new\n");
-    let offers = |runtime: &mut RepositoryRuntime, basis: DiffBasis| {
-        drop(runtime.update(RepositoryAction::OpenCommittedFile {
-            card,
-            path: RepoPath::parse("a.rs").unwrap(),
-            old_path: None,
-            basis,
-        }));
-        assert!(runtime.reviews_pull_request());
-        let context = DiffReviewContext::new(card, runtime, &review, "a.rs", &model);
-        [(Some(1), None), (None, Some(1))].map(|(old, new)| context.line_action(old, new).is_some())
-    };
-    assert_eq!(offers(&mut runtime, since(&range.head)), [false, true]);
-    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
-    assert_eq!(
-        offers(&mut runtime, since(&fixture_oid(3))),
-        [false, false],
-        "an earlier version's lines aren't the pull request's any more"
-    );
-    let since_viewed = since(&range.head);
-    let text = ("old\n", "new\n");
-    read_committed(&mut runtime, card, "a.rs", &since_viewed, text);
-    assert_eq!(
-        offers(&mut runtime, range.basis()),
-        [false, false],
-        "the rows are still those of the comparison before"
-    );
-    read_committed(&mut runtime, card, "a.rs", &range.basis(), text);
-    assert_eq!(offers(&mut runtime, range.basis()), [true, true]);
-
-    // So a comment being written on one stands above an earlier version.
-    drop(review.update(Action::SelectFile(RepoPath::parse("a.rs").unwrap())));
-    let begin = review.review_action(crate::pull_request_review::discussion_ui::Action::Begin(
-        crate::pull_request_review::discussion::Anchor {
-            path: "a.rs".into(),
-            side: crate::github::ReviewDiffSide::Right,
-            start_line: 1,
-            line: 1,
-        },
-    ));
-    drop(review.update(begin));
-    for (basis, above) in [(range.basis(), false), (since(&fixture_oid(3)), true)] {
-        drop(runtime.update(RepositoryAction::OpenCommittedFile {
-            card,
-            path: RepoPath::parse("a.rs").unwrap(),
-            old_path: None,
-            basis,
-        }));
-        let context = DiffReviewContext::new(card, &runtime, &review, "a.rs", &model);
-        assert_eq!(context.has_annotation(None, Some(1)), !above);
-        assert_eq!(context.has_leading_annotation(), above);
-    }
-
-    let request = crate::diff_view::diff_request(
-        Path::new("/repo"),
-        Path::new("a.rs"),
-        &since(&range.head),
-        None,
-    )
-    .unwrap();
-    assert_eq!(
-        request.basis,
-        DiffBasis::CommitToParent {
-            oid: range.head.clone(),
-            parent: Some(fixture_oid(2)),
-        }
-    );
-}
-
 /// A review surface installs a pull request comparison over a working
 /// file list that knows nothing about it. The comparison is read-only,
 /// keeps its rename identity, survives the status refresh a background
@@ -3377,7 +3243,7 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
     // coordinates are derived from.
     let surface = iced::Size::new(420.0, 240.0);
     let diff = laid_out(
-        diff_model_view(card, &runtime, model, "HEAD", "Worktree", None),
+        diff_model_view(card, &runtime, model, "HEAD", "Worktree"),
         &renderer,
         surface,
     );
@@ -3406,17 +3272,18 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         "the lowest diff row leaves {bottom} below it, not {rail}"
     );
 
-    // All toolbar targets share the full header's center, including when
-    // the action lane overflows. A bottom-only rail used to lift these
-    // targets above the filename and the shell's trailing Find button.
+    // All toolbar targets share the center of the line they are on. A
+    // bottom-only rail used to lift these targets above the filename and the
+    // shell's trailing Find button.
     fn check_targets(node: &layout::Node, parent_y: f32, count: &mut usize) {
         let bounds = node.bounds();
         let y = parent_y + bounds.y;
         let target = crate::design::PRIMARY_CONTROL_SIZE;
         if (bounds.width - target).abs() < 0.1 && (bounds.height - target).abs() < 0.1 {
+            let line = crate::design::HEADER_CONTENT_HEIGHT;
             assert!(
-                (y + bounds.height / 2.0 - crate::design::HEADER_CONTENT_HEIGHT / 2.0).abs() < 0.1,
-                "toolbar target must share the header baseline"
+                ((y + bounds.height / 2.0) % line - line / 2.0).abs() < 0.1,
+                "toolbar target must share its line's center"
             );
             *count += 1;
         }
@@ -3428,19 +3295,19 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         let toolbar = laid_out(
             selected_file_toolbar(card, &runtime).unwrap(),
             &renderer,
-            iced::Size::new(width, crate::design::HEADER_HEIGHT),
+            iced::Size::new(width, 400.0),
         );
         let mut targets = 0;
         check_targets(&toolbar, 0.0, &mut targets);
         assert!(targets > 0);
     }
 
-    // The compact toolbar keeps its primary actions visible and moves
-    // secondary actions into a menu instead of a horizontal scroll lane.
+    // The compact toolbar takes a second line for what the first has no room
+    // for, and keeps the rest in a menu, instead of a horizontal scroll lane.
     let toolbar = laid_out(
         selected_file_toolbar(card, &runtime).expect("a selected file has a toolbar"),
         &renderer,
-        iced::Size::new(240.0, crate::design::HEADER_HEIGHT),
+        iced::Size::new(240.0, 400.0),
     );
     assert!(scroll_viewports(&toolbar).is_empty());
 
@@ -3618,11 +3485,11 @@ fn the_working_comparison_lays_out_its_deleted_lines_as_rows() {
             "the fixture has to delete lines for this to mean anything"
         );
         let rendered = laid_out(
-            diff_model_view(card, &runtime, model, "Index", "Working buffer", None),
+            diff_model_view(card, &runtime, model, "Index", "Working buffer"),
             &renderer,
             size,
         );
-        let mounted = laid_out(diff_surface(card, &runtime, None), &renderer, size);
+        let mounted = laid_out(diff_surface(card, &runtime), &renderer, size);
         let rendered = diff_rows(Layout::new(&rendered));
         assert!(
             rendered >= model.row_count(mode),
@@ -6074,7 +5941,6 @@ fn annotation_measurements_reject_replaced_comparison_and_wrong_document() {
 #[test]
 fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
     use crate::github::ReviewDiffSide::{Left, Right};
-    use crate::pull_request_review::{Action, discussion::Anchor, discussion_ui};
     use cosmic::iced::futures::StreamExt;
     let card = CardId::new();
     let (mut runtime, identity) = diff_runtime(card);
@@ -6088,16 +5954,16 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
             identity: identity.clone(),
             basis: DiffBasis::IndexToWorktree,
             extend,
-            action: Box::new(Action::Discussion(discussion_ui::Action::Fenced {
+            fence: ReviewLineFence {
                 generation: 11,
                 authority_revision: 7,
-                action: Box::new(discussion_ui::Action::Begin(Anchor {
-                    path: "notes.txt".into(),
-                    side,
-                    start_line: line,
-                    line,
-                })),
-            })),
+            },
+            anchor: cagents::review_cache::Anchor {
+                path: "notes.txt".into(),
+                side,
+                start_line: line,
+                line,
+            },
         });
         let mut stream = iced::runtime::task::into_stream(task).unwrap();
         let output = tokio::runtime::Builder::new_current_thread()
@@ -6105,332 +5971,37 @@ fn gutter_ranges_preserve_side_and_original_anchor_when_backtracking() {
             .unwrap()
             .block_on(stream.next())
             .unwrap();
-        let iced::runtime::Action::Output(RepositoryAction::Review { mut action, .. }) = output
+        let iced::runtime::Action::Output(RepositoryAction::BeginReviewLine {
+            fence, anchor, ..
+        }) = output
         else {
             panic!("review action");
         };
-        let anchor = review_begin_anchor(&mut action).unwrap();
         assert_eq!((anchor.start_line, anchor.line), expected);
         assert_eq!(anchor.side, side);
-        assert!(matches!(
-            action,
-            Action::Discussion(discussion_ui::Action::Fenced { generation: 11, .. })
-        ));
+        assert_eq!(fence.generation, 11);
+        assert_eq!(fence.authority_revision, 7);
     }
-}
-
-#[test]
-fn review_line_anchor_clears_after_cancel_post_and_refusal() {
-    use crate::github::ReviewDiffSide::Right;
-    use crate::pull_request_review::{
-        self, Action,
-        discussion::{Anchor, Outcome},
-        discussion_ui,
-    };
-    use cosmic::iced::futures::StreamExt;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let card = CardId::new();
-    let (mut runtime, _) = diff_runtime(card);
-    let mut review = pull_request_review::discussion_ui::test_support::ready();
-    let path = RepoPath::parse("file.rs").unwrap();
-    let _ = review.apply_action(card, Action::SelectFile(path), &mut runtime);
-    assert_eq!(runtime.selected_path(), Some(Path::new("file.rs")));
-
-    let dispatch_line = |runtime: &mut RepositoryRuntime,
-                         review: &mut pull_request_review::State,
-                         start_line: u64,
-                         line: u64,
-                         extend: bool|
-     -> Anchor {
-        let identity = runtime.current_identity(card, PathBuf::from("file.rs"));
-        let basis = runtime.selected_diff_basis().clone();
-        let task = runtime.update(RepositoryAction::ReviewLine {
-            identity,
-            basis,
-            extend,
-            action: Box::new(review.review_action(discussion_ui::Action::Begin(Anchor {
-                path: "file.rs".into(),
-                side: Right,
-                start_line,
-                line,
-            }))),
-        });
-        let mut stream = iced::runtime::task::into_stream(task).unwrap();
-        let output = rt.block_on(stream.next()).unwrap();
-        let iced::runtime::Action::Output(RepositoryAction::Review { mut action, .. }) = output
-        else {
-            panic!("review action");
-        };
-        let emitted = review_begin_anchor(&mut action).unwrap().clone();
-        let _ = review.apply_action(card, action, runtime);
-        emitted
-    };
-
-    // 1. Cancel clears the anchor so a later Shift-click starts a single-line comment.
-    let anchor = dispatch_line(&mut runtime, &mut review, 10, 10, false);
-    assert_eq!((anchor.start_line, anchor.line), (10, 10));
-    assert_eq!(
-        review
-            .line_composer_anchor()
-            .map(|anchor| (anchor.start_line, anchor.line)),
-        Some((10, 10))
-    );
-
-    let cancel = review.review_action(discussion_ui::Action::Cancel);
-    let _ = review.apply_action(card, cancel, &mut runtime);
-    assert!(review.line_composer_anchor().is_none());
-    assert!(runtime.review_line_anchor.is_none());
-
-    let anchor = dispatch_line(&mut runtime, &mut review, 50, 50, true);
-    assert_eq!((anchor.start_line, anchor.line), (50, 50));
-    assert_eq!(
-        review
-            .line_composer_anchor()
-            .map(|anchor| (anchor.start_line, anchor.line)),
-        Some((50, 50))
-    );
-
-    // 2. Posting the comment clears the anchor too.
-    let typed = review.review_action(discussion_ui::Action::Composer(
-        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
-    ));
-    let _ = review.apply_action(card, typed, &mut runtime);
-    let save = review.review_action(discussion_ui::Action::SaveNow);
-    let _ = review.apply_action(card, save, &mut runtime);
-    let finished = Action::Discussion(discussion_ui::Action::Finished {
-        generation: review.selection_generation(),
-        outcome: Outcome::Applied,
-    });
-    let _ = review.apply_action(card, finished, &mut runtime);
-    assert!(review.line_composer_anchor().is_none());
-    assert!(runtime.review_line_anchor.is_none());
-
-    let anchor = dispatch_line(&mut runtime, &mut review, 60, 60, true);
-    assert_eq!((anchor.start_line, anchor.line), (60, 60));
-
-    // 3. A refused Begin (while another composer is open) must not leave a stale anchor.
-    let cancel = review.review_action(discussion_ui::Action::Cancel);
-    let _ = review.apply_action(card, cancel, &mut runtime);
-    let file_comment = review.review_action(discussion_ui::Action::BeginFile("file.rs".into()));
-    let _ = review.apply_action(card, file_comment, &mut runtime);
-    // Unwritten, it would make way.
-    let typed = review.review_action(discussion_ui::Action::Composer(
-        iced::widget::text_editor::Action::Edit(iced::widget::text_editor::Edit::Insert('x')),
-    ));
-    let _ = review.apply_action(card, typed, &mut runtime);
-    assert!(review.line_composer_anchor().is_none());
-
-    let refused = dispatch_line(&mut runtime, &mut review, 10, 10, false);
-    assert_eq!((refused.start_line, refused.line), (10, 10));
-    assert!(review.line_composer_anchor().is_none());
-    assert!(runtime.review_line_anchor.is_none());
-
-    let cancel = review.review_action(discussion_ui::Action::Cancel);
-    let _ = review.apply_action(card, cancel, &mut runtime);
-    let anchor = dispatch_line(&mut runtime, &mut review, 50, 50, true);
-    assert_eq!((anchor.start_line, anchor.line), (50, 50));
-}
-
-#[test]
-fn gutter_shift_click_extends_multiline_upward_without_truncation() {
-    use crate::github::ReviewDiffSide::Right;
-    use crate::pull_request_review::{self, Action, discussion::Anchor, discussion_ui};
-    use cosmic::iced::futures::StreamExt;
-
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    let card = CardId::new();
-    let (mut runtime, _) = diff_runtime(card);
-    let mut review = pull_request_review::discussion_ui::test_support::ready();
-    let path = RepoPath::parse("file.rs").unwrap();
-    let _ = review.apply_action(card, Action::SelectFile(path), &mut runtime);
-
-    let dispatch_line = |runtime: &mut RepositoryRuntime,
-                         review: &mut pull_request_review::State,
-                         start_line: u64,
-                         line: u64,
-                         extend: bool|
-     -> (u64, u64) {
-        let identity = runtime.current_identity(card, PathBuf::from("file.rs"));
-        let basis = runtime.selected_diff_basis().clone();
-        let task = runtime.update(RepositoryAction::ReviewLine {
-            identity,
-            basis,
-            extend,
-            action: Box::new(review.review_action(discussion_ui::Action::Begin(Anchor {
-                path: "file.rs".into(),
-                side: Right,
-                start_line,
-                line,
-            }))),
-        });
-        let mut stream = iced::runtime::task::into_stream(task).unwrap();
-        let output = rt.block_on(stream.next()).unwrap();
-        let iced::runtime::Action::Output(RepositoryAction::Review { mut action, .. }) = output
-        else {
-            panic!("review action");
-        };
-        let emitted = review_begin_anchor(&mut action).unwrap().clone();
-        let _ = review.apply_action(card, action, runtime);
-        (emitted.start_line, emitted.line)
-    };
-
-    // Multi-line comment 10..=15 (e.g. "Comment on selected lines"):
-    // Shift-clicking upward on line 7 must extend to 7..=15 without dropping 11..=15.
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 10, 15, false),
-        (10, 15)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 7, 7, true),
-        (7, 15)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 4, 4, true),
-        (4, 15)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 20, 20, true),
-        (10, 20)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 12, 12, true),
-        (10, 12)
-    );
-
-    // Normal single-line flow: Shift-click down (10 -> 15), back inside (10 -> 12),
-    // and backtrack upward around the original click origin (7 -> 10).
-    let cancel = review.review_action(discussion_ui::Action::Cancel);
-    let _ = review.apply_action(card, cancel, &mut runtime);
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 10, 10, false),
-        (10, 10)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 15, 15, true),
-        (10, 15)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 12, 12, true),
-        (10, 12)
-    );
-    assert_eq!(
-        dispatch_line(&mut runtime, &mut review, 7, 7, true),
-        (7, 10)
-    );
 }
 
 #[tokio::test]
-async fn cached_offline_gutter_waits_for_verified_review_authority() {
-    use crate::pull_request_review::{self, Action, Effect, LoadState, cache};
-    use cosmic::iced::futures::StreamExt;
-
-    async fn dispatch_gutter(
-        runtime: &mut RepositoryRuntime,
-        review: &mut pull_request_review::State,
-        action: RepositoryAction,
-    ) {
-        let mut stream = iced::runtime::task::into_stream(runtime.update(action)).unwrap();
-        let mut delivered = 0;
-        while let Some(action) = stream.next().await {
-            if let iced::runtime::Action::Output(RepositoryAction::Review { action, .. }) = action {
-                drop(review.update(action));
-                delivered += 1;
-            }
-        }
-        assert_eq!(
-            delivered, 1,
-            "the selected gutter action reaches the review"
-        );
-    }
-
-    let directory = tempfile::tempdir().unwrap();
-    let store = Arc::new(cache::JsonStore::new(directory.path().join("review.json")));
-    cache::Store::save(
-        store.as_ref(),
-        &cache::fixture(),
-        &cache::WriteOrder::capture().unwrap(),
-    )
-    .unwrap();
-    let (review, _) = pull_request_review::test_support::state();
-    let mut review = review.with_cache(Some(store));
-    let open = review.update(Action::Open(pull_request_review::test_support::target(1)));
-    let mut stream = iced::runtime::task::into_stream(open).unwrap();
-    let Some(iced::runtime::Action::Output(cached @ Action::Cached { .. })) = stream.next().await
-    else {
-        panic!("opening the review reads its real cached snapshot");
-    };
-    assert!(stream.next().await.is_none());
-    drop(review.update(cached));
-    drop(review.update(Action::Loaded {
-        generation: review.selection_generation(),
-        load: 1,
-        result: Err("Offline".into()),
-    }));
-    assert_eq!(review.load_state(), &LoadState::Ready);
-
+async fn diff_pages_with_annotations_rebuild_each_layout() {
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
-    let effects = review.take_effects();
-    let [
-        Effect::SelectionChanged(Some(1)),
-        Effect::OpenFile {
-            path,
-            old_path,
-            basis,
-        },
-    ] = effects.as_slice()
-    else {
-        panic!("the cached selection opens its pull request diff: {effects:?}");
-    };
+    let basis = pull_request_basis();
     drop(runtime.update(RepositoryAction::OpenCommittedFile {
         card,
-        path: path.clone(),
-        old_path: old_path.clone(),
+        path: RepoPath::parse("a.rs").unwrap(),
+        old_path: None,
         basis: basis.clone(),
     }));
     let model = crate::diff_view::build_diff("old\n", "new\n");
     runtime.set_diff_state(basis.clone(), DiffState::ready(staged_text_diff(model)));
-    assert_eq!(runtime.selected.as_ref().unwrap().path, path.as_path());
-    assert_eq!(runtime.selected_diff_basis(), basis);
-    assert_eq!(review.selected(), Some(path));
-    let path = path.as_path().to_str().unwrap();
-    let action =
-        DiffReviewContext::new(card, &runtime, &review, path, runtime.diff_model().unwrap())
-            .line_action(None, Some(1));
-    // Dispatch before asserting availability so the unfixed path reaches its panic.
-    if let Some(action) = action.clone() {
-        dispatch_gutter(&mut runtime, &mut review, action).await;
-    }
-    assert!(
-        action.is_none(),
-        "cached review gutters offer no comment action"
-    );
-    assert!(!review.has_annotation(path, None, Some(1), false));
-
-    pull_request_review::test_support::finish_load(
-        &mut review,
-        pull_request_review::test_support::loaded(
-            vec![pull_request_review::test_support::entry(
-                path,
-                ChangeKind::Modified,
-            )],
-            vec![],
-        ),
-    );
-    let action =
-        DiffReviewContext::new(card, &runtime, &review, path, runtime.diff_model().unwrap())
-            .line_action(None, Some(1))
-            .expect("verified review authority restores gutter comments");
-    dispatch_gutter(&mut runtime, &mut review, action).await;
-    assert!(review.has_annotation(path, None, Some(1), false));
-
-    // Discussions read the clock and code highlighted meanwhile, so a page
-    // showing one is built at each layout, and one without is kept.
+    let review = StubDiffReview {
+        authority: true,
+        current: Some(basis),
+        has_annotation: true,
+    };
     let renderer = <cosmic::Renderer as iced::advanced::renderer::Headless>::new(
         Font::MONOSPACE,
         iced::Pixels(14.0),
@@ -6440,7 +6011,8 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
     .expect("a headless renderer");
     for (review, builds) in [(Some(&review), 3), (None, 1)] {
         let model = runtime.diff_model().expect("a text comparison");
-        let mut element = diff_model_view(card, &runtime, model, "Base", "Head", review);
+        let mut element =
+            diff_model_view_with_review(card, &runtime, model, "Base", "Head", review);
         let mut tree = Tree::new(element.as_widget());
         let before = view::DIFF_PAGES_BUILT.get();
         for _ in 0..3 {
@@ -6452,17 +6024,6 @@ async fn cached_offline_gutter_waits_for_verified_review_authority() {
         }
         assert_eq!(view::DIFF_PAGES_BUILT.get() - before, builds);
     }
-
-    // The line stays on screen for its draft when its change is hidden.
-    // The review says where its discussions are as it opens files.
-    drop(review.apply_repository_effects(card, &mut runtime));
-    assert_eq!(runtime.selected_path(), Some(Path::new(path)));
-    let basis = runtime.selected_diff_basis().clone();
-    runtime.set_diff_state(
-        basis,
-        DiffState::ready(staged_text_diff(unspaced_diff("old\n", "  old\n"))),
-    );
-    assert!(runtime.diff_text_visible());
 }
 
 #[test]
@@ -6694,43 +6255,6 @@ fn file_discussion_is_offered_only_where_the_diff_can_show_it() {
     assert_eq!(runtime.comment_room(), CommentRoom::Shown);
     runtime.diffs.clear();
     assert_eq!(runtime.comment_room(), CommentRoom::Failed);
-}
-
-/// A review can't open its file over edits that aren't saved, and says so when
-/// it is asked to.
-#[test]
-fn a_review_says_why_its_file_does_not_open_over_unsaved_edits() {
-    use crate::pull_request_review::{self, Action, Effect};
-
-    let card = CardId::new();
-    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", "# Notes\n");
-    let DocumentState::Editable(document) = &mut runtime.document else {
-        panic!("the fixture opens a text file");
-    };
-    document.dirty = true;
-    let mut review = pull_request_review::discussion_ui::test_support::ready();
-    let path = RepoPath::parse("file.rs").unwrap();
-    let _ = review.apply_action(card, Action::SelectFile(path.clone()), &mut runtime);
-    assert_eq!(runtime.selected_path(), Some(Path::new("notes.md")));
-    let said = pull_request_review::test_support::notice_text(&review).map(str::to_owned);
-    assert!(said.unwrap().contains("Save or discard"));
-    assert!(!review.take_effects().iter().any(|effect| matches!(
-        effect,
-        Effect::OpenFile { .. }
-            | Effect::RevealFileDiscussion
-            | Effect::RevealLineDiscussion { .. }
-    )));
-
-    let DocumentState::Editable(document) = &mut runtime.document else {
-        unreachable!()
-    };
-    document.dirty = false;
-    let _ = review.apply_action(card, Action::SelectFile(path), &mut runtime);
-    assert_eq!(runtime.selected_path(), Some(Path::new("file.rs")));
-    assert_eq!(
-        pull_request_review::test_support::notice_text(&review),
-        None
-    );
 }
 
 #[test]
@@ -7056,7 +6580,7 @@ fn diff_scroll_observer_distinguishes_redraw_from_wheel_without_duplicate_events
             horizontal: viewport.absolute_offset().x,
             user_initiated: false,
         });
-    let mut element = Element::new(DiffScrollObserver {
+    let mut element: Element<'_, RepositoryAction> = Element::new(DiffScrollObserver {
         content: content.into(),
         policy: None,
     });
@@ -7128,7 +6652,7 @@ fn diff_scroll_observer_ignores_nested_scrollable_wheel_animation() {
         horizontal: viewport.absolute_offset().x,
         user_initiated: false,
     });
-    let mut element = Element::new(DiffScrollObserver {
+    let mut element: Element<'_, RepositoryAction> = Element::new(DiffScrollObserver {
         content: content.into(),
         policy: None,
     });
@@ -7201,7 +6725,7 @@ fn diff_scroll_observer_policy_suppresses_per_frame_messages_within_overscan() {
         })
         .height(200.0)
         .width(300.0);
-        Element::new(DiffScrollObserver {
+        Element::new(DiffScrollObserver::<RepositoryAction> {
             content: scrollable.into(),
             policy: Some(
                 DiffScrollPolicy::new(
@@ -7368,7 +6892,7 @@ fn diff_scroll_observer_policy_preserves_existing_seen_before_scroll_or_from_und
     })
     .height(200.0)
     .width(300.0);
-    let mut element = Element::new(DiffScrollObserver {
+    let mut element: Element<'_, RepositoryAction> = Element::new(DiffScrollObserver {
         content: scrollable.into(),
         policy: Some(DiffScrollPolicy::new(
             &seen,
@@ -7443,7 +6967,7 @@ fn diff_scroll_observer_policy_does_not_clear_anchor_on_non_scroll_after_program
     .id(scroll_id.clone())
     .height(200.0)
     .width(300.0);
-    let mut element = Element::new(DiffScrollObserver {
+    let mut element: Element<'_, RepositoryAction> = Element::new(DiffScrollObserver {
         content: scrollable.into(),
         policy: Some(DiffScrollPolicy::new(
             &seen,
@@ -7583,7 +7107,7 @@ fn diff_scroll_observer_policy_resets_relayout_dedup_when_mounted_window_shifts(
         .id(scroll_id.clone())
         .height(200.0)
         .width(300.0);
-        Element::new(DiffScrollObserver {
+        Element::new(DiffScrollObserver::<RepositoryAction> {
             content: scrollable.into(),
             policy: Some(DiffScrollPolicy::new(
                 &seen,
@@ -7885,7 +7409,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
             offset,
             height: 720.0,
         };
-        let element = diff_surface(card, &runtime, None);
+        let element = diff_surface(card, &runtime);
         assert!(widget_nodes(&element) < 1_500, "diff widget tree was eager");
     }
 }
@@ -11476,11 +11000,11 @@ fn an_unresolvable_branch_base_offers_the_choice_instead_of_guessing() {
         "no base may be guessed"
     );
     assert!(!context.can_retry_diff);
-    let _ = diff_surface(card, &runtime, None);
+    let _ = diff_surface(card, &runtime);
 
     // The same surface with nothing to offer still says what is wrong.
     runtime.basis_resolution = Some(BasisResolution::NeedsBase(Vec::new()));
-    let _ = diff_surface(card, &runtime, None);
+    let _ = diff_surface(card, &runtime);
     assert_eq!(
         runtime.inspector_context().diff_state,
         Some("Choose a base")
@@ -11778,7 +11302,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
         runtime.diff_model().is_none(),
         "a conflict has no two-sided model"
     );
-    let _ = diff_surface(card, &runtime, None);
+    let _ = diff_surface(card, &runtime);
 
     for (new, expected) in [
         (DiffSide::Binary { bytes: 3 }, "Binary"),
@@ -11818,7 +11342,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
         assert!(runtime.diff_model().is_none());
         // The surface renders the fact instead of panicking on a state
         // #45's reduced content type had no variant for.
-        let _ = diff_surface(card, &runtime, None);
+        let _ = diff_surface(card, &runtime);
     }
 }
 
@@ -11828,7 +11352,7 @@ fn a_comparison_without_rows_reports_what_it_is() {
 fn a_conflict_offers_each_side_by_name() {
     let card = CardId::new();
     let (mut runtime, shown) = RepositoryRuntime::shown_conflict_fixture(card);
-    let labels = element_labels(diff_surface(card, &runtime, None));
+    let labels = element_labels(diff_surface(card, &runtime));
     for label in [
         "Keep the version of main (this branch)",
         "Delete the file, as in topic (being merged)",
@@ -11949,7 +11473,7 @@ fn pull_request_basis() -> DiffBasis {
 fn an_empty_file_says_whether_it_was_added_or_deleted() {
     use crate::repository::DiffSide;
     let card = CardId::new();
-    let (review, _) = crate::pull_request_review::test_support::state();
+    let review = StubDiffReview::default();
     for (old, new, title, detail) in [
         (
             DiffSide::Absent,
@@ -11972,13 +11496,13 @@ fn an_empty_file_says_whether_it_was_added_or_deleted() {
     ] {
         let (mut runtime, _) = working_diff_runtime(card, "", "");
         show_sides(&mut runtime, old.clone(), new.clone());
-        let labels = element_labels(diff_surface(card, &runtime, None));
+        let labels = element_labels(diff_surface(card, &runtime));
         assert!(labels.iter().any(|label| label == title), "{labels:?}");
         assert!(labels.iter().any(|label| label == detail), "{labels:?}");
 
         runtime.diff_basis = pull_request_basis();
         show_sides(&mut runtime, old, new);
-        let labels = element_labels(diff_surface(card, &runtime, Some(&review)));
+        let labels = element_labels(diff_surface_with_review(card, &runtime, Some(&review)));
         assert!(labels.iter().any(|label| label == title), "{labels:?}");
         // It has no lines a discussion could keep there instead.
         runtime.set_discussed_files(DiscussedFiles {
@@ -11989,45 +11513,6 @@ fn an_empty_file_says_whether_it_was_added_or_deleted() {
     }
 }
 
-/// Writing about an empty file in a pull request doesn't hide what became of
-/// it.
-#[test]
-fn an_empty_file_under_discussion_still_says_it_was_added() {
-    use crate::pull_request_review::{
-        Action, discussion_ui::Action as Discuss, test_support as review_support,
-    };
-    use crate::repository::DiffSide;
-    let card = CardId::new();
-    let (mut runtime, _) = diff_runtime(card);
-    let (mut review, _) = review_support::state();
-    drop(review.update(Action::Open(review_support::target(1))));
-    let loaded = review_support::loaded(
-        vec![review_support::entry("a.rs", ChangeKind::Added)],
-        vec![],
-    );
-    let basis = loaded.range.basis();
-    review_support::finish_load(&mut review, loaded);
-    let path = RepoPath::parse("a.rs").unwrap();
-    drop(review.update(Action::SelectFile(path.clone())));
-    drop(runtime.update(RepositoryAction::OpenCommittedFile {
-        card,
-        path,
-        old_path: None,
-        basis,
-    }));
-    show_sides(&mut runtime, DiffSide::Absent, text_side("", false));
-    let says_added = |review: &crate::pull_request_review::State| {
-        element_labels(diff_surface(card, &runtime, Some(review)))
-            .iter()
-            .any(|label| label == "Empty file added")
-    };
-    assert!(says_added(&review));
-    let begin = review.review_action(Discuss::BeginFile("a.rs".into()));
-    drop(review.update(begin));
-    assert!(review.has_leading_annotation("a.rs", [0; 2]));
-    assert!(says_added(&review));
-}
-
 /// A file with the same text under another name says which, and calls only a
 /// rename one.
 #[test]
@@ -12035,7 +11520,7 @@ fn a_file_with_the_same_text_names_where_it_came_from() {
     let card = CardId::new();
     let (mut runtime, _) = working_diff_runtime(card, "a\n", "a\n");
     let says = |runtime: &RepositoryRuntime, title: &str, detail: &str| {
-        let labels = element_labels(diff_surface(card, runtime, None));
+        let labels = element_labels(diff_surface(card, runtime));
         assert!(labels.iter().any(|label| label == title), "{labels:?}");
         assert!(labels.iter().any(|label| label == detail), "{labels:?}");
     };
@@ -17022,14 +16507,14 @@ fn a_file_with_only_hidden_changes_says_so() {
     let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\n\tb\n");
     ignore_whitespace(&mut runtime, card);
     assert!(runtime.diff_model().unwrap().is_empty());
-    let (review, _) = crate::pull_request_review::test_support::state();
-    let offers = |runtime: &RepositoryRuntime, review| {
-        control_bounds(diff_surface(card, runtime, review), 900.0)
+    let review = StubDiffReview::default();
+    let offers = |runtime: &RepositoryRuntime, review: Option<&StubDiffReview>| {
+        control_bounds(diff_surface_with_review(card, runtime, review), 900.0)
             .iter()
             .any(|(name, _)| name == "Show whitespace")
     };
     let says = |runtime: &RepositoryRuntime, title: &str| {
-        element_labels(diff_surface(card, runtime, None))
+        element_labels(diff_surface(card, runtime))
             .iter()
             .any(|label| label == title)
     };
@@ -17304,7 +16789,7 @@ fn a_fold_says_how_many_whitespace_changes_it_hides() {
     load_fresh_diff(&mut runtime, card, unspaced_diff(before, after));
     for mode in [DiffMode::Inline, DiffMode::Split] {
         runtime.diff_mode = mode;
-        let labels = element_labels(diff_surface(card, &runtime, None));
+        let labels = element_labels(diff_surface(card, &runtime));
         for ending in [
             " unchanged lines",
             " lines, 1 with a whitespace change hidden",
@@ -17321,11 +16806,11 @@ fn a_fold_says_how_many_whitespace_changes_it_hides() {
     }
 }
 
-/// Pressing the note takes it away. The keyboard then goes to the choice in
-/// the header, or to the button whose menu holds it where there is none.
+/// Pressing the note takes it away. The keyboard then goes to the button whose
+/// menu holds the choice.
 #[test]
 fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
-    use super::view::{whitespace_note_id, whitespace_toggle_id};
+    use super::view::whitespace_note_id;
     let card = CardId::new();
     let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", "  a\nc\n");
     ignore_whitespace(&mut runtime, card);
@@ -17333,36 +16818,16 @@ fn the_whitespace_note_has_a_control_to_leave_the_keyboard_on() {
     collect_focusable_ids(selected_file_toolbar(card, &runtime).unwrap(), &mut ids);
     assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
     assert!(ids.contains(&toolbar_overflow_id(card)), "{ids:?}");
-
-    let header = selected_file_chrome_mapped_with(
-        card,
-        &runtime,
-        None,
-        &crate::shortcut_hints::EditorChords::default(),
-        TabFocus::default(),
-        Some(DiffReview {
-            stepper: None,
-            action: None,
-            files: [false; 2],
-        }),
-        std::convert::identity,
-    );
-    ids.clear();
-    collect_focusable_ids(header.unwrap(), &mut ids);
-    assert!(ids.contains(&whitespace_note_id(card)), "{ids:?}");
-    assert!(ids.contains(&whitespace_toggle_id(card)), "{ids:?}");
 }
 
-/// A pane whose diff has no header keeps its controls in the toolbar's
-/// overflow. That whitespace is ignored is said outside it, and undone there.
+/// Changes a diff leaves out are said outside the menu that hides them, and
+/// shown again there. A diff that leaves none out has nothing to say.
 #[test]
-fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
+fn a_diff_says_which_changes_it_hides_with_its_menu_closed() {
     use crate::ui_controls::accessibility_probe::control_bounds;
     let card = CardId::new();
-    for (after, note) in [
-        ("a\nc\n", "Ignoring whitespace"),
-        ("  a\nc\n", "1 whitespace change hidden"),
-    ] {
+    let note = "1 whitespace change hidden";
+    for (after, hides) in [("a\nc\n", false), ("  a\nc\n", true)] {
         let (mut runtime, _) = working_diff_runtime(card, "a\nb\n", after);
         let shown = |runtime: &RepositoryRuntime, width| {
             control_bounds(selected_file_toolbar(card, runtime).unwrap(), width)
@@ -17374,11 +16839,14 @@ fn a_toolbar_says_that_whitespace_is_ignored_with_its_overflow_closed() {
         ignore_whitespace(&mut runtime, card);
         assert!(!runtime.toolbar_overflow_open);
         for width in [320.0_f32, 600.0, 1200.0] {
-            let bounds = shown(&runtime, width).expect(note);
-            assert!(
-                bounds.x >= 0.0 && bounds.x + bounds.width <= width,
-                "{note} at {bounds:?} leaves a toolbar {width} wide"
-            );
+            let bounds = shown(&runtime, width);
+            assert_eq!(bounds.is_some(), hides, "{width}");
+            if let Some(bounds) = bounds {
+                assert!(
+                    bounds.x >= 0.0 && bounds.x + bounds.width <= width,
+                    "{note} at {bounds:?} leaves a toolbar {width} wide"
+                );
+            }
         }
         runtime.source_surface = SourceSurface::Editor;
         assert!(shown(&runtime, 320.0).is_none());
@@ -18015,7 +17483,7 @@ fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
 }
 
 /// The accessible names in `element`, laid out at a desktop pane's size.
-pub(super) fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
+pub(super) fn element_labels<M>(mut element: Element<'_, M>) -> Vec<String> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
@@ -18037,272 +17505,280 @@ pub(super) fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<
         .collect()
 }
 
-/// The narrowest pane is narrower than a diff header's controls in one
-/// line. They wrap rather than run past the pane's edge.
-#[test]
-fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
-    use cosmic::iced::Size;
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
-    let card = CardId::new();
-    let mut plain = RepositoryRuntime::shown_diff_fixture(card);
-    plain.source_surface = SourceSurface::Diff;
-    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
-    noted.set_diff_ignore_whitespace(true);
-    noted.set_diff_state(
-        DiffBasis::IndexToWorktree,
-        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
-    );
-    let note = "1 whitespace change hidden";
-    let renderer = headless_renderer();
-    let widths = |runtime: &RepositoryRuntime| {
-        let one_line = super::view::diff_header_one_line(runtime, true, true);
-        let wide = (one_line + 120.0).max(1400.0);
-        [320.0_f32, 400.0, one_line - 1.0, one_line, wide].map(|width| (width, width >= one_line))
-    };
-    let cases = [&plain, &noted]
-        .into_iter()
-        .flat_map(|runtime| widths(runtime).map(|(width, one_line)| (runtime, width, one_line)));
-    for (runtime, width, one_line) in cases {
-        let review = DiffReview {
-            stepper: Some(FileStepper {
-                position: "1024 of 2048 conflicts".into(),
-                description: "File 2 of 5 unstaged".into(),
-                previous: Some(RepositoryAction::RetryDiff { card }),
-                next: Some(RepositoryAction::RetryDiff { card }),
-                previous_chord: None,
-                next_chord: None,
-            }),
-            action: Some(ReviewAction {
-                label: "Stage file",
-                labels: &[
-                    "Stage file",
-                    "Save and stage",
-                    "Mark resolved",
-                    "Unstage file",
-                ],
-                message: Some(RepositoryAction::RetryDiff { card }),
-                disabled_reason: None,
-                chord: None,
-            }),
-            files: [false; 2],
-        };
-        let mut header = diff_header(
-            card,
-            runtime,
-            review,
-            &crate::shortcut_hints::EditorChords::default(),
-            std::convert::identity,
-        );
-        let mut tree = Tree::new(header.as_widget());
-        let node = header.as_widget_mut().layout(
-            &mut tree,
-            &renderer,
-            &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
-        );
-        assert_eq!(
-            node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
-            one_line,
-            "{width}"
-        );
-        let nodes =
-            header
-                .as_widget()
-                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-        let mut names = Vec::new();
-        for control in nodes.root().iter().chain(nodes.children()) {
-            let (Some(name), Some(bounds)) = (control.node().label(), control.node().bounds())
-            else {
-                continue;
-            };
-            assert!(
-                bounds.x0 >= 0.0
-                    && bounds.x1 <= f64::from(width)
-                    && bounds.y1 <= f64::from(node.bounds().height),
-                "{name} at {bounds:?} leaves a header {width} wide"
-            );
-            names.push(name.to_owned());
-        }
-        for expected in [
-            "Previous changed file",
-            "Next changed file",
-            "Stage file",
-            "Unstaged changes",
-            "Last commit changes",
-            "Side-by-side diff",
-            "Wrap long lines",
-            "Ignore whitespace",
-            "Next change",
-        ] {
-            assert!(names.iter().any(|name| name == expected), "{names:?}");
-        }
-        assert_eq!(
-            names.iter().any(|name| name == note),
-            std::ptr::eq(runtime, &noted),
-            "{names:?}"
-        );
+/// A file's header over its diff, as a shell that reviews changes draws it.
+fn diff_chrome<'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    review: DiffReview<RepositoryAction>,
+) -> Element<'a, RepositoryAction> {
+    selected_file_chrome_mapped_with(
+        card,
+        runtime,
+        None,
+        &crate::shortcut_hints::EditorChords::default(),
+        TabFocus::default(),
+        Some(review),
+        std::convert::identity,
+    )
+    .expect("a selected file has a header")
+}
+
+/// A review with a file before and after this one, and staging it.
+fn staging_review(card: CardId) -> DiffReview<RepositoryAction> {
+    DiffReview {
+        stepper: Some(FileStepper {
+            position: "2/5".into(),
+            description: "File 2 of 5 unstaged".into(),
+            previous: Some(RepositoryAction::RetryDiff { card }),
+            next: Some(RepositoryAction::RetryDiff { card }),
+            previous_chord: None,
+            next_chord: None,
+        }),
+        action: Some(ReviewAction {
+            label: "Stage file",
+            short: "Stage",
+            message: Some(RepositoryAction::RetryDiff { card }),
+            disabled_reason: None,
+            chord: None,
+        }),
+        ..DiffReview::default()
     }
 }
 
-/// At default and wide widths the diff header labels every comparison control
-/// directly in the toolbar, reports toggle state on Wrap and Ignore whitespace,
-/// and surfaces a single-line labelled header for pull-request reviews (#1129).
+/// A file's changes have one line where a pane has the room, and a second one
+/// where it hasn't. Nothing runs past the pane's edge on either.
 #[test]
-fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() {
-    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Operation, widget::Tree};
-    use cosmic::iced::{Rectangle, Size};
-    use iced_accessibility::accesskit::{Role, Toggled};
-
-    struct CollectText(Vec<String>);
-    impl Operation for CollectText {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
-            operate(self);
+fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    let line = crate::design::HEADER_CONTENT_HEIGHT;
+    for (width, lines) in [(320.0_f32, 2), (360.0, 2), (720.0, 1), (1400.0, 1)] {
+        let controls = control_bounds(diff_chrome(card, &runtime, staging_review(card)), width);
+        for (name, bounds) in &controls {
+            assert!(
+                bounds.x >= 0.0
+                    && bounds.x + bounds.width <= width
+                    && bounds.y + bounds.height <= line * lines as f32 + 0.5,
+                "{name} at {bounds:?} leaves a header {width} wide"
+            );
         }
-        fn text(&mut self, _id: Option<&widget::Id>, _bounds: Rectangle, text: &str) {
-            self.0.push(text.to_owned());
+        let at = |name: &str| {
+            controls
+                .iter()
+                .find(|(control, _)| control == name)
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("no {name} at {width}: {controls:?}"))
+        };
+        // The ways to look at the file stay by its name, at the far end.
+        for name in ["View diff", "More file actions"] {
+            assert!(at(name).y < line, "{name} at {width}");
+        }
+        let more = at("More file actions");
+        assert!(more.x + more.width >= width - crate::design::TOOLBAR_INSET - 0.5);
+        for name in ["Compare", "Previous change", "Next change", "Stage file"] {
+            assert_eq!(at(name).y >= line, lines == 2, "{name} at {width}");
         }
     }
+}
 
+/// The controls keep their places while a comparison is read, and as a file
+/// has edits to save.
+#[test]
+fn the_diff_header_keeps_its_controls_in_place() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    let card = CardId::new();
+    let mut ready = RepositoryRuntime::shown_diff_fixture(card);
+    ready.source_surface = SourceSurface::Diff;
+    let mut loading = RepositoryRuntime::shown_diff_fixture(card);
+    loading.source_surface = SourceSurface::Diff;
+    loading.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::Loading {
+            request: 1,
+            cancellation: CancellationToken::new(),
+        },
+    );
+    let mut refreshing = RepositoryRuntime::shown_diff_fixture(card);
+    refreshing.source_surface = SourceSurface::Diff;
+    refreshing.mutation_refresh_pending = true;
+    for width in [440.0, 1400.0] {
+        let [ready, loading, refreshing] = [&ready, &loading, &refreshing].map(|runtime| {
+            control_bounds(diff_chrome(card, runtime, staging_review(card)), width)
+                .into_iter()
+                .filter(|(name, _)| {
+                    [
+                        "Compare",
+                        "Previous change",
+                        "Next change",
+                        "Stage file",
+                        "View diff",
+                        "More file actions",
+                    ]
+                    .contains(&name.as_str())
+                })
+                .map(|(name, bounds)| (name, bounds.x, bounds.y, bounds.width))
+                .collect::<Vec<_>>()
+        });
+        assert!(ready.len() >= 6, "{ready:?}");
+        assert_eq!(ready, loading, "{width}");
+        assert_eq!(ready, refreshing, "{width}");
+    }
+}
+
+/// Changing between a file and its changes from the keyboard leaves the
+/// keyboard on the header, though the controls about the changes come and go.
+#[test]
+fn the_keyboard_stays_on_the_header_as_the_diffs_controls_come_and_go() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::widget::{Operation, Tree, operation};
+    use cosmic::iced::advanced::{Layout, layout};
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::dirty_fixture(card);
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(900.0, 400.0));
+    let mut tree = Tree::empty();
+    let more = toolbar_overflow_id(card);
+    let mut focused = |runtime: &RepositoryRuntime, focus: bool| {
+        let mut header = diff_chrome(card, runtime, staging_review(card));
+        tree.diff(header.as_widget_mut());
+        let node = header.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        if focus {
+            let mut focus = operation::focusable::focus::<()>(more.clone());
+            header
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+        }
+        let mut found = operation::focusable::find_focused();
+        let mut probe = operation::black_box::<_, ()>(&mut found);
+        header
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+        drop(probe);
+        match found.finish() {
+            operation::Outcome::Some(id) => Some(id),
+            _ => None,
+        }
+    };
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(focused(&runtime, true), Some(more.clone()));
+    runtime.source_surface = SourceSurface::Diff;
+    assert_eq!(focused(&runtime, false), Some(more.clone()));
+    runtime.source_surface = SourceSurface::Editor;
+    assert_eq!(focused(&runtime, false), Some(more));
+}
+
+/// How a diff is drawn is in the menu, by name and with its state, and so is
+/// the way to the other changed files.
+#[test]
+fn the_file_menu_names_how_a_diff_is_drawn_and_the_other_files() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Toggled;
     let card = CardId::new();
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
     runtime.source_surface = SourceSurface::Diff;
     runtime.set_diff_ignore_whitespace(true);
-    let renderer = headless_renderer();
+    let bar = element_labels(diff_chrome(card, &runtime, staging_review(card)));
+    for name in ["Side by side", "Wrap long lines", "Ignore whitespace"] {
+        assert!(!bar.iter().any(|label| label == name), "{bar:?}");
+    }
 
-    let mut header = diff_header(
-        card,
-        &runtime,
-        DiffReview {
-            stepper: None,
-            action: None,
-            files: [false; 2],
-        },
-        &crate::shortcut_hints::EditorChords::default(),
-        std::convert::identity,
-    );
-    let mut tree = Tree::new(header.as_widget());
-    let node = header.as_widget_mut().layout(
+    let identity = std::convert::identity;
+    let review = staging_review(card);
+    let rows = super::view::file_menu(card, &runtime, Some(&review), false, &identity);
+    let mut menu: Element<'_, RepositoryAction> = widget::column::with_children(rows).into();
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(menu.as_widget());
+    let node = menu.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(900.0, 400.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(260.0, 800.0)),
     );
-    let mut visitor = CollectText(Vec::new());
-    header
-        .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut visitor);
-    let texts = visitor.0;
-    for expected in [
-        "Unstaged",
-        "Staged",
-        "Branch",
-        "Commit",
-        "Unified",
-        "Split",
-        "Wrap",
-        "Ignore whitespace",
-        "Prev",
-        "Next",
-    ] {
-        assert!(
-            texts.iter().any(|text| text == expected),
-            "expected visible label {expected:?} in diff header: {texts:?}"
-        );
-    }
-    let nodes =
-        header
-            .as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
-    let toggled = |label: &str| {
+    let nodes = menu
+        .as_widget()
+        .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let find = |label: &str| {
         nodes
             .root()
             .iter()
             .chain(nodes.children())
-            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
-            .and_then(|node| node.node().toggled())
+            .filter(|node| node.node().label() == Some(label))
+            .collect::<Vec<_>>()
     };
-    assert_eq!(toggled("Ignore whitespace"), Some(Toggled::True));
-    assert_eq!(toggled("Wrap long lines"), Some(Toggled::False));
+    for (label, on) in [
+        ("Side by side", Toggled::False),
+        ("Wrap long lines", Toggled::False),
+        ("Ignore whitespace", Toggled::True),
+    ] {
+        assert!(
+            find(label)
+                .iter()
+                .any(|node| node.node().toggled() == Some(on)),
+            "{label}"
+        );
+    }
+    for label in ["Previous changed file", "Next changed file"] {
+        assert!(!find(label).is_empty(), "{label}");
+    }
+}
 
-    // Pull-request review diffs omit the local basis tabs and fit on one line
-    // at desktop widths while keeping Next change enabled across files.
-    let mut pr_runtime = RepositoryRuntime::shown_diff_fixture(card);
-    pr_runtime.source_surface = SourceSurface::Diff;
-    pr_runtime.diff_basis = DiffBasis::PullRequest {
+/// A pull request's diff has one comparison, so its header offers no other,
+/// and Next change goes on to the next file.
+#[test]
+fn a_pull_requests_diff_header_offers_no_comparison() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    runtime.diff_basis = DiffBasis::PullRequest {
         number: 7,
         base_ref: ValidatedRefName::parse("refs/heads/main").unwrap(),
         head: fixture_oid(2),
         merge_base: fixture_oid(1),
     };
-    pr_runtime.set_diff_state(
-        pr_runtime.diff_basis.clone(),
+    runtime.set_diff_state(
+        runtime.diff_basis.clone(),
         DiffState::ready(staged_text_diff(crate::diff_view::build_diff(
             "old\n", "new\n",
         ))),
     );
-    assert!(pr_runtime.reviews_pull_request());
-    let one_line = super::view::diff_header_one_line(&pr_runtime, false, false);
-    assert!(
-        one_line <= 720.0,
-        "PR diff header should fit on one line at desktop width, got {one_line}"
-    );
-    let mut pr_header = diff_header(
-        card,
-        &pr_runtime,
-        DiffReview {
-            stepper: None,
-            action: None,
-            files: [false, true],
-        },
-        &crate::shortcut_hints::EditorChords::default(),
-        std::convert::identity,
-    );
-    let mut pr_tree = Tree::new(pr_header.as_widget());
-    let pr_node = pr_header.as_widget_mut().layout(
-        &mut pr_tree,
+    assert!(runtime.reviews_pull_request());
+    let review = DiffReview {
+        files: [false, true],
+        ..DiffReview::default()
+    };
+    let renderer = headless_renderer();
+    let mut header = diff_chrome(card, &runtime, review);
+    let mut tree = Tree::new(header.as_widget());
+    let node = header.as_widget_mut().layout(
+        &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(one_line, 400.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0)),
     );
-    assert!(
-        pr_node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT,
-        "PR diff header should fit on one line at {one_line}px, got {}",
-        pr_node.bounds().height
-    );
-    let mut pr_visitor = CollectText(Vec::new());
-    pr_header.as_widget_mut().operate(
-        &mut pr_tree,
-        Layout::new(&pr_node),
-        &renderer,
-        &mut pr_visitor,
-    );
-    let pr_texts = pr_visitor.0;
-    assert!(!pr_texts.iter().any(|text| text == "Unstaged"));
-    for expected in [
-        "Unified",
-        "Split",
-        "Wrap",
-        "Ignore whitespace",
-        "Prev",
-        "Next",
-    ] {
-        assert!(
-            pr_texts.iter().any(|text| text == expected),
-            "expected visible PR diff label {expected:?}: {pr_texts:?}"
-        );
-    }
-    let pr_nodes = pr_header.as_widget().a11y_nodes(
-        Layout::new(&pr_node),
-        &pr_tree,
-        mouse::Cursor::Unavailable,
-    );
-    let pr_disabled = |label: &str| {
-        pr_nodes
+    assert!(node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT);
+    let nodes =
+        header
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let disabled = |name: &str| {
+        nodes
             .root()
             .iter()
-            .chain(pr_nodes.children())
-            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(label))
+            .chain(nodes.children())
+            .find(|node| node.node().role() == Role::Button && node.node().label() == Some(name))
             .map(|node| node.node().is_disabled())
     };
-    assert_eq!(pr_disabled("Previous change"), Some(true));
-    assert_eq!(pr_disabled("Next change"), Some(false));
+    let names = || {
+        let nodes = nodes.root().iter().chain(nodes.children());
+        nodes.filter_map(|node| node.node().label())
+    };
+    assert!(!names().any(|name| name == "Compare" || name == "Stage file"));
+    assert_eq!(disabled("Previous change"), Some(true));
+    assert_eq!(disabled("Next change"), Some(false));
 }
 
 /// Runs a measurement as the pane does, without a runtime to run its task.
@@ -19697,7 +19173,7 @@ fn the_editor_says_how_the_keyboard_leaves_it() {
         ..indents
     };
     let hinted = |runtime: &RepositoryRuntime, tab| {
-        element_labels(view_with_review(card, runtime, None, tab))
+        element_labels(view_with_tab_focus(card, runtime, tab))
             .iter()
             .any(|label| label == "leaves the editor")
     };
@@ -20149,5 +19625,67 @@ fn editor_context_menu_exposes_lsp_navigation_when_attached_and_tracks_right_cli
         buffer_edits.len(),
         3,
         "all three replacements must be captured, not only the first"
+    );
+}
+
+/// The icon before a diff's file turns into a spinner while its comparison is
+/// read again, and says so. At rest there is nothing of the kind to say.
+#[test]
+fn a_diffs_file_says_when_its_comparison_is_read_again() {
+    use cosmic::iced::advanced::widget::Tree;
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+    use cosmic::iced::{Event, Point, Rectangle, Size, mouse, window};
+    use std::time::{Duration, Instant};
+
+    let open_on_hover = |refreshing: bool| {
+        let card = CardId::new();
+        let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+        runtime.source_surface = SourceSurface::Diff;
+        runtime.mutation_refresh_pending = refreshing;
+        let mut slot = diff_chrome(card, &runtime, DiffReview::default());
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(&slot);
+        let viewport = Rectangle::with_size(Size::new(900.0, 200.0));
+        let node = slot.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let at = Point::new(
+            crate::design::TOOLBAR_INSET + 4.0,
+            crate::design::HEADER_CONTENT_HEIGHT / 2.0,
+        );
+        let now = Instant::now();
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Event::Window(window::Event::RedrawRequested(now)),
+            Event::Window(window::Event::RedrawRequested(now + Duration::from_secs(2))),
+        ] {
+            slot.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(at),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+        }
+        (
+            crate::interaction::has_tooltip(&tree),
+            crate::interaction::open_tooltips(&tree),
+        )
+    };
+
+    assert_eq!(
+        open_on_hover(false),
+        (true, 0),
+        "idle slot keeps tree shape with no tooltip"
+    );
+    assert_eq!(
+        open_on_hover(true),
+        (true, 1),
+        "refreshing slot opens its tooltip"
     );
 }

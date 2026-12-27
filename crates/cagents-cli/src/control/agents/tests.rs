@@ -1549,6 +1549,33 @@ fn requests_say_what_each_action_does() {
         "{text}"
     );
 
+    // What it asked to save is named with where to decide it, before what can
+    // be answered here.
+    let saved = Some("Save the command “Release notes”");
+    let decide = "waits for the person's approval: Save the command “Release notes”\n  \
+        They decide it with Review request in its chat, in the cagents window on its computer";
+    let untimed = BTreeMap::new();
+    assert_eq!(
+        asks_lines(agent, &[], saved, Handles::default(), &untimed, 0),
+        decide
+    );
+    let both = asks_lines(
+        agent,
+        std::slice::from_ref(&request),
+        saved,
+        Handles::default(),
+        &untimed,
+        0,
+    );
+    assert!(
+        both.starts_with(&format!("{decide}\nrequest plan-1: ")),
+        "{both}"
+    );
+    assert!(
+        asks_lines(agent, &[], None, Handles::default(), &untimed, 0)
+            .ends_with("is not waiting on anything")
+    );
+
     // One the caller has no answer to give offers none, and still says what
     // is asked.
     let unanswerable = Request {
@@ -1567,7 +1594,6 @@ fn requests_say_what_each_action_does() {
     );
     let text = requests_lines(agent, &[unanswerable, request.clone()], Handles::default());
     assert!(text.contains(" plan-1 ACTION"), "{text}");
-
     // A patch keeps its tabs and shows what would act on the terminal.
     let patch = Request {
         kind: RequestKind::Approval,
@@ -2813,7 +2839,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     assert!(member_of(&members, AgentId::new()).is_none());
     let found = member_of(&members, agent);
     let status = "agent 1234 (claude) run 5678 Failed\n\nActual result";
-    let human = with_standing(status.into(), found, super::super::sessions::now_ms());
+    let human = with_standing(status.into(), found, None, super::super::sessions::now_ms());
     assert_eq!(
         human,
         "agent 1234 (claude) run 5678 Failed\nStopped by a usage limit: Claude weekly limit reached, resets 3pm\nAccount claude/system: usage limit unknown\n\nActual result"
@@ -2850,13 +2876,20 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
             ),
             (
                 ActivityState::Idle,
+                Standing::Approval,
+                Some(
+                    "It asked to save or schedule something, which waits for the person's approval in the cagents window.",
+                ),
+            ),
+            (
+                ActivityState::Idle,
                 Standing::Failed(Failure::Failed),
                 Some("The agent failed and hasn't been tried again."),
             ),
         ] {
             agent.session.state = reported;
             agent.standing = Some(standing);
-            let human = with_standing(status.into(), Some(&agent), 0);
+            let human = with_standing(status.into(), Some(&agent), None, 0);
             let expected = match says {
                 Some(says) => {
                     format!("agent 1234 (claude) run 5678 Succeeded\n{says}\n\nActual result")
@@ -2886,7 +2919,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         });
         let says = "A background command is still running: npm run dev";
         assert_eq!(
-            with_standing(status.into(), Some(&agent), 0),
+            with_standing(status.into(), Some(&agent), None, 0),
             format!("agent 1234 (claude) run 5678 Failed\n{says}\n\nActual result")
         );
         let mut data = json!({});
@@ -2899,10 +2932,10 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         results_background(&mut data, &waited, std::slice::from_ref(&agent), 0);
         assert_eq!(data["results"][0]["background"], says);
         agent.limit = found.unwrap().limit.clone();
-        assert!(!with_standing(status.into(), Some(&agent), 0).contains(says));
+        assert!(!with_standing(status.into(), Some(&agent), None, 0).contains(says));
         agent.limit = None;
         agent.exited = true;
-        assert_eq!(with_standing(status.into(), Some(&agent), 0), status);
+        assert_eq!(with_standing(status.into(), Some(&agent), None, 0), status);
     }
     let mut held = found.unwrap().clone();
     held.session.delegation.as_mut().unwrap().run_state =
@@ -2910,6 +2943,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let waiting = with_standing(
         "agent 1234 (claude) run 5678 Accepted".into(),
         Some(&held),
+        None,
         super::super::sessions::now_ms(),
     );
     assert!(
@@ -2918,7 +2952,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         "{waiting}"
     );
     assert_eq!(
-        with_standing(status.into(), None, super::super::sessions::now_ms()),
+        with_standing(status.into(), None, None, super::super::sessions::now_ms()),
         status
     );
     let mut data = json!({});
@@ -2940,7 +2974,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         (Some(cagents::account::UsageStatus::NeedsLogin), true),
     ] {
         unlimited.account.as_mut().unwrap().status = usage;
-        let human = with_standing(status.into(), Some(&unlimited), 0);
+        let human = with_standing(status.into(), Some(&unlimited), None, 0);
         assert_eq!(
             human.contains("\nAccount claude/system"),
             shown,
@@ -2953,7 +2987,7 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     let account = unlimited.account.as_mut().unwrap();
     account.status = Some(cagents::account::UsageStatus::Ok);
     account.ordinary_usage_allowed = Some(false);
-    assert!(with_standing(status.into(), Some(&unlimited), 0).contains("\nAccount "));
+    assert!(with_standing(status.into(), Some(&unlimited), None, 0).contains("\nAccount "));
 
     // A stale Limited reading counts while a window it saw spent has not
     // reset, and not once every such window has.
@@ -2975,12 +3009,18 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     account.status = Some(cagents::account::UsageStatus::Limited);
     account.stale = true;
     account.remaining = vec![spent(false)];
-    assert!(account_needs_attention(account), "not reset yet");
+    assert!(
+        account_needs_attention(account, None, None),
+        "not reset yet"
+    );
     account.remaining = vec![spent(true)];
-    assert!(!account_needs_attention(account), "reset since the reading");
+    assert!(
+        !account_needs_attention(account, None, None),
+        "reset since the reading"
+    );
     account.remaining = vec![spent(true), spent(false)];
     assert!(
-        account_needs_attention(account),
+        account_needs_attention(account, None, None),
         "another window still spent"
     );
     let mut unspent = spent(false);
@@ -2988,23 +3028,32 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     unspent.remaining_fraction = 0.9;
     account.remaining = vec![spent(true), unspent];
     assert!(
-        !account_needs_attention(account),
+        !account_needs_attention(account, None, None),
         "the other window has room"
     );
     // Unless the refusal came after that reset.
     account.remaining[0].window.resets_at = Some(100);
     account.ordinary_usage_allowed = Some(false);
     account.observed_at = Some(200_000);
-    assert!(account_needs_attention(account), "refused since the reset");
+    assert!(
+        account_needs_attention(account, None, None),
+        "refused since the reset"
+    );
     account.ordinary_usage_allowed = None;
     account.observed_at = None;
     // A reading that is only old, with no window reset, is believed:
     // a provider's own Limited or Warning, or its refusal of ordinary
     // use, needs no spent window behind it.
     account.remaining = Vec::new();
-    assert!(account_needs_attention(account), "provider-limited, old");
+    assert!(
+        account_needs_attention(account, None, None),
+        "provider-limited, old"
+    );
     account.status = Some(cagents::account::UsageStatus::Warning);
-    assert!(account_needs_attention(account), "provider warning, old");
+    assert!(
+        account_needs_attention(account, None, None),
+        "provider warning, old"
+    );
     let mut healthy = spent(false);
     healthy.window.used = 0.1;
     healthy.remaining_fraction = 0.9;
@@ -3012,17 +3061,84 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
     account.status = Some(cagents::account::UsageStatus::Ok);
     account.ordinary_usage_allowed = Some(false);
     assert!(
-        account_needs_attention(account),
+        account_needs_attention(account, None, None),
         "refused ordinary use, old"
     );
     account.ordinary_usage_allowed = None;
     account.status = Some(cagents::account::UsageStatus::Limited);
     account.stale = false;
 
+    // Antigravity: an agent on Gemini ignores an exhausted third-party pool,
+    // while an agent on a Claude model reports that pool's week instead.
+    {
+        let mut agy = unlimited.clone();
+        agy.session.provider = Some(Provider::Antigravity);
+        let agy_win = |pool: &str, bucket: &str, period: &str, used: f32, span: u64| {
+            cagents::account::info::RemainingWindow {
+                window: cagents::account::UsageWindow {
+                    key: format!("agy:{pool}:{bucket}"),
+                    kind: cagents::account::WindowKind::Scoped,
+                    label: format!("{pool} · {period}"),
+                    used,
+                    resets_at: Some(600_000),
+                    span_secs: Some(span),
+                    binding: false,
+                },
+                remaining_fraction: (1.0 - used).clamp(0.0, 1.0),
+                reset_elapsed: false,
+            }
+        };
+        let acc = agy.account.as_mut().unwrap();
+        acc.id = "agy/system".parse().unwrap();
+        acc.status = Some(cagents::account::UsageStatus::Warning);
+        acc.ordinary_usage_allowed = None;
+        acc.remaining = vec![
+            agy_win("Gemini Models", "gemini-5h", "5-hour", 0.20, 5 * 3_600),
+            agy_win("Gemini Models", "gemini-weekly", "Weekly", 0.69, 7 * 86_400),
+            agy_win(
+                "Claude and GPT models",
+                "3p-weekly",
+                "Weekly",
+                1.0,
+                7 * 86_400,
+            ),
+        ];
+        // Gemini has 31% of its week left: no warning line for a Gemini agent.
+        assert_eq!(
+            with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0),
+            status
+        );
+        // On a Claude model through Antigravity, the 3p pool is 0% left and
+        // is reported by its own pool's name.
+        let on_claude = with_standing(status.into(), Some(&agy), Some("claude-sonnet-4-5"), 0);
+        assert!(
+            on_claude.contains("Account agy/system: 0% of Claude and GPT models · Weekly left"),
+            "{on_claude}"
+        );
+        // Gemini's 5-hour window running low does not trigger an account
+        // warning while Gemini's week still has 31% left.
+        agy.account.as_mut().unwrap().remaining[0].window.used = 0.94;
+        agy.account.as_mut().unwrap().remaining[0].remaining_fraction = 0.06;
+        assert_eq!(
+            with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0),
+            status
+        );
+        // Once Gemini's week itself runs low, the Gemini agent reports the
+        // week followed by the 5-hour warning.
+        agy.account.as_mut().unwrap().remaining[1].window.used = 0.85;
+        agy.account.as_mut().unwrap().remaining[1].remaining_fraction = 0.15;
+        let low_week = with_standing(status.into(), Some(&agy), Some("gemini-3.8-flash"), 0);
+        assert!(
+            low_week.contains("Account agy/system: 15% of Weekly left")
+                && low_week.contains("; 5-hour: 6% left"),
+            "{low_week}"
+        );
+    }
+
     // Several runs on one account name it once among them.
     let mut named = Vec::new();
-    let first = with_standing_once(status.into(), Some(&unlimited), 0, &mut named);
-    let second = with_standing_once(status.into(), Some(&unlimited), 0, &mut named);
+    let first = with_standing_once(status.into(), Some(&unlimited), None, 0, &mut named);
+    let second = with_standing_once(status.into(), Some(&unlimited), None, 0, &mut named);
     assert!(first.contains("\nAccount claude/system"), "{first}");
     assert_eq!(second, status);
 
@@ -3038,10 +3154,13 @@ fn a_status_names_the_limit_and_account_without_moving_its_run_line() {
         context_tokens: 120_000,
     });
     assert_eq!(
-        with_standing(status.into(), Some(&cold), 60_000),
+        with_standing(status.into(), Some(&cold), None, 60_000),
         "agent 1234 (claude) run 5678 Failed\nPrompt cache likely expired: a message makes its provider read all 120k tokens of its context again\n\nActual result"
     );
-    assert_eq!(with_standing(status.into(), Some(&cold), 59_999), status);
+    assert_eq!(
+        with_standing(status.into(), Some(&cold), None, 59_999),
+        status
+    );
     let mut data = json!({});
     standing_json(&mut data, Some(&cold), 60_000);
     assert_eq!(data["cache"]["cold"], true);
@@ -5140,6 +5259,121 @@ fn requests_and_answer_commands_render_daemon_filtered_requests_without_extra_rp
     );
     drop(session);
     server.join().unwrap();
+}
+
+/// `cagents agent status` surfaces wait diagnostics for sign-in, usage/no-allowance,
+/// and launch failures — including when a later prompt is queued behind the held
+/// head — in both human output and `--json`, without duplicating the usage-limit
+/// continuation boilerplate.
+#[test]
+fn status_shows_wait_reasons_for_held_and_queued_runs_without_duplicating_usage_line() {
+    use cagents::agent_execution::{
+        State,
+        directory::{Delegation, Entry, Member, Owner, Relation, Surface, UsageLimit},
+    };
+
+    let cases = [
+        (
+            "sign-in on held head",
+            "Waiting for Claude Code sign-in. Sign in under Accounts and this run goes on by itself, or withdraw with `cagents agent interrupt`.",
+        ),
+        (
+            "usage/no-allowance behind held head",
+            "Queued behind an earlier run: Waiting because this Muse login has no usage allowance (No active subscription). Add a subscription or switch logins and retry, or withdraw with `cagents agent interrupt`.",
+        ),
+        (
+            "launch failure behind held head",
+            "Queued behind an earlier run: Waiting because Claude Code could not start (executable not found). Install or fix `claude` and this run goes on by itself, or withdraw with `cagents agent interrupt`.",
+        ),
+    ];
+
+    let show = ShowArgs {
+        full: false,
+        tail: 20,
+    };
+
+    for (label, diagnostic) in cases {
+        let (_, Reply::Status { agent, mut run }) = running() else {
+            unreachable!()
+        };
+        run.state = State::Accepted;
+        run.result.diagnostic = Some(diagnostic.into());
+        let observed = ObservedStatus {
+            agent: agent.clone(),
+            run: run.clone(),
+            state: run.state,
+        };
+        let rendered = observed.lines(false, show, Handles::default(), true);
+        assert!(rendered.contains("Accepted"), "{label}: {rendered}");
+        assert!(rendered.contains(diagnostic), "{label}: {rendered}");
+        let data = observed.data();
+        assert_eq!(
+            data["run"]["result"]["diagnostic"], diagnostic,
+            "{label}: {data}"
+        );
+
+        // When a usage limit is also reported on the member, `with_standing`
+        // keeps the daemon's explicit wait diagnostic without duplicating the
+        // older generic continuation line.
+        let id = cagents::model::TerminalId::new();
+        let mut member = Member {
+            session: Entry {
+                id,
+                surface: Surface::Chat,
+                provider: Some(Provider::Claude),
+                title: None,
+                channel: None,
+                view_scope: None,
+                channel_repository: None,
+                lineage_channel: None,
+                state: cagents::agent::ActivityState::Idle,
+                directory: None,
+                worktree: None,
+                project: None,
+                project_name: None,
+                delegation: Some(Delegation {
+                    agent: agent.id,
+                    owner: Owner::User,
+                    run: Some(run.id),
+                    run_state: Some(State::Accepted),
+                }),
+                relation: Relation::Child,
+                lineage: cagents::agent_execution::Lineage(id),
+            },
+            exited: false,
+            failure: None,
+            active_at: None,
+            limit: Some(UsageLimit {
+                summary: "Claude weekly limit reached".into(),
+                reset: Some("3pm".into()),
+                resets_at: None,
+            }),
+            account: None,
+            cache: None,
+            context: None,
+            request: None,
+            background: None,
+            standing: None,
+        };
+        let standing_output = with_standing(rendered.clone(), Some(&member), None, 0);
+        assert!(
+            standing_output.contains(diagnostic),
+            "{label}: {standing_output}"
+        );
+        assert!(
+            !standing_output.contains("The run goes on by itself once there is usage again"),
+            "{label}: should not duplicate generic line: {standing_output}"
+        );
+
+        // Without a member limit (e.g., sign-in, no-allowance, or launch
+        // failure), the wait diagnostic is still clearly shown.
+        member.limit = None;
+        let without_limit = with_standing(rendered, Some(&member), None, 0);
+        assert!(
+            without_limit.contains(diagnostic),
+            "{label}: {without_limit}"
+        );
+    }
 }
 
 #[test]

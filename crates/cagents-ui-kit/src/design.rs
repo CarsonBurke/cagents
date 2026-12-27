@@ -132,8 +132,8 @@ pub fn surface(
 }
 
 pub use crate::layout_metrics::{
-    INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, NAVIGATION_DEFAULT_WIDTH,
-    NAVIGATION_MAX_WIDTH, NAVIGATION_MIN_WIDTH,
+    INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH, INSPECTOR_NARROW_WIDTH,
+    NAVIGATION_DEFAULT_WIDTH, NAVIGATION_MAX_WIDTH, NAVIGATION_MIN_WIDTH,
 };
 pub const NAVIGATION_RAIL_WIDTH: f32 = 52.0;
 
@@ -420,14 +420,4 @@ pub fn window_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message>
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::vertical()
-}
-
-/// The mark of a pane that needs the person: a translucent stroke in the
-/// attention tone fading inward, kept clear of the pane's trailing rule
-/// when `trailing_rule` says it has one.
-pub fn attention_frame<'a, Message: 'a>(
-    active: bool,
-    trailing_rule: bool,
-) -> cosmic::Element<'a, Message> {
-    crate::separator::attention_frame(active, trailing_rule, warning_color)
 }

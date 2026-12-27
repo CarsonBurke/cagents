@@ -576,6 +576,112 @@ class PruneWorktreesTest(unittest.TestCase):
             self.assertIn("cagents.cleanupDisposableDirectories", refused.stderr)
             self.assertTrue(cached.exists())
 
+    def test_a_persons_files_in_a_build_directory_keep_a_worktree(self) -> None:
+        self.ignore("build/", "coverage/", "dist/", "target/")
+        directories = {
+            # A tool left its mark.
+            "bundled": ["dist/index.html", "dist/assets/index-BX3k9f2a.js"],
+            "covered": ["coverage/index.html", "coverage/lcov.info"],
+            "compiled": ["app/build/classes/App.class", "app/build/reports/notes.txt"],
+            "empty": ["build/"],
+            "offloaded": ["target/debug/app"],
+            # Nothing did, or a file is of a kind that people write.
+            "drawn": ["build/poster.png"],
+            "noted": ["dist/index-BX3k9f2a.js", "dist/notes.md"],
+            "secret": ["app/dist/app.js.map", "app/dist/.env.local"],
+            "nested": ["coverage/2026/interviews.md"],
+            "installed": ["dist/poster.png", "dist/node_modules/left-pad/index.d.ts"],
+        }
+        paths = {}
+        for name, files in directories.items():
+            paths[name] = self.merged_worktree(name)
+            for file in files:
+                target = paths[name] / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.mkdir() if file.endswith("/") else target.write_text("content\n")
+
+        merged = ("remove", "merged into origin/main")
+        expected = {
+            "bundled": merged,
+            "covered": merged,
+            "compiled": merged,
+            "empty": merged,
+            "offloaded": merged,
+            "drawn": ("keep", "files that nothing shows a tool made (build/)"),
+            "noted": ("keep", "a file somebody may have written (dist/notes.md)"),
+            "secret": ("keep", "a file somebody may have written (app/dist/.env.local)"),
+            "nested": ("keep", "files that nothing shows a tool made (coverage/)"),
+            "installed": ("keep", "files that nothing shows a tool made (dist/)"),
+        }
+        applied = self.decisions("--min-age-seconds", "0", "--apply")
+        self.assertEqual({name: applied[str(path)] for name, path in paths.items()}, expected)
+        for name, (action, _) in expected.items():
+            self.assertEqual(paths[name].exists(), action == "keep", name)
+        self.assertEqual((paths["noted"] / "dist" / "notes.md").read_text(), "content\n")
+
+        # Whoever lists the names has said that nothing of theirs is there.
+        git(self.repo, "config", "cagents.cleanupDisposableDirectories", '["build", "coverage", "dist"]')
+        listed = self.decisions("--min-age-seconds", "0")
+        self.assertEqual({listed[str(path)] for path in paths.values() if path.exists()}, {merged})
+
+    def test_a_file_written_into_a_build_directory_after_planning_keeps_it(self) -> None:
+        mod = self.script()
+        self.ignore("dist/")
+        path = self.merged_worktree("late")
+        (path / "dist").mkdir()
+        (path / "dist" / "app.js.map").write_text("{}\n")
+        worktrees, branches = mod.plan_prune(
+            repo=self.repo,
+            base_ref="origin/main",
+            cwd=self.repo,
+            keep_paths=set(),
+            keep_branches=set(),
+            include_gone=False,
+            min_age_seconds=0,
+            process_cwds=set(),
+        )
+        self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
+        (path / "dist" / "notes.md").write_text("mine\n")
+        refused = mod.apply_prune(self.repo, worktrees, branches, base_ref="origin/main")
+        reason = "changed after planning: a file somebody may have written (dist/notes.md)"
+        self.assertEqual(refused, [f"kept worktree {path}: {reason}"])
+        self.assertEqual((path / "dist" / "notes.md").read_text(), "mine\n")
+
+    def test_what_a_tool_made_is_told_as_the_app_tells_it(self) -> None:
+        mod = self.script()
+        cases = (
+            (["CACHEDIR.TAG", "debug/app"], None),
+            (["CMakeCache.txt", "config.h", "install_manifest.txt", "app"], None),
+            (["index.html", "main.8f3a1b2c.css", "robots.txt"], None),
+            (["index.js", "index.d.ts"], None),
+            (["index.js", "index.js.map"], None),
+            (["app-1.0-py3-none-any.whl", "app-1.0.tar.gz"], None),
+            (["lib/app/main.py", "bdist.linux-x86_64/wheel/x"], None),
+            (["builder-debug.yml", "latest.yml", "latest-mac.yml", "win/a.o"], None),
+            (["config.yaml", "checksums.txt", "app_1.0_checksums.txt", "a.o"], None),
+            (["index.html", "app.js"], "build/"),
+            (["world.map"], "build/"),
+            (["chapter-20260101.js", "photo-background.css"], "build/"),
+            (["deep/er/notes.md"], "build/"),
+            (["latest-mac.yml", "config.yaml", "metadata.json"], "build/"),
+            (["CACHEDIR.TAG", "app.o", "deploy.SH"], "build/deploy.SH"),
+            (["CACHEDIR.TAG", "app.o", "main.ts"], "build/main.ts"),
+        )
+        for index, (files, doubt) in enumerate(cases):
+            root = self.tmp / f"made-{index}"
+            for file in files:
+                (root / "build" / file).parent.mkdir(parents=True, exist_ok=True)
+                (root / "build" / file).write_text("content\n")
+            told = mod.maybe_handmade(root, "build/")
+            self.assertEqual(told and told[told.index("(") + 1 : -1], doubt, files)
+        mod.MADE_LIMIT = 1
+        self.assertIn("too many files", mod.maybe_handmade(self.tmp / "made-0", "build/"))
+
+        source = (ROOT / "crates/cagents-host/src/host/work/removal/generated.rs").read_text()
+        for name in ("MADE_FILES", "MADE_KINDS", "WRITTEN_KINDS", "MADE_ANYWAY"):
+            values = source.split(f"const {name}: ", 1)[1].split("= [", 1)[1].split("];", 1)[0]
+            self.assertEqual(tuple(re.findall(r'"([^"]+)"', values)), getattr(mod, name), name)
+
     def test_the_default_list_is_the_apps(self) -> None:
         source = (ROOT / "src" / "repository" / "ignored_worktree_files.rs").read_text()
         function = source.split("pub fn default_disposable_ignored_directories()", 1)[1].split("]", 1)[0]

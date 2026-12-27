@@ -1040,6 +1040,35 @@ mod tests {
         assert!(state.context.is_none());
         assert!(state.paste.is_none());
     }
+
+    #[test]
+    fn paste_summary_uses_singular_nouns_and_counts_bare_cr() {
+        assert_eq!(paste_summary("echo hi\n"), "1 line · 8 characters");
+        assert_eq!(paste_summary("\n"), "1 line · 1 character");
+        assert_eq!(paste_summary("\r\n"), "1 line · 2 characters");
+        assert_eq!(paste_summary("echo a\recho b"), "2 lines · 13 characters");
+        assert_eq!(paste_summary("a\nb\n"), "2 lines · 4 characters");
+        assert_eq!(paste_summary("a\r\nb\r\n"), "2 lines · 6 characters");
+    }
+
+    #[test]
+    fn paste_dialog_renders_singular_line_and_character_summary() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.terminal_ui.paste = Some((CardId::new(), "npm run build\n".to_owned()));
+        let mut dialog = app
+            .terminal_paste_dialog()
+            .expect("paste confirmation dialog");
+        let texts =
+            crate::app::chat_ui::test_support::texts(&mut dialog, iced::Size::new(600.0, 400.0));
+        assert!(
+            texts.iter().any(|text| text == "1 line · 14 characters"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("1 lines")),
+            "{texts:?}"
+        );
+    }
 }
 
 /// The match a search starts at: the newest one above the row `below`, as a
@@ -2134,11 +2163,54 @@ impl Cagents {
         Some(dialog_ui::overlay(dialog_ui::confirmation_surface(dialog_ui::Question::PasteMultipleLines, widget::column::with_children(vec![
             crate::design::title("Paste multiple lines?").into(),
             notice_body("This program does not use bracketed paste. Each newline may run a command immediately."),
-            widget::text(format!("{} lines · {} characters", text.lines().count(), text.chars().count())).into(),
+            widget::text(paste_summary(text)).into(),
         ]).spacing(space::M), dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel").id(widget::Id::from(PASTE_CANCEL))
                 .on_press(Message::TerminalFind(Action::ConfirmPaste(card, false))),
             crate::ui_controls::button::primary("Paste").id(widget::Id::from(PASTE_CONFIRM)).on_press(Message::TerminalFind(Action::ConfirmPaste(card, true))),
         ), 480.0), Some(Message::TerminalFind(Action::ConfirmPaste(card, false))), 1.0))
     }
+}
+
+/// Counts lines in pasted terminal text across `\r\n`, `\n`, and bare `\r`
+/// (which submits commands just like `\n`), ignoring one trailing line ending
+/// the way [`str::lines`] does.
+fn paste_line_count(text: &str) -> usize {
+    let trimmed = text
+        .strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix(['\n', '\r']))
+        .unwrap_or(text);
+    let mut lines = 1;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                lines += 1;
+                i += if bytes.get(i + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                lines += 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    lines
+}
+
+fn paste_summary(text: &str) -> String {
+    let lines = paste_line_count(text);
+    let chars = text.chars().count();
+    let line_word = if lines == 1 { "line" } else { "lines" };
+    let char_word = if chars == 1 {
+        "character"
+    } else {
+        "characters"
+    };
+    format!("{lines} {line_word} · {chars} {char_word}")
 }

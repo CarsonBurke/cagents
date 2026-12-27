@@ -117,10 +117,11 @@ pub mod editor_file;
 mod fetch_tests;
 mod request;
 mod review;
+mod sent_reply;
 pub use crate::git_lock::GitFileLock;
 pub use request::{
-    Discarded, GitHubRead, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
-    UNREADABLE_REQUEST, predates_request,
+    Discarded, GitHubRead, KeptDiscards, RepositoryReply, RepositoryRequest, SavedDiscard, Stash,
+    StrandedDiscard, UNREADABLE_REQUEST, predates_request,
 };
 pub use review::{PictureBytes, PullRequestGit, ReviewAnswer, ReviewFailure, ReviewOperation};
 mod pr_checkout;

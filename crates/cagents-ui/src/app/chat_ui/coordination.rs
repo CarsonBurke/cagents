@@ -794,9 +794,9 @@ impl Recipient {
         }
     }
 
-    /// As a row draws it: the name, cut to fit.
+    /// As a row draws it: the name, which fades where the row runs short.
     fn shown(&self) -> String {
-        Runtime::short_description(&self.plain(), LABEL_CHARS)
+        row_name(&self.plain())
     }
 }
 
@@ -1559,7 +1559,7 @@ fn last_line(output: &str) -> &str {
 }
 
 /// What a launch reported about the agent it started, for the row's
-/// tooltip: how it was started, what it runs on ([`runs_on`]) and where.
+/// tooltip: how it was started, what it runs on ([`runs_on_with`]) and where.
 fn spawn_details(reading: &Coordination, spawn: &Spawn, runs_on: &[String]) -> String {
     let mut parts: Vec<String> = Vec::new();
     if reading.cli {
@@ -1597,40 +1597,105 @@ fn spawn_details(reading: &Coordination, spawn: &Spawn, runs_on: &[String]) -> S
 /// it went. Its type is the row's to say ([`AgentType`]). Only what was
 /// reported, as native children do not inherit the parent's model merely
 /// because they share a provider.
-fn runs_on(spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
+fn runs_on_with(
+    spawn: &Spawn,
+    observed_model: Option<&str>,
+    catalogs: &view::ModelCatalogs,
+    own_models: &[chat::Model],
+    fallback_provider: Option<Provider>,
+) -> Vec<String> {
     let mut parts: Vec<String> = Vec::new();
-    if !spawn.provider.is_empty() {
-        parts.push(spawn.provider.clone());
+    let provider_raw = spawn.provider.trim();
+    let parsed_provider = (!provider_raw.is_empty())
+        .then(|| Provider::from_program(provider_raw))
+        .flatten();
+    if !provider_raw.is_empty() {
+        parts.push(parsed_provider.map_or_else(
+            || provider_raw.to_owned(),
+            |provider| provider.label().to_owned(),
+        ));
     }
+    let effective_provider = if provider_raw.is_empty() {
+        fallback_provider
+    } else {
+        parsed_provider
+    };
+    let mut split_effort = None;
     if let Some(model) = observed_model
         .map(str::trim)
         .filter(|model| !model.is_empty())
         .or_else(|| Some(spawn.model.trim()).filter(|model| !model.is_empty()))
     {
-        parts.push(model.to_owned());
+        if let Some(provider) = effective_provider {
+            let (label, effort) = catalogs.label_parts_with(provider, model, own_models);
+            parts.push(label.into_owned());
+            split_effort = effort;
+        } else {
+            parts.push(model.to_owned());
+        }
     }
-    if !spawn.effort.trim().is_empty() {
-        parts.push(format!("{} effort", spawn.effort.trim()));
+    let effort = Some(spawn.effort.trim())
+        .filter(|effort| !effort.is_empty())
+        .or(split_effort);
+    if let Some(effort) = effort {
+        parts.push(format!("{} effort", view::effort_label(effort)));
     }
     parts
 }
 
-/// How many characters of a name that is not a listed agent's a row shows:
-/// few enough that, in the narrowest chat pane, the status after it keeps
-/// its place, and enough for "the conversation that started it". A listed
-/// agent's name is bounded by [`ROW_NAME_CHARS`] instead.
+#[cfg(test)]
+fn runs_on(spawn: &Spawn, observed_model: Option<&str>) -> Vec<String> {
+    runs_on_with(
+        spawn,
+        observed_model,
+        &view::ModelCatalogs::default(),
+        &[],
+        None,
+    )
+}
+
+/// How many characters of the name a row gives keep their place before the
+/// words of its state give way: few enough that, in the narrowest chat
+/// pane, the status after it keeps its place, and enough for "the
+/// conversation that started it". The rest of the name fades where the row
+/// runs short.
 pub(super) const LABEL_CHARS: usize = 32;
 
 /// The part of a launch's row that holds what its agent reported, which find
 /// unfolds where it matches.
 pub(super) const REPORT_PART: &str = "report";
 
-/// How much of a listed agent's name its row may show. The row fades it
-/// where it runs short; this bounds only the text shaped for it.
-const ROW_NAME_CHARS: usize = 80;
+/// `name` as a row's words carry it, to fade where the row runs short.
+fn row_name(name: &str) -> String {
+    Runtime::shown_whole(name)
+}
+
+/// The start of `name` that a row keeps in view before the words of its
+/// state give way: its first [`LABEL_CHARS`] characters. It is measured,
+/// never drawn.
+pub(super) fn kept_name(name: &str) -> &str {
+    let end = name
+        .char_indices()
+        .nth(LABEL_CHARS)
+        .map_or(name.len(), |(end, _)| end);
+    name[..end].trim_end()
+}
 
 /// How much of an agent's name the way into it, in a row's detail, shows.
 pub(super) const OPEN_LABEL_CHARS: usize = 40;
+
+/// How much of what a way in opens its name says, which is read out
+/// whole where its drawn label fades: enough for any name a person gives,
+/// bounded for a task's first line that stands in for one.
+pub(super) const OPEN_NAME_CHARS: usize = 120;
+
+/// The name of a way into `label`, as a screen reader says it.
+pub(super) fn open_name(label: &str) -> String {
+    format!(
+        "Open {}",
+        Runtime::short_description(label, OPEN_NAME_CHARS)
+    )
+}
 /// How much of a message a row's tooltip shows.
 const TIP_CHARS: usize = 600;
 const TIP_LINES: usize = 12;
@@ -1970,10 +2035,7 @@ impl Row {
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let kept = join(
-            &self.verb,
-            &(Runtime::short_description(&self.shown, LABEL_CHARS) + &self.tag),
-        );
+        let kept = join(&self.verb, &(kept_name(&self.shown).to_owned() + &self.tag));
         let mut text = join(&self.verb, &(self.shown.clone() + &self.tag));
         if let Some(kind) = self.agent_type.as_ref().and_then(AgentType::drawn) {
             text = join(&text, &kind);
@@ -2264,12 +2326,6 @@ fn muted_glyph(icon: Icon, size: u16) -> Element<'static, Message> {
     crate::ui_controls::passive_icon(icon.handle(), size)
 }
 
-/// The transcript's own background, which a row's open detail sits on, so
-/// a fold fades into it rather than into a card that is no longer there.
-fn transcript_surface(theme: &cosmic::Theme) -> iced::Color {
-    theme.current_container().base.into()
-}
-
 /// How a row's status reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tone {
@@ -2378,7 +2434,7 @@ impl Runtime {
     /// or the start of what was said, and apart from the number that tells
     /// it from another of its name, which the row keeps whole.
     fn row_agent_name(&self, agent: &chat::Subagent) -> (String, String) {
-        let name = Self::short_description(&self.child_name(agent), ROW_NAME_CHARS);
+        let name = row_name(&self.child_name(agent));
         match self.child_ordinal(agent) {
             1 => (name, String::new()),
             ordinal => (name, format!(" {ordinal}")),
@@ -2812,7 +2868,7 @@ impl Runtime {
             glyph: Icon::List,
             verb: PLAN_VERB.into(),
             label: plan.title.clone(),
-            shown: Self::short_description(&plan.title, LABEL_CHARS),
+            shown: row_name(&plan.title),
             tag: String::new(),
             preview,
             quoted: false,
@@ -2860,7 +2916,7 @@ impl Runtime {
             place: step.place,
             glyph: step.glyph().unwrap_or(Icon::Terminal),
             verb: verb.into(),
-            shown: Self::short_description(&label, LABEL_CHARS),
+            shown: row_name(&label),
             full: String::new(),
             runs_on: String::new(),
             reply: None,
@@ -2924,7 +2980,7 @@ impl Runtime {
             place: step.place,
             glyph: Icon::Browser,
             verb: verb.into(),
-            shown: Self::short_description(&title, LABEL_CHARS),
+            shown: row_name(&title),
             label: title.clone(),
             tag: String::new(),
             preview,
@@ -3159,7 +3215,7 @@ impl Runtime {
                 .is_none();
         let (label, (shown, tag)) = if let Some((label, _)) = &cli_label {
             let shown = if named_by_task {
-                Self::short_description(label, LABEL_CHARS)
+                row_name(label)
             } else {
                 label.clone()
             };
@@ -3172,7 +3228,7 @@ impl Runtime {
                 ),
                 None => {
                     let label = started(spawn);
-                    let shown = Self::short_description(&label, LABEL_CHARS);
+                    let shown = row_name(&label);
                     (label, (shown, String::new()))
                 }
             }
@@ -3284,7 +3340,28 @@ impl Runtime {
         let runs_on = if unstarted {
             Vec::new()
         } else {
-            runs_on(spawn, observed_model)
+            let catalogs = self.model_catalogs.borrow();
+            let fallback_provider = spawned
+                .map(|child| child.provider)
+                .unwrap_or(self.session.launch.provider);
+            let provider_raw = spawn.provider.trim();
+            let effective_provider = if provider_raw.is_empty() {
+                Some(fallback_provider)
+            } else {
+                Provider::from_program(provider_raw)
+            };
+            let own_models = if effective_provider == Some(self.session.launch.provider) {
+                self.snapshot.models.as_slice()
+            } else {
+                &[]
+            };
+            runs_on_with(
+                spawn,
+                observed_model,
+                &catalogs,
+                own_models,
+                Some(fallback_provider),
+            )
         };
         let details = spawn_details(reading, spawn, &runs_on);
         if !details.is_empty() {
@@ -3544,10 +3621,11 @@ impl Runtime {
         // holds a way into each.
         if let Some(opens) = &row.open {
             cells.push(
-                widget::button::link(format!(
-                    "Open {}",
-                    Self::short_description(&row.label, OPEN_LABEL_CHARS)
-                ))
+                crate::ui_controls::button::link(
+                    crate::ui_controls::fade_text(format!("Open {}", row.label))
+                        .limit("Open ".len() + OPEN_LABEL_CHARS),
+                )
+                .name(open_name(&row.label))
                 .on_press(action(opens.action(self.target)))
                 .into(),
             );
@@ -3746,7 +3824,7 @@ impl Runtime {
                         brief,
                         "Show shared brief",
                         settings,
-                        transcript_surface,
+                        design::raised,
                     ));
                 }
                 let several = spawn.agents.len() > 1;
@@ -3783,7 +3861,7 @@ impl Runtime {
                         content,
                         "Show full plan",
                         settings,
-                        transcript_surface,
+                        design::raised,
                     )),
                     None => rows.push(
                         design::caption(if item.content.status() == Some(ToolStatus::Running) {
@@ -4035,7 +4113,13 @@ impl Runtime {
             let body = if reported.document.is_none() && !reported.placeholder {
                 design::caption("Loading report…").into()
             } else {
-                prose::view(reported, settings, self.target, self.find.as_deref())
+                prose::view_on(
+                    reported,
+                    settings,
+                    self.target,
+                    self.find.as_deref(),
+                    design::sunken,
+                )
             };
             let report_part = step.part(REPORT_PART);
             return Some(self.captioned_block(
@@ -4067,7 +4151,7 @@ impl Runtime {
                 content,
                 unfold,
                 settings,
-                transcript_surface,
+                design::raised,
             ),
             (Text::File(path), _) => design::caption(format!("The contents of {path}")).into(),
             _ => design::caption("Read from standard input, which the chat doesn't show").into(),
@@ -4086,8 +4170,14 @@ impl Runtime {
         settings: markdown::Settings,
         surface: fn(&cosmic::Theme) -> iced::Color,
     ) -> Element<'static, Message> {
-        let body =
-            prose::content_view(cached, content, settings, self.target, self.find.as_deref());
+        let body = prose::content_view(
+            cached,
+            content,
+            settings,
+            self.target,
+            self.find.as_deref(),
+            surface,
+        );
         self.folded(item, part, body, unfold, surface)
     }
 

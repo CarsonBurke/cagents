@@ -361,6 +361,7 @@ impl Cagents {
             .attachments_left_unsent(from)
             .or_else(|| self.chat_ui.kept_attachments.get(&origin).cloned());
         draft.unsent_attachments = unsent.is_some();
+        self.carried.move_unread_attachments(from, origin);
         self.forget_archived_work(from);
         if self.durable.returned_chat_queues.contains_key(&origin)
             && let Some(queues) = Arc::make_mut(&mut self.durable)
@@ -474,6 +475,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.kept_attachments.remove(&from) {
             self.chat_ui.kept_attachments.insert(to, unsent);
         }
+        self.carried.move_unread_attachments(from, to);
     }
 
     /// Key the draft separately from the pane, whose saved descriptor is
@@ -505,6 +507,7 @@ impl Cagents {
         {
             return KeptWork::Nothing;
         }
+        self.carried.move_unread_attachments(card, origin);
         self.record_kept_draft(origin, draft, unsent)
     }
 
@@ -1088,6 +1091,7 @@ impl Cagents {
             if let Some(unsent) = unsent {
                 self.put_kept_attachments(card, unsent);
             }
+            self.carried.move_unread_attachments(*origin, card);
         }
         self.recently_closed
             .retain(|(closed, _)| !origins.iter().any(|(_, origin)| *origin == closed.id));
@@ -1477,6 +1481,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&source) {
             self.chat_ui.unsent_attachments.insert(card, unsent);
         }
+        self.carried.move_unread_attachments(source, card);
         if let Some(held) = self.chat_ui.held_for_update.remove(&source) {
             self.chat_ui
                 .held_for_update

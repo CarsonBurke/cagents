@@ -188,7 +188,7 @@ fn appearance(status: Status, theme: &cosmic::Theme) -> cosmic::widget::text_inp
         border_offset: None,
         border_width: design::BORDER_WIDTH,
         border_color: match status {
-            Status::Focused => design::accent_color(theme),
+            Status::Focused => design::field_edge_focused(theme),
             Status::Error => design::destructive_color(theme),
             Status::Hovered => design::field_edge_hovered(theme),
             Status::Active => design::field_edge(theme),

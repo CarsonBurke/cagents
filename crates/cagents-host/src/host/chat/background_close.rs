@@ -463,6 +463,8 @@ pub(super) fn stop(
         .clone();
     let was_resident = target.is_some();
     if let Some(target) = target {
+        // A window asked for this close, at the person's word.
+        target.decide_close_cause(crate::chat::StopCause::Person);
         close_for_good(host, target).map_err(|error| error.message)?;
     }
 

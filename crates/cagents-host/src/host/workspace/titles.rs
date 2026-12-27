@@ -327,8 +327,12 @@ pub(super) fn refresh(
         // its agent was last called.
         None => view.panes.iter().any(|pane| {
             pane.id == card
-                && crate::workspace_model::channel_title(&pane.title)
-                    .is_some_and(|title| title == channel.title)
+                && crate::workspace_model::channel_title(&pane.title).is_some_and(|mut title| {
+                    // As an earlier version saved it, with marks the
+                    // channel's own title is read without.
+                    crate::workspace_model::tidy_channel_title(&mut title, channel.title_source);
+                    title == channel.title
+                })
         }),
     };
     match lead(agents, !channel.title.is_empty(), gave) {

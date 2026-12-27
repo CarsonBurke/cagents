@@ -34,6 +34,11 @@ pub(super) struct PrivateHostFixture {
 
 impl PrivateHostFixture {
     pub fn new_unstarted(options: Options) -> Self {
+        // On macOS, `$TMPDIR` (`/var/folders/.../T/`) plus the fixture socket
+        // name can exceed Darwin's 104-byte `SUN_LEN`.
+        #[cfg(target_os = "macos")]
+        let parent = Path::new("/tmp").canonicalize().unwrap();
+        #[cfg(not(target_os = "macos"))]
         let parent = std::env::temp_dir().canonicalize().unwrap();
         let root = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
@@ -388,6 +393,19 @@ impl PrivateHostFixture {
             .unwrap();
     }
 
+    #[allow(dead_code)] // only the crash-recovery contract awaits a fault-induced SIGKILL
+    pub fn wait_for_sigkill(&mut self) {
+        let status = self
+            .wait_for_exit(Instant::now() + Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "expected private daemon to die by SIGKILL, got {status}"
+        );
+        self.wait_for_socket_release();
+    }
+
     pub fn kill_daemon(&mut self) {
         self.daemon
             .as_mut()
@@ -398,6 +416,10 @@ impl PrivateHostFixture {
             .wait_for_exit(Instant::now() + Duration::from_secs(3))
             .unwrap();
         assert_eq!(status.signal(), Some(libc::SIGKILL));
+        self.wait_for_socket_release();
+    }
+
+    fn wait_for_socket_release(&self) {
         // A child one of the daemon's threads had forked and not yet execed
         // holds a copy of every descriptor the daemon did, its listener and
         // lease among them, until it execs. Under load that outlasts the

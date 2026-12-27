@@ -852,7 +852,16 @@ fn serve_connection_inner<R: Into<Answer>>(
                 ..
             }
         );
-        let hold = matches!(request, ClientRequest::Attach { .. }).then(|| delivery.replay_hold());
+        let hold = match &request {
+            ClientRequest::Attach { .. } => Some(delivery.replay_hold()),
+            ClientRequest::ChatAttach { .. }
+            | ClientRequest::ChatStart { .. }
+            | ClientRequest::ChatStartInPane { .. }
+            | ClientRequest::ChatStartSelected { .. }
+            | ClientRequest::ChatResumeDirect { .. }
+            | ClientRequest::ChatRecoverAccount { .. } => Some(delivery.chat_attach_hold()),
+            _ => None,
+        };
         // Register even before ordinary exit starts: its writer can enter
         // after process_request releases control, before this reply is queued.
         // Retrying shutdown can also let the worker finish before the stop reply.
@@ -1924,9 +1933,9 @@ fn exclusive_patience(request: &ClientRequest) -> Option<Duration> {
 }
 
 /// How long an automatic account switch keeps trying to be admitted, at first
-/// and again before it closes the original: half of the seventy seconds its
-/// client reads the attach connection for.
-const ACCOUNT_SWITCH_PATIENCE: Duration = Duration::from_secs(35);
+/// and again before it closes the original. The rest of
+/// [`crate::chat::ACCOUNT_SWITCH_LIMIT`] is for its new process.
+pub(super) const ACCOUNT_SWITCH_PATIENCE: Duration = Duration::from_secs(30);
 
 /// Requests answered from HostState and a send to the terminal worker. They
 /// launch nothing and change no ownership, so they are admitted beside a

@@ -19,19 +19,22 @@ zig = "0.17.1"
 # and a test lane, the one whose graph links it; see
 # docs/development.md#feature-boundaries.
 [vars]
-cli = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api --package cagents-window-keeper"
-host = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-chat-host --package cagents-terminal-host --package cagents-stage --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
-ui = "--locked --no-default-features --package cagents --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-ui --package cagents-ui-accounts --package cagents-ui-composer --package cagents-ui-kit --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --package iced_wgpu --features cagents/ui"
+cli = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-project-trust --package cagents-cli --package cagents-terminal-client --package cagents-work-client --package cagents-mobile-api --package cagents-window-keeper"
+host = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-project-trust --package cagents-pull-request-signals --package cagents-daemon-process --package cagents-chat-host --package cagents-terminal-host --package cagents-stage --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-host --package ghostty-vt --package ghostty-vt-sys --features cagents/host"
+ui = "--locked --no-default-features --package cagents --package cagents-build-meta --package cagents-os --package cagents-ids --package cagents-install --package cagents-repository --package cagents-project-trust --package cagents-pull-request-signals --package cagents-ui --package cagents-ui-accounts --package cagents-ui-automation --package cagents-ui-composer --package cagents-ui-kit --package cagents-ui-review --package cagents-terminal-client --package cagents-work-client --package cagents-ui-terminal --package cagents-ui-settings --package cagents-ui-transcript --package cagents-ui-work --package cagents-git-watch --package cagents-source-control --package cagents-conversation-history --package cagents-fixture-workspace --package cagents-window-store --package cagents-browser-import --package cagents-iced-contracts --package cagents-cosmic-text-contracts --package iced_wgpu --features cagents/ui"
 # The browser's profile import with the desktop keyring it ships with, which
 # the Linux UI links.
 browser_import = "--locked --no-default-features --package cagents-browser-import --features desktop-keyring"
 accounts = "--locked --no-default-features --package cagents-ui-accounts"
+automation = "--locked --no-default-features --package cagents-ui-automation"
 composer = "--locked --no-default-features --package cagents-ui-composer"
 editor = "--locked --package ceditor"
+review = "--locked --no-default-features --package cagents-ui-review"
 settings = "--locked --no-default-features --package cagents-ui-settings"
 # The chat pane's rendering leaves alone, without the application above them,
 # as `scripts/test-lib ui-transcript --clippy` checks them once their tests pass.
 transcript = "--locked --no-default-features --package cagents-ui-transcript"
+work = "--locked --no-default-features --package cagents-ui-work"
 # The dictation helper with its speech engine: onnxruntime, audio capture and
 # model downloads, which no other lane resolves.
 dictate = "--locked --no-default-features --package cagents-dictate --features engine"
@@ -127,10 +130,25 @@ description = "Type-check and lint account usage and scheduling without the UI r
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.accounts}} --lib --bins" clippy {{vars.accounts}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.accounts}} "$@"'
 
+[tasks."check:automation"]
+description = "Type-check and lint the Automations and Commands panes without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.automation}} --lib --bins" clippy {{vars.automation}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.automation}} "$@"'
+
 [tasks."check:composer"]
 description = "Type-check and lint the chat composer without building the application"
 usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
 run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.composer}} --lib --bins" clippy {{vars.composer}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.composer}} "$@"'
+
+[tasks."check:review"]
+description = "Type-check and lint the pull-request review pane and GitHub Markdown viewer without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.review}} --lib --bins" clippy {{vars.review}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.review}} "$@"'
+
+[tasks."check:work"]
+description = "Type-check and lint the Work board, Candidates and Worktrees views without building the application"
+usage = 'arg "[cargo_args]..." var=#true double_dash="required" default="--all-targets" help="Cargo arguments, after --; they replace the default --all-targets"'
+run = 'eval "set -- $usage_cargo_args"; case " $* " in *" --all-targets "*) exec scripts/cargo-lane --then "clippy {{vars.work}} --lib --bins" clippy {{vars.work}} "$@" ;; esac; exec scripts/cargo-lane clippy {{vars.work}} "$@"'
 
 [tasks."check:editor"]
 description = "Type-check and lint the standalone ceditor package"
@@ -317,12 +335,12 @@ run = "scripts/check-format --write"
 description = "Check the formatting of the Rust files changed since origin/main (-- --all: the whole workspace)"
 run = "scripts/check-format"
 
-# What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui and
-# test:host run.
+# What GitHub CI runs, except the Rust lanes, which test:cli, test:editor, test:ui,
+# test:host, test:dictate and test:cef run.
 [tasks.ci]
-description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes and script suites"
+description = "Run the checks GitHub CI runs, except its Rust lanes: formatting, protocol contracts, bundled asset hashes, lane isolation and script suites"
 usage = 'arg "[unexpected]..." var=#true hide=#true'
-run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check --all", "check:protocol", "check:bundled", "test:scripts"] }]
+run = ['if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments; pass them to one of the tasks it runs" >&2; exit 2; fi', { tasks = ["fmt:check --all", "check:protocol", "check:bundled", "check:isolation", "test:scripts"] }]
 
 # Mobile ---------------------------------------------------------------------
 # The Android app in mobile/ builds with Gradle on the build host, as Rust
@@ -375,7 +393,7 @@ description = "Install, upgrade and remove fixture packages in a networkless roo
 run = "scripts/smoke-package-upgrades"
 
 [tasks.release]
-description = "Release a prebuilt bundle: cut, rehearse, publish (scripts/release --help)"
+description = "Release main as a nightly with ship, and offer one to everybody with offer (scripts/release --help)"
 raw = true
 run = "scripts/release"
 

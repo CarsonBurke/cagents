@@ -1,6 +1,7 @@
 use super::*;
 use crate::account::routing::Reach;
 use crate::chat::compose::{names_skill, same_skills};
+use crate::device_service::shared_read::SharedReads;
 use std::collections::BTreeMap;
 
 /// A draft that names skills, and the launch each account it could start on
@@ -19,19 +20,24 @@ impl SkilledDraft {
     pub(super) fn keeps_its_skills_on(mut self, account: &AccountId) -> bool {
         self.launches
             .remove(account)
-            .and_then(discover_draft_skills)
+            .and_then(|launch| discover_draft_skills(launch, true))
             .is_some_and(|there| same_skills(&self.text, &self.skills, &there))
     }
 }
 
 /// The skills a conversation launched as `launch` could name, or `None`
 /// where its device gave no answer, which says nothing of the skills there.
-/// It blocks.
-fn discover_draft_skills(launch: chat::Launch) -> Option<Vec<chat::Skill>> {
+/// To `refresh` is to ask even while the same is being asked. It blocks.
+fn discover_draft_skills(launch: chat::Launch, refresh: bool) -> Option<Vec<chat::Skill>> {
     if !crate::device::is_remote() {
         return Some(chat::skills::discover(&launch));
     }
-    match crate::device_service::request(crate::device_service::Operation::Skills { launch }) {
+    // Every draft asks as the window opens, most of them the same.
+    static ASKED: SharedReads<chat::Launch, Option<Vec<chat::Skill>>> = SharedReads::new();
+    let question = launch.clone();
+    let read = || match crate::device_service::request(crate::device_service::Operation::Skills {
+        launch,
+    }) {
         Ok(crate::device_service::Reply::Skills(skills)) => Some(skills),
         Ok(_) => {
             tracing::warn!("a device answered a skills request with something else");
@@ -41,6 +47,11 @@ fn discover_draft_skills(launch: chat::Launch) -> Option<Vec<chat::Skill>> {
             tracing::warn!(%error, "the device's skills could not be read");
             None
         }
+    };
+    if refresh {
+        ASKED.ask_afresh(question, read)
+    } else {
+        ASKED.ask(question, read)
     }
 }
 
@@ -1847,6 +1858,7 @@ impl Cagents {
             let held_for_update = self.chat_held_for_update(target);
             if let Some(runtime) = self.chat_card_runtime_mut(target) {
                 runtime.update_holds = held_for_update;
+                runtime.clear_stop_on_return();
             }
             return self.start_chat_draft_for_account(target, Some(account));
         }
@@ -1865,6 +1877,7 @@ impl Cagents {
         if let Some(refusal) = account_switch_hold(&runtime.snapshot) {
             return self.decline_send(target, SendRefusal::AccountUnavailable, refusal);
         }
+        runtime.clear_stop_on_return();
         let send = AutomaticSend {
             revision,
             mode,
@@ -3075,21 +3088,20 @@ impl Cagents {
                 );
             }
             for choice in choices.into_iter().filter(|_| !waiting_for_workspace) {
+                let mut parts = vec![choice.label];
+                if !choice.detail.is_empty() {
+                    parts.push(choice.detail);
+                }
+                if let Some(shorter) = choice.shorter.filter(|shorter| shorter.warns) {
+                    parts.push(shorter.text.as_str());
+                }
                 content.push(
-                    crate::ui_controls::button::secondary(format!(
-                        "{}{}",
-                        choice.label,
-                        if choice.detail.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" · {}", choice.detail)
-                        }
-                    ))
-                    .on_press_maybe((!busy).then_some(Message::ChatUi(Action::RecoverAccount(
-                        card,
-                        choice.id.clone(),
-                    ))))
-                    .into(),
+                    crate::ui_controls::button::secondary(parts.join(" · "))
+                        .on_press_maybe((!busy).then_some(Message::ChatUi(Action::RecoverAccount(
+                            card,
+                            choice.id.clone(),
+                        ))))
+                        .into(),
                 );
             }
             content.push(
@@ -3213,7 +3225,7 @@ impl Cagents {
             return Task::none();
         }
         let same_recipe = preview.matches(provider, recipe);
-        if same_recipe && (!refresh || preview.pending.is_some()) {
+        if same_recipe && (!refresh || preview.pending.is_some() && preview.refreshing) {
             // A model choice can replace the draft snapshot without changing its recipe.
             Arc::make_mut(&mut runtime.snapshot)
                 .permission_mode
@@ -3240,6 +3252,7 @@ impl Cagents {
         static NEXT_READ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         preview.pending = Some(read);
+        preview.refreshing = refresh;
         let mut launch = runtime.session.launch.clone();
         if inherited.is_some() {
             clear_draft_permission_override(&mut launch.recipe, provider);
@@ -3258,6 +3271,7 @@ impl Cagents {
                         return match cagents_conversation_history::remote::remembered_draft_permission(
                             launch,
                             inherited,
+                            refresh,
                         ) {
                             Ok(resolution) => DraftPermissionReading::Device(resolution),
                             Err(error) => {
@@ -3279,7 +3293,7 @@ impl Cagents {
                     // The provider's configuration is the device's, which its
                     // daemon reads. A device that can't say shows no mode
                     // rather than one it may not start in.
-                    return cagents_conversation_history::remote::draft_permission(launch)
+                    return cagents_conversation_history::remote::draft_permission(launch, refresh)
                         .unwrap_or_else(|error| {
                             tracing::warn!(%error, "the device's draft permissions could not be read");
                             None
@@ -3325,7 +3339,7 @@ impl Cagents {
             let source = launch.clone();
             let model = tokio::task::spawn_blocking(move || {
                 if !device {
-                    return Ok(chat::draft_model::configured(
+                    return Ok(crate::project_trust::draft_model_configured(
                         &source.recipe,
                         source.provider,
                     ));
@@ -3375,7 +3389,7 @@ impl Cagents {
             let source = launch.clone();
             // Without an answer the list keeps the skills it has, and the
             // next change to the draft asks again.
-            let skills = tokio::task::spawn_blocking(move || discover_draft_skills(source))
+            let skills = tokio::task::spawn_blocking(move || discover_draft_skills(source, false))
                 .await
                 .ok()
                 .flatten();

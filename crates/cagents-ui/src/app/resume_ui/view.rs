@@ -507,7 +507,7 @@ impl Cagents {
             crate::ui_controls::provider_icon(row.provider),
             design::ROW_ICON_SIZE,
         ));
-        let passage = search.and_then(|search| search.passage(row));
+        let passage = search.and_then(|search| search.passage_with(row, Some(&self.account_ui)));
         let marks =
             |text: &str| search.map_or_else(Vec::new, |search| written_ranges(text, search.text));
         let accent = || cosmic::theme::Text::Custom(design::accent_text);
@@ -662,7 +662,7 @@ impl Cagents {
             .map(|day| format!("Kept until {day}"))
             .into_iter()
             .collect();
-        about.extend(resume_identity(row));
+        about.extend(resume_identity_with(row, &self.account_ui));
         about.extend(resume_facts(row, now));
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::caption(about.join(" · "))
@@ -822,7 +822,7 @@ impl Cagents {
         };
         let mut lines: Vec<Element<'a, Message>> = vec![
             FadeText::heading(title).lines(2).into(),
-            FadeText::caption(resume_identity(row).join(" · "))
+            FadeText::caption(resume_identity_with(row, &self.account_ui).join(" · "))
                 .width(Length::Fill)
                 .into(),
             FadeText::caption(resume_facts(row, now).join(" · "))
@@ -1172,18 +1172,38 @@ impl<'a> Search<'a> {
 
     /// What was said in `row`, or else which of its facts, the search found
     /// it by, when its title and place don't say why it is listed.
+    #[cfg(test)]
     pub(super) fn passage(&self, row: &Row) -> Option<String> {
+        self.passage_with(row, None)
+    }
+
+    pub(super) fn passage_with(
+        &self,
+        row: &Row,
+        accounts: Option<&account_ui::State>,
+    ) -> Option<String> {
         let passage = |texts: &[&str]| self.query.passage(&row.keys, texts, &[], ROW_LEAD);
         let summary = row.summary.as_deref();
         let (messages, _) = self.messages(row);
         passage(&messages).or_else(|| {
-            passage(&[
-                &resume_identity(row).join(" · "),
-                summary
-                    .and_then(|summary| summary.branch.as_deref())
-                    .unwrap_or_default(),
-                &row.directory.to_string_lossy(),
-            ])
+            let human_identity = accounts
+                .map(|accounts| resume_identity_with(row, accounts).join(" · "))
+                .unwrap_or_default();
+            let raw_identity = resume_identity(row).join(" · ");
+            let branch = summary
+                .and_then(|summary| summary.branch.as_deref())
+                .unwrap_or_default();
+            let directory = row.directory.to_string_lossy();
+            let mut facts: Vec<&str> = Vec::with_capacity(4);
+            if !human_identity.is_empty() {
+                facts.push(&human_identity);
+            }
+            if raw_identity != human_identity {
+                facts.push(&raw_identity);
+            }
+            facts.push(branch);
+            facts.push(&directory);
+            passage(&facts)
         })
     }
 }
@@ -1325,6 +1345,20 @@ pub(super) fn resume_warning(row: &Row, now: i64, missing: bool, ran_here: bool)
 fn resume_identity(row: &Row) -> Vec<String> {
     let mut identity = vec![row.provider.label().to_owned()];
     identity.extend(row.model().map(str::to_owned));
+    if !row.account.is_empty() {
+        identity.push(row.account.clone());
+    }
+    identity
+}
+
+/// [`resume_identity`] with the provider's model ID turned into the human name
+/// the model picker gives it, where known.
+fn resume_identity_with(row: &Row, accounts: &crate::app::account_ui::State) -> Vec<String> {
+    let mut identity = vec![row.provider.label().to_owned()];
+    identity.extend(
+        row.model()
+            .map(|model| accounts.model_label(row.provider, model).into_owned()),
+    );
     if !row.account.is_empty() {
         identity.push(row.account.clone());
     }

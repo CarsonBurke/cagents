@@ -33,7 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use self::store::Store;
+use serde::{Deserialize, Serialize};
+
+use self::store::{PendingFire, PendingFireStage, Store};
 use super::{
     agent_execution,
     model::Cause,
@@ -93,6 +95,9 @@ const IDLE_RECHECK: Duration = Duration::from_secs(60);
 /// which wakes it as soon as it settles, for a network, which doesn't, or for
 /// a schedule to be saved.
 const WAITING_RECHECK: Duration = Duration::from_secs(15);
+/// How often it looks again while a recovered `$.pending_fire` waits for
+/// startup adoption, an in-flight helper input, or a transient query failure.
+const PENDING_RECHECK: Duration = Duration::from_secs(1);
 /// How long after the service started a computer without a network is taken for
 /// one that is still connecting, as after a restart.
 const CONNECTING: Duration = Duration::from_secs(10 * 60);
@@ -227,6 +232,9 @@ struct Work {
     store: Store,
     /// Each lineage's schedule; none is empty.
     schedules: BTreeMap<Lineage, Schedule>,
+    /// Durable pre-send intent for surviving `takes_once` retained helpers,
+    /// persisted under `$.pending_fire` until delivery settles.
+    pending: BTreeMap<Lineage, PendingEntry>,
     /// Lineages whose schedule, or its end, could not be saved yet.
     unsaved: BTreeSet<Lineage>,
     /// What each live conversation was last shown, by the actor it was shown
@@ -287,10 +295,23 @@ impl Firing {
     }
 }
 
-/// What [`Handle::fire`] committed to `schedules.sqlite3` before asking the
-/// provider to run it, so a definitive refusal can put it back unless the
-/// reader stopped or deleted it meanwhile.
+/// In-memory tracking of a persisted [`PendingFire`].
 #[derive(Debug, Clone)]
+struct PendingEntry {
+    fire: PendingFire,
+    /// Loaded from `schedules.sqlite3` at startup and awaiting helper
+    /// reconciliation. Live entries written by this daemon start `false` so
+    /// startup reconciliation never races a live proxy retransmitting an
+    /// unacknowledged input.
+    recovered: bool,
+}
+
+/// What [`Handle::fire`] committed to `schedules.sqlite3` before asking the
+/// provider to run it, so a definitive refusal or crash recovery on a
+/// surviving `takes_once` helper can put it back unless the reader stopped or
+/// deleted it meanwhile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 enum Claimed {
     Wakeup(Wakeup),
     OneShot(ScheduledJob),
@@ -346,6 +367,118 @@ impl Claimed {
             (Self::OneShot(job), Stop::Job(id)) => &job.id == id,
             (Self::Recurring { id: claimed, .. }, Stop::Job(id)) => claimed == id,
             _ => false,
+        }
+    }
+
+    fn matches_due(&self, due: &Due) -> bool {
+        match (self, &due.item) {
+            (Self::Wakeup(wakeup), Item::Wakeup(at)) => {
+                wakeup.at == *at && wakeup.prompt == due.prompt
+            }
+            (Self::OneShot(job), Item::Job(id)) => &job.id == id && job.prompt == due.prompt,
+            (
+                Self::Recurring {
+                    id: claimed,
+                    previous_next_at,
+                    prompt,
+                    ..
+                },
+                Item::Job(id),
+            ) => claimed == id && *previous_next_at == Some(due.at) && prompt == &due.prompt,
+            _ => false,
+        }
+    }
+
+    fn still_present(&self, schedule: Option<&Schedule>) -> bool {
+        let Some(schedule) = schedule else {
+            return false;
+        };
+        match self {
+            Self::Wakeup(wakeup) => schedule
+                .wakeup
+                .as_ref()
+                .is_some_and(|cur| cur.at == wakeup.at && cur.prompt == wakeup.prompt),
+            Self::OneShot(job) => schedule.jobs.iter().any(|cur| cur.id == job.id),
+            Self::Recurring {
+                id,
+                previous_next_at,
+                ..
+            } => schedule
+                .jobs
+                .iter()
+                .any(|cur| cur.id == *id && cur.next_at == *previous_next_at),
+        }
+    }
+
+    /// Returns `(Item, at)` if this claimed item is currently present,
+    /// unmissed, and due at `now` in `schedule`.
+    fn due_item(&self, schedule: &Schedule, now: u64) -> Option<(Item, u64)> {
+        match self {
+            Self::Wakeup(wakeup) => schedule
+                .wakeup
+                .as_ref()
+                .filter(|cur| {
+                    !cur.missed
+                        && cur.at == wakeup.at
+                        && cur.prompt == wakeup.prompt
+                        && cur.at <= now
+                })
+                .map(|cur| (Item::Wakeup(cur.at), cur.at)),
+            Self::OneShot(job) => schedule
+                .jobs
+                .iter()
+                .find(|cur| !cur.missed && cur.id == job.id && cur.prompt == job.prompt)
+                .and_then(|cur| cur.next_at.filter(|&at| at <= now))
+                .map(|at| (Item::Job(job.id.clone()), at)),
+            Self::Recurring {
+                id,
+                previous_next_at,
+                prompt,
+                ..
+            } => schedule
+                .jobs
+                .iter()
+                .find(|cur| {
+                    !cur.missed
+                        && cur.id == *id
+                        && cur.next_at == *previous_next_at
+                        && cur.prompt == *prompt
+                })
+                .and_then(|cur| cur.next_at.filter(|&at| at <= now))
+                .map(|at| (Item::Job(id.clone()), at)),
+        }
+    }
+
+    fn consume(&self, schedule: &mut Schedule, now: u64) {
+        match self {
+            Self::Wakeup(wakeup) => {
+                if schedule
+                    .wakeup
+                    .as_ref()
+                    .is_some_and(|cur| cur.at == wakeup.at && cur.prompt == wakeup.prompt)
+                {
+                    schedule.wakeup = None;
+                }
+            }
+            Self::OneShot(job) => {
+                schedule.jobs.retain(|existing| existing.id != job.id);
+            }
+            Self::Recurring {
+                id,
+                previous_next_at,
+                advanced_next_at,
+                ..
+            } => {
+                if let Some(job) = schedule
+                    .jobs
+                    .iter_mut()
+                    .find(|job| job.id == *id && job.next_at == *previous_next_at)
+                {
+                    job.next_at = advanced_next_at
+                        .filter(|&at| at > now)
+                        .or_else(|| next_after(&job.cron, now));
+                }
+            }
         }
     }
 
@@ -637,20 +770,34 @@ impl Handle {
 
     /// [`Self::open`] with the `wake` its thread waits on.
     fn open_with(host: Weak<HostLock>, path: &Path, wake: Arc<Wake>) -> Result<Self, String> {
-        let (store, schedules) = super::damaged::open_or_repair(
+        let (store, loaded) = super::damaged::open_or_repair(
             path,
             |_, _| Ok(()),
             |path| {
                 let store = Store::open(path)?;
-                let schedules = store.load()?;
-                Ok::<_, String>((store, schedules))
+                let loaded = store.load_with_pending()?;
+                Ok::<_, String>((store, loaded))
             },
         )?;
+        let pending = loaded
+            .pending
+            .into_iter()
+            .map(|(lineage, fire)| {
+                (
+                    lineage,
+                    PendingEntry {
+                        fire,
+                        recovered: true,
+                    },
+                )
+            })
+            .collect();
         Ok(Self(Arc::new(Inner {
             host,
             work: Mutex::new(Work {
                 store,
-                schedules,
+                schedules: loaded.schedules,
+                pending,
                 unsaved: BTreeSet::new(),
                 shown: HashMap::new(),
                 run_refused: HashMap::new(),
@@ -707,10 +854,38 @@ impl Handle {
 
     /// The conversations that schedule through cagents, including those
     /// whose provider has exited, which still show their schedule.
+    #[cfg(test)]
     fn live(&self, host: &SharedHost) -> Result<Vec<Live>, String> {
-        let chats: Vec<(TerminalId, chat::runtime::Handle, bool)> = {
+        self.live_with_startup(host).map(|(live, _)| live)
+    }
+
+    /// As [`Self::live`], together with whether startup adoption or any chat
+    /// transition may still bring a surviving retained helper into `chats`.
+    fn live_with_startup(&self, host: &SharedHost) -> Result<(Vec<Live>, bool), String> {
+        // Sample `taking_up` before locking `host`: if `taking_up::again`
+        // finishes adopting a helper in between, we safely defer rather than
+        // misclassifying it as absent.
+        let taking_up = host.lifecycle().taking_up();
+        let taking_up_native = !taking_up.is_open()
+            || (!taking_up.has_everything()
+                && taking_up
+                    .still_returning(host)
+                    .iter()
+                    .any(|(kind, _)| *kind == crate::daemon::holder_registry::Kind::Native));
+        let (chats, any_starting): (Vec<(TerminalId, chat::runtime::Handle, bool)>, bool) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
+            #[cfg(target_os = "linux")]
+            let linux_starting =
+                state.workspace_reopening || !state.workspace_deferred_native.is_empty();
+            #[cfg(not(target_os = "linux"))]
+            let linux_starting = false;
+            let any_starting = taking_up_native
+                || state.startup_recovery().is_some()
+                || !state.chat_spawning.is_empty()
+                || !state.native_actor_startups.is_empty()
+                || !state.chat_handoffs.is_empty()
+                || linux_starting;
+            let chats = state
                 .chats
                 .iter()
                 .filter(|(_, record)| record.handle().stops_schedule())
@@ -720,7 +895,8 @@ impl Handle {
                         || state.chat_handoffs.contains_key(id);
                     (*id, record.handle(), starting)
                 })
-                .collect()
+                .collect();
+            (chats, any_starting)
         };
         let unknown: Vec<TerminalId> = {
             let work = self.work();
@@ -754,7 +930,205 @@ impl Handle {
             .collect();
         work.lineages
             .retain(|id, _| live.iter().any(|chat| chat.id == *id));
-        Ok(live)
+        Ok((live, any_starting))
+    }
+
+    /// Whether the retained helper can still be queried authoritatively for
+    /// `taken_and_pending`. Separated from `is_completed()` so a reachable
+    /// helper whose provider exited can still settle `taken` (preventing
+    /// double-fire on resume) or restore untaken `Sending` items as missed.
+    fn retained_reachable(handle: &chat::runtime::Handle) -> bool {
+        !handle.is_close_only()
+            && !handle.is_read_only_history()
+            && !handle.lost_helper()
+            && !handle.is_out_of_reach()
+            && handle.continuity_loss().is_none()
+    }
+
+    fn matches_recovered_pending(work: &Work, lineage: Lineage, expected: &PendingFire) -> bool {
+        work.pending.get(&lineage).is_some_and(|entry| {
+            entry.recovered
+                && entry.fire.stage == expected.stage
+                && entry.fire.actor_instance == expected.actor_instance
+                && entry.fire.once_name == expected.once_name
+        })
+    }
+
+    /// Reconciles recovered `$.pending_fire` records loaded at startup against
+    /// surviving `takes_once` retained helpers. Returns whether any entry
+    /// remains deferred and needs a bounded recheck.
+    fn reconcile_pending(&self, live: &[Live], any_starting: bool, now: u64) -> bool {
+        let candidates: Vec<(Lineage, PendingFire)> = {
+            let work = self.work();
+            work.pending
+                .iter()
+                .filter(|(_, entry)| entry.recovered)
+                .map(|(&lineage, entry)| (lineage, entry.fire.clone()))
+                .collect()
+        };
+        if candidates.is_empty() {
+            return false;
+        }
+        let mut deferred = false;
+        for (lineage, pending) in candidates {
+            let matching = live.iter().find(|chat| {
+                chat.lineage == lineage
+                    && chat.handle.surviving_once_actor() == Some(pending.actor_instance)
+            });
+            let Some(chat) = matching else {
+                let lineage_starting = any_starting
+                    || live
+                        .iter()
+                        .any(|chat| chat.lineage == lineage && chat.starting);
+                if lineage_starting {
+                    deferred = true;
+                    continue;
+                }
+                // Startup adoption is complete and the helper that owned this
+                // pending fire is gone or replaced. Fail closed: never restore
+                // `Sending`; clear `pending_fire` (for `Retrying`, the restored
+                // schedule remains intact).
+                let mut work = self.work();
+                if Self::matches_recovered_pending(&work, lineage, &pending) {
+                    let schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+                    if let Err(error) = work.commit_fire(lineage, schedule, None) {
+                        tracing::warn!(%lineage, %error, "cannot clear orphaned pending_fire");
+                        deferred = true;
+                    }
+                }
+                continue;
+            };
+            if !Self::retained_reachable(&chat.handle) {
+                let mut work = self.work();
+                if Self::matches_recovered_pending(&work, lineage, &pending) {
+                    let schedule = work.schedules.get(&lineage).cloned().unwrap_or_default();
+                    if let Err(error) = work.commit_fire(lineage, schedule, None) {
+                        tracing::warn!(%lineage, %error, "cannot clear unhealthy pending_fire");
+                        deferred = true;
+                    }
+                }
+                continue;
+            }
+            // Query the helper without holding `work` or `host` locks.
+            let query = chat.handle.taken_and_pending(&[pending.once_name.clone()]);
+            match query {
+                Err(error) => {
+                    if !Self::retained_reachable(&chat.handle) || chat.handle.is_completed() {
+                        let mut work = self.work();
+                        if Self::matches_recovered_pending(&work, lineage, &pending) {
+                            let schedule =
+                                work.schedules.get(&lineage).cloned().unwrap_or_default();
+                            if let Err(save_error) = work.commit_fire(lineage, schedule, None) {
+                                tracing::warn!(
+                                    %lineage,
+                                    error = %save_error,
+                                    "cannot clear pending_fire after helper loss"
+                                );
+                                deferred = true;
+                            }
+                        }
+                    } else {
+                        tracing::debug!(
+                            %lineage,
+                            %error,
+                            "deferring pending_fire recovery until helper answers"
+                        );
+                        deferred = true;
+                    }
+                }
+                Ok((taken, in_flight)) => {
+                    if taken.contains(&pending.once_name) {
+                        let mut work = self.work();
+                        if Self::matches_recovered_pending(&work, lineage, &pending) {
+                            let mut schedule =
+                                work.schedules.get(&lineage).cloned().unwrap_or_default();
+                            if pending.stage == PendingFireStage::Retrying {
+                                pending.claimed.consume(&mut schedule, now);
+                            }
+                            if let Err(error) = work.commit_fire(lineage, schedule, None) {
+                                tracing::warn!(
+                                    %lineage,
+                                    %error,
+                                    "cannot clear taken pending_fire"
+                                );
+                                deferred = true;
+                            }
+                        }
+                    } else if in_flight.contains(&pending.once_name) {
+                        deferred = true;
+                    } else {
+                        refresh_turn_state(&chat.handle);
+                        if !Self::retained_reachable(&chat.handle) {
+                            let mut work = self.work();
+                            if Self::matches_recovered_pending(&work, lineage, &pending) {
+                                let schedule =
+                                    work.schedules.get(&lineage).cloned().unwrap_or_default();
+                                if let Err(error) = work.commit_fire(lineage, schedule, None) {
+                                    tracing::warn!(
+                                        %lineage,
+                                        %error,
+                                        "cannot clear pending_fire for degraded helper"
+                                    );
+                                    deferred = true;
+                                }
+                            }
+                            continue;
+                        }
+                        let completed = chat.handle.is_completed();
+                        let mut work = self.work();
+                        if !Self::matches_recovered_pending(&work, lineage, &pending) {
+                            continue;
+                        }
+                        match pending.stage {
+                            PendingFireStage::Sending => {
+                                let mut schedule =
+                                    work.schedules.get(&lineage).cloned().unwrap_or_default();
+                                let next_pending =
+                                    if pending.claimed.clone().restore(&mut schedule, now) {
+                                        (!completed).then_some(PendingFire {
+                                            stage: PendingFireStage::Retrying,
+                                            ..pending
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                if let Err(error) =
+                                    work.commit_fire(lineage, schedule, next_pending)
+                                {
+                                    tracing::warn!(
+                                        %lineage,
+                                        %error,
+                                        "cannot restore untaken pending_fire"
+                                    );
+                                    deferred = true;
+                                }
+                            }
+                            PendingFireStage::Retrying => {
+                                if !completed
+                                    && pending.claimed.still_present(work.schedules.get(&lineage))
+                                {
+                                    if let Some(entry) = work.pending.get_mut(&lineage) {
+                                        entry.recovered = false;
+                                    }
+                                } else {
+                                    let schedule =
+                                        work.schedules.get(&lineage).cloned().unwrap_or_default();
+                                    if let Err(error) = work.commit_fire(lineage, schedule, None) {
+                                        tracing::warn!(
+                                            %lineage,
+                                            %error,
+                                            "cannot clear stale retrying pending_fire"
+                                        );
+                                        deferred = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        deferred
     }
 
     /// Drops what lapsed, runs what is due, and shows each live conversation
@@ -773,9 +1147,12 @@ impl Handle {
         // Taken before what is live: a close removes its conversation before
         // noting it, so no conversation noted here is still seen running.
         let closed = std::mem::take(&mut *self.0.closed.lock().unwrap_or_else(|p| p.into_inner()));
-        let live = self.live(host).inspect_err(|_| self.reclose(&closed))?;
+        let (live, any_starting) = self
+            .live_with_startup(host)
+            .inspect_err(|_| self.reclose(&closed))?;
         let now = chat::now_ms().ok_or("The system clock is outside the supported range")?;
         self.forget_closed(host, &live, closed)?;
+        let pending_deferred = self.reconcile_pending(&live, any_starting, now);
         self.take_up_loops(host, &live, now);
         let due = self.settle(&live, now);
         for due in due {
@@ -785,21 +1162,30 @@ impl Handle {
             } else {
                 self.fire(host, chat, &due, now)
             };
-            if matches!(fired, Fired::Ran) {
+            if matches!(fired, Fired::Ran { .. }) {
                 refresh_turn_state(&chat.handle);
                 torture_fault::hit(torture_fault::SCHEDULE_AFTER_FIRE_BEFORE_SAVE);
             }
             let mut work = self.work();
             match fired {
-                Fired::Ran => {
+                Fired::Ran {
+                    confirmed,
+                    once_name,
+                } => {
                     // The claim was already committed to disk before handing
                     // the run to the provider, so a crash here cannot double it.
+                    if confirmed && let Some(name) = once_name.as_deref() {
+                        work.clear_pending_matching(due.lineage, name);
+                    }
                     if let Some(firing) = work.firing.get_mut(&due.lineage) {
                         firing.accepted = true;
                         let firing_turn = firing.turn;
                         let turn = chat.handle.turn_state();
                         if turn.generation > firing_turn && turn.scheduled != Some(false) {
                             work.firing.remove(&due.lineage);
+                            if !confirmed && let Some(name) = once_name.as_deref() {
+                                work.clear_pending_matching(due.lineage, name);
+                            }
                             if let Some(held) = work.held.get_mut(&due.lineage) {
                                 held.confirm_started(firing_turn, turn);
                                 if held.is_empty() {
@@ -810,22 +1196,43 @@ impl Handle {
                     }
                 }
                 Fired::Waits | Fired::Stopped => {}
-                Fired::Refused { error, handed_over } => {
+                Fired::Refused {
+                    error,
+                    handed_over,
+                    once_name,
+                    reused_once_name,
+                } => {
                     tracing::debug!(chat = %chat.id, %error, "a conversation refused a scheduled run");
                     if handed_over && let Some(firing) = work.firing.remove(&due.lineage) {
                         let mut restored = false;
+                        let mut schedule = work
+                            .schedules
+                            .get(&due.lineage)
+                            .cloned()
+                            .unwrap_or_default();
                         if !firing.stopped
                             && let Some(claimed) = firing.claimed
                         {
-                            let mut schedule = work
-                                .schedules
-                                .get(&due.lineage)
-                                .cloned()
-                                .unwrap_or_default();
-                            if claimed.restore(&mut schedule, chat::now_ms().unwrap_or(now)) {
-                                work.save(due.lineage, schedule);
-                                restored = true;
+                            restored =
+                                claimed.restore(&mut schedule, chat::now_ms().unwrap_or(now));
+                        }
+                        let pending_changed = if let Some(name) = once_name.as_deref()
+                            && let std::collections::btree_map::Entry::Occupied(mut slot) =
+                                work.pending.entry(due.lineage)
+                            && !slot.get().recovered
+                            && slot.get().fire.once_name == name
+                        {
+                            if restored && reused_once_name {
+                                slot.get_mut().fire.stage = PendingFireStage::Retrying;
+                            } else {
+                                slot.remove();
                             }
+                            true
+                        } else {
+                            false
+                        };
+                        if restored || pending_changed {
+                            work.save_with_change(due.lineage, schedule, pending_changed);
                         }
                         if restored
                             && let Item::Wakeup(at) = due.item
@@ -876,6 +1283,9 @@ impl Handle {
         if !work.firing.is_empty() || !work.unsaved.is_empty() {
             next = next.min(WAITING_RECHECK);
         }
+        if pending_deferred || work.pending.values().any(|entry| entry.recovered) {
+            next = next.min(PENDING_RECHECK);
+        }
         Ok(next)
     }
 
@@ -908,7 +1318,8 @@ impl Handle {
             if live.iter().any(|chat| chat.lineage == lineage) {
                 continue;
             }
-            work.save(lineage, Schedule::default());
+            let pending_cleared = work.pending.remove(&lineage).is_some();
+            work.save_with_change(lineage, Schedule::default(), pending_cleared);
             work.firing.remove(&lineage);
             work.held.remove(&lineage);
             work.loops.remove(&lineage);
@@ -1048,6 +1459,25 @@ impl Handle {
             true
         });
         for (lineage, after, started) in ended_firing {
+            let mut clear_pending = false;
+            if let Some(entry) = work.pending.get_mut(&lineage)
+                && !entry.recovered
+                && entry.fire.stage == PendingFireStage::Sending
+            {
+                if started.is_some() {
+                    clear_pending = true;
+                } else {
+                    // The handover window ended without observing a turn start
+                    // (e.g. an `Unacknowledged` fire timed out or its chat
+                    // stopped). Reconcile it via `taken_and_pending` on the
+                    // next pass instead of leaking a live `Sending` row.
+                    entry.recovered = true;
+                }
+            }
+            if clear_pending {
+                work.pending.remove(&lineage);
+                work.persist(lineage);
+            }
             if let Some(held) = work.held.get_mut(&lineage) {
                 match started {
                     Some(turn) => held.confirm_started(after, turn),
@@ -1085,6 +1515,13 @@ impl Handle {
         let mut runs = Vec::new();
         let lineages: Vec<Lineage> = work.schedules.keys().copied().collect();
         for lineage in lineages {
+            if work.pending.get(&lineage).is_some_and(|entry| {
+                entry.recovered
+                    || (entry.fire.stage == PendingFireStage::Sending
+                        && work.firing.contains_key(&lineage))
+            }) {
+                continue;
+            }
             let mut schedule = work.schedules[&lineage].clone();
             prune(&mut schedule, now);
             if work
@@ -1099,7 +1536,22 @@ impl Handle {
                 .position(|chat| chat.running && chat.lineage == lineage)
             {
                 Some(index) if !work.run_refused.contains_key(&live[index].id) => {
-                    if let Some((item, at)) = due(&schedule, now) {
+                    // When a live `Retrying` entry targets this exact surviving
+                    // helper, prioritize its item ahead of any other due item
+                    // (such as an older item un-missed via `run_missed`) so its
+                    // preserved `once_name` is never overwritten before retry.
+                    let retrying_same_actor = work.pending.get(&lineage).filter(|entry| {
+                        !entry.recovered
+                            && entry.fire.stage == PendingFireStage::Retrying
+                            && live[index].handle.surviving_once_actor()
+                                == Some(entry.fire.actor_instance)
+                            && entry.fire.claimed.still_present(Some(&schedule))
+                    });
+                    let chosen = match retrying_same_actor {
+                        Some(entry) => entry.fire.claimed.due_item(&schedule, now),
+                        None => due(&schedule, now),
+                    };
+                    if let Some((item, at)) = chosen {
                         let prompt = item.prompt(&schedule).unwrap_or_default().to_owned();
                         runs.push(Due {
                             lineage,
@@ -1115,7 +1567,15 @@ impl Handle {
                 // carries on from its next time.
                 None => roll_forward(&mut schedule, now),
             }
-            work.save(lineage, schedule);
+            let stale_retrying = work.pending.get(&lineage).is_some_and(|entry| {
+                !entry.recovered
+                    && entry.fire.stage == PendingFireStage::Retrying
+                    && !entry.fire.claimed.still_present(Some(&schedule))
+            });
+            if stale_retrying {
+                work.pending.remove(&lineage);
+            }
+            work.save_with_change(lineage, schedule, stale_retrying);
         }
         runs
     }
@@ -1217,10 +1677,15 @@ impl Handle {
             Ok(outcome) => outcome,
             Err(error) => {
                 if let Some(stop @ Stop::Job(id)) = &stops_claimed
-                    && work
+                    && (work
                         .firing
                         .get(&lineage)
                         .is_some_and(|firing| in_handover(firing) && firing.matches(stop))
+                        || work.pending.get(&lineage).is_some_and(|entry| {
+                            entry.recovered
+                                && entry.fire.stage == PendingFireStage::Sending
+                                && entry.fire.claimed.matches(stop)
+                        }))
                 {
                     Outcome::Deleted { id: id.clone() }
                 } else {
@@ -1230,24 +1695,39 @@ impl Handle {
         };
         if let Outcome::WakeupStopped { pending } = &mut outcome
             && !*pending
-            && work
+            && (work
                 .firing
                 .get(&lineage)
                 .is_some_and(|firing| in_handover(firing) && firing.matches(&Stop::Wakeup))
+                || work.pending.get(&lineage).is_some_and(|entry| {
+                    entry.recovered
+                        && entry.fire.stage == PendingFireStage::Sending
+                        && entry.fire.claimed.matches(&Stop::Wakeup)
+                }))
         {
             *pending = true;
         }
-        if let Some(stop) = stops_claimed
-            && let Some(firing) = work.firing.get_mut(&lineage)
-            && firing.matches(&stop)
-        {
-            firing.stopped = true;
+        let mut pending_cleared = false;
+        if let Some(stop) = stops_claimed {
+            if let Some(firing) = work.firing.get_mut(&lineage)
+                && firing.matches(&stop)
+            {
+                firing.stopped = true;
+            }
+            if work
+                .pending
+                .get(&lineage)
+                .is_some_and(|entry| entry.fire.claimed.matches(&stop))
+            {
+                work.pending.remove(&lineage);
+                pending_cleared = true;
+            }
         }
         if paces {
             // The agent said how its loop goes on.
             work.loops.remove(&lineage);
         }
-        work.save(lineage, schedule);
+        work.save_with_change(lineage, schedule, pending_cleared);
         drop(work);
         self.wake();
         Ok(outcome)
@@ -1271,6 +1751,15 @@ impl Handle {
             firing.stopped = true;
             items.add(claimed.stopped_items());
         }
+        let pending_cleared = if let Some(entry) = work.pending.get(&lineage)
+            && entry.fire.claimed.matches(stop)
+        {
+            items.add(entry.fire.claimed.stopped_items());
+            work.pending.remove(&lineage);
+            true
+        } else {
+            false
+        };
         if !items.is_empty() {
             let running = handle
                 .map(chat::runtime::Handle::turn_state)
@@ -1291,8 +1780,9 @@ impl Handle {
             work.loops.remove(&lineage);
         }
         let mut stopped = schedule;
-        if stop.apply(&mut stopped) {
-            work.save(lineage, stopped);
+        let schedule_changed = stop.apply(&mut stopped);
+        if schedule_changed || pending_cleared {
+            work.save_with_change(lineage, stopped, pending_cleared);
         }
         drop(work);
         self.wake();
@@ -1353,6 +1843,8 @@ impl Handle {
             return Fired::Refused {
                 error: "cagents is changing control".into(),
                 handed_over: false,
+                once_name: None,
+                reused_once_name: false,
             };
         };
         // A confirmed update holds new work until it is installed; the
@@ -1363,16 +1855,22 @@ impl Handle {
             return Fired::Refused {
                 error: "cagents takes no new work now".into(),
                 handed_over: false,
+                once_name: None,
+                reused_once_name: false,
             };
         }
         let command = chat::Command::RunScheduled {
             prompt: chat::schedule::run_prompt(&due.prompt, due.at, now),
             wakeup: matches!(due.item, Item::Wakeup(_)),
         };
+        let surviving_actor = chat.handle.surviving_once_actor();
         let mut handed_over = false;
         let mut stopped_meanwhile = false;
+        let mut waits_for_retrying = false;
+        let mut sent_once_name: Option<String> = None;
+        let mut reused_once_name = false;
         let submitted = agent_execution::submit_work(Some(host), chat.id, &chat.handle, || {
-            {
+            let once_name = {
                 let mut work = self.work();
                 let Some(before) = work
                     .schedules
@@ -1383,18 +1881,65 @@ impl Handle {
                     stopped_meanwhile = true;
                     return Err(chat::runtime::Rejection::Refused(STOPPED_MEANWHILE.into()));
                 };
+                if work.pending.get(&due.lineage).is_some_and(|entry| {
+                    !entry.recovered
+                        && entry.fire.stage == PendingFireStage::Retrying
+                        && surviving_actor == Some(entry.fire.actor_instance)
+                        && entry.fire.claimed.still_present(Some(&before))
+                        && !entry.fire.claimed.matches_due(due)
+                }) {
+                    waits_for_retrying = true;
+                    return Err(chat::runtime::Rejection::Refused(
+                        "A recovered scheduled run must retry first".into(),
+                    ));
+                }
                 let mut after = before.clone();
                 ran(&mut after, &due.item, now);
                 let claimed = Claimed::of(&before, &after, &due.item);
-                // Commit the consumed/advanced schedule before handing the
-                // command to the provider: a crash after delivery cannot then
-                // fire the same occurrence a second time.
-                work.commit(due.lineage, after).map_err(|error| {
+                let mut reused = false;
+                let pending =
+                    surviving_actor
+                        .zip(claimed.as_ref())
+                        .map(|(actor_instance, claimed)| {
+                            let existing = work
+                                .pending
+                                .get(&due.lineage)
+                                .filter(|entry| {
+                                    !entry.recovered
+                                        && entry.fire.stage == PendingFireStage::Retrying
+                                        && entry.fire.actor_instance == actor_instance
+                                        && entry.fire.claimed.matches_due(due)
+                                })
+                                .map(|entry| entry.fire.once_name.clone());
+                            let once_name = match existing {
+                                Some(name) => {
+                                    reused = true;
+                                    name
+                                }
+                                None => format!("sched:{}", uuid::Uuid::new_v4()),
+                            };
+                            PendingFire {
+                                stage: PendingFireStage::Sending,
+                                claimed: claimed.clone(),
+                                actor_instance,
+                                once_name,
+                            }
+                        });
+                let once_name = pending.as_ref().map(|pending| pending.once_name.clone());
+                // Commit the consumed/advanced schedule (and pre-send intent
+                // for surviving `takes_once` helpers) before handing the
+                // command to the provider: a crash after delivery cannot fire
+                // the same occurrence twice, and a crash before delivery to a
+                // surviving helper recovers it exactly once via
+                // `taken_and_pending`.
+                work.commit_fire(due.lineage, after, pending).map_err(|error| {
                     tracing::warn!(lineage = %due.lineage, %error, "a schedule claim could not be saved before firing");
                     chat::runtime::Rejection::Refused(error)
                 })?;
                 let turn = chat.handle.turn_generation();
                 handed_over = true;
+                sent_once_name = once_name.clone();
+                reused_once_name = reused;
                 work.loop_turn(due, turn, claimed.as_ref().and_then(Claimed::wakeup));
                 if let Some(previous) = work.firing.insert(
                     due.lineage,
@@ -1413,16 +1958,37 @@ impl Handle {
                         work.held.remove(&due.lineage);
                     }
                 }
-            }
-            chat.handle.try_command(command)
+                once_name
+            };
+            chat.handle.try_command_once(command, once_name)
         });
         match submitted {
-            Ok(()) => Fired::Ran,
+            Ok(()) => Fired::Ran {
+                confirmed: true,
+                once_name: sent_once_name,
+            },
+            Err(chat::runtime::Rejection::Refused(reason))
+                if sent_once_name.is_some() && reason == chat::runtime::ALREADY_TAKEN =>
+            {
+                Fired::Ran {
+                    confirmed: true,
+                    once_name: sent_once_name,
+                }
+            }
             Err(chat::runtime::Rejection::Refused(_)) if stopped_meanwhile => Fired::Stopped,
-            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused { error, handed_over },
+            Err(chat::runtime::Rejection::Refused(_)) if waits_for_retrying => Fired::Waits,
+            Err(chat::runtime::Rejection::Refused(error)) => Fired::Refused {
+                error,
+                handed_over,
+                once_name: sent_once_name,
+                reused_once_name,
+            },
             Err(chat::runtime::Rejection::Unacknowledged(error)) => {
                 tracing::warn!(chat = %chat.id, %error, "a scheduled run may not have started");
-                Fired::Ran
+                Fired::Ran {
+                    confirmed: false,
+                    once_name: sent_once_name,
+                }
             }
         }
     }
@@ -1464,20 +2030,37 @@ impl Work {
         );
     }
 
-    /// Commits `schedule` to `schedules.sqlite3` before updating in-memory
-    /// state. Leaves `self.schedules` unchanged on storage failure.
-    fn commit(&mut self, lineage: Lineage, mut schedule: Schedule) -> Result<(), String> {
+    /// Commits `schedule` and optional `pending` to `schedules.sqlite3` before
+    /// updating in-memory state. Leaves in-memory state unchanged on storage
+    /// failure.
+    fn commit_fire(
+        &mut self,
+        lineage: Lineage,
+        mut schedule: Schedule,
+        pending: Option<PendingFire>,
+    ) -> Result<(), String> {
         schedule.kept = !schedule.is_empty();
-        let empty = Schedule::default();
-        if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
-            return Ok(());
-        }
+        let stored_schedule = (!schedule.is_empty()).then_some(&schedule);
+        self.store
+            .save_with_pending(lineage, stored_schedule, pending.as_ref())?;
         if schedule.is_empty() {
-            self.store.remove(lineage)?;
             self.schedules.remove(&lineage);
         } else {
-            self.store.save(lineage, &schedule)?;
             self.schedules.insert(lineage, schedule);
+        }
+        match pending {
+            Some(fire) => {
+                self.pending.insert(
+                    lineage,
+                    PendingEntry {
+                        fire,
+                        recovered: false,
+                    },
+                );
+            }
+            None => {
+                self.pending.remove(&lineage);
+            }
         }
         self.unsaved.remove(&lineage);
         Ok(())
@@ -1486,17 +2069,43 @@ impl Work {
     /// Keeps `schedule` as `lineage`'s and saves it if it changed. One that
     /// cannot be saved is still kept, so a run never starts twice; see
     /// [`Self::save_again`].
-    fn save(&mut self, lineage: Lineage, mut schedule: Schedule) {
+    fn save(&mut self, lineage: Lineage, schedule: Schedule) {
+        self.save_with_change(lineage, schedule, false);
+    }
+
+    /// As [`Self::save`], also persisting when `force_write` indicates the
+    /// lineage's `pending` entry changed independently of `schedule`.
+    fn save_with_change(&mut self, lineage: Lineage, mut schedule: Schedule, force_write: bool) {
         schedule.kept = !schedule.is_empty();
         let empty = Schedule::default();
-        if self.schedules.get(&lineage).unwrap_or(&empty) == &schedule {
+        let schedule_changed = self.schedules.get(&lineage).unwrap_or(&empty) != &schedule;
+        if !schedule_changed && !force_write {
             return;
         }
-        if schedule.is_empty() {
-            self.schedules.remove(&lineage);
-        } else {
-            self.schedules.insert(lineage, schedule);
+        if schedule_changed {
+            if schedule.is_empty() {
+                self.schedules.remove(&lineage);
+            } else {
+                self.schedules.insert(lineage, schedule);
+            }
         }
+        self.persist(lineage);
+    }
+
+    /// Clears a live `PendingFire` for `lineage` matching `once_name` and
+    /// persists the updated row.
+    fn clear_pending_matching(&mut self, lineage: Lineage, once_name: &str) {
+        if self
+            .pending
+            .get(&lineage)
+            .is_some_and(|entry| !entry.recovered && entry.fire.once_name == once_name)
+        {
+            self.pending.remove(&lineage);
+            self.persist(lineage);
+        }
+    }
+
+    fn persist(&mut self, lineage: Lineage) {
         match self.write(lineage) {
             Ok(()) => {
                 self.unsaved.remove(&lineage);
@@ -1522,10 +2131,11 @@ impl Work {
 
     /// Makes the store agree with what is kept for `lineage`.
     fn write(&self, lineage: Lineage) -> Result<(), String> {
-        match self.schedules.get(&lineage) {
-            Some(schedule) => self.store.save(lineage, schedule),
-            None => self.store.remove(lineage),
-        }
+        self.store.save_with_pending(
+            lineage,
+            self.schedules.get(&lineage),
+            self.pending.get(&lineage).map(|entry| &entry.fire),
+        )
     }
 }
 
@@ -1678,7 +2288,13 @@ fn due(schedule: &Schedule, now: u64) -> Option<(Item, u64)> {
 /// What became of a scheduled run.
 enum Fired {
     /// The conversation took it, or may have: it never runs twice.
-    Ran,
+    /// `confirmed` is false on `Rejection::Unacknowledged`, where a retained
+    /// `PendingFire` stays on disk until the turn starts or a restart
+    /// reconciles it.
+    Ran {
+        confirmed: bool,
+        once_name: Option<String>,
+    },
     /// The conversation can't take it yet; it runs once it can.
     Waits,
     /// The reader stopped it after it came due, before it was handed over.
@@ -1686,7 +2302,12 @@ enum Fired {
     /// The conversation or the daemon refused it before it could start.
     /// `handed_over` is true only when `fire` recorded a new `Work::firing`
     /// entry for this attempt.
-    Refused { error: String, handed_over: bool },
+    Refused {
+        error: String,
+        handed_over: bool,
+        once_name: Option<String>,
+        reused_once_name: bool,
+    },
 }
 
 /// Notes that `item` ran at `now`: a one-time job and the wakeup are done,

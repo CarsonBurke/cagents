@@ -93,7 +93,7 @@ fn daemon(directory: &Path) -> ! {
     .unwrap();
     super::tests::wait_for_text(
         &handle,
-        if adopted && !cfg!(target_os = "linux") {
+        if adopted && !cfg!(any(target_os = "linux", target_os = "macos")) {
             "Earlier terminal output was not kept"
         } else {
             "ready"
@@ -289,8 +289,8 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
     let last = 1 + DAEMONS as u64 * (ANSWERED + UNANSWERED) + 1;
     let input = |number: u64| match number {
         1 => TypedInput::Key(letter(KeyAction::Press)),
-        // Crash history replays the kitty keyboard mode across SIGKILL only on Linux.
-        _ if number == last && cfg!(target_os = "linux") => {
+        // Crash history replays the kitty keyboard mode across SIGKILL on Linux and macOS.
+        _ if number == last && cfg!(any(target_os = "linux", target_os = "macos")) => {
             TypedInput::HeldKey(letter(KeyAction::Release))
         }
         _ if number == last => TypedInput::Bytes(b"done\n".to_vec()),
@@ -361,7 +361,7 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
         .filter(|number| !uncertain.contains(number))
         .map(|number| number.to_string())
         .collect::<Vec<_>>();
-    let end_marker = if cfg!(target_os = "linux") {
+    let end_marker = if cfg!(any(target_os = "linux", target_os = "macos")) {
         ":3u"
     } else {
         "done\n"
@@ -377,7 +377,7 @@ fn what_is_typed_survives_killed_daemons_exactly_once() {
     };
     let (press, rest) = text.split_once('u').unwrap();
     assert!(press.starts_with("\x1b[97"), "{press:?}");
-    let lines = if cfg!(target_os = "linux") {
+    let lines = if cfg!(any(target_os = "linux", target_os = "macos")) {
         let (lines, release) = rest.rsplit_once('\n').unwrap();
         assert_eq!(release.matches('\x1b').count(), 1, "{release:?}");
         lines

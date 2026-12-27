@@ -687,7 +687,9 @@ impl Cagents {
         // The surface takes the size its content lays out at; it opens at
         // this estimate of it, its width as the content sets it.
         let width = match shows {
-            Shows::Popup(Popup::NewTab) => design::COMMAND_POPOVER_WIDTH + 2.0 * space::XS,
+            Shows::Popup(Popup::NewTab | Popup::TitleBarOverflow) => {
+                design::COMMAND_POPOVER_WIDTH + 2.0 * space::XS
+            }
             Shows::Popup(Popup::Notices | Popup::Update) => {
                 design::NOTICE_POPOVER_WIDTH + 2.0 * space::XS
             }
@@ -695,7 +697,7 @@ impl Cagents {
             Shows::Popup(Popup::Phone) => {
                 super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
-            Shows::Popup(Popup::Accounts) => {
+            Shows::Popup(Popup::Accounts(_)) => {
                 super::account_ui::account_popover_width()
                     + 2.0 * crate::ui_controls::SCROLLING_FRAME
             }
@@ -2311,7 +2313,14 @@ pub(super) mod tests {
     fn a_status_bar_popover_opens_above_its_control() {
         let control =
             iced::Rectangle::new(iced::Point::new(1500.0, 978.0), iced::Size::new(60.0, 20.0));
-        for popup in [Popup::Device, Popup::Phone, Popup::Accounts] {
+        for popup in [
+            Popup::Device,
+            Popup::Phone,
+            Popup::Accounts(crate::app::account_ui::PopupScope::All),
+            Popup::Accounts(crate::app::account_ui::PopupScope::Provider(
+                crate::agent::Provider::Codex,
+            )),
+        ] {
             let positioner = positioner(Shows::Popup(popup), control, 1.0, Some((320, 240)));
             assert_eq!(positioner.anchor, Anchor::Top, "{popup:?}");
             assert_eq!(positioner.gravity, Gravity::Top, "{popup:?}");

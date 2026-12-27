@@ -122,12 +122,12 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
         }
         .standing(&account)
     };
-    // The account-wide window with the least left, not one model's, and not
-    // one that has refilled since.
+    // The account-wide week leads over a tighter session, a special allowance,
+    // or a refilled window.
     let read = standing(&|usage| {
         usage.windows = vec![
             window(WindowKind::Scoped, "Opus", 0.95, 3_600),
-            window(WindowKind::Session, "5-hour", 1.0, 30),
+            window(WindowKind::Session, "5-hour", 0.94, 3_600),
             window(WindowKind::Weekly, "Weekly", 0.424, 7_200),
         ];
     });
@@ -138,6 +138,41 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
                 label: "Weekly".into(),
                 left_percent: 57,
                 resets_at: Some(NOW + 7_200_000),
+            }),
+            ..Standing::default()
+        }
+    );
+    // For Antigravity, the main Gemini week leads while not limited even when
+    // the third-party pool is exhausted.
+    let agy_standing = standing(&|usage| {
+        usage.status = UsageStatus::Warning;
+        usage.windows = vec![
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-5h".into(),
+                ..window(WindowKind::Scoped, "Gemini Models · 5-hour", 0.94, 3_300)
+            },
+            UsageWindow {
+                key: "agy:Gemini Models:gemini-weekly".into(),
+                ..window(WindowKind::Scoped, "Gemini Models · Weekly", 0.69, 500_000)
+            },
+            UsageWindow {
+                key: "agy:Claude and GPT models:3p-weekly".into(),
+                ..window(
+                    WindowKind::Scoped,
+                    "Claude and GPT models · Weekly",
+                    1.0,
+                    500_000,
+                )
+            },
+        ];
+    });
+    assert_eq!(
+        agy_standing,
+        Standing {
+            allowance: Some(api::Allowance {
+                label: "Gemini Models · Weekly".into(),
+                left_percent: 31,
+                resets_at: Some(NOW + 500_000_000),
             }),
             ..Standing::default()
         }

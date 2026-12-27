@@ -115,10 +115,46 @@ impl SidebarState {
         self.nav.draws_pane_rows()
     }
 
-    /// Whether the list draws `worktree`'s row, scrolled into view or not:
-    /// its project is expanded and the project's checkout display shows it.
-    pub fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        self.nav.draws_worktree_row(project, worktree)
+    /// The checkouts whose rows the list draws, scrolled into view or not.
+    /// The `compact` rail counts those it leaves out for having no news.
+    pub fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        self.nav.drawn_worktrees(project, compact)
+    }
+
+    /// [`Self::drawn_worktrees`] in the order the list draws them, a search's
+    /// best matches first. In the `compact` rail, those it leaves out follow
+    /// the ones it draws.
+    pub fn drawn_worktrees_in_order<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        let nav = &*self.nav;
+        let mut drawn = listed_worktrees(
+            project,
+            nav,
+            &project_filter_query(nav, compact),
+            nav.drawn_worktrees(project, compact),
+        );
+        ordered_members(&mut drawn, project, nav, compact, |worktree| {
+            SelectionRow::Worktree(project.id, worktree.id)
+        });
+        if compact {
+            drawn.sort_by_cached_key(|worktree| {
+                !compact_rail_shows_worktree(nav, project.id, worktree)
+            });
+        }
+        drawn
+    }
+
+    /// Moves whenever which rows the list draws, or how, may have changed on
+    /// this side of the model.
+    pub fn list_revision(&self) -> u64 {
+        SharedRevisioned::revision(&self.nav)
     }
 
     /// The checkout row marked as the one in use, if any.
@@ -129,13 +165,6 @@ impl SidebarState {
     pub fn set_show_worktree_changes_icons(&mut self, show: bool) {
         if self.nav.hide_worktree_changes_icons != !show {
             self.nav.hide_worktree_changes_icons = !show;
-        }
-    }
-
-    /// How many lines a channel's title may take in the list.
-    pub fn set_long_titles(&mut self, titles: crate::settings::SidebarTitles) {
-        if self.nav.long_titles != titles {
-            self.nav.long_titles = titles;
         }
     }
 
@@ -1347,6 +1376,20 @@ impl SidebarState {
         }
     }
 
+    /// Notes the channels some of whose chats go on without a tab, whose
+    /// menus offer to reopen them. Cheap and idempotent, as
+    /// [`Self::follow_card`] is.
+    pub fn show_closed_tabs(&mut self, channels: BTreeSet<ChannelId>) {
+        if self.nav.closed_tabs != channels {
+            self.nav.closed_tabs = channels;
+        }
+    }
+
+    /// Whether the menu of `channel`'s row offers to reopen closed tabs.
+    pub fn offers_closed_tabs(&self, channel: ChannelId) -> bool {
+        self.nav.channel_offers(channel).closed_tabs
+    }
+
     /// Whether `row` can be opened in a new slot now: a channel or pane,
     /// each of which names the pane the slot would show, while the
     /// workspace shows.
@@ -1437,9 +1480,20 @@ impl SidebarState {
 
     pub(super) fn change_attention(&mut self, card: CardId, change: impl FnOnce(&mut Self)) {
         let before = (self.attention_owner(card), self.card_attention(card));
+        let before_provider = self
+            .agent_activity
+            .get(&card)
+            .map(|entry| entry.activity.provider);
         change(self);
         let after = (self.attention_owner(card), self.card_attention(card));
+        let after_provider = self
+            .agent_activity
+            .get(&card)
+            .map(|entry| entry.activity.provider);
         if before == after {
+            if before_provider != after_provider {
+                self.mark_attention_projection_dirty();
+            }
             return;
         }
         let next_owner = after.0.filter(|_| after.1 != AttentionSummary::default());
@@ -1616,7 +1670,7 @@ impl SidebarState {
         // Each conversation's first open chat or terminal card outside every
         // channel, by workspace position, with whether any of its cards is in
         // a channel: the channel's row speaks for those.
-        let mut panes: Vec<(usize, _, CardId, bool)> = Vec::new();
+        let mut panes: Vec<(usize, _, CardId, bool, Option<Provider>)> = Vec::new();
         let mut seen = BTreeSet::new();
         let mut channeled = BTreeSet::new();
         // Which conversation each channel holds, with the channel's project.
@@ -1684,7 +1738,18 @@ impl SidebarState {
             if channels.contains_key(&card.id) {
                 channeled.insert(resource);
             } else if card.pane.is_pane() && seen.insert(resource) {
-                panes.push((position, resource, card.id, card.pane.is_terminal()));
+                let provider = card.pane.provider().or_else(|| {
+                    self.agent_activity
+                        .get(&card.id)
+                        .map(|e| e.activity.provider)
+                });
+                panes.push((
+                    position,
+                    resource,
+                    card.id,
+                    card.pane.is_terminal(),
+                    provider,
+                ));
             }
             conversations
                 .entry(resource)
@@ -1739,13 +1804,24 @@ impl SidebarState {
                 })
                 .or_insert(Some((owner, Some(worktree))));
             if seen.insert(resource) {
-                panes.push((position, resource, card.id, card.pane.is_terminal()));
+                let provider = card.pane.provider().or_else(|| {
+                    self.agent_activity
+                        .get(&card.id)
+                        .map(|e| e.activity.provider)
+                });
+                panes.push((
+                    position,
+                    resource,
+                    card.id,
+                    card.pane.is_terminal(),
+                    provider,
+                ));
             }
         }
         panes.sort_by_key(|(position, ..)| *position);
         let mut cards = Vec::new();
         let mut rows = BTreeMap::new();
-        for (_, resource, card, terminal) in panes {
+        for (_, resource, card, terminal, provider) in panes {
             if channeled.contains(&resource) {
                 continue;
             }
@@ -1763,6 +1839,7 @@ impl SidebarState {
                 project,
                 worktree,
                 terminal,
+                provider,
                 summary,
             });
         }
@@ -2022,6 +2099,31 @@ impl SidebarState {
         let undos = self.discard_undos.entry(key.clone()).or_default();
         undos.retain(|offered| offered.recovery != undo.recovery);
         undos.push(undo);
+    }
+
+    /// Offers what discards from before this window kept, behind any made in
+    /// it since.
+    pub fn offer_kept_discards(&mut self, key: &ActiveWorktreeKey, kept: KeptDiscards) {
+        let KeptDiscards {
+            undoable,
+            mut stranded,
+        } = kept;
+        let mut undos: Vec<_> = undoable.into_iter().rev().collect();
+        for undo in self.discard_undos.remove(key).unwrap_or_default() {
+            undos.retain(|earlier| earlier.recovery != undo.recovery);
+            undos.push(undo);
+        }
+        if !undos.is_empty() {
+            self.discard_undos.insert(key.clone(), undos);
+        }
+        stranded.reverse();
+        self.stranded_discards.insert(key.clone(), stranded);
+    }
+
+    /// The latest discard that can't be undone in this worktree, though its
+    /// copies are kept.
+    pub fn stranded_discard(&self, key: &ActiveWorktreeKey) -> Option<&StrandedDiscard> {
+        self.stranded_discards.get(key)?.last()
     }
 
     /// Records what undoing the discard `recovery` names put back. What it
@@ -2823,6 +2925,9 @@ impl SidebarState {
                 if let Some(undos) = self.discard_undos.get_mut(key) {
                     undos.retain(|undo| undo.recovery != *recovery);
                 }
+                if let Some(stranded) = self.stranded_discards.get_mut(key) {
+                    stranded.retain(|stranded| stranded.saved.recovery != *recovery);
+                }
             }
             SidebarAction::RequestStageConflictMarkers {
                 key,
@@ -2975,6 +3080,7 @@ impl SidebarState {
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::ReopenTabs(_)
             | SidebarAction::MarkWorktreeRead(..)
             | SidebarAction::MarkAllRead
             | SidebarAction::MarkDone(_)

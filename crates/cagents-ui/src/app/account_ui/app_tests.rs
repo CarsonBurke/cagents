@@ -109,16 +109,16 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
         ],
     );
     let quota = shown(&app);
-    assert_eq!(quota.text, "Claude and GPT models · 5-hour: 14% left");
-    // A picker's row has the pool's long name apart, so that a narrow one
-    // cuts that and never the figure.
+    // The main pool's week leads, without the pool prefix, and a warning on
+    // the third-party pool does not tint the Gemini week.
+    assert_eq!(quota.text, "81% left");
     let (window, figure) = choice_figure(
         app.account_ui.account(&id).unwrap(),
         app.account_ui.now_ms,
         AccountUsageDisplay::Left,
     );
-    assert_eq!(window, Some("Claude and GPT models · 5-hour"));
-    assert_eq!(figure.text, "14% left");
+    assert_eq!(window, Some("Weekly"));
+    assert_eq!(figure.text, "81% left");
     assert!(
         quota
             .when
@@ -127,16 +127,21 @@ fn a_signed_in_antigravity_login_shows_its_model_pools_or_why_it_cannot() {
         "{:?}",
         quota.when
     );
-    assert_eq!(quota.tone, ChipTone::Low);
-    // Every pool's windows are behind it, with what is left of each.
+    assert_eq!(quota.tone, ChipTone::Current);
+    // Every pool's windows are behind it in order: main week, main 5-hour,
+    // then special pool week and 5-hour.
     let tip = quota.tooltip.plain();
-    for row in [
-        "Gemini Models · 5-hour",
-        "Gemini Models · Weekly",
-        "Claude and GPT models · Weekly",
-    ] {
-        assert!(tip.contains(row), "{tip}");
-    }
+    let lines: Vec<_> = tip.lines().collect();
+    assert!(lines[1].starts_with("Gemini Models · Weekly:"), "{tip}");
+    assert!(lines[2].starts_with("Gemini Models · 5-hour:"), "{tip}");
+    assert!(
+        lines[3].starts_with("Claude and GPT models · Weekly:"),
+        "{tip}"
+    );
+    assert!(
+        lines[4].starts_with("Claude and GPT models · 5-hour:"),
+        "{tip}"
+    );
     assert!(!tip.contains("Limits"), "{tip}");
 
     answer(&mut app, UsageStatus::NeedsLogin, None, Vec::new());
@@ -424,7 +429,7 @@ fn callback_bind_race_answer_retains_row_until_dismissed() {
 }
 
 use super::*;
-use crate::account::WindowKind;
+use crate::account::{UsageSource, WindowKind};
 use crate::app::tests::context_inspector_test_app;
 
 #[test]
@@ -481,6 +486,75 @@ fn usage_preview_toggle_adds_only_that_row_and_rejects_unknown_rows() {
     });
     assert!(app.settings.usage_preview_rows["claude"].is_empty());
     assert!(!app.settings.usage_preview_rows.contains_key("codex"));
+}
+
+/// With no saved entry for an agent, its status-bar preview defaults to the
+/// main weekly window: ticking 5-hour keeps Weekly instead of dropping it, and
+/// unticking Weekly saves an explicit empty list ("Only when low").
+#[test]
+fn first_preview_row_tick_starts_from_the_week_and_unticking_week_saves_only_when_low() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.now_ms = NOW;
+    let seed = |app: &mut Cagents, provider: Provider| -> AccountId {
+        let account = app
+            .account_ui
+            .accounts
+            .iter_mut()
+            .find(|state| state.account.provider == provider)
+            .unwrap();
+        account.usage_for_test().present = true;
+        let mut usage = UsageSnapshot::state(UsageStatus::Ok, "", NOW);
+        usage.windows = vec![
+            UsageWindow {
+                key: "five_hour".into(),
+                kind: account::WindowKind::Session,
+                label: "5 hour".into(),
+                used: 0.4,
+                resets_at: None,
+                span_secs: Some(5 * 3_600),
+                binding: false,
+            },
+            UsageWindow {
+                key: "weekly".into(),
+                kind: account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.2,
+                resets_at: None,
+                span_secs: Some(7 * 86_400),
+                binding: false,
+            },
+        ];
+        account.usage_for_test().snapshot = Some(usage);
+        account.id.clone()
+    };
+    let claude = seed(&mut app, Provider::Claude);
+    let codex = seed(&mut app, Provider::Codex);
+    assert!(!app.settings.usage_preview_rows.contains_key("claude"));
+    assert!(!app.settings.usage_preview_rows.contains_key("codex"));
+
+    // First tick on Claude (ticking 5-hour) starts from Weekly so the week
+    // does not vanish.
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id: claude,
+        key: "window:five_hour".into(),
+        included: true,
+    });
+    assert_eq!(
+        app.settings.usage_preview_rows["claude"],
+        ["window:weekly", "window:five_hour"]
+    );
+
+    // Unticking Weekly on Codex with no entry yet saves an empty list
+    // ("Only when low").
+    let _ = app.update_account_ui(Action::PreviewRow {
+        id: codex,
+        key: "window:weekly".into(),
+        included: false,
+    });
+    assert_eq!(
+        app.settings.usage_preview_rows.get("codex"),
+        Some(&Vec::new())
+    );
 }
 
 fn signed_out(app: &mut Cagents) -> AccountId {
@@ -1219,7 +1293,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     let id = signed_out(&mut app);
     let open = |app: &mut Cagents| {
         let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
-        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+        assert_eq!(
+            app.chrome_ui.open_popup(),
+            Some(Popup::Accounts(PopupScope::All))
+        );
         assert!(app.chrome_ui.is_open(), "it holds the keyboard");
     };
     open(&mut app);
@@ -1228,7 +1305,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
     assert!(!app.account_ui.table.add_menu, "the pane's menu waits");
     let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+    assert_eq!(
+        app.chrome_ui.open_popup(),
+        Some(Popup::Accounts(PopupScope::All))
+    );
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     assert_eq!(app.account_ui.popover, None, "a press beyond it closed it");
     open(&mut app);
@@ -1238,7 +1318,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     // A press on the bar, beyond the chooser, closes it first.
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     open(&mut app);
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+    assert_eq!(
+        app.chrome_ui.open_popup(),
+        Some(Popup::Accounts(PopupScope::All))
+    );
     app.account_ui.accounts.clear();
     let _ = app.update(Message::AccountUi(Action::SaveLive));
     assert_eq!(app.chrome_ui.open_popup(), None, "its accounts went");
@@ -1252,7 +1335,7 @@ fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let system = signed_out(&mut app);
     let managed = app.account_ui.add_managed_fixture(Provider::Claude, 3);
     assert_eq!(app.default_account(Provider::Claude).id(), system);
-    let _ = app.update(Message::AccountUi(Action::AccountList));
+    let _ = app.update(Message::AccountUi(Action::AccountList(PopupScope::All)));
     assert!(app.accounts_popup_is_open());
     assert_eq!(app.account_ui.popover, None, "it opens on the list");
     let _ = app.update(Message::AccountUi(Action::Popover(Some(managed.clone()))));
@@ -1261,7 +1344,7 @@ fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let _ = app.update(Message::AccountUi(Action::SetDefault(managed.clone())));
     assert_eq!(app.default_account(Provider::Claude).id(), managed);
     assert_eq!(app.account_ui.popover.as_ref(), Some(&managed));
-    let _ = app.update(Message::AccountUi(Action::AccountList));
+    let _ = app.update(Message::AccountUi(Action::AccountList(PopupScope::All)));
     assert!(app.accounts_popup_is_open());
     assert_eq!(app.account_ui.popover, None);
     // An account that goes while it is open leaves the list in its place.
@@ -1905,15 +1988,17 @@ fn account_conflict_presentation_distinguishes_origin_and_expected_login() {
     let reply = signed_in_as(&mut app, &id, "actual@example.com");
     let _ = app.update(reply);
     let state = app.account_ui.account(&id).unwrap();
-    assert_eq!(
-        app.account_ui.account_origin(state).as_deref(),
-        Some("Linked account")
+    assert!(
+        app.account_details_origin(state)
+            .as_deref()
+            .is_some_and(|origin| origin.starts_with("Linked folder: ")),
+        "{:?}",
+        app.account_details_origin(state)
     );
     assert!(app.account_ui.shown_in_switcher(state));
     let system = AccountState::new(Account::system(Provider::Codex));
-    // The CLI's own login is named by its address, so no line beneath
-    // it says where it lives.
-    assert_eq!(app.account_ui.account_origin(&system), None);
+    // An unnamed system login needs no separate origin line in details.
+    assert_eq!(app.account_details_origin(&system), None);
     // The address alone names a linked login the provider has only
     // once.
     assert_eq!(app.account_ui.display_name(state), "expected@example.com");
@@ -4305,7 +4390,6 @@ async fn sparse_quota_completions_retain_known_system_usage_and_recover_on_curre
                         assert!(previous.plan.is_some() && previous.credits.is_some());
                         assert!(state.usage().identity.is_some() && state.usage().present);
                         assert!(app.account_ui.shown_in_switcher(state));
-                        assert_eq!(app.account_ui.account_origin(state), None);
                         assert!(app.popup_accounts().any(|account| account.id == id));
                         assert!(
                             chip(state, "Fixture system", finished, AccountUsageDisplay::Left)
@@ -5149,7 +5233,7 @@ fn the_default_account_is_chosen_renamed_and_offered_to_new_conversations() {
         )
         .expect("a sole account with usage shows it");
     assert!(!accounts.choosable);
-    assert_eq!(accounts.gauge.unwrap().label, "Session usage: 60% left");
+    assert_eq!(accounts.gauge.unwrap().label, "5-hour usage: 60% left");
 }
 
 #[test]
@@ -7375,11 +7459,11 @@ fn account_popover_header_reserves_actions_before_long_plan_metadata() {
     }
 }
 
-/// The popover's figures keep themselves current, so its footer says
-/// only how old they are and whether a check runs. A failed check is
-/// the one place it offers to ask again, and not while one runs.
+/// The popover's figures keep themselves current, so its footer says how
+/// old they are only once they are not. A failed check is the one place it
+/// offers to ask again, and not while one runs.
 #[test]
-fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_failure() {
+fn the_account_popover_says_how_old_figures_are_once_they_are_not_current() {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::app::tests::headless_renderer();
@@ -7463,7 +7547,7 @@ fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_fai
 
     let (labels, retry) = render(&app);
     assert!(
-        labels.iter().any(|label| label == "Updated 3 min ago"),
+        !labels.iter().any(|label| label.starts_with("Updated ")),
         "{labels:?}"
     );
     assert!(
@@ -7710,7 +7794,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
     let account = app.account_ui.account(&shown).unwrap();
     let mut element = app.account_popover_body(
         std::iter::once(app.account_details(account, NOW, Placement::Popover))
-            .chain(app.account_popover_list())
+            .chain(app.account_popover_list(PopupScope::All))
             .collect(),
     );
     let renderer = crate::app::tests::headless_renderer();

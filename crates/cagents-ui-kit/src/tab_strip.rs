@@ -22,14 +22,9 @@ pub const EDGE_INSET: f32 = 8.0;
 pub(crate) const PINNED_WIDTH: f32 = design::PRIMARY_CONTROL_SIZE + EDGE_INSET;
 
 /// The narrowest tabs get before the strip scrolls rather than squeezing
-/// them further: enough for a mark, a few characters of title and, on the
-/// focused or hovered tab, its close control.
-pub const SHRUNK_TAB_WIDTH: f32 = 112.0;
-
-/// How many tabs a strip too narrow for [`SHRUNK_TAB_WIDTH`] tabs still keeps
-/// in view at once, at no less than [`NARROWEST_TAB_WIDTH`] each.
-const TABS_IN_NARROW_VIEW: f32 = 4.0;
-const NARROWEST_TAB_WIDTH: f32 = 56.0;
+/// them further: enough for a leading mark, horizontal insets, and about
+/// 12 characters of title.
+pub const SHRUNK_TAB_WIDTH: f32 = 136.0;
 
 /// The width `count` tabs share in a strip `room` wide, when `natural` is
 /// the width that shows every title.
@@ -37,16 +32,15 @@ const NARROWEST_TAB_WIDTH: f32 = 56.0;
 /// The tabs take `natural` while the row fits, and once it doesn't they
 /// shrink evenly to fill the strip, as a browser's do, rather than to a
 /// fixed compact width that leaves most of a wide strip empty. Below
-/// [`SHRUNK_TAB_WIDTH`] the strip scrolls instead; a strip too narrow for
-/// four such tabs shares its room among four.
+/// [`SHRUNK_TAB_WIDTH`] the strip scrolls instead so every tab keeps room
+/// for a readable title.
 pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
     let share = |tabs: f32| (room - 2.0 * EDGE_INSET) / tabs - SPACING;
     let fitting = share(count.max(1) as f32);
     if fitting >= natural {
         return natural;
     }
-    let scrolling = share(TABS_IN_NARROW_VIEW).min(SHRUNK_TAB_WIDTH);
-    fitting.max(scrolling).max(NARROWEST_TAB_WIDTH)
+    fitting.max(SHRUNK_TAB_WIDTH.min(natural))
 }
 
 /// How wide the scrolling row of a [`reorderable`] strip is: `count` tabs
@@ -393,13 +387,10 @@ mod tests {
     }
 
     #[test]
-    fn many_tabs_scroll_at_a_legible_width_and_a_narrow_strip_keeps_four_in_view() {
+    fn many_tabs_scroll_at_a_legible_width_even_in_a_narrow_strip() {
         assert_eq!(shared_tab_width(30, 420.0, 1_200.0), SHRUNK_TAB_WIDTH);
-        let room = 400.0;
-        let width = shared_tab_width(30, 420.0, room);
-        assert!(width < SHRUNK_TAB_WIDTH);
-        assert!((row(4, width) - room).abs() < 0.01, "four tabs in view");
-        assert_eq!(shared_tab_width(30, 420.0, 100.0), NARROWEST_TAB_WIDTH);
+        assert_eq!(shared_tab_width(30, 420.0, 400.0), SHRUNK_TAB_WIDTH);
+        assert_eq!(shared_tab_width(30, 420.0, 100.0), SHRUNK_TAB_WIDTH);
     }
 
     #[test]

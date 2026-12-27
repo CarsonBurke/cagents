@@ -9,6 +9,8 @@ mod checkbox;
 pub use checkbox::{CheckState, Checkbox};
 mod choice_radio;
 pub use choice_radio::{CHOICE_RADIO_WIDTH, Choice, choice_radio};
+mod corner_actions;
+pub use corner_actions::{Fade, Resting, corner_actions};
 mod culled_column;
 mod decorative;
 pub use culled_column::{CulledColumn, culled_column, keep_in_place};
@@ -16,15 +18,14 @@ pub use decorative::decorative;
 mod display;
 mod editable;
 mod fade_text;
-#[cfg(test)]
-pub(crate) use fade_text::SHAPED as TWO_LINE_TITLES_SHAPED;
-pub use fade_text::{
-    FadeEdge, FadeText, MeasuredWidth, Stretch, fade_text, file_label, file_name_room,
-};
+pub use fade_text::{FadeEdge, FadeText, Stretch, fade_text, file_label, file_name_room};
 pub mod field;
 mod find_options;
 mod first_fit;
+pub(crate) use fade_text::fill_faded;
 pub use first_fit::first_fit;
+mod shedding;
+pub use shedding::{Shedding, at_level, shedding, shown_at};
 pub mod gallery;
 pub mod search_toggle;
 pub use find_options::{FindOption, find_options};
@@ -89,8 +90,8 @@ pub use icon::{
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
     focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,
-    outlined_control_style, pressed_fill, ring_clip, segmented_controls, selected_fill,
-    sunken_control_style, toolbar_actions,
+    media_control_style, outlined_control_style, pressed_fill, ring_clip, segmented_controls,
+    selected_fill, sunken_control_style, toolbar_actions,
 };
 pub use labeled_controls::labeled_controls;
 pub use labelled::{labelled, spoken};
@@ -101,10 +102,10 @@ pub use option_row::{OptionRow, inline_tag, option_check, option_row, option_row
 pub use owned::owned;
 pub use pane_toolbar::{PaneToolbar, field_toolbar, pane_toolbar};
 pub use placeholder::{Placeholder, open_folder, placeholder};
-#[cfg(test)]
-pub(crate) use popover::focuses;
-pub(crate) use popover::is_escape;
-pub(crate) use popover::popover_scope;
+#[cfg(any(test, feature = "test-support"))]
+pub use popover::focuses;
+pub use popover::is_escape;
+pub use popover::popover_scope;
 pub(crate) use popover::whole_pixel_surface;
 pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,

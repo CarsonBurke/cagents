@@ -104,6 +104,7 @@ impl Cagents {
             runtime.error = None;
             runtime.identity_refusal = None;
         }
+        self.carried.move_unread_attachments(source, card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])

@@ -1506,12 +1506,10 @@ impl<Message> Binding<Message> {
         }
 
         let combination = match key.to_latin(physical_key) {
-            Some('c') if modifiers.command() => Some(Self::Copy),
-            Some('x') if modifiers.command() => Some(Self::Cut),
-            Some('v') if modifiers.command() && !modifiers.alt() => {
-                Some(Self::Paste)
-            }
-            Some('a') if modifiers.command() => Some(Self::SelectAll),
+            Some('c') if command_only(modifiers) => Some(Self::Copy),
+            Some('x') if command_only(modifiers) => Some(Self::Cut),
+            Some('v') if paste_modifiers(modifiers) => Some(Self::Paste),
+            Some('a') if command_only(modifiers) => Some(Self::SelectAll),
             _ => None,
         };
 
@@ -1854,6 +1852,17 @@ pub fn default(theme: &Theme, status: Status) -> Style {
     }
 }
 
+pub(crate) fn command_only(modifiers: keyboard::Modifiers) -> bool {
+    modifiers.difference(keyboard::Modifiers::CAPS_LOCK)
+        == keyboard::Modifiers::COMMAND
+}
+
+pub(crate) fn paste_modifiers(modifiers: keyboard::Modifiers) -> bool {
+    modifiers
+        .difference(keyboard::Modifiers::CAPS_LOCK | keyboard::Modifiers::SHIFT)
+        == keyboard::Modifiers::COMMAND
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn convert_macos_shortcut(
     key: &keyboard::Key,
@@ -1935,5 +1944,101 @@ where
                 .pending_paste
                 .request(clipboard, clipboard::Kind::Standard);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn focused_press(
+        letter: &'static str,
+        code: key::Code,
+        modifiers: keyboard::Modifiers,
+    ) -> KeyPress {
+        KeyPress {
+            key: keyboard::Key::Character(letter.into()),
+            modified_key: keyboard::Key::Character(letter.into()),
+            physical_key: key::Physical::Code(code),
+            modifiers,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        }
+    }
+
+    #[test]
+    fn clipboard_and_select_all_require_exact_command_modifier() {
+        use keyboard::Modifiers;
+
+        let command = Modifiers::COMMAND;
+        let other = if cfg!(target_os = "macos") {
+            Modifiers::CTRL
+        } else {
+            Modifiers::LOGO
+        };
+
+        for (letter, code, expected) in [
+            ("a", key::Code::KeyA, Binding::<()>::SelectAll),
+            ("c", key::Code::KeyC, Binding::Copy),
+            ("x", key::Code::KeyX, Binding::Cut),
+        ] {
+            assert_eq!(
+                Binding::from_key_press(focused_press(letter, code, command)),
+                Some(expected.clone()),
+            );
+            assert_eq!(
+                Binding::from_key_press(focused_press(
+                    letter,
+                    code,
+                    command | Modifiers::CAPS_LOCK,
+                )),
+                Some(expected),
+            );
+            for extra in [Modifiers::SHIFT, Modifiers::ALT, other] {
+                assert_eq!(
+                    Binding::<()>::from_key_press(focused_press(
+                        letter,
+                        code,
+                        command | extra,
+                    )),
+                    None,
+                );
+            }
+        }
+
+        assert_eq!(
+            Binding::<()>::from_key_press(focused_press(
+                "v",
+                key::Code::KeyV,
+                command,
+            )),
+            Some(Binding::Paste),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(focused_press(
+                "v",
+                key::Code::KeyV,
+                command | Modifiers::SHIFT,
+            )),
+            Some(Binding::Paste),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(focused_press(
+                "v",
+                key::Code::KeyV,
+                command | Modifiers::ALT,
+            )),
+            None,
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(focused_press(
+                "v",
+                key::Code::KeyV,
+                command | other,
+            )),
+            None,
+        );
     }
 }

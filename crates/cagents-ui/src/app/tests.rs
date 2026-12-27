@@ -3188,6 +3188,7 @@ fn a_window_view_saves_each_open_inspector_and_reads_one_from_before_them() {
         Some(pane_inspector::Choices {
             opened: vec![card],
             closed: Vec::new(),
+            every: None,
         })
     );
 
@@ -3817,7 +3818,7 @@ fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
     app.save_settings_now().unwrap();
     let mut other = settings::load(&path).unwrap();
     other.make_default_permission_mode(Provider::Claude, "bypassPermissions");
-    other.sidebar_titles = settings::SidebarTitles::OneLine;
+    other.show_mentioned_pull_requests = true;
     settings::save(&path, &other).unwrap();
 
     // Not saved yet when the file is read.
@@ -3825,10 +3826,7 @@ fn a_reload_keeps_a_default_that_skips_approvals_with_this_computers_windows() {
     app.settings
         .make_default_permission_mode(Provider::Codex, "readOnly");
     drop(read_settings_file(&mut app));
-    assert_eq!(
-        app.settings.sidebar_titles,
-        settings::SidebarTitles::OneLine
-    );
+    assert!(app.settings.show_mentioned_pull_requests);
     app.save_settings_now().unwrap();
     for settings in [&app.settings, &settings::load(&path).unwrap()] {
         assert_eq!(
@@ -10735,7 +10733,7 @@ fn workspace_switcher_names_the_selected_workspace_to_assistive_technologies() {
         assert_eq!(lists.len(), 1);
         let list = lists[0].node();
         assert!(list.is_modal());
-        assert_eq!(list.label(), Some("Workspaces"));
+        assert_eq!(list.label(), Some("Channels and worktrees"));
         let options = accessible
             .iter()
             .filter(|node| node.node().role() == Role::ListBoxOption)
@@ -12110,7 +12108,13 @@ mod repository_clone_navigation {
 
     fn position(app: &Cagents, card: CardId) -> String {
         let chords = crate::shortcut_hints::EditorChords::default();
-        app.diff_review(card, &chords).stepper.unwrap().position
+        let review = app.diff_review(card, &chords);
+        let position = review.stepper.unwrap().position;
+        match review.note {
+            Some(note) if position.is_empty() => note.label.to_owned(),
+            Some(note) => format!("{} \u{b7} {position}", note.label),
+            None => position,
+        }
     }
 
     /// An agent stages and commits the file being read. The pane says so, stays
@@ -12138,13 +12142,13 @@ mod repository_clone_navigation {
         settle(&mut app, task).await;
         let card = app.workspace.focused().unwrap();
         read_line(repository_runtime_mut(&mut app, card), card, 50);
-        assert_eq!(position(&app, card), "2 of 4 unstaged");
+        assert_eq!(position(&app, card), "2/4");
 
         git(&fixture, &["add", "current.txt"]);
         read_again(&mut app, &fixture, &key, card).await;
         assert_shows(&app, card, "current.txt", &DiffBasis::HeadToIndex);
         assert_eq!(top_line(runtime(&app, card)), Some(50));
-        assert_eq!(position(&app, card), "Staged · 3 unstaged");
+        assert_eq!(position(&app, card), "Staged · 3 left");
         let chords = crate::shortcut_hints::EditorChords::default();
         let action = app.diff_review(card, &chords).action.unwrap();
         assert_eq!(action.label, "Stage file");
@@ -12168,23 +12172,23 @@ mod repository_clone_navigation {
         };
         assert_shows(&app, card, "current.txt", &committed);
         assert_eq!(top_line(runtime(&app, card)), Some(50));
-        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        assert_eq!(position(&app, card), "Committed · 3 left");
         assert!(app.diff_review(card, &chords).action.is_none());
 
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
-        assert_eq!(position(&app, card), "2 of 3 unstaged");
+        assert_eq!(position(&app, card), "2/3");
 
         // Back is still in that list, and so is a commit `HEAD` has left.
         let task = app.travel(repository_widget::Travel::Back);
         settle(&mut app, task).await;
         assert_shows(&app, card, "current.txt", &committed);
-        assert_eq!(position(&app, card), "Committed · 3 unstaged");
+        assert_eq!(position(&app, card), "Committed · 3 left");
         git(&fixture, &["checkout", "-q", "--detach", "HEAD~1"]);
         read_again(&mut app, &fixture, &key, card).await;
         assert_shows(&app, card, "current.txt", &committed);
-        assert_eq!(position(&app, card), "Not on this branch · 3 unstaged");
+        assert_eq!(position(&app, card), "Not on this branch · 3 left");
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
@@ -12266,7 +12270,7 @@ mod repository_clone_navigation {
         git(&fixture, &["add", "new-a.txt"]);
         git(&fixture, &["commit", "-qm", "an agent's"]);
         read_again(&mut app, &fixture, &key, card).await;
-        assert_eq!(position(&app, card), "Committed · 1 untracked");
+        assert_eq!(position(&app, card), "Committed · 1 left");
 
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
@@ -12277,7 +12281,7 @@ mod repository_clone_navigation {
             runtime(&app, card).selected_path(),
             Some(Path::new("new-a.txt"))
         );
-        assert_eq!(position(&app, card), "Committed · 1 untracked");
+        assert_eq!(position(&app, card), "Committed · 1 left");
     }
 
     /// A file of the branch goes on to the branch's new commits, on its line.
@@ -12324,7 +12328,7 @@ mod repository_clone_navigation {
             runtime(&app, card).selected_path(),
             Some(Path::new("current.txt"))
         );
-        assert_eq!(position(&app, card), "1 of 2 on branch");
+        assert_eq!(position(&app, card), "1/2");
         read_line(repository_runtime_mut(&mut app, card), card, 50);
 
         let text = changed_lines(&fixture, &[20, 50, 80]);
@@ -12333,12 +12337,12 @@ mod repository_clone_navigation {
         read_again(&mut app, &fixture, &key, card).await;
         assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
         assert_eq!(top_line(runtime(&app, card)), Some(51));
-        assert_eq!(position(&app, card), "1 of 2 on branch");
+        assert_eq!(position(&app, card), "1/2");
 
         git(&fixture, &["checkout", "-q", "elsewhere"]);
         read_again(&mut app, &fixture, &key, card).await;
         assert_eq!(head(&app), git(&fixture, &["rev-parse", "topic"]));
-        assert_eq!(position(&app, card), "Not the latest · 1 of 2 on branch");
+        assert_eq!(position(&app, card), "Not the latest · 1/2");
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_eq!(
@@ -12346,7 +12350,7 @@ mod repository_clone_navigation {
             Some(Path::new("other.txt"))
         );
         assert_eq!(head(&app), git(&fixture, &["rev-parse", "elsewhere"]));
-        assert_eq!(position(&app, card), "2 of 2 on branch");
+        assert_eq!(position(&app, card), "2/2");
     }
 
     /// A diff steps through its own worktree's files while the panel shows
@@ -12367,11 +12371,11 @@ mod repository_clone_navigation {
 
         work_elsewhere(&mut app);
         assert!(app.inspector_sources.entries.contains_key(&key));
-        assert_eq!(position(&app, card), "1 of 2 unstaged");
+        assert_eq!(position(&app, card), "1/2");
         let task = app.step_review_file(card, true);
         settle(&mut app, task).await;
         assert_shows(&app, card, "other.txt", &DiffBasis::IndexToWorktree);
-        assert_eq!(position(&app, card), "2 of 2 unstaged");
+        assert_eq!(position(&app, card), "2/2");
         assert!(app.source_control_is_bound(&key));
     }
 
@@ -12403,7 +12407,7 @@ mod repository_clone_navigation {
         let task = app.open_first_review_file(first);
         settle(&mut app, task).await;
         let card = app.workspace.focused().unwrap();
-        assert_eq!(position(&app, card), "1 of 2 on branch");
+        assert_eq!(position(&app, card), "1/2");
 
         work_elsewhere(&mut app);
         let read = |app: &mut Cagents| {
@@ -12416,7 +12420,7 @@ mod repository_clone_navigation {
         std::fs::write(fixture.root.join("current.txt"), "changed again\n").unwrap();
         git(&fixture, &["commit", "-qam", "an agent's"]);
         read(&mut app);
-        assert_eq!(position(&app, card), "1 of 2 on branch");
+        assert_eq!(position(&app, card), "1/2");
 
         git(&fixture, &["checkout", "-q", "-b", "sideline"]);
         git(&fixture, &["commit", "-q", "--allow-empty", "-m", "more"]);
@@ -12540,9 +12544,9 @@ mod repository_clone_navigation {
         read_again(&mut app, &fixture, &key, card).await;
 
         for (forward, shows, at) in [
-            (true, "other.txt", "2 of 2 in commit"),
-            (true, "other.txt", "2 of 2 in commit"),
-            (false, "current.txt", "1 of 2 in commit"),
+            (true, "other.txt", "2/2"),
+            (true, "other.txt", "2/2"),
+            (false, "current.txt", "1/2"),
         ] {
             let task = app.step_review_file(card, forward);
             settle(&mut app, task).await;
@@ -13561,7 +13565,7 @@ mod repository_clone_navigation {
         let chords = crate::shortcut_hints::EditorChords::default();
         let review = app.diff_review(card, &chords);
         let stepper = review.stepper.unwrap();
-        assert_eq!(stepper.position, "2 of 4 unstaged");
+        assert_eq!(stepper.position, "2/4");
         assert!(stepper.previous.is_some() && stepper.next.is_some());
         let action = review.action.unwrap();
         assert_eq!(action.label, "Stage file");
@@ -13575,7 +13579,7 @@ mod repository_clone_navigation {
         read(&mut app);
         assert_eq!(
             app.diff_review(card, &chords).stepper.unwrap().position,
-            "2 of 3 unstaged"
+            "2/3"
         );
         // The second press of a double click is not one for the next file.
         app.review_advanced = Some(Instant::now());
@@ -13598,7 +13602,7 @@ mod repository_clone_navigation {
         assert_shows(&app, card, "z.txt", &unstaged);
         let review = app.diff_review(card, &chords);
         let stepper = review.stepper.unwrap();
-        assert_eq!(stepper.position, "2 unstaged");
+        assert_eq!(stepper.position, "2 left");
         assert!(stepper.next.is_none() && stepper.previous.is_some());
         let action = review.action.unwrap();
         assert_eq!(action.label, "Stage file");
@@ -13678,7 +13682,7 @@ mod repository_clone_navigation {
         assert_shows(&app, card, "new.txt", &unstaged);
         read(&mut app);
         let stepper = app.diff_review(card, &chords).stepper.unwrap();
-        assert_eq!(stepper.position, "1 of 1 untracked");
+        assert_eq!(stepper.position, "1/1");
 
         // A save refused because an agent has rewritten the file doesn't
         // stage what the agent wrote.
@@ -14022,7 +14026,7 @@ mod repository_clone_navigation {
                 .is_some_and(|action| action.message.is_some()),
             "focused diff pane keeps its Stage button while Worktree A's inspector is open"
         );
-        assert_eq!(review.stepper.as_ref().unwrap().position, "1 of 2 unstaged");
+        assert_eq!(review.stepper.as_ref().unwrap().position, "1/2");
 
         // Ctrl+Shift+S stages current.txt and advances to other.txt.
         let chord = KeyPress::character("S")
@@ -14070,14 +14074,14 @@ mod repository_clone_navigation {
             "diff review action stays enabled when Worktree B is in inspector_sources"
         );
         let stepper = review.stepper.as_ref().unwrap();
-        assert_eq!(stepper.position, "1 of 1 untracked");
+        assert_eq!(stepper.position, "1/1");
         assert!(stepper.previous.is_some());
 
         // Step backward from Untracked -> Unstaged via secondary `review_neighbor`.
         let task = app.step_review_file(diff_pane, false);
         settle(&mut app, task).await;
         assert_shows(&app, diff_pane, "other.txt", &DiffBasis::IndexToWorktree);
-        assert_eq!(position(&app, diff_pane), "1 of 1 unstaged");
+        assert_eq!(position(&app, diff_pane), "1/1");
 
         // Re-focus Pane 1 so Worktree B is again secondary in `inspector_sources`,
         // then confirm `finish_review_file` starts staging Worktree B.
@@ -14299,7 +14303,7 @@ mod repository_clone_navigation {
             ),
             "visible diff pane keeps its Stage button while another worktree is primary"
         );
-        assert_eq!(review.stepper.as_ref().unwrap().position, "1 of 2 unstaged");
+        assert_eq!(review.stepper.as_ref().unwrap().position, "1/2");
 
         async fn finish(app: &mut Cagents, task: Task<Message>) {
             tokio::time::timeout(Duration::from_secs(10), async {
@@ -14966,21 +14970,17 @@ mod repository_clone_navigation {
     }
 }
 
-mod window_restore {
-    include!("window_restore_tests.rs");
-}
+#[path = "window_restore_tests.rs"]
+mod window_restore;
 
-mod home_admission {
-    include!("home_admission_tests.rs");
-}
+#[path = "home_admission_tests.rs"]
+mod home_admission;
 
-mod repository_clone_lsp_ownership {
-    include!("repository_clone_lsp_ownership_tests.rs");
-}
+#[path = "repository_clone_lsp_ownership_tests.rs"]
+mod repository_clone_lsp_ownership;
 
-pub(super) mod navigation_saves {
-    include!("navigation_save_tests.rs");
-}
+#[path = "navigation_save_tests.rs"]
+pub(super) mod navigation_saves;
 
 #[test]
 fn pane_title_rename_task_persists_the_override_for_window_reload() {
@@ -20111,6 +20111,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         refresh_ui: refresh_ui::State::default(),
         source_control_mutations: HashMap::new(),
         lost_discards: HashMap::new(),
+        kept_discards_asked: HashSet::new(),
         inspector_sources: source_control_ui::InspectorSources::default(),
         inspector_action_card: None,
         operation_recovery: Default::default(),
@@ -20249,36 +20250,7 @@ fn pane_attention_tracks_semantic_events_and_a_hover_never_reads_a_pane() {
     assert!(app.sidebar_state.has_card_update(third_id));
 }
 
-/// The frame around a pane says its agent needs the person. News of a
-/// finished run is unread all the same, and only its tab and row say so.
-#[test]
-fn only_a_pane_that_waits_for_you_or_failed_is_framed() {
-    use crate::agent::{Activity, ActivityState, Provider, standing::Failure};
-    let (mut app, ids) = four_terminals();
-    let activity = |state| Some(Activity::new(Provider::Omp, state));
-
-    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Working));
-    assert!(!app.pane_needs_you(ids[1], false));
-    app.observe_agent_activity_for_card(ids[1], activity(ActivityState::Idle));
-    assert!(app.sidebar_state.has_card_update(ids[1]));
-    assert!(!app.pane_needs_you(ids[1], false), "a finished run is news");
-
-    app.observe_agent_activity_for_card(ids[2], activity(ActivityState::Waiting));
-    assert!(app.pane_needs_you(ids[2], false));
-    assert!(
-        !app.pane_needs_you(ids[2], true),
-        "the chosen pane does not mark itself"
-    );
-
-    app.sidebar_state
-        .set_failures(std::collections::BTreeMap::from([(
-            ids[3],
-            Failure::Failed,
-        )]));
-    assert!(app.pane_needs_you(ids[3], false));
-}
-
-/// Focusing a pane is enough to read it, by any choice: a press, typing in
+/// Choosing a pane is enough to read it, by any choice: a press, typing in
 /// it, its tab or a row, or moving focus to it. The pane the pointer had
 /// already focused is read when chosen, at once rather than after a dwell.
 #[test]
@@ -22283,6 +22255,8 @@ fn settle_repository_read(
 
 /// The first message `task` gives the application. The start page follows
 /// every update with messages of its own, which are not the answer to one.
+/// Nor is what an update asks of the window, or the message with which the
+/// focus leaves a notice that goes.
 pub(super) fn task_app_message(task: Task<Message>) -> Message {
     let mut stream = iced::runtime::task::into_stream(task).expect("task has an output");
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -22290,10 +22264,12 @@ pub(super) fn task_app_message(task: Task<Message>) -> Message {
         .unwrap();
     loop {
         match runtime.block_on(stream.next()) {
-            Some(iced::runtime::Action::Output(cosmic::Action::App(Message::Start(_)))) => {}
+            Some(iced::runtime::Action::Output(cosmic::Action::App(
+                Message::Start(_) | Message::NoticeControlRetired,
+            ))) => {}
             Some(iced::runtime::Action::Output(cosmic::Action::App(message))) => return message,
-            Some(_) => panic!("task did not produce an application message"),
-            None => panic!("task produced no message but the start page's"),
+            Some(_) => {}
+            None => panic!("task produced no message of its own"),
         }
     }
 }
@@ -26121,16 +26097,17 @@ fn choosing_a_listed_pull_request_in_the_pane_opens_it() {
     let _ = project;
 }
 
-/// A notice's details are held to their lines by the text engine's own
-/// ellipsis, which the vendored patch makes keep ordinary word wrapping up to
-/// the last line. Exercise the engine the UI reexports, so removing or
-/// bypassing that patch fails here.
+/// The vendored text engine patch makes a wrapped ellipsis keep ordinary
+/// word wrapping up to its last line. The UI fades what overflows rather than
+/// ellipsizing it, but exercise the engine it reexports, so removing or
+/// bypassing that patch still fails here.
 #[test]
-fn notice_detail_ellipsis_preserves_ordinary_word_wrap_geometry() {
+fn wrapped_ellipsis_preserves_ordinary_word_wrap_geometry() {
     use cosmic::iced::advanced::graphics::text::cosmic_text::{
         Attrs, AttrsList, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Hinting,
         ShapeBuffer, ShapeLine, Shaping, Wrap, fontdb,
     };
+    const LINES: usize = 4;
 
     let mut db = fontdb::Database::new();
     db.load_font_data(
@@ -26157,13 +26134,11 @@ fn notice_detail_ellipsis_preserves_ordinary_word_wrap_geometry() {
         lines
     };
     let ordinary = layout(Ellipsize::None);
-    let limited = layout(Ellipsize::End(EllipsizeHeightLimit::Lines(
-        NOTICE_DETAIL_LINES,
-    )));
-    assert!(ordinary.len() > NOTICE_DETAIL_LINES);
-    assert_eq!(limited.len(), NOTICE_DETAIL_LINES);
-    let expected = &ordinary[NOTICE_DETAIL_LINES - 1].glyphs[0];
-    let actual = &limited[NOTICE_DETAIL_LINES - 1].glyphs[0];
+    let limited = layout(Ellipsize::End(EllipsizeHeightLimit::Lines(LINES)));
+    assert!(ordinary.len() > LINES);
+    assert_eq!(limited.len(), LINES);
+    let expected = &ordinary[LINES - 1].glyphs[0];
+    let actual = &limited[LINES - 1].glyphs[0];
     assert_eq!(actual.start, expected.start);
     assert_eq!(actual.x, expected.x);
     assert!(!text[actual.start..actual.end].starts_with(' '));

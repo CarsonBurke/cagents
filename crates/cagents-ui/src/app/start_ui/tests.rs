@@ -166,7 +166,7 @@ fn a_codex_that_may_have_a_key_is_not_offered_a_sign_in() {
         "{buttons:?}"
     );
     assert!(
-        texts.contains(&"Installed, reports no sign-in".to_owned()),
+        texts.contains(&"Ready (doesn't report sign-in)".to_owned()),
         "{texts:?}"
     );
 }
@@ -1046,4 +1046,50 @@ fn a_second_press_of_check_again_starts_nothing() {
     drop(app.update_start(install));
     drop(app.sync_installs());
     assert!(app.account_ui.installing(Provider::Claude));
+}
+
+/// Pressing Escape or Cancel closes the inline clone form on the start page
+/// and returns keyboard focus to the "Clone a repository…" button.
+#[test]
+fn clone_form_closes_on_escape_and_returns_focus_to_opener() {
+    let mut app = app_with(&[(Provider::Claude, UsageStatus::Ok)]);
+    app.sidebar_model = sidebar::test_support::panel_model();
+    app.active_workspace = None;
+    let _ = app.sync_start_page();
+    assert_eq!(app.start_page(), Some(Page::Choose));
+
+    let opener = widget::Id::new("start.clone-open");
+    let address = widget::Id::new("start.clone-address");
+
+    let opened = app.update_start(Action::Clone(clone::Action::Open));
+    assert!(app.start_ui.clone.is_some());
+    assert_eq!(
+        crate::app::tests::task_focuses(opened, &address),
+        (true, false)
+    );
+
+    let cancelled = app.update_start(Action::Clone(clone::Action::Cancel));
+    assert!(app.start_ui.clone.is_none());
+    assert_eq!(
+        crate::app::tests::task_focuses(cancelled, &opener),
+        (true, false)
+    );
+
+    drop(app.update_start(Action::Clone(clone::Action::Open)));
+    assert!(app.start_ui.clone.is_some());
+    let escape = iced::keyboard::Event::KeyPressed {
+        key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        modified_key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+        physical_key: iced::keyboard::key::Physical::Code(iced::keyboard::key::Code::Escape),
+        location: iced::keyboard::Location::Standard,
+        modifiers: iced::keyboard::Modifiers::empty(),
+        text: None,
+        repeat: false,
+    };
+    let (dismissed, _) = app.answer_key(escape, false, false);
+    assert!(app.start_ui.clone.is_none());
+    assert_eq!(
+        crate::app::tests::task_focuses(dismissed, &opener),
+        (true, false)
+    );
 }

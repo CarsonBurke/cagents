@@ -26,17 +26,19 @@ use unicode_casefold::UnicodeCaseFold;
 use url::Url;
 
 use crate::{
+    agent::Provider,
     design::{self, NavigationLayout, STATUS_ICON_SIZE, space},
     github::PullRequest,
     model::{CardId, ChannelId, ProjectId, ProjectKind, UnsentCommit, WorktreeId},
     repository::{
         BranchComparison, ChangeArea, ChangeKind, ChangedPath, CommitIdentity, CommitSummary,
         ConflictKind, DiffBasis, DirtyState, DiscardRequest, Discarded, HISTORY_PAGE_SIZE,
-        HeadState, InProgressOperation, Oid, OperationKind, PathSelection, PullHow, PushTarget,
-        RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard, SnapshotDigest,
-        Stash, StatusSnapshot, TrackingState, UpstreamOthers, ValidatedBranchName,
-        ValidatedRefName, WorktreeRecord, bring_over_command, build_change_tree,
-        build_file_tree_with_directories, force_push_command, upstream_log_command,
+        HeadState, InProgressOperation, KeptDiscards, Oid, OperationKind, PathSelection, PullHow,
+        PushTarget, RemoteRecord, RepoPath, RepositoryId, RepositorySnapshot, SavedDiscard,
+        SnapshotDigest, Stash, StatusSnapshot, StrandedDiscard, TrackingState, UpstreamOthers,
+        ValidatedBranchName, ValidatedRefName, WorktreeRecord, bring_over_command,
+        build_change_tree, build_file_tree_with_directories, force_push_command,
+        upstream_log_command,
     },
     splitter::{Edge as SplitterEdge, Splitter},
     ui_controls::Icon,
@@ -46,7 +48,6 @@ use row_interaction::{RowInteraction, RowKeys, RowSelect};
 
 mod attention;
 mod digest;
-mod long_titles;
 pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
@@ -78,21 +79,27 @@ mod state;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
-pub(crate) use project_list::MARK_DONE_LABEL;
+pub use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
-    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand, FailureWord,
-    GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails, QUICK_DELETE_LEAD,
-    RowGrid, RowStatus, STATUS_GAP, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph,
-    WorktreeIndicator, attention_status, body, build_project_list, card_view, channel_ink,
-    channel_status, channel_view, checkouts_toggle_tooltip, compact_project_identity,
-    context_controls, empty, error, file_commands, focused_row_probe, folded_contents, header,
+    CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand,
+    END_CONTROLS_LEAD, GlyphTone, NEW_SLOT_HINT, PROJECT_COMPARISONS, ProjectIdentityDetails,
+    RowGrid, RowStatus, SidebarProjectsProps, StatusTooltip, WorkspaceGlyph, WorktreeIndicator,
+    attention_status, body, build_project_list, card_view, channel_ink, channel_status,
+    channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
+    end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
     header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
     project_header_row, project_heading_action, project_identity, project_identity_row,
-    project_menu_commands, project_scroll, project_view, quick_delete_width, rail_deletion_badges,
-    row_open, search, search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner,
-    with_new_slot_hint, worktree_accessible_name, worktree_glyph_tone, worktree_group_row,
-    worktree_indicator, worktree_status, worktree_view,
+    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
+    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
+    worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
+    worktree_status, worktree_view,
+};
+use project_list::{
+    ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
+    folder_root, footer, lists_kept_attention_rows, ordered_members, pinned_header_fill,
+    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
+    worktree_group_focus_id,
 };
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
@@ -105,21 +112,15 @@ pub use project_list::{
     push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
 };
-use project_list::{
-    FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
-    lists_kept_attention_rows, member_is_grouped, ordered_members, pinned_header_fill,
-    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
-    worktree_group_focus_id,
-};
 pub use worktree_panel::{
-    InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
+    InspectorPanel, PanelCommand, WorktreePanel, bound_source_control, delete_focus_candidates,
     discard_cancel_id, discard_confirm_id, discard_confirmation_dialog, file_panel,
     file_row_page_for, files_inspector_panel, files_inspector_panel_for, focus_and_reveal_file_row,
     focus_review_row, folded_git_inspector_panel, folded_git_inspector_panel_for,
     git_confirmation_cancel_id, git_confirmation_confirm_id, git_confirmation_dialog,
-    git_inspector_panel, git_inspector_panel_for, git_panel, new_entry_control_id, offers_commit,
-    resolve_group_command, summarized_git_inspector_panel_for, worktree_sidebar,
-    worktree_sidebar_with_body, worktree_sidebar_with_footer,
+    git_inspector_panel, git_inspector_panel_for, git_panel, inspector_git_tabs,
+    new_entry_control_id, offers_commit, resolve_group_command, summarized_git_inspector_panel_for,
+    worktree_sidebar, worktree_sidebar_with_body, worktree_sidebar_with_footer,
 };
 use worktree_panel::{
     PanelView, compose_commit_message, fill_commit_draft_entry, grouped_count, tab_count_label,
@@ -130,7 +131,7 @@ use worktree_panel::{
     history_section, push_label, row_commands, source_control_header, source_control_header_parts,
     tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
 };
-pub(crate) use worktree_panel::{is_folded, toggle_folded};
+pub use worktree_panel::{is_folded, toggle_folded};
 
 pub use crate::revision::{Revisioned, SharedRevisioned};
 
@@ -183,8 +184,6 @@ const CHILD_ROW_TEXT_SIZE: f32 = design::TEXT_BODY;
 /// preset's, which the rows' heights were chosen around, so a label lands on
 /// whole pixels whether or not a search highlights it.
 const ROW_TEXT_LINE: f32 = 21.0;
-/// The line box of each line of a channel title that takes two.
-const TITLE_LINE: f32 = design::LINE_BODY;
 // Controls and status indicators retain the shared workspace chrome sizes.
 
 /// Horizontal step between one row slot and the next, and the unit the rest of
@@ -199,9 +198,7 @@ const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// word and mark, widens it towards the title.
 /// A row with no indicator keeps no room for one: its title runs to the
 /// row's end, and an indicator that arrives ends the title's visible text
-/// earlier without moving anything else in the row. A title over two lines
-/// always keeps clear of it, so its words stay where they are; see
-/// [`long_titles`].
+/// earlier without moving anything else in the row.
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
 /// The project header's hover-revealed commands: disclose, new channel, new
@@ -709,7 +706,8 @@ impl SidebarModel {
                             card.terminal,
                             card.worktree,
                             card.summary,
-                        ),
+                        )
+                        .with_provider(card.provider),
                     })
                 })
                 .collect();
@@ -981,7 +979,7 @@ pub enum GitHubOffer {
 
 impl GitHubOffer {
     /// The reason for a refusal, naming the `device` it is to be fixed on.
-    pub(crate) fn refusal(self, device: Option<&str>) -> Option<String> {
+    pub fn refusal(self, device: Option<&str>) -> Option<String> {
         match (self, device) {
             (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
             (Self::Refused(reason), None) => Some(reason.to_owned()),
@@ -1024,13 +1022,10 @@ pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
 pub struct Unfinished {
     /// Whether the person can mark any of it as done.
     pub settles: bool,
-    /// What the row says beside its title of what is no failure. A failure
-    /// has a mark and a word of its own, from the row's
-    /// [`AttentionSummary`].
-    pub words: Option<Arc<str>>,
-    /// The words of a chat that has no usage left, which the row says beside
-    /// that mark whatever else its chats left.
-    limit: Option<Arc<str>>,
+    /// Whether any of it is neither a failure nor a limit. Those have marks
+    /// of their own, from the row's [`AttentionSummary`]; see
+    /// [`Self::shows`] for the rest.
+    unconfirmed: bool,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
     /// The failures and limits `described` tells of, which a count beside it
@@ -1081,34 +1076,24 @@ impl Unfinished {
         if more != 0 {
             described.push_str(&format!("; and {more} more"));
         }
-        let said = |limit: bool| {
-            facts
-                .iter()
-                .filter(|(failure, _)| failure.is_none())
-                .find(|(_, fact)| !limit || fact.kind == OUT_OF_USAGE)
-                .map(|(_, fact)| fact.words.as_str().into())
-        };
         Some(Self {
-            words: said(false),
-            limit: said(true),
+            unconfirmed: facts
+                .iter()
+                .any(|(failure, fact)| failure.is_none() && fact.kind != OUT_OF_USAGE),
             described: described.into(),
             settles: facts.iter().any(|(_, fact)| can_be_settled(fact)),
             counted,
         })
     }
 
-    /// The words a row with `attention` shows. Whatever asks for the user or
-    /// is going on there is what the row shows instead.
-    fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
-        this.and_then(|left| match attention.state() {
-            None | Some(AttentionState::Unread | AttentionState::Background) => {
-                left.words.as_deref()
-            }
-            // The mark speaks for the limit, so no other stop's words may
-            // stand beside it.
-            Some(AttentionState::Limited) => left.limit.as_deref(),
-            _ => None,
-        })
+    /// Whether a row with `attention` marks what was left: not while anything
+    /// asks for the user or goes on there, which its mark shows instead.
+    fn shows(this: Option<&Self>, attention: AttentionSummary) -> bool {
+        this.is_some_and(|left| left.unconfirmed)
+            && matches!(
+                attention.state(),
+                None | Some(AttentionState::Unread | AttentionState::Background)
+            )
     }
 
     /// `attention` in words, without what [`Self::described`] says more of
@@ -1397,6 +1382,7 @@ pub struct SidebarCard {
     pub id: CardId,
     pub title: String,
     pub terminal: bool,
+    pub provider: Option<Provider>,
     pub worktree: Option<WorktreeId>,
     pub attention: AttentionSummary,
     folded_title: Box<str>,
@@ -1414,12 +1400,18 @@ impl SidebarCard {
         Self {
             id,
             terminal,
+            provider: None,
             worktree,
             attention,
             folded_title: fold(&title),
             open_id: card_open_id(id),
             title,
         }
+    }
+
+    pub fn with_provider(mut self, provider: Option<Provider>) -> Self {
+        self.provider = provider;
+        self
     }
 
     fn icon(&self) -> Icon {
@@ -1435,6 +1427,7 @@ impl SidebarCard {
         self.id == card.card
             && self.title == title
             && self.terminal == card.terminal
+            && self.provider == card.provider
             && self.worktree == card.worktree
             && self.attention == card.summary
     }
@@ -1938,7 +1931,7 @@ impl SidebarProject {
 
     /// Whether a query, folded by [`fold_query`], finds this row as the
     /// sidebar search does.
-    pub(crate) fn matches(&self, folded_query: &str) -> bool {
+    pub fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
 
@@ -2326,13 +2319,13 @@ impl SidebarWorktree {
 
     /// Whether a query, folded by [`fold_query`], finds this row as the
     /// sidebar search does.
-    pub(crate) fn matches(&self, folded_query: &str) -> bool {
+    pub fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
 
     /// How well a folded query finds this row, lower first; `None` when it
     /// does not.
-    pub(crate) fn search_rank(&self, query: &str) -> Option<usize> {
+    pub fn search_rank(&self, query: &str) -> Option<usize> {
         search_score(&self.chrome.folded_label, query)
             .into_iter()
             .chain(
@@ -2941,7 +2934,7 @@ impl SidebarPullRequest {
     // Keep the last remote facts for a later refresh or reopening, but do not
     // present them as outstanding work after the pull request has finished,
     // or as current once no recent read confirms them.
-    pub(crate) fn review_requested(&self) -> bool {
+    pub fn review_requested(&self) -> bool {
         let state = self.state.unwrap_or(WorktreePullRequestState::Open);
         self.needs_review
             && !self.is_terminal()
@@ -2949,7 +2942,7 @@ impl SidebarPullRequest {
             && self.review_holds.shows(state)
     }
 
-    pub(crate) fn active_checks(&self) -> Option<CheckStatus> {
+    pub fn active_checks(&self) -> Option<CheckStatus> {
         let state = self.state.unwrap_or(WorktreePullRequestState::Open);
         (!self.is_terminal() && !self.state_lapsed() && self.checks_holds.shows(state))
             .then_some(self.checks)
@@ -3164,7 +3157,7 @@ impl ChangesTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Changes => "Uncommitted",
+            Self::Changes => "Changes",
             Self::Branch => "Branch",
             Self::History => "History",
         }
@@ -3649,6 +3642,7 @@ struct ProjectedCard {
     project: ProjectId,
     worktree: Option<WorktreeId>,
     terminal: bool,
+    provider: Option<Provider>,
     summary: AttentionSummary,
 }
 
@@ -3755,6 +3749,8 @@ struct NavigationListState {
     /// Whether the window shows its workspace of slots, so a row can be
     /// opened in a new one.
     workspace_slots: bool,
+    /// The channels some of whose chats go on without a tab in this window.
+    closed_tabs: BTreeSet<ChannelId>,
     selection: Option<SidebarSelection>,
     /// The worktree focus names, which the list draws as current. It is the
     /// panel's worktree unless [`SidebarState::pin_panel_worktree`] binds the
@@ -3763,9 +3759,6 @@ struct NavigationListState {
     channel_selected: bool,
     worktree_sort: crate::settings::WorktreeSort,
     hide_worktree_changes_icons: bool,
-    /// How many lines a channel's title may take; see
-    /// [`NavigationListState::channel_titles_wrap`].
-    long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
     /// The requests of each project that wait for the user's approval with no
@@ -3800,13 +3793,6 @@ struct NavigationListState {
 }
 
 impl NavigationListState {
-    /// Whether a channel's long title takes a second line in the list as it
-    /// is drawn. The Attention list keeps to one.
-    fn channel_titles_wrap(&self) -> bool {
-        self.filter == SidebarFilter::All
-            && self.long_titles == crate::settings::SidebarTitles::TwoLines
-    }
-
     /// How checkouts show by default: Hidden while they are withheld.
     fn default_worktree_display(&self) -> crate::settings::SidebarWorktrees {
         if self.checkouts_withheld {
@@ -3935,10 +3921,56 @@ impl NavigationListState {
         }
     }
 
-    /// Whether the list draws `worktree`'s row, scrolled into view or not:
-    /// its project is expanded and the project's checkout display shows it.
-    fn draws_worktree_row(&self, project: &SidebarProject, worktree: &SidebarWorktree) -> bool {
-        self.project_expanded(project.id) && self.shows_worktree(project, worktree)
+    /// The checkouts whose rows the list draws, scrolled into view or not,
+    /// found without asking of each one where a folded group draws two of a
+    /// thousand. The compact rail counts the rows it leaves out for having no
+    /// news.
+    fn drawn_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+        compact: bool,
+    ) -> Vec<&'a SidebarWorktree> {
+        use crate::settings::SidebarWorktrees;
+        // The Attention list names panes instead.
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+        {
+            return Vec::new();
+        }
+        let selected = self.selected_worktree(project);
+        let query = project_filter_query(self, compact);
+        if !query.is_empty() {
+            // What a search finds shows even in a folded project.
+            let whole = project.matches(&query);
+            return project
+                .worktrees
+                .iter()
+                .filter(|worktree| {
+                    whole || selected == Some(worktree.id) || worktree.matches(&query)
+                })
+                .collect();
+        }
+        if !self.project_expanded(project.id) {
+            return Vec::new();
+        }
+        if self.worktree_display(project.id) == SidebarWorktrees::Expanded
+            || self.worktree_group_expanded(project)
+        {
+            return project.worktrees.iter().collect();
+        }
+        let primary = project
+            .worktrees
+            .iter()
+            .position(|worktree| project.is_primary_worktree(&worktree.path));
+        let selected = selected
+            .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
+            .filter(|selected| primary != Some(*selected));
+        [primary, selected]
+            .into_iter()
+            .flatten()
+            .map(|row| &project.worktrees[row])
+            .collect()
     }
 
     /// The checkout row marked as the one in use, if any.
@@ -4127,6 +4159,14 @@ impl NavigationListState {
     /// workspace shows.
     fn opens_in_new_slot(&self, row: SelectionRow) -> bool {
         self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
+    }
+
+    /// What the row of `channel` offers now.
+    fn channel_offers(&self, channel: ChannelId) -> ChannelOffers {
+        ChannelOffers {
+            new_slot: self.opens_in_new_slot(SelectionRow::Channel(channel)),
+            closed_tabs: self.closed_tabs.contains(&channel),
+        }
     }
 
     fn worktree_attention_map(&self) -> &BTreeMap<(ProjectId, WorktreeId), AttentionSummary> {
@@ -4404,6 +4444,9 @@ pub struct SidebarState {
     /// Each worktree's discards that can be undone, latest last. Kept for the
     /// window's life, so moving between worktrees does not lose the offer.
     discard_undos: HashMap<ActiveWorktreeKey, Vec<SavedDiscard>>,
+    /// Each worktree's discards from before this window that can't be undone
+    /// there, though their copies are still kept, latest last.
+    stranded_discards: HashMap<ActiveWorktreeKey, Vec<StrandedDiscard>>,
     /// What each worktree's stash held when it was last read. A worktree
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
@@ -4499,6 +4542,8 @@ pub enum SidebarAction {
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
+    /// Puts back the tabs of the channel's chats that go on without one.
+    ReopenTabs(ChannelId),
     /// Reads the news a worktree's row, or a Folder's header, shows.
     MarkWorktreeRead(ProjectId, WorktreeId),
     MarkAllRead,
@@ -4795,7 +4840,8 @@ pub enum SidebarAction {
     UndoDiscard {
         key: ActiveWorktreeKey,
     },
-    /// Stops offering to undo the discard `recovery` names.
+    /// Stops offering to undo the discard `recovery` names, or saying that
+    /// it can't be undone.
     DismissDiscardUndo {
         key: ActiveWorktreeKey,
         recovery: String,
@@ -5237,7 +5283,7 @@ fn reveal_scroll(
 /// them.
 pub type ReviewRequests<'a> = Option<(
     &'a crate::github::GitHubRepoKey,
-    &'a crate::pull_request_review::request_ui::Snapshot,
+    &'a crate::pull_request_observations::ReviewRequestsSnapshot,
 )>;
 
 /// Whether `row` awaits the viewer's review, and whether that was asked

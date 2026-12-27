@@ -338,8 +338,9 @@ class ReleaseStatus(unittest.TestCase):
         self.publish("--withdraw", "0.2.20", "--reason", "It loses drafts.", "--go-back", "--target", MAC,
                      "--candidate", "0.2.22", "--latest", "0.2.21")
         turns = "struct StatusKey {" in feed
-        # A note that no build acts on, and what a reader from before turns passes over.
-        unread = {"latest"} if turns else {"latest", "turn"}
+        # A note that no build acts on, what only 0.2.20 and 0.2.21 read, and what a
+        # reader from before turns passes over.
+        unread = {"latest", "candidate"} if turns else {"latest", "candidate", "turn"}
         self.assertEqual(set(self.document()) - unread, fields(feed, "Status"))
         self.assertEqual(set(self.served()), fields(feed, "Envelope") - {"key"})
         if turns:
@@ -557,7 +558,7 @@ class ReleaseStatus(unittest.TestCase):
         self.refuses("0.2.22 cannot be the candidate: it was offered to everybody before", "make", "--candidate", "0.2.22",
                      "--output", refused)
         self.assertEqual(status.spent([], "0.2.17"), "it was given up")
-        self.assertIn(f"OFFERED_MARKER='{status.OFFERED_MARKER}'\n", (ROOT / "scripts/publish-release").read_text())
+        self.assertIn(f"OFFERED_MARKER='{status.OFFERED_MARKER}'\n", (ROOT / "scripts/release-github-tags.sh").read_text())
 
     # Turns
 

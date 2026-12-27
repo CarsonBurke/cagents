@@ -1371,7 +1371,8 @@ impl Shared {
         } else {
             alt
         };
-        let name = clipped(name, NAME).into_owned();
+        // Bounded for the shaping of it, past what the link shows.
+        let name = first(name, TIP).to_owned();
         let open = Command::Open {
             answer: self.answer,
         };
@@ -1384,7 +1385,7 @@ impl Shared {
                 let image = handle.id();
                 let preview = crate::interaction::a11y_target(
                     widget::button::custom(super::preview::image(handle))
-                        .class(crate::ui_controls::control_style(false, None))
+                        .class(crate::ui_controls::media_control_style())
                         .padding(0)
                         .name(name.clone())
                         .on_press(action(Action::Figure(target, id, open))),
@@ -1471,11 +1472,21 @@ impl Shared {
     }
 }
 
-/// The most of an image's name a link shows, and of its address a tooltip.
+/// The most of an image's name a link shows, fading out past it, and of its
+/// address a tooltip.
 const NAME: usize = 80;
 const TIP: usize = 400;
 
-/// `text`, cut to fewer than `limit` characters and an ellipsis if longer.
+/// `text`, cut to its first `limit` characters if longer.
+fn first(text: &str, limit: usize) -> &str {
+    use unicode_segmentation::UnicodeSegmentation;
+    text.grapheme_indices(true)
+        .nth(limit)
+        .map_or(text, |(end, _)| &text[..end])
+}
+
+/// `text`, cut to fewer than `limit` characters and an ellipsis if longer,
+/// for a tooltip, which wraps rather than fading.
 fn clipped(text: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut starts = text.grapheme_indices(true).map(|(at, _)| at);
@@ -1533,9 +1544,11 @@ fn line(
 ) -> Element<'static, Message> {
     // The surface around the transcript binds this to the working directory
     // the image was shown from, as it does every link in an answer.
-    let link: Element<'static, Message> = widget::button::link(name)
-        .on_press(action(Action::OpenSharedDocument(target, url.clone())))
-        .into();
+    let link: Element<'static, Message> =
+        crate::ui_controls::button::link(crate::ui_controls::fade_text(name.clone()).limit(NAME))
+            .name(name)
+            .on_press(action(Action::OpenSharedDocument(target, url.clone())))
+            .into();
     let link = match tip {
         Some(tip) => crate::interaction::tooltip(link, tip),
         None => link,

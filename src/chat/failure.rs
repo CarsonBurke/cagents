@@ -586,6 +586,57 @@ pub fn not_installed_provider(message: &str) -> Option<Provider> {
     Provider::from_program(program).filter(|provider| provider.label() == name)
 }
 
+/// How the daemon prefixes an error from reopening an agent's conversation.
+const CANNOT_REOPEN_CONVERSATION: &str = "Cannot reopen the agent's conversation: ";
+
+/// Whether `message` reports that `provider`'s own executable could not be
+/// started: it was not found on the launch path, or the OS refused to execute
+/// it (missing, permission denied, bad interpreter, exec format error, etc.).
+/// Recognizes the same reports when wrapped by conversation-reopen failures,
+/// without matching ordinary tool or turn errors.
+pub fn is_launch_failure(provider: Provider, message: &str) -> bool {
+    let trimmed = message.trim();
+    let inner = trimmed
+        .strip_prefix(CANNOT_REOPEN_CONVERSATION)
+        .map(str::trim_start)
+        .unwrap_or(trimmed);
+    if not_installed_provider(inner) == Some(provider) {
+        return true;
+    }
+    let Some(rest) = inner.strip_prefix("Cannot start ") else {
+        return false;
+    };
+    let Some((program, detail)) = rest.split_once(": ") else {
+        return false;
+    };
+    if Provider::from_program(program.trim()) != Some(provider) {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    [
+        "no such file or directory",
+        "permission denied",
+        "enoent",
+        "eacces",
+        "exec format error",
+        "enoexec",
+        "bad interpreter",
+        "not a directory",
+        "enotdir",
+        "is a directory",
+        "eisdir",
+        "cannot execute",
+        "not executable",
+        "(os error 2)",
+        "(os error 8)",
+        "(os error 13)",
+        "(os error 20)",
+        "(os error 21)",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// How many of a provider's last lines can say why it ended. Errors before
 /// them are ones it carried on after.
 const LAST_LINES: usize = 8;
@@ -856,6 +907,7 @@ impl<'a> Failure<'a> {
                 "usage_limit_reached",
                 "insufficient_quota",
                 "quota exceeded",
+                "quota exhausted",
                 "exceeded your current quota",
             ])
         {
@@ -868,6 +920,12 @@ impl<'a> Failure<'a> {
                 "authentication failed",
                 "please log in again",
                 "please sign in again",
+                "access token could not be refreshed",
+                "refresh token has expired",
+                "refresh token is expired",
+                "refresh token has been revoked",
+                "refresh token has already been used",
+                "oauth token expired",
             ])
         {
             FailureKind::Authentication
@@ -1604,7 +1662,8 @@ pub fn named_limit(summary: &str) -> Option<&str> {
 
 /// The name of the limit a classified usage-limit `summary` says was reached.
 /// The summary may go on with when it resets.
-pub(crate) fn reached_limit_name(summary: &str) -> Option<&str> {
+#[doc(hidden)]
+pub fn reached_limit_name(summary: &str) -> Option<&str> {
     let reached = summary.split_once(" · ").map_or(summary, |(name, _)| name);
     reached
         .split_once(' ')
@@ -1874,7 +1933,7 @@ delivery_outcomes! {
     refused send ACCOUNT_SWITCH_BUSY: "cagents was busy and couldn't switch accounts, so your message wasn't sent.",
         "Send it again in a moment.";
     /// A send that needed an automatic account switch, when the daemon took
-    /// the connection but never answered it. Nothing was asked of it, so the
+    /// the connection but never answered it, and as far as is known the
     /// conversation stayed on its account; the daemon may be hung, which the
     /// daemon health banner reports with its own restart.
     refused send ACCOUNT_SWITCH_UNANSWERED: "Couldn't switch accounts in time, so your message wasn't sent.",
@@ -2071,6 +2130,51 @@ mod tests {
             connection_cause(Provider::Claude, &claude),
             "Claude Code isn't installed."
         );
+    }
+
+    #[test]
+    fn launch_failure_recognizes_missing_or_unexecutable_provider_without_tool_false_positives() {
+        for provider in Provider::ALL {
+            let exe = provider.executable();
+            let missing = provider_not_installed(exe);
+            assert!(is_launch_failure(provider, &missing), "{provider:?}");
+            let wrapped = format!("Cannot reopen the agent's conversation: {missing}");
+            assert!(is_launch_failure(provider, &wrapped), "{provider:?}");
+            let denied = format!("Cannot start /opt/bin/{exe}: Permission denied (os error 13)");
+            assert!(is_launch_failure(provider, &denied), "{provider:?}");
+            let wrapped_denied = format!("Cannot reopen the agent's conversation: {denied}");
+            assert!(is_launch_failure(provider, &wrapped_denied), "{provider:?}");
+            let bad_exec = format!("Cannot start {exe}: Exec format error (os error 8)");
+            assert!(is_launch_failure(provider, &bad_exec), "{provider:?}");
+            let bad_interp = format!("Cannot start {exe}: bad interpreter: No such file");
+            assert!(is_launch_failure(provider, &bad_interp), "{provider:?}");
+        }
+        // Wrong provider does not match.
+        assert!(!is_launch_failure(
+            Provider::Claude,
+            &provider_not_installed("codex")
+        ));
+        assert!(!is_launch_failure(
+            Provider::Codex,
+            "Cannot start claude: Permission denied (os error 13)"
+        ));
+        // Ordinary tool/turn errors do not match.
+        assert!(!is_launch_failure(
+            Provider::Claude,
+            "Cannot start server: Permission denied (os error 13)"
+        ));
+        assert!(!is_launch_failure(
+            Provider::Claude,
+            "Cannot start claude: invalid argument --foo"
+        ));
+        assert!(!is_launch_failure(
+            Provider::Claude,
+            "Tool bash failed: No such file or directory"
+        ));
+        assert!(!is_launch_failure(
+            Provider::Claude,
+            "Provider exited with exit status: 1\nProvider stderr (last 16 KiB): permission denied"
+        ));
     }
 
     /// The provider's report above it still counts as it did alone.
@@ -3430,5 +3534,31 @@ mod tests {
             reported_text("Codex: something\nelse"),
             "Codex: something\nelse"
         );
+    }
+
+    #[test]
+    fn omp_quota_and_token_failures_classify_without_claiming_managed_sign_in() {
+        for raw in ["API quota exhausted", "quota exhausted for this project"] {
+            let failure = Failure::parse(Provider::Omp, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::AccountLimit, "{raw}");
+            assert_eq!(failure.summary, "Oh My Pi usage limit reached", "{raw}");
+        }
+        for raw in [
+            "Your access token could not be refreshed",
+            "Refresh token has expired",
+            "Refresh token is expired",
+            "Refresh token has been revoked",
+            "Refresh token has already been used",
+            "OAuth token expired",
+        ] {
+            let failure = Failure::parse(Provider::Omp, raw).expect(raw);
+            assert_eq!(failure.kind, FailureKind::Authentication, "{raw}");
+            assert_eq!(failure.summary, "Oh My Pi sign-in needs attention", "{raw}");
+            assert!(!super::super::requires_sign_in(Provider::Omp, raw), "{raw}");
+        }
+        assert!(!super::super::requires_sign_in(
+            Provider::Omp,
+            "Not logged in"
+        ));
     }
 }

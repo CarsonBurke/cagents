@@ -1,0 +1,121 @@
+name: Assemble and verify Apple Silicon bundle
+description: Reuse a prepared Apple Silicon bundle or assemble and smoke-test the DMG from prebuilt ui and core shards.
+
+inputs:
+  commit:
+    description: Exact commit SHA being packaged
+    required: true
+  admitted_commit:
+    description: Admitted tag commit (empty on workflow_dispatch)
+    required: false
+    default: ''
+  admitted_version:
+    description: Admitted tag version (empty on workflow_dispatch)
+    required: false
+    default: ''
+  ui_artifact_id:
+    description: Winning ui shard artifact ID (empty when reusing a prepared bundle)
+    required: false
+    default: ''
+  core_artifact_id:
+    description: Winning core shard artifact ID (empty when reusing a prepared bundle)
+    required: false
+    default: ''
+  check_primary_upload:
+    description: Whether to check if macos-15 already uploaded the qualified bundle ('true' or 'false')
+    required: false
+    default: 'false'
+  github_token:
+    description: GitHub token for reading prepared artifacts and checking sibling upload status
+    required: true
+
+outputs:
+  reuse_valid:
+    description: "'true' when the prepared bundle was verified and reused"
+    value: ${{ steps.reuse.outputs.valid }}
+  skip_upload:
+    description: "'true' when the primary runner already uploaded the qualified bundle"
+    value: ${{ steps.pre-upload.outputs.skip }}
+
+runs:
+  using: composite
+  steps:
+    - name: Find the tagged commit's prepared Apple Silicon bundle
+      id: prepared
+      if: github.event_name == 'push'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+        COMMIT: ${{ inputs.admitted_commit }}
+      run: scripts/release-actions prepared-bundle "$COMMIT" macos
+
+    - name: Take the prepared Apple Silicon artifact by ID
+      id: download-prepared
+      if: steps.prepared.outputs.artifact_id != ''
+      continue-on-error: true
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        github-token: ${{ inputs.github_token }}
+        run-id: ${{ steps.prepared.outputs.run_id }}
+        artifact-ids: ${{ steps.prepared.outputs.artifact_id }}
+        path: ${{ runner.temp }}/prepared-macos-dist
+
+    - name: Verify the prepared Apple Silicon bundle
+      id: reuse
+      if: steps.download-prepared.outcome == 'success'
+      shell: bash
+      env:
+        VERSION: ${{ inputs.admitted_version }}
+        COMMIT: ${{ inputs.admitted_commit }}
+      run: .github/release-macos-steps verify-prepared
+
+    - name: Require Apple Silicon shards when prepared bundle is unused
+      if: steps.reuse.outputs.valid != 'true'
+      shell: bash
+      env:
+        UI_ARTIFACT_ID: ${{ inputs.ui_artifact_id }}
+        CORE_ARTIFACT_ID: ${{ inputs.core_artifact_id }}
+      run: |
+        if [[ -z $UI_ARTIFACT_ID || -z $CORE_ARTIFACT_ID ]]; then
+          echo '::error::Prepared Apple Silicon bundle was unusable and no prebuilt shards exist in this run.'
+          exit 1
+        fi
+
+    - name: Take the Apple Silicon ui shard
+      if: steps.reuse.outputs.valid != 'true' && inputs.ui_artifact_id != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ inputs.ui_artifact_id }}
+        path: ${{ runner.temp }}/macos-prebuilt
+
+    - name: Take the Apple Silicon core shard
+      if: steps.reuse.outputs.valid != 'true' && inputs.core_artifact_id != ''
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        artifact-ids: ${{ inputs.core_artifact_id }}
+        path: ${{ runner.temp }}/macos-prebuilt
+
+    - name: Build and inspect the Apple Silicon package and disk image
+      id: package
+      if: steps.reuse.outputs.valid != 'true'
+      shell: bash
+      env:
+        ADMITTED_VERSION: ${{ inputs.admitted_version }}
+        COMMIT: ${{ inputs.commit }}
+        PREBUILT_DIR: ${{ format('{0}/macos-prebuilt', runner.temp) }}
+      run: .github/release-macos-steps package
+
+    - name: Verify the mounted disk image
+      if: steps.reuse.outputs.valid != 'true'
+      shell: bash
+      env:
+        VERSION: ${{ steps.package.outputs.version }}
+      run: .github/release-macos-steps verify-dmg
+
+    - name: Avoid overwriting macos-15 bundle if both runners raced
+      id: pre-upload
+      if: inputs.check_primary_upload == 'true' && github.event_name == 'workflow_dispatch'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github_token }}
+      run: python3 -I -B scripts/release-macos-claim pre-upload

@@ -491,11 +491,7 @@ fn place_row(
                 }
             })))
             .into(),
-        design::caption(title)
-            .wrapping(iced::widget::text::Wrapping::None)
-            .ellipsize(iced::advanced::text::Ellipsize::End(
-                iced::advanced::text::EllipsizeHeightLimit::Lines(1),
-            ))
+        crate::ui_controls::FadeText::caption(title)
             .width(Length::Fill)
             .into(),
     ];

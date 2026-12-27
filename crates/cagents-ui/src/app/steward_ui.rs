@@ -330,7 +330,7 @@ impl Cagents {
     }
 
     /// Opens the chat of a steward run's agent: live panes and locally saved
-    /// chats open at once; a finished background run that was never opened in
+    /// chats open at once; a finished run that was never opened in
     /// this window is fetched from the background service like Run history.
     fn open_steward_agent(&mut self, agent: crate::model::AgentId, place: Place) -> Task<Message> {
         let prefix = agent.to_string();
@@ -615,7 +615,7 @@ type StewardRunLookup = (
 
 /// Looks up a steward run's chat off the update thread: first in this window's
 /// saved chats, then via the background service's firing detail so finished
-/// background runs that were never opened in this window can still be opened.
+/// runs that were never opened in this window can still be opened.
 fn open_steward_run(
     store: Option<&crate::persistence::StateStore>,
     context: super::automation_ui::transport::Context,
