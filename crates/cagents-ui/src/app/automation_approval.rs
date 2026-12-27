@@ -573,12 +573,6 @@ fn approval_summary(
         None => crate::automation_ui::AUTO.into(),
     });
     let default = "The agent's default";
-    let shown = match definition.visibility.unwrap_or_default() {
-        crate::automations::Visibility::Headfull => "Each run in the window",
-        crate::automations::Visibility::Headless => {
-            "A run appears only if it stops to ask you something. Find the others in Run history."
-        }
-    };
     vec![
         format!("Name: {}", definition.name),
         format!("Provider: {}", definition.agent.provider.label()),
@@ -594,7 +588,6 @@ fn approval_summary(
             display_path(&definition.agent.target.directory)
         ),
         format!("View: {}", placement_description(proposal)),
-        format!("Shown: {shown}"),
         format!(
             "Model: {}",
             definition.agent.model.as_deref().unwrap_or(default)
@@ -2293,19 +2286,6 @@ pub(super) mod tests {
             summary.contains("Each run: Starts a new chat\n"),
             "{summary}"
         );
-        assert!(
-            summary.contains("\nShown: Each run in the window\n"),
-            "{summary}"
-        );
-        proposal.definition.visibility = Some(crate::automations::Visibility::Headless);
-        let headless = approval_summary(&proposal, None, &calendar).join("\n");
-        assert!(
-            headless.contains(
-                "View: Channel Releases\nShown: A run appears only if it stops to ask you something. \
-                 Find the others in Run history.\n"
-            ),
-            "{headless}"
-        );
         for internal in [
             "4242",
             "revision",
@@ -2997,7 +2977,7 @@ pub(super) mod tests {
         app.refresh_ui.focused = true;
         app.core.set_keyboard_nav(true);
         let mut proposal = proposal();
-        // As read from a daemon that can't show runs in the window.
+        // As read from a daemon that says nothing of it.
         let headless = Some(crate::automations::Visibility::Headless);
         proposal.requested.visibility = headless;
         proposal.definition.visibility = headless;

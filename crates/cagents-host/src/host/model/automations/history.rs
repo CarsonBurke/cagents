@@ -236,7 +236,6 @@ pub(super) fn insert_or_coalesce(
     tx: &Transaction<'_>,
     firing: &mut Firing,
     key: &str,
-    auto_open: bool,
 ) -> Result<(), String> {
     let latest: Option<(String, String)> = tx
         .query_row(
@@ -249,7 +248,7 @@ pub(super) fn insert_or_coalesce(
     if measured_skip(tx, firing)? {
         firing.skipped_occurrences = Some(summary(firing)?);
     }
-    insert_firing(tx, firing, key, Some(auto_open))?;
+    insert_firing(tx, firing, key)?;
     // One that can't be read stays a row of its own, and doesn't keep its
     // automation from starting again.
     if let Some(mut previous) =

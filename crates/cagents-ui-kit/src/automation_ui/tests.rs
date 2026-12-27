@@ -549,10 +549,8 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         // is open; its numeric selections must retain their original meaning.
         state.set_choices(Vec::new(), Vec::new(), Models::default());
         let draft = state.draft.as_ref().unwrap();
-        assert_eq!(
-            draft.definition(&Models::default(), &[]).unwrap(),
-            existing.definition
-        );
+        let unchanged = draft.definition(&Models::default(), &[]).unwrap();
+        assert!(unchanged.saved_as(&existing.definition));
         assert_eq!(draft.accounts[0].label, "Original account");
         assert_eq!(draft.targets[0].label, "Original target");
         assert!(state.accounts.is_empty());
@@ -2303,7 +2301,7 @@ fn run_history_opens_a_live_fresh_terminal_until_it_finishes() {
 }
 
 #[test]
-fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
+fn run_history_opens_a_completed_chat_with_a_saved_conversation() {
     use crate::agent_execution::{HostedSession, Placement, State as RunState};
     use crate::automations::FiringState;
     use crate::model::{
@@ -2313,7 +2311,6 @@ fn run_history_opens_a_completed_hidden_chat_with_a_saved_conversation() {
 
     let mut detail = diagnostic_run(None, None);
     detail.definition.session_mode = SessionMode::Fresh;
-    detail.definition.visibility = Some(Visibility::Headless);
     detail.firing.state = FiringState::Succeeded;
     detail.run.as_mut().unwrap().state = RunState::Succeeded;
     detail.agent = Some(Agent {
@@ -3705,7 +3702,7 @@ fn saved_effort(state: &State) -> Result<Option<String>, String> {
 }
 
 #[test]
-fn a_new_automation_saves_with_its_agent_visible_by_default() {
+fn a_new_automation_needs_only_its_instructions_and_name() {
     let (mut state, _) = editing(None, None);
     state.update(Action::CancelEdit);
     state.update(Action::New);
@@ -3723,7 +3720,8 @@ fn a_new_automation_saves_with_its_agent_visible_by_default() {
     else {
         panic!("a new automation should save: {:?}", state.error);
     };
-    assert_eq!(definition.visibility, Some(Visibility::Headfull));
+    assert_eq!(definition.name, "Daily review");
+    assert_eq!(definition.visibility, None);
 }
 
 /// One field takes a time the ways people type one, and refuses one that
@@ -3952,7 +3950,6 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
     let opens = |saved: Option<&AccountChoice>, account_chosen| {
         let mut selected = automation();
         let definition = &mut selected.definition;
-        definition.visibility = None;
         definition.agent.account = saved.map(|account| account.id.clone());
         definition.account_chosen = account_chosen;
         let target = definition.agent.target.clone();
@@ -3994,42 +3991,6 @@ fn more_settings_open_for_what_was_chosen_or_is_missing() {
     state.update(Action::Field(Field::Name, "x".repeat(4096)));
     assert!(state.update(Action::Save).is_none());
     assert!(open(&state));
-}
-
-#[test]
-fn editing_visibility_tracks_unsaved_changes_and_saves_the_selected_mode() {
-    for (saved, show, expected) in [
-        (None, false, Visibility::Headless),
-        (Some(Visibility::Headless), true, Visibility::Headfull),
-        (Some(Visibility::Headfull), false, Visibility::Headless),
-    ] {
-        let (mut state, mut existing) = editing(None, None);
-        state.update(Action::CancelEdit);
-        existing.definition.visibility = saved;
-        state.selected = Some(existing.clone());
-        state.update(Action::Edit);
-        assert_eq!(
-            state.draft.as_ref().unwrap().visibility,
-            saved.unwrap_or_default()
-        );
-        assert!(!state.draft_dirty());
-
-        state.update(Action::ShowAgent(show));
-        assert!(state.draft_dirty());
-        state.update(Action::ShowAgent(!show));
-        assert!(!state.draft_dirty());
-        state.update(Action::ShowAgent(show));
-
-        let Some(Effect::Request {
-            request: Request::Edit { definition, .. },
-            ..
-        }) = state.update(Action::Save)
-        else {
-            panic!("visibility should save: {:?}", state.error);
-        };
-        assert_eq!(definition.visibility, Some(expected));
-        assert!(definition.same_execution_as(&existing.definition));
-    }
 }
 
 /// The default may name another provider than the one chosen since, whose
@@ -4182,10 +4143,8 @@ fn a_saved_reasoning_effort_reopens_and_saves_unchanged() {
     let (state, existing) = editing(Some("luna"), Some("low"));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(draft.efforts(&state.models), ["low", "medium", "high"]);
-    assert_eq!(
-        draft.definition(&state.models, &[]).unwrap(),
-        existing.definition
-    );
+    let unchanged = draft.definition(&state.models, &[]).unwrap();
+    assert!(unchanged.saved_as(&existing.definition));
 }
 
 #[test]
@@ -8116,6 +8075,9 @@ fn a_save_whose_reply_was_lost_is_found_saved() {
             .definition(&models(), &[])
             .unwrap();
         now.definition.settle_account(Some(&existing.definition));
+        // The form leaves it out, and the daemon keeps what it had.
+        assert_eq!(now.definition.visibility, None);
+        now.definition.visibility = existing.definition.visibility;
         if read_failed_first {
             let lost = Err("Connection lost".to_owned());
             assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
@@ -8135,12 +8097,14 @@ fn an_edit_is_saved_over_its_own_save_whose_reply_was_lost() {
     let (mut state, mut now) = editing(None, None);
     state.update(Action::Field(Field::Name, "Renamed".into()));
     now.revision += 1;
+    let kept = now.definition.visibility;
     now.definition = state
         .draft
         .as_ref()
         .unwrap()
         .definition(&models(), &[])
         .unwrap();
+    now.definition.visibility = kept;
     let lost = Err("Connection lost".to_owned());
     assert!(refuse_save(&mut state, "Connection lost", lost).is_none());
     state.update(Action::Field(Field::Name, "Renamed again".into()));

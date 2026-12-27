@@ -1473,7 +1473,7 @@ fn scoped_history_prune_work_does_not_grow_with_unrelated_inventory() {
                 command: None,
                 agreed_command: None,
             };
-            insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger), None).unwrap();
+            insert_firing(tx, &firing, &occurrence_key(1, &firing.trigger)).unwrap();
         }
         automation.id
     }
