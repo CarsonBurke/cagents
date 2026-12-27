@@ -723,6 +723,11 @@ impl Cagents {
             SidebarAction::RemoveUnavailableProject(repository) => {
                 self.remove_unavailable_project(&repository)
             }
+            SidebarAction::CloseProjectPanes { project_id } => {
+                self.close_project_panes(project_id)
+            }
+            SidebarAction::ToggleProjectErrorDetails(_)
+            | SidebarAction::ToggleUnavailableErrorDetails(_) => Task::none(),
             SidebarAction::CreatePullRequest {
                 project_id,
                 worktree,

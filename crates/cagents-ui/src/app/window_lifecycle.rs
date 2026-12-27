@@ -1835,6 +1835,7 @@ impl Cagents {
                 DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
                 DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
                 DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
+                DirtyCloseIntent::ProjectPanes(project) => self.finish_close_project_panes(project),
             };
         };
         self.ask_dirty_close(DirtyRepositoryClose {
@@ -1897,7 +1898,9 @@ impl Cagents {
             DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
             DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
             DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
-            DirtyCloseIntent::Card(_) | DirtyCloseIntent::Application(_) => {}
+            DirtyCloseIntent::Card(_)
+            | DirtyCloseIntent::Application(_)
+            | DirtyCloseIntent::ProjectPanes(_) => {}
         }
         self.focus_after_closing(ModalLayer::DirtyRepositoryClose)
     }
@@ -2032,6 +2035,7 @@ impl Cagents {
             DirtyCloseIntent::Application(window) => self.begin_window_close_save(window),
             DirtyCloseIntent::Channel(channel) => self.resume_channel_deletion(channel),
             DirtyCloseIntent::SelectedChannels => self.resume_sidebar_group_delete(),
+            DirtyCloseIntent::ProjectPanes(project) => self.finish_close_project_panes(project),
         }
     }
 
