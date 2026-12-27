@@ -2599,15 +2599,13 @@ impl Runtime {
             .into(),
         ];
         let retained = self.failure_originals_retained(&incident.key);
-        if let Some(available) = retained {
-            let caption = if !available {
+        if omitted || retained.is_some() {
+            let caption = if retained == Some(false) {
                 "Shortened preview. The full diagnostic was not kept."
             } else {
                 "Shortened preview. Copy details copies the full diagnostic."
             };
             rows.push(design::caption(caption).width(Length::Fill).into());
-        } else if omitted {
-            rows.push(design::caption("Diagnostic preview is limited to 8 KiB. Copy details includes the complete originals.").width(Length::Fill).into());
         }
         Some(rows)
     }

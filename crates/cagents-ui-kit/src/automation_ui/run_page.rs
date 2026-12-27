@@ -219,9 +219,7 @@ impl State {
         }
         answer.push(self.run_result.view());
         if result.truncated {
-            answer.push(
-                crate::design::caption("This result was shortened to keep history bounded.").into(),
-            );
+            answer.push(crate::design::caption("Only the start of this result was kept.").into());
         }
         answer
     }

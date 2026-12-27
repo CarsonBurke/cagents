@@ -5193,16 +5193,15 @@ fn dollars(microusd: u64) -> String {
 
 fn cost_estimate_label(estimate: crate::chat::pricing::CostEstimate) -> (String, String) {
     let amount = dollars(estimate.microusd);
-    let label = format!(
-        "{amount} est.{}",
-        if estimate.partial { " · observed" } else { "" }
-    );
+    let label = format!("{amount} est.");
     let mut tooltip = format!(
-        "API-equivalent text token estimate using the model, cached input, and service tier reported for observed requests. Rates checked {}. ChatGPT plan usage is not billed per token; tool fees and regional premiums are excluded.",
+        "What this chat's tokens cost at API prices, as of {}, without tool fees. A ChatGPT plan isn't billed by the token.",
         crate::chat::pricing::RATES_CHECKED
     );
     if estimate.partial {
-        tooltip.push_str(" Some usage could not be fully priced or reconciled, including unobserved earlier requests. This is a partial estimate, not a complete chat total.");
+        tooltip.push_str(
+            " Some of its usage couldn't be priced exactly, so the real total may differ.",
+        );
     }
     (label, tooltip)
 }

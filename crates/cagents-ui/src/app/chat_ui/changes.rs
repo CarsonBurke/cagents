@@ -813,7 +813,14 @@ impl Runtime {
                 .into(),
             );
         }
-        heading.push(design::heading("Files changed").width(Length::Fill).into());
+        heading.push(
+            widget::container(crate::interaction::tooltip(
+                design::heading("Files changed"),
+                "Lines are counted for every edit, so one changed twice counts twice.",
+            ))
+            .width(Length::Fill)
+            .into(),
+        );
         heading.push(
             crate::ui_controls::icon_button(
                 crate::ui_controls::Icon::Close,
@@ -828,12 +835,6 @@ impl Runtime {
                 .align_y(Alignment::Center)
                 .spacing(space::XS)
                 .into(),
-            crate::interaction::tooltip(
-                crate::ui_controls::FadeText::caption(
-                    "Reported edits · line totals include repeated edits",
-                ),
-                "Changes reported in available chat history. Line totals count reported edits, including repeated edits; they are not a net worktree diff.",
-            ),
         ];
         let mut coverage = Vec::new();
         let mut explanation = Vec::new();

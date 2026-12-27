@@ -819,7 +819,7 @@ fn detail_human(detail: &cagents::automations::RunDetail, now_ms: u64) -> String
         if !result.text.is_empty() && !firing.awaits_subagents() {
             lines.push(result.text.clone());
             if result.truncated {
-                lines.push("This result was shortened to keep history bounded.".into());
+                lines.push("Only the start of this result was kept.".into());
             }
         }
         lines.extend(firing.also_reported(result).map(str::to_owned));
@@ -2786,7 +2786,7 @@ mod tests {
              Started by hand · Started 5 min ago · Finished 3 min ago · Took 2 min · /repo\n\
              Usage: 12k in / 850 out · $0.04\n\
              Summary...\n\
-             This result was shortened to keep history bounded.\n\
+             Only the start of this result was kept.\n\
              hint: `cagents transcript 00000000-0000-0000-0000-000000000004` reads the full chat"
         );
 

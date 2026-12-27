@@ -804,11 +804,6 @@ fn coalesced_skips_keep_one_history_identity_and_show_the_range_in_detail() {
         for width in [300.0, 900.0] {
             let history = Outline::of(&state, width, 700.0);
             history.text(&row);
-            history.text(&format!(
-                "Keeps up to {} finished entries per automation, and a removed automation's finished entries for {} days. Runs still in progress or needing your attention stay.",
-                crate::automations::HISTORY_RETAINED_ROWS,
-                crate::automations::REMOVED_HISTORY_RETENTION_DAYS,
-            ));
             assert!(buttons(&state, width).contains(&(
                 format!("{row}. {}", crate::automations::SkipReason::Capacity.why()),
                 true
@@ -2394,7 +2389,7 @@ fn run_details_show_identical_diagnostics_once_without_losing_result_or_notices(
             "one initiating diagnostic at width {width}"
         );
         for text in [
-            "This result was shortened to keep history bounded.",
+            "Only the start of this result was kept.",
             "Its session hasn't closed yet, and the automation counts it as running until it has. Subagents that are still working keep it open.",
             "Open agent",
             "Run history",
