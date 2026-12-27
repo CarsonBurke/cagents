@@ -868,12 +868,15 @@ fn create_inner(
             turn_pricing: Default::default(),
             history_turn: None,
             held_stop: HeldStop::None,
+            held_stop_target: None,
             interrupted: InterruptedTurn::None,
             stopped: None,
             turn_boundary: NamedTurnBoundary::default(),
             notification_revision: 0,
             activity: ParentActivity::default(),
             compaction: CompactionGate::default(),
+            queue_starting: false,
+            disconnected: false,
             tracked_compaction: None,
             compaction_attribution_lost: false,
             lifecycle_revision: 0,
@@ -1053,6 +1056,27 @@ fn side_prompt(question: &chat::SideQuestion) -> String {
 /// which asks to be retried later.
 const SERVER_OVERLOADED: i64 = -32001;
 
+/// What a `HeldStop::Waiting` is waiting on, so a Stop pressed before Codex
+/// names a turn interrupts only the work the person saw and drops if that work
+/// ends or fails first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeldStopTarget {
+    /// Pressed while `!self.ready` before attachment/setup established whether
+    /// a turn is running.
+    Startup,
+    /// Pressed while the thread is active without a named turn and a current
+    /// history read is finding the in-progress turn ID.
+    History,
+    /// Pressed while our own `turn/start` request (`Pending::Turn`) is
+    /// unanswered.
+    Turn,
+    /// Pressed while a requested compaction has not yet named its turn.
+    Compact { previous_turn: Option<String> },
+    /// Pressed while a queued start (`Pending::QueueStart`) is unanswered, or
+    /// after an empty `{}` reply while waiting for that queued turn to start.
+    QueueStart { request: Option<String> },
+}
+
 /// The turn an interrupt was for, by the ID Codex gave it.
 #[derive(Default, PartialEq, Eq)]
 enum InterruptedTurn {
@@ -1206,9 +1230,18 @@ enum Pending {
     /// queue took it.
     QueueAdd(std::time::Instant),
     /// Starting the turn of a message the queue already holds.
-    /// With the ID of the message where cagents goes on with the queue by
-    /// itself, and not the reader.
-    QueueStart(std::time::Instant, Option<String>),
+    /// With `auto_id` where cagents goes on with the queue by itself, and not
+    /// the reader.
+    QueueStart {
+        since: std::time::Instant,
+        auto_id: Option<String>,
+        /// Turns that completed while this request was unanswered, so a late
+        /// reply naming one never stops a later turn.
+        early_completed: BTreeSet<String>,
+        terminal_ids_overflowed: bool,
+        saw_start: bool,
+        saw_completion: bool,
+    },
     /// The effective configuration, for where the conversation compacts.
     Config,
     /// Removing the named entry, whose answer says whether it left the queue
@@ -1282,7 +1315,7 @@ impl Pending {
     fn queue_since(&self) -> Option<std::time::Instant> {
         match self {
             Self::QueueAdd(since)
-            | Self::QueueStart(since, _)
+            | Self::QueueStart { since, .. }
             | Self::QueueDelete { since, .. }
             | Self::QueueList(since) => Some(*since),
             _ => None,
@@ -1873,9 +1906,11 @@ struct Codex {
     /// A fenced history read can name a control target without proving a live
     /// boundary. Once a live start establishes an ID, only the boundary owns it.
     history_turn: Option<String>,
-    /// A stop asked for while this thread's `turn/start` was unanswered,
-    /// sent as `turn/interrupt` once the turn's ID is known.
+    /// A stop asked for while a turn ID is not yet known, sent as
+    /// `turn/interrupt` once that work's turn ID is known or dropped if it
+    /// ends first.
     held_stop: HeldStop,
+    held_stop_target: Option<HeldStopTarget>,
     /// The turn the last interrupt was for.
     interrupted: InterruptedTurn,
     /// The stop of the running turn, or of the last, until another starts.
@@ -1887,7 +1922,14 @@ struct Codex {
     activity: ParentActivity,
     /// Tracks manual compaction start admission (`Requested`) and the active
     /// `contextCompaction` turn/item (`Running((turn, item))`).
-    compaction: CompactionGate<(), (String, String)>,
+    /// The request keeps its place among the others, so that history asked
+    /// for before it says nothing of it.
+    compaction: CompactionGate<u64, (String, String)>,
+    /// `thread/queue/start` succeeded without naming a turn ID yet and no turn
+    /// has started or completed since.
+    queue_starting: bool,
+    /// The thread closed or was deleted by Codex (`thread/closed`/`deleted`).
+    disconnected: bool,
     tracked_compaction: Option<TrackedCompaction>,
     /// Separate starts with empty RPC replies cannot be re-associated after
     /// an ambiguous retry. The thread remains writable without attribution.
@@ -2287,7 +2329,39 @@ impl Codex {
             self.observe_scalar_busy(active);
         }
         if !active {
-            self.history_turn = None;
+            // One read from history has no boundary of its own to end it.
+            let read = self.history_turn.take();
+            if lost_parent
+                || (!self.activity.is_busy()
+                    && self
+                        .turn_boundary
+                        .current()
+                        .or(read.as_deref())
+                        .is_some_and(|turn| self.interrupted_turn.as_deref() == Some(turn)))
+            {
+                self.interrupted_turn = None;
+            }
+            if matches!(self.held_stop_target, Some(HeldStopTarget::History)) {
+                self.held_stop = HeldStop::Dropped;
+                self.held_stop_target = None;
+                self.interrupted = InterruptedTurn::Ended;
+            }
+            if lost_parent {
+                self.compaction.clear_requested();
+                self.queue_starting = false;
+                if matches!(
+                    self.held_stop_target,
+                    Some(
+                        HeldStopTarget::Startup
+                            | HeldStopTarget::Compact { .. }
+                            | HeldStopTarget::QueueStart { .. }
+                    )
+                ) {
+                    self.held_stop = HeldStop::Dropped;
+                    self.held_stop_target = None;
+                    self.interrupted = InterruptedTurn::Ended;
+                }
+            }
         }
         self.subagent_waiting = waiting_on_user(status);
         self.subagent_detail = status_detail(status);
@@ -2336,10 +2410,8 @@ impl Codex {
             title: read_name.then(|| thread_name(&thread["name"])).flatten(),
         });
         if observe_activity {
-            step.events.push(Event::Status {
-                busy: self.activity.is_busy(),
-                detail: self.subagent_detail.clone(),
-            });
+            step.events
+                .push(self.status_event(self.activity.is_busy(), self.subagent_detail.clone()));
         }
         step.events.push(Event::Capabilities(self.capabilities()));
         Ok(())
