@@ -1485,6 +1485,61 @@ fn a_branchs_settings_invalidate_only_the_worktree_it_is_checked_out_in() {
 }
 
 #[test]
+fn the_first_write_after_registration_is_told_from_shared_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = project(directory.path());
+    let [first, linked] = [&project.worktrees[0], &project.worktrees[1]];
+    for (worktree, branch) in [(first, "main"), (linked, "topic")] {
+        std::fs::create_dir_all(&worktree.root).unwrap();
+        std::fs::create_dir_all(&worktree.git_dir).unwrap();
+        std::fs::write(
+            worktree.git_dir.join("HEAD"),
+            format!("ref: refs/heads/{branch}\n"),
+        )
+        .unwrap();
+    }
+    let config = project.common_dir.join("config");
+    let text = "[core]\n\tbare = false\n";
+    std::fs::write(&config, text).unwrap();
+    // Git replaces the file by renaming its lock into place.
+    let write = |text: &str| {
+        let lock = config.with_extension("lock");
+        std::fs::write(&lock, text).unwrap();
+        std::fs::rename(&lock, &config).unwrap();
+    };
+    let start = || {
+        let (wake, woken) = mpsc::sync_channel(1);
+        let monitor = Monitor::start(move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        monitor.configure(vec![Arc::new(project.clone())]);
+        let monitor = (monitor, woken);
+        wait_for(&monitor, project.id, "initial configuration", |change| {
+            change.coverage == Some(true) && change.rescan && change.configuration
+        });
+        monitor
+    };
+
+    let monitor = start();
+    write(&format!(
+        "{text}[branch \"topic\"]\n\tcagents-base = main\n"
+    ));
+    wait_for(&monitor, project.id, "a branch's own setting", |change| {
+        assert!(!change.configuration, "{change:?}");
+        assert!(!change.worktrees.contains(&first.id), "{change:?}");
+        change.references && change.worktrees.contains(&linked.id)
+    });
+    drop(monitor);
+
+    let monitor = start();
+    write("[core]\n\tbare = false\n\tfileMode = false\n");
+    wait_for(&monitor, project.id, "a shared setting", |change| {
+        change.configuration && change.worktrees == BTreeSet::from([first.id, linked.id])
+    });
+}
+
+#[test]
 fn events_from_external_linked_administration_reach_its_worktree() {
     let mut project = project(Path::new("/repo"));
     let linked = &mut project.worktrees[1];
