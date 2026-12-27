@@ -261,6 +261,9 @@ pub(super) fn model_catalog(
             }),
         },
     )?;
+    // As for the report, only a live session's own token reads the accounts.
+    crate::host::agent_execution::caller(host, &authority)
+        .map_err(|error| super::super::agent_acceptance_refusal(error.into()))?;
     let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
     let registry = Store::installation()
         .ok_or_else(|| invalid("Account registry is unavailable".into()))?

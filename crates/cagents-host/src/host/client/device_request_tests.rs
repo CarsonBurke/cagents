@@ -312,6 +312,22 @@ done
     assert_eq!(cached.providers[0].models[0].id, "gpt-6.3-astra");
     assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "start\n");
 
+    // A token no live session holds reads nothing, as for the account report.
+    assert!(
+        client
+            .model_catalog(
+                ModelCatalog {
+                    authority: crate::agent_execution::Authority::session("0".repeat(64)),
+                    provider: Some(Provider::Codex),
+                    account: None,
+                    refresh: true,
+                },
+                None,
+            )
+            .is_err()
+    );
+    assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "start\n");
+
     // Omp's own sign-ins can be named though the registry holds no account
     // for them, as a launch takes them.
     let omp = client

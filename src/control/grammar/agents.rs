@@ -265,8 +265,9 @@ pub struct PromptArgs {
 // Not a doc comment, for the reason `PromptArgs` gives.
 #[derive(Debug, Default, clap::Args)]
 pub struct SettingsArgs {
-    /// Provider model ID, as the chat's model picker lists it; a model the
-    /// provider doesn't offer is refused with the ones it does.
+    /// Model ID or short family name, such as neon, astra or opus, among the
+    /// agent's provider's; see cagents models. A model the provider doesn't
+    /// offer is refused with the ones it does.
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
     /// The provider's effort name for the model, such as low or high.
