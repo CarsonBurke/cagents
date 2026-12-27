@@ -77,14 +77,6 @@ impl WorkspaceView {
         }
     }
 
-    const fn icon(self) -> Icon {
-        match self {
-            Self::SourceControl => Icon::Changes,
-            Self::Files => Icon::Folder,
-            Self::Search => Icon::Search,
-        }
-    }
-
     /// The views an inspector on a Git worktree, or on a plain folder, has.
     fn offered(git: bool) -> Vec<Self> {
         [Self::SourceControl, Self::Files, Self::Search]
@@ -402,6 +394,9 @@ pub enum Action {
         card: CardId,
         view: WorkspaceView,
     },
+    /// Search the files of `card`'s worktree, or go back from that to the
+    /// view it took the place of.
+    ToggleSearch(CardId),
     /// Fold or unfold `card`'s workspace section in that pane only, where
     /// its pane follows no conversation; see
     /// [`Cagents::workspace_folds_in_pane`].
@@ -446,10 +441,19 @@ struct Pane<'a> {
     /// A control shown before the grip while the pointer is on the header
     /// or focus is in it, such as Work's search.
     revealed: Option<Element<'a, Message>>,
-    /// Whether the controls take a line of their own beneath the title, as
-    /// they do where the workspace section heads a card too narrow for both.
-    wraps: bool,
+    /// What the workspace section adds to the card's own header where it
+    /// heads the card.
+    head: Option<Head<'a>>,
     body: Option<Element<'a, Message>>,
+}
+
+/// What the workspace section puts in the card's header, which stays in view
+/// above the sections that scroll.
+struct Head<'a> {
+    /// Beside the actions on the pane's folder, and in their menu.
+    bar: super::inspector_toolbar::Extras<'a>,
+    /// The views of the checkout, on a line of their own over the one shown.
+    tabs: Option<Element<'a, Message>>,
 }
 
 /// The control ID of `card`'s inspector's header for `section`, which a
@@ -474,10 +478,6 @@ pub(super) fn section_chevron_id(card: CardId, section: Section) -> widget::Id {
 /// The room a section header's title keeps from the header's controls, its
 /// button's inset included.
 const HEADER_TITLE_ROOM: f32 = 76.0;
-
-/// The control slots the card's toggle and the fold's chevron take from the
-/// workspace section's own controls where that section heads it.
-const HEAD_SLOTS: usize = 2;
 
 /// The width of a header's row of controls in an inspector `width` wide.
 fn header_row(width: f32) -> f32 {
@@ -587,14 +587,18 @@ impl Cagents {
     /// shows Files; otherwise `card`'s own per-pane view if chosen, falling
     /// back to the window's saved default.
     pub(super) fn workspace_view_for(&self, card: CardId) -> WorkspaceView {
-        let scope = self.work_summary(card).scope;
-        let folder_scope = self
-            .pane_worktree_key(card, &scope)
-            .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
         self.pane_inspectors
             .workspace_view(card)
             .unwrap_or(self.context_sections.workspace_view)
-            .within(!folder_scope)
+            .within(self.lists_git(card))
+    }
+
+    /// Whether `card`'s inspector is on a Git worktree, not a plain folder.
+    fn lists_git(&self, card: CardId) -> bool {
+        let scope = self.work_summary(card).scope;
+        !self
+            .pane_worktree_key(card, &scope)
+            .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key))
     }
 
     /// Whether any visible inspector currently has its Workspace section open
@@ -757,12 +761,12 @@ impl Cagents {
                 if view != WorkspaceView::Search && !self.inspects_checkout(card) {
                     return Task::none();
                 }
-                let scope = self.work_summary(card).scope;
-                let folder_scope = self
-                    .pane_worktree_key(card, &scope)
-                    .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
-                if view == WorkspaceView::SourceControl && folder_scope {
+                if view == WorkspaceView::SourceControl && !self.lists_git(card) {
                     return Task::none();
+                }
+                let from = self.workspace_view_for(card);
+                if view == WorkspaceView::Search && from != view {
+                    self.pane_inspectors.set_searched_from(card, from);
                 }
                 self.pane_inspectors.set_workspace_view(card, view);
                 if self.workspace_folds_in_pane(card) {
@@ -773,6 +777,30 @@ impl Cagents {
                 } else {
                     save_settings = false;
                 }
+            }
+            Action::ToggleSearch(card) => {
+                let searching = self.workspace_open(card)
+                    && self.workspace_view_for(card) == WorkspaceView::Search;
+                if searching {
+                    let view = self
+                        .pane_inspectors
+                        .searched_from(card)
+                        .unwrap_or(WorkspaceView::SourceControl)
+                        .within(self.lists_git(card));
+                    return self.handle_context_section(Action::ShowIn { card, view });
+                }
+                let show = self.handle_context_section(Action::ShowIn {
+                    card,
+                    view: WorkspaceView::Search,
+                });
+                return Task::batch([
+                    show,
+                    // Asked for apart, so the field it goes to is drawn.
+                    cosmic::task::message(Message::FileSearch(
+                        card,
+                        crate::project_search_ui::Action::Field { select: true },
+                    )),
+                ]);
             }
             Action::Commit(card) => {
                 if !self.pane_can_commit(card) {
@@ -1042,19 +1070,12 @@ impl Cagents {
             .nth(1)
             .is_some();
         // A header short of room does without its grip: the section moves
-        // again once the inspector is wider. The workspace's switch is one
-        // control that takes the place of three.
+        // again once the inspector is wider.
         let slots = header_slots(self.pane_inspector_width(card));
         let grips: Vec<Section> = panes
             .iter()
             .filter(|pane| {
-                let controls = pane.controls.len()
-                    + if pane.revealed.is_some() { 2 } else { 0 }
-                    + if pane.section == Section::Workspace {
-                        2
-                    } else {
-                        0
-                    };
+                let controls = pane.controls.len() + if pane.revealed.is_some() { 2 } else { 0 };
                 movable
                     && pane.section != Section::Environment
                     && !headed(pane.section)
@@ -1271,17 +1292,15 @@ impl Cagents {
         );
         widget::column::with_children(vec![
             head_row(disclosure, toggle.into_iter().collect()),
-            self.inspector_bar(card, None),
+            self.inspector_bar(card, None, super::inspector_toolbar::Extras::default()),
         ])
         .width(Length::Fill)
         .into()
     }
 
     /// The workspace section's header where it heads the card: the branch,
-    /// which folds the section, the section's controls and `toggle`, over
-    /// the actions on the pane's folder. The section's controls take a line
-    /// of their own beneath, over what they arrange, where the first has no
-    /// room for them beside the branch, the view switch leading it.
+    /// which folds the section, and `toggle`, over the actions on the pane's
+    /// folder, over the views of the checkout.
     fn workspace_head<'a>(
         &'a self,
         card: CardId,
@@ -1322,37 +1341,26 @@ impl Cagents {
             fold,
         );
         let details = self.context_sections.is_open(Section::Environment);
+        let (bar, tabs) = pane
+            .head
+            .map_or_else(Default::default, |head| (head.bar, head.tabs));
         let mut controls = pane.controls;
-        let bar = self.inspector_bar(card, Some(details));
-        if !pane.wraps {
-            controls.extend(toggle);
-            return widget::column::with_children(vec![head_row(disclosure, controls), bar])
-                .width(Length::Fill)
-                .into();
-        }
-        // The switch at the leading edge, what acts on the view it shows at
-        // the trailing one.
-        controls.insert(1, iced::widget::Space::new().width(Length::Fill).into());
-        widget::column::with_children(vec![
-            head_row(disclosure, toggle.into_iter().collect()),
-            bar,
-            widget::container(
-                widget::row::with_children(controls)
-                    .spacing(space::XXS)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill),
-            )
-            .padding(Padding {
-                top: 0.0,
-                right: design::list::GUTTER,
-                bottom: space::XS,
-                left: design::list::GUTTER,
-            })
+        controls.extend(toggle);
+        widget::column::with_capacity(3)
+            .push(head_row(disclosure, controls))
+            .push(self.inspector_bar(card, Some(details), bar))
+            .push_maybe(tabs.map(|tabs| {
+                widget::container(tabs)
+                    .padding(Padding {
+                        top: 0.0,
+                        right: design::list::GUTTER,
+                        bottom: space::XS,
+                        left: design::list::GUTTER,
+                    })
+                    .width(Length::Fill)
+            }))
             .width(Length::Fill)
-            .into(),
-        ])
-        .width(Length::Fill)
-        .into()
+            .into()
     }
 
     /// The button that leads the card's header: `label` and a chevron after
@@ -1600,7 +1608,7 @@ impl Cagents {
             description: None,
             controls: Vec::new(),
             revealed: None,
-            wraps: false,
+            head: None,
             body: open.then(|| self.environment_section(card, elsewhere.is_some())),
         }
     }
@@ -1692,7 +1700,7 @@ impl Cagents {
             description: None,
             controls: Vec::new(),
             revealed: Some(self.work_header_controls(card)),
-            wraps: false,
+            head: None,
             body: open.then(|| self.work_list(card, false)),
         }
     }
@@ -1805,7 +1813,7 @@ impl Cagents {
             description: count.map(|(_, _, description)| description),
             controls: Vec::new(),
             revealed: None,
-            wraps: false,
+            head: None,
             body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
         })
     }
@@ -1829,7 +1837,7 @@ impl Cagents {
             description: Some(description),
             controls: Vec::new(),
             revealed: None,
-            wraps: false,
+            head: None,
             body: open.then(|| runtime.running_view()),
         })
     }
@@ -1854,7 +1862,7 @@ impl Cagents {
             description: Some(description),
             controls: runtime.schedule_stop_all(now).into_iter().collect(),
             revealed: None,
-            wraps: false,
+            head: None,
             body: open.then(|| runtime.scheduled_view(now)),
         })
     }
@@ -1876,7 +1884,7 @@ impl Cagents {
             )),
             controls: Vec::new(),
             revealed: None,
-            wraps: false,
+            head: None,
             body: open.then(|| self.work_list(card, true)),
         }
     }
@@ -1956,38 +1964,24 @@ impl Cagents {
         } else {
             (None, None)
         };
-        let switch_to = |choice: WorkspaceView| {
-            crate::ui_controls::icon_button(
-                choice.icon(),
-                format!("Show {}", choice.label().to_lowercase()),
-            )
-            .dense()
-            .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(
-                Action::ShowIn { card, view: choice },
-            )))
-        };
-        // One view is not a choice, and draws no switch.
+        // One view is not a choice, and draws nothing to choose with.
         let choice = views.len() > 1;
-        let switch = |whole: bool| -> Option<Element<'_, Message>> {
-            choice.then(|| {
-                if whole {
-                    let choices = views
-                        .iter()
-                        .map(|&choice| switch_to(choice).selected(open && view == choice).into())
-                        .collect();
-                    if heads {
-                        crate::ui_controls::inline_segmented_controls(choices)
-                    } else {
-                        crate::ui_controls::segmented_controls(choices)
-                    }
-                } else {
-                    // Short of room, the title says which view this is and
-                    // the switch offers the next.
-                    let next = views.iter().skip_while(|&&shown| shown != view).nth(1);
-                    switch_to(*next.unwrap_or(&views[0])).into()
-                }
-            })
+        let modal = self.modal_is_open();
+        let show = |view: WorkspaceView| {
+            (!modal).then_some(Message::ContextSection(Action::ShowIn { card, view }))
         };
+        // Searching is something to do in the checkout, not a list of what is
+        // in it, so it is an action, and pressed again goes back to the list.
+        let searching = open && view == WorkspaceView::Search;
+        let search = (choice && views.contains(&WorkspaceView::Search)).then(|| {
+            crate::ui_controls::icon_button(Icon::Search, "Search in files")
+                .id(card_control_id(card, "inspector.search"))
+                .focus_stop()
+                .selected(searching)
+                .on_press_maybe(
+                    (!modal).then_some(Message::ContextSection(Action::ToggleSearch(card))),
+                )
+        });
         // Every open inspector shows its own worktree's changes and files
         // directly, sharing source-control state across panes on the same
         // worktree without focus gating.
@@ -1996,13 +1990,6 @@ impl Cagents {
         let mut tip = None;
         let mut spoken = None;
         let mut controls: Vec<Element<'_, Message>> = Vec::new();
-        let slots = header_slots(self.pane_inspector_width(card));
-        // The card's own header gives the switch another line before it
-        // takes it apart.
-        let wraps_with = |controls: usize| heads && choice && controls + HEAD_SLOTS > slots;
-        let mut wraps = wraps_with(views.len());
-        // Beside the chevron, with a control's width of the title's room.
-        let mut whole_switch = heads || views.len() <= slots;
         let mut body = None;
         let (mut count, mut description) = (count, description);
         if shows_panel && view == WorkspaceView::Search {
@@ -2013,20 +2000,22 @@ impl Cagents {
                     .into(),
             );
         }
+        let map_action = move |action| Message::InspectorSidebar(card, action);
+        let mut bar = super::inspector_toolbar::Extras::default();
+        let mut git_tabs = Vec::new();
         let panel = (shows_panel && view != WorkspaceView::Search)
             .then(|| self.workspace_panel_for(card, view, source));
         if let Some(panel) = panel {
+            git_tabs = panel.tabs;
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
                 title = branch.into();
                 tip = Some(about);
-                // The Uncommitted pill beneath counts the changes.
+                // The Changes tab beneath counts them.
                 (count, description) = (None, None);
             }
-            let mut leading: Vec<Element<'_, Message>> =
-                Vec::with_capacity(panel.controls.len() + 3);
             if let Some(busy) = panel.busy {
-                leading.push(crate::interaction::tooltip(
+                controls.push(crate::interaction::tooltip(
                     widget::container(crate::ui_controls::activity_spinner(
                         design::LEADING_ICON_SIZE as f32,
                         design::accent_color,
@@ -2035,52 +2024,38 @@ impl Cagents {
                     busy,
                 ));
             }
-            let map_action = move |action| Message::InspectorSidebar(card, action);
-            // The card's menu copies the branch of the pane's own checkout.
-            let mut copy_branch = panel
-                .copy_branch
-                .filter(|_| !self.is_its_own_checkout(card, &scope));
-            let mut arrange = panel.controls;
-            // Beside the chevron. A header short of room gives up copying the
-            // branch, some of its title, then how the list is arranged, and
-            // the switch only when what acts on the branch leaves no room.
+            // The remote refuses a push while it has commits to pull, so
+            // there is one next step at a time.
+            let remote = panel.download.or(panel.upload);
             if heads {
-                let beside = usize::from(panel.download.is_some())
-                    + usize::from(panel.upload.is_some())
-                    + arrange.len()
-                    + views.len();
-                // The spinner comes and goes with every read, so it never
-                // moves the controls to another line.
-                wraps = wraps_with(beside);
-                // A line of its own has the title's room besides.
-                if wraps && beside + leading.len() > slots + 2 {
-                    arrange.clear();
+                bar.controls.extend(
+                    panel
+                        .controls
+                        .into_iter()
+                        .chain(remote)
+                        .map(|control| control.map(map_action)),
+                );
+                bar.commands = panel.commands;
+            } else {
+                controls.extend(
+                    remote
+                        .into_iter()
+                        .chain(panel.controls)
+                        .map(|control| control.map(map_action)),
+                );
+                // These act on the checkout this section names, which may not
+                // be the one the card's header does, so they have a menu of
+                // their own. The card's copies the branch of the pane's own.
+                let mut commands = panel.commands;
+                commands.extend(
+                    panel
+                        .copy_branch
+                        .filter(|_| !self.is_its_own_checkout(card, &scope)),
+                );
+                if !commands.is_empty() {
+                    controls.push(self.checkout_menu(card, commands));
                 }
             }
-            let mut wanted = 1
-                + leading.len()
-                + usize::from(copy_branch.is_some())
-                + usize::from(panel.upload.is_some())
-                + arrange.len()
-                + if choice { views.len() } else { 0 };
-            if wanted > slots && copy_branch.take().is_some() {
-                wanted -= 1;
-            }
-            let squeezed = slots + 1;
-            if !heads && wanted > squeezed {
-                wanted -= arrange.len();
-                arrange.clear();
-            }
-            whole_switch = heads || wanted <= squeezed;
-            leading.extend(
-                copy_branch
-                    .into_iter()
-                    .chain(panel.download)
-                    .chain(panel.upload)
-                    .chain(arrange)
-                    .map(move |control| control.map(map_action)),
-            );
-            controls = leading;
             // A failed push or a refused read is said even while the list
             // is folded away. Each part keeps its place in the column, so the
             // list's state survives a notice coming and going.
@@ -2101,12 +2076,62 @@ impl Cagents {
                     .into(),
             );
         }
-        let switch = switch(whole_switch);
-        if wraps {
-            controls.splice(0..0, switch);
-        } else {
-            controls.extend(switch);
+        if shows_panel
+            && choice
+            && view == WorkspaceView::Search
+            && let Some(source) = source
+        {
+            git_tabs = sidebar::inspector_git_tabs(source, sidebar::PanelScope::Pane(card), modal);
         }
+        // A plain folder has its files alone, which need no tab.
+        let tabs = (!git_tabs.is_empty()).then(|| {
+            let files = crate::ui_controls::ViewTab {
+                label: "Files".into(),
+                description: "Files in this worktree".into(),
+                count: None,
+                selected: view == WorkspaceView::Files,
+                id: Some(card_control_id(card, "inspector.files")),
+                on_press: show(WorkspaceView::Files),
+            };
+            crate::ui_controls::pill_tabs(
+                git_tabs
+                    .into_iter()
+                    .map(|tab| {
+                        tab.map(|action| {
+                            Message::InspectorToolbar(super::inspector_toolbar::Action::GitView {
+                                card,
+                                action,
+                            })
+                        })
+                    })
+                    .chain([files])
+                    .collect(),
+            )
+        });
+        let head = if heads {
+            bar.controls.splice(0..0, search.map(Into::into));
+            Some(Head { bar, tabs })
+        } else {
+            // Last, so it stays under the pointer as the menu goes with the
+            // list it is about.
+            controls.extend(search.map(|search| {
+                super::inspector_toolbar::keeps_state(card, "inspector.search", search.dense())
+            }));
+            if let Some(tabs) = tabs {
+                body = Some(
+                    widget::column::with_children(vec![
+                        widget::container(tabs)
+                            .padding([0.0, design::list::GUTTER])
+                            .width(Length::Fill)
+                            .into(),
+                        body.unwrap_or_else(|| iced::widget::Space::new().into()),
+                    ])
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+            None
+        };
         // Folded or searching, the card's header still names the checkout.
         if heads && tip.is_none() {
             let place = self.pane_place(card);
@@ -2144,7 +2169,7 @@ impl Cagents {
             description,
             controls,
             revealed: None,
-            wraps,
+            head,
             body,
         }
     }
@@ -2328,7 +2353,7 @@ impl Cagents {
                     .into_iter()
                     .collect(),
                 revealed: None,
-                wraps: false,
+                head: None,
                 body: open
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
             });
@@ -2346,7 +2371,7 @@ impl Cagents {
                 description: None,
                 controls: vec![dismiss()],
                 revealed: None,
-                wraps: false,
+                head: None,
                 body: open.then(|| {
                     inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
                 }),
@@ -3617,13 +3642,19 @@ pub(super) mod tests {
                     .position(|name| name.contains(needle))
                     .unwrap_or_else(|| panic!("{label}: missing {needle:?} in {labels:?}"))
             };
-            let sc = pos("Show source control");
-            let files = pos("Show files");
-            let search = pos("Show search");
+            let search = pos("Search in files");
+            // The tab shown, Changes, does nothing, so the keyboard passes it.
+            let branch = pos("Everything this branch changed");
             let history = pos("Commit history");
+            let files = pos("Files in this worktree");
+            let subject = pos("Commit subject");
             let phone = pos("Phone");
             assert!(
-                sc < files && files < search && search < history && history < phone,
+                search < branch
+                    && branch < history
+                    && history < files
+                    && files < subject
+                    && subject < phone,
                 "{label}: unexpected focus order: {labels:?}"
             );
         };

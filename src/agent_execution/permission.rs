@@ -14,7 +14,8 @@ use crate::agent::Provider;
 mod claude_live;
 mod launched;
 #[cfg(feature = "host")]
-pub(crate) use claude_live::read_regular_settings_bounded;
+#[doc(hidden)]
+pub use claude_live::read_regular_settings_bounded;
 #[cfg(feature = "host")]
 pub use claude_live::{ClaudeLine, LiveModeOutcome, claude_terminal_mode, read_claude_line};
 pub use launched::LaunchedCeiling;

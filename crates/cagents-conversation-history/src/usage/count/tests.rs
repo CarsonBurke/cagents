@@ -121,6 +121,42 @@ fn only_what_is_new_is_read_also_after_a_restart() {
 }
 
 #[test]
+fn a_count_cut_off_between_saves_goes_on_from_the_last() {
+    let fixture = Fixture::new();
+    for name in ["one.jsonl", "two.jsonl", "six.jsonl"] {
+        fixture.respond(0, name, name, 1);
+    }
+    let each = std::fs::metadata(fixture.transcript(0, "one.jsonl"))
+        .unwrap()
+        .len();
+    let begin = |steps: &[i64]| {
+        let mut counter = fixture.counter();
+        counter
+            .sweep(
+                Sweep {
+                    roots: &fixture.roots,
+                    now_ms: LATER,
+                    ..Sweep::default()
+                },
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        for now_ms in steps {
+            let read = counter.step(*now_ms, &AtomicBool::new(false)).unwrap();
+            assert_eq!(read, Some(each));
+        }
+        counter.store().places().unwrap().len()
+    };
+    assert_eq!(begin(&[LATER]), 0);
+    // Nothing of that was saved, so it is read again. A minute later it is
+    // saved, before the next is read.
+    assert_eq!(begin(&[LATER, LATER + SAVE_MS]), 1);
+    let mut counter = fixture.counter();
+    assert_eq!(fixture.sweep(&mut counter, &[], LATER), 2 * each);
+    assert_eq!(responses(&mut counter), 3);
+}
+
+#[test]
 fn a_deleted_transcript_stays_counted() {
     let fixture = Fixture::new();
     fixture.respond(0, "chat.jsonl", "one", 1);

@@ -1159,7 +1159,9 @@ fn a_rest_that_cannot_be_read_is_asked_for_again() {
 fn a_reader_of_only_the_end_refuses_what_comes_before_it() {
     let fixture = long_conversation();
     let quarter = fixture.bytes.len() as u64 / 4;
-    let mut ending = create_history_ending(&fixture.launch, quarter).unwrap().1;
+    let mut ending = create_history_pages(&fixture.launch, Some(quarter))
+        .unwrap()
+        .1;
     ending.initialize().unwrap();
     let error = loop {
         if let Err(error) = ending.command(Command::LoadEarlier) {
@@ -1167,4 +1169,41 @@ fn a_reader_of_only_the_end_refuses_what_comes_before_it() {
         }
     };
     assert_eq!(error, history::BEFORE_ENDING);
+}
+
+/// Finding the saved title reads the whole transcript, which a reader that only
+/// shows pages must not wait for.
+#[test]
+fn a_reader_of_only_pages_does_not_look_for_the_title() {
+    let fixture = long_conversation();
+    let mut file = std::fs::File::options()
+        .append(true)
+        .open(&fixture.path)
+        .unwrap();
+    writeln!(
+        file,
+        "{}",
+        json!({"type":"custom-title","sessionId":SESSION,"customTitle":"Named by hand",
+            "cwd":fixture.launch.recipe.working_directory})
+    )
+    .unwrap();
+    let opened = |(_, mut adapter): (ProcessSpec, Box<dyn Adapter>)| {
+        let events = adapter.initialize().unwrap().events;
+        let title = events.iter().find_map(|event| match event {
+            Event::Session { title, .. } => title.clone(),
+            _ => None,
+        });
+        let page = events.into_iter().find_map(|event| match event {
+            Event::History { items, .. } => Some(items),
+            _ => None,
+        });
+        (title, page.unwrap())
+    };
+    let (title, page) = opened(create_history_for_start(&fixture.launch).unwrap());
+    assert_eq!(title.as_deref(), Some("Named by hand"));
+    let quarter = fixture.bytes.len() as u64 / 4;
+    for ending in [None, Some(quarter)] {
+        let pages = create_history_pages(&fixture.launch, ending).unwrap();
+        assert_eq!(opened(pages), (None, page.clone()), "{ending:?}");
+    }
 }

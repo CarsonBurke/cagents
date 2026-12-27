@@ -1,9 +1,9 @@
 //! Whole-repository reads that stay cheap on very large checkouts: every
-//! branch tip in one process, ahead/behind counts only for the refs a caller
-//! asks about, and a worktree status that never descends into an untracked or
-//! ignored tree such as `node_modules`.
+//! branch tip in one process, ahead/behind counts only for the commits a
+//! caller asks about, and a worktree status that never descends into an
+//! untracked or ignored tree such as `node_modules`.
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap, hash_map},
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     time::Duration,
@@ -72,23 +72,69 @@ fn parse_ref_tips(output: &[u8]) -> Result<Vec<RefTip>, GitParseError> {
     Ok(tips)
 }
 
-/// Parses `%(refname)%00%(ahead-behind:BASE)%00` records.
-fn parse_divergence(output: &[u8]) -> Result<BTreeMap<OsString, Divergence>, GitParseError> {
-    const FORMAT: &str = "git for-each-ref ahead-behind";
-    let mut counts = BTreeMap::new();
-    for (index, record) in nul_terminated_lines(output).enumerate() {
-        let Some((refname, counts_field)) = record
-            .iter()
-            .position(|byte| *byte == 0)
-            .map(|split| (&record[..split], &record[split + 1..]))
-        else {
-            return Err(malformed(FORMAT, index, "missing ahead-behind field"));
-        };
-        let divergence = parse_counts(counts_field)
-            .ok_or_else(|| malformed(FORMAT, index, "ahead-behind is not two counts"))?;
-        counts.insert(bytes_path(refname).into_os_string(), divergence);
+/// Counts each of `heads` against `base` from `git rev-list --topo-order
+/// --parents` of them all, which may leave out commits every one of them
+/// reaches. Each commit comes after all those that descend from it, so who
+/// reaches it is known by then.
+fn parse_reached(
+    output: &[u8],
+    base: &str,
+    heads: &[&str],
+) -> Result<HashMap<String, Divergence>, GitParseError> {
+    const FORMAT: &str = "git rev-list --parents";
+    // Who reaches a commit: the base in the first bit, then each head.
+    type Reached = Box<[u64]>;
+    let bit = |index: usize| (index / 64, 1_u64 << (index % 64));
+    let nobody = || Reached::from(vec![0; heads.len() / 64 + 1]);
+    let mut waiting = HashMap::<&[u8], Reached>::new();
+    for (index, tip) in std::iter::once(&base).chain(heads).enumerate() {
+        let (word, mask) = bit(index);
+        waiting.entry(tip.as_bytes()).or_insert_with(nobody)[word] |= mask;
     }
-    Ok(counts)
+    let mut commits = HashMap::<Reached, u32>::new();
+    for (index, line) in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .enumerate()
+    {
+        let mut oids = line.split(|byte| *byte == b' ');
+        let by = oids
+            .next()
+            .and_then(|commit| waiting.remove(commit))
+            .ok_or_else(|| malformed(FORMAT, index, "a commit nothing listed reaches"))?;
+        for parent in oids {
+            match waiting.entry(parent) {
+                hash_map::Entry::Occupied(mut known) => {
+                    for (known, by) in known.get_mut().iter_mut().zip(&by) {
+                        *known |= by;
+                    }
+                }
+                hash_map::Entry::Vacant(new) => {
+                    new.insert(by.clone());
+                }
+            }
+        }
+        *commits.entry(by).or_default() += 1;
+    }
+    Ok(heads
+        .iter()
+        .enumerate()
+        .map(|(index, head)| {
+            let (word, mask) = bit(index + 1);
+            let mut counts = Divergence {
+                ahead: 0,
+                behind: 0,
+            };
+            for (by, count) in &commits {
+                match (by[0] & 1 != 0, by[word] & mask != 0) {
+                    (false, true) => counts.ahead += count,
+                    (true, false) => counts.behind += count,
+                    _ => {}
+                }
+            }
+            ((*head).to_owned(), counts)
+        })
+        .collect())
 }
 
 const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
@@ -96,9 +142,14 @@ const COMMIT_FORMAT: &str = "%H%x00%P%x00%s%x00%b%x00";
 /// is all subject.
 const SUBJECT_CHARS: usize = 240;
 
-/// How many times reading commits may fail before those still unread wait for
-/// the next read: enough to find three bad heads among several hundred.
+/// How many times a read of many heads may fail before those that fail are no
+/// longer split: enough to find three bad heads among several hundred.
 const MOST_FAILURES: usize = 32;
+
+/// How many commits one read may count against the default branch. It keeps
+/// their IDs well within what a command may be given as arguments, and the
+/// record of which of them reaches each commit small.
+pub(super) const MOST_COUNTED_TOGETHER: usize = 2048;
 
 /// How long comparing one branch's trees may take. Others wait for it.
 const SIZE_WITHIN: Duration = Duration::from_secs(30);
@@ -156,7 +207,7 @@ fn bytes_path(bytes: &[u8]) -> PathBuf {
     PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// Keeps each argv far below `ARG_MAX`; refs are listed as patterns.
+/// Keeps each argv far below `ARG_MAX`.
 fn ref_batches(refs: &[OsString]) -> impl Iterator<Item = &[OsString]> {
     const BUDGET: usize = 32 * 1024;
     let mut remaining = refs;
@@ -191,6 +242,46 @@ fn waits_for_later(error: &RepositoryError) -> bool {
             || failure.signal.is_some())
 }
 
+fn exceeds_output(error: &RepositoryError) -> bool {
+    matches!(error, RepositoryError::Process(failure)
+        if failure.kind == ProcessFailureKind::OutputLimit)
+}
+
+/// Reads every batch, and one that fails again in halves, so that a bad head
+/// is found in a few reads and costs the others nothing. Returns the batches
+/// given up on, none of which was read even in part, and why. Those are bad
+/// heads, what still failed after [`MOST_FAILURES`], and everything left once
+/// a failure says to stop.
+fn read_in_halves<'b, T>(
+    mut waiting: Vec<&'b [T]>,
+    cancellation: &CancellationToken,
+    mut read: impl FnMut(&'b [T]) -> Result<(), RepositoryError>,
+) -> (Vec<&'b [T]>, Option<RepositoryError>) {
+    let mut unread = Vec::new();
+    let mut failed = None;
+    let mut failures = 0;
+    while let Some(batch) = waiting.pop() {
+        let Err(error) = read(batch) else {
+            continue;
+        };
+        failures += 1;
+        if waits_for_later(&error) || cancellation.is_cancelled() {
+            waiting.push(batch);
+            failed = Some(error);
+            break;
+        }
+        if batch.len() > 1 && failures < MOST_FAILURES {
+            let (first, rest) = batch.split_at(batch.len() / 2);
+            waiting.extend([rest, first]);
+        } else {
+            unread.push(batch);
+            failed = Some(error);
+        }
+    }
+    unread.extend(waiting);
+    (unread, failed)
+}
+
 pub(super) struct Census<'a, E> {
     git: &'a RepositoryService<E>,
 }
@@ -217,39 +308,6 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
                     .map(OsString::from),
             )
             .parse(cancellation, parse_ref_tips)
-    }
-
-    /// Ahead/behind of each of `refs` (full ref names) against `base`, in as
-    /// few processes as the argument budget allows. Refs that do not exist are
-    /// absent from the result.
-    pub(super) fn divergence(
-        &self,
-        repository: &Path,
-        base: &str,
-        refs: &[OsString],
-        cancellation: &CancellationToken,
-    ) -> Result<BTreeMap<OsString, Divergence>, RepositoryError> {
-        let mut counts = BTreeMap::new();
-        let format = format!("--format=%(refname)%00%(ahead-behind:{base})%00");
-        for batch in ref_batches(refs) {
-            let parsed = self
-                .git
-                .query(
-                    repository,
-                    ["for-each-ref".into(), OsString::from(&format)]
-                        .into_iter()
-                        .chain(batch.iter().cloned()),
-                )
-                .parse(cancellation, parse_divergence)?;
-            // A pattern also matches refs below it (`refs/heads/fix` matches
-            // `refs/heads/fix/a`); keep exactly the refs asked about.
-            counts.extend(
-                parsed
-                    .into_iter()
-                    .filter(|(refname, _)| batch.contains(refname)),
-            );
-        }
-        Ok(counts)
     }
 
     /// Ahead/behind of a single revision, such as a detached worktree's head.
@@ -286,6 +344,121 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         })
     }
 
+    /// Ahead/behind of each of `heads`, in three processes for every
+    /// [`MOST_COUNTED_TOGETHER`]. They are commits rather than refs, since Git
+    /// looks a ref up again while counting, when it may have moved. One whose
+    /// history is damaged is found by halves and counted alone. All those
+    /// read together are, when they are too far apart to list or the read
+    /// takes too long. The result lacks heads that are not here, those Git
+    /// cannot count, and any left when it was cancelled.
+    pub(super) fn revisions_divergence(
+        &self,
+        repository: &Path,
+        base: &str,
+        heads: &[&str],
+        cancellation: &CancellationToken,
+    ) -> HashMap<String, Divergence> {
+        let missing = if heads.len() > 1 {
+            self.missing(repository, heads.iter().copied(), cancellation)
+                .unwrap_or_else(|error| {
+                    tracing::debug!(%error, "which commits are here could not be read at once");
+                    BTreeSet::new()
+                })
+        } else {
+            BTreeSet::new()
+        };
+        let heads = heads
+            .iter()
+            .copied()
+            .filter(|head| !missing.contains(*head))
+            .collect::<Vec<_>>();
+        let mut counts = HashMap::new();
+        let mut alone = Vec::new();
+        let (unread, failed) = read_in_halves(
+            heads.chunks(MOST_COUNTED_TOGETHER).collect(),
+            cancellation,
+            |batch| {
+                if let [head] = batch {
+                    alone.push(*head);
+                    return Ok(());
+                }
+                match self.counted_together(repository, base, batch, cancellation) {
+                    Ok(counted) => counts.extend(counted),
+                    // Only a long walk ends so, and each half with an old
+                    // commit in it would take one as long.
+                    Err(error)
+                        if !cancellation.is_cancelled()
+                            && (exceeds_output(&error) || waits_for_later(&error)) =>
+                    {
+                        tracing::debug!(%error, commits = batch.len(), "counting commits one at a time");
+                        alone.extend(batch);
+                    }
+                    Err(error) => return Err(error),
+                }
+                Ok(())
+            },
+        );
+        alone.extend(unread.into_iter().flatten().copied());
+        if let Some(error) = failed {
+            tracing::debug!(%error, commits = alone.len(), "counting some commits one at a time");
+        }
+        for head in alone {
+            if cancellation.is_cancelled() {
+                break;
+            }
+            match self.revision_divergence(repository, base, head, cancellation) {
+                Ok(count) => {
+                    counts.insert(head.to_owned(), count);
+                }
+                Err(error) => tracing::debug!(%error, head, "a commit could not be counted"),
+            }
+        }
+        counts
+    }
+
+    /// Ahead/behind of each of `heads`, all of which are here, in two
+    /// processes. It fails when they and `base` are more commits apart than
+    /// one read may list.
+    fn counted_together(
+        &self,
+        repository: &Path,
+        base: &str,
+        heads: &[&str],
+        cancellation: &CancellationToken,
+    ) -> Result<HashMap<String, Divergence>, RepositoryError> {
+        // What all of them reach counts for none, and is most of a history.
+        // Unrelated histories share nothing to leave out. This command takes
+        // commits only as arguments.
+        let shared = self
+            .git
+            .query(
+                repository,
+                ["merge-base", "--octopus", "--end-of-options", base]
+                    .into_iter()
+                    .chain(heads.iter().copied()),
+            )
+            .local_objects()
+            .matching(cancellation)?
+            .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+            .unwrap_or_default();
+        let mut listed = [base]
+            .into_iter()
+            .chain(heads.iter().copied())
+            .flat_map(|tip| [tip, "\n"])
+            .collect::<String>();
+        for commit in shared.lines() {
+            listed.extend(["^", commit, "\n"]);
+        }
+        self.git
+            .query(
+                repository,
+                ["rev-list", "--topo-order", "--parents", "--stdin"],
+            )
+            .local_objects()
+            .stdin(listed)
+            .parse(cancellation, |output| parse_reached(output, base, heads))
+    }
+
     /// Every commit one of `heads` reaches and `base` doesn't, in as few
     /// processes as the argument budget allows. A head that is not here is
     /// passed over, and one Git fails on, such as for a damaged commit or too
@@ -299,33 +472,14 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
         cancellation: &CancellationToken,
     ) -> Result<Log, RepositoryError> {
         let refs = heads.iter().map(OsString::from).collect::<Vec<_>>();
-        let mut waiting = ref_batches(&refs).collect::<Vec<_>>();
         let mut log = Log::default();
-        let mut failed = None;
-        let mut failures = 0;
-        while let Some(batch) = waiting.pop() {
-            let error = match self.log_beyond(repository, base, batch, cancellation) {
-                Ok(read) => {
-                    log.commits.extend(read);
-                    continue;
-                }
-                Err(error) => error,
-            };
-            failures += 1;
-            if waits_for_later(&error) || cancellation.is_cancelled() {
-                waiting.push(batch);
-                failed = Some(error);
-                break;
-            }
-            if batch.len() > 1 && failures < MOST_FAILURES {
-                let (first, rest) = batch.split_at(batch.len() / 2);
-                waiting.extend([rest, first]);
-            } else {
-                log.unread.extend(names(batch));
-                failed = Some(error);
-            }
-        }
-        log.unread.extend(waiting.into_iter().flat_map(names));
+        let (unread, failed) =
+            read_in_halves(ref_batches(&refs).collect(), cancellation, |batch| {
+                log.commits
+                    .extend(self.log_beyond(repository, base, batch, cancellation)?);
+                Ok(())
+            });
+        log.unread.extend(unread.into_iter().flat_map(names));
         match failed {
             Some(error) if log.unread.len() == refs.len() => Err(error),
             Some(error) => {
@@ -444,10 +598,10 @@ impl<'a, E: ProcessExecutor> Census<'a, E> {
     /// Which of `oids` are not here, asked in one process however many there
     /// are. Asking about a commit that is not here any other way is a failed
     /// command each time.
-    pub(super) fn missing(
+    pub(super) fn missing<'o>(
         &self,
         repository: &Path,
-        oids: &BTreeSet<&str>,
+        oids: impl IntoIterator<Item = &'o str>,
         cancellation: &CancellationToken,
     ) -> Result<BTreeSet<String>, RepositoryError> {
         // Anything but an object's name would be read as a revision, or as
@@ -660,56 +814,40 @@ mod tests {
     }
 
     #[test]
-    fn divergence_keeps_non_utf8_names_without_aliasing_supported_refs() {
-        let mut output = "refs/heads/main\x000 0\0\nrefs/heads/legacy-\u{fffd}\x001 2\0\n"
-            .as_bytes()
-            .to_vec();
-        // Keep the invalid name last so a lossy key would overwrite the
-        // literal replacement-character branch's counts.
-        output.extend_from_slice(b"refs/heads/legacy-\xff\x009 77\0\n");
-        let counts = parse_divergence(&output).unwrap();
-        assert_eq!(counts.len(), 3);
+    fn commits_reached_by_many_heads_are_counted_for_each() {
+        let oid = |index: usize| format!("{index:040x}");
+        // Each head adds one commit to a line the base is at the end of, and
+        // leaves it one commit earlier than the head before it did.
+        let (base, count) = (oid(1000), 150);
+        let heads = (0..count).map(|head| oid(2000 + head)).collect::<Vec<_>>();
+        let mut output = String::new();
+        for (index, head) in heads.iter().enumerate() {
+            output += &format!("{head} {}\n", oid(1000 - index));
+        }
+        for index in (1000 - count..=1000).rev() {
+            output += &format!("{} {}\n", oid(index), oid(index - 1));
+        }
+        let mut asked = heads.iter().map(String::as_str).collect::<Vec<_>>();
+        asked.push(&base);
+        let counts = parse_reached(output.as_bytes(), &base, &asked).unwrap();
+        for (index, head) in heads.iter().enumerate() {
+            assert_eq!(
+                counts[head],
+                Divergence {
+                    ahead: 1,
+                    behind: index as u32
+                }
+            );
+        }
         assert_eq!(
-            counts[OsStr::new("refs/heads/main")],
+            counts[&base],
             Divergence {
                 ahead: 0,
                 behind: 0
             }
         );
-        assert_eq!(
-            counts[OsStr::new("refs/heads/legacy-\u{fffd}")],
-            Divergence {
-                ahead: 1,
-                behind: 2
-            }
-        );
-        assert_eq!(
-            counts[bytes_path(b"refs/heads/legacy-\xff").as_os_str()],
-            Divergence {
-                ahead: 9,
-                behind: 77
-            }
-        );
-    }
-
-    #[test]
-    fn divergence_counts_parse_per_ref() {
-        let counts = parse_divergence(b"refs/heads/a\x009 77\0\nrefs/heads/b\x000 0\0\n").unwrap();
-        assert_eq!(
-            counts[OsStr::new("refs/heads/a")],
-            Divergence {
-                ahead: 9,
-                behind: 77
-            }
-        );
-        assert_eq!(
-            counts[OsStr::new("refs/heads/b")],
-            Divergence {
-                ahead: 0,
-                behind: 0
-            }
-        );
-        assert!(parse_divergence(b"refs/heads/a\x00nine\0\n").is_err());
+        // A listing that is not the one asked for is not counted.
+        assert!(parse_reached(format!("{A} {B}\n").as_bytes(), &base, &asked).is_err());
     }
 
     #[test]
@@ -962,8 +1100,7 @@ mod tests {
         let service = RepositoryService::system("git");
         let census = Census::new(&service);
         let cancellation = CancellationToken::new();
-        // This is also the board's per-ref compare fallback. Distinct
-        // counts prove the Git revision argument retained the invalid byte.
+        // Distinct counts prove the Git revision argument retained the invalid byte.
         assert_eq!(
             census
                 .revision_divergence(root, &base, &raw_ref, &cancellation)
@@ -990,6 +1127,139 @@ mod tests {
             ]),
             [raw_ref.as_encoded_bytes(), b"\n"].concat()
         );
+    }
+
+    /// The Work board takes a branch that adds no commit to the default branch
+    /// for one it holds. Git must say the same of both wherever what a commit
+    /// descends from is not simply what it records.
+    #[test]
+    fn a_commit_adds_nothing_exactly_where_the_base_holds_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = |root: &Path, date: &str, arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(root)
+                .args(["-c", "user.name=Test", "-c", "user.email=me@example.com"])
+                .args(["-c", "init.defaultBranch=main"])
+                .args(arguments)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_COMMITTER_DATE", date)
+                .env("GIT_AUTHOR_DATE", date)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {arguments:?}: {output:?}");
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let origin = directory.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        let day = |day: i64| format!("{} +0000", 1_700_000_000 + day * 86_400);
+        git(&origin, &day(0), &["init", "-q"]);
+        let tree = git(&origin, &day(0), &["write-tree"]);
+        let commit = |date: i64, parents: &[&str]| {
+            let mut arguments = vec!["commit-tree", tree.as_str(), "-m", "a commit"];
+            arguments.extend(parents.iter().flat_map(|parent| ["-p", parent]));
+            git(&origin, &day(date), &arguments)
+        };
+        let branch = |name: &str, commit: &str| {
+            git(
+                &origin,
+                &day(0),
+                &["update-ref", &format!("refs/heads/{name}"), commit],
+            );
+        };
+        // The default branch goes on for a while from clocks that run far
+        // ahead and behind, more than a walk by date forgives.
+        let root = commit(0, &[]);
+        let landed = commit(900, &[&root]);
+        let mut main = commit(1, &[&root, &landed]);
+        for step in 0..20 {
+            main = commit(if step % 7 == 0 { 800 } else { -step }, &[&main]);
+        }
+        let open = commit(-900, &[&landed]);
+        for (name, commit) in [
+            ("main", &main),
+            ("root", &root),
+            ("landed", &landed),
+            ("open", &open),
+            ("same", &main),
+        ] {
+            branch(name, commit);
+        }
+        let names = ["root", "landed", "open", "same"];
+        let service = RepositoryService::system("git");
+        let census = Census::new(&service);
+        let cancellation = CancellationToken::new();
+        // Which of the branches the default branch holds, once every way of
+        // asking agrees.
+        let held = |repository: &Path| {
+            let tip = |name: &str| {
+                git(
+                    repository,
+                    &day(0),
+                    &["rev-parse", &format!("refs/heads/{name}")],
+                )
+            };
+            let base = tip("main");
+            let tips = names.map(tip);
+            let together = census.revisions_divergence(
+                repository,
+                &base,
+                &tips
+                    .each_ref()
+                    .map(String::as_str)
+                    .into_iter()
+                    .chain([B])
+                    .collect::<Vec<_>>(),
+                &cancellation,
+            );
+            assert!(!together.contains_key(B), "a missing commit has no counts");
+            names
+                .into_iter()
+                .filter(|name| {
+                    let head = tip(name);
+                    let alone = census
+                        .revision_divergence(repository, &base, &head, &cancellation)
+                        .unwrap();
+                    let held = census
+                        .is_ancestor(repository, &head, &base, &cancellation)
+                        .unwrap();
+                    assert_eq!(together[&head].ahead == 0, held, "{name} among others");
+                    assert_eq!(alone, together[&head], "{name} alone");
+                    held
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(held(&origin), ["root", "landed", "same"]);
+        git(&origin, &day(0), &["commit-graph", "write", "--reachable"]);
+        assert_eq!(held(&origin), ["root", "landed", "same"]);
+
+        // A shallow clone lacks what connects them.
+        let shallow = directory.path().join("shallow");
+        git(
+            directory.path(),
+            &day(0),
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                "--depth=2",
+                "--no-single-branch",
+                &format!("file://{}", origin.display()),
+                shallow.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(held(&shallow), ["same"]);
+
+        // A replaced commit descends from what its replacement does.
+        git(&origin, &day(0), &["replace", "--graft", &main, &open]);
+        assert_eq!(held(&origin), ["root", "landed", "open", "same"]);
+        git(&origin, &day(0), &["replace", "-d", &main]);
+        fs::write(origin.join(".git/info/grafts"), format!("{main} {root}\n")).unwrap();
+        assert_eq!(held(&origin), ["root", "same"]);
     }
 
     /// Exercises the real Git commands against a throwaway repository with a
@@ -1107,34 +1377,6 @@ mod tests {
             Some(fs::canonicalize(&linked).unwrap())
         );
 
-        let counts = census
-            .divergence(
-                &root,
-                "refs/remotes/origin/main",
-                &["refs/heads/main".into(), "refs/heads/missing".into()],
-                &cancellation,
-            )
-            .unwrap();
-        assert_eq!(
-            counts.get(OsStr::new("refs/heads/main")),
-            Some(&Divergence {
-                ahead: 1,
-                behind: 0
-            })
-        );
-        assert!(!counts.contains_key(OsStr::new("refs/heads/missing")));
-        // The per-ref fallback for Git older than 2.41 agrees.
-        assert_eq!(
-            census
-                .revision_divergence(
-                    &root,
-                    "refs/remotes/origin/main",
-                    "refs/heads/main",
-                    &cancellation
-                )
-                .unwrap(),
-            counts[OsStr::new("refs/heads/main")]
-        );
         assert_eq!(
             census
                 .revision_divergence(&root, "refs/remotes/origin/main", &main.oid, &cancellation)

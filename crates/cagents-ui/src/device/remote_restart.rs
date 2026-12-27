@@ -3,10 +3,7 @@
 //! so this runs the device's own `cagents daemon restart` over SSH. What the
 //! device replies is shown to a person or handed back to it, never run here.
 
-use super::{
-    Device, lone_ssh, remote_cli_command,
-    ssh_diagnostics::{ssh_reason, telling_lines},
-};
+use super::{Device, lone_ssh, remote_cli_command, ssh_reason, telling_lines};
 use crate::daemon::restart::{CHECK_ARGUMENTS, CONFIRM_ARGUMENTS, Review};
 use serde_json::Value;
 use std::{

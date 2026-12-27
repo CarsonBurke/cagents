@@ -3746,6 +3746,7 @@ impl Handle {
         limits: &BTreeMap<TerminalId, UsageLimit>,
     ) -> Result<(Option<u64>, bool), String> {
         let live = directory::live_sessions(host);
+        let hosted = host.chat_presentation().live_availabilities();
         let (pending, released, heads, pending_lineages, lineages) = {
             let mut registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             let lineages = registry.session_lineages(live.iter().map(|entry| entry.id))?;
@@ -3755,12 +3756,18 @@ impl Handle {
             // Feedback for an author whose conversation was reopened, as a
             // daemon restart does, follows it to its new session.
             registry.retarget_exact_messages_preferring(&retarget_live, &preferred_live)?;
-            let (pending, released) = registry.delivery_heads(super::now())?;
+            // One that has neither a conversation nor an agent here can take
+            // nothing until it has, which wakes the courier.
+            let hosted = registry.session_lineages(hosted.iter().map(|(id, ..)| *id))?;
+            let reachable = registry.reachable_recipients(&hosted.into_values().collect())?;
+            let (pending, released) = registry.delivery_heads(super::now(), &reachable)?;
             let heads = registry.reconcile_message_attention(super::now())?;
             let pending_lineages = registry.pending_message_lineages()?;
             (pending, released, heads, pending_lineages, lineages)
         };
         let notifications = host.services().notifications();
+        // What waits for one that is away can name the session it is for.
+        let no_mail = pending_lineages.is_empty();
         let mut due = released;
         if let Some(notifications) = notifications {
             let events = terminal_attention(
@@ -3791,7 +3798,9 @@ impl Handle {
         if pending.is_empty() {
             let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
             state.unreopenable.clear();
-            state.preferred_targets.clear();
+            if no_mail {
+                state.preferred_targets.clear();
+            }
             return Ok((due, false));
         }
         let pending_keys: BTreeSet<(Lineage, Option<TerminalId>)> = pending

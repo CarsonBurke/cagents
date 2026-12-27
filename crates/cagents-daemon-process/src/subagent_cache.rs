@@ -11,10 +11,10 @@
 //! where one decides. It outranks an agent definition's own `cacheTtl` too,
 //! just as Claude Code's setting does. Terminals and native chats ask as they
 //! start the process, and nothing saved with the session keeps the answer.
-use super::{SUBAGENT_CACHE_DEFAULT_ENV, SUBAGENT_CACHE_ENV};
-use crate::agent_execution::permission::read_regular_settings_bounded;
-use crate::chat::{claude_launch_homes, claude_permission_settings_files};
-use crate::model::LaunchRecipe;
+use cagents::agent::claude::{SUBAGENT_CACHE_DEFAULT_ENV, SUBAGENT_CACHE_ENV};
+use cagents::agent_execution::permission::read_regular_settings_bounded;
+use cagents::chat::{claude_launch_homes, claude_permission_settings_files};
+use cagents::model::LaunchRecipe;
 use serde_json::Value;
 use std::path::Path;
 
@@ -180,7 +180,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let root = crate::test_fixture::tempdir().unwrap();
+            let root = cagents::test_fixture::tempdir().unwrap();
             let project = root.path().join("work/project");
             for directory in ["home/.claude", "account", "work/project"] {
                 fs::create_dir_all(root.path().join(directory)).unwrap();
@@ -241,7 +241,7 @@ mod tests {
 
         // Every managed account withholds the provider selectors, which
         // chooses nothing. Withholding the lifetime itself does.
-        for name in crate::account::credential_overrides(crate::agent::Provider::Claude) {
+        for name in cagents::account::credential_overrides(cagents::agent::Provider::Claude) {
             fixture.launch.unset_environment.insert((*name).into());
         }
         assert_eq!(fixture.variables(), HOUR);

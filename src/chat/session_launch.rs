@@ -722,7 +722,8 @@ pub(super) fn launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<Strin
         .filter(|value| !value.is_empty())
 }
 
-pub(crate) fn claude_launch_homes(
+#[doc(hidden)]
+pub fn claude_launch_homes(
     recipe: &LaunchRecipe,
 ) -> Option<(Option<std::path::PathBuf>, std::path::PathBuf)> {
     let resolve = |path: std::path::PathBuf| {
@@ -747,7 +748,9 @@ pub(crate) fn claude_launch_homes(
 /// and `CLAUDE_CODE_MANAGED_SETTINGS_PATH`). Returns `Err(())` if an expected
 /// directory (such as `managed-settings.d`) cannot be enumerated.
 #[cfg(feature = "host")]
-pub(crate) fn claude_permission_settings_files(
+#[doc(hidden)]
+#[allow(clippy::result_unit_err)]
+pub fn claude_permission_settings_files(
     recipe: &LaunchRecipe,
     session_root: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>, ()> {

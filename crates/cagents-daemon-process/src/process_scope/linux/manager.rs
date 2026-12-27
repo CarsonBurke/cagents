@@ -44,11 +44,11 @@ fn busctl(arguments: &[&str], deadline: Instant) -> io::Result<Vec<Value>> {
         .stderr(Stdio::null());
     // SAFETY: only the existing close_range syscall runs after fork.
     unsafe {
-        command.pre_exec(crate::daemon::seal_inherited_descriptors);
+        command.pre_exec(cagents::daemon::seal_inherited_descriptors);
     }
     // Held until the final wait, so a retained actor's orphan sweep leaves
     // this status to us.
-    let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
+    let (mut child, _registration) = crate::adopted_orphans::spawn_owned(&mut command)?;
     let mut stdout = child.stdout.take().expect("busctl stdout is piped");
     // A reply can outgrow the pipe: read it while busctl runs.
     let reader = thread::spawn(move || {

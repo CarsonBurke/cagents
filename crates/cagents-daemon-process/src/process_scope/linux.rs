@@ -32,7 +32,7 @@ fn cgroup(pid: u32) -> io::Result<String> {
 fn manager_runtime() -> std::path::PathBuf {
     // The OS user manager is independent of cagents' isolated application/test
     // runtime namespace and the provider's account environment.
-    crate::user_runtime::user_manager_runtime()
+    cagents::user_runtime::user_manager_runtime()
 }
 
 fn manager_socket() -> std::path::PathBuf {
@@ -65,8 +65,8 @@ impl ManagerNamespace {
     }
 
     fn connect_at(path: &Path) -> io::Result<Self> {
-        crate::secure_file::reject_symlink_components(path)?;
-        Self::from_connection(connect_nonblocking(path)?, crate::daemon::current_uid())
+        cagents::secure_file::reject_symlink_components(path)?;
+        Self::from_connection(connect_nonblocking(path)?, cagents::daemon::current_uid())
     }
 
     fn from_connection(connection: UnixStream, uid: u32) -> io::Result<Self> {
@@ -169,10 +169,10 @@ impl ManagerNamespace {
 fn fixture_enrollment_admission(
     path: &Path,
     timeout: Duration,
-) -> io::Result<crate::instance::OwnedLock> {
+) -> io::Result<cagents::instance::OwnedLock> {
     let deadline = Instant::now() + timeout;
     loop {
-        match crate::instance::owned_lock(path, libc::LOCK_EX | libc::LOCK_NB) {
+        match cagents::instance::owned_lock(path, libc::LOCK_EX | libc::LOCK_NB) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
@@ -660,7 +660,7 @@ fn scope_request(unit: &str, pid: u32, properties: &[&str]) -> Command {
     // SAFETY: only the existing close_range syscall runs after fork. In
     // particular busctl never receives the holder's IPC or cwd capabilities.
     unsafe {
-        command.pre_exec(crate::daemon::seal_inherited_descriptors);
+        command.pre_exec(cagents::daemon::seal_inherited_descriptors);
     }
     command
 }
@@ -680,7 +680,7 @@ impl std::error::Error for Refused {}
 /// Wait for the owned helper's exit notification, keeping the caller's
 /// deadline. Fall back to checking the child if its pidfd cannot be observed.
 fn wait_for_scope_call(child: &mut Child, deadline: Instant) -> io::Result<Option<ExitStatus>> {
-    if let Ok(pin) = crate::pinned_process::PinnedChild::of(child)
+    if let Ok(pin) = cagents::pinned_process::PinnedChild::of(child)
         && let Ok(true) = pin
             .process()
             .wait_for_exit(deadline.saturating_duration_since(Instant::now()))
@@ -707,7 +707,7 @@ fn enroll_with(
     let deadline = started + timeout;
     // Held until this function's final wait. A retained actor's orphan sweep
     // must not consume the status this scope request is waiting for.
-    let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(&mut command)?;
+    let (mut child, _registration) = crate::adopted_orphans::spawn_owned(&mut command)?;
     match wait_for_scope_call(&mut child, deadline)? {
         Some(status) if status.success() => {}
         Some(status) => return Err(io::Error::other(Refused(status))),
@@ -775,7 +775,7 @@ fn confirm_scope_membership(
 fn scope_start_job(mut stdout: impl AsFd + Read) -> Option<u64> {
     // The helper has exited and its single reply fits in one bounded read.
     // A concurrent fork can still retain the write end until it execs.
-    crate::descriptor::set_nonblocking(stdout.as_fd()).ok()?;
+    cagents::descriptor::set_nonblocking(stdout.as_fd()).ok()?;
     let mut reply = [0; 512];
     let length = stdout.read(&mut reply).ok()?;
     parse_scope_start_job(&reply[..length])
@@ -1255,7 +1255,7 @@ mod tests {
     #[test]
     fn kernel_peer_identity_refuses_an_unowned_connection_before_requesting() {
         let (connection, _peer) = UnixStream::pair().unwrap();
-        let wrong_uid = crate::daemon::current_uid().wrapping_add(1);
+        let wrong_uid = cagents::daemon::current_uid().wrapping_add(1);
         let proof = ManagerNamespace::from_connection(connection, wrong_uid);
         assert!(proof.is_err());
         with_verified_manager::<()>(proof, |_| panic!("wrong peer must not receive a request"))
@@ -1265,7 +1265,7 @@ mod tests {
     #[test]
     fn real_same_namespace_peer_is_proved_or_optional_kernel_support_fails_closed() {
         let (connection, _peer) = UnixStream::pair().unwrap();
-        let proof = ManagerNamespace::from_connection(connection, crate::daemon::current_uid());
+        let proof = ManagerNamespace::from_connection(connection, cagents::daemon::current_uid());
         match proof {
             Ok(proof) => {
                 let peer = proof.peer.as_raw_fd();
@@ -1302,9 +1302,9 @@ mod tests {
     fn private_peer_connection_is_nonblocking_without_a_manager_request() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fixture.sock");
-        let listener = crate::descriptor::bind(&path).unwrap();
+        let listener = cagents::descriptor::bind(&path).unwrap();
         let connection = connect_nonblocking(&path).unwrap();
-        let (_accepted, _) = crate::descriptor::accept(&listener).unwrap();
+        let (_accepted, _) = cagents::descriptor::accept(&listener).unwrap();
         // SAFETY: F_GETFL only observes the owned socket's status flags.
         let flags = unsafe { libc::fcntl(connection.as_raw_fd(), libc::F_GETFL) };
         assert_ne!(flags, -1);
@@ -1317,7 +1317,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("manager.sock");
         assert!(HostedScope::for_manager(&path).unwrap().is_none());
-        let listener = crate::descriptor::bind(&path).unwrap();
+        let listener = cagents::descriptor::bind(&path).unwrap();
         // Leave the socket inode behind but disable listening even if a
         // concurrent fork still holds a copy of the close-on-exec descriptor.
         // SAFETY: the listener owns this live socket throughout shutdown.
@@ -1476,16 +1476,15 @@ mod tests {
 
     #[test]
     fn scope_call_wait_reaps_the_owned_helper_and_returns_its_status() {
-        let (mut child, _registration) = crate::daemon::adopted_orphans::spawn_owned(
-            Command::new("/bin/sh").args(["-c", "exit 23"]),
-        )
-        .unwrap();
+        let (mut child, _registration) =
+            crate::adopted_orphans::spawn_owned(Command::new("/bin/sh").args(["-c", "exit 23"]))
+                .unwrap();
         let pid = child.id();
         let status = wait_for_scope_call(&mut child, Instant::now() + Duration::from_secs(2))
             .unwrap()
             .expect("scope helper exited before the deadline");
         assert_eq!(status.code(), Some(23));
-        assert!(crate::pinned_process::PinnedChild::of_pid(pid).is_err());
+        assert!(cagents::pinned_process::PinnedChild::of_pid(pid).is_err());
     }
 
     #[test]

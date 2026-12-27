@@ -1850,14 +1850,17 @@ pub fn create_history(launch: &Launch) -> Result<(ProcessSpec, Box<dyn Adapter>)
     create_history_for_start(launch).map_err(|error| error.to_string())
 }
 
-/// A reader of about the last `bytes` of a saved Claude conversation. It fails
-/// rather than show a page that needs anything earlier; [`create_history`]
-/// reads those.
-pub fn create_claude_history_ending(
+/// A reader of only the pages of a saved Claude conversation. Unlike
+/// [`create_history`], it doesn't say the conversation's saved title, which
+/// takes a read of the whole transcript however little of it a page needs.
+///
+/// With an `ending`, it reads about that many of the last bytes, and fails
+/// rather than show a page that needs anything earlier; one without reads those.
+pub fn create_claude_history_pages(
     launch: &Launch,
-    bytes: u64,
+    ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
-    claude::create_history_ending(launch, bytes).map_err(|error| error.to_string())
+    claude::create_history_pages(launch, ending).map_err(|error| error.to_string())
 }
 
 /// How much of the end of a Claude transcript of `length` bytes to try before

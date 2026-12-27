@@ -1868,8 +1868,10 @@ impl Server {
             self.reads = Some(reads.clone());
             let mut orphans = OrphanSweep::new(children);
             let mut child_exited = false;
+            let mut trim = crate::heap::Trim::default();
             'serve: loop {
                 orphans.run_if_due(std::mem::take(&mut child_exited));
+                trim.run_if_due();
                 self.finish_inputs();
                 reads.announce_when_readable(&self.actor);
                 if !self.installed && disconnected(&startup)? {
@@ -1902,7 +1904,10 @@ impl Server {
                 });
                 // Input completion and the Store becoming available have no
                 // wakeup of their own. Poll only when a caller needs either.
-                let mut wait = orphans.until_due();
+                let mut wait = [orphans.until_due(), trim.until_due()]
+                    .into_iter()
+                    .flatten()
+                    .min();
                 if !self.pending.is_empty() || reads.needs_refresh() {
                     wait = Some(wait.map_or(INPUT_COMPLETION_POLL, |wait| {
                         wait.min(INPUT_COMPLETION_POLL)
@@ -1960,7 +1965,14 @@ impl Server {
                         continue;
                     }
                     let revision = self.revision();
+                    let settled = (self.installed, self.closed_snapshot.is_some());
                     let response = self.invoke(request);
+                    // Reading the saved conversation, and closing it, leave
+                    // free memory all over the heap of a helper that may then
+                    // wait for days.
+                    if (self.installed, self.closed_snapshot.is_some()) != settled {
+                        trim.after_work();
+                    }
                     if self.revision() != revision {
                         self.watcher.notify();
                     }

@@ -2821,10 +2821,9 @@ impl Application for Editor {
                 tab.runtime
                     .shows_diff()
                     .then(|| repository_widget::DiffReview {
-                        stepper: None,
-                        action: None,
                         files: [false, true]
                             .map(|forward| tab.review.goes_past_changes(&tab.runtime, forward)),
+                        ..Default::default()
                     }),
                 Message::Repository,
             ) {

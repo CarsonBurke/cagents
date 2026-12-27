@@ -12,16 +12,19 @@
 //! connection is an `ssh -W` of its own, through the master the window's
 //! sessions share, so nothing is left forwarding in a master that outlives
 //! the window, and nothing has to run on the device.
-use super::*;
+use super::{Device, joining_session_ssh, network_failure, ssh_reason, ssh_remedy};
 use std::{
     collections::HashMap,
     fmt::Write as _,
     future::Future,
+    io,
     net::{Ipv4Addr, Ipv6Addr, TcpListener},
+    process::Stdio,
     sync::{
-        LazyLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _},
@@ -99,6 +102,7 @@ static CARRIED: LazyLock<Mutex<HashMap<(String, Destination), u16>>> =
     LazyLock::new(Default::default);
 
 /// The port of `device`'s that `url`, an address on this computer, leads to.
+#[cfg(target_os = "linux")]
 pub fn carried(device: &Device, url: &Url) -> Option<u16> {
     let here = Destination::of(url)?.port;
     let carried = CARRIED.lock().unwrap_or_else(|p| p.into_inner());
@@ -159,10 +163,10 @@ fn listen(wanted: u16) -> io::Result<(u16, Vec<TcpListener>)> {
     /// A port free on one address and not on the other is rare.
     const TRIES: usize = 8;
     let both = |port| {
-        let four = cagents_os::loopback::listen((Ipv4Addr::LOCALHOST, port).into())?;
+        let four = crate::os_loopback::listen((Ipv4Addr::LOCALHOST, port).into())?;
         let port = four.local_addr()?.port();
         let mut listeners = vec![four];
-        match cagents_os::loopback::listen((Ipv6Addr::LOCALHOST, port).into()) {
+        match crate::os_loopback::listen((Ipv6Addr::LOCALHOST, port).into()) {
             Ok(six) => listeners.push(six),
             Err(error) if error.kind() == io::ErrorKind::AddrInUse => return Err(error),
             // This computer has no IPv6 loopback, so nothing else is there.
@@ -235,10 +239,9 @@ async fn carry(listeners: Vec<TcpListener>, ends: Ends) {
 async fn connection(client: TcpStream, ends: &Ends) {
     let host = ends.device.host.clone();
     // Reads files, and the user's SSH configuration the first time.
-    let route = tokio::task::spawn_blocking(move || shared_ssh::joining(&host))
+    let mut command = tokio::task::spawn_blocking(move || joining_session_ssh(&host))
         .await
-        .unwrap_or_default();
-    let mut command = session_ssh(&route, None);
+        .unwrap_or_else(|_| super::lone_ssh());
     let Destination { address, port } = &ends.destination;
     command
         .arg("-W")
@@ -378,11 +381,11 @@ fn failure_page(ends: &Ends, said: &str) -> String {
                 "Its SSH server refuses to forward connections, so port {port} there can’t be opened here. {forwarding}"
             ),
         )
-    } else if let Some(reason) = ssh_diagnostics::ssh_reason(said) {
+    } else if let Some(reason) = ssh_reason(said) {
         let next = if network_failure(&reason) {
             format!("Port {port} is on {name}. Reload once it is back.")
         } else {
-            escaped(&ssh_diagnostics::ssh_remedy(&reason, &ends.device.host))
+            escaped(&ssh_remedy(&reason, &ends.device.host))
         };
         (
             format!("Can’t reach {name}"),

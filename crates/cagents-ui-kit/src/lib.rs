@@ -36,6 +36,17 @@ pub mod external_editor;
 pub mod file_drop;
 pub mod file_icon;
 pub mod file_manager;
+pub mod file_search {
+    pub use cagents::file_search::*;
+    mod window;
+    pub use window::*;
+}
+pub mod file_watch {
+    pub use cagents::file_watch::*;
+    pub mod device;
+    mod window;
+    pub use window::FileWatch;
+}
 #[doc(hidden)]
 pub mod fingerprint;
 pub mod github_markdown;
@@ -85,9 +96,18 @@ mod tooltip_audit;
 pub mod ui_controls;
 pub mod ui_memory;
 pub mod ui_trace;
+pub mod update {
+    pub use cagents::update::*;
+    pub mod startup;
+}
 pub mod usage_limit;
 pub mod window_system;
 pub mod workspace;
 pub mod workspace_widget;
+pub mod worktree_creation {
+    pub use cagents::worktree_creation::*;
+    mod window;
+    pub use window::*;
+}
 
 cagents::test_binary_setup!();

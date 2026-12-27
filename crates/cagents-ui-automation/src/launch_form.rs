@@ -267,22 +267,16 @@ impl ModelSelection {
     }
 
     /// The efforts the chosen model advertises. The provider default, or a
-    /// model that advertises none, runs at the provider's default effort.
+    /// model that advertises none, runs at the provider's default effort, and
+    /// leaves nothing to choose.
     pub fn effort_picker<'a, Message: Clone + 'static>(
         &'a self,
         models: &'a [Model],
         choose: impl Fn(Option<String>) -> Message + Send + Sync + 'static,
-    ) -> Element<'a, Message> {
+    ) -> Option<Element<'a, Message>> {
         let efforts = self.efforts(models);
         if efforts.is_empty() {
-            return row(
-                "Reasoning effort",
-                crate::design::caption(if self.listed(models).is_some() {
-                    "This model has no choice of effort."
-                } else {
-                    "Choose a model from the list to pick its effort."
-                }),
-            );
+            return None;
         }
         let selected = self
             .effort
@@ -292,7 +286,7 @@ impl ModelSelection {
         let labels = std::iter::once("The agent's default".to_owned())
             .chain(efforts.iter().cloned())
             .collect::<Vec<_>>();
-        row(
+        Some(row(
             "Reasoning effort",
             crate::ui_controls::field::select(labels, Some(selected), move |index| {
                 choose(
@@ -302,6 +296,6 @@ impl ModelSelection {
                 )
             })
             .name("Reasoning effort"),
-        )
+        ))
     }
 }

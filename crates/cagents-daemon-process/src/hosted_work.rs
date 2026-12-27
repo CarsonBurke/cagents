@@ -5,10 +5,11 @@
 //! descends from that session's holder. So do the holders of every session
 //! the daemon starts, and they are adopted by that holder if the daemon dies.
 //! None of them is the session's own work, so ending it must leave them.
-use super::{
+use crate::peer_scope;
+use cagents::daemon::{
     LOCK_OPEN_FLAGS, PinnedProcess, PlatformError, RuntimePaths, StoredLockMetadata, current_uid,
     holder_registry::{self, Process, Registered},
-    open_validated_pidfd, peer_scope, read_lock_metadata_while_held, validate_lock_file,
+    open_validated_pidfd, read_lock_metadata_while_held, validate_lock_file,
 };
 use std::{
     collections::BTreeMap,
@@ -227,7 +228,7 @@ fn session(pid: i32) -> Option<i32> {
 pub fn note_left(pid: i32, reason: &'static str) {
     tracing::warn!(pid, reason, "left a process running that may be hosted");
     // The helpers that stop a chat's work have no subscriber.
-    crate::diagnostics::record_left_running(pid, reason);
+    cagents::diagnostics::record_left_running(pid, reason);
 }
 
 /// One process's place in the process table.
@@ -266,13 +267,13 @@ fn daemon(paths: &RuntimePaths) -> Daemon {
 /// The live process `lock` records as its owner, or `None` when no one holds
 /// the lease.
 fn recorded_owner(lock: &mut File) -> Result<Option<Process>, PlatformError> {
-    if !crate::user_runtime::exclusive_lock_is_held(lock)? {
+    if !cagents::user_runtime::exclusive_lock_is_held(lock)? {
         return Ok(None);
     }
     let stored: StoredLockMetadata = match read_lock_metadata_while_held(lock) {
         Ok(stored) => stored,
         Err(error) => {
-            if !crate::user_runtime::exclusive_lock_is_held(lock)? {
+            if !cagents::user_runtime::exclusive_lock_is_held(lock)? {
                 return Ok(None);
             }
             return Err(error);
@@ -360,7 +361,7 @@ pub mod test_support {
     /// each a child of the caller, which must have its own runtime directory.
     pub fn daemon_and_holder() -> [Child; 2] {
         let paths = RuntimePaths::discover().unwrap();
-        crate::secure_file::prepare_private_directory(&paths.directory).unwrap();
+        cagents::secure_file::prepare_private_directory(&paths.directory).unwrap();
         let lock = OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -392,14 +393,14 @@ pub mod test_support {
 
     pub(super) fn register(runtime: &Path, holder: Process, root: Process) {
         let directory = runtime.join("holders");
-        crate::secure_file::prepare_private_directory(&directory).unwrap();
+        cagents::secure_file::prepare_private_directory(&directory).unwrap();
         holder_registry::Record {
             version: 5,
             build: None,
             kind: holder_registry::Kind::Terminal,
-            application: crate::instance::APPLICATION_ID.into(),
-            boot: crate::daemon::read_boot_id().unwrap(),
-            terminal: crate::model::TerminalId::new(),
+            application: cagents::instance::APPLICATION_ID.into(),
+            boot: cagents::daemon::read_boot_id().unwrap(),
+            terminal: cagents::model::TerminalId::new(),
             holder,
             root,
         }
@@ -562,7 +563,7 @@ mod tests {
 
         #[test]
         fn a_lease_whose_recorded_owner_died_spares_only_who_holds_it() {
-            if crate::retained_fixture::run_isolated() {
+            if cagents::retained_fixture::run_isolated() {
                 return;
             }
             let _root = runtime();
@@ -576,7 +577,7 @@ mod tests {
 
         #[test]
         fn an_unusable_registry_spares_a_holder_by_its_name() {
-            if crate::retained_fixture::run_isolated() {
+            if cagents::retained_fixture::run_isolated() {
                 return;
             }
             let _root = runtime();
@@ -588,7 +589,7 @@ mod tests {
 
         #[test]
         fn an_unreadable_record_spares_the_holder_it_may_name() {
-            if crate::retained_fixture::run_isolated() {
+            if cagents::retained_fixture::run_isolated() {
                 return;
             }
             let _root = runtime();
@@ -602,7 +603,7 @@ mod tests {
 
         #[test]
         fn the_session_of_a_dead_holder_is_spared_as_the_holder_was() {
-            if crate::retained_fixture::run_isolated() {
+            if cagents::retained_fixture::run_isolated() {
                 return;
             }
             let _root = runtime();
