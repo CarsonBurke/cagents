@@ -1858,6 +1858,7 @@ pub(super) fn project_identity_row(
     for line in details
         .contents
         .into_iter()
+        .chain((!attention.is_empty()).then_some(attention.as_str()))
         .chain(details.unfinished.map(|left| &*left.described))
         .chain(details.background)
     {
@@ -2907,9 +2908,15 @@ pub(super) fn project_view<'a>(
     let indicator = if let Some(left) = unfinished
         && let Some(status) = unfinished_status(unfinished, header_attention)
     {
+        // The mark stands for the header's news as well, which it hides.
+        let news = Unfinished::news(unfinished, header_attention);
         Some(crate::interaction::tooltip(
             status.element,
-            left.described.to_string(),
+            if news.is_empty() {
+                left.described.to_string()
+            } else {
+                format!("{}\n{news}", left.described)
+            },
         ))
     } else if expanded {
         attention_indicator(header_attention)
@@ -3688,7 +3695,8 @@ pub(super) fn channel_status(
 
 /// The one mark at the end of a worktree or checkout row: the most pressing
 /// thing about it. What needs the user comes first, then what its agents do,
-/// then its branch's review and checks, then the rest. The row's tooltip and
+/// then its branch's review and checks, then the rest. Only what an agent
+/// left running gives way to a review or a failed check. The row's tooltip and
 /// accessible name say all of it.
 pub(super) fn worktree_status(
     worktree: &SidebarWorktree,
@@ -3697,27 +3705,23 @@ pub(super) fn worktree_status(
     show_changes_icons: bool,
 ) -> Option<RowStatus<SidebarAction>> {
     let live = worktree_indicator(row_state);
-    let attention = match live {
-        Some(WorktreeIndicator::Attention(summary)) => summary,
-        Some(WorktreeIndicator::Scheduled) | None => AttentionSummary::default(),
-    };
-    // The row's own tooltip tells of the checkout and what its chats left,
-    // but not their live state, which keeps its mark's. The row's name says
-    // that too, so the mark is not read again after it.
-    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention)
-        .or_else(|| unfinished_status(row_state.unfinished.as_ref(), attention))
-    {
-        return Some(status);
-    }
-    if let Some(status) = attention_status(attention, StatusTooltip::Mark) {
-        return Some(RowStatus {
-            element: crate::ui_controls::decorative(status.element),
-            width_bound: status.width_bound,
-        });
-    }
+    let attention = live.map_or_else(Default::default, WorktreeIndicator::attention);
     let indicators = worktree_indicators(worktree);
     let pull_request = indicators.pull_request;
     let checks = pull_request.and_then(SidebarPullRequest::active_checks);
+    // Something left running asks nothing of anyone and can go on for days,
+    // so it gives way to what the branch is held up by.
+    let held_up = checks == Some(CheckStatus::Failing)
+        || pull_request.is_some_and(SidebarPullRequest::review_requested);
+    if let Some(status) = deletion_status(worktree.deletion.as_ref(), attention)
+        .or_else(|| unfinished_status(row_state.unfinished.as_ref(), attention))
+        .or_else(|| {
+            attention_status(attention, StatusTooltip::Row)
+                .filter(|_| !(held_up && attention.state() == Some(AttentionState::Background)))
+        })
+    {
+        return Some(status);
+    }
     let mark = |icon, label: &str, tone| status_icon(icon, label.to_owned(), tone);
     let element = if let Some(pr) = pull_request.filter(|pr| pr.review_requested()) {
         mark(
@@ -3760,6 +3764,23 @@ const MAIN_CHECKOUT: &str = "Main checkout";
 pub(super) enum WorktreeIndicator {
     Attention(AttentionSummary),
     Scheduled,
+}
+
+impl WorktreeIndicator {
+    fn attention(self) -> AttentionSummary {
+        match self {
+            Self::Attention(summary) => summary,
+            Self::Scheduled => AttentionSummary::default(),
+        }
+    }
+}
+
+/// A worktree row's live state in words, all of it, though its mark shows
+/// only the most pressing part or gives way to something else.
+fn worktree_news(row_state: &WorktreeRowState) -> String {
+    let attention =
+        worktree_indicator(row_state).map_or_else(Default::default, WorktreeIndicator::attention);
+    Unfinished::news(row_state.unfinished.as_ref(), attention)
 }
 
 pub(super) fn worktree_indicator(row_state: &WorktreeRowState) -> Option<WorktreeIndicator> {
@@ -5054,24 +5075,29 @@ impl widget::menu::Action for ChannelContextCommand {
 
 pub(super) fn worktree_accessible_name(
     worktree: &SidebarWorktree,
-    WorktreeRowState {
-        attention,
+    primary: bool,
+    row_state: &WorktreeRowState,
+) -> Cow<'static, str> {
+    let WorktreeRowState {
         has_panes,
         scheduled,
         unfinished,
         background,
         ..
-    }: &WorktreeRowState,
-) -> Cow<'static, str> {
+    } = row_state;
     let mut name = if *has_panes {
         worktree.chrome.accessible_name.to_string()
     } else {
         worktree.chrome.paneless_accessible_name.to_string()
     };
+    if primary {
+        name.push_str(", ");
+        name.push_str(MAIN_CHECKOUT);
+    }
     // Every agent in it, counted by what it is doing, as channel and pane
     // rows count theirs: three working are not one, and one waiting doesn't
     // hide the rest at work.
-    let news = Unfinished::news(unfinished.as_ref(), *attention);
+    let news = worktree_news(row_state);
     if !news.is_empty() {
         name.push_str(", ");
         name.push_str(&news);
@@ -5211,7 +5237,7 @@ pub(super) fn worktree_view(
         .control(content, selected)
         .id(worktree_row_id("worktree.open", project_id, worktree.id))
         .name(with_deletion_name(
-            worktree_accessible_name(worktree, &row_state),
+            worktree_accessible_name(worktree, primary, &row_state),
             "worktree",
             &chrome.label,
             deletion,
@@ -5223,9 +5249,11 @@ pub(super) fn worktree_view(
     let action: Element<'static, SidebarAction> = action.into();
     let mut tooltip = Cow::Borrowed(chrome.tooltip.as_ref());
     if !deleting {
+        let news = worktree_news(&row_state);
         for line in primary
             .then(|| MAIN_CHECKOUT.to_owned())
             .into_iter()
+            .chain((!news.is_empty()).then_some(news))
             .chain(
                 row_state
                     .unfinished

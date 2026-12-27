@@ -1966,7 +1966,7 @@ fn palette_finds_inactive_panes_with_workspace_and_unread_status_then_navigates(
     assert_eq!(entries.len(), 1);
     let (label, status, message) = entries.pop().unwrap();
     assert!(label.contains("palette-inactive-worktree"));
-    assert_eq!(status, "• Unread");
+    assert_eq!(status, "Unread");
     drop(app.run_palette_command(message));
     assert_eq!(app.active_workspace, Some(path));
     assert_eq!(app.workspace.focused(), Some(other.id));
@@ -2491,6 +2491,11 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
     assert!(
         matches!(app.palette_entries()[0].2, Message::Palette(Action::FocusPane(id)) if id == replacement)
     );
+    app.sidebar_state.observe_agent_update(
+        replacement,
+        ProjectId::new(),
+        crate::model::WorktreeId::new(),
+    );
     let after = accessible(&app, &mut tree, &renderer);
     assert_button(
         &after,
@@ -2498,6 +2503,12 @@ fn palette_row_accessibility_keeps_actionable_full_labels_after_target_reset() {
         "Archive held agent with a complete accessible name",
     );
     assert_button(&after, replacement, "Held new agent");
+    // The mark a pane ends in is a picture; its button says it in words.
+    let expected: iced_accessibility::A11yId = EntryIdentity::Pane(replacement).widget_id().into();
+    assert!(after.root().iter().chain(after.children()).any(|node| {
+        iced_accessibility::IdEq::eq(node.id(), &expected)
+            && node.node().description() == Some("Unread")
+    }));
 }
 
 /// A screen reader goes through the open palette as it is drawn: the field,
@@ -2679,7 +2690,7 @@ fn native_palette_press_survives_status_refresh_of_the_same_target() {
         ProjectId::new(),
         crate::model::WorktreeId::new(),
     );
-    assert_eq!(app.palette_entries()[0].1, "• Unread");
+    assert_eq!(app.palette_entries()[0].1, "Unread");
     // The row already built reads the new status when it draws, without
     // a projection building the entries again.
     let shown = app
@@ -2687,7 +2698,7 @@ fn native_palette_press_survives_status_refresh_of_the_same_target() {
         .results()
         .find(|entry| entry.identity == Some(EntryIdentity::Pane(target)))
         .map(|entry| app.palette_detail(&entry.detail));
-    assert_eq!(shown.as_deref(), Some("• Unread"));
+    assert_eq!(shown.as_deref(), Some("Unread"));
     let (_, messages) = palette_pointer_step(
         &app,
         &mut tree,

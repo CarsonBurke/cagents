@@ -6053,13 +6053,14 @@ fn worktree_pane_occupancy_is_keyed_by_project_and_worktree() {
 fn a_paneless_worktree_says_so_to_assistive_technology() {
     let row = worktree(1, "feature", false);
     assert!(
-        worktree_accessible_name(&row, &WorktreeRowState::default()).ends_with(", no open panes")
+        worktree_accessible_name(&row, false, &WorktreeRowState::default())
+            .ends_with(", no open panes")
     );
     let with_panes = WorktreeRowState {
         has_panes: true,
         ..WorktreeRowState::default()
     };
-    assert!(!worktree_accessible_name(&row, &with_panes).contains("no open panes"));
+    assert!(!worktree_accessible_name(&row, false, &with_panes).contains("no open panes"));
 }
 
 /// A worktree row's name counts every agent in it by what it is doing, in
@@ -6079,7 +6080,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             unfinished: None,
             background: None,
         };
-        let name = worktree_accessible_name(&row, &state).into_owned();
+        let name = worktree_accessible_name(&row, false, &state).into_owned();
         assert_eq!(
             name.strip_prefix(&*row.chrome.accessible_name),
             Some(format!(", {}", attention.description()).as_str()),
@@ -6309,6 +6310,46 @@ fn a_worktree_row_ends_in_its_most_pressing_mark() {
     }
 }
 
+/// What an agent left running can go on for days, so a branch held up by a
+/// review or a failed check shows that instead; news of an agent does not
+/// give way. Only a branch's marks have a tooltip of their own.
+#[test]
+fn a_held_up_branch_outranks_what_an_agent_left_running() {
+    let mut worktree = worktree(3, "feature", false);
+    let mut pr = project().pull_requests.remove(0);
+    pr.state = Some(WorktreePullRequestState::Open);
+    pr.needs_review = true;
+    worktree.set_pull_request(pr);
+    let of_branch = |worktree: &SidebarWorktree, attention| {
+        let row_state = WorktreeRowState {
+            attention,
+            ..WorktreeRowState::default()
+        };
+        let status = worktree_status(worktree, &row_state, true, true).expect("a mark");
+        crate::interaction::has_tooltip(&Tree::new(&status.element))
+    };
+    let background = AttentionSummary {
+        background: 1,
+        ..AttentionSummary::default()
+    };
+    let unread = AttentionSummary {
+        unread: 1,
+        ..AttentionSummary::default()
+    };
+    assert!(of_branch(&worktree, background));
+    assert!(!of_branch(&worktree, unread));
+    let plain = self::worktree(3, "feature", false);
+    assert!(!of_branch(&plain, background));
+}
+
+#[test]
+fn the_main_checkouts_name_says_what_it_is() {
+    let row = worktree(1, "feature", false);
+    let state = WorktreeRowState::default();
+    assert!(worktree_accessible_name(&row, true, &state).contains("Main checkout"));
+    assert!(!worktree_accessible_name(&row, false, &state).contains("Main checkout"));
+}
+
 /// Fading the end off names that share a start leaves them reading the same,
 /// so those fade their start; a name that is told apart sooner fades as usual.
 #[test]
@@ -6438,9 +6479,10 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         ..WorktreeRowState::default()
     };
     assert!(
-        worktree_accessible_name(&row, &quiet).ends_with(&format!(", Scheduled: {scheduled}")),
+        worktree_accessible_name(&row, false, &quiet)
+            .ends_with(&format!(", Scheduled: {scheduled}")),
         "{}",
-        worktree_accessible_name(&row, &quiet)
+        worktree_accessible_name(&row, false, &quiet)
     );
     let status =
         worktree_status(&row, &quiet, false, true).expect("a scheduled worktree shows its mark");
@@ -6474,7 +6516,13 @@ fn a_scheduled_worktree_shows_its_loop_mark_below_attention() {
         set(&mut news.attention);
         let status =
             worktree_status(&row, &news, false, true).expect("worktree attention has a mark");
-        assert!(crate::interaction::has_tooltip(&Tree::new(&status.element)));
+        assert!(
+            !crate::interaction::has_tooltip(&Tree::new(&status.element)),
+            "the row's own tooltip says {state}"
+        );
+        assert!(
+            worktree_accessible_name(&row, false, &news).contains(&news.attention.description())
+        );
         assert_eq!(
             worktree_indicator(&news),
             Some(WorktreeIndicator::Attention(news.attention)),

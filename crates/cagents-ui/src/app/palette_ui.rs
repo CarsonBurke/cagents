@@ -2534,17 +2534,9 @@ impl Cagents {
                 )
             });
         match standing {
-            Some(standing) => {
-                let mark = if matches!(standing, Standing::Working | Standing::Stopping) {
-                    '●'
-                } else {
-                    '◌'
-                };
-                let words = standing.words();
-                let news = if unread { " · Unread" } else { "" };
-                format!("{mark} {words}{news}")
-            }
-            None if unread => "• Unread".into(),
+            Some(standing) if unread => format!("{} · Unread", standing.words()),
+            Some(standing) => standing.words().to_string(),
+            None if unread => "Unread".into(),
             None => String::new(),
         }
     }
@@ -3381,7 +3373,7 @@ impl Cagents {
                 )))
             }
             // The one mark its tab ends in, whose tooltip says the rest; the
-            // row's name says it in words.
+            // row's description says it in words.
             (None, Detail::PaneStatus(card)) => {
                 sidebar::pane_attention_indicator(self.sidebar_state.card_attention(*card))
             }
@@ -3430,7 +3422,7 @@ impl Cagents {
         .align_y(Alignment::Center);
         // A reader going through the results hears only the options, not the
         // key caps drawn in them.
-        let shortcut = match &entry.detail {
+        let described = match &entry.detail {
             Detail::Shortcut { chords, .. } if hold.is_none() && !chords.is_empty() => {
                 Some(format!(
                     "Shortcut: {}",
@@ -3440,6 +3432,10 @@ impl Cagents {
                             .map(|chord| crate::interaction::KeyChord::new(chord.as_str()))
                     )
                 ))
+            }
+            // The mark is a picture, so its words are said here.
+            Detail::PaneStatus(card) => {
+                Some(self.palette_pane_status(*card)).filter(|status| !status.is_empty())
             }
             _ => None,
         };
@@ -3462,8 +3458,8 @@ impl Cagents {
             .on_press_maybe(hold.is_none().then(|| {
                 Message::Palette(Action::Run(MessageBox(Box::new(entry.message.clone()))))
             }));
-        if let Some(shortcut) = shortcut {
-            button = button.description(shortcut);
+        if let Some(described) = described {
+            button = button.description(described);
         }
         // Shift+Enter on a row an assistive technology focused edits its
         // saved command, as it does from the field.
