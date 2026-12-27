@@ -3431,36 +3431,23 @@ fn skipped_reasons(damaged: usize, oversized: usize) -> Vec<String> {
     reasons
 }
 
-/// What a transcript's skipped messages were, or `None` when none were
-/// skipped. `marked` says each is marked where it was in the conversation, and
-/// `whole` that the conversation is shown from its start.
-fn skipped_records(
-    damaged: usize,
-    oversized: usize,
-    marked: bool,
-    whole: bool,
-    resumes: bool,
-) -> Option<String> {
-    let mut lines = skipped_reasons(damaged, oversized);
+/// Says of a loss in a chat that Claude Code resumes that it can go on.
+const RESUMES: &str = "Claude Code continues the conversation as usual.";
+
+/// What a transcript's skipped messages with no marker of their own were, or
+/// `None` when each has one, which explains it. `whole` says that everything
+/// else in the conversation is shown.
+fn unplaced_records(unplaced: Gap, whole: bool, resumes: bool) -> Option<String> {
+    let mut lines = skipped_reasons(unplaced.damaged, unplaced.oversized);
     if lines.is_empty() {
         return None;
-    }
-    if marked {
-        lines.push(
-            if damaged + oversized == 1 {
-                "It is marked where it was."
-            } else {
-                "Each is marked where it was."
-            }
-            .into(),
-        );
     }
     let rest = match (whole, resumes) {
         (true, true) => {
             "Everything else in the conversation is shown, and Claude Code continues it as usual."
         }
         (true, false) => "Everything else in the conversation is shown.",
-        (false, true) => "Claude Code continues the conversation as usual.",
+        (false, true) => RESUMES,
         (false, false) => "",
     };
     if !rest.is_empty() {
@@ -3469,8 +3456,9 @@ fn skipped_records(
     Some(lines.join(" "))
 }
 
-/// Marks where messages that could not be shown were in a conversation.
-fn gap_item(gap: Gap) -> Item {
+/// Marks where messages that could not be shown were in a conversation, and
+/// says why. `resumes` says that Claude Code goes on with the conversation.
+fn gap_item(gap: Gap, resumes: bool) -> Item {
     let Gap {
         at,
         damaged,
@@ -3491,11 +3479,11 @@ fn gap_item(gap: Gap) -> Item {
         (0, _) => format!("{oversized} messages here are too large to show"),
         _ => format!("{total} messages here are not shown"),
     };
-    notice_item(
-        format!("history-gap:{at}"),
-        &summary,
-        skipped_reasons(damaged, oversized).join(" "),
-    )
+    let mut lines = skipped_reasons(damaged, oversized);
+    if resumes {
+        lines.push(RESUMES.into());
+    }
+    notice_item(format!("history-gap:{at}"), &summary, lines.join(" "))
 }
 
 /// A disclosure about the saved history itself, ahead of what it shows.

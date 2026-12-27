@@ -112,15 +112,10 @@ pub(super) struct History {
     pub(super) stopped_tools: HashMap<u64, HashMap<usize, u64>>,
     pub(super) unavailable_results: HashMap<u64, HashSet<usize>>,
     pub(super) tool_identities: history_branches::ToolIdentities,
-    /// Messages in this conversation that were skipped because they were
-    /// damaged, such as cut short by a crash.
-    pub(super) damaged: usize,
-    /// Messages in this conversation too large to show, such as a huge tool
-    /// output.
-    pub(super) oversized: usize,
-    /// Whether each skipped message is marked where it was. One whose
-    /// parent could not be read has no known place.
-    pub(super) marked: bool,
+    /// Messages in this conversation that were skipped and that no gap in
+    /// its chain marks, as one whose parent could not be read has no known
+    /// place.
+    pub(super) unplaced: Gap,
     /// How many links and items the pages handed over so far held.
     pub(super) handed: (usize, usize),
 }
@@ -137,7 +132,9 @@ pub(super) enum Link {
 pub(super) struct Gap {
     /// Where the first of them was written, which names the gap.
     pub(super) at: u64,
+    /// How many were damaged, such as cut short by a crash.
     pub(super) damaged: usize,
+    /// How many were too large to show, such as a huge tool output.
     pub(super) oversized: usize,
     /// The conversation goes further back than what was indexed.
     pub(super) earlier: bool,
@@ -182,11 +179,12 @@ impl PendingTail {
     }
 
     pub(super) fn item(&self) -> Item {
-        gap_item(Gap {
+        let gap = Gap {
             at: self.at,
             damaged: 1,
             ..Gap::default()
-        })
+        };
+        gap_item(gap, false)
     }
 }
 /// A record that could not be read, with what its start still says. Claude

@@ -253,9 +253,7 @@ pub(super) fn assert_same(kept: &History, whole: &History) {
         stopped_tools,
         unavailable_results,
         tool_identities,
-        damaged,
-        oversized,
-        marked
+        unplaced
     );
     let tail = |history: &History| {
         let tail = history.tail.as_ref()?;
@@ -516,7 +514,7 @@ mod tests {
         // The records reached what the index is made of.
         assert!(index.chain.len() > 8 && index.tail.is_some());
         assert!(!index.agent_labels.is_empty() && !index.call_outcomes.is_empty());
-        assert!(!index.plan_call_sites.is_empty() && index.damaged > 0);
+        assert!(!index.plan_call_sites.is_empty() && !index.unplaced.is_empty());
     }
 
     /// Three quarters of a long transcript is what tools returned.

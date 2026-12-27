@@ -82,8 +82,8 @@ fn skipped_records_do_not_cut_the_conversation_short() {
     write!(file, "{{\"type\":\"assistant\",\"uuid\":\"pend").unwrap();
     file.rewind().unwrap();
     let mut history = History::index(file, id).unwrap();
-    assert_eq!((history.damaged, history.oversized), (2, 1));
-    assert!(history.marked);
+    assert_eq!(lost(&history), (2, 1));
+    assert!(history.unplaced.is_empty());
     let page = history.page().unwrap();
     assert_eq!(
         shown(&page),
@@ -118,7 +118,7 @@ fn a_cut_last_record_marks_a_gap_only_after_the_transcript_has_gone_quiet() {
         file.set_modified(modified).unwrap();
 
         let history = History::index(file, id).unwrap();
-        assert_eq!(history.damaged, 0);
+        assert_eq!(lost(&history), (0, 0));
         let mut reader = Claude {
             session_id: Some(id.into()),
             history_only: true,
@@ -611,6 +611,22 @@ fn shown(page: &[HistoryRecord]) -> Vec<String> {
         .collect()
 }
 
+/// How many messages `history` skipped as damaged and as too large, whether
+/// or not a gap marks where they were.
+fn lost(history: &History) -> (usize, usize) {
+    history
+        .chain
+        .iter()
+        .filter_map(|link| match link {
+            Link::Gap(gap) => Some(gap),
+            Link::Record(..) => None,
+        })
+        .chain([&history.unplaced])
+        .fold((0, 0), |(damaged, oversized), gap| {
+            (damaged + gap.damaged, oversized + gap.oversized)
+        })
+}
+
 /// A transcript line in the field order Claude Code writes: parent and
 /// branch first, then the message, and its type and UUID after it.
 fn claude_line(uuid: &str, parent: Option<&str>, kind: &str, extra: &str, content: &str) -> String {
@@ -717,7 +733,7 @@ fn a_skipped_record_after_a_rewind_follows_its_own_parent() {
         shown(&history.page().unwrap()),
         ["u1", "a1", "u2", "a2", "1 cut", "a3"]
     );
-    assert_eq!((history.damaged, history.oversized), (1, 0));
+    assert_eq!(lost(&history), (1, 0));
 }
 
 /// A crash cuts the record being written; on resume Claude Code goes on
@@ -736,7 +752,7 @@ fn a_message_lost_in_a_crash_is_marked_where_it_was() {
         shown(&history.page().unwrap()),
         ["u1", "a1", "1 cut", "u2b", "a2"]
     );
-    assert!(history.marked);
+    assert!(history.unplaced.is_empty());
     let mut history = index_lines(&[
         claude_line("u1", None, "user", "", "Question"),
         claude_line("a1", Some("u1"), "assistant", "", "Answer"),
@@ -748,7 +764,7 @@ fn a_message_lost_in_a_crash_is_marked_where_it_was() {
         shown(&history.page().unwrap()),
         ["u1", "a1", "1 cut", "u2b", "a2"]
     );
-    assert_eq!((history.damaged, history.oversized), (1, 0));
+    assert_eq!(lost(&history), (1, 0));
 }
 
 #[test]
@@ -768,7 +784,7 @@ fn several_skipped_records_in_a_row_are_crossed_together() {
     lines[3] = r#"{"parentUuid":"d"#.into();
     let mut history = index_lines(&lines);
     assert_eq!(shown(&history.page().unwrap()), ["u1", "a1", "3 cut", "a2"]);
-    assert!(history.marked);
+    assert!(history.unplaced.is_empty());
 }
 
 #[test]
@@ -784,7 +800,7 @@ fn skipped_branch_ancestors_stay_on_each_side_of_interleaved_turns() {
         shown(&history.page().unwrap()),
         ["root", "1 cut", "branch", "1 cut", "reply"]
     );
-    assert_eq!((history.damaged, history.oversized), (2, 0));
+    assert_eq!(lost(&history), (2, 0));
 }
 
 /// Cut progress, system or subagent records lose nothing the reader
@@ -798,7 +814,7 @@ fn a_cut_record_that_was_never_shown_is_not_reported() {
         claude_line("u2", Some("a1"), "user", "", "Next"),
     ]);
     assert_eq!(shown(&history.page().unwrap()), ["u1", "a1", "u2"]);
-    assert_eq!((history.damaged, history.oversized), (0, 0));
+    assert_eq!(lost(&history), (0, 0));
     // Claude Code writes an attachment's body before its type, so a cut
     // attachment says what it was only by the field it was cut in. It is
     // not reported whether the next message names it or its parent.
@@ -812,7 +828,7 @@ fn a_cut_record_that_was_never_shown_is_not_reported() {
             claude_line("u2", Some(parent), "user", "", "Next"),
         ]);
         assert_eq!(shown(&history.page().unwrap()), ["u1", "a1", "u2"]);
-        assert_eq!((history.damaged, history.oversized), (0, 0));
+        assert_eq!(lost(&history), (0, 0));
     }
 }
 
@@ -857,7 +873,7 @@ fn a_damaged_compaction_boundary_keeps_the_turns_before_it() {
         shown(&history.page().unwrap()),
         ["old", "old-a", "summary", "a1"]
     );
-    assert_eq!((history.damaged, history.oversized), (0, 0));
+    assert_eq!(lost(&history), (0, 0));
 }
 
 #[test]
@@ -983,28 +999,26 @@ fn a_record_longer_than_several_reads_is_skipped_whole() {
         shown(&history.page().unwrap()),
         ["u1", "1 large", "u2", "a2"]
     );
-    assert_eq!((history.damaged, history.oversized), (0, 1));
+    assert_eq!(lost(&history), (0, 1));
 }
 
 #[test]
 fn the_skipped_records_notice_reads_in_plain_words() {
-    assert_eq!(skipped_records(0, 0, true, true, true), None);
-    assert_eq!(
-        skipped_records(1, 0, true, true, true).unwrap(),
-        "One saved message could not be read: it was cut short, for example when Claude Code was stopped while saving. It is marked where it was. Everything else in the conversation is shown, and Claude Code continues it as usual."
-    );
-    assert_eq!(
-        skipped_records(2, 3, false, true, false).unwrap(),
-        "2 saved messages could not be read: they were cut short, for example when Claude Code was stopped while saving. 3 saved messages are too large to show, such as a very long tool output. Everything else in the conversation is shown."
-    );
-    let gap = |damaged, oversized| match gap_item(Gap {
-        at: 9,
+    let skipped = |damaged, oversized| Gap {
         damaged,
         oversized,
-        earlier: false,
-    })
-    .content
-    {
+        ..Gap::default()
+    };
+    assert_eq!(unplaced_records(skipped(0, 0), true, true), None);
+    assert_eq!(
+        unplaced_records(skipped(1, 0), true, true).unwrap(),
+        "One saved message could not be read: it was cut short, for example when Claude Code was stopped while saving. Everything else in the conversation is shown, and Claude Code continues it as usual."
+    );
+    assert_eq!(
+        unplaced_records(skipped(2, 3), true, false).unwrap(),
+        "2 saved messages could not be read: they were cut short, for example when Claude Code was stopped while saving. 3 saved messages are too large to show, such as a very long tool output. Everything else in the conversation is shown."
+    );
+    let gap = |damaged, oversized| match gap_item(skipped(damaged, oversized), true).content {
         ItemContent::Delivery { summary, .. } => summary,
         _ => unreachable!(),
     };
@@ -1012,6 +1026,101 @@ fn the_skipped_records_notice_reads_in_plain_words() {
     assert_eq!(gap(3, 0), "3 messages here could not be read");
     assert_eq!(gap(0, 1), "A message here is too large to show");
     assert_eq!(gap(1, 1), "2 messages here are not shown");
+}
+
+/// What `items` say about messages that could not be shown: whether in a gap
+/// among the messages rather than a notice about them all, and the words.
+fn losses_said(items: &[Item]) -> Vec<(bool, &str, &str)> {
+    let mut said = items
+        .iter()
+        .filter_map(|item| match &item.content {
+            ItemContent::Delivery { summary, body, .. } => Some((
+                item.id.starts_with("history-gap:"),
+                summary.as_str(),
+                body.as_str(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    said.sort_unstable();
+    said
+}
+
+/// A message with a known place is explained where it was, and nowhere else.
+/// The notice above the conversation counts only those with no such place.
+#[test]
+fn a_skipped_message_is_explained_once() {
+    const CUT: &str = "One saved message could not be read: it was cut short, for example when Claude Code was stopped while saving.";
+    let start = [
+        claude_line("u1", None, "user", "", "Question"),
+        claude_line("a1", Some("u1"), "assistant", "", "Answer"),
+    ];
+    let unlocated = [
+        r#"{"parentU"#.to_owned(),
+        claude_line("u2", Some("a1"), "user", "", "Next question"),
+    ];
+    let located = [
+        cut(&claude_line("a2", Some("u2"), "assistant", "", "Lost")),
+        claude_line("u3", Some("a2"), "user", "", "After"),
+    ];
+    let transcript = |parts: &[&[String]]| parts.concat();
+    let next = [claude_line("u2", Some("a1"), "user", "", "Next question")];
+    let here = "A message here could not be read";
+    let above = "Some saved messages are not shown";
+    for resumes in [true, false] {
+        let case = format!("Claude Code resumes it: {resumes}");
+        let goes_on = if resumes {
+            " Claude Code continues the conversation as usual."
+        } else {
+            ""
+        };
+        let opened = |lines: &[String]| {
+            let mut reader = Claude {
+                session_id: Some("00000000-0000-4000-8000-000000000001".into()),
+                history_only: !resumes,
+                history: Some(index_lines(lines)),
+                ..Claude::default()
+            };
+            let mut resident = HistoryHarness::default();
+            resident.apply_step(reader.initialize().unwrap());
+            resident.items()
+        };
+        let explained = format!("{CUT}{goes_on}");
+
+        let gap = opened(&transcript(&[&start, &next, &located]));
+        assert_eq!(
+            losses_said(&gap),
+            [(true, here, explained.as_str())],
+            "{case}"
+        );
+        assert_eq!(gap.len(), 5, "{case}");
+        assert!(gap[3].id.starts_with("history-gap:"), "{case}");
+
+        let both = opened(&transcript(&[&start, &unlocated, &located]));
+        assert_eq!(
+            losses_said(&both),
+            [
+                (false, above, explained.as_str()),
+                (true, here, explained.as_str())
+            ],
+            "{case}"
+        );
+
+        let nowhere = opened(&transcript(&[&start, &unlocated]));
+        let everything_else = format!(
+            "{CUT} Everything else in the conversation is shown{}",
+            if resumes {
+                ", and Claude Code continues it as usual."
+            } else {
+                "."
+            }
+        );
+        assert_eq!(
+            losses_said(&nowhere),
+            [(false, above, everything_else.as_str())],
+            "{case}"
+        );
+    }
 }
 
 /// The provider keeps its own copy of a conversation, so one whose saved
