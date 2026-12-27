@@ -829,8 +829,7 @@ impl Acp {
                     && self.replay.is_none()
                     && self.profile.provider == crate::agent::Provider::Antigravity
                 {
-                    self.timers
-                        .observe(update, chat::now_ms().unwrap_or_default());
+                    self.timers.observe(update, std::time::Instant::now());
                 }
                 let questions = self
                     .antigravity_records

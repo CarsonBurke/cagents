@@ -1232,9 +1232,9 @@ pub trait Adapter: Send {
         false
     }
     /// Whether the provider's process keeps something that may start a turn by
-    /// itself at `now`, in Unix milliseconds, and is lost with the process.
-    /// What a [`Event::Schedule`] listed is counted from that.
-    fn timer_pending(&self, _now: u64) -> bool {
+    /// itself and is lost with the process. What a [`Event::Schedule`] listed is
+    /// counted from that.
+    fn timer_pending(&self) -> bool {
         false
     }
     /// Whether a turn is under way that no interrupt was sent for. A provider

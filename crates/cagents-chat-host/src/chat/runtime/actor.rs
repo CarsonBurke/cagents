@@ -2060,7 +2060,7 @@ impl Actor {
         {
             decline("The provider reports background tasks that closing would end".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))
-            && (state.schedule.pending(now) || self.adapter.timer_pending(now))
+            && (state.schedule.pending(now) || self.adapter.timer_pending())
         {
             decline("The provider has scheduled work that closing would cancel".into())
         } else if (retirement || matches!(request.mode, IdleClose::Capacity(_)))

@@ -8,7 +8,10 @@
 //! `manage_task` ends by that name.
 use crate::chat::schedule::LAPSE_MS;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 const SCHEDULE: &str = "schedule";
 const MANAGE: &str = "manage_task";
@@ -23,15 +26,26 @@ pub(super) struct Timers {
 
 struct Timer {
     task: Option<String>,
-    /// When it can start a turn no more, in Unix milliseconds. None as long
-    /// as nothing says when: a job repeats until it or its process ends.
-    until: Option<u64>,
+    /// How long it can still start a turn once set. None as long as nothing
+    /// says: a job repeats until it or its process ends.
+    lasts: Option<Duration>,
+    /// The call's last frame, no earlier than when it was set: the call may
+    /// have waited for an answer first. Like the process's own timers, this
+    /// clock stands still while the computer sleeps.
+    told: Instant,
+}
+
+impl Timer {
+    fn pending(&self, now: Instant) -> bool {
+        self.lasts
+            .is_none_or(|lasts| now.saturating_duration_since(self.told) < lasts)
+    }
 }
 
 impl Timers {
     /// Takes in a `tool_call` or `tool_call_update` of the running process.
     /// What a frame leaves out keeps the process running, never the reverse.
-    pub fn observe(&mut self, update: &Value, now: u64) {
+    pub fn observe(&mut self, update: &Value, now: Instant) {
         let Some(call) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
@@ -42,21 +56,19 @@ impl Timers {
                 self.set.remove(call);
                 return;
             }
-            self.set
-                .retain(|_, timer| timer.until.is_none_or(|until| until > now));
             let timer = self.set.entry(call.to_owned()).or_insert(Timer {
                 task: None,
-                until: None,
+                lasts: None,
+                told: now,
             });
+            timer.told = now;
             if input["CronExpression"]
                 .as_str()
                 .is_none_or(|cron| cron.trim().is_empty())
                 && let Some(seconds) = seconds(&input["DurationSeconds"])
             {
-                timer.until = Some(
-                    now.saturating_add(seconds.saturating_mul(1000))
-                        .saturating_add(LAPSE_MS),
-                );
+                timer.lasts =
+                    Duration::from_secs(seconds).checked_add(Duration::from_millis(LAPSE_MS));
             }
             if let Some(task) =
                 named_task(&update["content"]).or_else(|| named_task(&update["rawOutput"]))
@@ -80,10 +92,8 @@ impl Timers {
     }
 
     /// Whether any may still start a turn at `now`.
-    pub fn pending(&self, now: u64) -> bool {
-        self.set
-            .values()
-            .any(|timer| timer.until.is_none_or(|until| until > now))
+    pub fn pending(&self, now: Instant) -> bool {
+        self.set.values().any(|timer| timer.pending(now))
     }
 }
 
@@ -127,7 +137,9 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const NOW: u64 = 1_700_000_000_000;
+    const LAPSE: Duration = Duration::from_millis(LAPSE_MS);
+    /// Longer than any timer here lasts.
+    const LATER: Duration = Duration::from_secs(365 * 24 * 60 * 60);
     const TASK: &str = "98608bab-5eb6-4cf5-8f9b-46019bf29df7/task-12";
 
     fn call(id: &str, name: &str, input: Value) -> Value {
@@ -142,30 +154,34 @@ mod tests {
 
     #[test]
     fn a_timer_is_pending_until_it_must_have_run() {
+        let now = Instant::now();
         for duration in [json!(600), json!("600")] {
             let mut timers = Timers::default();
-            assert!(!timers.pending(NOW));
+            assert!(!timers.pending(now));
             timers.observe(
                 &call(
                     "a",
                     "schedule",
                     json!({"DurationSeconds": duration, "Prompt": "Look"}),
                 ),
-                NOW,
+                now,
             );
-            timers.observe(&ended("a", "completed", "Set."), NOW);
-            let due = NOW + 600_000;
-            assert!(timers.pending(due + LAPSE_MS - 1));
-            assert!(!timers.pending(due + LAPSE_MS));
+            // It waited longer for the reader's answer than it runs.
+            let set = now + Duration::from_secs(600) + LAPSE * 2;
+            timers.observe(&ended("a", "completed", "Set."), set);
+            let due = set + Duration::from_secs(600);
+            assert!(timers.pending(due + LAPSE - Duration::from_millis(1)));
+            assert!(!timers.pending(due + LAPSE));
         }
     }
 
     #[test]
     fn a_job_is_pending_until_it_is_ended_by_name() {
+        let now = Instant::now();
         let set = |input: Value, output: &str| {
             let mut timers = Timers::default();
-            timers.observe(&call("a", "schedule", input), NOW);
-            timers.observe(&ended("a", "completed", output), NOW);
+            timers.observe(&call("a", "schedule", input), now);
+            timers.observe(&ended("a", "completed", output), now);
             timers
         };
         let kill = |timers: &mut Timers, task: &str, status: &str| {
@@ -175,15 +191,15 @@ mod tests {
                     "manage_task",
                     json!({"Action": "kill", "TaskId": task}),
                 ),
-                NOW,
+                now,
             );
-            timers.observe(&ended("b", status, "Done."), NOW);
+            timers.observe(&ended("b", status, "Done."), now);
         };
         let cron = json!({"CronExpression": "*/20 * * * *", "Prompt": "Look"});
         let output = format!("Started {TASK}. Its log is file:///x/tasks/task-12.log");
 
         let mut timers = set(cron.clone(), &output);
-        assert!(timers.pending(u64::MAX));
+        assert!(timers.pending(now + LATER));
         // Another task, one that didn't end, and one only looked at.
         kill(
             &mut timers,
@@ -197,32 +213,33 @@ mod tests {
                 "manage_task",
                 json!({"Action": "status", "TaskId": TASK}),
             ),
-            NOW,
+            now,
         );
-        timers.observe(&ended("c", "completed", "Running."), NOW);
-        assert!(timers.pending(u64::MAX));
+        timers.observe(&ended("c", "completed", "Running."), now);
+        assert!(timers.pending(now + LATER));
         kill(&mut timers, TASK, "completed");
-        assert!(!timers.pending(NOW));
+        assert!(!timers.pending(now));
 
         // Nothing says which task this one is, or when that one runs.
         let mut unnamed = set(cron, "Started.");
         kill(&mut unnamed, TASK, "completed");
-        assert!(unnamed.pending(u64::MAX));
-        assert!(set(json!({"Prompt": "Look"}), &output).pending(u64::MAX));
+        assert!(unnamed.pending(now + LATER));
+        assert!(set(json!({"Prompt": "Look"}), &output).pending(now + LATER));
     }
 
     #[test]
     fn what_was_not_set_is_not_pending() {
+        let now = Instant::now();
         let mut timers = Timers::default();
         timers.observe(
             &call("a", "schedule", json!({"CronExpression": "nonsense"})),
-            NOW,
+            now,
         );
-        timers.observe(&ended("a", "failed", "Not a cron expression."), NOW);
+        timers.observe(&ended("a", "failed", "Not a cron expression."), now);
         timers.observe(
             &call("b", "run_command", json!({"DurationSeconds": 5})),
-            NOW,
+            now,
         );
-        assert!(!timers.pending(NOW));
+        assert!(!timers.pending(now));
     }
 }

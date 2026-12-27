@@ -577,8 +577,8 @@ impl Adapter for Acp {
         self.command(Command::Interrupt)
     }
 
-    fn timer_pending(&self, now: u64) -> bool {
-        self.timers.pending(now)
+    fn timer_pending(&self) -> bool {
+        self.timers.pending(std::time::Instant::now())
     }
 
     fn queued_turn_pending(&self) -> bool {
@@ -715,7 +715,14 @@ impl Adapter for Acp {
     }
 
     fn can_reopen_after_idle_retirement(&self) -> bool {
-        self.load_session && self.stopped_policy().is_some()
+        // One that bypasses permissions is opened again in the mode that goes
+        // with the switch. While it plans, say, that would let it carry on.
+        let keeps_mode = !self.bypass
+            || self
+                .config
+                .current_mode()
+                .is_none_or(|mode| mode == crate::agent::antigravity::BYPASS_SESSION_MODE);
+        self.load_session && keeps_mode && self.stopped_policy().is_some()
     }
 
     fn control_pending(&self) -> bool {

@@ -388,10 +388,8 @@ fn a_process_that_keeps_a_job_is_not_parked() {
                 assert!(!stopped, "the job was lost");
                 false
             }
-            Err(why) => {
-                assert!(why.contains("scheduled work"), "{why}");
-                true
-            }
+            // Until it has settled it refuses for other reasons.
+            Err(why) => why.contains("scheduled work"),
         }
     });
     let retire = |state: &Resident| {

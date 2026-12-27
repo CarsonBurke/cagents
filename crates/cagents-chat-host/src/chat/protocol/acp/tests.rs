@@ -11544,17 +11544,23 @@ fn a_job_set_in_the_running_process_is_pending() {
         json!({"sessionUpdate": "tool_call", "toolCallId": id, "name": "schedule",
             "status": "completed", "rawInput": {"CronExpression": "* * * * *", "Prompt": "Look"}})
     };
+    let new = agy_new();
+    let session = new["sessionId"].as_str().unwrap();
     for id in ["call_1", "9f2b1c1e-7a55-4c39-8d0c-2f6a3b1d5e77:call_1"] {
-        let (_directories, mut acp) = restartable();
+        let home = tempfile::tempdir().unwrap();
+        let mut launch = antigravity_launch(home.path(), &["--mode", "default"]);
+        launch.session_id = Some(session.to_owned());
+        let startup = antigravity::startup_following_choice(&launch, None, false, false).unwrap();
+        let (_, mut acp) = prepare_startup(&antigravity::PROFILE, &launch, startup, None).unwrap();
         let initialize = acp.initialize().unwrap();
         let opened = acp
             .receive(reply(only_write(&initialize), agy_initialize()))
             .unwrap();
-        let new = agy_new();
-        let session = new["sessionId"].as_str().unwrap().to_owned();
-        acp.receive(update(&session, job(id))).unwrap();
-        assert!(!acp.timer_pending(0), "an earlier process set it");
-        let mut step = acp.receive(reply(only_write(&opened), new)).unwrap();
+        let load = only_write(&opened);
+        assert_eq!(load["method"], "session/load");
+        let repeated = acp.receive(update(session, job(id))).unwrap();
+        assert_eq!(acp.session.as_deref(), Some(session), "{repeated:?}");
+        let mut step = acp.receive(reply(load, new.clone())).unwrap();
         while let Some(setting) = step.writes.first().cloned() {
             let options = agy_new()["configOptions"].clone();
             step = acp
@@ -11562,9 +11568,29 @@ fn a_job_set_in_the_running_process_is_pending() {
                 .unwrap();
         }
         prompt(&mut acp, "Look every minute");
-        assert!(!acp.timer_pending(0));
-        acp.receive(update(&session, job(id))).unwrap();
-        assert!(acp.timer_pending(u64::MAX));
+        assert!(!acp.timer_pending(), "an earlier process set it");
+        acp.receive(update(session, job(id))).unwrap();
+        assert!(acp.timer_pending());
+    }
+}
+
+/// One that bypasses permissions is reopened in the mode that goes with the
+/// switch, so it isn't put away in another, as `/plan` leaves it.
+#[test]
+fn a_conversation_that_plans_despite_the_bypass_is_not_put_away() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed_at_rest(home.path(), &[]);
+    acp.antigravity_startup_policy = Some(acp.permission_policy(BYPASS.into()));
+    let own = crate::agent::antigravity::BYPASS_SESSION_MODE;
+    assert!(acp.can_reopen_after_idle_retirement());
+    for (mode, can) in [("plan", false), (own, true), ("default", false)] {
+        acp.receive(update(
+            &session,
+            json!({"sessionUpdate": "current_mode_update", "currentModeId": mode}),
+        ))
+        .unwrap();
+        assert_eq!(acp.config.current_mode(), Some(mode));
+        assert_eq!(acp.can_reopen_after_idle_retirement(), can, "{mode}");
     }
 }
 
