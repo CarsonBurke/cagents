@@ -330,30 +330,42 @@ impl Acp {
         if background {
             step.events.extend(self.subagents.reopen_request(&call_id));
         }
+        if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
+            self.observe_prompt_work(&mut step.events);
+        }
+        let from_child = subagents::child_of(&call_id).is_some();
+        let calls = if from_child {
+            // One heard of late may be an earlier turn's.
+            self.subagents
+                .calls(&call_id)
+                .filter(|_| self.subagents.is_matched(&call_id))
+        } else {
+            Some(&self.calls)
+        };
         // One that outlived its turn may have been stopped with it.
         if live
             && !background
-            // One heard of late may be an earlier turn's.
-            && self.subagents.is_matched(&call_id)
             // The person is already asked about this call.
             && !self.has_request(&call_id)
             && !tools::reviewed(params)
             && let Some(once) = &allows
             && self.approves_edits_unasked()
-            && self
-                .subagents
-                .calls(&call_id)
-                .is_some_and(|calls| calls.only_edits_in(&call_id, call, Path::new(&self.cwd)))
+            && calls.is_some_and(|calls| {
+                let folder = Path::new(&self.cwd);
+                if tools::guarded(params) {
+                    calls.only_guarded_in(&call_id, call, folder)
+                } else {
+                    // Antigravity decides what the conversation itself asks.
+                    from_child && calls.only_edits_in(&call_id, call, folder)
+                }
+            })
         {
-            tracing::debug!(call = %call_id, "Approved a subagent's edit as the conversation's own");
+            tracing::debug!(call = %call_id, "Approved a file request as the conversation's mode does");
             step.writes.push(rpc::result(
                 rpc,
                 json!({"outcome": {"outcome": "selected", "optionId": once}}),
             ));
             return;
-        }
-        if live && !call_id.is_empty() && subagent.is_none() && !known_parent_call {
-            self.observe_prompt_work(&mut step.events);
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);

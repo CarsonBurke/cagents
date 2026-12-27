@@ -800,9 +800,9 @@ struct Acp {
     /// Whether the agent approves every tool request itself, which it shows
     /// no sign of: its mode stays the one it started in.
     bypass: bool,
-    /// Whether a subagent's edits may be approved where the conversation's own
-    /// are: nobody turned its project off, and no change of its mode failed.
-    subagents_may_edit: bool,
+    /// Whether requests about files may be approved where the conversation
+    /// approves everything: nobody turned its project off, and no change of its mode failed.
+    may_approve_files: bool,
     /// The conversation's launch, kept to start Antigravity again with or
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
@@ -915,7 +915,7 @@ impl Acp {
             antigravity_startup_policy: None,
             antigravity_authorized_mode: None,
             bypass: false,
-            subagents_may_edit: false,
+            may_approve_files: false,
             antigravity_launch: None,
             startup: None,
             permission_arguments: Vec::new(),
@@ -1298,7 +1298,7 @@ impl Acp {
                 .map(|settings| settings.document.clone()),
         });
         fresh.resumed_in_place = true;
-        fresh.subagents_may_edit = self.subagents_may_edit;
+        fresh.may_approve_files = self.may_approve_files;
         fresh.chosen_mode = Some(target.to_owned());
         fresh.title = self.title.clone();
         fresh.usage = self.usage.clone();
@@ -1343,15 +1343,15 @@ impl Acp {
         })
     }
 
-    /// Whether the conversation approves file edits by itself: it was started
-    /// with the bypass switch, is still in the mode that goes with it, and
-    /// nothing else restricts it. Antigravity 1.6.4 holds neither that mode nor
-    /// what it covers for the subagents it starts, which then ask for each
-    /// edit. Whatever else one asks for goes to the reader: Antigravity asks
-    /// despite the switch for what an organisation forbids.
+    /// Whether the conversation approves work on files by itself: it was
+    /// started with the bypass switch, is still in the mode that goes with it,
+    /// and nothing else restricts it. Antigravity 1.6.4 may still ask, about a
+    /// subagent's edits and about files it guards (see [`tools::guarded`]).
+    /// Whatever else it asks for goes to the reader: it asks despite the
+    /// switch for what an organisation forbids.
     fn approves_edits_unasked(&self) -> bool {
         self.bypass
-            && self.subagents_may_edit
+            && self.may_approve_files
             && !self.mode_pending()
             && self.config.current_mode() == Some(crate::agent::antigravity::BYPASS_SESSION_MODE)
             && self.bypass_restrictions.is_empty()

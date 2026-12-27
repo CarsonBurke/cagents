@@ -252,9 +252,9 @@ impl Acp {
             Command::SetPermissionMode { mode } => {
                 // Refused below, it goes on in a mode the person chose to
                 // leave.
-                let may_edit = self.subagents_may_edit;
+                let may_edit = self.may_approve_files;
                 if self.bypass && mode != BYPASS {
-                    self.subagents_may_edit = false;
+                    self.may_approve_files = false;
                 }
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
@@ -290,7 +290,7 @@ impl Acp {
                     if mode != BYPASS {
                         self.save_awaited_mode(&mode)?;
                     }
-                    self.subagents_may_edit = may_edit;
+                    self.may_approve_files = may_edit;
                     // The new process records Always proceed once it runs so.
                     self.restart_to = Some(mode);
                     if self.restart_waits() {
@@ -521,7 +521,7 @@ impl Acp {
 
 impl Adapter for Acp {
     fn project_is_on(&mut self) {
-        self.subagents_may_edit = true;
+        self.may_approve_files = true;
     }
 
     fn expendable_write(&self, frame: &Value) -> bool {
@@ -1051,7 +1051,7 @@ impl Adapter for Acp {
         });
         if restarted.is_err() {
             // It goes on in a mode the person chose to leave.
-            self.subagents_may_edit = false;
+            self.may_approve_files = false;
         }
         if restarted.is_err() && !self.queued.is_empty() && self.queue_hold.is_none() {
             // The turn this change waited on held the queue back for it.

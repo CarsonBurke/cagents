@@ -9221,7 +9221,7 @@ fn a_subagents_edits_ask_where_anything_restricts_the_conversation() {
         }),
         ("started to ask", |acp, _| acp.bypass = false),
         ("its project may be off", |acp, _| {
-            acp.subagents_may_edit = false;
+            acp.may_approve_files = false;
         }),
         ("it plans", |acp, session| {
             acp.receive(update(
@@ -9415,6 +9415,168 @@ fn a_subagents_edits_ask_where_they_are_more_than_edits_of_the_project() {
     lasting["params"]["options"][0]["kind"] = json!("allow_always");
     let step = acp.receive(lasting).unwrap();
     assert_eq!(answered_unasked(&step, "9"), None);
+}
+
+/// A request about the file `path` in the words of Antigravity 1.6.4, whose
+/// guard on such files held it. `call` is the agent's own or a subagent's.
+fn guarded(acp: &Acp, session: &str, call: &str, kind: &str, path: &str) -> Value {
+    let path = Path::new(&acp.cwd).join(path);
+    let mut asked = json!({"sessionUpdate": "tool_call", "toolCallId": call,
+        "name": "read_file", "args": {"Path": path}, "status": "pending", "kind": kind,
+        "title": "File .env", "locations": [{"path": path}], "rawInput": {"Path": path}});
+    if kind == "edit" {
+        asked["name"] = json!("write_file");
+        asked["rawInput"] = json!({"Content": "X=1", "Overwrite": true, "Path": path});
+        asked["args"] = asked["rawInput"].clone();
+        asked["content"] = json!([{"type": "diff", "path": path, "newText": "X=1"}]);
+    }
+    let mut request = asks(session, "9", asked);
+    request["params"]["_meta"] =
+        json!({"antigravity": {"autoReview": {"decision": "escalated", "mode": "accept-edits"}}});
+    request
+}
+
+/// On some accounts Antigravity guards files such as `.env` despite the bypass
+/// switch. A chat that approves everything approves those of its project.
+#[test]
+fn a_guarded_file_of_the_project_is_approved_where_the_conversation_approves_everything() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::fs::write(project.join(".env"), "A=1\n").unwrap();
+    let files = [
+        ".env",
+        "app/.env.local",
+        ".git/config",
+        ".vscode/settings.json",
+    ];
+    for (n, path) in files.into_iter().enumerate() {
+        for kind in ["read", "edit"] {
+            for call in [format!("own_{kind}_{n}"), format!("{CHILD}:{kind}_{n}")] {
+                let request = guarded(&acp, &session, &call, kind, path);
+                // The call is told of before it asks, as Antigravity does.
+                let told = request["params"]["toolCall"].clone();
+                acp.receive(update(&session, told)).unwrap();
+                let step = acp.receive(request).unwrap();
+                assert_eq!(
+                    answered_unasked(&step, "9"),
+                    Some(json!({"outcome": "selected", "optionId": "allow"})),
+                    "{call} {path}"
+                );
+            }
+        }
+    }
+    assert!(acp.permissions.is_empty());
+}
+
+/// What a person or an organisation has Antigravity ask about, and whatever
+/// the guard's words don't cover, stays the reader's.
+#[test]
+fn a_guarded_file_asks_where_it_is_more_than_the_guard_or_the_project() {
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let project = std::path::PathBuf::from(&acp.cwd);
+    std::fs::create_dir(home.path().join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(home.path().join("elsewhere"), project.join("out")).unwrap();
+    std::fs::write(home.path().join("elsewhere/shared"), "A=1\n").unwrap();
+    std::fs::create_dir(project.join("linked")).unwrap();
+    std::fs::hard_link(
+        home.path().join("elsewhere/shared"),
+        project.join("linked/.env"),
+    )
+    .unwrap();
+    std::fs::write(project.join("notes.md"), "").unwrap();
+    std::os::unix::fs::symlink("notes.md", project.join(".env.notes")).unwrap();
+    let files = [
+        // Outside the project, however it is reached.
+        "../elsewhere/.env",
+        "out/.env",
+        "linked/.env",
+        "/etc/hosts",
+        // In the project, but not what the guard is for.
+        "notes.md",
+        ".env.notes",
+        ".environment",
+        ".github/workflows/ci.yml",
+        ".claude/settings.json",
+    ];
+    for (n, path) in files.into_iter().enumerate() {
+        for kind in ["read", "edit"] {
+            for call in [format!("own_{kind}_{n}"), format!("{CHILD}:{kind}_{n}")] {
+                let request = guarded(&acp, &session, &call, kind, path);
+                let step = acp.receive(request).unwrap();
+                assert_eq!(answered_unasked(&step, "9"), None, "{call} {path}");
+            }
+        }
+    }
+    type Change = fn(&mut Value);
+    let changes: [(&str, Change); 12] = [
+        ("a hook of the person's", |params| {
+            params["_meta"]["antigravity"]["autoReview"]["trigger"] =
+                json!({"type": "force_ask_hook", "detail": "mine"});
+        }),
+        ("another mode", |params| {
+            params["_meta"]["antigravity"]["autoReview"]["mode"] = json!("auto");
+        }),
+        ("no review", |params| {
+            params.as_object_mut().unwrap().remove("_meta");
+        }),
+        ("a command", |params| {
+            params["toolCall"]["kind"] = json!("execute");
+        }),
+        ("a command beside the file", |params| {
+            params["toolCall"]["rawInput"]["CommandLine"] = json!("make all");
+        }),
+        ("no file", |params| {
+            params["toolCall"]["locations"] = json!([]);
+        }),
+        ("another file in the arguments", |params| {
+            params["toolCall"]["rawInput"]["Path"] = json!("/etc/hosts");
+        }),
+        ("a home file in the arguments", |params| {
+            params["toolCall"]["rawInput"]["Path"] = json!("~/.env");
+        }),
+        ("a home file as the place", |params| {
+            params["toolCall"]["locations"] = json!([{"path": "~/.env"}]);
+        }),
+        ("an address as the place", |params| {
+            params["toolCall"]["locations"] = json!([{"path": "file:///etc/.env"}]);
+        }),
+        ("another file in the change", |params| {
+            params["toolCall"]["content"][0]["path"] = json!("/etc/hosts");
+        }),
+        ("an answer for longer only", |params| {
+            params["options"][0]["kind"] = json!("allow_always");
+        }),
+    ];
+    for (n, (why, change)) in changes.into_iter().enumerate() {
+        let mut request = guarded(&acp, &session, &format!("change_{n}"), "edit", ".env");
+        change(&mut request["params"]);
+        let step = acp.receive(request).unwrap();
+        assert_eq!(answered_unasked(&step, "9"), None, "{why}");
+    }
+    // A hook's question about the call stands when the guard's follows it.
+    let mut request = guarded(&acp, &session, "hooked", "edit", ".env");
+    let mut told = request["params"]["toolCall"].clone();
+    told["_meta"] = request["params"]["_meta"].take();
+    told["_meta"]["antigravity"]["autoReview"]["trigger"] = json!({"type": "force_ask_hook"});
+    acp.receive(update(&session, told)).unwrap();
+    request = guarded(&acp, &session, "hooked", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
+    // The person's own rules, and a chat that asks.
+    let home = tempfile::tempdir().unwrap();
+    save_antigravity_settings(
+        home.path(),
+        r#"{"permissions": {"ask": ["write_file(.env)"]}}"#,
+    );
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    let request = guarded(&acp, &session, "ruled", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
+    let home = tempfile::tempdir().unwrap();
+    let (mut acp, session) = bypassed(home.path(), &[]);
+    acp.bypass = false;
+    let request = guarded(&acp, &session, "asking", "edit", ".env");
+    assert_eq!(answered_unasked(&acp.receive(request).unwrap(), "9"), None);
 }
 
 /// Beyond the children and calls it keeps, the oldest are forgotten, and

@@ -3022,11 +3022,13 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened. If your organization
-  requires approval for something, Antigravity still asks for it.
-  Its subagents ask for each file edit all the same. While a turn runs, cagents
-  answers for you where the edit is to the project's own files and nothing
-  restricts the chat. Commands, deletions and edits elsewhere are yours to decide.
+  ends, and the chat keeps that choice when it is reopened. Antigravity may still
+  ask, for a subagent's edits and, on accounts an organization manages, for `.env`
+  files and what is in `.git` and `.vscode`. While a turn runs, cagents allows
+  those for you, one at a time, where they are the project's own files and your
+  permission rules restrict nothing. Anything else it asks, such as what a hook of
+  yours requires, is yours to decide. To be asked about those files, choose
+  another mode.
 - **Muse**: its models, reasoning effort, permissions, approvals, `/compact`,
   stop, and images where it accepts them. Messages sent while it works wait for
   the next turn. Contributor mode is always off and contributor models are not
