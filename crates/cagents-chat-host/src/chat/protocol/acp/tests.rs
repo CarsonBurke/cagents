@@ -10576,6 +10576,7 @@ fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_c
     acp.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
         mode: "plan".into(),
         pinned: None,
+        bypass: None,
     });
     acp.config.learn(&agy_new());
     assert_eq!(acp.config.current_mode(), Some("default"));
@@ -10944,14 +10945,63 @@ fn an_adapter_made_from_what_was_prepared_decides_nothing_again() {
     let prepared = hand_over(&launch, adapter.as_ref());
     account("strict");
     let (mut made, mut helper) = create_prepared(prepared).unwrap();
-    helper.place_private_files(&mut made.arguments).unwrap();
     assert_eq!(made.arguments, spec.arguments);
     assert_eq!(
         made.arguments.last().map(String::as_str),
         Some(crate::agent::antigravity::BYPASS_SWITCH)
     );
-    let policy = helper.provider_metadata().antigravity_startup_policy();
-    assert_eq!(policy.unwrap().mode(), BYPASS);
+    helper.place_private_files(&mut made.arguments).unwrap();
+    let placed = made.arguments.last().unwrap();
+    let written: Value = serde_json::from_slice(
+        &std::fs::read(
+            settings
+                .parent()
+                .unwrap()
+                .join(placed)
+                .join("settings.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(written["toolPermission"], "always-proceed");
+    let policy = helper
+        .provider_metadata()
+        .antigravity_startup_policy()
+        .unwrap();
+    assert_eq!(policy.mode(), BYPASS);
+    assert!(policy.preserves_tool_rules());
+
+    // Asking next, it doesn't start under settings that approve everything.
+    account("always-proceed");
+    let asking = policy.in_mode("default".into());
+    assert!(!asking.preserves_tool_rules());
+    let mut asks = launch.clone();
+    asks.recipe.arguments = vec!["--mode".into(), "default".into()];
+    let (_, helper) = protocol::create_for_antigravity_policy_resume(&asks, &asking).unwrap();
+    let policy = helper
+        .provider_metadata()
+        .antigravity_startup_policy()
+        .unwrap();
+    assert_eq!(policy.pinned.unwrap()["toolPermission"], "request-review");
+    assert!(policy.bypass.is_none());
+
+    // Settings nobody can read are nothing it could be started with again.
+    save_antigravity_settings(&home, "{");
+    let mut bypasses = launch.clone();
+    bypasses.recipe.arguments = vec![crate::agent::antigravity::BYPASS_SWITCH.into()];
+    let (mut spec, mut adapter) = create_for_start(&bypasses).unwrap();
+    let arguments = spec.arguments.clone();
+    adapter.place_private_files(&mut spec.arguments).unwrap();
+    assert_eq!(spec.arguments, arguments);
+    assert_eq!(
+        adapter.delegation_restrictions(&spec),
+        [crate::agent_execution::permission::Restriction::UnreadableSettings]
+    );
+    let policy = adapter
+        .provider_metadata()
+        .antigravity_startup_policy()
+        .unwrap();
+    assert!(!policy.preserves_tool_rules());
 
     // A Muse chat still puts the model of the terminal it came from first.
     let mut launch = launch;
@@ -11117,14 +11167,14 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(acp.take_restart().is_none());
     let mut arguments = spec.arguments.clone();
     restart.apply(&mut arguments).unwrap();
-    assert_eq!(arguments.last().map(String::as_str), Some(switch));
-    assert_eq!(
+    let named = |arguments: &[String], option: &str| {
         arguments
             .iter()
-            .filter(|argument| *argument == switch)
-            .count(),
-        1
-    );
+            .filter(|argument| *argument == option)
+            .count()
+    };
+    assert_eq!(named(&arguments, switch), 1);
+    assert_eq!(named(&arguments, "--cli_dir_name"), 1);
 
     // The new process opens the same conversation without repeating it.
     let initialize = only_write(&restart.initial).clone();
@@ -11203,12 +11253,8 @@ fn an_open_antigravity_chat_restarts_across_always_proceed() {
     assert!(back.writes.is_empty());
     let restart = fresh.take_restart().unwrap().unwrap();
     restart.apply(&mut arguments).unwrap();
-    assert!(!arguments.iter().any(|argument| argument == switch));
-    assert!(
-        arguments
-            .iter()
-            .any(|argument| argument == "--cli_dir_name")
-    );
+    assert_eq!(named(&arguments, switch), 0);
+    assert_eq!(named(&arguments, "--cli_dir_name"), 1);
     assert_eq!(records.permission_mode(&session).as_deref(), Some("plan"));
     let restored =
         antigravity::startup_following_choice(&reopened, Some(&records), true, false).unwrap();

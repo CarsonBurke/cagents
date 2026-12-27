@@ -250,13 +250,18 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
         launches.last().unwrap().clone()
     };
     let bypassing = switch(chat::ANTIGRAVITY_BYPASS, 2);
-    assert!(private_settings(&bypassing, &source.launch).is_none());
+    let bypassed = private_settings(&bypassing, &source.launch).expect("a copy it can keep");
     assert!(!first.exists());
-    // The bypass keeps the account's rules, and only those.
+    // The bypass takes the account's rules as they are now, and only those.
+    assert_eq!(settings_in(&bypassed)["toolPermission"], "always-proceed");
+    assert_eq!(
+        settings_in(&bypassed)["permissions"]["deny"],
+        json!(["command(example)"])
+    );
     assert_eq!(restrictions(), [Restriction::PermissionRules]);
-    // Nothing would keep those from changing while its process is parked.
-    assert!(!owner.0.supports_provider_retirement());
+    assert!(owner.0.supports_provider_retirement());
     let asking = switch("default", 3);
+    assert!(!bypassed.exists());
     let second = private_settings(&asking, &source.launch).expect("the chat asks again");
     assert_eq!(settings_in(&second)["toolPermission"], "strict");
     assert_eq!(restrictions(), [Restriction::StrictReview]);
@@ -356,6 +361,115 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     assert_eq!(
         successor.0.state().confirmed_session,
         next.launch.session_id
+    );
+}
+
+/// One that bypasses permissions comes back in that mode under the sandbox and
+/// rules it had, whatever the account's settings lost since, and asks under
+/// those it last asked under.
+#[test]
+fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
+    if isolated() {
+        return;
+    }
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let mut source = source(&root);
+    let paths = crate::daemon::RuntimePaths::discover().unwrap();
+    let _lease = crate::daemon::HostLease::acquire(&paths, source.proof.as_ref().unwrap()).unwrap();
+    let account = crate::agent::antigravity::settings_path(None, &root);
+    save_settings(&root, "strict");
+    let mut owner = start(&source, || {}, |_| {});
+    owner.ask("Remember this");
+    let switch = |owner: &Owner, mode: &str| {
+        owner
+            .0
+            .submit(None, Command::SetPermissionMode { mode: mode.into() })
+            .unwrap();
+        eventually(&owner.0, |_| {
+            let snapshot = owner.0.snapshot(None).unwrap();
+            snapshot.permission_mode.as_deref() == Some(mode)
+        });
+        eventually(&owner.0, |state| state.ready && state.idle);
+    };
+    let restricted = json!({
+        "toolPermission": "always-proceed",
+        "enableTerminalSandbox": true,
+        "permissions": {"deny": ["command(other)"]},
+    });
+    fs::write(&account, restricted.to_string()).unwrap();
+    switch(&owner, chat::ANTIGRAVITY_BYPASS);
+    let rules = [Restriction::Sandbox, Restriction::PermissionRules];
+    assert_eq!(owner.0.delegation_restrictions(), rules);
+
+    // It keeps them however often it is parked.
+    for _ in 0..2 {
+        eventually(&owner.0, |state| {
+            owner
+                .0
+                .try_retire_idle_provider(state.generation, DetachedWork::Spare)
+                .map_err(RetirementUnconfirmed::wait)
+                .unwrap()
+        });
+        owner.finish();
+        fs::write(&account, r#"{"toolPermission":"always-proceed"}"#).unwrap();
+        let inspection =
+            RemoteActor::inspect_retained_retirement(&owner.0.0.identity.record, &owner.0.0.proof)
+                .unwrap();
+        let RetirementInspection::Verified(retired) = inspection else {
+            panic!("the parked conversation left no proof of its end");
+        };
+        let kept = retired.antigravity_settings().expect("what it ran under");
+        assert_eq!(kept.policy.mode(), chat::ANTIGRAVITY_BYPASS);
+        assert!(kept.policy.preserves_tool_rules());
+
+        let mut next = source.clone();
+        next.id = crate::model::TerminalId::new();
+        next.launch
+            .session_id
+            .clone_from(&retired.receipt().confirmed_session);
+        assert!(next.launch.session_id.is_some());
+        assert!(chat::apply_native_permission_mode(
+            &mut next.launch.recipe,
+            next.launch.provider,
+            kept.policy.mode(),
+        ));
+        let created =
+            chat::protocol::create_for_antigravity_policy_resume(&next.launch, &kept.policy)
+                .unwrap();
+        let before = launches(&root).len();
+        owner = start_created(&next, created, || {}, |_| {});
+        let started = launches(&root);
+        assert_eq!(started.len(), before + 1, "{started:?}");
+        assert!(
+            started[before]
+                .iter()
+                .any(|argument| argument == crate::agent::antigravity::BYPASS_SWITCH)
+        );
+        let private = private_settings(&started[before], &next.launch).expect("its own copy");
+        assert_eq!(settings_in(&private), restricted);
+        assert_eq!(
+            owner.0.snapshot(None).unwrap().permission_mode.as_deref(),
+            Some(chat::ANTIGRAVITY_BYPASS)
+        );
+        assert_eq!(owner.0.delegation_restrictions(), rules);
+        source = next;
+        owner.ask("Go on");
+    }
+
+    switch(&owner, "default");
+    let started = launches(&root);
+    let asking = started.last().unwrap();
+    assert!(
+        !asking
+            .iter()
+            .any(|argument| argument == crate::agent::antigravity::BYPASS_SWITCH)
+    );
+    let private = private_settings(asking, &source.launch).expect("the chat asks");
+    assert_eq!(settings_in(&private)["toolPermission"], "strict");
+    assert_eq!(
+        settings_in(&private)["permissions"]["deny"],
+        json!(["command(example)"])
     );
 }
 

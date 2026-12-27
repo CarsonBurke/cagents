@@ -61,6 +61,7 @@ mod subagent_records;
 mod subagents;
 #[cfg(test)]
 mod tests;
+mod timers;
 mod tools;
 
 /// What an agent calls a conversation it has not named yet, as Muse's own
@@ -830,6 +831,7 @@ struct Acp {
     /// settings again.
     asking_settings: Option<std::sync::Arc<antigravity::SettingsDocument>>,
     calls: tools::Calls,
+    timers: timers::Timers,
     subagents: subagents::Subagents,
     /// The commands last reported as what the turn waits on.
     published_background: Tasks,
@@ -926,6 +928,7 @@ impl Acp {
             resumed_in_place: false,
             asking_settings: None,
             calls: tools::Calls::default(),
+            timers: timers::Timers::default(),
             subagents: subagents::Subagents::default(),
             published_background: Tasks::default(),
             segment: None,

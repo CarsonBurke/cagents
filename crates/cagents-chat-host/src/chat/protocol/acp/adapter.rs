@@ -577,6 +577,10 @@ impl Adapter for Acp {
         self.command(Command::Interrupt)
     }
 
+    fn timer_pending(&self, now: u64) -> bool {
+        self.timers.pending(now)
+    }
+
     fn queued_turn_pending(&self) -> bool {
         self.queued_turn_reserved
     }

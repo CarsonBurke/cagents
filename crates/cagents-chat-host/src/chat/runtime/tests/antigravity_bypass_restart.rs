@@ -195,11 +195,15 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
             .count(),
         1
     );
-    assert!(
-        !started[1]
+    let private = |launch: &[String]| {
+        let named = launch
             .iter()
-            .any(|argument| argument == "--cli_dir_name")
-    );
+            .filter(|argument| *argument == "--cli_dir_name")
+            .count();
+        assert_eq!(named, 1, "{launch:?}");
+        launch.last().unwrap().clone()
+    };
+    assert_ne!(private(&started[0]), private(&started[1]));
 
     // Now the same edit proceeds without asking.
     let before = send(edit);
@@ -221,11 +225,7 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
     assert_eq!(asking.session_id, session);
     let started = launches(&state);
     assert!(!started[2].iter().any(|argument| argument == SWITCH));
-    assert!(
-        started[2]
-            .iter()
-            .any(|argument| argument == "--cli_dir_name")
-    );
+    assert_ne!(private(&started[1]), private(&started[2]));
     let before = send(edit);
     let asked = eventually(&handle, |snapshot| !snapshot.requests.is_empty());
     handle
