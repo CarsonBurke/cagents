@@ -423,6 +423,13 @@ pub enum Action {
     SessionLinkToken(String, TerminalId, Option<String>),
     Copy(Target, RowTarget, CopyPart),
     CopyMessage(Target, RowTarget, Option<chat::TextCopySource>),
+    /// Opens a chat that holds what came before one of the reader's messages,
+    /// with that message to edit.
+    EditInNewChat(Target, RowTarget),
+    /// How asking for that chat went.
+    EditedAnswered(Target, chat::BranchedBefore),
+    /// Whether messages can be edited that way is known, where it wasn't.
+    EditsKnown(Target),
     /// Copies a step whose row shows only an excerpt of its output, reading
     /// the whole output from its source.
     CopyStep(Target, RowTarget, CopyPart, chat::TextCopySource),
@@ -1227,6 +1234,9 @@ impl Action {
             Self::SessionLinkToken(..) => "SessionLinkToken",
             Self::Copy(..) => "Copy",
             Self::CopyMessage(..) => "CopyMessage",
+            Self::EditInNewChat(..) => "EditInNewChat",
+            Self::EditedAnswered(..) => "EditedAnswered",
+            Self::EditsKnown(..) => "EditsKnown",
             Self::CopyStep(..) => "CopyStep",
             Self::MessageCopied(..) => "MessageCopied",
             Self::LogicalProseRead(..) => "LogicalProseRead",
@@ -1546,6 +1556,7 @@ impl Action {
             | Self::OpenAgent(..)
             | Self::Copy(..)
             | Self::CopyMessage(..)
+            | Self::EditInNewChat(..)
             | Self::CopyStep(..)
             | Self::RetryMarkdown(..)
             | Self::OpenUrl(..)
@@ -1757,6 +1768,8 @@ impl Action {
             | Self::TaskStopFinished(..)
             | Self::TaskStopOverdue(..)
             | Self::TaskStopsKnown(..)
+            | Self::EditedAnswered(..)
+            | Self::EditsKnown(..)
             | Self::AfterStopKnown(..)
             | Self::AgentsHover(..)
             | Self::ContinuedOn(..)
@@ -1867,6 +1880,7 @@ impl Action {
             | Self::RetryRefusedView(target)
             | Self::SendAgain(target)
             | Self::BranchPicker(target, true)
+            | Self::EditInNewChat(target, _)
             | Self::Command(target, Command::Branch { .. }) => Some(target.card),
             Self::Switch(card)
             | Self::StartFresh(card)
@@ -1927,6 +1941,7 @@ impl Action {
             | Self::ChooseAccount(target, _)
             | Self::NewChatOnAvailableAccount(target)
             | Self::MoveDraftToNewChat(target)
+            | Self::EditInNewChat(target, _)
             | Self::AccountPicker(target, _)
             | Self::ScopePicker(target, _, _)
             | Self::ScopeQuery(target, _)

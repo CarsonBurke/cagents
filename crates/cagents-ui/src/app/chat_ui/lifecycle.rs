@@ -3054,6 +3054,16 @@ impl Cagents {
             .then_some(runtime.target)
     }
 
+    /// The chat of `card` while a message of it can be edited in a new one.
+    pub(super) fn chat_edit_target(&self, card: CardId) -> Option<Target> {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let waiting_for_workspace = self.workspace_holds_chat_start(card);
+        (!self.chat_start_pending(card) && runtime.is_settled(false, waiting_for_workspace))
+            .then_some(runtime.target)
+    }
+
     pub(in crate::app) fn chat_changes_target(&self, card: CardId) -> Option<Target> {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
@@ -3336,7 +3346,10 @@ impl Cagents {
         } else {
             self.select_worktree(session.launch.recipe.working_directory.clone(), false)
         };
-        let insert = self.insert_chat_card(session, Some(target.card), None);
+        let insert = match self.chat_ui.editing.remove(&target.card) {
+            Some(prompt) => self.insert_chat_with_draft(session, target.card, prompt),
+            None => self.insert_chat_card(session, Some(target.card), None),
+        };
         Task::batch([scope, insert])
     }
 

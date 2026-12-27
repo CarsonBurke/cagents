@@ -587,6 +587,12 @@ struct PendingCommand {
     reply: crossbeam_channel::Sender<Result<Answer, CommandFailure>>,
 }
 
+/// How long the daemon has to answer a request.
+const REPLY_WAIT: Duration = Duration::from_secs(40);
+/// How long it has to start a conversation from before a message: a little
+/// longer than it waits for the agent itself.
+const BRANCH_WAIT: Duration = Duration::from_secs(75);
+
 /// What the daemon answered a request it carried out.
 #[derive(Debug, Clone, PartialEq)]
 enum Answer {
@@ -601,6 +607,10 @@ enum Answer {
     Task(super::TaskStop),
     /// Whether a provider that stopped by itself can start again here.
     ResumesAfterStop(bool),
+    /// Whether a conversation from before a message can be started here.
+    BranchesBefore(bool),
+    /// How starting one went.
+    Branched(super::BranchedBefore),
 }
 
 impl From<Option<crate::model::TerminalSession>> for Answer {
@@ -797,6 +807,12 @@ struct InnerPayload {
     /// Whether the daemon says if a provider that stopped by itself can start
     /// again in its chat.
     can_tell_resumes: bool,
+    /// Whether the daemon can be asked for a conversation from before one of
+    /// the reader's messages.
+    can_branch_before: bool,
+    asked_branches_before: AtomicBool,
+    /// Whether it can for this chat's agent, once it has said.
+    branches_before: std::sync::OnceLock<bool>,
     asked_stops_tasks: AtomicBool,
     /// Whether it can for this chat's agent, once it has said.
     stops_tasks: std::sync::OnceLock<bool>,
@@ -1403,6 +1419,9 @@ impl ClientHandle {
                     can_stop_seen: false,
                     can_stop_tasks: false,
                     can_tell_resumes: false,
+                    can_branch_before: false,
+                    asked_branches_before: AtomicBool::new(false),
+                    branches_before: std::sync::OnceLock::new(),
                     asked_stops_tasks: AtomicBool::new(false),
                     stops_tasks: std::sync::OnceLock::new(),
                     text_copy_pending: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2980,6 +2999,9 @@ impl ClientHandle {
                 can_stop_tasks: capabilities.contains(ipc::named::ChatTaskStop::CAPABILITY),
                 can_tell_resumes: capabilities
                     .contains(ipc::named::ChatResumesAfterStop::CAPABILITY),
+                can_branch_before: capabilities.contains(ipc::named::ChatBranchBefore::CAPABILITY),
+                asked_branches_before: AtomicBool::new(false),
+                branches_before: std::sync::OnceLock::new(),
                 asked_stops_tasks: AtomicBool::new(false),
                 stops_tasks: std::sync::OnceLock::new(),
                 text_copy_pending: text_copy_pending.clone(),
@@ -3108,9 +3130,9 @@ impl ClientHandle {
                 Ok(mut queue_read) => loop {
                 let envelope: ServerEnvelope = match codec.read_decoding(&mut reader_stream, ipc::named::Frame::decode) {
                     Ok(Some(ipc::named::Frame::Baseline(envelope))) => envelope,
-                    // A search, the two kinds of Stop and whether a stopped chat
-                    // resumes are asked by name here, and whoever asked may
-                    // have stopped waiting.
+                    // A search, the two kinds of Stop, whether a stopped chat
+                    // resumes and a conversation from before a message are asked
+                    // by name here, and whoever asked may have stopped waiting.
                     Ok(Some(ipc::named::Frame::Named(answer))) => {
                         if answer.version != codec.protocol() || answer.proof != proof { break "Chat daemon identity/version changed; refusing replacement".into(); }
                         if ipc::named::Leaving::is_said_by(&answer) {
@@ -3128,6 +3150,11 @@ impl ClientHandle {
                                 })
                             } else if answer.capability() == Some(ipc::named::ChatResumesAfterStop::CAPABILITY) {
                                 answer.decode_payload::<ipc::named::ChatResumesAfterStopReply>().map(|reply| Answer::ResumesAfterStop(reply.resumes))
+                            } else if answer.capability() == Some(ipc::named::ChatBranchBefore::CAPABILITY) {
+                                answer.decode_payload::<ipc::named::ChatBranchBeforeReply>().map(|reply| match reply {
+                                    ipc::named::ChatBranchBeforeReply::Able(able) => Answer::BranchesBefore(able),
+                                    ipc::named::ChatBranchBeforeReply::Branched(outcome) => Answer::Branched(outcome),
+                                })
                             } else {
                                 answer.decode_payload::<ipc::named::ChatStopReply>().map(|taken| if taken.late { Answer::StopCameLate } else { Answer::Done })
                             };
@@ -3713,7 +3740,7 @@ impl ClientHandle {
                 ..
             }
         );
-        self.await_reply(place, uncertain, prompt, |id| {
+        self.await_reply(place, uncertain, prompt, REPLY_WAIT, |id| {
             transmit(&self.inner.wire, &self.inner.proof, id, request)
         })
     }
@@ -3726,6 +3753,7 @@ impl ClientHandle {
         place: Option<Place>,
         uncertain: bool,
         prompt: bool,
+        wait: Duration,
         send: impl FnOnce(u64) -> Result<(), String>,
     ) -> Result<Answer, CommandFailure> {
         let disconnected = "Chat is disconnected; exact reattachment is required";
@@ -3766,15 +3794,13 @@ impl ClientHandle {
                 }
             })
             .and_then(|()| {
-                response
-                    .recv_timeout(Duration::from_secs(40))
-                    .map_err(|_| {
-                        if uncertain {
-                            super::failure::delivery::LOST_DELIVERY_OUTCOME
-                        } else {
-                            super::failure::REQUEST_UNACKNOWLEDGED
-                        }
-                    })?
+                response.recv_timeout(wait).map_err(|_| {
+                    if uncertain {
+                        super::failure::delivery::LOST_DELIVERY_OUTCOME
+                    } else {
+                        super::failure::REQUEST_UNACKNOWLEDGED
+                    }
+                })?
             });
         self.inner
             .pending
@@ -4086,7 +4112,17 @@ impl ClientHandle {
         uncertain: bool,
         operation: O,
     ) -> Result<Answer, CommandFailure> {
-        self.await_reply(place, uncertain, false, |id| {
+        self.await_named_within(REPLY_WAIT, place, uncertain, operation)
+    }
+
+    fn await_named_within<O: ipc::named::Operation>(
+        &self,
+        wait: Duration,
+        place: Option<Place>,
+        uncertain: bool,
+        operation: O,
+    ) -> Result<Answer, CommandFailure> {
+        self.await_reply(place, uncertain, false, wait, |id| {
             let mut wire = self.inner.wire.lock().unwrap_or_else(|p| p.into_inner());
             let frame = ipc::named::NamedEnvelope::new(
                 wire.codec.protocol(),
@@ -4168,6 +4204,84 @@ impl ClientHandle {
             Ok(Answer::ResumesAfterStop(resumes)) => Some(resumes),
             _ => None,
         }
+    }
+
+    /// Whether [`Self::branch_before`] may start a conversation from before a
+    /// message of this chat: the daemon can, and hasn't answered
+    /// [`Self::ask_branches_before`] that this chat's agent can't.
+    pub fn branches_before(&self) -> bool {
+        let known = self.inner.branches_before.get().copied();
+        known.unwrap_or(self.inner.can_branch_before)
+    }
+
+    /// Whether the daemon has yet to say so, and can. Says it once for each
+    /// question, so whoever hears it asks.
+    pub fn should_ask_branches_before(&self) -> bool {
+        self.inner.can_branch_before
+            && self.inner.branches_before.get().is_none()
+            && !self
+                .inner
+                .asked_branches_before
+                .swap(true, Ordering::AcqRel)
+    }
+
+    /// Asks the daemon whether that can be done here. Call off the UI thread.
+    pub fn ask_branches_before(&self) {
+        let question = ipc::named::ChatBranchBefore {
+            chat: self.inner.id,
+            ask: ipc::named::BranchAsk::Able,
+        };
+        match self.await_named(None, false, question) {
+            Ok(Answer::BranchesBefore(able)) => {
+                let _ = self.inner.branches_before.set(able);
+            }
+            // The next change to the chat asks again.
+            _ => self
+                .inner
+                .asked_branches_before
+                .store(false, Ordering::Release),
+        }
+    }
+
+    /// Starts a conversation called `name` that holds what came before the
+    /// reader's message `item`. Call off the UI thread: it can take a minute.
+    pub fn branch_before(&self, item: String, name: String) -> super::BranchedBefore {
+        let place = ipc::named::BranchPlace { item, name };
+        self.ask_branch(ipc::named::BranchAsk::Before(place))
+    }
+
+    /// As [`Self::branch_before`], for the message that began the
+    /// conversation: the answer is the permission mode a new one that takes it
+    /// is to have.
+    pub fn branch_first(&self) -> super::BranchedBefore {
+        self.ask_branch(ipc::named::BranchAsk::First)
+    }
+
+    fn ask_branch(&self, ask: ipc::named::BranchAsk) -> super::BranchedBefore {
+        use super::BranchedBefore;
+        if !self.inner.can_branch_before {
+            return BranchedBefore::Refused(super::BRANCHES_ELSEWHERE.into());
+        }
+        let request = ipc::named::ChatBranchBefore {
+            chat: self.inner.id,
+            ask,
+        };
+        match self.await_named_within(BRANCH_WAIT, None, true, request) {
+            Ok(Answer::Branched(outcome)) => outcome,
+            Err(error)
+                if error.failure.message != super::failure::delivery::LOST_DELIVERY_OUTCOME =>
+            {
+                BranchedBefore::Refused(error.failure.message)
+            }
+            _ => BranchedBefore::Unanswered,
+        }
+    }
+
+    /// Lets a fixture's chat start others from before its messages.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn fixture_branches_before(&self) {
+        let _ = self.inner.branches_before.set(true);
     }
 
     /// Lets a fixture's chat stop one task.

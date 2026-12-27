@@ -755,6 +755,7 @@ impl Claude {
                 forced_history,
                 compaction_summary_due,
                 login,
+                branch,
             ],
             forget: [
                 stop_causes,

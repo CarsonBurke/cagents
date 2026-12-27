@@ -334,6 +334,7 @@ impl Runtime {
                     IdleResumeAction::PermissionMode { .. }
                         | IdleResumeAction::AllowEdits
                         | IdleResumeAction::Command(_)
+                        | IdleResumeAction::Edit(_)
                 ))
             )
     }
@@ -996,6 +997,7 @@ impl Runtime {
                             IdleResumeAction::PermissionMode { .. }
                                 | IdleResumeAction::AllowEdits
                                 | IdleResumeAction::Command(_)
+                                | IdleResumeAction::Edit(_)
                         ))
                     ) {
                         "Wait for the pending chat command to finish first."

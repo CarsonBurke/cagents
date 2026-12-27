@@ -5,9 +5,9 @@ use super::{
         mailbox::Courier,
         process,
         tests::{
-            acp_mode, fixture, fixture_after_a_reboot, fixture_served, fixture_with_codex_listener,
-            install_console, isolated, isolated_retained, isolated_with_console_cli,
-            settled as run_ended, when_reopening,
+            acp_mode, ask_by_name, fixture, fixture_after_a_reboot, fixture_served,
+            fixture_with_codex_listener, install_console, isolated, isolated_retained,
+            isolated_with_console_cli, settled as run_ended, when_reopening,
         },
     },
     *,
@@ -33,7 +33,10 @@ use crate::{
     model::{AgentId, LaunchRecipe},
     terminal_ipc::{
         ChatCloseOutcome, ClientRequest,
-        named::{LimitWaitChange, LimitWaitState, LimitWaits},
+        named::{
+            BranchAsk, BranchPlace, ChatBranchBefore, ChatBranchBeforeReply, LimitWaitChange,
+            LimitWaitState, LimitWaits,
+        },
     },
     test_timing::eventually,
     update::in_flight::ResumePoint,
@@ -12126,6 +12129,204 @@ fn a_mode_only_the_record_names_outlasts_a_process_that_starts_slowly() {
     chat.show(id);
     chat.prompt(id, "Go on");
     assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+impl Limited {
+    /// What a window hears that asks for a new chat from `chat`, for `ask`.
+    fn copied(&self, chat: TerminalId, ask: BranchAsk) -> chat::BranchedBefore {
+        let asked = ChatBranchBefore { chat, ask };
+        match ask_by_name(&self.host, &self.session(chat), asked) {
+            ChatBranchBeforeReply::Branched(outcome) => outcome,
+            reply => panic!("{reply:?}"),
+        }
+    }
+
+    /// What it hears for each message that a new chat can take: a later one,
+    /// and the one that began the conversation.
+    fn copies(&self, chat: TerminalId) -> [chat::BranchedBefore; 2] {
+        let place = BranchPlace {
+            item: "aaaaaaaa-0000-4000-8000-000000000001:0".into(),
+            name: "Edited".into(),
+        };
+        [BranchAsk::Before(place), BranchAsk::First].map(|ask| self.copied(chat, ask))
+    }
+
+    /// A chat launched in full access that the person narrowed to Plan, opened
+    /// again by a daemon that is still to tell its process so.
+    fn reopened_owing_plan(prepare: impl FnOnce(&Self)) -> (Self, TerminalId) {
+        let mut chat = Self::worked_as(&FULL_ACCESS);
+        let session = chat.session(chat.chat.id);
+        let conversation = session.launch.session_id.clone().unwrap();
+        chat.left_in(&session, "another-boot", "plan");
+        owed_modes::owe(&chat.host, &conversation, Some("plan")).unwrap();
+        prepare(&chat);
+        let opened = resume::reopen(&chat.host, &session, resume::Basis::Boot)
+            .unwrap()
+            .session
+            .id;
+        (chat, opened)
+    }
+}
+
+/// Such a chat first shows the mode it was launched with, which a new chat made
+/// from it then would run in.
+#[test]
+fn a_new_chat_from_one_still_owed_its_mode_starts_in_that() {
+    if isolated("host::agent_execution::continuation::tests::a_new_chat_from_one_still_owed_its_mode_starts_in_that").is_some() {
+        return;
+    }
+    let (chat, id) = Limited::reopened_owing_plan(|chat| {
+        std::fs::write(chat.root.join("hold-initialize"), "").unwrap();
+    });
+    let handle = chat.handle(id);
+    assert!(owed_mode(&chat.host, id, &handle).is_some());
+    for outcome in chat.copies(id) {
+        assert_eq!(
+            outcome,
+            chat::BranchedBefore::Refused(
+                "This chat isn't ready yet. Edit this message once it is.".into()
+            )
+        );
+    }
+
+    chat.arrive();
+    eventually("the process being ready", || handle.is_ready());
+    assert_eq!(
+        chat.copied(id, BranchAsk::First),
+        chat::BranchedBefore::New("plan".into())
+    );
+    assert_eq!(handle.permission_mode().as_deref(), Some("plan"));
+}
+
+#[test]
+fn no_new_chat_starts_from_one_whose_mode_claude_refuses() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_starts_from_one_whose_mode_claude_refuses").is_some() {
+        return;
+    }
+    let mut refusal = None;
+    let (chat, id) = Limited::reopened_owing_plan(|chat| {
+        refusal = Some(refuse_modes(&chat.accounts.default));
+    });
+    let handle = chat.handle(id);
+    eventually("the process being ready", || handle.is_ready());
+    for outcome in chat.copies(id) {
+        assert_eq!(
+            outcome,
+            chat::BranchedBefore::Refused(
+                "This chat's permission mode should be Plan, and isn't yet. Choose a permission mode, then edit this message.".into()
+            )
+        );
+    }
+    assert_eq!(
+        handle.permission_mode().as_deref(),
+        Some("bypassPermissions"),
+        "what it shows is not what the person chose"
+    );
+
+    std::fs::remove_file(refusal.unwrap()).unwrap();
+    eventually("the chat taking its mode", || {
+        chat.copied(id, BranchAsk::First) == chat::BranchedBefore::New("plan".into())
+    });
+}
+
+#[test]
+fn no_new_chat_starts_from_one_whose_mode_is_unknown() {
+    if isolated("host::agent_execution::continuation::tests::no_new_chat_starts_from_one_whose_mode_is_unknown").is_some() {
+        return;
+    }
+    // It leaves the mode to settings, and Claude doesn't say which that is.
+    let chat = Limited::worked_as(&["--setting-sources", "project"]);
+    let id = chat.chat.id;
+    assert_eq!(chat.handle(id).permission_modes(), (None, None));
+    for outcome in chat.copies(id) {
+        assert_eq!(
+            outcome,
+            chat::BranchedBefore::Refused(
+                "This chat's permission mode isn't known. Choose a permission mode, then edit this message.".into()
+            )
+        );
+    }
+    chat.choose_mode(id, "acceptEdits");
+    assert_eq!(
+        chat.copied(id, BranchAsk::First),
+        chat::BranchedBefore::New("acceptEdits".into())
+    );
+}
+
+/// Any window can change the mode while the copy is made, and the one that asked
+/// for the copy may not know of it yet.
+#[test]
+fn a_copy_opens_only_in_the_mode_its_chat_has_once_it_is_made() {
+    if isolated("host::agent_execution::continuation::tests::a_copy_opens_only_in_the_mode_its_chat_has_once_it_is_made").is_some() {
+        return;
+    }
+    const ANSWER: &str = "aaaaaaaa-0000-4000-8000-000000000002";
+    const EDITED: &str = "aaaaaaaa-0000-4000-8000-000000000003";
+    let chat = Limited::worked_as(&FULL_ACCESS);
+    let id = chat.chat.id;
+    let handle = chat.handle(id);
+    let record = |kind: &str, id: &str, parent: Option<&str>| {
+        let message = serde_json::json!({"role": kind, "content": "Text"});
+        let record = serde_json::json!({
+            "type": kind, "uuid": id, "parentUuid": parent, "message": message,
+        });
+        format!("{record}\n")
+    };
+    let conversation = [
+        record("user", "aaaaaaaa-0000-4000-8000-000000000001", None),
+        record(
+            "assistant",
+            ANSWER,
+            Some("aaaaaaaa-0000-4000-8000-000000000001"),
+        ),
+        record("user", EDITED, Some(ANSWER)),
+    ]
+    .concat();
+    std::fs::write(chat.history(&chat.accounts.default), conversation).unwrap();
+    // What the window that asks hears where another chooses `mode` meanwhile.
+    let copied_while_choosing = |mode: &str| {
+        let place = BranchPlace {
+            item: format!("{EDITED}:0"),
+            name: "Edited".into(),
+        };
+        let asked = ChatBranchBefore {
+            chat: id,
+            ask: BranchAsk::Before(place),
+        };
+        let (host, session) = (Arc::clone(&chat.host), chat.session(id));
+        let asks = std::thread::spawn(move || ask_by_name(&host, &session, asked));
+        eventually("the copy being made", || {
+            chat.root.join("copy-asked").exists()
+        });
+        let mode = mode.to_owned();
+        chat.command(id, Command::SetPermissionMode { mode });
+        std::fs::write(chat.root.join("copy-release"), "").unwrap();
+        match asks.join().unwrap() {
+            ChatBranchBeforeReply::Branched(outcome) => outcome,
+            reply => panic!("{reply:?}"),
+        }
+    };
+    let copy = || handle.snapshot(None).unwrap().forked.clone().unwrap();
+
+    let made = copied_while_choosing("acceptEdits");
+    let first = copy();
+    assert_eq!(
+        made,
+        chat::BranchedBefore::Made {
+            chat: first.clone(),
+            mode: "acceptEdits".into()
+        }
+    );
+
+    refuse_modes(&chat.accounts.default);
+    let refused = copied_while_choosing("plan");
+    assert_ne!(copy(), first, "that copy was made too");
+    assert_eq!(handle.permission_mode().as_deref(), Some("acceptEdits"));
+    let chat::BranchedBefore::Refused(reason) = refused else {
+        panic!("it would open in more than the person chose: {refused:?}");
+    };
+    assert!(reason.starts_with("This chat's permission mode should be Plan"));
+    assert!(reason.ends_with("is under Resume chat."));
 }
 
 /// Its client hears that it wasn't sent, before this daemon goes. A run waits on

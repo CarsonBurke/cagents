@@ -2407,10 +2407,17 @@ impl Cagents {
                 return self.follow_into_history(target, sought);
             }
             Action::Command(target, command) => {
-                if matches!(command, Command::Branch { .. })
-                    && self.chat_fork_target(target.card) != Some(target)
-                {
+                let forks = matches!(command, Command::Branch { .. });
+                if forks && self.chat_fork_target(target.card) != Some(target) {
                     return Task::none();
+                }
+                if forks {
+                    // The next copy the conversation tells of would be taken
+                    // for either.
+                    if self.edit_under_way(target) {
+                        return Task::none();
+                    }
+                    self.chat_ui.editing.remove(&target.card);
                 }
                 if matches!(
                     command,
@@ -2456,6 +2463,7 @@ impl Cagents {
                     runtime.branch_picker = false;
                     runtime.fork_requested = true;
                     runtime.fork_seen = runtime.snapshot.forked.clone();
+                    runtime.copy_asked = None;
                     runtime.going_back = match &command {
                         Command::Branch { id: Some(id) } => runtime.back_to_before(id),
                         _ => None,
@@ -3034,7 +3042,7 @@ impl Cagents {
                 self.note_task_stop(target, &item, at, None);
             }
             // The transcript is drawn again with what was learnt.
-            Action::TaskStopsKnown(_) => {}
+            Action::TaskStopsKnown(_) | Action::EditsKnown(_) => {}
             Action::AfterStopKnown(target, resumes) => self.after_stop_known(target, resumes),
             Action::StopScheduled(target, stop) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
@@ -3897,6 +3905,10 @@ impl Cagents {
                     // back, as Escape would.
                     return Task::batch([find, self.close_pane_inspector_overlay(target.card)]);
                 }
+            }
+            Action::EditInNewChat(target, row) => return self.edit_in_new_chat(target, &row),
+            Action::EditedAnswered(target, outcome) => {
+                return self.edited_answered(target, outcome);
             }
             Action::CopyMessage(target, id, source) => {
                 return self.start_message_copy(target, id, None, source);

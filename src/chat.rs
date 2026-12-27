@@ -381,7 +381,7 @@ mod launch;
 #[allow(unused_imports)]
 use launch::*;
 pub use launch::{
-    ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode,
+    ANTIGRAVITY_BYPASS, Launch, acp_permission_mode, apply_acp_permission_mode, apply_claude_model,
     apply_claude_permission_mode, apply_native_permission_mode, apply_terminal_permission_mode,
     clear_claude_mode_options, clear_claude_permission_mode,
 };
@@ -3031,6 +3031,30 @@ pub enum TaskStop {
     /// Nobody said whether it was.
     Unanswered,
 }
+
+/// How a request for a conversation from before one of the reader's messages
+/// went.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BranchedBefore {
+    /// The conversation `chat` was made, and is to open in the permission
+    /// `mode`, which was read after that. [`Snapshot::forked`] can name it
+    /// earlier, but says nothing of a mode, so nobody opens it for that.
+    Made { chat: String, mode: String },
+    /// It wasn't, and why.
+    Refused(String),
+    /// Nobody said whether it was.
+    Unanswered,
+    /// Nothing came before the message, so there is nothing to copy. A new
+    /// conversation may take it, in this permission mode.
+    New(String),
+}
+
+/// The refusal of a conversation from before a message by an agent that can't
+/// make one.
+pub const BRANCHES_ELSEWHERE: &str = "This chat can't start a new one from an earlier message.";
+
+/// The refusal of a second one while the first is being made.
+pub const BRANCH_UNDER_WAY: &str = "A new chat is already starting from this one.";
 
 /// Why one task left running wasn't stopped: it had ended by itself.
 pub const TASK_NOT_RUNNING: &str = "It's no longer running";

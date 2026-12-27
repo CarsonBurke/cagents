@@ -8308,13 +8308,15 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
     assert!(offered.contains(ChatTaskStop::CAPABILITY));
     assert!(offered.contains(ChatResumesAfterStop::CAPABILITY));
     assert!(offered.contains(ipc::capabilities::Capability::DaemonLeaving));
+    assert!(offered.contains(ipc::named::ChatBranchBefore::CAPABILITY));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
         answered = answered
             .with(ChatFind::CAPABILITY)
             .with(ChatStop::CAPABILITY)
             .with(ChatTaskStop::CAPABILITY)
-            .with(ChatResumesAfterStop::CAPABILITY);
+            .with(ChatResumesAfterStop::CAPABILITY)
+            .with(ipc::named::ChatBranchBefore::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -8746,8 +8748,92 @@ fn only_a_daemon_that_can_tell_is_asked_whether_a_stopped_chat_resumes() {
 }
 
 #[test]
+fn branching_before_a_message_says_how_it_went() {
+    use crate::chat::BranchedBefore;
+    use ipc::named::{
+        BranchAsk, BranchPlace, ChatBranchBefore, ChatBranchBeforeReply, Frame, NamedEnvelope,
+    };
+
+    // An older daemon knows no such request, and its chats don't offer it.
+    let (older, peer) = attached_for_find(false, |_, _| {});
+    assert!(!older.branches_before());
+    assert!(!older.should_ask_branches_before());
+    for outcome in [
+        older.branch_first(),
+        older.branch_before("a:0".into(), "Name".into()),
+    ] {
+        assert_eq!(
+            outcome,
+            BranchedBefore::Refused(crate::chat::BRANCHES_ELSEWHERE.into())
+        );
+    }
+    peer.join().unwrap();
+
+    let made = || BranchedBefore::Made {
+        chat: "copy".into(),
+        mode: "plan".into(),
+    };
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        let refused = BranchedBefore::Refused("Not saved".into());
+        let before = |item: &str| {
+            BranchAsk::Before(BranchPlace {
+                item: item.into(),
+                name: "Name".into(),
+            })
+        };
+        let new = BranchedBefore::New("plan".into());
+        for (ask, reply) in [
+            (BranchAsk::Able, ChatBranchBeforeReply::Able(true)),
+            (before("a:0"), ChatBranchBeforeReply::Branched(made())),
+            (before("b:0"), ChatBranchBeforeReply::Branched(refused)),
+            (BranchAsk::First, ChatBranchBeforeReply::Branched(new)),
+        ] {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatBranchBefore::CAPABILITY));
+            let id = frame.request_id;
+            let asked = frame.decode_payload::<ChatBranchBefore>().unwrap();
+            assert_eq!(asked.ask, ask);
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                id,
+                handoff_proof(),
+                ChatBranchBefore::CAPABILITY,
+                reply,
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+    });
+    assert!(client.branches_before(), "nothing says that it can't");
+    assert!(client.should_ask_branches_before());
+    assert!(!client.should_ask_branches_before(), "it is being asked");
+    client.ask_branches_before();
+    assert!(client.branches_before());
+    assert_eq!(client.branch_before("a:0".into(), "Name".into()), made());
+    assert_eq!(
+        client.branch_before("b:0".into(), "Name".into()),
+        BranchedBefore::Refused("Not saved".into())
+    );
+    assert_eq!(client.branch_first(), BranchedBefore::New("plan".into()));
+    peer.join().unwrap();
+    // The daemon hung up, so nobody can say that it was made.
+    assert!(!matches!(
+        client.branch_before("a:0".into(), "Name".into()),
+        BranchedBefore::Made { .. }
+    ));
+    assert!(client.inner.pending.lock().unwrap().is_empty());
+}
+
+#[test]
 fn an_older_daemon_is_never_asked_to_stop_one_command() {
     let (client, peer) = attached_for_find(false, |_, _| {});
+    assert!(!client.should_ask_branches_before());
+    assert!(!client.branches_before());
     assert!(!client.should_ask_stops_tasks());
     assert!(!client.stops_tasks());
     peer.join().unwrap();
@@ -10808,7 +10894,8 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         .with(ChatTaskStop::CAPABILITY)
         .with(Capability::ChatClaudeSettings)
         .with(Capability::ChatResumesAfterStop)
-        .with(Capability::DaemonLeaving);
+        .with(Capability::DaemonLeaving)
+        .with(Capability::ChatBranchBefore);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

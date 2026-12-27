@@ -9,11 +9,12 @@ use crate::terminal_ipc::named::{
     AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
     AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
     AutomationJson, AutomationOpenPane, AutomationRunDetail, AutomationRunDetailReply,
-    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, CandidateItems,
-    CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute, ChatAnswerPending,
-    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply,
-    ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow,
-    ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
+    AutomationRunLookup, AutomationWithVisibility, AutomationWithVisibilityReply, BranchAsk,
+    CandidateItems, CandidateItemsReply, CandidateList, CandidateRevision, ChatAccountRoute,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatBranchBefore,
+    ChatBranchBeforeReply, ChatChildren, ChatContinueOn, ChatFind, ChatFindReply, ChatLatest,
+    ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply, ChatOwnWindow, ChatPendingRequests,
+    ChatPendingRequestsReply, ChatReopens, ChatRequestTime, ChatRequestTimes,
     ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply, ChatRunningCommands,
     ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply,
     ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork,
@@ -107,6 +108,12 @@ pub(super) fn serve(
     }
     if capability == Some(ChatResumesAfterStop::CAPABILITY) {
         return match chats::resumes_after_stop(host, client_id, delivery, &frame, &proof) {
+            Ok(()) => true,
+            Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
+        };
+    }
+    if capability == Some(ChatBranchBefore::CAPABILITY) {
+        return match chats::branch_before(host, client_id, delivery, &frame, &proof) {
             Ok(()) => true,
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };

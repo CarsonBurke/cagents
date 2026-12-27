@@ -183,6 +183,9 @@ const STILL_STARTING: &str = "Not sent: this chat is still starting. Send again 
 /// How long a permission mode the person chose is watched for, so that what
 /// waits for it goes on once the process has it.
 const MODE_ARRIVES: Duration = Duration::from_secs(2 * 60);
+/// How long a new chat made from another waits for that one to have its
+/// permission mode. A window waits for the copy as well, so not for long.
+const MODE_TO_COPY: Duration = Duration::from_secs(4);
 /// Why a permission mode is refused that a later start wouldn't know of.
 const MODE_NOT_SAVED: &str =
     "The permission mode could not be saved, so it stays as it was. Choose it again.";
@@ -5770,6 +5773,61 @@ pub(super) fn restored(
         std::thread::sleep(POLL);
     }
     Ok(())
+}
+
+/// The permission mode that a new chat made from `chat` is to start in, or why
+/// none can be made now. What `chat` shows counts only at rest, once it has the
+/// mode it is to have: before that it can show the wider one it was launched
+/// with, and nothing is owed to the new chat, which would run in that. Every
+/// way to such a chat asks this first. The caller holds no gate.
+pub(in crate::host) fn mode_to_copy(
+    host: &SharedHost,
+    chat: TerminalId,
+    handle: &runtime::Handle,
+) -> Result<String, String> {
+    const UNREADY: &str = "This chat isn't ready yet. Edit this message once it is.";
+    const CHOOSE: &str = "Choose a permission mode, then edit this message.";
+    let until = Instant::now() + MODE_TO_COPY;
+    let mut asked = false;
+    loop {
+        let owed = owed_mode(host, chat, handle);
+        let (shown, next) = modes_had(handle);
+        let Some(mut place) = place(host, chat) else {
+            return Err(UNREADY.into());
+        };
+        // Read after the modes: nothing is owed to a process that is left.
+        let moving = host.services().mailbox().is_some_and(|courier| {
+            let state = courier.continuations().state();
+            state.moving.as_ref().is_some_and(|m| m.carries(chat))
+        });
+        if moving || handle.is_completed() || !handle.is_ready() {
+            return Err(UNREADY.into());
+        }
+        if handle.turn_state().running {
+            return Err(format!(
+                "Wait for {} to finish, then edit this message.",
+                place.provider.label()
+            ));
+        }
+        // One that no launch can name would leave the new chat in the mode
+        // this one was launched with.
+        let known = next.or(shown).filter(|mode| {
+            place.provider != Provider::Claude
+                || chat::apply_claude_permission_mode(&mut place.recipe, mode)
+        });
+        match (owed, known) {
+            (None, Some(mode)) => return Ok(mode),
+            (Some(mode), _) if Instant::now() >= until => {
+                return Err(should_be(host, chat, &mode, CHOOSE));
+            }
+            (None, None) if Instant::now() >= until => {
+                return Err(format!("This chat's permission mode isn't known. {CHOOSE}"));
+            }
+            (Some(_), _) => asked = asked || ask_for_owed_mode(host, chat, handle, true),
+            (None, None) => {}
+        }
+        std::thread::sleep(POLL);
+    }
 }
 
 /// Has `chat` go on at rest in the mode its process has, where that allows less

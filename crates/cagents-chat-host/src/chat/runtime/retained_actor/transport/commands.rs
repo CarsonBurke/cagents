@@ -1386,6 +1386,15 @@ impl RemoteActor {
         self.request_stop(InputPayload::StopTask(item))
     }
 
+    /// Starts a conversation from before the reader's message `item`, for a
+    /// helper that [`branches_before`](super::Resident::branches_before).
+    pub fn branch_before(&self, item: String, name: String) -> Result<(), Rejection> {
+        self.enqueue_payload(InputPayload::BranchBefore { item, name })
+            .map_err(Rejection::Refused)?
+            .recv_timeout(super::super::super::BRANCH_ACKNOWLEDGEMENT)
+            .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
+    }
+
     fn request_stop(&self, payload: InputPayload) -> Result<(), Rejection> {
         let receiver = self.enqueue_payload(payload).map_err(Rejection::Refused)?;
         receiver

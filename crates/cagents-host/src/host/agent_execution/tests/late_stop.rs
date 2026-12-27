@@ -4,10 +4,13 @@ use super::*;
 use crate::{
     chat::runtime::Handle,
     terminal_ipc::{
-        ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
-        ServerMessage,
+        ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ProtocolErrorCode,
+        ServerEnvelope, ServerMessage,
         capabilities::{Capabilities, read_hello},
-        named::{ChatStop, ChatTaskStop, ChatTaskStopReply, Frame, NamedEnvelope, Operation},
+        named::{
+            BranchAsk, BranchPlace, ChatBranchBefore, ChatBranchBeforeReply, ChatStop,
+            ChatTaskStop, ChatTaskStopReply, Frame, NamedEnvelope, Operation,
+        },
         write_frame,
     },
 };
@@ -166,6 +169,34 @@ fn exercise(host: &SharedHost, request: Submit, root: &Path) -> Handle {
         ChatTaskStopReply::Stop(chat::TaskStop::Refused(chat::TASK_NOT_RUNNING.into()))
     );
     assert!(owner_keeps_it());
+
+    // Nor is a conversation started from before one of its messages, which
+    // waits for the turn. Another agent can't start one: it would be the
+    // person's.
+    let branch = |ask| {
+        let chat = session.id;
+        ask_by_name(host, &session, ChatBranchBefore { chat, ask })
+    };
+    assert_eq!(branch(BranchAsk::Able), ChatBranchBeforeReply::Able(true));
+    let place = BranchPlace {
+        item: "aaaaaaaa-0000-4000-8000-000000000001:0".into(),
+        name: "Edited".into(),
+    };
+    for ask in [BranchAsk::Before(place), BranchAsk::First] {
+        assert!(matches!(
+            branch(ask),
+            ChatBranchBeforeReply::Branched(chat::BranchedBefore::Refused(reason))
+                if reason.starts_with("Wait for Claude Code to finish")
+        ));
+    }
+    assert!(owner_keeps_it());
+    let asking = WINDOW + 2;
+    terminals::authenticate(host, asking, &agent_authority(host, agent)).unwrap();
+    let refused = crate::host::chat::branches_before(host, asking, chat)
+        .err()
+        .expect("only the person starts one");
+    assert_eq!(refused.code, ProtocolErrorCode::PermissionDenied);
+
     assert_eq!(handle.parent_activity(), Some(State::Running));
     assert!(!root.join("interrupts").exists());
 
@@ -185,7 +216,11 @@ fn exercise(host: &SharedHost, request: Submit, root: &Path) -> Handle {
 
 /// Has a window's own connection, attached to `session`, ask `operation` by
 /// name, and returns the daemon's reply.
-fn ask_by_name<O: Operation>(host: &SharedHost, session: &chat::Session, operation: O) -> O::Reply {
+pub(in crate::host::agent_execution) fn ask_by_name<O: Operation>(
+    host: &SharedHost,
+    session: &chat::Session,
+    operation: O,
+) -> O::Reply {
     let proof = host.lock().unwrap().proof().clone();
     let (mut client, daemon) = UnixStream::pair().unwrap();
     client

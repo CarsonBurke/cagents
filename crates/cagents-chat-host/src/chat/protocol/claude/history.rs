@@ -91,7 +91,7 @@ impl History {
         file.metadata().ok().map(|metadata| metadata.len())
     }
 
-    fn transcript(
+    pub(super) fn transcript(
         config: &Path,
         cwd: &Path,
         id: &str,

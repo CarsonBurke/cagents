@@ -6338,6 +6338,27 @@ fn an_older_helper_is_not_taken_to_stop_one_command() {
 }
 
 #[test]
+fn an_older_helper_is_not_taken_to_branch_before_a_message() {
+    let actor = RemoteActor::fixture();
+    let mut encoded = serde_json::to_value(actor.state().as_ref()).unwrap();
+    assert_eq!(encoded["branches_before"], json!(true));
+    encoded.as_object_mut().unwrap().remove("branches_before");
+    assert!(
+        !serde_json::from_value::<Resident>(encoded)
+            .unwrap()
+            .branches_before
+    );
+    assert_eq!(
+        serde_json::to_value(InputPayload::BranchBefore {
+            item: "message:0".into(),
+            name: "Name".into(),
+        })
+        .unwrap(),
+        json!({"BranchBefore": {"item": "message:0", "name": "Name"}})
+    );
+}
+
+#[test]
 fn resident_ended_turn_defaults_to_none_for_older_helpers_and_round_trips() {
     let dir = tempfile::tempdir().unwrap();
     let actor = RemoteActor::fixture_at(dir.path().join("actor.sock"));

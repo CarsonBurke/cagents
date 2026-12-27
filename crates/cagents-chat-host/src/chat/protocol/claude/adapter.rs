@@ -1082,6 +1082,14 @@ impl Adapter for Claude {
     fn fill_earlier(&mut self) -> Result<Option<Step>, String> {
         self.load_earlier(false)
     }
+
+    fn branch_before(&mut self, item: &str, name: &str) -> Result<Step, String> {
+        self.branch_message(item, name)
+    }
+
+    fn take_branch(&mut self) -> Option<branch::Branch> {
+        self.branch.take()
+    }
     fn expendable_write(&self, frame: &Value) -> bool {
         frame["type"] == "control_request"
             && frame["request_id"]

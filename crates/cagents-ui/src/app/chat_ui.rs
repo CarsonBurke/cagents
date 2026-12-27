@@ -173,6 +173,7 @@ mod coordination;
 mod diagnostic_chronology_tests;
 mod dictation;
 mod draft_permissions;
+mod edit_in_new_chat;
 mod pull_request_labels;
 #[cfg(test)]
 mod test_helpers;
@@ -1358,6 +1359,9 @@ pub(super) struct State {
     /// Messages a chat without a runtime may already have, for the one it
     /// opens with next: see [`crate::model::UnconfirmedMessage`].
     unconfirmed: HashMap<CardId, Vec<crate::model::UnconfirmedMessage>>,
+    /// Earlier messages being edited, by the chat each was sent in, until the
+    /// new chat that takes one opens.
+    editing: HashMap<CardId, cagents_ui_composer::history::Prompt>,
     /// Cards given a message to resume stopped work that are on their way
     /// to taking it, with how many more of their pane's ways back they may
     /// still take for it. Once attached, one whose provider is still stopped
@@ -1475,6 +1479,7 @@ impl Default for State {
             held_for_update: HashMap::new(),
             held_until_saved: HashMap::new(),
             unconfirmed: HashMap::new(),
+            editing: HashMap::new(),
             resuming_on_attach: HashMap::new(),
             update_recovery: update_recovery::Watch::default(),
             reattach: reattach::Reattach::default(),
@@ -1565,6 +1570,7 @@ impl State {
             held_for_update,
             held_until_saved,
             unconfirmed,
+            editing,
             resuming_on_attach,
             waiting,
             restored_queues,
@@ -1666,6 +1672,7 @@ impl State {
         held_for_update.remove(&card);
         held_until_saved.remove(&card);
         unconfirmed.remove(&card);
+        editing.remove(&card);
         resuming_on_attach.remove(&card);
         waiting.remove(&card);
         restored_queues.remove(&card);
@@ -4616,6 +4623,8 @@ pub(super) enum IdleResumeAction {
     AllowEdits,
     /// Send a provider command once the resumed provider is live and ready.
     Command(Command),
+    /// Ask for the chat that takes an edited message.
+    Edit(edit_in_new_chat::Edited),
 }
 
 /// The open model picker. Each opening starts afresh: the query typed last
@@ -4872,6 +4881,8 @@ pub(super) struct Runtime {
     /// The provider's draft with its hidden characters written out, when it
     /// holds any.
     revealed_draft: Option<String>,
+    /// When a chat that takes an edited message was last asked for.
+    copy_asked: Option<Instant>,
     snapshot: Arc<Snapshot>,
     prose_layout: Arc<logical_prose::Layout>,
     provider_queue: std::cell::RefCell<prompt::ProviderQueue>,

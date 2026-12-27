@@ -1,0 +1,109 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::ChatBranchBefore"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::ChatBranchBeforeReply"
+  },
+  "containers": {
+    "cagents::chat::BranchedBefore": {
+      "Enum": [
+        [
+          "Made",
+          {
+            "Struct": [
+              [
+                "chat",
+                "Str"
+              ],
+              [
+                "mode",
+                "Str"
+              ]
+            ]
+          }
+        ],
+        [
+          "Refused",
+          {
+            "Newtype": "Str"
+          }
+        ],
+        [
+          "Unanswered",
+          "Unit"
+        ],
+        [
+          "New",
+          {
+            "Newtype": "Str"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::BranchAsk": {
+      "Enum": [
+        [
+          "Able",
+          "Unit"
+        ],
+        [
+          "Before",
+          {
+            "Newtype": {
+              "Container": "cagents::terminal::ipc::named::BranchPlace"
+            }
+          }
+        ],
+        [
+          "First",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::BranchPlace": {
+      "Struct": [
+        [
+          "item",
+          "Str"
+        ],
+        [
+          "name",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatBranchBefore": {
+      "Struct": [
+        [
+          "chat",
+          "Bytes"
+        ],
+        [
+          "ask",
+          {
+            "Container": "cagents::terminal::ipc::named::BranchAsk"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::ChatBranchBeforeReply": {
+      "Enum": [
+        [
+          "Able",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "Branched",
+          {
+            "Newtype": {
+              "Container": "cagents::chat::BranchedBefore"
+            }
+          }
+        ]
+      ]
+    }
+  }
+}

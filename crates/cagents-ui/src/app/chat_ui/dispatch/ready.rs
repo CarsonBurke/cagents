@@ -520,6 +520,9 @@ impl Cagents {
                     let folder_still_missing = attempt.intent == chat::Intent::Start
                         && stopped::missing_folder(&previous).is_some()
                         && stopped::missing_folder(&snapshot).is_some();
+                    if runtime.target != target && runtime.awaits_edited() {
+                        self.chat_ui.editing.remove(&target.card);
+                    }
                     runtime.retarget(target);
                     runtime.changes.reconnected();
                     runtime.connection = Connection::Live(handle);
@@ -990,6 +993,7 @@ impl Cagents {
                     queue_cleanup,
                     self.list_chat_models(target.card),
                     self.ask_stops_left_running(target),
+                    self.ask_edits(target),
                     self.ask_after_stop(target, true),
                     self.ask_unconfirmed(target),
                     self.dispatch_queued(target),

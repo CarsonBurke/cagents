@@ -1,5 +1,6 @@
 mod acp_queue_custody;
 mod antigravity_bypass_restart;
+mod claude_branch_before;
 mod claude_bypass_restart;
 mod claude_queue_lifecycle;
 #[cfg(target_os = "linux")]
