@@ -290,8 +290,9 @@ pub enum Popup {
     Device,
     /// The status bar's phone pairing and connections.
     Phone,
-    /// The status bar's list of accounts, and the details of one of them.
-    Accounts,
+    /// The status bar's accounts popup on some of the accounts, beside the
+    /// control in the bar for them: their list, or the details of one.
+    Accounts(super::account_ui::PopupScope),
 }
 
 impl Popup {
@@ -304,7 +305,7 @@ impl Popup {
             Self::Update => super::update_ui::WAITING_CONTROL_ID,
             Self::Device => super::device_ui::MENU_CONTROL_ID,
             Self::Phone => super::phone_ui::CONTROL_ID,
-            Self::Accounts => super::account_ui::BAR_CONTROL_ID,
+            Self::Accounts(scope) => return scope.opener(),
         })
     }
 
@@ -320,20 +321,20 @@ impl Popup {
             Self::TitleBarOverflow => Some(widget::Id::new("chrome.overflow.menu")),
             Self::Device => Some(widget::Id::new("device.menu.popover")),
             Self::Phone => Some(widget::Id::new("phone.popover")),
-            Self::Accounts => Some(widget::Id::new("account.popover")),
+            Self::Accounts(_) => Some(widget::Id::new("account.popover")),
         }
     }
 
     /// Which side of its opener the popup opens on: above the status bar's
     /// controls, below the title bar's.
     pub(super) fn opens_above(self) -> bool {
-        matches!(self, Self::Device | Self::Phone | Self::Accounts)
+        matches!(self, Self::Device | Self::Phone | Self::Accounts(_))
     }
 
     /// Whether the popup's body scrolls as a whole, in a
     /// [`crate::ui_controls::scrolling_popover`]'s frame.
     pub(super) fn scrolls(self) -> bool {
-        matches!(self, Self::Phone | Self::Accounts)
+        matches!(self, Self::Phone | Self::Accounts(_))
     }
 
     /// Whether plain Up and Down arrows step through the popup's controls
@@ -344,7 +345,7 @@ impl Popup {
             Self::NewTab
                 | Self::TitleBarOverflow
                 | Self::Device
-                | Self::Accounts
+                | Self::Accounts(_)
                 | Self::Phone
                 | Self::Notices
         )
@@ -354,7 +355,7 @@ impl Popup {
     /// popover's Escape first withdraws a question it asks.
     pub(super) fn close(self) -> crate::ui_controls::Close<Message> {
         let dismiss: fn(widget::Id) -> Message = match self {
-            Self::Accounts => {
+            Self::Accounts(_) => {
                 |opener| Message::AccountUi(super::account_ui::Action::Escape(opener))
             }
             _ => |opener| Message::ChromeUi(Action::Dismiss(opener)),
@@ -787,7 +788,7 @@ impl Cagents {
         }
         if is_escape_press(event) {
             let task = match popup {
-                Popup::Accounts => self.escape_account_popup(popup.opener()),
+                Popup::Accounts(_) => self.escape_account_popup(popup.opener()),
                 _ => self.update_chrome(Action::Dismiss(popup.opener())),
             };
             return Some((task, Projection::Full));
@@ -909,7 +910,7 @@ impl Cagents {
             | Popup::TitleBarOverflow
             | Popup::Device
             | Popup::Phone
-            | Popup::Accounts => Vec::new(),
+            | Popup::Accounts(_) => Vec::new(),
         }
     }
 
@@ -1688,7 +1689,7 @@ impl Cagents {
             | Popup::TitleBarOverflow
             | Popup::Device
             | Popup::Phone
-            | Popup::Accounts => 0,
+            | Popup::Accounts(_) => 0,
             Popup::Notices => ring
                 .iter()
                 .position(|id| id == NOTICES_CLOSE_ID)
@@ -1758,10 +1759,8 @@ impl Cagents {
                     .focus_scope()
                     .expect("the phone popover has a scope"))
                 .into(),
-            Popup::Accounts => widget::container(self.account_popover_content())
-                .id(Popup::Accounts
-                    .focus_scope()
-                    .expect("the accounts popup has a scope"))
+            Popup::Accounts(_) => widget::container(self.account_popover_content())
+                .id(popup.focus_scope().expect("the accounts popup has a scope"))
                 .into(),
         }
     }
