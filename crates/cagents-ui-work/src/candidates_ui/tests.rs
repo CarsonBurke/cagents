@@ -1073,6 +1073,61 @@ fn a_stop_marks_only_the_work_its_agent_was_last_on() {
     assert!(marked(on, &filed).contains(&"Work 3".to_owned()));
 }
 
+/// The board that follows can have the same work and chats in other places.
+#[test]
+fn a_stop_follows_its_work_to_where_the_next_board_has_it() {
+    let filed = [(1, NOW), (2, NOW + 1)].map(|(id, at)| Candidate {
+        project: "/atlas/.git".into(),
+        worktree: format!("/trees/atlas-{id}").into(),
+        branch: id.to_string(),
+        author: candidate(1, "", 0).author,
+        ..candidate(id, &format!("Work {id}"), at)
+    });
+    let edited = |name: &str, title: &str, at| {
+        let mut item = branch("atlas", name, title, 1);
+        item.dirty = Some(work::Dirty {
+            paths: 1,
+            conflicted: 0,
+            newest_modified_at_unix_ms: Some(at),
+        });
+        item
+    };
+    let mut state = viewing(
+        board(
+            &["atlas"],
+            vec![edited("1", "wip", NOW + 20), branch("atlas", "2", "wip", 1)],
+        ),
+        filed.to_vec(),
+    );
+    state.set_halts(HashMap::from([(session(1), cut_off(None))]));
+    assert_eq!(halted_rows(&state), ["Work 1"]);
+
+    let mut unfiled = edited("3", "Work 3", NOW + 30);
+    unfiled.sessions = vec![work::Session {
+        id: session(1),
+        provider: Some(Provider::Claude),
+        title: None,
+        state: ActivityState::Idle,
+        background: None,
+        standing: None,
+    }];
+    let other = branch("atlas", "other", "Other", 1);
+    let mut next = vec![
+        other,
+        unfiled,
+        edited("2", "wip", NOW + 25),
+        edited("1", "wip", NOW + 20),
+    ];
+    state.show_board(Some(&Arc::new(board(&["atlas"], next.clone()))));
+    assert_eq!(halted_rows(&state), ["Work 3"]);
+    // The chat is no longer listed, so its last filed work with changes is it.
+    next.remove(1);
+    state.show_board(Some(&Arc::new(board(&["atlas"], next))));
+    assert_eq!(halted_rows(&state), ["Work 2"]);
+    state.show_board(None);
+    assert_eq!(state.places.chats.len() + state.places.worktrees.len(), 0);
+}
+
 /// Changes made once an agent had stopped are someone else's. When one that
 /// was cut off had stopped isn't known as closely.
 #[test]
