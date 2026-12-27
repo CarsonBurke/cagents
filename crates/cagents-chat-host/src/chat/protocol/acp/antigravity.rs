@@ -359,11 +359,17 @@ pub(super) fn bypass_settings(
     let account = read_settings(&root.join(SETTINGS_FILE))
         .map(Option::unwrap_or_default)
         .inspect_err(|error| {
-            tracing::warn!(
-                %error,
-                resumed = previous.is_some(),
-                "cannot read the account's settings for an Antigravity conversation that bypasses permissions; what they restrict since is not added to the ones it had"
-            );
+            if previous.is_some() {
+                tracing::warn!(
+                    %error,
+                    "cannot read the account's settings for a resumed Antigravity conversation that bypasses permissions; what they restrict since is not added to the ones it had"
+                );
+            } else {
+                tracing::warn!(
+                    %error,
+                    "cannot read the account's settings for an Antigravity conversation that bypasses permissions; it goes by the account's own file and is not paused"
+                );
+            }
         })
         .ok();
     let document = match previous {
@@ -389,23 +395,31 @@ pub(super) fn bypass_settings(
 ///
 /// Antigravity ignores a whole setting when any part of it has the wrong type,
 /// so the rules this leaves are all text: one that isn't, on either side,
-/// would take the others with it.
+/// would take the others with it. It also takes a name in any case, and the
+/// last of several, so this leaves one spelling of each name it changes and
+/// counts whatever any of them restricts.
 fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> SettingsDocument {
-    const SANDBOX: &str = "enableTerminalSandbox";
-    const PERMISSION: &str = "toolPermission";
-    let is_on = |settings: &SettingsDocument, key: &str| {
-        settings.get(key).and_then(Value::as_bool) == Some(true)
+    let is_on = |value: &Value| value.as_bool() == Some(true);
+    let is_strict = |value: &Value| value.as_str() == Some("strict");
+    let set = |kept: &mut SettingsDocument, name: &str, value: Value| {
+        kept.retain(|key, _| !same_name(key, name));
+        kept.insert(name.into(), value);
     };
-    if is_on(account, SANDBOX) {
-        kept.insert(SANDBOX.into(), true.into());
+    const SANDBOX: &str = "enableTerminalSandbox";
+    if spelled(&kept, SANDBOX).any(is_on) || spelled(account, SANDBOX).any(is_on) {
+        set(&mut kept, SANDBOX, true.into());
     }
     for grant in ["allowNonWorkspaceAccess", "useG1Credits"] {
-        if is_on(&kept, grant) && !is_on(account, grant) {
-            kept.insert(grant.into(), false.into());
+        let granted = |settings: &SettingsDocument| {
+            settings.contains_key(grant) && spelled(settings, grant).all(is_on)
+        };
+        if spelled(&kept, grant).any(is_on) && !(granted(&kept) && granted(account)) {
+            set(&mut kept, grant, false.into());
         }
     }
-    if ToolPermission::from_settings(account) == Some(ToolPermission::Strict) {
-        kept.insert(PERMISSION.into(), "strict".into());
+    const PERMISSION: &str = "toolPermission";
+    if spelled(&kept, PERMISSION).any(is_strict) || spelled(account, PERMISSION).any(is_strict) {
+        set(&mut kept, PERMISSION, "strict".into());
     }
 
     let (had, has) = (Rules::of(&kept), Rules::of(account));
@@ -413,6 +427,7 @@ fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> Settings
         Some(Value::Object(permissions)) => permissions,
         _ => SettingsDocument::new(),
     };
+    kept.retain(|key, _| !same_name(key, "permissions"));
     let both = |had: Vec<String>, has: Vec<String>| {
         let mut rules = had;
         for rule in has {
@@ -429,9 +444,8 @@ fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> Settings
         ("ask", both(had.ask, has.ask)),
         ("deny", both(had.deny, has.deny)),
     ] {
-        if rules.is_empty() {
-            permissions.remove(kind);
-        } else {
+        permissions.retain(|key, _| !same_name(key, kind));
+        if !rules.is_empty() {
             permissions.insert(kind.into(), rules.into());
         }
     }
@@ -441,10 +455,33 @@ fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> Settings
     kept
 }
 
+/// Whether Antigravity may take `key` for the setting `name`. Go's decoder can
+/// ignore case, and dashes and underscores with it.
+fn same_name(key: &str, name: &str) -> bool {
+    let folded = |name: &str| -> String {
+        name.chars()
+            .filter(|c| !matches!(c, '-' | '_'))
+            // Through capitals, as those of some letters are ASCII.
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    folded(key) == folded(name)
+}
+
+/// The values `settings` has for `name`, however it is spelled.
+fn spelled<'a>(settings: &'a SettingsDocument, name: &str) -> impl Iterator<Item = &'a Value> {
+    settings
+        .iter()
+        .filter(move |(key, _)| same_name(key, name))
+        .map(|(_, value)| value)
+}
+
 /// The permission rules of a settings document, as far as they are text.
 #[derive(Default)]
 struct Rules {
-    /// None where any rule isn't text: Antigravity then allows none of them.
+    /// None where any rule isn't text, since Antigravity then allows none of
+    /// them, or where another spelling leaves open which ones it takes.
     allow: Vec<String>,
     ask: Vec<String>,
     deny: Vec<String>,
@@ -452,25 +489,34 @@ struct Rules {
 
 impl Rules {
     fn of(settings: &SettingsDocument) -> Self {
-        let Some(permissions) = settings.get("permissions") else {
-            return Self::default();
-        };
+        let blocks: Vec<_> = spelled(settings, "permissions")
+            .filter_map(Value::as_object)
+            .collect();
         let mut readable = true;
-        let mut read = |kind: &str| match permissions.get(kind) {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(rules)) => {
-                readable &= rules.iter().all(Value::is_string);
-                let text = rules.iter().filter_map(Value::as_str);
-                text.map(str::to_owned).collect()
+        let mut read = |kind: &str| {
+            let mut text = Vec::new();
+            for value in blocks.iter().flat_map(|block| spelled(block, kind)) {
+                match value {
+                    Value::Null => {}
+                    Value::Array(rules) => {
+                        readable &= rules.iter().all(Value::is_string);
+                        text.extend(rules.iter().filter_map(Value::as_str).map(str::to_owned));
+                    }
+                    _ => readable = false,
+                }
             }
-            Some(_) => {
-                readable = false;
-                Vec::new()
-            }
+            text
         };
         let (allow, ask, deny) = (read("allow"), read("ask"), read("deny"));
+        let plain = spelled(settings, "permissions").count() == 1
+            && settings
+                .get("permissions")
+                .and_then(Value::as_object)
+                .is_some_and(|block| {
+                    block.contains_key("allow") && spelled(block, "allow").count() == 1
+                });
         Self {
-            allow: if readable { allow } else { Vec::new() },
+            allow: if readable && plain { allow } else { Vec::new() },
             ask,
             deny,
         }
@@ -647,6 +693,37 @@ mod tests {
                 json!({"toolPermission": "strict"})
             ),
             json!({"toolPermission": "strict", "useG1Credits": false})
+        );
+        // Antigravity takes a name in any case, and the last of several.
+        assert_eq!(
+            tightened(
+                json!({"permissions": {"Deny": ["command(rm)"], "ALLOW": ["command(ls)"]}}),
+                json!({"permissions": {"deny": ["command(curl)"], "allow": ["command(ls)"]}})
+            ),
+            json!({"permissions": {"deny": ["command(rm)", "command(curl)"]}})
+        );
+        assert_eq!(
+            tightened(
+                json!({
+                    "Permissions": {"deny": ["command(rm)"]},
+                    "permissions": {"allow": ["command(ls)"], "A\u{17f}k": ["command(mv)"]},
+                    "EnableTerminalSandbox": true,
+                    "enableTerminalSandbox": false,
+                    "allowNonWorkspaceAccess": true,
+                    "AllowNonWorkspaceAccess": false,
+                }),
+                json!({
+                    "PERMISSIONS": {"DENY": ["command(curl)"]},
+                    "tool_permission": "strict",
+                    "allowNonWorkspaceAccess": true,
+                })
+            ),
+            json!({
+                "permissions": {"ask": ["command(mv)"], "deny": ["command(rm)", "command(curl)"]},
+                "enableTerminalSandbox": true,
+                "allowNonWorkspaceAccess": false,
+                "toolPermission": "strict",
+            })
         );
         // One that had no restrictions, or none that Antigravity can read.
         let strict =
