@@ -524,6 +524,7 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
+            SidebarAction::ReopenTabs(id) => self.reopen_tabs(id),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)
                     .map(|channel| channel.cards.clone()).unwrap_or_default();

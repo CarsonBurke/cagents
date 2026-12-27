@@ -255,7 +255,7 @@ impl Serialize for ModelChannel {
 impl<'de> Deserialize<'de> for ModelChannel {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut channel = Self::deserialize(deserializer)?;
-        drop_cut_mark(&mut channel.title, channel.title_source);
+        tidy_channel_title(&mut channel.title, channel.title_source);
         Ok(channel)
     }
 }
@@ -381,9 +381,9 @@ pub struct Renamed {
 mod conversation_titles;
 pub use conversation_titles::{
     ChatNames, NEW_CHAT, UNNAMED_CONVERSATION, channel_title, channel_title_from_prompt,
-    channel_title_from_prompt_with_images, drop_cut_mark, image_placeholder_prompt,
-    is_unnamed_chat, names_task, request_title, request_title_with_images, title_from_next_request,
-    without_cut_mark,
+    channel_title_from_prompt_with_images, image_placeholder_prompt, is_unnamed_chat, names_task,
+    request_title, request_title_with_images, tidy_channel_title, tidy_short_form,
+    title_from_next_request,
 };
 
 /// The identity of a registry that has never been created.

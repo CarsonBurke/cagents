@@ -1561,7 +1561,7 @@ pub fn normalize_project_channels(
     let mut owned = HashSet::new();
     channels.retain(|channel| ids.insert(channel.id));
     for channel in channels.iter_mut() {
-        crate::workspace_model::drop_cut_mark(&mut channel.title, channel.title_source);
+        crate::workspace_model::tidy_channel_title(&mut channel.title, channel.title_source);
     }
     for channel in channels.iter_mut() {
         channel

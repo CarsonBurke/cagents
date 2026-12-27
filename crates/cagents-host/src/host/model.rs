@@ -2156,8 +2156,8 @@ impl ChannelColumns {
         let unnamed = title_source == ChannelTitleSource::Prompt
             && self.title == crate::workspace_model::UNNAMED_CONVERSATION;
         let mut title = if unnamed { String::new() } else { self.title };
-        // Nor did they cut a prompt's title as a title is cut now.
-        crate::workspace_model::drop_cut_mark(&mut title, title_source);
+        // Nor did they shorten a prompt as it is shortened now.
+        crate::workspace_model::tidy_channel_title(&mut title, title_source);
         let named_by_person = title_source == ChannelTitleSource::Manual && !title.is_empty();
         let (title, title_source) = match &self.agent_title {
             Some(agent) if !named_by_person => (agent.clone(), ChannelTitleSource::Agent),

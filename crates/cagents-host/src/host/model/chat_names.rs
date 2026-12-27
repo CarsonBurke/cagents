@@ -104,7 +104,7 @@ impl Registry {
                             .map(|mut title| {
                                 // As the channel's own title is read.
                                 if source == Some(crate::model::ChannelTitleSource::Prompt as i64) {
-                                    crate::workspace_model::drop_cut_mark(
+                                    crate::workspace_model::tidy_channel_title(
                                         &mut title,
                                         crate::model::ChannelTitleSource::Prompt,
                                     );

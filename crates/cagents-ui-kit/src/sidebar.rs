@@ -95,6 +95,12 @@ use project_list::{
     worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
     worktree_status, worktree_view,
 };
+use project_list::{
+    ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
+    folder_root, footer, lists_kept_attention_rows, member_is_grouped, ordered_members,
+    pinned_header_fill, primary_worktree_id, pull_how_focus_id, scheduled_line,
+    sidebar_scroll_direction, worktree_group_focus_id,
+};
 pub use project_list::{
     ChatRow, PanelScope, ProjectCommand, RowInk, WindowControls, WindowControlsEdge, WindowCorner,
     WorkspaceMark, WorktreeIndicators, attention_filter_focus_id, attention_indicator,
@@ -105,12 +111,6 @@ pub use project_list::{
     publish_branch_focus_id, publish_branch_focus_id_for, pull_choice_focus_id, pull_focus_id,
     push_focus_id, resize_handle_id, search_focus_id, search_is_reachable, search_toggle_focus_id,
     selected_project, status_glyph, view, view_in_window, workspace_mark, worktree_indicators,
-};
-use project_list::{
-    FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls, folder_root, footer,
-    lists_kept_attention_rows, member_is_grouped, ordered_members, pinned_header_fill,
-    primary_worktree_id, pull_how_focus_id, scheduled_line, sidebar_scroll_direction,
-    worktree_group_focus_id,
 };
 pub use worktree_panel::{
     InspectorPanel, WorktreePanel, bound_source_control, delete_focus_candidates,
@@ -3749,6 +3749,8 @@ struct NavigationListState {
     /// Whether the window shows its workspace of slots, so a row can be
     /// opened in a new one.
     workspace_slots: bool,
+    /// The channels some of whose chats go on without a tab in this window.
+    closed_tabs: BTreeSet<ChannelId>,
     selection: Option<SidebarSelection>,
     /// The worktree focus names, which the list draws as current. It is the
     /// panel's worktree unless [`SidebarState::pin_panel_worktree`] binds the
@@ -4111,6 +4113,14 @@ impl NavigationListState {
     /// workspace shows.
     fn opens_in_new_slot(&self, row: SelectionRow) -> bool {
         self.workspace_slots && matches!(row, SelectionRow::Channel(_) | SelectionRow::Card(_))
+    }
+
+    /// What the row of `channel` offers now.
+    fn channel_offers(&self, channel: ChannelId) -> ChannelOffers {
+        ChannelOffers {
+            new_slot: self.opens_in_new_slot(SelectionRow::Channel(channel)),
+            closed_tabs: self.closed_tabs.contains(&channel),
+        }
     }
 
     fn worktree_attention_map(&self) -> &BTreeMap<(ProjectId, WorktreeId), AttentionSummary> {
@@ -4486,6 +4496,8 @@ pub enum SidebarAction {
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
+    /// Puts back the tabs of the channel's chats that go on without one.
+    ReopenTabs(ChannelId),
     /// Reads the news a worktree's row, or a Folder's header, shows.
     MarkWorktreeRead(ProjectId, WorktreeId),
     MarkAllRead,

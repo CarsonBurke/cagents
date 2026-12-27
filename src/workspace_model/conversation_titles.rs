@@ -126,21 +126,65 @@ pub fn request_title(prompt: &str) -> Option<String> {
     request_title_with_images(prompt, false)
 }
 
-/// `title` without the ellipsis an earlier version ended a short form with
-/// where it cut it. A title fades where it overflows now, so a saved one
-/// reads as if it had been cut at its last word.
-pub fn without_cut_mark(title: &str) -> &str {
-    title.strip_suffix('…').map_or(title, str::trim_end)
-}
-
-/// Drops [`without_cut_mark`]'s ellipsis from a channel's `title` that was
-/// cut from a prompt, the only titles cagents cut, as it reads a channel
-/// saved or sent by an earlier version.
-pub fn drop_cut_mark(title: &mut String, source: crate::model::ChannelTitleSource) {
-    if source == crate::model::ChannelTitleSource::Prompt {
-        let kept = without_cut_mark(title).len();
+/// Has a short form an earlier version saved read as one made now: without
+/// the ellipsis it ended with where it was cut, since a title fades where it
+/// overflows, and without the marks of what the request set in bold.
+pub fn tidy_short_form(title: &mut String) {
+    if let Some(kept) = title.strip_suffix('…') {
+        let kept = kept.trim_end().len();
         title.truncate(kept);
     }
+    if let Cow::Owned(plain) = without_bold_marks(title) {
+        *title = plain;
+    }
+}
+
+/// [`tidy_short_form`] for a channel's `title` that came from a prompt, the
+/// only titles that are short forms, as a channel saved or sent by an earlier
+/// version is read.
+pub fn tidy_channel_title(title: &mut String, source: crate::model::ChannelTitleSource) {
+    if source == crate::model::ChannelTitleSource::Prompt {
+        tidy_short_form(title);
+    }
+}
+
+/// `text` without the `**` pairs around what it sets in bold. A title draws
+/// no Markdown. Others are the request's own words, as in `src/**/*.rs`,
+/// `**kwargs` or `2 ** 8`.
+fn without_bold_marks(text: &str) -> Cow<'_, str> {
+    const MARK: &str = "**";
+    let before = |at: usize| text[..at].chars().next_back();
+    let after = |at: usize| text[at + MARK.len()..].chars().next();
+    let opens = |at: usize| {
+        before(at)
+            .is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '“' | '‘'))
+            && after(at).is_some_and(|c| !c.is_whitespace() && !matches!(c, '/' | '*'))
+    };
+    let closes = |at: usize| {
+        before(at).is_some_and(|c| !c.is_whitespace() && !matches!(c, '/' | '*'))
+            && after(at).is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '/' | '*'))
+    };
+    let mut plain = String::new();
+    let mut kept = 0;
+    let mut opened = None;
+    for (at, _) in text.match_indices(MARK) {
+        match opened {
+            Some(start) if closes(at) => {
+                plain.push_str(&text[kept..start]);
+                plain.push_str(&text[start + MARK.len()..at]);
+                kept = at + MARK.len();
+                opened = None;
+            }
+            // Of two that open, the later is the one a closing mark ends.
+            _ if opens(at) => opened = Some(at),
+            _ => {}
+        }
+    }
+    if kept == 0 {
+        return Cow::Borrowed(text);
+    }
+    plain.push_str(&text[kept..]);
+    Cow::Owned(plain)
 }
 
 /// [`request_title`] for a prompt with independently known image attachments.
@@ -417,6 +461,7 @@ fn titled(
     with_image: bool,
     unlinked: Option<&str>,
 ) -> Option<(Option<usize>, String)> {
+    let line = &*without_bold_marks(line);
     candidate(line, quoted, with_image, unlinked)
         .map(|(score, title)| (Some(score), title))
         .or_else(|| words(line).map(|title| (None, title)))
@@ -434,9 +479,9 @@ fn words(line: &str) -> Option<String> {
     } else {
         line
     };
-    let line = ["**", "__"]
-        .iter()
-        .find_map(|marker| line.strip_prefix(marker)?.strip_suffix(marker))
+    let line = line
+        .strip_prefix("__")
+        .and_then(|line| line.strip_suffix("__"))
         .unwrap_or(line);
     // A line that is only the courtesy, such as "Task:", keeps it.
     let bare = without_courtesy(line);
@@ -1116,6 +1161,62 @@ mod tests {
         ] {
             assert_eq!(request_title(prompt).as_deref(), title, "{prompt:?}");
         }
+    }
+
+    /// A title draws no Markdown, so what a request set in bold reads plain.
+    /// Other stars are its own words.
+    #[test]
+    fn a_title_drops_the_marks_of_bold_text_and_keeps_other_stars() {
+        for (prompt, title) in [
+            (
+                "To optimize **all future rollouts**, you write the same equation",
+                "To optimize all future rollouts, you write the same equation",
+            ),
+            (
+                "Compare **mean** (**median**) and **mode**",
+                "Compare mean (median) and mode",
+            ),
+            ("**Fix** the history paging", "Fix the history paging"),
+            ("Fix the history **paging**", "Fix the history paging"),
+            (
+                "Check src/**/*.rs and docs/**/*.md",
+                "Check src/**/*.rs and docs/**/*.md",
+            ),
+            (
+                "Check **/*.rs and **/*.md files",
+                "Check **/*.rs and **/*.md files",
+            ),
+            (
+                "Pass **args and **kwargs through",
+                "Pass **args and **kwargs through",
+            ),
+            (
+                "Pass **kwargs to **every** call",
+                "Pass **kwargs to every call",
+            ),
+            ("Explain why 2 ** 8 is 256", "Explain why 2 ** 8 is 256"),
+        ] {
+            assert_eq!(request_title(prompt).as_deref(), Some(title), "{prompt:?}");
+        }
+        assert_eq!(request_title("Hello **you**").as_deref(), Some("Hello you"));
+    }
+
+    #[test]
+    fn a_short_form_an_earlier_version_saved_reads_as_one_made_now() {
+        use crate::model::ChannelTitleSource;
+        let saved =
+            "To optimize **all future rollouts**, you write the exact same Bellman equation…";
+        let read = |source| {
+            let mut title = saved.to_owned();
+            tidy_channel_title(&mut title, source);
+            title
+        };
+        assert_eq!(
+            read(ChannelTitleSource::Prompt),
+            "To optimize all future rollouts, you write the exact same Bellman equation"
+        );
+        // A name someone gave stays as they wrote it.
+        assert_eq!(read(ChannelTitleSource::Manual), saved);
     }
 
     #[test]

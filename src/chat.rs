@@ -5416,7 +5416,13 @@ pub enum OpeningTitle {
     Conversation,
     Image,
     /// The short form of a request; see `workspace_model::request_title`.
-    Prompt(String),
+    Prompt(#[serde(deserialize_with = "short_form")] String),
+}
+
+fn short_form<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let mut title = String::deserialize(deserializer)?;
+    crate::workspace_model::tidy_short_form(&mut title);
+    Ok(title)
 }
 
 impl OpeningTitle {
@@ -5424,7 +5430,7 @@ impl OpeningTitle {
         match self {
             Self::Conversation => crate::workspace_model::UNNAMED_CONVERSATION,
             Self::Image => "Image conversation",
-            Self::Prompt(title) => crate::workspace_model::without_cut_mark(title),
+            Self::Prompt(title) => title,
         }
     }
 

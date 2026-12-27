@@ -2983,7 +2983,7 @@ pub(super) fn project_view<'a>(
                         false,
                         nav.rows.group_size(SelectionRow::Channel(channel.id)),
                         &nav.query,
-                        nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                        nav.channel_offers(channel.id),
                     ),
                     SelectionRow::Channel(channel.id),
                     nav,
@@ -3274,7 +3274,7 @@ fn compact_project<'a>(
                     true,
                     nav.rows.group_size(SelectionRow::Channel(channel.id)),
                     &nav.query,
-                    nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+                    nav.channel_offers(channel.id),
                 ),
                 SelectionRow::Channel(channel.id),
                 nav,
@@ -4130,7 +4130,7 @@ pub(super) fn channel_view(
     compact: bool,
     selection_count: Option<usize>,
     query: &str,
-    new_slot: bool,
+    offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let deletion = channel.deletion.as_ref();
@@ -4249,7 +4249,7 @@ pub(super) fn channel_view(
         crate::interaction::tooltip_described(
             action,
             deletion_tooltip(
-                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), new_slot),
+                &with_new_slot_hint(Cow::Borrowed(&channel.tooltip), offers.new_slot),
                 deletion,
             ),
             // The name says all the tip does; so for a pane's row too.
@@ -4267,7 +4267,7 @@ pub(super) fn channel_view(
             inert,
             selection_count,
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            new_slot,
+            offers,
         )),
         channel.id,
         !inert,
@@ -4756,7 +4756,7 @@ fn in_progress_row(
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.opens_in_new_slot(SelectionRow::Channel(channel.id)),
+            nav.channel_offers(channel.id),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
@@ -4882,6 +4882,16 @@ pub fn opaque_row_fill(
     design::mix(ground, ink, alpha)
 }
 
+/// What a channel's row offers besides what every channel's does, from what
+/// the window shows now.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChannelOffers {
+    /// It can be opened in a new slot of the workspace.
+    pub(super) new_slot: bool,
+    /// Some of its chats go on without the tab the person closed.
+    pub(super) closed_tabs: bool,
+}
+
 /// The commands a channel row offers on right-click.
 ///
 /// Deleting a channel closes what it holds, so the entry ends in an ellipsis:
@@ -4892,7 +4902,7 @@ fn channel_context_controls(
     modal_open: bool,
     selection_count: Option<usize>,
     unfinished: bool,
-    new_slot: bool,
+    offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
@@ -4931,6 +4941,16 @@ fn channel_context_controls(
         }
         if selection_count == Some(1) {
             entries.insert(2, Item::Divider);
+            if offers.closed_tabs {
+                entries.insert(
+                    2,
+                    Item::Button(
+                        REOPEN_TABS_LABEL.into(),
+                        Some(Icon::Undo.handle()),
+                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
+                    ),
+                );
+            }
             if unfinished {
                 entries.insert(
                     2,
@@ -4941,7 +4961,7 @@ fn channel_context_controls(
                     ),
                 );
             }
-            if new_slot {
+            if offers.new_slot {
                 entries.insert(0, Item::Divider);
                 entries.insert(
                     0,
@@ -4972,6 +4992,10 @@ pub(super) const MARK_READ_LABEL: &str = "Mark as read";
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
 pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
+
+/// What a channel's menu calls putting back the tabs of its chats that go on
+/// without one.
+pub(super) const REOPEN_TABS_LABEL: &str = "Reopen closed tabs";
 
 /// What a row's menu calls opening it in a new slot of the workspace.
 const NEW_SLOT_LABEL: &str = "Open in new slot";
@@ -5048,6 +5072,7 @@ pub(super) enum ChannelMenuCommand {
     Rename,
     MarkRead,
     MarkDone,
+    ReopenTabs,
 }
 
 impl widget::menu::Action for ChannelContextCommand {
@@ -5057,6 +5082,7 @@ impl widget::menu::Action for ChannelContextCommand {
         match self.2 {
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
+            ChannelMenuCommand::ReopenTabs => return SidebarAction::ReopenTabs(self.0),
             ChannelMenuCommand::MarkDone => {
                 return SidebarAction::MarkDone(SelectionRow::Channel(self.0));
             }

@@ -46,12 +46,12 @@ fn fast_mode_explains_only_what_keeps_it_off() {
     }
 }
 
-/// A short form saved by a version that ended a cut one in an ellipsis is
-/// shown without it, as one cut now is: where a title shows, it fades.
+/// A short form saved by a version that ended a cut one in an ellipsis, and
+/// left the marks of bold text in, is read without either.
 #[test]
-fn a_saved_short_form_reads_without_the_ellipsis_it_was_cut_with() {
+fn a_saved_short_form_reads_as_one_made_now() {
     let saved: super::OpeningTitle =
-        serde_json::from_str(r#"{"Prompt":"Work out why the first paint…"}"#).unwrap();
+        serde_json::from_str(r#"{"Prompt":"Work out why the **first** paint…"}"#).unwrap();
     assert_eq!(saved.text(), "Work out why the first paint");
     let whole = super::OpeningTitle::Prompt("Tidy the settings loader".into());
     assert_eq!(whole.text(), "Tidy the settings loader");

@@ -2,11 +2,13 @@
 //!
 //! Closing a tab never stops an agent. A chat that is running, asking,
 //! scheduled, or has news the person hasn't seen only loses its tab: it keeps
-//! its place in the channel and its row's mark in the sidebar. A press on the
-//! row brings it back, and with several closed, each press brings the next
-//! one. So do a notification, search and Reopen closed pane. A chat that is
-//! done and seen closes as it always did. Ending one that still works is its
-//! own action, End chat. One this window can't ask about for now, as while its
+//! its place in the channel and its row's mark in the sidebar. The tab stays
+//! closed while the person goes about the channel. A press on the row brings
+//! it back only when the chat asks them something, has news they haven't
+//! read, or is all that is left there; the row's menu brings back the rest,
+//! as do a notification, search and Reopen closed pane. A chat that is done
+//! and seen closes as it always did. Ending one that still works is its own
+//! action, End chat. One this window can't ask about for now, as while its
 //! connection is lost or its projects load, may be at work, so it only loses
 //! its tab too.
 //!
@@ -323,8 +325,17 @@ impl Cagents {
         self.neediest_put_away(|card| channel.cards.contains(&card))
     }
 
+    /// Whether `card` asks the person something or has news they haven't
+    /// read, which its row says and a press on the row goes to see.
+    fn calls_for_the_person(&self, card: CardId) -> bool {
+        let attention = self.sidebar_state.card_attention(card);
+        attention.waits_on_user() || attention.unread != 0
+    }
+
     /// The chat that a press on the sidebar row of what is on screen now puts
-    /// back, whatever other tabs there are: the row is what is left of it.
+    /// back: one that calls for the person or, with no other tab there, the
+    /// neediest. One that only works on stays closed, or closing its tab
+    /// would last no longer than the next press.
     ///
     /// The workspace switcher opens rows too, to return to the pane last in
     /// front there. And while the window shows its workspace, a row brings
@@ -339,10 +350,62 @@ impl Cagents {
                 .iter()
                 .find(|channel| channel.id == id)
         });
-        self.neediest_put_away(|card| match channel {
-            Some(channel) => channel.cards.contains(&card),
-            None => self.workspace.is_hidden(card),
+        let emptied = self.workspace.shown().next().is_none();
+        self.neediest_put_away(|card| {
+            let here = match channel {
+                Some(channel) => channel.cards.contains(&card),
+                None => self.workspace.is_hidden(card),
+            };
+            here && (emptied || self.calls_for_the_person(card))
         })
+    }
+
+    /// The channels whose row's menu offers to reopen tabs: some of their
+    /// chats go on without one. Not while the window shows its workspace,
+    /// which has a slot for only what is put there. Run after every update.
+    pub(super) fn channels_with_closed_tabs(&self) -> BTreeSet<ChannelId> {
+        if self.put_away.cards.is_empty() || self.slots_shown() {
+            return BTreeSet::new();
+        }
+        self.put_away
+            .cards()
+            .filter(|card| self.is_put_away(*card))
+            .flat_map(|card| channels_holding(&self.durable.channels, card))
+            .map(|channel| channel.id)
+            .collect()
+    }
+
+    /// Goes to `channel` and puts back every tab closed there while its chat
+    /// went on, with the chat that needs the person most in front.
+    pub(super) fn reopen_tabs(&mut self, channel: ChannelId) -> Task<Message> {
+        let Some(cards) = self
+            .durable
+            .channels
+            .iter()
+            .find(|candidate| candidate.id == channel)
+            .map(|channel| channel.cards.clone())
+        else {
+            return Task::none();
+        };
+        let Some(first) = self.neediest_put_away(|card| cards.contains(&card)) else {
+            return Task::none();
+        };
+        let mut tasks = vec![self.focus_attention_card(first)];
+        // Something keeps the window where it is for now.
+        if self.put_away.holds(first) {
+            return Task::batch(tasks);
+        }
+        let others: Vec<_> = self
+            .put_away
+            .cards()
+            .filter(|card| cards.contains(card) && self.is_put_away(*card))
+            .collect();
+        tasks.extend(others.into_iter().map(|card| self.bring_back(card)));
+        // A tab takes back the focus it had when it closed.
+        if self.workspace.focused() != Some(first) {
+            tasks.push(self.focus_workspace_card(first));
+        }
+        Task::batch(tasks)
     }
 
     /// Ends `card`, asking first when that would stop its work.
