@@ -495,7 +495,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
     } else {
         label.into()
     };
-    let label = widget::row::with_children(mark.into_iter().chain([label]).collect())
+    let label = widget::row::with_children(mark.into_iter().chain([label]))
         .spacing(space::S)
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -634,7 +634,7 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
         },
     );
     let saving = save.is_some();
-    let title = widget::row::with_children([Some(title), save].into_iter().flatten().collect())
+    let title = widget::row::with_children([Some(title), save].into_iter().flatten())
         .spacing(space::S)
         .align_y(Alignment::Center)
         .width(Length::Fill);
@@ -710,14 +710,9 @@ pub fn selected_file_chrome_mapped_with<'a, M: Clone + 'static>(
         )
     });
     let toolbar = toolbar.keep(
-        widget::row::with_children(
-            [modes.map(mapped), more, trailing]
-                .into_iter()
-                .flatten()
-                .collect(),
-        )
-        .spacing(space::XS)
-        .align_y(Alignment::Center),
+        widget::row::with_children([modes.map(mapped), more, trailing].into_iter().flatten())
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
     );
     let toolbar = widget::container(toolbar)
         .padding([0.0, crate::design::TOOLBAR_INSET])

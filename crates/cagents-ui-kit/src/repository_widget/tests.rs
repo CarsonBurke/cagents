@@ -3435,12 +3435,12 @@ fn scroll_rails_keep_content_clear_of_every_thumb_and_their_junction() {
         assert!(targets > 0);
     }
 
-    // The compact toolbar keeps its primary actions visible and moves
-    // secondary actions into a menu instead of a horizontal scroll lane.
+    // The compact toolbar takes a second line for what the first has no room
+    // for, and keeps the rest in a menu, instead of a horizontal scroll lane.
     let toolbar = laid_out(
         selected_file_toolbar(card, &runtime).expect("a selected file has a toolbar"),
         &renderer,
-        iced::Size::new(240.0, crate::design::HEADER_HEIGHT),
+        iced::Size::new(240.0, 400.0),
     );
     assert!(scroll_viewports(&toolbar).is_empty());
 
