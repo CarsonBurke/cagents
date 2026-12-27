@@ -8,7 +8,7 @@ use super::{Profile, Settings, Startup, antigravity_records::Records};
 use crate::agent::Provider;
 use crate::agent::antigravity::{
     ACP_HOME_ALIAS, BYPASS_SWITCH, HOME_OPTION, TERMINAL_STRICT_SETTINGS, ToolPermission,
-    read_settings, selected_home, terminal_settings_options,
+    read_settings, same_name, selected_home, spelled, terminal_settings_options,
 };
 use crate::agent_execution::permission::Restriction;
 use crate::chat::{self, Launch, failure::permission, protocol::RecordedMode};
@@ -467,28 +467,6 @@ fn tightened(mut kept: SettingsDocument, account: &SettingsDocument) -> Settings
         kept.insert("permissions".into(), permissions.into());
     }
     kept
-}
-
-/// Whether Antigravity may take `key` for the setting `name`. Go's decoder can
-/// ignore case, and dashes and underscores with it.
-fn same_name(key: &str, name: &str) -> bool {
-    let folded = |name: &str| -> String {
-        name.chars()
-            .filter(|c| !matches!(c, '-' | '_'))
-            // Through capitals, as those of some letters are ASCII.
-            .flat_map(char::to_uppercase)
-            .flat_map(char::to_lowercase)
-            .collect()
-    };
-    folded(key) == folded(name)
-}
-
-/// The values `settings` has for `name`, however it is spelled.
-fn spelled<'a>(settings: &'a SettingsDocument, name: &str) -> impl Iterator<Item = &'a Value> {
-    settings
-        .iter()
-        .filter(move |(key, _)| same_name(key, name))
-        .map(|(_, value)| value)
 }
 
 /// The permission rules of a settings document, as far as they are text.

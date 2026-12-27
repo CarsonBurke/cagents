@@ -447,7 +447,7 @@ impl ToolPermission {
 /// Whether Antigravity may take `key` for the setting `name`. Go's decoder can
 /// ignore case, and dashes and underscores with it.
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn same_name(key: &str, name: &str) -> bool {
+pub fn same_name(key: &str, name: &str) -> bool {
     let folded = |name: &str| -> String {
         name.chars()
             .filter(|c| !matches!(c, '-' | '_'))
@@ -461,7 +461,7 @@ fn same_name(key: &str, name: &str) -> bool {
 
 /// The values `settings` has for `name`, however it is spelled.
 #[cfg(any(feature = "ui", feature = "host", test))]
-fn spelled<'a>(
+pub fn spelled<'a>(
     settings: &'a serde_json::Map<String, serde_json::Value>,
     name: &str,
 ) -> impl Iterator<Item = &'a serde_json::Value> {
