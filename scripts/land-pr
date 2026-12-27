@@ -659,10 +659,9 @@ EVERY_LANE = re.compile(r"Cargo\.toml|Cargo\.lock|rust-toolchain(\.toml)?|\.carg
 # but for the scripts script_reads finds Rust reading.
 OUTSIDE_CARGO = {"docs", "website", "mobile", ".github", "scripts"}
 # Files outside a package's directory that its build or sources read, beyond
-# the root package's own and the scripts script_reads finds: build scripts
-# include build/. Only lanes that do not build the root package need these;
-# tests/land_pr.py checks them against every include!.
-EXTRA_READS = {"build/": {"cagents-browser", "cagents-cli", "cagents-dictate", "cagents-host", "cagents-ui", "ceditor"}}
+# the root package's own and the scripts script_reads finds. Currently empty;
+# tests/lane_reads.py checks every remaining include! against lane reach.
+EXTRA_READS = {}
 # A sentinel report older than this says too little about main to refuse on.
 SENTINEL_MAX_AGE = 24 * 60 * 60
 DEPENDENCY_KINDS = ("dependencies", "dev-dependencies", "build-dependencies")

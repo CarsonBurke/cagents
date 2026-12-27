@@ -1289,10 +1289,21 @@ bookkeeping cannot be watched is polled: each worktree comes due on its own,
 every 15 s while live and every 120 s otherwise, with the refs at each poll
 and the worktree list every 120 s.
 
-GitHub is read with `gh`: two `gh pr list` calls per repository, plus a cached
-lookup for a checked-out branch whose pull request someone else opened. While
-a board is being read, listings refresh every 30 seconds; otherwise every 10
-minutes, enough to keep merges and pins current. Failures back off, and a
+GitHub is read with `gh`. While a board is being read, each repository is asked
+every 30 seconds, otherwise every 10 minutes, enough to keep merges and pins
+current. Repositories several projects share are asked about once. A poll
+starts with a conditional REST request for the user's latest changes there; a
+`304` costs none of the account's rate limit. The user's pull requests are read
+again only when that shows a change, while checks run or GitHub works out a
+merge, or once the last read is old: 5 minutes while watched, 30 minutes
+otherwise or with nothing open. That read is one GraphQL request, which counts
+the checks of up to 50 open pull requests by state, and one more per 10 whose
+counts, commit or date moved, which lists theirs. Every check is listed again,
+10 pull requests to a request and one request per further hundred checks of any
+of them, when someone asks for a refresh, when the last read is over 10 minutes
+old, and every 15 minutes: two checks run again can trade places without
+changing the counts. A checked-out branch whose pull request someone else
+opened costs one cached lookup. Failures back off, and a
 project without a GitHub remote is asked again hourly. `--fresh` reuses a scan
 or listing from the last five seconds. It, and a merge made in cagents, also ask
 sooner about checked-out branches with someone else's pull request or none: one

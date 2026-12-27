@@ -138,6 +138,15 @@ checks_jq='
     def merge_state:
         .mergeStateStatus // (if (.statusCheckRollup // [] | length > 0 and aggregate != "SUCCESS")
             then "UNSTABLE" else "CLEAN" end);
+    def counts_by_state(kind):
+        map(select(.__typename == kind)
+            | if kind == "CheckRun" and .status == "COMPLETED" then .conclusion // .status
+              else .status // .state end)
+        | group_by(.) | map({state: .[0], count: length});
+    def counted:
+        {totalCount: length,
+         checkRunCountsByState: counts_by_state("CheckRun"),
+         statusContextCountsByState: counts_by_state("StatusContext")};
     def contexts($from):
         {totalCount: length,
          pageInfo: {hasNextPage: (length > $from + 100),
@@ -147,7 +156,16 @@ checks_jq='
             then del(.workflowName, .event) + {checkSuite: (if .workflowName
                 then {workflowRun: ({workflow: {name: .workflowName}}
                     + (if .event then {event} else {} end))} else null end)}
-            else . end))};'
+            else . end))};
+    # An authored pull request as the Work board lists it, and what it asks
+    # beyond that of an open one, its checks as `checks` puts them.
+    def authored: {number, title, state, isDraft, headRefName, headRefOid,
+        headRepository, headRepositoryOwner, baseRefName, createdAt, updatedAt, mergedAt, closedAt,
+        url, additions, deletions, changedFiles};
+    def authored_state(checks): {mergeable, mergeStateStatus: merge_state, reviewDecision,
+        commits: {nodes: [{commit: {statusCheckRollup:
+            (if (.statusCheckRollup // [] | length) == 0 then null
+             else .statusCheckRollup | {state: aggregate, contexts: checks} end)}}]}};'
 browser_jq="$checks_jq"'
     def browser_row:
         with_entries(select(.key | startswith("fixture") | not))
@@ -988,9 +1006,14 @@ api() {
         # request holds both searches; the open search's further pages come
         # alone, from the offset its cursor names.
         slug=$(printf '%s\n' "$search_open" | sed -nE 's#.*repo:([^ ]+).*#\1#p')
+        # Asked for summaries, it counts checks without listing them.
         first=false
         [ -z "$search_all" ] || first=true
-        if "$first"; then
+        counted=false
+        case $query in *CagentsAuthoredSummaries*) counted=true ;; esac
+        if "$counted"; then
+            trace "api graphql CagentsAuthoredSummaries repository=$slug"
+        elif "$first"; then
             trace "api graphql CagentsAuthoredPullRequests repository=$slug"
         else
             trace "api graphql CagentsAuthoredOpenPullRequests repository=$slug cursor=$open_cursor"
@@ -1004,22 +1027,17 @@ api() {
         ! "$include" || headers '200 OK' graphql
         seeded "$slug" | jq -c --arg login "$login" --argjson open "$open_limit" \
             --argjson all "${all_limit:-0}" --argjson from "${open_cursor:-0}" \
-            --argjson first "$first" "$checks_jq"'
+            --argjson first "$first" --argjson counted "$counted" "$checks_jq"'
             map(select(.author.login == $login)) | sort_by(.updatedAt) | reverse
-            | def identity: {number, title, state, isDraft, headRefName, headRefOid,
-                headRepository, headRepositoryOwner, baseRefName, createdAt, updatedAt, mergedAt, closedAt,
-                url, additions, deletions, changedFiles};
-            (map(select(.state == "OPEN"))) as $opened
+            | (map(select(.state == "OPEN"))) as $opened
             | {open: {
                 pageInfo: {hasNextPage: (($opened | length) > $from + $open),
                     endCursor: (($from + $open) | tostring)},
-                nodes: ($opened | .[$from:$from + $open] | map(identity + {
-                    body, mergeable, mergeStateStatus: merge_state, reviewDecision,
-                    commits: {nodes: [{commit: {statusCheckRollup:
-                        (if (.statusCheckRollup // [] | length) == 0 then null
-                         else .statusCheckRollup | {state: aggregate, contexts: contexts(0)} end)}}]}}))}} as $page
+                nodes: ($opened | .[$from:$from + $open] | map(authored
+                    + if $counted then authored_state(counted)
+                      else {body} + authored_state(contexts(0)) end))}} as $page
             | if $first then
-                {data: ({viewer: {login: $login}, all: {nodes: (.[:$all] | map(identity))}} + $page)}
+                {data: ({viewer: {login: $login}, all: {nodes: (.[:$all] | map(authored))}} + $page)}
               else {data: ({viewer: {login: $login}} + $page)} end'
         return
     fi
@@ -1061,6 +1079,18 @@ api() {
                                 (if (.statusCheckRollup // [] | length) == 0 then null
                                  else {state: (.statusCheckRollup | aggregate)} end)}}
                             | del(.statusCheckRollup)))}}) | from_entries)}}'
+                ;;
+            'query CagentsAuthoredChecks('*)
+                # The Work board's open pull requests whose checks moved since
+                # it last listed them, each seed under its alias.
+                check_seed
+                ! "$include" || headers '200 OK' graphql
+                seeded "$owner/$name" | jq -c --arg numbers "$numbers" "$checks_jq"'
+                    . as $seeds
+                    | ($numbers | split("\n") | map(select(length > 0) | split("\t"))) as $asked
+                    | {data: {repository: ($asked | map(.[1] as $number | {key: .[0], value: ($seeds
+                        | map(select((.number | tostring) == $number)) | first
+                        | if . == null then null else authored + {body} + authored_state(contexts(0)) end)}) | from_entries)}}'
                 ;;
             'query CagentsNumbered('*)
                 # What a conversation named by number, each under its alias:

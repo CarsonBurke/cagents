@@ -28,15 +28,13 @@ struct Cli {
 fn version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {
-        resolve(
+        cagents_build_meta::stated_version::resolve(
             env!("CARGO_PKG_VERSION"),
             option_env!("CAGENTS_BUILD_METADATA"),
             option_env!("CAGENTS_CHECKOUT_METADATA"),
         )
     })
 }
-
-include!("../../../build/stated_version.rs");
 
 #[derive(Subcommand)]
 enum Command {

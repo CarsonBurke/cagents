@@ -4,7 +4,8 @@
 Stable Cargo supplies CARGO_BIN_EXE_* to integration tests, not library tests,
 and only for the tested package's own binaries. The daemon's integration tests
 also run the `cagents` command line beside cagentsd. Build both from this
-checkout before running even a narrowed selection of those tests.
+checkout before running even a narrowed selection of those tests, unless the
+caller says that it selects none that starts them.
 The gate calls this before its test build; the offload runs it in the slot before
 Cargo. Neither a guessed target path nor an older daemon is a valid substitute.
 """
@@ -19,6 +20,9 @@ from cargo_artifacts import CargoArtifactError, CargoArtifacts
 
 
 HELPER = "CAGENTS_TEST_RETAINED_ACTOR_HELPER"
+# Set to 0 by a caller whose selected tests start neither program, as
+# scripts/test-lib knows of its own.
+BUILDS = "CAGENTS_TEST_HELPER"
 VALUED = {"-p", "--package", "--bin", "--example", "--test", "--bench", "-F", "--features",
           "-j", "--jobs", "--profile", "--target", "--target-dir", "--manifest-path",
           "--message-format", "--color", "--config", "-Z", "--lockfile-path", "--exclude"}
@@ -148,7 +152,7 @@ def cli_identity(parsed, daemon, cli):
 
 
 def prepare(cargo, arguments):
-    if os.environ.get(HELPER) or not arguments:
+    if os.environ.get(HELPER) or os.environ.get(BUILDS) == "0" or not arguments:
         return None
     toolchain = []
     if arguments[0].startswith("+"):
