@@ -1996,45 +1996,17 @@ impl<'a> View<'a> {
             AgentState::Agent(standing) => AttentionState::of_standing(standing),
             AgentState::Shell | AgentState::Setup(_) => None,
         };
+        // What it is leads, and how it stands ends the line, as on a sidebar
+        // row.
         let mut content: Vec<Element<'a, Action>> = Vec::with_capacity(4);
-        match (session.state, mark, session.provider) {
-            (AgentState::Setup(setup), ..) => content.push(setup.mark()),
-            (_, Some(mark), Some(provider)) => {
-                let mark_size = if mark == AttentionState::Working {
-                    12
-                } else {
-                    design::COMPACT_ICON_SIZE
-                };
-                content.push(crate::sidebar::attention_mark(mark, mark_size));
-                content.push(
-                    widget::icon(crate::ui_controls::provider_icon(provider))
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into(),
-                );
-            }
-            (_, Some(mark), None) => {
-                let mark_size = if mark == AttentionState::Working {
-                    12
-                } else {
-                    design::COMPACT_ICON_SIZE
-                };
-                content.push(crate::sidebar::attention_mark(mark, mark_size));
-            }
-            (_, None, Some(provider)) => {
-                content.push(
-                    widget::icon(crate::ui_controls::provider_icon(provider))
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into(),
-                );
-            }
-            (_, None, None) => {
-                content.push(
-                    widget::icon(Icon::Terminal.handle())
-                        .size(design::COMPACT_ICON_SIZE)
-                        .into(),
-                );
-            }
-        }
+        content.push(
+            widget::icon(session.provider.map_or_else(
+                || Icon::Terminal.handle(),
+                crate::ui_controls::provider_icon,
+            ))
+            .size(design::COMPACT_ICON_SIZE)
+            .into(),
+        );
         let mut description = session.title.clone();
         if let Some(provider) = session.provider
             && !session.title.eq_ignore_ascii_case(provider.label())
@@ -2065,6 +2037,10 @@ impl<'a> View<'a> {
                     .into(),
             );
         }
+        content.extend(match session.state {
+            AgentState::Setup(setup) => Some(setup.mark()),
+            _ => mark.map(|mark| crate::sidebar::attention_mark(mark, design::COMPACT_ICON_SIZE)),
+        });
         let button = widget::button::custom(
             widget::row::with_children(content)
                 .spacing(space::XXS)

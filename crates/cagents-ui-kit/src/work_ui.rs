@@ -19,7 +19,7 @@ use cosmic::{
 };
 
 use crate::{
-    agent::{ActivityState, standing::Standing},
+    agent::ActivityState,
     design::{self, space},
     model::{DaemonRun, TerminalId},
     ui_controls::{
@@ -1999,17 +1999,6 @@ impl State {
         let mut marks = Vec::new();
         if let Some(pull_request) = &item.pull_request {
             let state = crate::sidebar::WorktreePullRequestState::from_work(pull_request);
-            // The leading glyph gives the state unless an agent's activity
-            // has its place; then a small glyph among the marks says it.
-            if !status_glyph_is_pull_request(item) {
-                marks.push(crate::interaction::tooltip(
-                    crate::ui_controls::pull_request_state_glyph(
-                        state_holds.shown(Some(state)),
-                        size,
-                    ),
-                    pull_request_words(state, state_holds),
-                ));
-            }
             if pull_request.state == PullRequestState::Open && item.worktree.is_some() {
                 marks.extend(
                     item.head_comparison
@@ -2074,23 +2063,11 @@ impl State {
             crate::sidebar::MembersGround::Row,
             crate::sidebar::RowInk::Full,
         )?;
-        // `Leading::of` leaves failed and usage-limited agents to this mark so
-        // they never hide an active pull request or another agent at work.
-        let issue = urgent
-            .iter()
-            .filter_map(|session| crate::sidebar::AttentionState::of_standing(session.doing()))
-            .filter(|state| {
-                matches!(
-                    state,
-                    crate::sidebar::AttentionState::Failed
-                        | crate::sidebar::AttentionState::Limited
-                )
-            })
-            .max();
-        let mark: Element<'a, Action> = match issue {
-            Some(issue) => widget::row::with_children(vec![
-                crate::sidebar::attention_mark(issue, design::COMPACT_ICON_SIZE),
+        // Its state comes last, as on a sidebar row.
+        let mark: Element<'a, Action> = match agents_state(item) {
+            Some(state) => widget::row::with_children(vec![
                 mark,
+                crate::sidebar::attention_mark(state, design::COMPACT_ICON_SIZE),
             ])
             .spacing(space::XXS)
             .align_y(Alignment::Center)
@@ -2503,55 +2480,28 @@ fn dot(tone: Toned) -> cosmic::theme::Container<'static> {
     })
 }
 
-/// Whether the card's leading glyph is its pull request's state, rather than
-/// an agent's activity or a branch.
-fn status_glyph_is_pull_request(item: &Item) -> bool {
-    matches!(Leading::of(item), Leading::PullRequest(_))
-}
-
-/// What the card's leading glyph says at a glance: an agent waiting, else a
-/// working one, else one that waits for its background work, else the pull
-/// request's state, else anything a finished agent left running, else a
-/// branch.
+/// What the card's leading glyph says it is: its pull request, in its state,
+/// else a branch. How its agents stand is on their own mark, at the end.
 enum Leading<'a> {
-    Working,
-    /// The most urgent wait among the card's agents.
-    Waiting(crate::sidebar::AttentionState),
-    /// Something an agent left running, with nobody at work.
-    Background,
     PullRequest(&'a crate::work::PullRequest),
     Branch,
 }
 
 impl<'a> Leading<'a> {
-    /// An agent waiting on the user outranks one at work, as everywhere an
-    /// agent's state is summarised.
     fn of(item: &'a Item) -> Self {
-        let states = || {
-            item.sessions
-                .iter()
-                .filter_map(|session| crate::sidebar::AttentionState::of_standing(session.doing()))
-        };
-        // One that failed or is out of usage is on the mark of the card's
-        // agents, and hides neither who is at work nor the pull request.
-        if let Some(state) = states().filter(|state| state.waits_on_user()).max() {
-            Self::Waiting(state)
-        } else if states().any(|state| state == crate::sidebar::AttentionState::Working) {
-            Self::Working
-        } else if item.sessions.iter().any(|session| {
-            // One that finished, and only left something running, doesn't
-            // stand in the way of what its work came to.
-            session.state == ActivityState::Background && session.doing() == Standing::Background
-        }) {
-            Self::Background
-        } else if let Some(pull_request) = &item.pull_request {
-            Self::PullRequest(pull_request)
-        } else if states().any(|state| state == crate::sidebar::AttentionState::Background) {
-            Self::Background
-        } else {
-            Self::Branch
-        }
+        item.pull_request
+            .as_ref()
+            .map_or(Self::Branch, Self::PullRequest)
     }
+}
+
+/// The most pressing state among the card's agents, if any has one: one that
+/// waits on the user, then one that stopped, then one at work.
+fn agents_state(item: &Item) -> Option<crate::sidebar::AttentionState> {
+    item.sessions
+        .iter()
+        .filter_map(|session| crate::sidebar::AttentionState::of_standing(session.doing()))
+        .max()
 }
 
 /// What a card is called: what its work is, in the words its pull request,
@@ -2581,12 +2531,6 @@ pub(crate) fn name(item: &Item) -> &str {
 /// column, which no word on it draws.
 fn open_name(item: &Item, holds: Holds) -> String {
     let glyph = match Leading::of(item) {
-        Leading::Working => "An agent is working".to_owned(),
-        Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
-        Leading::Background => format!(
-            "An agent is {}",
-            crate::sidebar::AttentionState::Background.in_sentence()
-        ),
         Leading::PullRequest(pull_request) => pull_request_words_in_sentence(
             crate::sidebar::WorktreePullRequestState::from_work(pull_request),
             holds,
@@ -2595,8 +2539,14 @@ fn open_name(item: &Item, holds: Holds) -> String {
         Leading::Branch if item.worktree.is_some() => "Worktree".to_owned(),
         Leading::Branch => "Branch".to_owned(),
     };
+    let agents = agents_state(item)
+        .map(|state| match state {
+            crate::sidebar::AttentionState::Failed => ", an agent failed".to_owned(),
+            state => format!(", an agent is {}", state.in_sentence()),
+        })
+        .unwrap_or_default();
     format!(
-        "Open {}, {glyph}, {}",
+        "Open {}, {glyph}{agents}, {}",
         spoken_label(item),
         item.column.label()
     )
@@ -2725,7 +2675,7 @@ fn spoken_label(item: &Item) -> String {
         });
     }
     // A detached checkout named by its folder says so when its glyph speaks
-    // of an agent instead.
+    // of its pull request instead.
     if item.branch.is_none()
         && item.worktree.is_some()
         && !matches!(Leading::of(item), Leading::Branch)
@@ -2740,12 +2690,6 @@ fn spoken_label(item: &Item) -> String {
 /// request · In review`. Its tooltip, and part of its accessible name.
 fn status_words(item: &Item, holds: Holds) -> String {
     let glyph = match Leading::of(item) {
-        Leading::Working => "An agent is working".to_owned(),
-        Leading::Waiting(state) => format!("An agent is {}", state.in_sentence()),
-        Leading::Background => format!(
-            "An agent is {}",
-            crate::sidebar::AttentionState::Background.in_sentence()
-        ),
         Leading::PullRequest(pull_request) => pull_request_words(
             crate::sidebar::WorktreePullRequestState::from_work(pull_request),
             holds,
@@ -2759,17 +2703,6 @@ fn status_words(item: &Item, holds: Holds) -> String {
 
 fn leading_glyph<'a>(item: &Item, holds: Holds) -> Element<'a, Action> {
     match Leading::of(item) {
-        Leading::Working => widget::container(crate::sidebar::attention_mark(
-            crate::sidebar::AttentionState::Working,
-            12,
-        ))
-        .center(Length::Fixed(f32::from(design::ROW_ICON_SIZE)))
-        .into(),
-        Leading::Waiting(state) => crate::sidebar::attention_mark(state, design::ROW_ICON_SIZE),
-        Leading::Background => crate::sidebar::attention_mark(
-            crate::sidebar::AttentionState::Background,
-            design::ROW_ICON_SIZE,
-        ),
         Leading::PullRequest(pull_request) => pull_request_glyph(pull_request, holds),
         // A checked-out branch is a worktree, drawn as the sidebar draws it.
         Leading::Branch if item.worktree.is_some() => glyph(Icon::Worktree, design::muted_color),

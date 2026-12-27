@@ -1,4 +1,5 @@
 use super::*;
+use crate::sidebar::AttentionState;
 use crate::work::{Comparison, Dirty, Project, PullRequest};
 
 /// Keyboard focus rings a card and leaves its fill alone, so the card
@@ -1417,8 +1418,7 @@ fn session(
 }
 
 /// An agent whose build still runs is not idle on its card: the card is
-/// marked, and says which command it is. A server it left up does not hide
-/// the pull request, which is what is next for the card.
+/// marked, and says which command it is. None of it hides the pull request.
 #[test]
 fn a_card_says_which_command_its_agent_left_running() {
     use crate::agent::background::{Background, Task, Tasks};
@@ -1443,10 +1443,10 @@ fn a_card_says_which_command_its_agent_left_running() {
     let mut card = item("feature", "atlas");
     for sessions in [vec![build.clone()], vec![server.clone()]] {
         card.sessions = sessions;
-        assert!(matches!(Leading::of(&card), Leading::Background));
+        assert_eq!(agents_state(&card), Some(AttentionState::Background));
         assert!(
-            status_words(&card, Holds::at(0, None))
-                .starts_with("An agent is running something in the background")
+            open_name(&card, Holds::at(0, None))
+                .contains(", an agent is running something in the background, ")
         );
     }
     card.pull_request = Some(PullRequest {
@@ -1465,20 +1465,19 @@ fn a_card_says_which_command_its_agent_left_running() {
         created_at: None,
         mergeable: None,
     });
-    assert!(matches!(Leading::of(&card), Leading::PullRequest(_)));
     card.sessions = vec![build];
-    assert!(matches!(Leading::of(&card), Leading::Background));
+    assert_eq!(agents_state(&card), Some(AttentionState::Background));
     card.sessions.push(session(
         2,
         Some(crate::agent::Provider::Codex),
         ActivityState::Approval,
     ));
-    assert!(matches!(Leading::of(&card), Leading::Waiting(_)));
+    assert_eq!(agents_state(&card), Some(AttentionState::Approval));
+    assert!(matches!(Leading::of(&card), Leading::PullRequest(_)));
 }
 
 /// An agent that stopped is not idle on its card, and a shell is not an idle
-/// agent. The mark of the card's agents shows it, so that the card's own
-/// glyph still says who is at work, or how the pull request stands.
+/// agent. The mark of the card's agents shows it before one at work.
 #[test]
 fn a_card_says_that_its_agent_stopped() {
     use crate::agent::{
@@ -1528,9 +1527,9 @@ fn a_card_says_that_its_agent_stopped() {
     let mut state = State::default();
     let mut card = item("feat/search", "atlas");
     card.sessions = vec![limited.clone(), failed.clone()];
-    assert!(matches!(Leading::of(&card), Leading::Branch));
+    assert_eq!(agents_state(&card), Some(AttentionState::Failed));
     card.sessions.insert(0, working);
-    assert!(matches!(Leading::of(&card), Leading::Working));
+    assert_eq!(agents_state(&card), Some(AttentionState::Failed));
     assert_eq!(
         urgent_sessions(&card)
             .iter()
@@ -1593,8 +1592,7 @@ fn a_detached_checkout_is_called_by_its_folder() {
     assert_eq!(state.visible().count(), 1);
     state.update(Action::Filter(SearchEvent::Input("207".into())));
     assert_eq!(state.visible().count(), 1);
-    // With an agent at work its glyph says so, and its name still says
-    // it is detached.
+    // Its name says that an agent is at work too.
     card.sessions = vec![session(
         1,
         Some(crate::agent::Provider::Claude),
@@ -1602,7 +1600,7 @@ fn a_detached_checkout_is_called_by_its_folder() {
     )];
     assert_eq!(
         open_name(&card, Holds::default()),
-        "Open pr-207-review, detached HEAD, An agent is working, Started"
+        "Open pr-207-review, Detached worktree, an agent is working, Started"
     );
     card.sessions.clear();
     // The primary checkout's folder is the project's name, which would
@@ -1666,7 +1664,7 @@ fn a_card_leads_with_the_words_its_commits_or_its_agent_have_for_it() {
     );
     assert_eq!(
         open_name(&card, Holds::default()),
-        "Open Rank search results by recency, try, detached HEAD, An agent is working, Started"
+        "Open Rank search results by recency, try, Detached worktree, an agent is working, Started"
     );
 }
 
@@ -1863,7 +1861,7 @@ fn cached_branch_lookup_is_not_extended_by_project_sync_but_same_credential_obse
 
 /// Several agents are one mark with their count, as a channel's are in
 /// the sidebar. Pressing it focuses the one most in need of the user,
-/// whose state the card's glyph says, and the menu focuses any of them.
+/// whose state it shows, and the menu focuses any of them.
 #[test]
 fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
     use crate::agent::Provider;
@@ -1886,10 +1884,7 @@ fn a_cards_agents_are_one_counted_mark_that_focuses_the_most_urgent() {
             .collect::<Vec<_>>(),
         [terminal(4), terminal(3), terminal(1), terminal(2)]
     );
-    assert!(
-        status_words(&card, Holds::default())
-            .starts_with("An agent is waiting for your permission")
-    );
+    assert_eq!(agents_state(&card), Some(AttentionState::Approval));
     let (texts, names) = card_words(&state, &card);
     // One mark and its count, not a glyph per agent.
     assert_eq!(
