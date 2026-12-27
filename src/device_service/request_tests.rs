@@ -1834,7 +1834,9 @@ mod kept_connections {
     fn only_what_reads_goes_on_a_kept_connection() {
         use super::super::reader::repeats;
         use crate::repository::RepositoryRequest;
-        let repository = |request| Operation::Repository(serde_json::to_string(&request).unwrap());
+        let repository = |request: RepositoryRequest| {
+            Operation::Repository(serde_json::to_string(&request).unwrap())
+        };
         let worktree = PathBuf::from("/device");
         assert!(repeats(&Operation::AccountsRead));
         assert!(repeats(&repository(RepositoryRequest::Stashes {

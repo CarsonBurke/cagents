@@ -59,12 +59,12 @@ mod tests {
 
     #[test]
     fn everyone_waiting_for_the_same_gets_one_answer_and_the_next_asks_again() {
-        let reads = SharedReads::new();
-        let asked = AtomicUsize::new(0);
+        let reads = &SharedReads::new();
+        let asked = &AtomicUsize::new(0);
         let (reading, started) = mpsc::channel();
         let (finish, finished) = mpsc::channel::<()>();
         std::thread::scope(|scope| {
-            let first = scope.spawn(|| {
+            let first = scope.spawn(move || {
                 reads.ask("skills", || {
                     asked.fetch_add(1, Ordering::Relaxed);
                     reading.send(()).unwrap();

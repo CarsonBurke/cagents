@@ -3113,7 +3113,7 @@ fn request_for_reader_typed_with(
         client
             .authenticate(authority.clone())
             .map_err(ReaderError::from_control)?;
-        Ok(client)
+        Ok::<_, ReaderError>(client)
     };
     reader::Reader::for_operation(&operation, &authority, connect)?
         .operation(operation, crate::control::ControlClient::device_operation)
