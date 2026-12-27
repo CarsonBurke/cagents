@@ -287,6 +287,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `dictation_sends` | boolean | `false` | When on, stopping dictation with the microphone button or `dictate` shortcut sends the message once final words arrive. **Done** and **Escape** always leave the text in the draft. Set under **Settings → Chats → Dictation** |
 | `show_status_bar` | boolean | `true` | Shows the bar at the bottom of the window: what is left on the account the agent in front runs on, any other account in use that is nearly out, and how loaded the device is. Hiding it also stops the usage checks that feed it, unless the Accounts pane is open |
 | `account_usage_display` | string | `"left"` | Whether an account's allowances show what is `"left"` or `"used"` |
+| `show_reset_countdown` | boolean | `true` | Shows how long until each account's weekly limit resets, such as `2d 16h`, in a chat's account picker |
 | `context_usage_display` | string | `"used"` | Whether a chat's context shows what is `"used"` or `"left"` |
 | `usage_preview_rows.<provider>` | array of strings | absent | Which of a provider's usage rows the status bar previews. Set from the bar's own menu |
 | `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; absent, it shows once there is some |

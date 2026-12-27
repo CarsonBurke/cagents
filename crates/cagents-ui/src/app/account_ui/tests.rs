@@ -1578,10 +1578,20 @@ fn every_summary_of_an_account_leads_with_its_main_week() {
             choice.detail
         );
         assert_eq!(choice.usage_fraction, fraction);
+        assert_eq!(choice.resets_in, Some(reset));
         assert_eq!(
             choice.shorter.is_some_and(|shorter| shorter.warns),
             expected_shorter_warns
         );
+        app.settings.show_reset_countdown = false;
+        let accounts = app.chat_accounts(Provider::Codex, &recipe).unwrap();
+        assert!(
+            accounts
+                .choices
+                .iter()
+                .all(|choice| choice.resets_in.is_none())
+        );
+        app.settings.show_reset_countdown = true;
     }
 }
 

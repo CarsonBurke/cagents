@@ -390,6 +390,7 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         | SettingsField::DiffIgnoreWhitespace
         | SettingsField::ChatEnterSends
         | SettingsField::ChatExpandToolGroups
+        | SettingsField::ShowResetCountdown
         | SettingsField::ComposerStatusBar(_)
         | SettingsField::DictationSends
         | SettingsField::ShowStatusBar
@@ -609,6 +610,7 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::PanesSideBySide,
         SettingsField::ShowStatusBar,
         SettingsField::AccountUsageDisplay,
+        SettingsField::ShowResetCountdown,
         SettingsField::ContextUsageDisplay,
         SettingsField::ShowWorktreeChangesIcons,
         SettingsField::ShowMentionedPullRequests,

@@ -4303,6 +4303,9 @@ struct Choice {
     /// The shorter limit on the same models as the leading window, shown
     /// beside `detail` without a ring of its own.
     shorter: Option<ShorterSummary>,
+    /// How long the leading window has until it resets, such as `2d 16h`,
+    /// unless `detail` says when already.
+    resets_in: Option<String>,
     usage_fraction: Option<f32>,
     tone: ChipTone,
     /// What a conversation running on the account shows of it.
@@ -4377,6 +4380,15 @@ impl ProviderChoices {
                     .and_then(|(snapshot, summary)| {
                         shorter_summary_from(account, snapshot, summary, state.now_ms, display)
                     });
+            let resets_in = window
+                .filter(|window| {
+                    out.is_none()
+                        && !limited
+                        && window
+                            .resets_at
+                            .is_some_and(|at| at > unix_seconds(state.now_ms))
+                })
+                .and_then(|window| reset_countdown(window, state.now_ms));
             match (snapshot, window.zip(usage.as_ref())) {
                 _ if limited && !account::reports_usage_limits(provider) => {
                     detail.push("No usage available".into())
@@ -4419,6 +4431,7 @@ impl ProviderChoices {
                 label: state.display_name(account),
                 detail: detail.join(" · "),
                 shorter,
+                resets_in,
                 usage_fraction: usage.filter(|_| !limited).map(|figure| figure.fraction),
                 tone,
                 gauge: account_gauge(account, state.now_ms, display),
@@ -4453,6 +4466,9 @@ pub(super) struct ChatAccount<'a> {
     pub detail: &'a str,
     /// The shorter limit on the same models, where known.
     pub shorter: Option<&'a ShorterSummary>,
+    /// How long its leading window has until it resets, where known and the
+    /// reader wants it said.
+    pub resets_in: Option<&'a str>,
     pub selected: bool,
     /// The displayed usage fraction of the leading window, for its ring.
     pub usage_fraction: Option<f32>,
@@ -4465,6 +4481,8 @@ pub(super) struct ChatAccount<'a> {
 pub(super) struct AccountChoices<'a> {
     accounts: &'a [Choice],
     current: Option<usize>,
+    /// Whether each says how long it has until its limit resets.
+    says_reset: bool,
 }
 
 impl<'a> AccountChoices<'a> {
@@ -4472,6 +4490,7 @@ impl<'a> AccountChoices<'a> {
         AccountChoicesIter {
             accounts: self.accounts.iter().enumerate(),
             current: self.current,
+            says_reset: self.says_reset,
         }
     }
 
@@ -4492,13 +4511,14 @@ impl<'a> IntoIterator for AccountChoices<'a> {
 pub(super) struct AccountChoicesIter<'a> {
     accounts: std::iter::Enumerate<std::slice::Iter<'a, Choice>>,
     current: Option<usize>,
+    says_reset: bool,
 }
 
 impl<'a> Iterator for AccountChoicesIter<'a> {
     type Item = ChatAccount<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let current = self.current;
+        let (current, says_reset) = (self.current, self.says_reset);
         self.accounts
             .find(|(index, choice)| choice.listed && (choice.present || current == Some(*index)))
             .map(|(index, choice)| ChatAccount {
@@ -4506,6 +4526,7 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
                 label: &choice.label,
                 detail: &choice.detail,
                 shorter: choice.shorter.as_ref(),
+                resets_in: choice.resets_in.as_deref().filter(|_| says_reset),
                 selected: current == Some(index),
                 usage_fraction: choice.usage_fraction,
                 tone: choice.tone,
