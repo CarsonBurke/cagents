@@ -46090,7 +46090,12 @@ fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
                 },
             );
         } else {
-            app.checkpoint_returned_chat_queue(card, earlier_key, card);
+            app.checkpoint_returned_chat_queue(
+                card,
+                earlier_key,
+                card,
+                kept_draft::QueueConversation::of(&earlier),
+            );
         }
 
         // Offered by the start, and again to an attachment.
@@ -46111,6 +46116,92 @@ fn a_reopened_chat_does_not_return_a_receipt_read_under_its_earlier_id() {
             "the closed pane still keeps what the reopened chat has"
         );
     }
+}
+
+/// Another chat's receipt can name the same message IDs: nothing shows that a
+/// provider never repeats them. It is still that chat's own, as is one whose
+/// conversation isn't known.
+#[test]
+fn a_receipt_naming_another_chats_message_ids_is_returned() {
+    const OTHER_THREAD: &str = "0199a2b4-5c6d-7e8f-9a0b-1c2d3e4f5a6c";
+    for provider in [Provider::Claude, Provider::Codex] {
+        for kept in [false, true] {
+            for thread in [Some(OTHER_THREAD), None] {
+                let (mut app, first, _) = live_app_for(provider, Some(KNOWN_THREAD));
+                let first_session = chat_runtime(&app, first).session.clone();
+                let theirs = provider_message("queued-1", "Left in the first chat");
+                let closed = CardId::new();
+                if kept {
+                    let key = completed_queue_key(first_session.id, std::slice::from_ref(&theirs))
+                        .unwrap();
+                    Arc::make_mut(&mut app.durable).kept_chat_drafts.insert(
+                        closed,
+                        crate::model::KeptChatDraft {
+                            waiting: vec![theirs.clone()],
+                            confirmed_waiting: Some(Box::new(crate::model::ConfirmedQueueSource {
+                                confirmed_session: first_session.launch.session_id.clone(),
+                                source: first_session.clone(),
+                                account_scope: None,
+                                fingerprint: Some(key.1),
+                                direct_queue_ids: Some(vec![theirs.id.clone()]),
+                            })),
+                            closed_at_unix_ms: unix_millis(),
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    let receipt =
+                        CompletedChatQueue::new(first_session, vec![theirs.clone()], false)
+                            .unwrap();
+                    drop(app.restore_completed_chat_queues(first, vec![receipt], true));
+                }
+
+                let second = live_chat_for_provider(&mut app, provider, Some(OTHER_THREAD));
+                let mut source = chat_runtime(&app, second).session.clone();
+                source.launch.session_id = thread.map(Into::into);
+                let ours = provider_message("queued-1", "Left in the second chat");
+                let receipt = CompletedChatQueue::new(source, vec![ours], false).unwrap();
+                drop(app.restore_completed_chat_queues(second, vec![receipt], true));
+
+                assert_eq!(
+                    chat_runtime(&app, second).composer.text().trim(),
+                    "Left in the second chat",
+                    "{provider:?}, kept: {kept}, {thread:?}"
+                );
+                if kept {
+                    assert_eq!(app.durable.kept_chat_drafts[&closed].waiting, [theirs]);
+                } else {
+                    assert_eq!(
+                        chat_runtime(&app, first).composer.text().trim(),
+                        "Left in the first chat"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The saved checkpoint doesn't name its conversation. A restarted window has
+/// it from the pane, while that still has the chat the receipt was read under.
+#[test]
+fn a_restarted_window_knows_which_conversation_a_read_receipt_was_left_in() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    let message = provider_message("refused-1", "Refused by a move");
+    let key = completed_queue_key(source.id, std::slice::from_ref(&message)).unwrap();
+    let earlier = (TerminalId::new(), key.1);
+    let mut saved = (*app.persistent_workspace()).clone();
+    saved
+        .returned_chat_queues
+        .insert(card, [(key, None), (earlier, None)].into());
+
+    app.chat_ui = State::for_workspace(&saved);
+    let known = &app.chat_ui.returned_queue_conversations;
+    assert_eq!(
+        known.get(&(card, key)),
+        kept_draft::QueueConversation::of(&source).as_ref()
+    );
+    assert_eq!(known.get(&(card, earlier)), None);
 }
 
 #[test]

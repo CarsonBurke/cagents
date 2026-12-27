@@ -3934,7 +3934,7 @@ impl Cagents {
                 .map(|message| message.id.clone())
                 .collect();
             let returned = self.returned_chat_queue(card, key)
-                || self.settle_queue_under_other_ids(card, receipt.source.launch.provider, key);
+                || self.settle_queue_under_other_ids(card, &receipt.source, key);
             if !returned {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
@@ -3943,7 +3943,8 @@ impl Cagents {
                 }
                 messages.extend(receipt.messages);
             }
-            self.checkpoint_returned_chat_queue(card, key, card);
+            let conversation = kept_draft::QueueConversation::of(&receipt.source);
+            self.checkpoint_returned_chat_queue(card, key, card, conversation);
             releases.push((receipt.source, key, ids));
         }
 
@@ -4016,14 +4017,14 @@ impl Cagents {
     pub(super) fn restore_authenticated_chat_exit_queue(
         &mut self,
         card: CardId,
-        source: TerminalId,
-        provider: Provider,
+        session: &chat::Session,
         messages: &[chat::QueuedMessage],
     ) {
+        let source = session.id;
         let key = completed_queue_key(source, messages);
         let returned = key.is_some_and(|key| self.returned_chat_queue(card, key));
         let complete = messages.iter().all(|message| message.editable);
-        let delivery = RecoveredDelivery::for_provider_exit(provider);
+        let delivery = RecoveredDelivery::for_provider_exit(session.launch.provider);
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&card),
@@ -4045,7 +4046,8 @@ impl Cagents {
                 .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
         }
         if !returned && let Some(key) = key {
-            self.checkpoint_returned_chat_queue(card, key, card);
+            let conversation = kept_draft::QueueConversation::of(session);
+            self.checkpoint_returned_chat_queue(card, key, card, conversation);
         }
         // Save the recovered composer before Ready or a later close can
         // change the original descriptor.
