@@ -1293,7 +1293,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     let id = signed_out(&mut app);
     let open = |app: &mut Cagents| {
         let _ = app.update(Message::AccountUi(Action::Popover(Some(id.clone()))));
-        assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+        assert_eq!(
+            app.chrome_ui.open_popup(),
+            Some(Popup::Accounts(PopupScope::All))
+        );
         assert!(app.chrome_ui.is_open(), "it holds the keyboard");
     };
     open(&mut app);
@@ -1302,7 +1305,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     let _ = app.update(Message::AccountUi(Action::AddMenu(true)));
     assert!(!app.account_ui.table.add_menu, "the pane's menu waits");
     let _ = app.update(Message::AccountUi(Action::Refresh(id.clone())));
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+    assert_eq!(
+        app.chrome_ui.open_popup(),
+        Some(Popup::Accounts(PopupScope::All))
+    );
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     assert_eq!(app.account_ui.popover, None, "a press beyond it closed it");
     open(&mut app);
@@ -1312,7 +1318,10 @@ fn the_accounts_popup_is_the_one_chrome_popup() {
     // A press on the bar, beyond the chooser, closes it first.
     let _ = app.update(Message::ChromeUi(chrome_ui::Action::Close));
     open(&mut app);
-    assert_eq!(app.chrome_ui.open_popup(), Some(Popup::Accounts));
+    assert_eq!(
+        app.chrome_ui.open_popup(),
+        Some(Popup::Accounts(PopupScope::All))
+    );
     app.account_ui.accounts.clear();
     let _ = app.update(Message::AccountUi(Action::SaveLive));
     assert_eq!(app.chrome_ui.open_popup(), None, "its accounts went");
@@ -1326,7 +1335,7 @@ fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let system = signed_out(&mut app);
     let managed = app.account_ui.add_managed_fixture(Provider::Claude, 3);
     assert_eq!(app.default_account(Provider::Claude).id(), system);
-    let _ = app.update(Message::AccountUi(Action::AccountList));
+    let _ = app.update(Message::AccountUi(Action::AccountList(PopupScope::All)));
     assert!(app.accounts_popup_is_open());
     assert_eq!(app.account_ui.popover, None, "it opens on the list");
     let _ = app.update(Message::AccountUi(Action::Popover(Some(managed.clone()))));
@@ -1335,7 +1344,7 @@ fn the_popover_opens_an_account_and_only_its_button_makes_it_the_default() {
     let _ = app.update(Message::AccountUi(Action::SetDefault(managed.clone())));
     assert_eq!(app.default_account(Provider::Claude).id(), managed);
     assert_eq!(app.account_ui.popover.as_ref(), Some(&managed));
-    let _ = app.update(Message::AccountUi(Action::AccountList));
+    let _ = app.update(Message::AccountUi(Action::AccountList(PopupScope::All)));
     assert!(app.accounts_popup_is_open());
     assert_eq!(app.account_ui.popover, None);
     // An account that goes while it is open leaves the list in its place.
@@ -7785,7 +7794,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
     let account = app.account_ui.account(&shown).unwrap();
     let mut element = app.account_popover_body(
         std::iter::once(app.account_details(account, NOW, Placement::Popover))
-            .chain(app.account_popover_list())
+            .chain(app.account_popover_list(PopupScope::All))
             .collect(),
     );
     let renderer = crate::app::tests::headless_renderer();

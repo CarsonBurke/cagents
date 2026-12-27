@@ -615,7 +615,9 @@ fn escape_in_the_accounts_popup_a_chat_opened_returns_to_the_message() {
         window.update(Message::RunCommand(GlobalShortcut::ChatAccount));
         if all_accounts {
             window.update(Message::AccountUi(
-                crate::app::account_ui::Action::AccountList,
+                crate::app::account_ui::Action::AccountList(
+                    crate::app::account_ui::PopupScope::All,
+                ),
             ));
         }
         assert!(window.app.accounts_popup_is_open());

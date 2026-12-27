@@ -173,7 +173,8 @@ pub(super) struct State {
     /// bounds how long one it knows nothing of reads as being checked.
     looking_since: Millis,
     /// The account whose details the status bar's accounts popup shows, or
-    /// None while it lists every account or is closed.
+    /// None while it lists its scope's accounts (or shows the only one) or
+    /// is closed.
     popover: Option<AccountId>,
     /// Whether the "Status bar" pinning choices inside account details are
     /// expanded.
@@ -1915,8 +1916,35 @@ impl LoginConflict {
     }
 }
 
-/// The status bar's account control, which opens the accounts popup.
+/// The status bar's accounts icon, which opens the popup on every account.
 pub(super) const BAR_CONTROL_ID: &str = "account.bar";
+
+/// Which accounts the status bar's accounts popup is about, which is also the
+/// control in the bar it opens beside: the accounts icon, an agent's preview,
+/// or the account named as running low after the previews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupScope {
+    /// Every account of every agent turned on.
+    All,
+    /// One agent's accounts.
+    Provider(Provider),
+    /// The accounts in use running low that no preview speaks for.
+    RunningLow,
+}
+
+impl PopupScope {
+    /// The bar control that opens the popup on these accounts, where Escape
+    /// returns the keyboard.
+    pub(super) fn opener(self) -> widget::Id {
+        match self {
+            Self::All => widget::Id::new(BAR_CONTROL_ID),
+            Self::Provider(provider) => {
+                widget::Id::new(format!("{BAR_CONTROL_ID}.{}", provider.executable()))
+            }
+            Self::RunningLow => widget::Id::new("account.bar.low"),
+        }
+    }
+}
 
 struct AccountState {
     /// Replacements get a new owner even when a home changes back to its old path.
@@ -2478,9 +2506,9 @@ pub enum Action {
     /// opening it if it is closed. `None`, or the account already shown,
     /// closes it.
     Popover(Option<AccountId>),
-    /// Lists every account in the status bar's accounts popup, opening it if
-    /// it is closed.
-    AccountList,
+    /// Lists the accounts of a scope in the status bar's accounts popup,
+    /// opening it beside that scope's control if it is not open there.
+    AccountList(PopupScope),
     /// Escape closed the open popover or menu: focus goes back to `opener`.
     Dismiss(widget::Id),
     /// Escape on the open popover's or menu's own surface: it withdraws the
@@ -2648,7 +2676,7 @@ impl Action {
             Self::Popover(_)
                 | Self::Escape(_)
                 | Self::Dismiss(_)
-                | Self::AccountList
+                | Self::AccountList(_)
                 | Self::SetDefault(_)
                 | Self::OpenPane
                 | Self::Refresh(_)
@@ -2676,7 +2704,7 @@ impl Action {
                 | Self::Refresh(_)
                 | Self::Install(_)
                 | Self::Popover(Some(_))
-                | Self::AccountList
+                | Self::AccountList(_)
                 | Self::OpenPane
                 | Self::UseReportedLogin { .. }
                 | Self::SignIn(_)

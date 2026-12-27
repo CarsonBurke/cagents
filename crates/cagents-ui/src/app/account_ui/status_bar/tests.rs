@@ -112,15 +112,27 @@ fn weekly_account(
     id
 }
 
-/// The bar's control as a screen reader hears it, at `width`.
-fn spoken(app: &Cagents, width: f32) -> Option<String> {
-    controls(app.status_bar_accounts(), width)
-        .into_iter()
-        .find(|label| label.starts_with("Accounts"))
+/// Whether `label` is one of the bar's account controls: the icon, or a
+/// segment, which says whose figures it shows first.
+fn is_account_control(label: &str) -> bool {
+    label == "Accounts"
+        || Account::REPORTED
+            .iter()
+            .any(|provider| label.starts_with(provider.label()))
 }
 
-/// The bar's control label and tooltip description as AccessKit reports them.
-fn spoken_with_tip(app: &Cagents, width: f32) -> Option<(String, Option<String>)> {
+/// The bar's account controls as a screen reader hears them in turn, at
+/// `width`: the icon, then each segment.
+fn spoken(app: &Cagents, width: f32) -> Option<String> {
+    let heard: Vec<String> = controls(app.status_bar_accounts(), width)
+        .into_iter()
+        .filter(|label| is_account_control(label))
+        .collect();
+    (!heard.is_empty()).then(|| heard.join(", "))
+}
+
+/// Each segment's label and tooltip description as AccessKit reports them.
+fn spoken_with_tips(app: &Cagents, width: f32) -> Vec<(String, Option<String>)> {
     use iced::advanced::mouse;
     use iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::app::tests::headless_renderer();
@@ -131,13 +143,28 @@ fn spoken_with_tip(app: &Cagents, width: f32) -> Option<(String, Option<String>)
         &mut renderer,
     );
     let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
-    tree.root().iter().chain(tree.children()).find_map(|node| {
-        let node = node.node();
-        let label = node.label()?;
-        label
-            .starts_with("Accounts")
-            .then(|| (label.to_owned(), node.description().map(str::to_owned)))
-    })
+    tree.root()
+        .iter()
+        .chain(tree.children())
+        .filter_map(|node| {
+            let node = node.node();
+            let label = node.label()?;
+            (label != "Accounts" && is_account_control(label))
+                .then(|| (label.to_owned(), node.description().map(str::to_owned)))
+        })
+        .collect()
+}
+
+/// Where the bar's accounts start and end among the controls `nodes`: from
+/// the icon to the end of the last segment.
+fn accounts_span(nodes: &[(String, f64, f64)]) -> Option<(f64, f64)> {
+    let (_, from, icon_end) = nodes.iter().find(|(label, ..)| label == "Accounts")?;
+    let to = nodes
+        .iter()
+        .filter(|(label, ..)| is_account_control(label))
+        .map(|(_, _, to)| *to)
+        .fold(*icon_end, f64::max);
+    Some((*from, to))
 }
 
 fn controls(element: Element<'_, Message>, width: f32) -> Vec<String> {
@@ -187,7 +214,7 @@ fn the_bar_names_the_account_of_the_chat_in_front_and_when_it_resets() {
     let claude = Provider::Claude.label();
     assert_eq!(
         heard,
-        format!("Accounts: {claude} 15% left · resets in 1h 00m")
+        format!("Accounts, {claude} 15% left · resets in 1h 00m")
     );
 }
 
@@ -202,7 +229,7 @@ fn a_healthy_account_is_shown_by_default_and_hidden_when_only_when_low_is_chosen
     assert_eq!(named(&app), (vec![id.clone()], Vec::new()));
     let heard = spoken(&app, 900.0).unwrap();
     let claude = Provider::Claude.label();
-    assert_eq!(heard, format!("Accounts: {claude} 59% left"));
+    assert_eq!(heard, format!("Accounts, {claude} 59% left"));
     assert!(!heard.contains("resets in"), "{heard}");
 
     let rows = |app: &mut Cagents, rows| {
@@ -344,7 +371,7 @@ fn the_bar_leaves_out_an_address_the_composer_shows() {
     app.settings.composer_status_bar.account = false;
     assert_eq!(
         spoken(&app, 1_500.0).as_deref(),
-        Some(format!("Accounts: {agent} 10% left · resets in 1h 00m").as_str())
+        Some(format!("Accounts, {agent} 10% left · resets in 1h 00m").as_str())
     );
 
     // With a second Claude account, the address appears only when the composer
@@ -355,7 +382,7 @@ fn the_bar_leaves_out_an_address_the_composer_shows() {
     app.settings.composer_status_bar.account = true;
     assert_eq!(
         spoken(&app, 1_500.0).as_deref(),
-        Some(format!("Accounts: {agent} 10% left · resets in 1h 00m").as_str())
+        Some(format!("Accounts, {agent} 10% left · resets in 1h 00m").as_str())
     );
 }
 
@@ -455,7 +482,7 @@ fn the_figure_and_the_reset_are_of_the_same_limit() {
     // Healthy preview leaves out the reset time in the bar itself.
     assert_eq!(
         spoken(&app, 900.0).as_deref(),
-        Some(format!("Accounts: {} 40% left", Provider::Claude.label()).as_str())
+        Some(format!("Accounts, {} 40% left", Provider::Claude.label()).as_str())
     );
     // Both are in what the pointer shows.
     let tip = app.account_tip(account, NOW).plain();
@@ -564,7 +591,7 @@ fn with_no_agent_in_front_each_enabled_agent_with_figures_gets_a_preview() {
     assert_eq!(named(&app), (vec![codex.clone()], Vec::new()));
     assert_eq!(
         spoken(&app, 900.0).as_deref(),
-        Some("Accounts: Codex 80% left")
+        Some("Accounts, Codex 80% left")
     );
     let claude = account(&mut app, Provider::Claude, 2, 0.97);
     assert_eq!(
@@ -901,10 +928,14 @@ fn the_devices_figures_stay_in_the_bar_from_1200_pixels_up() {
             .find(|(label, ..)| label.contains(starts))
             .map(|(_, from, to)| (from, to))
     };
+    let accounts_at = |app: &mut Cagents, width: f32| {
+        app.window_geometry.width = width;
+        accounts_span(&places(app.status_bar().unwrap(), width))
+    };
     for (disk, narrow) in [(25, false), (92, true)] {
         app.device_ui.load.set(reading(disk));
         for width in [900.0, 1_199.0, 1_200.0, 1_440.0, 2_560.0] {
-            let accounts = place(&mut app, width, "Accounts: ").expect("the accounts");
+            let accounts = accounts_at(&mut app, width).expect("the accounts");
             let load = place(&mut app, width, "CPU: 9%");
             let device = place(&mut app, width, "Device: ").expect("the device control");
             assert!(accounts.0 >= 0.0, "{width}: {accounts:?}");
@@ -1176,11 +1207,11 @@ fn three_agents_show_weekly_previews_in_reported_order_with_tooltip_details() {
         (vec![claude.clone(), codex.clone(), agy.clone()], Vec::new())
     );
 
-    let (heard, tip) = spoken_with_tip(&app, 1_500.0).unwrap();
+    let heard = spoken(&app, 1_500.0).unwrap();
     let claude_label = Provider::Claude.label();
     assert!(
         heard.starts_with(&format!(
-            "Accounts: {claude_label} 54% left, Codex 72% left, Antigravity 12% left · resets in 2d"
+            "Accounts, {claude_label} 54% left, Codex 72% left, Antigravity 12% left · resets in 2d"
         )),
         "{heard}"
     );
@@ -1191,23 +1222,22 @@ fn three_agents_show_weekly_previews_in_reported_order_with_tooltip_details() {
     }
     assert!(!heard.contains("resets in 5d"), "healthy reset in {heard}");
 
-    // Single tooltip lists every preview: agent, account, week, reset, and 5-hour.
-    let tip = tip.expect("bar tooltip");
-    let claude_tip = format!("{claude_label} · claude-main: 54% left");
-    for needle in [
-        claude_tip.as_str(),
-        "Codex · codex-main: 72% left",
-        "Antigravity · agy-main: 12% left",
-        "resets in 5d",
-        "resets in 2d",
-        "5-hour: 80% left",
-        "5-hour: 90% left",
-        "5-hour: 6% left · 55m",
-    ] {
-        assert!(
-            tip.contains(needle),
-            "missing {needle:?} in tooltip:\n{tip}"
-        );
+    // Each preview's tooltip says everything of its own account: agent,
+    // account, its week and its 5-hour limit.
+    let tips = spoken_with_tips(&app, 1_500.0);
+    assert_eq!(tips.len(), 3, "{tips:?}");
+    for ((label, tip), needles) in tips.iter().zip([
+        ["claude-main", "Weekly: 54% left", "5-hour: 80% left"],
+        ["codex-main", "Weekly: 72% left", "5-hour: 90% left"],
+        ["agy-main", "12% left", "6% left"],
+    ]) {
+        let tip = tip.as_deref().expect("a segment's tooltip");
+        for needle in needles {
+            assert!(
+                tip.contains(needle),
+                "missing {needle:?} in {label}'s tooltip:\n{tip}"
+            );
+        }
     }
 
     // Respects the reader's "used" display setting.
@@ -1446,11 +1476,7 @@ fn narrow_windows_shed_bar_detail_in_order_without_cutting_words() {
     for width in [1_500.0_f32, 1_200.0, 1_000.0, 700.0, 500.0] {
         app.window_geometry.width = width;
         let nodes = places(app.status_bar().unwrap(), width);
-        let accounts = nodes
-            .iter()
-            .find(|(label, ..)| label.starts_with("Accounts: "))
-            .map(|(_, from, to)| (*from, *to))
-            .expect("accounts button");
+        let accounts = accounts_span(&nodes).expect("the accounts");
         let device = nodes
             .iter()
             .find(|(label, ..)| label.contains("Device: "))
@@ -1588,4 +1614,189 @@ fn chosen_rows_unreported_by_previewed_account_fall_back_to_week_and_keep_choice
     let restored = app.segment(app.account_ui.account(&with_fable).unwrap(), true, NOW);
     assert_eq!(restored.figures.len(), 1);
     assert_eq!(restored.figures[0].text, "Fable: 70% left");
+}
+
+/// The scope of the open accounts popup.
+fn open_scope(app: &Cagents) -> Option<PopupScope> {
+    app.accounts_popup_scope()
+}
+
+/// The account rows of the open popup's list, by the name each starts with.
+fn listed(app: &Cagents) -> Vec<String> {
+    let names: Vec<String> = app
+        .popup_accounts()
+        .map(|account| app.account_ui.display_name(account))
+        .collect();
+    controls(app.account_popover_content(), 360.0)
+        .into_iter()
+        .filter(|label| {
+            names
+                .iter()
+                .any(|name| label.starts_with(&format!("{name}, ")))
+        })
+        .collect()
+}
+
+/// The icon opens the popup on every account; each preview opens one of its
+/// own, on its agent's accounts only, beside it; and an agent with one
+/// account goes straight to that account's details.
+#[test]
+fn each_bar_control_opens_its_own_popup() {
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    let claude_a = weekly_account(&mut app, Provider::Claude, 1, 0.40, 0.10);
+    let claude_b = weekly_account(&mut app, Provider::Claude, 2, 0.30, 0.10);
+    let codex = weekly_account(&mut app, Provider::Codex, 3, 0.20, 0.10);
+    assert_eq!(
+        named(&app).0,
+        vec![claude_a.clone(), codex.clone()],
+        "a preview for each agent"
+    );
+    let controls_now = controls(app.status_bar_accounts(), 1_400.0);
+    assert_eq!(controls_now.first().map(String::as_str), Some("Accounts"));
+
+    drop(app.update(Message::AccountUi(Action::AccountList(PopupScope::All))));
+    assert_eq!(open_scope(&app), Some(PopupScope::All));
+    assert_eq!(listed(&app).len(), 3, "every account");
+
+    let claude = PopupScope::Provider(Provider::Claude);
+    drop(app.update(Message::AccountUi(Action::AccountList(claude))));
+    assert_eq!(
+        open_scope(&app),
+        Some(claude),
+        "one popup, in the other's place"
+    );
+    assert!(app.account_popover().is_none(), "two accounts: their list");
+    let rows = listed(&app);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let codex_name = app
+        .account_ui
+        .display_name(app.account_ui.account(&codex).unwrap());
+    assert!(
+        rows.iter().all(|row| !row.starts_with(&codex_name)),
+        "{rows:?}"
+    );
+
+    // One of its rows opens that account's details beside the same control,
+    // whose way back is to its agent's accounts.
+    drop(app.update(Message::AccountUi(Action::Popover(Some(claude_b.clone())))));
+    assert_eq!(open_scope(&app), Some(claude));
+    assert_eq!(
+        app.account_popover().map(|account| &account.id),
+        Some(&claude_b)
+    );
+    let back = format!("All {} accounts", Provider::Claude.label());
+    assert!(
+        controls(app.account_popover_content(), 360.0).contains(&back),
+        "{back}"
+    );
+    drop(app.update(Message::AccountUi(Action::AccountList(claude))));
+    assert_eq!(open_scope(&app), Some(claude));
+    assert!(app.account_popover().is_none());
+
+    let codex_scope = PopupScope::Provider(Provider::Codex);
+    drop(app.update(Message::AccountUi(Action::AccountList(codex_scope))));
+    assert_eq!(open_scope(&app), Some(codex_scope));
+    assert_eq!(
+        app.account_popover().map(|account| &account.id),
+        Some(&codex),
+        "a list of one is that one's details"
+    );
+    assert!(
+        !controls(app.account_popover_content(), 360.0)
+            .iter()
+            .any(|label| label.starts_with("All ")),
+        "no way back to a list of one"
+    );
+}
+
+/// Pressed again, a preview closes its popup and keeps the keyboard; Escape
+/// in it returns the keyboard to that preview.
+#[test]
+fn a_preview_toggles_its_popup_and_escape_returns_to_it() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    weekly_account(&mut app, Provider::Claude, 1, 0.40, 0.10);
+    weekly_account(&mut app, Provider::Codex, 2, 0.20, 0.10);
+    let scope = PopupScope::Provider(Provider::Codex);
+    let control = scope.opener();
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&control);
+    keyboard.press(Named::Enter);
+    assert_eq!(keyboard.app.accounts_popup_scope(), Some(scope));
+    keyboard.press(Named::Escape);
+    assert_eq!(keyboard.app.accounts_popup_scope(), None);
+    assert_eq!(keyboard.focused(), Some(control.clone()));
+    keyboard.press(Named::Enter);
+    assert_eq!(keyboard.app.accounts_popup_scope(), Some(scope));
+    keyboard.focus(&control);
+    keyboard.press(Named::Enter);
+    assert_eq!(
+        keyboard.app.accounts_popup_scope(),
+        None,
+        "its control closes it"
+    );
+    assert_eq!(keyboard.focused(), Some(control));
+}
+
+/// An account opened from elsewhere, such as a chat's shortcut, opens beside
+/// its agent's preview; one no control in the bar speaks for opens beside the
+/// icon; and the account running low after the previews opens on those
+/// running low.
+#[test]
+fn an_account_opens_beside_the_control_that_speaks_for_it() {
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    let low = account(&mut app, Provider::Claude, 2, 0.92);
+    let codex = account(&mut app, Provider::Codex, 3, 0.2);
+    chat_on(&mut app, &low);
+    chat_on(&mut app, &front);
+    assert_eq!(
+        named(&app),
+        (vec![front.clone(), codex.clone()], vec![low.clone()])
+    );
+
+    drop(app.update(Message::AccountUi(Action::Popover(Some(codex.clone())))));
+    assert_eq!(
+        open_scope(&app),
+        Some(PopupScope::Provider(Provider::Codex))
+    );
+    drop(app.update(Message::ChromeUi(crate::app::chrome_ui::Action::Close)));
+
+    // Its agent has a preview, which the popup on its accounts hangs from.
+    drop(app.update(Message::AccountUi(Action::Popover(Some(low.clone())))));
+    assert_eq!(
+        open_scope(&app),
+        Some(PopupScope::Provider(Provider::Claude))
+    );
+    drop(app.update(Message::ChromeUi(crate::app::chrome_ui::Action::Close)));
+
+    // Opened as the bar's control does, at the time its figures are of.
+    app.account_ui.now_ms = NOW;
+    drop(
+        app.open_chrome_popup(crate::app::chrome_ui::Popup::Accounts(
+            PopupScope::RunningLow,
+        )),
+    );
+    assert_eq!(open_scope(&app), Some(PopupScope::RunningLow));
+    assert_eq!(
+        app.account_popover().map(|account| &account.id),
+        Some(&low),
+        "the one running low"
+    );
+    drop(app.update(Message::ChromeUi(crate::app::chrome_ui::Action::Close)));
+
+    // Under "Only when low" Codex has no preview: the icon speaks for it.
+    app.settings
+        .usage_preview_rows
+        .insert(Provider::Codex.executable().to_owned(), Vec::new());
+    drop(app.update(Message::AccountUi(Action::Popover(Some(codex.clone())))));
+    assert_eq!(open_scope(&app), Some(PopupScope::All));
+    assert_eq!(
+        app.account_popover().map(|account| &account.id),
+        Some(&codex)
+    );
 }

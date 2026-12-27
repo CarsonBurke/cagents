@@ -4345,7 +4345,7 @@ fn arrow_keys_step_focus_in_list_popups() {
     );
     assert_scope_popup(
         &mut app,
-        Popup::Accounts,
+        Popup::Accounts(crate::app::account_ui::PopupScope::All),
         Cagents::chrome_popup_content,
         &down,
         &up,

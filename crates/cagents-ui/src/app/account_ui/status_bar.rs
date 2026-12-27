@@ -1,13 +1,17 @@
-//! The bar along the bottom of the window, and its accounts popup.
+//! The bar along the bottom of the window, and its accounts popups.
 //!
-//! The bar shows one quiet preview (icon, weekly ring, and figure) for every
-//! enabled agent that has an account with figures, in [`Account::REPORTED`]
-//! order: the chat in front's account for its agent, and the account new chats
-//! use for every other agent, unless the reader chose different rows or "Only
-//! when low" for that agent. A low main week takes its warning color and says
-//! when it resets; any other account in use whose main week is low (and which
-//! no chat in view already says is out) is named after the previews, most
-//! urgent first. Every account and every figure is in the popup.
+//! The bar leads with an accounts icon, then shows one quiet preview (icon,
+//! weekly ring, and figure) for every enabled agent that has an account with
+//! figures, in [`Account::REPORTED`] order: the chat in front's account for
+//! its agent, and the account new chats use for every other agent, unless the
+//! reader chose different rows or "Only when low" for that agent. A low main
+//! week takes its warning color and says when it resets; any other account in
+//! use whose main week is low (and which no chat in view already says is out)
+//! is named after the previews, most urgent first.
+//!
+//! Each of them opens its own popup ([`PopupScope`]): the icon on every
+//! account and every figure, a preview on its agent's accounts, and the
+//! account running low on those running low.
 
 use super::*;
 use crate::app::chat_ui::limit_wait::SaidOut;
@@ -41,6 +45,14 @@ struct Segment {
     in_front: bool,
     /// Whether this account's main week warns (or it is an extra low account).
     low: bool,
+    /// How many more accounts run low than the one an extra low segment names.
+    more: usize,
+    /// The accounts its popup is about.
+    scope: PopupScope,
+    /// Whether its popup is open.
+    open: bool,
+    /// Everything its figures say.
+    tip: RichTip<'static>,
 }
 
 /// How much of a segment's figures is drawn at a given bar width.
@@ -180,10 +192,16 @@ struct VisibleFigure {
 
 impl Segment {
     fn figure_detail(&self, detail: Detail) -> FigureDetail {
-        if self.in_front || self.low {
+        let mode = if self.in_front || self.low {
             detail.priority
         } else {
             detail.others
+        };
+        // The one whose popup is open stays to hold it.
+        if self.open && mode == FigureDetail::Hidden {
+            FigureDetail::RingOnly
+        } else {
+            mode
         }
     }
 
@@ -194,7 +212,7 @@ impl Segment {
             .as_deref()
             .is_some_and(|name| name.starts_with(self.provider.label())))
         .then_some(self.provider.label());
-        agent
+        let words = agent
             .into_iter()
             .map(Cow::from)
             .chain(self.name.as_deref().map(Cow::from))
@@ -204,7 +222,12 @@ impl Segment {
                     .map(|figure| Cow::from(figure_words(figure, true))),
             )
             .collect::<Vec<_>>()
-            .join(" ")
+            .join(" ");
+        if self.more > 0 {
+            format!("{words}, {} more running low", self.more)
+        } else {
+            words
+        }
     }
 
     /// The rings and text fragments drawn for this segment at `detail`, or
@@ -262,6 +285,13 @@ impl Segment {
             if let Some((words, tone)) = part.text {
                 items.push(one_line(words).class(bar_figure_class(tone)).into());
             }
+        }
+        if self.more > 0 && detail.more {
+            items.push(
+                one_line(format!("+{} more", self.more))
+                    .class(ChipTone::Low.alert_class())
+                    .into(),
+            );
         }
         Some(
             widget::row::with_children(items)
@@ -327,16 +357,9 @@ impl Cagents {
         if !self.settings.show_status_bar {
             return None;
         }
-        // In a narrow window the accounts make way for an answer.
-        let accounts = (!self.answer_takes_figures()).then(|| self.status_bar_accounts());
-        let lead = widget::row::with_children(
-            accounts
-                .into_iter()
-                .chain([self.notice_row()])
-                .collect::<Vec<_>>(),
-        )
-        .spacing(space::S)
-        .align_y(Alignment::Center);
+        let lead = widget::row::with_children(vec![self.status_bar_accounts(), self.notice_row()])
+            .spacing(space::S)
+            .align_y(Alignment::Center);
         // Its controls keep their place and their words at every width; the
         // accounts say less instead.
         let bar = widget::container(crate::ui_controls::trailing(
@@ -433,8 +456,8 @@ impl Cagents {
             .and_then(|choice| self.account_ui.account(&choice.id))
     }
 
-    /// Opens the bar's popup on the account `card` runs on, or on all of
-    /// them where that isn't known; dismissing it returns the keyboard to the
+    /// Opens a bar popup on the account `card` runs on, or on all of them
+    /// where that isn't known; dismissing it returns the keyboard to the
     /// pane. `None` while the bar is hidden.
     pub(in crate::app) fn show_account_of(&mut self, card: CardId) -> Option<Task<Message>> {
         if !self.settings.show_status_bar {
@@ -443,11 +466,45 @@ impl Cagents {
         let account = self.agent_account(card).map(|account| account.id.clone());
         let task = self.dispatch(Message::AccountUi(match account {
             Some(id) => Action::Popover(Some(id)),
-            None => Action::AccountList,
+            None => Action::AccountList(PopupScope::All),
         }));
-        self.chrome_ui
-            .note_opened_for(chrome_ui::Popup::Accounts, card);
+        if let Some(scope) = self.accounts_popup_scope() {
+            self.chrome_ui
+                .note_opened_for(chrome_ui::Popup::Accounts(scope), card);
+        }
         Some(task)
+    }
+
+    /// The accounts a bar popup on `scope` is about.
+    pub(super) fn scope_accounts(&self, scope: PopupScope) -> Vec<&AccountState> {
+        match scope {
+            PopupScope::All => self.popup_accounts().collect(),
+            PopupScope::Provider(provider) => self
+                .popup_accounts()
+                .filter(|account| account.account.provider == provider)
+                .collect(),
+            PopupScope::RunningLow => self.bar_accounts().low,
+        }
+    }
+
+    /// The bar control whose popup is about `account`: its agent's preview,
+    /// else the account running low that the bar names, else the icon.
+    pub(super) fn bar_scope_of(&self, account: &AccountState) -> PopupScope {
+        if self.answer_takes_figures() {
+            return PopupScope::All;
+        }
+        let provider = account.account.provider;
+        let BarAccounts { previews, low } = self.bar_accounts();
+        if previews
+            .iter()
+            .any(|shown| shown.account.provider == provider)
+        {
+            PopupScope::Provider(provider)
+        } else if low.iter().any(|known| known.id == account.id) {
+            PopupScope::RunningLow
+        } else {
+            PopupScope::All
+        }
     }
 
     /// The agent pane the bar speaks for: the one in front, else the last
@@ -746,12 +803,21 @@ impl Cagents {
         } else {
             Some(self.bar_name(account).1)
         };
+        let scope = if chosen {
+            PopupScope::Provider(provider)
+        } else {
+            PopupScope::RunningLow
+        };
         Segment {
             provider,
             name,
             figures,
             in_front,
             low,
+            more: 0,
+            scope,
+            open: self.accounts_popup_scope() == Some(scope) && !self.modal_is_open(),
+            tip: self.account_tip(account, now),
         }
     }
 
@@ -802,14 +868,72 @@ impl Cagents {
         }
     }
 
-    /// The accounts at the bar's leading end, as the one control that opens
-    /// their popup. It takes no room where no agent has an account.
+    /// The accounts at the bar's leading end: the icon that opens the popup
+    /// on every account, then each preview and the account running low, each
+    /// opening its own. It takes no room where no agent has an account.
     fn status_bar_accounts(&self) -> Element<'_, Message> {
-        let mut listed = self.popup_accounts();
-        let Some(first) = listed.next() else {
+        if self.popup_accounts().next().is_none() {
             return iced::widget::Space::new().into();
-        };
-        let sole = listed.next().is_none().then(|| first.id.clone());
+        }
+        let icon = self.accounts_icon();
+        // In a narrow window the figures make way for an answer.
+        if self.answer_takes_figures() {
+            return icon;
+        }
+        let segments = self.bar_segments();
+        if segments.is_empty() {
+            return icon;
+        }
+        // Every control is in the tree once, however little it says.
+        let shed = crate::ui_controls::Shedding::default();
+        let shown: Vec<Vec<bool>> = segments
+            .iter()
+            .map(|segment| {
+                DETAILS
+                    .iter()
+                    .map(|detail| segment.figure_detail(*detail) != FigureDetail::Hidden)
+                    .collect()
+            })
+            .collect();
+        let mut items: Vec<Element<'_, Message>> = Vec::with_capacity(2 * segments.len());
+        for (index, segment) in segments.iter().enumerate() {
+            if index > 0 {
+                // Between it and the one shown before it.
+                let ruled = (0..DETAILS.len())
+                    .map(|level| {
+                        shown[index][level] && shown[..index].iter().any(|before| before[level])
+                    })
+                    .collect();
+                items.push(crate::ui_controls::shown_at(
+                    &shed,
+                    ruled,
+                    widget::container(design::vertical_rule())
+                        .height(RULE_HEIGHT)
+                        .padding([0.0, space::XXS]),
+                ));
+            }
+            items.push(crate::ui_controls::shown_at(
+                &shed,
+                shown[index].clone(),
+                self.segment_control(&shed, segment),
+            ));
+        }
+        widget::row::with_children(vec![
+            icon,
+            crate::ui_controls::shedding(
+                shed,
+                DETAILS.len(),
+                widget::row::with_children(items).align_y(Alignment::Center),
+            ),
+        ])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .into()
+    }
+
+    /// The bar's segments: one per preview, then the first account running
+    /// low that no preview speaks for, counting the rest.
+    fn bar_segments(&self) -> Vec<Segment> {
         let now = self.account_ui.now_ms;
         let BarAccounts { previews, low } = self.bar_accounts();
         let mut segments: Vec<Segment> =
@@ -818,106 +942,69 @@ impl Cagents {
             segments.push(self.segment(account, true, now));
         }
         if let Some(account) = low.first() {
-            segments.push(self.segment(account, false, now));
-        }
-        let more = low.len().saturating_sub(1);
-        let mut candidates: Vec<Element<'_, Message>> = Vec::with_capacity(DETAILS.len());
-        let tip;
-        let words;
-        if segments.is_empty() {
-            words = None;
-            candidates.push(
-                one_line("Accounts")
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-            tip = RichTip::new("Show every account and what it has left");
-        } else {
-            for detail in DETAILS {
-                let mut items: Vec<Element<'_, Message>> = Vec::new();
-                for segment in &segments {
-                    let Some(view) = segment.view(detail) else {
-                        continue;
-                    };
-                    if !items.is_empty() {
-                        items.push(
-                            widget::container(design::vertical_rule())
-                                .height(RULE_HEIGHT)
-                                .into(),
-                        );
-                    }
-                    items.push(view);
-                }
-                if items.is_empty() {
-                    candidates.push(
-                        one_line("Accounts")
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .into(),
-                    );
-                    break;
-                }
-                if more > 0 && detail.more {
-                    items.push(
-                        one_line(format!("+{more} more"))
-                            .class(ChipTone::Low.alert_class())
-                            .into(),
-                    );
-                }
-                candidates.push(
-                    widget::row::with_children(items)
-                        .spacing(space::S)
-                        .align_y(Alignment::Center)
-                        .into(),
-                );
+            let mut segment = self.segment(account, false, now);
+            segment.more = low.len() - 1;
+            if segment.more > 0 {
+                segment.tip = RichTip::new("Running low")
+                    .rows(low.iter().map(|account| self.bar_tip_row(account, now)));
             }
-            words = Some(
-                segments
-                    .iter()
-                    .map(Segment::words)
-                    .chain((more > 0).then(|| format!("{more} more running low")))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            );
-            tip = match (previews.as_slice(), low.as_slice()) {
-                ([only], []) => self.account_tip(only, now),
-                ([], _) => RichTip::new("Running low")
-                    .rows(low.iter().map(|account| self.bar_tip_row(account, now))),
-                _ => RichTip::new("Accounts").rows(
-                    previews
-                        .iter()
-                        .chain(low.iter())
-                        .map(|account| self.bar_tip_row(account, now)),
-                ),
-            };
+            segments.push(segment);
         }
-        let open = self.accounts_popup_is_open() && !self.modal_is_open();
-        let press = match sole {
-            _ if open => Action::Dismiss(widget::Id::new(BAR_CONTROL_ID)),
-            // A list of one is that one's details.
-            Some(id) => Action::Popover(Some(id)),
-            None => Action::AccountList,
+        segments
+    }
+
+    /// `segment` as the control that opens its popup, saying as much as the
+    /// level `shed` is laid out at leaves room for.
+    fn segment_control<'a>(
+        &'a self,
+        shed: &crate::ui_controls::Shedding,
+        segment: &Segment,
+    ) -> Element<'a, Message> {
+        let content = crate::ui_controls::at_level(
+            shed,
+            DETAILS.iter().map(|detail| {
+                segment
+                    .view(*detail)
+                    .unwrap_or_else(|| iced::widget::Space::new().into())
+            }),
+        );
+        let opener = segment.scope.opener();
+        let press = if segment.open {
+            Action::Dismiss(opener.clone())
+        } else {
+            Action::AccountList(segment.scope)
         };
-        let button = widget::button::custom(crate::ui_controls::trailing(
-            crate::ui_controls::first_fit(candidates),
-            widget::icon(Icon::ChevronUp.handle()).size(CHIP_ICON_SIZE),
-            space::XS,
-        ))
-        .name(match words {
-            Some(words) => format!("Accounts: {words}"),
-            None => "Accounts".to_owned(),
-        })
-        .description(tip.plain())
-        .id(widget::Id::new(BAR_CONTROL_ID))
-        .selected(open)
-        .class(crate::ui_controls::control_style(open, None))
-        .height(CHIP_HEIGHT)
-        .padding(Padding::from([0.0, design::GRID_UNIT * 1.5]))
-        .on_press(Message::AccountUi(press));
+        let button = widget::button::custom(content)
+            .name(segment.words())
+            .description(segment.tip.plain())
+            .id(opener)
+            .selected(segment.open)
+            .class(crate::ui_controls::control_style(segment.open, None))
+            .height(CHIP_HEIGHT)
+            .padding(Padding::from([0.0, design::GRID_UNIT * 1.5]))
+            .on_press(Message::AccountUi(press));
         self.chrome_popover(
-            chrome_ui::Popup::Accounts,
-            crate::interaction::tooltip(button, tip),
-            open,
+            chrome_ui::Popup::Accounts(segment.scope),
+            crate::interaction::tooltip(button, segment.tip.clone()),
+            segment.open,
         )
+    }
+
+    /// The icon at the bar's leading end, which opens the popup on every
+    /// account.
+    fn accounts_icon(&self) -> Element<'_, Message> {
+        let open = self.accounts_popup_scope() == Some(PopupScope::All) && !self.modal_is_open();
+        let press = if open {
+            Action::Dismiss(PopupScope::All.opener())
+        } else {
+            Action::AccountList(PopupScope::All)
+        };
+        let control = crate::ui_controls::icon_button(Icon::Users, "Accounts")
+            .compact()
+            .id(PopupScope::All.opener())
+            .selected(open)
+            .on_press(Message::AccountUi(press));
+        self.chrome_popover(chrome_ui::Popup::Accounts(PopupScope::All), control, open)
     }
 
     fn agent_and_name(&self, account: &AccountState) -> String {
@@ -937,11 +1024,14 @@ impl Cagents {
         }
     }
 
-    /// The accounts popup: every account, or the details of the one opened.
+    /// The accounts popup: its scope's accounts, or the details of the one
+    /// opened.
     pub(in crate::app) fn account_popover_content(&self) -> Element<'_, Message> {
         let sections = match self.account_popover() {
             Some(account) => self.account_popover_details(account),
-            None => self.account_popover_list(),
+            None => {
+                self.account_popover_list(self.accounts_popup_scope().unwrap_or(PopupScope::All))
+            }
         };
         self.account_popover_body(sections)
     }
@@ -976,12 +1066,21 @@ impl Cagents {
     ) -> Vec<Element<'a, Message>> {
         let now = self.account_ui.now_ms;
         let mut sections: Vec<Element<'a, Message>> = Vec::new();
-        if self.popup_accounts().take(2).count() > 1 {
+        let scope = self.accounts_popup_scope().unwrap_or(PopupScope::All);
+        let listed = self.scope_accounts(scope);
+        if listed.len() > 1 {
+            let back = match scope {
+                PopupScope::All => Cow::Borrowed("All accounts"),
+                PopupScope::Provider(provider) => {
+                    Cow::Owned(format!("All {} accounts", provider.label()))
+                }
+                PopupScope::RunningLow => Cow::Borrowed(running_low_heading(&listed)),
+            };
             sections.push(
-                crate::ui_controls::list_row(Some(Icon::ChevronLeft), "All accounts")
+                crate::ui_controls::list_row(Some(Icon::ChevronLeft), back)
                     .dense()
                     .menu()
-                    .on_press(Message::AccountUi(Action::AccountList))
+                    .on_press(Message::AccountUi(Action::AccountList(scope)))
                     .into(),
             );
             sections.push(design::horizontal_rule());
@@ -1092,81 +1191,80 @@ impl Cagents {
         )
     }
 
-    /// Every account: those in use that are nearly out first, then the rest
-    /// under their agents.
-    pub(super) fn account_popover_list(&self) -> Vec<Element<'_, Message>> {
+    /// The accounts of `scope`. Every account: those in use that are nearly
+    /// out first, then the rest under their agents; one agent's; or those
+    /// running low, each saying whose it is.
+    pub(super) fn account_popover_list(&self, scope: PopupScope) -> Vec<Element<'_, Message>> {
         let current = self
             .agent_in_front()
             .and_then(|card| self.agent_account(card))
             .map(|account| &account.id);
-        let low = self.low_accounts_in_use();
-        let mut rows: Vec<Element<'_, Message>> = vec![
-            widget::container(
-                widget::row::with_children(vec![
-                    widget::container(design::heading("Accounts"))
-                        .width(Length::Fill)
-                        .into(),
-                    crate::ui_controls::button::quiet("Manage")
-                        .compact()
-                        .name("Manage accounts")
-                        .on_press(Message::AccountUi(Action::OpenPane))
-                        .into(),
-                ])
-                .align_y(Alignment::Center),
-            )
-            .padding(Padding {
-                left: design::list::INSET,
-                ..Padding::ZERO
-            })
-            .into(),
-        ];
-        if !low.is_empty() {
-            let signed_out = low.iter().any(|account| {
-                account
-                    .usage()
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
-            });
-            rows.push(list_heading(
-                None,
-                if signed_out {
-                    "Running low or signed out"
-                } else {
-                    "Running low"
-                },
-                None,
-            ));
-            rows.extend(
-                low.iter()
-                    .copied()
-                    .map(|account| self.account_row(account, true, current)),
-            );
-        }
-        for provider in Account::REPORTED {
-            let mut rest = self
-                .popup_accounts()
-                .filter(|account| account.account.provider == provider)
-                .filter(|account| !low.iter().any(|known| known.id == account.id))
-                .peekable();
-            if rest.peek().is_none() {
-                continue;
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        match scope {
+            PopupScope::All => {
+                rows.push(popover_heading("Accounts", None));
+                let low = self.low_accounts_in_use();
+                if !low.is_empty() {
+                    rows.push(list_heading(None, running_low_heading(&low), None));
+                    rows.extend(
+                        low.iter()
+                            .copied()
+                            .map(|account| self.account_row(account, true, current)),
+                    );
+                }
+                for provider in Account::REPORTED {
+                    let mut rest = self
+                        .popup_accounts()
+                        .filter(|account| account.account.provider == provider)
+                        .filter(|account| !low.iter().any(|known| known.id == account.id))
+                        .peekable();
+                    if rest.peek().is_none() {
+                        continue;
+                    }
+                    rows.push(list_heading(
+                        Some(provider),
+                        provider.label(),
+                        self.automatic_note(provider),
+                    ));
+                    rows.extend(rest.map(|account| self.account_row(account, false, current)));
+                }
             }
-            let automatic = self
-                .starts_new_work(provider)
-                .is_some_and(|starts| starts.default.is_none())
-                .then_some((
-                    "Automatic",
-                    "cagents picks the account for each new chat by what every account has left.",
+            PopupScope::Provider(provider) => {
+                rows.push(popover_heading(
+                    provider.label(),
+                    self.automatic_note(provider),
                 ));
-            rows.push(list_heading(Some(provider), provider.label(), automatic));
-            rows.extend(rest.map(|account| self.account_row(account, false, current)));
+                rows.extend(
+                    self.scope_accounts(scope)
+                        .into_iter()
+                        .map(|account| self.account_row(account, false, current)),
+                );
+            }
+            PopupScope::RunningLow => {
+                let low = self.scope_accounts(scope);
+                rows.push(popover_heading(running_low_heading(&low), None));
+                rows.extend(
+                    low.into_iter()
+                        .map(|account| self.account_row(account, true, current)),
+                );
+            }
         }
         vec![crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(rows)
                 .spacing(space::XXS)
                 .width(Length::Fill),
         )]
+    }
+
+    /// `Automatic` on an agent's heading where cagents picks the account for
+    /// each of its new chats, with why in its tooltip.
+    fn automatic_note(&self, provider: Provider) -> Option<(&'static str, &'static str)> {
+        self.starts_new_work(provider)
+            .is_some_and(|starts| starts.default.is_none())
+            .then_some((
+                "Automatic",
+                "cagents picks the account for each new chat by what every account has left.",
+            ))
     }
 
     /// One account of the popup's list, which opens its details.
@@ -1363,6 +1461,56 @@ fn same_login(one: &AccountState, other: &AccountState) -> bool {
             .as_ref()
             .zip(other.usage().identity.as_ref())
             .is_some_and(|(one, other)| one.same_login(other))
+}
+
+/// What a list of accounts running low is called: with "or signed out"
+/// where one of them is.
+fn running_low_heading(accounts: &[&AccountState]) -> &'static str {
+    let signed_out = accounts.iter().any(|account| {
+        account
+            .usage()
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.status == UsageStatus::NeedsLogin)
+    });
+    if signed_out {
+        "Running low or signed out"
+    } else {
+        "Running low"
+    }
+}
+
+/// The popup list's heading, with an optional note (such as `Automatic`) and
+/// the way to the Accounts pane.
+fn popover_heading<'a>(
+    title: &'static str,
+    note: Option<(&'static str, &'static str)>,
+) -> Element<'a, Message> {
+    let mut items: Vec<Element<'a, Message>> = vec![
+        widget::container(design::heading(title))
+            .width(Length::Fill)
+            .into(),
+    ];
+    if let Some((tag, tip)) = note {
+        items.push(crate::interaction::tooltip(one_line(tag), tip));
+    }
+    items.push(
+        crate::ui_controls::button::quiet("Manage")
+            .compact()
+            .name("Manage accounts")
+            .on_press(Message::AccountUi(Action::OpenPane))
+            .into(),
+    );
+    widget::container(
+        widget::row::with_children(items)
+            .spacing(space::S)
+            .align_y(Alignment::Center),
+    )
+    .padding(Padding {
+        left: design::list::INSET,
+        ..Padding::ZERO
+    })
+    .into()
 }
 
 /// Names the rows beneath it in the popup's list, with the agent's icon in
