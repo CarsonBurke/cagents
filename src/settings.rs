@@ -394,6 +394,10 @@ const fn default_show_status_bar() -> bool {
     true
 }
 
+const fn default_show_reset_countdown() -> bool {
+    true
+}
+
 const fn default_show_worktree_changes_icons() -> bool {
     true
 }
@@ -1203,6 +1207,10 @@ pub struct AppSettings {
     /// What account allowance labels and gauges show throughout the app.
     #[serde(default)]
     pub account_usage_display: AccountUsageDisplay,
+    /// Whether a chat's account picker says how long each account's leading
+    /// limit, its week, has until it resets.
+    #[serde(default = "default_show_reset_countdown")]
+    pub show_reset_countdown: bool,
     /// How many days back and ahead the Accounts pane's usage charts reach,
     /// as last picked there. One this build doesn't offer reads as its own
     /// default.
@@ -1617,6 +1625,7 @@ impl Default for AppSettings {
             panes_side_by_side: default_panes_side_by_side(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
+            show_reset_countdown: default_show_reset_countdown(),
             usage_history_days: default_usage_history_days(),
             context_usage_display: default_context_usage_display(),
             composer_status_bar: ComposerStatusBar::default(),

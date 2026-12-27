@@ -1217,6 +1217,12 @@ vec![settings_group("", "", fields),            settings_group(
                             usage_choices(draft.account_usage_display),
                         )
                         .keywords("account usage account_usage_display remaining consumed"),
+                        toggle(
+                            SettingsField::ShowResetCountdown,
+                            "In a chat’s account picker.",
+                            draft.show_reset_countdown,
+                        )
+                        .keywords("account usage limit countdown days hours left show_reset_countdown"),
                     ],
                 ),
                 settings_group(
@@ -4600,6 +4606,7 @@ mod keyboard_table_tests {
         let settings = AppSettings::default();
         for field in [
             SettingsField::ContextUsageDisplay,
+            SettingsField::ShowResetCountdown,
             SettingsField::NotifyMergedWorktrees,
             SettingsField::FocusFollowsMouse,
             SettingsField::WorkStaleAfterDays,

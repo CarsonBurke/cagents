@@ -140,6 +140,7 @@ pub enum SettingsField {
     PanesSideBySide,
     ShowStatusBar,
     AccountUsageDisplay,
+    ShowResetCountdown,
     ContextUsageDisplay,
     ShowWorktreeChangesIcons,
     ShowMentionedPullRequests,
@@ -463,6 +464,7 @@ impl SettingsField {
             Self::DictationSends => "Send when dictation stops",
             Self::ShowStatusBar => "Bar at the bottom of the window",
             Self::AccountUsageDisplay => "Usage limits show",
+            Self::ShowResetCountdown => "Show time until the weekly reset",
             Self::ContextUsageDisplay => "The context meter shows",
             Self::ShowWorktreeChangesIcons => "Mark worktrees with uncommitted changes",
             Self::ShowMentionedPullRequests => "Mentioned pull requests",
@@ -520,7 +522,9 @@ impl SettingsField {
     pub(crate) const fn category(self) -> SettingsCategory {
         match self {
             Self::Notifications(_) | Self::NotifyMergedWorktrees => SettingsCategory::Notifications,
-            Self::AccountUsageDisplay | Self::UseProvider(_) => SettingsCategory::Accounts,
+            Self::AccountUsageDisplay | Self::ShowResetCountdown | Self::UseProvider(_) => {
+                SettingsCategory::Accounts
+            }
             Self::AppTheme
             | Self::UiScale
             | Self::ShowStatusBar
@@ -874,6 +878,7 @@ pub struct SettingsDraft {
     pub(crate) panes_side_by_side: String,
     pub(crate) show_status_bar: bool,
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
+    pub(crate) show_reset_countdown: bool,
     pub(crate) context_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_worktree_changes_icons: bool,
     pub(crate) show_mentioned_pull_requests: bool,
@@ -1053,6 +1058,7 @@ impl SettingsDraft {
             panes_side_by_side: settings.panes_side_by_side.to_string(),
             show_status_bar: settings.show_status_bar,
             account_usage_display: settings.account_usage_display,
+            show_reset_countdown: settings.show_reset_countdown,
             context_usage_display: settings.context_usage_display,
             show_worktree_changes_icons: settings.show_worktree_changes_icons,
             show_mentioned_pull_requests: settings.show_mentioned_pull_requests,
@@ -1158,6 +1164,7 @@ impl SettingsDraft {
                     self.account_usage_display = display;
                 }
             }
+            SettingsField::ShowResetCountdown => self.show_reset_countdown = value == "true",
             SettingsField::ContextUsageDisplay => {
                 if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
                     self.context_usage_display = display;
@@ -1656,6 +1663,10 @@ pub fn settings_update(
         SettingsField::AccountUsageDisplay => settings::AccountUsageDisplay::from_key(value)
             .map(|display| next.account_usage_display = display)
             .ok_or_else(|| "Choose Left or Used.".to_owned()),
+        SettingsField::ShowResetCountdown => value
+            .parse::<bool>()
+            .map(|enabled| next.show_reset_countdown = enabled)
+            .map_err(|_| "Choose whether accounts show when they reset.".to_owned()),
         SettingsField::ContextUsageDisplay => settings::AccountUsageDisplay::from_key(value)
             .map(|display| next.context_usage_display = display)
             .ok_or_else(|| "Choose Left or Used.".to_owned()),

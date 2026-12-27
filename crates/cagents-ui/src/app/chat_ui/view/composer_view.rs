@@ -1521,6 +1521,13 @@ impl Runtime {
                                 .into(),
                         );
                     }
+                    if let Some(resets_in) = choice.resets_in {
+                        captions.push(
+                            design::caption(resets_in)
+                                .class(cosmic::theme::Text::Custom(design::muted_text))
+                                .into(),
+                        );
+                    }
                     if let Some(shorter) = choice.shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())

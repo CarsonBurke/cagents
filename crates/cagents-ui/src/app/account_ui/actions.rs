@@ -5411,6 +5411,7 @@ impl Cagents {
             choices: AccountChoices {
                 accounts: &offered.accounts,
                 current: running,
+                says_reset: self.settings.show_reset_countdown,
             },
             held,
             rerouted: current
