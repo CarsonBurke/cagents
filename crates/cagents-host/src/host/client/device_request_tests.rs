@@ -312,6 +312,22 @@ done
     assert_eq!(cached.providers[0].models[0].id, "gpt-6.3-astra");
     assert_eq!(fs::read_to_string(home.join("asked")).unwrap(), "start\n");
 
+    // Omp's own sign-ins can be named though the registry holds no account
+    // for them, as a launch takes them.
+    let omp = client
+        .model_catalog(
+            ModelCatalog {
+                authority: agent_authority.clone(),
+                provider: Some(Provider::Omp),
+                account: Some(crate::account::Account::system(Provider::Omp).id()),
+                refresh: false,
+            },
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(omp.providers[0].accounts, 1);
+
     // Resolution on the returned report resolves `astra` -> `codex/gpt-6.3-astra`.
     assert_eq!(
         crate::model_catalog::resolve("astra", None, Some(Provider::Claude), &cached),

@@ -29,7 +29,7 @@ pub struct ModelsArgs {
     #[arg(long)]
     pub all: bool,
     /// Ask installed provider CLIs for their current model lists without
-    /// spending usage requests.
+    /// spending usage requests; a list read in the last 5 minutes is kept.
     #[arg(long)]
     pub refresh: bool,
     #[arg(

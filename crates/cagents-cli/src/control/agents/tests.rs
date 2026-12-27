@@ -3902,6 +3902,18 @@ fn spawn_model_resolution_infers_provider_refuses_ambiguity_and_preserves_unlist
             .unwrap(),
         (Some(Provider::Claude), Some("claude-fable-5-9".into()))
     );
+    // Another agent's own unlisted ID stays with its provider too, and
+    // `default` is the provider's own choice.
+    for (own, provider) in [
+        ("gpt-5.5", Provider::Codex),
+        ("gemini-4-neon-high", Provider::Antigravity),
+        ("default", Provider::Claude),
+    ] {
+        assert_eq!(
+            resolve_spawn_model_in_report(own, None, Some(provider), &report).unwrap(),
+            (Some(provider), Some(own.into()))
+        );
+    }
     // A Claude agent's own alias or full ID stays with Claude, listed or not.
     for own in ["claude-fable-5-9", "opus", "claude-opus-5-6[1m]"] {
         assert_eq!(

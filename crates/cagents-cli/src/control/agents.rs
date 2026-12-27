@@ -50,13 +50,15 @@ fn resolve_spawn_model(
     // daemon then warns that this account doesn't list.
     if let Some(account) = account
         && let Ok(client) = session.client()
-        && let Some(own) = super::models::fetch_report(
+        // The list only advises; whether the account can start is the
+        // launch's to say.
+        && let Ok(Some(own)) = super::models::fetch_report(
             client,
             authority.clone(),
             scoped_provider,
             Some(account.clone()),
             false,
-        )?
+        )
         && !matches!(
             cagents::model_catalog::resolve(raw_model, scoped_provider, caller_provider, &own),
             cagents::model_catalog::Resolution::NotFound { .. }
@@ -65,7 +67,13 @@ fn resolve_spawn_model(
         return resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &own);
     }
     let report = match session.client() {
-        Ok(client) => super::models::fetch_report(client, authority, scoped_provider, None, false)?,
+        Ok(client) => {
+            match super::models::fetch_report(client, authority, scoped_provider, None, false) {
+                // With the provider known, the launch can judge the model.
+                Err(_) if scoped_provider.or(caller_provider).is_some() => None,
+                report => report?,
+            }
+        }
         Err(_) => None,
     };
     let Some(report) = report else {
@@ -80,6 +88,22 @@ fn resolve_spawn_model(
     resolve_spawn_model_in_report(raw_model, explicit_provider, caller_provider, &report)
 }
 
+/// The account `reference` names on `agent spawn` without `--provider`: one
+/// of the caller's own provider before any other's.
+fn resolve_spawn_account(
+    reference: cagents::account::reference::AccountRef,
+    caller_provider: Option<cagents::agent::Provider>,
+) -> Result<super::accounts::reference::Resolved, AppError> {
+    use cagents::account::reference::AccountRef;
+    if caller_provider.is_some() && matches!(reference, AccountRef::Name { provider: None, .. }) {
+        match super::accounts::reference::resolve(reference.clone(), caller_provider) {
+            Err(error) if error.kind == "unknown_account" => {}
+            settled => return settled,
+        }
+    }
+    super::accounts::reference::resolve(reference, None)
+}
+
 fn resolve_spawn_model_in_report(
     raw_model: &str,
     explicit_provider: Option<cagents::agent::Provider>,
@@ -90,34 +114,45 @@ fn resolve_spawn_model_in_report(
     use cagents::model_catalog::{Resolution, resolve, split_provider_prefix};
 
     let (prefix_provider, stripped) = split_provider_prefix(raw_model);
+    let scoped_provider = explicit_provider.or(prefix_provider);
     // Claude Code takes its aliases and full IDs whether or not it lists them,
     // so a Claude agent naming one means its own provider, even where another
-    // provider is the only one to list it.
-    if explicit_provider.or(prefix_provider).is_none() && caller_provider == Some(Provider::Claude)
+    // provider is the only one to list it. `default` is the provider's choice.
+    if let Some(provider) = scoped_provider.or(caller_provider)
+        && (stripped == "default"
+            || scoped_provider.is_none()
+                && provider == Provider::Claude
+                && !stripped.contains(char::is_whitespace)
+                && cagents::chat::draft_model::claude_takes_unlisted(stripped))
     {
-        let bare = stripped.split_once('[').map_or(stripped, |(bare, _)| bare);
-        if bare.starts_with("claude-")
-            || matches!(
-                bare,
-                "opus" | "sonnet" | "haiku" | "fable" | "best" | "opusplan"
-            )
-        {
-            return Ok((caller_provider, Some(stripped.to_owned())));
-        }
+        return Ok((Some(provider), Some(stripped.to_owned())));
     }
     match resolve(raw_model, explicit_provider, caller_provider, report) {
         Resolution::Resolved {
             provider, model, ..
         } => Ok((Some(provider), Some(model))),
+        // Oh My Pi picks the vendor itself for an ID several of them sell.
+        Resolution::Ambiguous { ref matches, .. }
+            if scoped_provider == Some(Provider::Omp)
+                && matches.iter().all(|found| {
+                    found
+                        .id
+                        .rsplit_once('/')
+                        .is_some_and(|(_, tail)| tail.eq_ignore_ascii_case(stripped))
+                }) =>
+        {
+            Ok((scoped_provider, Some(stripped.to_owned())))
+        }
         err @ (Resolution::Ambiguous { .. } | Resolution::ProviderMismatch { .. }) => {
             Err(super::models::resolution_error(err))
         }
-        not_found @ Resolution::NotFound { .. } => {
+        not_found @ Resolution::NotFound { provider, .. } => {
             // When the caller explicitly named a provider (via `--provider`,
             // `--account`, or `<provider>/...`), keep passing unlisted IDs
             // through so full/unlisted provider IDs (e.g. Claude/Codex) and
-            // uncached catalogs continue working as before.
-            if let Some(provider) = explicit_provider.or(prefix_provider) {
+            // uncached catalogs continue working as before. So does an ID in
+            // the naming of the caller's own provider.
+            if let Some(provider) = scoped_provider.or(provider) {
                 return Ok((Some(provider), Some(stripped.to_owned())));
             }
             // When `--provider` was omitted from an agent session whose own
@@ -2395,7 +2430,7 @@ pub(super) fn execute_with_context(
                     super::accounts::reference::resolve_optional(reference, Some(explicit))?,
                 ),
                 (None, Some(reference)) => {
-                    let resolved = super::accounts::reference::resolve(reference, None)?;
+                    let resolved = resolve_spawn_account(reference, caller_provider)?;
                     let inferred = cagents::agent::Provider::ALL.into_iter().find(|p| {
                         resolved
                             .id

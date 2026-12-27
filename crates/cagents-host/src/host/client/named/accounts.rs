@@ -272,7 +272,13 @@ pub(super) fn model_catalog(
         ));
     }
     let homes = Homes::installation();
-    let configured = registry.accounts(homes.as_ref());
+    let mut configured = registry.accounts(homes.as_ref());
+    // Omp's own sign-ins are no account of the registry's, but can be named.
+    let omp = Account::system(Provider::Omp);
+    if filter_account.as_ref() == Some(&omp.id()) && !configured.iter().any(|a| a.id() == omp.id())
+    {
+        configured.push(omp);
+    }
     let selected_accounts: Vec<Account> = configured
         .iter()
         .filter(|account| {

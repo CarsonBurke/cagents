@@ -449,53 +449,50 @@ pub(super) fn commands(
                 .join(", ")
         };
         let model = match &settings.model {
-            Some(id) => match crate::model_catalog::resolve_in_provider(
-                provider,
-                &snapshot.models,
-                None,
-                id,
-            ) {
-                crate::model_catalog::Resolution::Resolved {
-                    model: resolved, ..
-                } => snapshot
-                    .models
-                    .iter()
-                    .find(|model| model.id == resolved)
-                    .ok_or_else(|| {
-                        format!(
+            Some(id) => {
+                match crate::model_catalog::resolve_in_provider(provider, &snapshot.models, id) {
+                    crate::model_catalog::Resolution::Resolved {
+                        model: resolved, ..
+                    } => snapshot
+                        .models
+                        .iter()
+                        .find(|model| model.id == resolved)
+                        .ok_or_else(|| {
+                            format!(
+                                "{label} doesn't offer the model {id:?}. Choose one of: {}",
+                                choices()
+                            )
+                        })?,
+                    crate::model_catalog::Resolution::Ambiguous { matches, .. } => {
+                        let matching = matches
+                            .iter()
+                            .map(|m| {
+                                if m.label == m.id {
+                                    m.id.clone()
+                                } else {
+                                    format!("{} ({})", m.id, m.label)
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        return Err(format!(
+                            "Multiple {label} models match {id:?}. Choose one of: {matching}"
+                        ));
+                    }
+                    crate::model_catalog::Resolution::ProviderMismatch { named, .. } => {
+                        return Err(format!(
+                            "{id:?} names a {} model, but this agent uses {label}",
+                            named.label()
+                        ));
+                    }
+                    crate::model_catalog::Resolution::NotFound { .. } => {
+                        return Err(format!(
                             "{label} doesn't offer the model {id:?}. Choose one of: {}",
                             choices()
-                        )
-                    })?,
-                crate::model_catalog::Resolution::Ambiguous { matches, .. } => {
-                    let matching = matches
-                        .iter()
-                        .map(|m| {
-                            if m.label == m.id {
-                                m.id.clone()
-                            } else {
-                                format!("{} ({})", m.id, m.label)
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    return Err(format!(
-                        "Multiple {label} models match {id:?}. Choose one of: {matching}"
-                    ));
+                        ));
+                    }
                 }
-                crate::model_catalog::Resolution::ProviderMismatch { named, .. } => {
-                    return Err(format!(
-                        "{id:?} names a {} model, but this agent uses {label}",
-                        named.label()
-                    ));
-                }
-                crate::model_catalog::Resolution::NotFound { .. } => {
-                    return Err(format!(
-                        "{label} doesn't offer the model {id:?}. Choose one of: {}",
-                        choices()
-                    ));
-                }
-            },
+            }
             // The listed default where none has been chosen, as the picker
             // shows it.
             None => {

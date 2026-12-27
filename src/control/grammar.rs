@@ -358,7 +358,7 @@ pub enum TopCommand {
     /// List available models across providers and accounts.
     #[command(
         alias = "model",
-        after_help = "Reads what the background service last observed from each provider without spending usage; pass --refresh to ask installed CLIs again. `cagents agent spawn --model` accepts any listed ID, <provider>/<id>, or short family name such as `neon` or `astra`."
+        after_help = "Reads what the background service last observed from each provider without spending usage; pass --refresh to ask the installed CLIs. `cagents agent spawn --model` accepts any listed ID, <provider>/<id>, or short family name such as `neon` or `astra`."
     )]
     Models(ModelsArgs),
     /// Message another agent.
