@@ -1290,6 +1290,10 @@ pub(super) struct State {
     restored_queues: HashMap<CardId, RestoredQueue>,
     /// Complete queue recoveries awaiting their first ordered workspace offer.
     pub(super) pending_queue_checkpoints: HashSet<(CardId, ExitedQueueKey)>,
+    /// The conversation each of the workspace's `returned_chat_queues` was left
+    /// in, where this window knows it. The saved checkpoint doesn't name it, so
+    /// after a restart it is known only while the pane still has that chat.
+    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1444,6 +1448,7 @@ impl Default for State {
             waiting: HashMap::new(),
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
+            returned_queue_conversations: HashMap::new(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1496,6 +1501,19 @@ impl State {
             .held_for_update
             .clone_from(&workspace.chat_update_held);
         state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
+        for card in workspace.cards.iter() {
+            if let CardKind::Chat(session) = &card.kind
+                && let Some(queues) = workspace.returned_chat_queues.get(&card.id)
+                && let Some(conversation) = kept_draft::QueueConversation::of(session)
+            {
+                state.returned_queue_conversations.extend(
+                    queues
+                        .keys()
+                        .filter(|(source, _)| *source == session.id)
+                        .map(|key| ((card.id, *key), conversation.clone())),
+                );
+            }
+        }
         state
             .draft_deliveries
             .clone_from(&workspace.chat_draft_deliveries);
@@ -1611,6 +1629,7 @@ impl State {
             // Offered again once its page is gone, to let go of what started.
             held_ready: _,
             pending_queue_checkpoints: _,
+            returned_queue_conversations: _,
             update_recovery: _,
             reattach: _,
             held_workspace_transitions: _,

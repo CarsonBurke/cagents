@@ -18,11 +18,37 @@ use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter, UnconfirmedMe
 /// oldest give way, and the chat closed last always keeps its own.
 const KEPT_ATTACHMENT_BYTES: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
+/// The conversation a queue was left in: what stays the same when reopening it
+/// gives its chat another ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct QueueConversation {
+    provider: Provider,
+    session: String,
+    working_directory: PathBuf,
+}
+
+impl QueueConversation {
+    /// None until the provider has named the conversation.
+    pub(super) fn of(session: &chat::Session) -> Option<Self> {
+        Self::named(session, session.launch.session_id.as_deref())
+    }
+
+    fn confirmed(proof: &ConfirmedQueueSource) -> Option<Self> {
+        Self::named(&proof.source, proof.confirmed_session.as_deref())
+    }
+
+    fn named(session: &chat::Session, name: Option<&str>) -> Option<Self> {
+        Some(Self {
+            provider: session.launch.provider,
+            session: name?.to_owned(),
+            working_directory: session.launch.recipe.working_directory.clone(),
+        })
+    }
+}
+
 fn same_queue_conversation(proof: &ConfirmedQueueSource, recipient: &chat::Session) -> bool {
-    proof.source.launch.provider == recipient.launch.provider
-        && proof.confirmed_session.is_some()
-        && proof.confirmed_session == recipient.launch.session_id
-        && proof.source.launch.recipe.working_directory == recipient.launch.recipe.working_directory
+    QueueConversation::confirmed(proof)
+        .is_some_and(|conversation| QueueConversation::of(recipient) == Some(conversation))
 }
 
 /// What was kept of a chat's unsent work, and for how long. Of several
@@ -878,34 +904,45 @@ impl Cagents {
     /// messages. A closed pane still keeping them for the conversation gives
     /// them up to `recipient`, which has them from now on.
     ///
-    /// Only these providers' receipts follow a conversation to another ID, and
-    /// only their message IDs are unique across chats.
+    /// Only these providers' receipts follow a conversation to another ID.
+    /// Nothing shows that message IDs never repeat across chats, so they count
+    /// only within one conversation. Where either side's isn't known, this
+    /// settles nothing: messages returned twice beat messages lost.
     pub(super) fn settle_queue_under_other_ids(
         &mut self,
         recipient: CardId,
-        provider: Provider,
+        source: &chat::Session,
         (_, fingerprint): ExitedQueueKey,
     ) -> bool {
-        if !matches!(provider, Provider::Claude | Provider::Codex) {
+        if !matches!(source.launch.provider, Provider::Claude | Provider::Codex) {
             return false;
         }
+        let Some(conversation) = QueueConversation::of(source) else {
+            return false;
+        };
         let returned = self
             .durable
             .returned_chat_queues
-            .values()
-            .flat_map(|queues| queues.keys())
-            .any(|(_, known)| *known == fingerprint);
+            .iter()
+            .flat_map(|(origin, queues)| queues.keys().map(|key| (*origin, *key)))
+            .any(|returned| {
+                returned.1.1 == fingerprint
+                    && self.chat_ui.returned_queue_conversations.get(&returned)
+                        == Some(&conversation)
+            });
         let kept: Vec<_> = self
             .durable
             .kept_chat_drafts
             .iter()
             .filter_map(|(closed, draft)| {
-                let key = draft.confirmed_waiting.as_ref()?.receipt_key()?;
-                (key.1 == fingerprint).then_some((*closed, key))
+                let proof = draft.confirmed_waiting.as_ref()?;
+                let key = proof.receipt_key()?;
+                (key.1 == fingerprint && same_queue_conversation(proof, source))
+                    .then_some((*closed, key))
             })
             .collect();
         for (closed, key) in kept {
-            self.checkpoint_returned_chat_queue(closed, key, recipient);
+            self.checkpoint_returned_chat_queue(closed, key, recipient, Some(conversation.clone()));
         }
         returned
     }
@@ -915,7 +952,14 @@ impl Cagents {
         origin: CardId,
         key: ExitedQueueKey,
         recipient: CardId,
+        conversation: Option<QueueConversation>,
     ) {
+        if let Some(conversation) = conversation {
+            self.chat_ui
+                .returned_queue_conversations
+                .entry((origin, key))
+                .or_insert(conversation);
+        }
         let queues = Arc::make_mut(&mut self.durable)
             .returned_chat_queues
             .entry(origin)
@@ -984,7 +1028,12 @@ impl Cagents {
         }
 
         if let Some(key) = key {
-            self.checkpoint_returned_chat_queue(closed, key, winner);
+            self.checkpoint_returned_chat_queue(
+                closed,
+                key,
+                winner,
+                QueueConversation::of(destination),
+            );
         }
         let now = unix_millis();
         let drafts = &mut Arc::make_mut(&mut self.durable).kept_chat_drafts;
@@ -1446,7 +1495,12 @@ impl Cagents {
             );
             checkpoint.restored_queue = self.chat_ui.restored_queues.remove(&closed);
             if let Some(key) = proof.receipt_key() {
-                self.checkpoint_returned_chat_queue(closed, key, closed);
+                self.checkpoint_returned_chat_queue(
+                    closed,
+                    key,
+                    closed,
+                    QueueConversation::confirmed(&proof),
+                );
             }
             checkpoint.closed_at_unix_ms = unix_millis();
         } else if !draft.waiting.is_empty() {
