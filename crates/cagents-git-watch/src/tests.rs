@@ -1671,6 +1671,10 @@ fn the_first_write_after_registration_is_told_from_shared_settings() {
         wait_for(&monitor, project.id, "initial configuration", |change| {
             change.coverage == Some(true) && change.rescan && change.configuration
         });
+        // macOS can report the checkouts' creation only now.
+        while monitor.1.recv_timeout(Duration::from_millis(200)).is_ok() {
+            monitor.0.drain();
+        }
         monitor
     };
 
@@ -1680,7 +1684,12 @@ fn the_first_write_after_registration_is_told_from_shared_settings() {
     ));
     wait_for(&monitor, project.id, "a branch's own setting", |change| {
         assert!(!change.configuration, "{change:?}");
-        assert!(!change.worktrees.contains(&first.id), "{change:?}");
+        // Reported later still, their creation comes with the write and names
+        // both. The write alone is no change of topology.
+        assert!(
+            change.topology || !change.worktrees.contains(&first.id),
+            "{change:?}"
+        );
         change.references && change.worktrees.contains(&linked.id)
     });
     drop(monitor);
