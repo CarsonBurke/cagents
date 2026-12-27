@@ -58,11 +58,6 @@ impl SweepState {
     }
 }
 
-/// Whether a card is a chat whose row says that it is starting.
-fn first_start_unfinished(runtime: &CardRuntime) -> bool {
-    matches!(runtime, CardRuntime::Chat(runtime) if runtime.first_start_unfinished())
-}
-
 impl Cagents {
     #[cfg(target_os = "linux")]
     pub(super) fn begin_browser_teardown(&mut self, mut handle: BrowserHandle) {
@@ -272,9 +267,7 @@ impl Cagents {
                 .is_some_and(|card| matches!(&card.kind, CardKind::Browser(_)));
             if let Some(runtime) = self.cards.get_mut(&transition.id) {
                 let visible = transition.to == VisibilityClass::Visible;
-                let starting = first_start_unfinished(runtime);
-                let _ = runtime.set_visible(visible);
-                starts_changed |= starting != first_start_unfinished(runtime);
+                starts_changed |= runtime.show_changes_start(visible);
                 // A chat's Files changed panel resumes what it couldn't read
                 // out of view, and a permissions picker left open shows the
                 // settings as they are now.

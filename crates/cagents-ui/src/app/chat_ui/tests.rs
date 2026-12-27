@@ -2502,6 +2502,43 @@ fn scrolling_a_starting_chat_away_changes_its_row() {
     assert_eq!(projections(), before + 2);
 }
 
+/// The switcher settles its preview after the update has projected.
+#[test]
+fn putting_back_the_preview_of_a_starting_chat_changes_its_row() {
+    use crate::agent::{Activity, ActivityState, standing::Standing};
+    use crate::app::terminal_output_tests::chrome_syncs;
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    app.sidebar_state
+        .set_card_activity(card, Activity::new(Provider::Codex, ActivityState::Idle));
+    // It belongs to another workspace than the one open.
+    let mut workspace = (*app.durable).clone();
+    workspace.cards.retain(|other| other.id != card);
+    app.workspace = Cagents::rebuild_workspace(&workspace);
+    assert_eq!(app.workspace.visibility(card), None);
+    app.set_exposure(card, Exposure::Visible);
+    show_chat_snapshot_for_test(
+        &mut app,
+        card,
+        Snapshot {
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Snapshot::default()
+        },
+    );
+    app.chrome_ui.workspace_switcher_preview = Some(card);
+    let standing = |app: &Cagents| app.card_agent(app.card_state(card).unwrap()).unwrap().1;
+    assert_eq!(standing(&app), Standing::Starting);
+
+    let before = chrome_syncs();
+    drop(app.settle_workspace_switcher_preview());
+    assert!(!chat_runtime(&app, card).is_visible());
+    assert_ne!(standing(&app), Standing::Starting);
+    assert_eq!(chrome_syncs(), before + 1);
+
+    // Nothing is left to put back.
+    drop(app.settle_workspace_switcher_preview());
+    assert_eq!(chrome_syncs(), before + 1);
+}
+
 #[test]
 fn chat_actions_name_their_variant_without_their_payload() {
     let action = Action::OpenUrl("https://example.com/?token=secret".into());
