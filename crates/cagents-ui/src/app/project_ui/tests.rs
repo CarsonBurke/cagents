@@ -6352,6 +6352,34 @@ fn a_worktree_kept_as_its_project_closes_is_not_told_as_deleted() {
     );
 }
 
+/// Worktrees of a project that can't be read stay, also when it stops being
+/// readable while the question is open.
+#[test]
+fn worktrees_of_an_unreadable_project_stay_when_deleted_together() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    for worktree in &worktrees {
+        app.project_ui.answer_deletion_check(worktree.id, pushed());
+    }
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+    let said = super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    );
+    assert!(
+        said.iter().any(|text| text.contains("couldn't be read")),
+        "{said:?}"
+    );
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!(app.project_ui.deletions.is_empty());
+
+    // It can be read again, and they go.
+    app.sidebar_model.projects[0].unreachable = None;
+    drop(app.update_candidates_selection(Group::Confirm));
+    assert!((worktrees.iter()).all(|worktree| app.project_ui.is_deleting(worktree.id)));
+}
+
 /// These worktrees, as the person selects them in Candidates.
 fn clearable(worktrees: &[SidebarWorktree]) -> Vec<crate::candidates_ui::Clearable> {
     worktrees

@@ -112,6 +112,9 @@ impl Cagents {
         let Some((project, worktree, elsewhere)) = survey.listed.get(&worktree) else {
             return Some("The worktree is no longer open.".into());
         };
+        if let Some(reason) = self.unreadable_deletion_blocker(project.id) {
+            return Some(reason.into());
+        }
         if worktree.path != path {
             return Some("The worktree changed. Try again once the project updates.".into());
         }
