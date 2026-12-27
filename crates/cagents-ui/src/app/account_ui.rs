@@ -73,6 +73,9 @@ pub(super) use table::{forget_cancel_id, forget_confirm_id, forget_item_id};
 
 use crate::control::{Refusal, RequestError};
 
+/// Takes the place of a button that signs in while that sign-in is open.
+pub(super) const SHOW_SIGN_IN: &str = "Show sign-in";
+
 fn remote_lifecycle<T: serde::de::DeserializeOwned>(
     operation: account::remote::Operation,
 ) -> Result<T, RequestError> {

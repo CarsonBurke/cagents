@@ -233,9 +233,11 @@ pub(in crate::app) mod tests {
             app.sidebar_keyboard_neighbor(active, Named::ArrowDown),
             Some(SelectionRow::Project(next))
         );
+        let outside = app.sidebar_model.other_folders.last().unwrap().id;
         assert_eq!(
             app.sidebar_keyboard_neighbor(active, Named::End),
-            Some(SelectionRow::Project(next))
+            Some(SelectionRow::Card(outside)),
+            "the panes outside every project come last"
         );
         assert_eq!(
             app.sidebar_keyboard_neighbor(active, Named::Home),
@@ -1149,7 +1151,8 @@ impl Cagents {
     }
 
     /// The control of the heading `row` is listed under: its project's, or that
-    /// of the Attention list's Working section.
+    /// of the Attention list's Working section. A pane outside every project has
+    /// none to go to.
     pub(super) fn sidebar_row_heading(&self, row: SelectionRow) -> Option<widget::Id> {
         let rows = self.visible_sidebar_rows();
         let index = rows.iter().position(|candidate| *candidate == row)?;
@@ -1159,8 +1162,12 @@ impl Cagents {
             self.projects_sidebar_mode() == SidebarMode::Compact,
             row,
         );
-        if place == Some(sidebar::PaneRowPlace::InProgress) {
-            return Some(sidebar::in_progress_focus_id());
+        match place {
+            Some(sidebar::PaneRowPlace::InProgress) => {
+                return Some(sidebar::in_progress_focus_id());
+            }
+            Some(sidebar::PaneRowPlace::OtherFolders) => return None,
+            Some(sidebar::PaneRowPlace::Project(_)) | None => {}
         }
         rows[..index]
             .iter()
