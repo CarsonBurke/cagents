@@ -134,6 +134,10 @@ pub enum Capability {
     ChatRequestTimes,
     DaemonShutdownWaiting,
     WorktreeRemovalBlocker,
+    /// Reads bot options, `When::External`, `When::ShellCommand`, and
+    /// `Request::RunNow { external }` over `AutomationJson`. No request of its
+    /// own.
+    BotAutomations,
 }
 
 impl Capability {
@@ -238,6 +242,7 @@ impl Capability {
         Self::ChatRequestTimes,
         Self::DaemonShutdownWaiting,
         Self::WorktreeRemovalBlocker,
+        Self::BotAutomations,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -346,6 +351,7 @@ impl Capability {
             Self::ChatRequestTimes => "chat.request_times.v1",
             Self::DaemonShutdownWaiting => "daemon.shutdown_waiting.v1",
             Self::WorktreeRemovalBlocker => "worktree.removal_blocker.v1",
+            Self::BotAutomations => "automation.bots.v1",
         }
     }
 

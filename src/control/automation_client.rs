@@ -75,6 +75,15 @@ impl ControlClient {
         };
 
         if self.supports(Capability::AutomationJson) {
+            if !self.supports(Capability::BotAutomations)
+                && let Some(what) = bot_feature_lacks(&operation)
+            {
+                return Err(ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    message: format!("Update the daemon to use {what}"),
+                    retryable: false,
+                });
+            }
             let request = self.for_device_with(
                 ClientRequest::Automation {
                     authority,
@@ -274,6 +283,28 @@ impl ControlClient {
     }
 }
 
+/// What `operation` uses that a daemon with [`Capability::AutomationJson`]
+/// but without [`Capability::BotAutomations`] cannot understand.
+fn bot_feature_lacks(operation: &Request) -> Option<&'static str> {
+    match operation {
+        Request::RunNow {
+            external: Some(_), ..
+        } => Some("external bot triggers"),
+        Request::Create { definition, .. }
+        | Request::Edit { definition, .. }
+        | Request::Propose { definition, .. } => {
+            if definition.when.is_external() || definition.when.is_shell_command() {
+                Some("arbitrary bot triggers")
+            } else if !definition.bot.is_default() {
+                Some("bot settings and extra triggers")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 /// What `operation` uses that a daemon without
 /// [`crate::terminal_ipc::named::AutomationJson`] can't carry, as the
 /// refusal names it; `None` when it carries all of it.
@@ -283,6 +314,9 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
         Request::PromptAnswering
         | Request::SetSessionPrompts { .. }
         | Request::PromptDecisions { .. } => Some(ANSWERING),
+        Request::RunNow {
+            external: Some(_), ..
+        } => Some("bot triggers with event input"),
         Request::Create { definition, .. }
         | Request::Edit { definition, .. }
         | Request::Propose { definition, .. } => {
@@ -290,6 +324,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
                 Some(ANSWERING)
             } else if definition.when.stewards() {
                 Some("automations that work through the steward queue")
+            } else if definition.when.is_external() || definition.when.is_shell_command() {
+                Some("bot triggers")
             } else if definition.when.schedule().is_none() {
                 Some("automations that run when a pull request merges")
             } else if definition.builtin.is_some() {
@@ -298,6 +334,8 @@ fn baseline_lacks(operation: &Request) -> Option<&'static str> {
                 Some("a reuse time")
             } else if definition.command.is_some() {
                 Some("automations that run a saved command")
+            } else if !definition.bot.is_default() {
+                Some("bot settings")
             } else {
                 None
             }
@@ -672,6 +710,12 @@ mod tests {
                 event: None,
                 command: None,
                 builtin: None,
+                pinned: false,
+                project_agnostic: false,
+                trigger_label: None,
+                trigger_count: 0,
+                channel: None,
+                reuse_agent: None,
             };
             write_frame(
                 &mut daemon,

@@ -661,6 +661,7 @@ mod automation_request_json {
     use crate::automations::{Definition, Request};
 
     const SHOWN_COMMAND: &str = "shown_command";
+    const EXTERNAL_TRIGGER: &str = "external";
 
     #[derive(Serialize)]
     enum WithId<'a> {
@@ -700,12 +701,22 @@ mod automation_request_json {
                 serializer,
             );
         }
-        let Some(shown) = request.shown_command() else {
+        let shown = request.shown_command();
+        let external = request.external_trigger();
+        if shown.is_none() && external.is_none() {
             return super::automation_reply_json::serialize(request, serializer);
-        };
+        }
         let mut json = serde_json::to_value(request).map_err(ser::Error::custom)?;
         if let Some(fields) = fields(&mut json) {
-            fields.insert(SHOWN_COMMAND.into(), shown.into());
+            if let Some(shown) = shown {
+                fields.insert(SHOWN_COMMAND.into(), shown.into());
+            }
+            if let Some(external) = external {
+                fields.insert(
+                    EXTERNAL_TRIGGER.into(),
+                    serde_json::to_value(external).map_err(ser::Error::custom)?,
+                );
+            }
         }
         json.to_string().serialize(serializer)
     }
@@ -720,11 +731,23 @@ mod automation_request_json {
                 serde_json::from_str(&json).map_err(de::Error::custom)?;
             *id = sent;
         }
-        if let Some(shown) = request.shown_command_mut() {
-            let mut json: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
-            *shown = fields(&mut json)
-                .and_then(|fields| fields.get(SHOWN_COMMAND))
-                .and_then(Value::as_u64);
+        let needs_extra =
+            request.shown_command_mut().is_some() || request.external_trigger_mut().is_some();
+        if needs_extra {
+            let mut value: Value = serde_json::from_str(&json).map_err(de::Error::custom)?;
+            if let Some(shown) = request.shown_command_mut() {
+                *shown = fields(&mut value)
+                    .and_then(|fields| fields.get(SHOWN_COMMAND))
+                    .and_then(Value::as_u64);
+            }
+            if let Some(external) = request.external_trigger_mut() {
+                *external = fields(&mut value)
+                    .and_then(|fields| fields.get(EXTERNAL_TRIGGER))
+                    .cloned()
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(de::Error::custom)?;
+            }
         }
         Ok(request)
     }
@@ -3821,6 +3844,12 @@ mod tests {
             event: None,
             command: None,
             builtin: None,
+            pinned: false,
+            project_agnostic: false,
+            trigger_label: None,
+            trigger_count: 0,
+            channel: None,
+            reuse_agent: None,
         }]);
         let request = NamedEnvelope::new(298, 41, proof.clone(), feature, request).unwrap();
         let response = NamedEnvelope::new(
@@ -3856,6 +3885,7 @@ mod tests {
             request: uuid::Uuid::from_u128(3),
             confirmed: true,
             shown_command,
+            external: None,
         };
         let enable = |shown_command| Request::SetEnabled {
             id: uuid::Uuid::from_u128(1),
@@ -3878,6 +3908,29 @@ mod tests {
             assert_eq!(bytes, postcard::to_allocvec(&plain).unwrap());
             assert_eq!(postcard::from_bytes::<Request>(&bytes).unwrap(), plain);
         }
+
+        let triggered = Request::RunNow {
+            id: uuid::Uuid::from_u128(1),
+            execution_revision: 2,
+            request: uuid::Uuid::from_u128(3),
+            confirmed: true,
+            shown_command: None,
+            external: Some(crate::automations::ExternalTrigger {
+                input: Some("@ai check deploy".into()),
+                source: Some("WhatsApp · Alex".into()),
+            }),
+        };
+        let bytes = postcard::to_allocvec(&AutomationJson {
+            authority: crate::agent_execution::Authority::default(),
+            operation: triggered.clone(),
+        })
+        .unwrap();
+        let read: AutomationJson = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(read.operation, triggered);
+        assert_eq!(
+            postcard::from_bytes::<Request>(&postcard::to_allocvec(&triggered).unwrap()).unwrap(),
+            run(None)
+        );
     }
 
     /// Either side may be the older one, which neither sends nor reads the ID.

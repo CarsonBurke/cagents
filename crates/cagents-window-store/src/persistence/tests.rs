@@ -2288,6 +2288,13 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
             precheck: false,
             shell: String::new(),
             timeout: "30".into(),
+            pinned: false,
+            project_agnostic: false,
+            extra_triggers: Vec::new(),
+            trigger_label: String::new(),
+            trigger_command: String::new(),
+            trigger_interval: String::new(),
+            trigger_timeout: String::new(),
         }],
         commands: vec![crate::commands::UnsentCommand {
             base: None,
