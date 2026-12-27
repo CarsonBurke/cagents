@@ -133,6 +133,7 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = cagents::file_read::hook() {
         return code;
     }
+    cagents::heap::return_large_blocks();
     if let Some(result) = cagents_host::host::run_retained_actor_helper() {
         return match result {
             Ok(code) => code,
