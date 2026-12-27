@@ -1997,9 +1997,10 @@ mod tests {
             };
             let card = app.pull_requests_card(Path::new("/repo")).unwrap();
             let message = app.candidate_tab_key(card, &event).expect("a key it takes");
-            app.status = None;
+            app.notices.clear();
             drop(app.update(message));
-            app.status.as_ref().map(|notice| notice.message.clone())
+            let said = app.notices.recent().next();
+            said.map(|entry| entry.notice.message.clone())
         };
 
         drop(app.update_candidates_ui(Action::Click(zoom.clone())));
