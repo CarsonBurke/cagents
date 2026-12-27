@@ -18930,6 +18930,59 @@ fn queued_messages_are_numbered_only_in_the_order_they_go() {
     }
 }
 
+/// A waiting message shows its images rather than counting them, and doesn't
+/// also spell out their references ahead of its words. Other files, and
+/// images past the first few, are still counted.
+#[test]
+fn a_queued_messages_images_are_shown_ahead_of_its_words() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let image = |number: u64| Attachment {
+        path: format!("/work/{number}.png").into(),
+        reference: Some(chat::ImageReference {
+            id: uuid::Uuid::new_v4(),
+            device: uuid::Uuid::new_v4(),
+            number,
+            name: "Pasted image".into(),
+            sha256: "a".repeat(64),
+            extension: "png".into(),
+        }),
+    };
+    let size = iced::Size::new(900.0, 400.0);
+    let mut shown = |text: &str, attachments: Vec<Attachment>| {
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = true;
+        let mut message = chat::QueuedMessage::new(text.into(), text.into());
+        message.delivery = chat::QueueDelivery::NextTurn;
+        message.attachments = attachments;
+        snapshot.queued_messages = vec![message];
+        runtime.preview_queue();
+        let previews = runtime.thumbnails.subscriptions(runtime.target, None).len();
+        let texts = texts(&mut runtime.queue_view(false, true, 900.0).unwrap(), size);
+        (previews, texts)
+    };
+    let (previews, texts) = shown(
+        "[Image 1] [Image 2] like [Image 1]",
+        vec![image(1), image(2)],
+    );
+    assert_eq!(previews, 2);
+    assert!(
+        texts.iter().any(|text| text == "like [Image 1]"),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|text| text == "2"), "{texts:?}");
+
+    let mut five: Vec<_> = (3..7).map(image).collect();
+    five.push(Attachment::file("/work/notes.txt"));
+    let (_, texts) = shown("Compare these", five);
+    assert!(
+        texts.iter().any(|text| text == "2"),
+        "the fourth image and the notes: {texts:?}"
+    );
+
+    let (_, texts) = shown("[Image 7]", vec![image(7)]);
+    assert!(texts.iter().any(|text| text == "[Image 7]"), "{texts:?}");
+}
+
 /// A row's open menu follows its own message: when the agent takes the one
 /// it was opened on, the menu goes with it rather than turning into the
 /// menu of the message that moves up.
