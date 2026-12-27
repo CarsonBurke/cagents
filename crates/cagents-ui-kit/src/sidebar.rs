@@ -93,7 +93,7 @@ use project_list::{
     project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
     search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
     worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
-    worktree_status, worktree_view,
+    worktree_status, worktree_tooltip, worktree_view,
 };
 use project_list::{
     ChannelOffers, FileMenus, Listing, ProjectMenus, WorktreeRowState, file_context_controls,
