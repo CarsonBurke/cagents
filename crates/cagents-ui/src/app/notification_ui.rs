@@ -1357,6 +1357,7 @@ impl Cagents {
         }
         match action {
             Action::HostBound(run) => {
+                self.device_ui.statuses.reached(&run);
                 self.notification_ui.snapshot_host = None;
                 self.notification_ui.host = Some(run);
                 // The daemon is there, so what it didn't take while it was
