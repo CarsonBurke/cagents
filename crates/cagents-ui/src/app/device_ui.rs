@@ -1476,18 +1476,20 @@ impl Cagents {
             .filter(|_| !becomes_folder)
             .map(|row| (row.id, row))
             .collect::<HashMap<_, _>>();
-        // One that appeared or changed branch is read without a rest.
-        let mut unread = false;
+        // One that appeared or changed branch is read while the others rest.
+        let mut unread = Vec::new();
         project.worktrees = records
             .iter()
             .map(|record| {
                 let Some(mut row) = shown.remove(&record.id) else {
-                    unread = true;
+                    unread.push(record.path.clone());
                     return SidebarWorktree::from_repository(record, None);
                 };
                 let was_on = row.branch.clone();
                 row.apply_repository(record, None, None);
-                unread |= row.branch != was_on;
+                if row.branch != was_on {
+                    unread.push(record.path.clone());
+                }
                 row
             })
             .collect();
@@ -1540,9 +1542,7 @@ impl Cagents {
             }
         }
         let github = self.device_checkouts_listed(project_id, records, asked);
-        if unread {
-            self.device_ui.statuses.wake(project_id);
-        }
+        self.device_ui.statuses.owe(project_id, unread);
         let statuses = self.read_device_statuses(project_id, asked);
         let pull_requests = if was_disconnected {
             // Reconnecting lifts transient transport backoff for this device

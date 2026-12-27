@@ -15,20 +15,34 @@ const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 #[derive(Default)]
 pub(super) struct State {
     projects: HashMap<ProjectId, Read>,
-    /// The checkouts a project's last read didn't get to. The next begins
-    /// with them, so no checkout of a large project is always left out.
+    /// The checkouts a project's reads asked for and weren't told about. The
+    /// next begins with them, so no checkout of a large project is always
+    /// left out.
     left_out: HashMap<ProjectId, HashSet<PathBuf>>,
+    /// The checkouts known to have changed since they were last asked for,
+    /// which are read while the rest of their project rests.
+    owed: HashMap<ProjectId, HashSet<PathBuf>>,
     outdated: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
 enum Read {
     /// Asked for at this time, and not answered yet. `stale` is set when
     /// [`State::wake`] arrives while this read is in flight, so its completion
     /// skips resting and triggers an immediate reread.
-    Asked { at: Instant, stale: bool },
-    /// Not asked for again before this time.
+    Asked {
+        at: Instant,
+        stale: bool,
+        partial: Option<Partial>,
+    },
+    /// Not asked for again before this time, but for the checkouts owed.
     Rests(Instant),
+}
+
+/// A read of owed checkouts alone.
+struct Partial {
+    checkouts: Vec<PathBuf>,
+    /// The time the project rests until, which this read leaves as it was.
+    rests: Instant,
 }
 
 impl State {
@@ -36,10 +50,12 @@ impl State {
     pub(super) fn forget(&mut self, project_id: ProjectId) {
         self.projects.remove(&project_id);
         self.left_out.remove(&project_id);
+        self.owed.remove(&project_id);
     }
 
     /// Ends a project's rest, or marks an in-flight read stale so a fresh read
-    /// follows when it finishes, since what it holds is known to have changed.
+    /// follows when it finishes, since what any of its checkouts holds may
+    /// have changed. [`Self::owe`] is for a change to known checkouts.
     pub(super) fn wake(&mut self, project_id: ProjectId) {
         match self.projects.get_mut(&project_id) {
             Some(Read::Rests(_)) => {
@@ -52,61 +68,122 @@ impl State {
         }
     }
 
-    /// `checkouts` in the order they are to be read.
-    fn ordered(&self, project_id: ProjectId, mut checkouts: Vec<PathBuf>) -> Vec<PathBuf> {
-        if let Some(left_out) = self.left_out.get(&project_id) {
-            checkouts.sort_by_key(|checkout| !left_out.contains(checkout));
+    /// Has `checkouts` read without waiting for the project's rest to end,
+    /// or again after a read in flight, which may have missed their change.
+    /// The project's other checkouts go on resting: in one with a thousand,
+    /// some checkout changes branch every few minutes.
+    pub(super) fn owe(
+        &mut self,
+        project_id: ProjectId,
+        checkouts: impl IntoIterator<Item = PathBuf>,
+    ) {
+        let mut checkouts = checkouts.into_iter().peekable();
+        if checkouts.peek().is_some() {
+            self.owed.entry(project_id).or_default().extend(checkouts);
         }
-        checkouts
     }
 
-    /// Whether a project's checkouts are read now, and remembers that they
-    /// are. `asked` is a read someone asked for, which doesn't wait.
-    fn starts(&mut self, project_id: ProjectId, asked: bool, now: Instant) -> bool {
-        let waits = match self.projects.get(&project_id) {
-            Some(Read::Asked { .. }) => true,
-            Some(Read::Rests(until)) => !asked && now < *until,
-            None => false,
-        };
+    /// The checkouts to read now, in the order they are to be read, and
+    /// remembers that they are; none while the project waits. `asked` is a
+    /// read someone asked for, which doesn't wait.
+    fn starts(
+        &mut self,
+        project_id: ProjectId,
+        mut checkouts: Vec<PathBuf>,
+        asked: bool,
+        now: Instant,
+    ) -> Vec<PathBuf> {
         let outdated = !asked
             && self
                 .outdated
                 .is_some_and(|at| now.saturating_duration_since(at) < OUTDATED_FOR);
-        if waits || outdated {
-            return false;
+        let rests = match self.projects.get(&project_id) {
+            Some(Read::Asked { .. }) => return Vec::new(),
+            Some(&Read::Rests(until)) if !asked && now < until => Some(until),
+            Some(Read::Rests(_)) | None => None,
+        };
+        if outdated {
+            return Vec::new();
         }
+        // A read of them all pays what is owed too.
+        let owed = self.owed.remove(&project_id).unwrap_or_default();
+        if rests.is_some() {
+            checkouts.retain(|checkout| owed.contains(checkout));
+        }
+        if checkouts.is_empty() {
+            return checkouts;
+        }
+        let left_out = self.left_out.entry(project_id).or_default();
+        checkouts.sort_by_key(|checkout| !left_out.contains(checkout));
+        if rests.is_none() {
+            left_out.clear();
+        }
+        left_out.extend(checkouts.iter().cloned());
         self.projects.insert(
             project_id,
             Read::Asked {
                 at: now,
                 stale: false,
+                partial: rests.map(|rests| Partial {
+                    checkouts: checkouts.clone(),
+                    rests,
+                }),
             },
         );
-        true
+        checkouts
+    }
+
+    /// Notes that a project's read told of `checkout`.
+    fn told(&mut self, project_id: ProjectId, checkout: &Path) {
+        if let Some(left_out) = self.left_out.get_mut(&project_id) {
+            left_out.remove(checkout);
+        }
     }
 
     /// Records the end of an in-flight read and returns whether another read
-    /// is owed immediately because [`Self::wake`] arrived while it ran.
+    /// is owed immediately because [`Self::wake`] or [`Self::owe`] arrived
+    /// while it ran.
     fn finished(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
+        self.ended(project_id, false, outdated, now)
+    }
+
+    /// [`Self::finished`] for a read that got no answer. The checkouts it
+    /// was owed still are, but wait for the project's next read.
+    fn failed(&mut self, project_id: ProjectId, outdated: bool, now: Instant) -> bool {
+        self.ended(project_id, true, outdated, now)
+    }
+
+    fn ended(&mut self, project_id: ProjectId, failed: bool, outdated: bool, now: Instant) -> bool {
         self.outdated = outdated.then_some(now);
-        let Some(&Read::Asked { at, stale }) = self.projects.get(&project_id) else {
-            return false;
+        let (at, stale, partial) = match self.projects.remove(&project_id) {
+            Some(Read::Asked { at, stale, partial }) => (at, stale, partial),
+            Some(rests @ Read::Rests(_)) => {
+                self.projects.insert(project_id, rests);
+                return false;
+            }
+            None => return false,
         };
         if stale {
-            self.projects.remove(&project_id);
             return !outdated;
         }
-        self.projects.insert(
-            project_id,
-            Read::Rests(now + now.saturating_duration_since(at) * REST),
-        );
-        false
+        let again = !outdated && self.owed.contains_key(&project_id);
+        let until = match partial {
+            Some(partial) => {
+                if failed {
+                    self.owe(project_id, partial.checkouts);
+                }
+                partial.rests
+            }
+            None => now + now.saturating_duration_since(at) * REST,
+        };
+        self.projects.insert(project_id, Read::Rests(until));
+        again
     }
 }
 
 impl Cagents {
     /// Asks the device what a project's checkouts hold, unless it is being
-    /// asked already or was a moment ago.
+    /// asked already. If it was a moment ago, only those owed are asked for.
     pub(super) fn read_device_statuses(
         &mut self,
         project_id: ProjectId,
@@ -121,24 +198,23 @@ impl Cagents {
         {
             return Task::none();
         }
-        let request = RepositoryRequest::Statuses {
-            worktree: project.primary_worktree().to_path_buf(),
-            checkouts: self.device_ui.statuses.ordered(
-                project_id,
-                project
-                    .worktrees
-                    .iter()
-                    .map(|row| row.path.clone())
-                    .collect(),
-            ),
-        };
-        if !self
-            .device_ui
-            .statuses
-            .starts(project_id, asked, Instant::now())
-        {
+        let worktree = project.primary_worktree().to_path_buf();
+        let checkouts = project
+            .worktrees
+            .iter()
+            .map(|row| row.path.clone())
+            .collect();
+        let checkouts =
+            self.device_ui
+                .statuses
+                .starts(project_id, checkouts, asked, Instant::now());
+        if checkouts.is_empty() {
             return Task::none();
         }
+        let request = RepositoryRequest::Statuses {
+            worktree,
+            checkouts,
+        };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
                 cagents_source_control::answer_repository(request, &CancellationToken::default())?
@@ -151,6 +227,21 @@ impl Cagents {
         })
     }
 
+    /// Has the checkout `key` names read while the others of its project rest.
+    pub(super) fn owe_device_status(&mut self, key: &ActiveWorktreeKey) {
+        let checkout = self
+            .sidebar_model
+            .project(key.project_id)
+            .and_then(|project| {
+                project
+                    .worktrees
+                    .iter()
+                    .find(|row| row.id == key.worktree_id)
+            })
+            .map(|row| row.path.clone());
+        self.device_ui.statuses.owe(key.project_id, checkout);
+    }
+
     /// Shows what the device's checkouts hold on their rows. A read that
     /// failed leaves them as they are: the project's own read says when the
     /// device can't be reached.
@@ -161,16 +252,19 @@ impl Cagents {
     ) -> Task<Message> {
         let outdated =
             matches!(&result, Err(error) if cagents_source_control::predates_request(error));
-        let reread = self
-            .device_ui
-            .statuses
-            .finished(project_id, outdated, Instant::now());
-        match result {
-            Ok(statuses) => self.apply_device_statuses(project_id, statuses),
+        let reads = &mut self.device_ui.statuses;
+        let now = Instant::now();
+        let reread = match result {
+            Ok(statuses) => {
+                let reread = reads.finished(project_id, outdated, now);
+                self.apply_device_statuses(project_id, statuses);
+                reread
+            }
             Err(error) => {
                 tracing::debug!(%error, "a device's checkouts weren't read");
+                reads.failed(project_id, outdated, now)
             }
-        }
+        };
         if reread {
             self.read_device_statuses(project_id, false)
         } else {
@@ -200,19 +294,8 @@ impl Cagents {
         else {
             return;
         };
-        let mut left_out: HashSet<PathBuf> = self.sidebar_model.projects[index]
-            .worktrees
-            .iter()
-            .map(|row| row.path.clone())
-            .collect();
-        for (path, _) in &statuses {
-            left_out.remove(path);
-        }
-        self.device_ui
-            .statuses
-            .left_out
-            .insert(project_id, left_out);
         for (path, status) in statuses {
+            self.device_ui.statuses.told(project_id, &path);
             if panel.as_ref() == Some(&path) {
                 continue;
             }
@@ -233,53 +316,124 @@ impl Cagents {
 mod tests {
     use super::*;
 
+    impl State {
+        /// [`State::starts`] for a project of one checkout.
+        fn begins(&mut self, project_id: ProjectId, asked: bool, now: Instant) -> bool {
+            !self
+                .starts(project_id, vec!["/a".into()], asked, now)
+                .is_empty()
+        }
+    }
+
     #[test]
     fn a_slow_device_rests_between_reads_unless_someone_asks() {
         let mut state = State::default();
         let project = ProjectId::new();
         let start = Instant::now();
         let after = |seconds| start + Duration::from_secs(seconds);
-        assert!(state.starts(project, false, start));
-        assert!(!state.starts(project, true, after(1)), "still being read");
+        assert!(state.begins(project, false, start));
+        assert!(!state.begins(project, true, after(1)), "still being read");
         state.finished(project, false, after(2));
-        assert!(!state.starts(project, false, after(41)));
-        assert!(state.starts(project, true, after(3)));
+        assert!(!state.begins(project, false, after(41)));
+        assert!(state.begins(project, true, after(3)));
         state.finished(project, false, after(4));
-        assert!(state.starts(project, false, after(24)));
+        assert!(state.begins(project, false, after(24)));
     }
 
     #[test]
     fn a_checkout_the_last_read_did_not_get_to_is_read_first() {
         let mut state = State::default();
         let project = ProjectId::new();
-        let checkouts = || ["/a", "/b", "/c"].map(PathBuf::from).to_vec();
-        assert_eq!(state.ordered(project, checkouts()), checkouts());
-        state
-            .left_out
-            .insert(project, HashSet::from([PathBuf::from("/c")]));
+        let start = Instant::now();
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let all = || paths(&["/a", "/b", "/c"]);
+        assert_eq!(state.starts(project, all(), false, start), all());
+        for told in ["/a", "/b"] {
+            state.told(project, Path::new(told));
+        }
+        state.finished(project, false, start);
         assert_eq!(
-            state.ordered(project, checkouts()),
-            ["/c", "/a", "/b"].map(PathBuf::from)
+            state.starts(project, all(), true, start),
+            paths(&["/c", "/a", "/b"])
         );
     }
 
     #[test]
-    fn a_checkout_that_changed_branch_ends_the_rest_but_not_a_read() {
+    fn a_checkout_that_changed_is_read_while_the_others_rest() {
         let mut state = State::default();
         let project = ProjectId::new();
         let start = Instant::now();
-        assert!(state.starts(project, false, start));
+        let after = |seconds| start + Duration::from_secs(seconds);
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let all = || paths(&["/a", "/b", "/c"]);
+        assert_eq!(state.starts(project, all(), false, start), all());
+        assert!(!state.finished(project, false, after(10)));
+
+        // One that has since gone is not asked for.
+        state.owe(project, paths(&["/b", "/gone"]));
+        assert_eq!(
+            state.starts(project, all(), false, after(11)),
+            paths(&["/b"])
+        );
+        // Another changes meanwhile, and is read next.
+        state.owe(project, paths(&["/c"]));
+        assert!(state.starts(project, all(), false, after(12)).is_empty());
+        assert!(state.finished(project, false, after(13)));
+        assert_eq!(
+            state.starts(project, all(), false, after(13)),
+            paths(&["/c"])
+        );
+        assert!(!state.finished(project, false, after(14)));
+
+        // The project rests as long as its own read asked for.
+        assert!(state.starts(project, all(), false, after(209)).is_empty());
+        assert_eq!(state.starts(project, all(), false, after(210)).len(), 3);
+    }
+
+    #[test]
+    fn a_changed_checkout_whose_read_failed_is_read_with_the_next() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        let after = |seconds| start + Duration::from_secs(seconds);
+        assert!(state.begins(project, false, start));
+        assert!(!state.finished(project, false, after(10)));
+        state.owe(project, [PathBuf::from("/a")]);
+        assert!(state.begins(project, false, after(11)));
+        assert!(!state.failed(project, false, after(12)), "not at once");
+        assert!(state.begins(project, false, after(13)));
+        assert!(!state.finished(project, false, after(14)));
+        assert!(!state.begins(project, false, after(15)));
+    }
+
+    #[test]
+    fn a_read_of_every_checkout_pays_what_is_owed() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        state.owe(project, [PathBuf::from("/a")]);
+        assert!(state.begins(project, false, start));
+        assert!(!state.finished(project, false, start + Duration::from_secs(1)));
+        assert!(!state.begins(project, false, start + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn a_change_to_any_checkout_ends_the_rest_but_not_a_read() {
+        let mut state = State::default();
+        let project = ProjectId::new();
+        let start = Instant::now();
+        assert!(state.begins(project, false, start));
         state.wake(project);
-        assert!(!state.starts(project, false, start), "still being read");
+        assert!(!state.begins(project, false, start), "still being read");
         assert!(
             state.finished(project, false, start + Duration::from_secs(5)),
             "a wake during an in-flight read requests an immediate reread"
         );
-        assert!(state.starts(project, false, start + Duration::from_secs(5)));
+        assert!(state.begins(project, false, start + Duration::from_secs(5)));
         assert!(!state.finished(project, false, start + Duration::from_secs(6)));
-        assert!(!state.starts(project, false, start + Duration::from_secs(7)));
+        assert!(!state.begins(project, false, start + Duration::from_secs(7)));
         state.wake(project);
-        assert!(state.starts(project, false, start + Duration::from_secs(7)));
+        assert!(state.begins(project, false, start + Duration::from_secs(7)));
     }
 
     fn remote_project_app() -> (Cagents, ProjectId) {
@@ -390,15 +544,15 @@ mod tests {
         let mut state = State::default();
         let (one, other) = (ProjectId::new(), ProjectId::new());
         let start = Instant::now();
-        assert!(state.starts(one, false, start));
+        assert!(state.begins(one, false, start));
         state.finished(one, true, start);
-        assert!(!state.starts(other, false, start + Duration::from_secs(60)));
-        assert!(state.starts(other, true, start + Duration::from_secs(60)));
-        assert!(state.starts(one, false, start + OUTDATED_FOR));
+        assert!(!state.begins(other, false, start + Duration::from_secs(60)));
+        assert!(state.begins(other, true, start + Duration::from_secs(60)));
+        assert!(state.begins(one, false, start + OUTDATED_FOR));
 
         // A wake during an outdated read still honors outdated backoff.
         state.wake(one);
         assert!(!state.finished(one, true, start + OUTDATED_FOR + Duration::from_secs(1)));
-        assert!(!state.starts(one, false, start + OUTDATED_FOR + Duration::from_secs(60)));
+        assert!(!state.begins(one, false, start + OUTDATED_FOR + Duration::from_secs(60)));
     }
 }
