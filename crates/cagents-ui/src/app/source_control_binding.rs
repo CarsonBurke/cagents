@@ -1447,16 +1447,17 @@ impl Cagents {
             let reply = ask_repository(request, cancellation)
                 .await
                 .and_then(RepositoryReply::into_aborted);
-            let (outcome, snapshot, restorable_files) = match reply {
+            let (outcome, snapshot, restorable_files, conflicted) = match reply {
                 Ok(aborted) => (
                     Ok(aborted.outcome),
                     aborted.snapshot,
                     aborted.restorable_files,
+                    aborted.conflicted,
                 ),
                 Err(error) if crate::repository::predates_request(&error) => {
-                    (Err(UPDATE_TO_ABORT.to_owned()), None, 0)
+                    (Err(UPDATE_TO_ABORT.to_owned()), None, 0, Vec::new())
                 }
-                Err(error) => (Err(error), None, 0),
+                Err(error) => (Err(error), None, 0, Vec::new()),
             };
             Message::SourceControlAborted {
                 key,
@@ -1465,13 +1466,16 @@ impl Cagents {
                 report: mutation_report(MutationOperation::Abort(Some(kind)), outcome),
                 snapshot,
                 restorable_files,
+                conflicted,
             }
         })
     }
 
-    /// Offers to restore the edits saved before aborting `kind`, replacing the
-    /// plain abort confirmation notice when restorable changes were saved. An
-    /// abort that isn't known to have `finished` may have discarded them too.
+    /// Names the snapshot saved before aborting `kind` in place of the plain
+    /// abort confirmation, and offers to restore what it can from it. Files
+    /// that were still in conflict stay in the snapshot, so the details say how
+    /// to read them. An abort that isn't known to have `finished` may have
+    /// discarded changes too.
     pub(super) fn offer_abort_restore(
         &mut self,
         key: ActiveWorktreeKey,
@@ -1479,42 +1483,60 @@ impl Cagents {
         finished: bool,
         snapshot: crate::worktree_content::Snapshot,
         restorable_files: u32,
+        conflicted: &[crate::repository::RepoPath],
     ) {
-        if restorable_files == 0 {
-            return;
-        }
-        let offer = uuid::Uuid::new_v4();
-        let files = if restorable_files == 1 {
-            "1 file".to_owned()
-        } else {
-            format!("{restorable_files} files")
+        let files = |count: usize| match count {
+            1 => "1 file".to_owned(),
+            _ => format!("{count} files"),
+        };
+        let saved = match (restorable_files, conflicted.len()) {
+            (0, 0) => return,
+            (0, count) => format!("Your conflicted version of {} is saved.", files(count)),
+            (count, _) => format!("Your changes in {} are saved.", files(count as usize)),
         };
         let noun = kind.noun();
+        let mut details = format!("Saved in {}.", snapshot.refname);
+        if let Some(first) = conflicted.first() {
+            const NAMED: usize = 5;
+            let mut names: Vec<String> = conflicted
+                .iter()
+                .take(NAMED)
+                .map(|path| path.display().into_owned())
+                .collect();
+            if conflicted.len() > NAMED {
+                names.push(format!("{} more", conflicted.len() - NAMED));
+            }
+            details.push_str(&format!(
+                " Still in conflict, so only kept there: {}. To read one: git show '{}:{}'",
+                names.join(", "),
+                snapshot.refname,
+                first.display(),
+            ));
+        }
         let notice = if finished {
-            TransientNotice::success(
-                Raised::Asked,
-                format!("Aborted the {noun}. Your changes in {files} are saved."),
-            )
+            TransientNotice::success(Raised::Asked, format!("Aborted the {noun}. {saved}"))
         } else {
             TransientNotice::warning(
                 Raised::Asked,
-                format!(
-                    "Aborting the {noun} may not have finished. Your changes in {files} are saved."
-                ),
+                format!("Aborting the {noun} may not have finished. {saved}"),
             )
         }
-        .with_details(format!("Saved in {}.", snapshot.refname))
-        .until_dismissed()
-        .with_key(NoticeKey::AbortRestore(offer));
-        self.abort_restores.insert(
-            offer,
-            AbortRestoreOffer {
-                key,
-                kind,
-                snapshot,
-            },
-        );
-        self.status = Some(notice);
+        .with_details(details)
+        .until_dismissed();
+        self.status = Some(if restorable_files == 0 {
+            notice
+        } else {
+            let offer = uuid::Uuid::new_v4();
+            self.abort_restores.insert(
+                offer,
+                AbortRestoreOffer {
+                    key,
+                    kind,
+                    snapshot,
+                },
+            );
+            notice.with_key(NoticeKey::AbortRestore(offer))
+        });
     }
 
     pub(super) fn abort_restore_action(

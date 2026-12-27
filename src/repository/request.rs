@@ -313,13 +313,17 @@ pub enum RepositoryReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbortedOperation {
     pub outcome: MutationOutcome,
-    /// The `refs/cagents/snapshots/...` snapshot saved before aborting, when
-    /// the abort ran.
+    /// The `refs/cagents/snapshots/...` snapshot saved before aborting, unless
+    /// it holds nothing of the user's or the abort changed nothing.
     pub snapshot: Option<crate::worktree_content::Snapshot>,
-    /// How many files had staged or unstaged edits beyond the operation's own
-    /// when the snapshot was taken.
+    /// How many files of the snapshot
+    /// [`RepositoryRequest::RestoreAbortSnapshot`] puts back.
     #[serde(default)]
     pub restorable_files: u32,
+    /// Files that were still in conflict, which restoring leaves in the
+    /// snapshot because they can hold conflict markers.
+    #[serde(default)]
+    pub conflicted: Vec<RepoPath>,
 }
 
 /// One discard whose files can be put back.

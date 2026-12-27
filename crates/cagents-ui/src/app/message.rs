@@ -129,6 +129,7 @@ pub enum Message {
         report: Option<sidebar::MutationReport>,
         snapshot: Option<crate::worktree_content::Snapshot>,
         restorable_files: u32,
+        conflicted: Vec<crate::repository::RepoPath>,
     },
     /// Restores the uncommitted changes saved in the pre-abort snapshot named
     /// by this notice offer.

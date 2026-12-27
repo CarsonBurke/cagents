@@ -554,7 +554,9 @@ takes it back. When no conflict is left, choose **Save** and then **Mark resolve
 **Abort** ends a stopped merge, rebase, cherry-pick or revert. If you changed files
 yourself in the meantime, they are saved first, and **Restore** in the notice puts
 back what doesn't clash with the files as they are after the abort. The notice's
-details name the Git snapshot, which stays.
+details name the Git snapshot, which stays. When cagents can't tell your changes from
+the operation's, as after `git stash pop` in the middle of it, it saves both. Files
+still in conflict may then stay in the snapshot; the details say how to read them.
 
 `Alt+J` and `Alt+K` (or `F7` and `Shift+F7`) go to the next and previous change,
 and past a file's last or first change to the file after or before it. With no file

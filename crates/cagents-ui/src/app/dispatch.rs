@@ -3918,12 +3918,20 @@ impl Cagents {
                 report,
                 snapshot,
                 restorable_files,
+                conflicted,
             } => {
                 let finished = report.is_none();
                 let settled =
                     handled!(self.source_control_mutated(key.clone(), operation, report, false));
                 if let Some(snapshot) = snapshot {
-                    self.offer_abort_restore(key, kind, finished, snapshot, restorable_files);
+                    self.offer_abort_restore(
+                        key,
+                        kind,
+                        finished,
+                        snapshot,
+                        restorable_files,
+                        &conflicted,
+                    );
                 }
                 settled
             }

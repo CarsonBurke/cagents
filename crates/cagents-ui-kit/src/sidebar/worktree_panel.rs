@@ -5598,7 +5598,7 @@ pub fn git_confirmation_dialog<'a>(
                         "The {noun} ends unfinished. Aborting can discard the conflicts you \
                          resolved and the other changes you made, in {files}."
                     ),
-                    "They are saved first, so you can restore them afterwards.",
+                    "They are saved first, so you can get them back afterwards.",
                 ),
             };
             (

@@ -51,8 +51,9 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
 
     /// Abandons the operation the worktree stopped in, restoring what it
     /// held before the operation began. Saves a `refs/cagents/snapshots/`
-    /// snapshot first so unrelated edits can be restored afterwards, kept if
-    /// there are any; if the snapshot fails, nothing is changed.
+    /// snapshot first so the user's edits can be restored afterwards, deleted
+    /// only if it is shown to hold none; if the snapshot fails, nothing is
+    /// changed.
     ///
     /// `expected` is the operation the user saw; a worktree that has since
     /// moved on to a different one, or finished, is refused rather than
@@ -78,23 +79,26 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
     ) -> Result<AbortedOperation, RepositoryError> {
         let _protection = worktree_cleanup::protect(worktree)
             .map_err(|error| ValidationError::Io(error.to_string()))?;
+        let unsaved = |outcome| AbortedOperation {
+            outcome,
+            snapshot: None,
+            restorable_files: 0,
+            conflicted: Vec::new(),
+        };
+        let refused = |reason| {
+            unsaved(MutationOutcome::NotApplied {
+                failure: MutationFailure::Rejected { reason },
+            })
+        };
         if let Some(refusal) = self.operation_refusal(worktree, expected, cancellation)? {
-            return Ok(AbortedOperation {
-                outcome: refusal,
-                snapshot: None,
-                restorable_files: 0,
-            });
+            return Ok(unsaved(refusal));
         }
         let files =
             replaced_folders::put_back_by_abort(self.repository, worktree, expected, cancellation)?;
         if let Some(refusal) =
             replaced_folders::refusal(self.repository, worktree, "Aborting", &files, cancellation)?
         {
-            return Ok(AbortedOperation {
-                outcome: refusal,
-                snapshot: None,
-                restorable_files: 0,
-            });
+            return Ok(unsaved(refusal));
         }
         let saved = match abort_snapshot::save(
             self.repository,
@@ -105,41 +109,58 @@ impl<'a, E: ProcessExecutor> HistoryMutations<'a, E> {
         ) {
             Ok(saved) => saved,
             Err(error) => {
-                return Ok(AbortedOperation {
-                    outcome: MutationOutcome::NotApplied {
-                        failure: MutationFailure::Rejected {
-                            reason: format!(
-                                "Couldn't save a snapshot of the worktree before aborting, so nothing was changed: {error}"
-                            ),
-                        },
-                    },
-                    snapshot: None,
-                    restorable_files: 0,
-                });
+                return Ok(refused(format!(
+                    "Couldn't save a snapshot of the worktree before aborting, so nothing was changed: {error}"
+                )));
             }
         };
+        let is_unchanged = |cancellation: &CancellationToken| {
+            abort_snapshot::is_unchanged(self.repository, worktree, &saved, &files, cancellation)
+        };
+        // Whoever else writes here may have done so since.
+        let changed = match is_unchanged(cancellation) {
+            Ok(true) => None,
+            Ok(false) => Some(
+                "Files changed while they were being saved, so nothing was aborted. Try again."
+                    .to_owned(),
+            ),
+            Err(error) => Some(format!(
+                "Couldn't check the snapshot of the worktree before aborting, so nothing was changed: {error}"
+            )),
+        };
+        if let Some(reason) = changed {
+            abort_snapshot::forget(self.repository, worktree, &saved.snapshot);
+            return Ok(refused(reason));
+        }
         let command = self
             .repository
             .git_mutation(worktree, [expected.command(), "--abort"]);
-        let outcome = self.repository.run_mutation(
+        let outcome = match self.repository.run_mutation(
             &command,
             Vec::new(),
             MutationScope::AllOrNothing,
             cancellation,
-        );
-        // Nothing to put back, or nothing taken away.
-        if saved.restorable_files == 0 || matches!(outcome, MutationOutcome::NotApplied { .. }) {
+        ) {
+            // Git puts files back before it does what can still fail, such as
+            // moving `HEAD`.
+            MutationOutcome::NotApplied {
+                failure: MutationFailure::Process(failure),
+            } if failure.started && !is_unchanged(&CancellationToken::new()).unwrap_or(false) => {
+                MutationOutcome::OutcomeUnknown {
+                    failure: MutationFailure::Process(failure),
+                }
+            }
+            outcome => outcome,
+        };
+        if saved.holds_nothing() || matches!(outcome, MutationOutcome::NotApplied { .. }) {
             abort_snapshot::forget(self.repository, worktree, &saved.snapshot);
-            return Ok(AbortedOperation {
-                outcome,
-                snapshot: None,
-                restorable_files: 0,
-            });
+            return Ok(unsaved(outcome));
         }
         Ok(AbortedOperation {
             outcome,
             snapshot: Some(saved.snapshot),
             restorable_files: saved.restorable_files,
+            conflicted: saved.conflicted,
         })
     }
 

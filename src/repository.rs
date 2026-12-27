@@ -1525,10 +1525,19 @@ pub struct InProgressOperation {
     /// step: `MERGE_MSG` without its comment lines for a merge, cherry-pick
     /// or revert, and the stopped commit's message for a rebase.
     pub message: Option<String>,
-    /// Distinct files with staged or unstaged edits beyond the operation's
-    /// own stopped tree (`AUTO_MERGE`, or `HEAD` when no `AUTO_MERGE` exists).
+    /// Files with staged or unstaged changes beyond the operation's own, or
+    /// beyond `HEAD` where the two can't be told apart ([`OperationBase`]).
     #[serde(default)]
     pub extra_changed_files: u32,
+}
+
+/// What the changes in a worktree stopped in an operation are compared with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationBase {
+    pub tree: String,
+    /// Whether this is the tree the operation left when it stopped. Otherwise
+    /// it is `HEAD`'s, and the operation's own changes are beyond it too.
+    pub left_by_operation: bool,
 }
 
 /// The longest `MERGE_MSG` adopted as a commit draft. Git writes the message

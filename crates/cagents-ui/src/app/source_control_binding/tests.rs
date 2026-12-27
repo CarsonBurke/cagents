@@ -278,6 +278,7 @@ fn aborting_with_saved_changes_offers_restore_in_the_notice() {
         report: None,
         snapshot: Some(snapshot.clone()),
         restorable_files: 2,
+        conflicted: Vec::new(),
     }));
 
     let (message, actions, _) = app.notice_row_says().expect("post-abort notice");
@@ -373,7 +374,7 @@ fn aborting_with_saved_changes_offers_restore_in_the_notice() {
 /// saved ones are offered beside the failure.
 #[test]
 fn an_abort_that_may_not_have_finished_still_offers_restore() {
-    use crate::repository::OperationKind;
+    use crate::repository::{MutationFailure, OperationKind};
     use crate::worktree_content::Snapshot;
 
     let mut app = super::super::tests::context_inspector_test_app(false);
@@ -403,12 +404,60 @@ fn an_abort_that_may_not_have_finished_still_offers_restore() {
             oid: "3".repeat(40),
         }),
         restorable_files: 1,
+        conflicted: Vec::new(),
     }));
 
     let (message, actions, _) = app.notice_row_says().expect("notice");
     assert!(message.contains("may not have finished"), "{message}");
     assert!(message.contains("1 file "), "{message}");
     assert_eq!(actions, vec!["Restore".to_owned()]);
+}
+
+/// Files that were still in conflict are named with a way to read them, and
+/// Restore is offered only when there is something else to put back.
+#[test]
+fn an_abort_names_the_conflicted_files_it_saved() {
+    use crate::repository::OperationKind;
+    use crate::worktree_content::Snapshot;
+
+    for (restorable_files, says, offered) in [
+        (0, "Your conflicted version of 1 file is saved.", vec![]),
+        (
+            2,
+            "Your changes in 2 files are saved.",
+            vec!["Restore".to_owned()],
+        ),
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        app.sidebar_model = sidebar::test_support::panel_model();
+        app.sidebar_state = sidebar::test_support::panel_state(&app.sidebar_model);
+        let key = app.sidebar_state.active_worktree().unwrap().clone();
+        app.active_workspace = Some(key.canonical_path.clone());
+        app.notices.clear();
+        let operation = app.begin_mutation(&key, MutationKind::Abort, None).unwrap();
+        drop(app.update(Message::SourceControlAborted {
+            key,
+            operation,
+            kind: OperationKind::Merge,
+            report: None,
+            snapshot: Some(Snapshot {
+                refname: "refs/cagents/snapshots/1003-abcdef123456".into(),
+                oid: "4".repeat(40),
+            }),
+            restorable_files,
+            conflicted: vec![path("a.rs")],
+        }));
+
+        let (message, actions, _) = app.notice_row_says().expect("notice");
+        assert!(message.contains(says), "{message}");
+        assert_eq!(actions, offered);
+        let entry = app.notices.recent().next().expect("logged abort notice");
+        let details = entry.notice.details.as_deref().unwrap_or_default();
+        assert!(
+            details.contains("git show 'refs/cagents/snapshots/1003-abcdef123456:a.rs'"),
+            "{details}"
+        );
+    }
 }
 
 /// Aborting with no edits beyond the operation's own keeps the plain abort
@@ -441,6 +490,7 @@ fn aborting_without_extra_changes_omits_restore_action() {
         report: None,
         snapshot: None,
         restorable_files: 0,
+        conflicted: Vec::new(),
     }));
 
     let (message, actions, _) = app.notice_row_says().expect("post-abort notice");

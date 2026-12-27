@@ -40,10 +40,12 @@ impl RepositoryReply {
                 outcome,
                 snapshot,
                 restorable_files,
+                conflicted,
             }) => Self::Aborted(AbortedOperation {
                 outcome: outcome.without_credentials(),
                 snapshot,
                 restorable_files,
+                conflicted,
             }),
             Self::PullRequestCreated(answer) => Self::PullRequestCreated(
                 answer.map(PullRequestCreationOutcome::without_credentials),
@@ -372,6 +374,7 @@ mod tests {
                 outcome: not_applied(),
                 snapshot: None,
                 restorable_files: 0,
+                conflicted: Vec::new(),
             }),
         ];
         replies.extend(mutations.map(RepositoryReply::Mutation));
