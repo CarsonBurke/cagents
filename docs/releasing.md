@@ -556,7 +556,8 @@ change", then the install instructions. The release workflow's draft takes
 the summary from the tagged commit, and `scripts/release publish` sets the body
 again from main's `website/releases.json` as it publishes, so a summary that
 lands after the tag still reaches the release; main without a summary gives
-none, whatever your checkout holds. Without a summary, the body starts with
+none, whatever your checkout holds. The summaries of the nightlies the release's
+notes cover too follow its own, as below. Without a summary, the body starts with
 the commit notes. A list the check refuses leaves the summary out of the
 draft, with a warning, and stops publication until main is fixed. A published
 release's body is never rewritten.
@@ -572,12 +573,29 @@ and the commit notes follow under "Every change"; without one, or with a list
 the check refuses (which it warns about), they are the commit notes alone.
 `scripts/release cut`, `build`, the release workflow and
 `scripts/build-release-linux` all write them this way, so the notes the cut
-prints are the ones that are signed. The release body replaces their summary
+prints are the ones that are signed. The release body replaces their summaries
 with main's.
 
-The commit notes list the changes since the highest earlier published stable
-release tag on origin (see [Abandoned tags](#abandoned-tags)); if that tag is
-on a maintenance branch, they start where the two histories diverged. `feat`,
+The notes cover what is new to most people: everything since the newest release
+that was offered to everybody when the tag was made. They pass over nightlies,
+and releases that were [taken back](#taking-a-release-back): whoever did have one
+reads a few changes again, but whoever did not would otherwise never hear of
+them. `cut`, `build` and `ship` ask GitHub which release that is, stop when they
+cannot, and write it into the message of the tag they make, as `Notes-since:
+vX.Y.Z` (or `none` for a first release). A pushed tag cannot change, so all that
+write the notes later agree, however many releases are offered or taken back in
+between. A nightly offered to everybody after the tag was made stays in the notes.
+A bundle qualified before its commit is tagged has notes since the tag before it;
+the release writes them again. Tags before 0.2.22 name no release, and their
+notes start at the tag before too, as they did.
+
+The summaries of the releases they pass over follow the release's own, newest
+first, each under "From vX.Y.Z", from the same `website/releases.json`. They may
+fill half of the 64 KiB limit; past that, a link to the website stands for the
+older ones. The website lists each release with its own summary either way.
+
+If the tag they start at is on a maintenance branch, the commit notes start
+where the two histories diverged. `feat`,
 `fix` and `perf` subjects go under New, Fixed and Faster, and every other
 subject under Changed, except `build`, `chore`, `ci`, `docs`, `refactor`,
 `revert`, `style` and `test` commits, `ci`, `docs`, `rehearsal`, `release`,
@@ -621,7 +639,8 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
    - writes the release notes an installed cagents shows before it updates
      (see [Release notes](#release-notes)). Pass `--notes FILE` to supply
      your own notes (at most 64 KiB);
-   - tags the commit `vVERSION` locally;
+   - tags the commit `vVERSION` locally, naming the release its notes start
+     after;
    - signs the metadata with KEY (or `CAGENTS_RELEASE_SIGNING_KEY`); touch the
      security key when it asks. Without a key, it prints the signing command
      (see [Signing](#signing)).
@@ -871,8 +890,7 @@ mise run release -- abandon VERSION --reason TEXT
 ```
 
 This opens and lands the pull request that starts the next patch version, lists
-the tag in `ABANDONED_TAGS` with the reason, which is public, so that the next
-release's notes start at the last one everybody was offered, and gives its
+the tag in `ABANDONED_TAGS` with the reason, which is public, and gives its
 summary in `website/releases.json` the next version, or the website would list a
 release nobody was offered. Once main has the repair, `ship` releases that
 version.
@@ -937,8 +955,8 @@ The `Release tags` ruleset forbids deleting or moving a `v*` tag, so a pushed
 tag whose release must not be published stays where it is.
 `mise run release -- abandon VERSION --reason TEXT` lets main go on with the next
 patch version and adds the tag, with the reason, to `ABANDONED_TAGS` in
-`scripts/release-metadata`, so the next release's notes start at the last
-published release. Publication already reads earlier releases from GitHub, so
+`scripts/release-metadata`, which keeps it from ever being offered to everybody.
+Publication already reads earlier releases from GitHub, so
 an abandoned tag is no one's build and no bridge. The list also takes the tag of
 a prerelease that [failed its canaries](#canaries), which remains published and
 an update source, but is no bridge.
@@ -1145,8 +1163,8 @@ bundle:
 
   It then looks for the complete bundle that **files** kept in a manual run on
   main of exactly this commit. Of that it takes only the metadata, which lists
-  every file's size and digest, and gives it the notes that the current tags
-  make. Without such a bundle, or if anything about this step fails, the jobs
+  every file's size and digest, and gives it the notes of
+  [this release](#release-notes). Without such a bundle, or if anything about this step fails, the jobs
   below make one in the tag's own run. If **publish** can't use the bundle that
   was found, delete the qualification run's `qualified-release-N` artifact and
   rerun all jobs of the tag's run, which then make their own.
@@ -1168,7 +1186,7 @@ bundle:
   such runs, reading at most ten attempts' jobs between them, and takes the
   newest qualification. It selects that attempt's unexpired artifact by ID,
   checks all Linux assets and checksums, including both AppImage names, and
-  generates notes from the current tags. When the prepared artifact is
+  writes the notes of [this release](#release-notes). When the prepared artifact is
   missing or fails verification, it builds, packages and smoke-tests the
   admitted commit with `scripts/build-release-linux`. A cold build and smoke
   took 96 minutes in a workflow rehearsal. Prepare Linux before pushing the

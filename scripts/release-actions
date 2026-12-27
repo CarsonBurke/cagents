@@ -188,6 +188,10 @@ require_desktop_source() {
     repository_git grep -q -E -e '^[[:space:]]+scripts/release-files make[[:space:]]' \
         "$commit" -- .github/workflows/release.yml \
         || fail "$commit predates the file lists every release has from 0.2.20 on; select a commit that makes them"
+    if version_after 0.2.22 "$version"; then return 0; fi
+    # The workflow writes the notes with the tagged commit's own scripts.
+    repository_git grep -q -F -e 'Notes-since: ' "$commit" -- scripts/release-metadata \
+        || fail "$commit would start its notes at the tag before it, not after the last release everybody was offered; select a newer commit"
 }
 
 # With --exclude-pre-releases, those that everybody was offered.
@@ -377,6 +381,12 @@ admit() {
     [[ $at_commit == "$trusted" ]] \
         || fail "src/update/release-keys.pub at $tag lists other keys than RELEASE_TRUSTED_KEYS; a change of trusted keys is signed locally with the security key"
     require_desktop_source "$sha" "$version"
+    # What the notes start after is decided when the tag is made, so that every
+    # attempt of every job writes the same. Without it, none could.
+    if ! version_after 0.2.22 "$version"; then
+        "$ROOT_DIR/scripts/release-metadata" notes-since --repository "$ROOT_DIR" --version "$version" --to "$sha" >/dev/null \
+            || fail "the notes of $tag could not be written (above); make the tag with scripts/release ship or cut"
+    fi
     notice "Admitted $tag ($sha) for signing in Actions."
     output sign=true
 }

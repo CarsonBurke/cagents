@@ -487,8 +487,9 @@ class ReleaseMetadata(unittest.TestCase):
         for subject in ("chore: bump", "fix(chat): keep drafts across a restart (#2)",
                         "feat(update)!: update from the app (#1)", "perf: draw less (#3)", "docs: explain"):
             git("commit", "-q", "--allow-empty", "-m", subject)
-        for tag in ("v1.2.9", "v1.2.11", "v1.2.12", "v1.2.11-rc1", "update-status"):
+        for tag in ("v1.2.9", "v1.2.12", "v1.2.11-rc1", "update-status"):
             git("tag", tag)
+        git("tag", "-a", "v1.2.11", "-m", "v1.2.11", "-m", "Notes-since: v1.2.10")
         expected = ("### New\n- Update from the app (#1)\n\n### Fixed\n"
                     "- Keep drafts across a restart (#2)\n\n### Faster\n- Draw less (#3)\n")
         for options in (("--from", "v1.2.10"), ("--version", "1.2.11")):
@@ -540,7 +541,7 @@ class ReleaseMetadata(unittest.TestCase):
         git("add", "website/releases.json")
         git("commit", "-q", "-m", "Summarize the release for the website (#2)")
         self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
-        git("tag", "v1.0.1")
+        git("tag", "-a", "v1.0.1", "-m", "v1.0.1", "-m", "Notes-since: v1.0.0")
         # Main may have moved on, or lost the entry: the tagged source decides.
         (repository / "website/releases.json").write_text("[]")
         git("commit", "-q", "-am", "Drop the summary")
@@ -610,6 +611,111 @@ class ReleaseMetadata(unittest.TestCase):
         head = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"], check=True,
                               capture_output=True, text=True).stdout.strip()
         self.assertIn(f"(https://github.com/CarsonBurke/cagents/compare/{head}...{head}).\n", combined)
+
+    def nightlies(self):
+        """A repository where v1.0.1 and v1.0.2 came after v1.0.0, and v1.0.3 is
+        released next, with its curated summaries; and what runs Git in it."""
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        git("tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        for patch_number, headline in ((1, "Attach files."), (2, "Search chats."), (3, "Share chats.")):
+            entries = json.loads(self.curated(repository).read_text()) if patch_number > 1 else []
+            self.curated(repository).write_text(json.dumps([
+                {"tag": f"v1.0.{patch_number}", "date": f"2026-01-0{patch_number}", "headline": headline,
+                 "new": [f"New in {patch_number}."]}, *entries]))
+            git("add", "website/releases.json")
+            self.commit(git, repository, f"Change {patch_number} (#{patch_number})", f"src/{patch_number}.rs")
+            if patch_number < 3:
+                git("tag", "-a", f"v1.0.{patch_number}", "-m", "a nightly", "-m", "Notes-since: v1.0.0")
+        return repository, git
+
+    @staticmethod
+    def curated(repository) -> Path:
+        (repository / "website").mkdir(exist_ok=True)
+        return repository / "website/releases.json"
+
+    def notes_of(self, repository, *options, version="1.0.3", check=True):
+        return run("notes", "--repository", str(repository), "--to", "HEAD", "--version", version, *options, check=check)
+
+    def test_notes_start_at_the_release_that_the_tag_names(self):
+        repository, git = self.nightlies()
+        every = "### Changed\n- Change 3 (#3)\n- Change 2 (#2)\n- Change 1 (#1)\n"
+        summaries = ("Share chats\\.\n\n### New\n- New in 3\\.\n\n"
+                     f"[Release notes for v1.0.3 on the website]({metadata.SITE_RELEASES}#v1.0.3)\n"
+                     "\n## From v1.0.2\n\nSearch chats\\.\n\n### New\n- New in 2\\.\n"
+                     "\n## From v1.0.1\n\nAttach files\\.\n\n### New\n- New in 1\\.\n")
+        # The preview before the tag is made, and everything after it, agree.
+        preview = self.notes_of(repository, "--since", "v1.0.0").stdout
+        self.assertEqual(preview, f"{summaries}\n## Every change\n\n{every}")
+        git("tag", "-a", "v1.0.3", "-m", "v1.0.3", "-m", "Notes-since: v1.0.0")
+        self.assertEqual(self.notes_of(repository).stdout, preview)
+        # The release body leads with the same summaries, from main's list.
+        self.assertEqual(run("summary", "--releases", str(self.curated(repository)), "--version", "1.0.3",
+                             "--repository", str(repository)).stdout, summaries)
+        self.assertEqual(metadata.commit_notes(preview, "1.0.3"), every)
+        # Without a summary of its own, or a change, they still come apart.
+        self.assertEqual(metadata.commit_notes(preview[preview.index("## From v1.0.2"):], "1.0.3"), every)
+        self.assertEqual(metadata.commit_notes(summaries[summaries.index("## From v1.0.2"):], "1.0.3"), "")
+        # What somebody wrote themselves is kept, though it has the same heading.
+        for opening in ("Read this first.\n", "## From us\n\nThanks.\n"):
+            self.assertEqual(metadata.commit_notes(f"{opening}\n## Every change\n\n{every}", "1.0.3"),
+                             f"{opening}\n## Every change\n\n{every}")
+        # A nightly offered to everybody before the tag is made is the start.
+        newer = self.notes_of(repository, "--since", "v1.0.2").stdout
+        self.assertNotIn("Search chats", newer)
+        self.assertTrue(newer.endswith("## Every change\n\n### Changed\n- Change 3 (#3)\n"), newer)
+
+    def test_notes_of_the_first_release_start_at_the_beginning(self):
+        repository, git = self.nightlies()
+        git("tag", "-a", "v1.0.3", "-m", "v1.0.3", "-m", "Notes-since: none")
+        printed = self.notes_of(repository).stdout
+        self.assertTrue(printed.startswith("Share chats"), printed)
+        self.assertNotIn("## From", printed)
+        self.assertIn("- Change 1 (#1)\n- Start\n", printed)
+
+    def test_notes_refuse_a_tag_that_does_not_say_where_they_start(self):
+        repository, git = self.nightlies()
+        for message, reason in (
+            (None, "doesn't say which release its notes start after"),
+            ("v1.0.3", "doesn't say which release its notes start after"),
+            ("Notes-since: v1.0.1\nNotes-since: v1.0.0", "names more than one release"),
+            ("Notes-since: v1.0.3", "cannot start after 'v1.0.3'"),
+            ("Notes-since: main", "cannot start after 'main'"),
+            ("Notes-since: v0.9.0", "start after v0.9.0, which is not among the tags here"),
+        ):
+            with self.subTest(message):
+                git("tag", "-f", *(("-a", "-m", message) if message else ()), "v1.0.3")
+                refused = self.notes_of(repository, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(refused.stdout, "")
+                self.assertIn(reason, refused.stderr)
+        # What is told where they start doesn't need the tag.
+        git("tag", "-f", "v1.0.3")
+        self.assertIn("## From v1.0.2", self.notes_of(repository, "--since", "v1.0.0").stdout)
+
+    def test_a_tag_from_before_0_2_22_has_notes_since_the_tag_before_it(self):
+        repository, git = self.repository()
+        for version in ("0.2.2", "0.2.3", "0.2.21", "0.2.22"):
+            git("commit", "-q", "--allow-empty", "-m", f"feat: what {version} brings")
+            git("tag", "-a", f"v{version}", "-m", f"v{version}")
+        for version, before in (("0.2.3", "0.2.2"), ("0.2.21", "0.2.3")):
+            with self.subTest(version):
+                options = ("--repository", str(repository), "--to", f"v{version}", "--version", version)
+                self.assertEqual(run("notes", *options).stdout, f"### New\n- What {version} brings\n")
+                self.assertEqual(run("notes-since", *options).stdout, f"v{before}\n")
+        refused = self.notes_of(repository, version="0.2.22", check=False)
+        self.assertIn("the tag v0.2.22 doesn't say which release its notes start after", refused.stderr)
+
+    def test_the_summaries_of_many_nightlies_leave_room_for_the_changes(self):
+        entries = [{"tag": f"v1.0.{number}", "date": "2026-01-02", "headline": f"Headline {number}.",
+                    "new": ["A long item " + "x" * 250 + "."] * 5} for number in range(60, 0, -1)]
+        text = metadata.render_summary(metadata.checked_summaries(json.dumps(entries), "here"), "1.0.60", "v1.0.0")
+        self.assertLess(len(text.encode()), metadata.SUMMARIES_LIMIT + 200)
+        self.assertGreater(len(text.encode()), metadata.SUMMARIES_LIMIT - 2000)
+        headings = [line for line in text.splitlines() if line.startswith("## ")]
+        self.assertEqual(headings[0], "## From v1.0.59")
+        self.assertRegex(headings[-1], r"^## From v1\.0\.\d+ and before$")
+        self.assertTrue(text.endswith(f"\n\n[Release notes on the website]({metadata.SITE_RELEASES})\n"), text[-200:])
 
     def test_notes_skip_a_tag_that_was_never_published(self):
         repository, git = self.repository()
