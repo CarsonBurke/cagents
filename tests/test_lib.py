@@ -214,10 +214,12 @@ class TestLib(unittest.TestCase):
             (self.root / name).mkdir(mode=0o700)
         (self.root / "crates/cagents-ui").mkdir(parents=True)
         (self.root / "crates/cagents-ui-accounts").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-automation").mkdir(parents=True)
         (self.root / "crates/cagents-ui-composer").mkdir(parents=True)
         (self.root / "crates/cagents-ui-kit").mkdir(parents=True)
         (self.root / "crates/cagents-ui-settings").mkdir(parents=True)
         (self.root / "crates/cagents-ui-transcript").mkdir(parents=True)
+        (self.root / "crates/cagents-ui-work").mkdir(parents=True)
         (self.root / "crates/cagents-window-keeper").mkdir(parents=True)
         (self.root / "crates/cagents-host").mkdir(parents=True)
         (self.root / "crates/cagents-chat-host").mkdir(parents=True)
@@ -357,7 +359,7 @@ class TestLib(unittest.TestCase):
         for lane, profile in (("cli", None), ("shared-cli", None), ("host", "dev-runtime"), ("chat-host", None), ("terminal-host", None), ("shared-host", None),
                               ("storage-host", None), ("storage-ui", None),
                               ("os", None), ("os-host", None), ("os-ui", None),
-                              ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None),
+                              ("shared-ui", "test"), ("ui", None), ("ui-accounts", None), ("ui-automation", None), ("ui-composer", None), ("ui-kit", None), ("ui-settings", None), ("ui-transcript", None), ("ui-work", None),
                               ("terminal-client", None), ("terminal-client-ui", None), ("ui-terminal", None), ("window-keeper", None)):
             with self.subTest(lane=lane):
                 self.clear()
@@ -365,15 +367,15 @@ class TestLib(unittest.TestCase):
                 result = self.invoke(lane, "module::one", "--test-threads", "2", *extra)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 events = self.events()
-                package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-accounts": "cagents-ui-accounts", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit",
+                package = {"cli": "cagents-cli", "host": "cagents-host", "chat-host": "cagents-chat-host", "terminal-host": "cagents-terminal-host", "ui": "cagents-ui", "ui-accounts": "cagents-ui-accounts", "ui-automation": "cagents-ui-automation", "ui-composer": "cagents-ui-composer", "ui-kit": "cagents-ui-kit",
                            "terminal-client": "cagents-terminal-client", "terminal-client-ui": "cagents-terminal-client", "ui-terminal": "cagents-ui-terminal",
                            "storage-host": "cagents-window-store", "storage-ui": "cagents-window-store",
                            "os": "cagents-os", "os-host": "cagents-os", "os-ui": "cagents-os",
-                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript",
+                           "ui-settings": "cagents-ui-settings", "ui-transcript": "cagents-ui-transcript", "ui-work": "cagents-ui-work",
                            "window-keeper": "cagents-window-keeper"}.get(lane, "cagents")
                 options = ["--locked", "--no-default-features", "--manifest-path",
                            str(self.root / "Cargo.toml"), "--package", package, "--lib"]
-                options += {"ui-kit": ["--features", "default,test-support,tokio/signal,cagents-window-store/test-support"],
+                options += {"ui-kit": ["--features", "default,test-support,tokio/signal"],
                             "ui-transcript": ["--features", "default,test-support"],
                             "shared-host": ["--features", "host"],
                             "shared-ui": ["--features", "ui"],
@@ -688,8 +690,8 @@ class TestLib(unittest.TestCase):
                           "--package", "cagents-chat-host", "--package", "cagents-terminal-host", "--package", "cagents-stage", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store", "--package", "cagents-host", "--package", "ghostty-vt", "--package", "ghostty-vt-sys",
                           "--features", "cagents/host"],
                  "shared-ui": ["--locked", "--no-default-features", "--package", "cagents", "--package", "cagents-os", "--package", "cagents-ids", "--package", "cagents-install", "--package", "cagents-repository",
-                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
-                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
+                               "--package", "cagents-ui", "--package", "cagents-ui-accounts", "--package", "cagents-ui-automation", "--package", "cagents-ui-composer", "--package", "cagents-ui-kit", "--package", "cagents-terminal-client", "--package", "cagents-work-client", "--package", "cagents-ui-terminal",
+                               "--package", "cagents-ui-settings", "--package", "cagents-ui-transcript", "--package", "cagents-ui-work", "--package", "cagents-git-watch", "--package", "cagents-source-control", "--package", "cagents-conversation-history", "--package", "cagents-fixture-workspace", "--package", "cagents-window-store",
                                "--package", "cagents-browser-import", "--package", "cagents-iced-contracts", "--package", "cagents-cosmic-text-contracts", "--package", "iced_wgpu", "--features", "cagents/ui"]}
         lanes["shared-cli"] = lanes["terminal-client"] = lanes["os"] = lanes["cli"]
         lanes["shared-host"] = lanes["chat-host"] = lanes["terminal-host"] = lanes["host"]
@@ -697,9 +699,11 @@ class TestLib(unittest.TestCase):
         lanes["ui"] = lanes["ui-kit"] = lanes["terminal-client-ui"] = lanes["ui-terminal"] = lanes["shared-ui"]
         lanes["storage-ui"] = lanes["os-ui"] = lanes["shared-ui"]
         lanes["ui-accounts"] = ["--locked", "--no-default-features", "--package", "cagents-ui-accounts"]
+        lanes["ui-automation"] = ["--locked", "--no-default-features", "--package", "cagents-ui-automation"]
         lanes["ui-composer"] = ["--locked", "--no-default-features", "--package", "cagents-ui-composer"]
         lanes["ui-settings"] = ["--locked", "--no-default-features", "--package", "cagents-ui-settings"]
         lanes["ui-transcript"] = ["--locked", "--no-default-features", "--package", "cagents-ui-transcript"]
+        lanes["ui-work"] = ["--locked", "--no-default-features", "--package", "cagents-ui-work"]
         for lane, selection in lanes.items():
             with self.subTest(lane=lane):
                 (self.root / "checked.jsonl").unlink(missing_ok=True)

@@ -10,7 +10,7 @@ use cagents::{
 };
 use cagents_ui_kit::{
     design::{self, space},
-    dictation, interaction,
+    interaction,
     settings_widgets::{self, Group, Setting, field as setting_field, group as settings_group},
     sidebar,
     ui_controls::{self, Icon, sentence},
@@ -2450,6 +2450,16 @@ fn terminal_theme_choice<'a>(selected: &str, has_custom: bool) -> Setting<'a, Ac
     .keywords("color theme colors terminal_theme custom_terminal_theme")
 }
 
+fn chosen_dictation_model(id: &str) -> &'static cagents_dictate::catalog::Model {
+    cagents_dictate::catalog::find(id)
+        .or_else(|| cagents_dictate::catalog::find(cagents_dictate::catalog::DEFAULT))
+        .expect("the default model is in the catalog")
+}
+
+fn megabytes(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
 /// Dictation: which speech model, downloading or removing it, and whether
 /// stopping sends. None where this copy of cagents cannot dictate.
 fn dictation_group<'a>(
@@ -2461,7 +2471,7 @@ fn dictation_group<'a>(
     if !dictation.available {
         return None;
     }
-    let chosen = dictation::chosen_model(&draft.dictation_model);
+    let chosen = chosen_dictation_model(&draft.dictation_model);
     let rows: Vec<Element<'a, Action>> = catalog::MODELS
         .iter()
         .map(|model| {
@@ -2471,13 +2481,11 @@ fn dictation_group<'a>(
                 .downloading
                 .filter(|(id, _, _)| *id == model.id)
                 .map(|(_, done, total)| (done, total));
-            let size = dictation::megabytes(model.size());
+            let size = megabytes(model.size());
             let status = match downloading {
-                Some((done, total)) if total > 0 => format!(
-                    "Downloading {} of {} MB",
-                    dictation::megabytes(done),
-                    dictation::megabytes(total)
-                ),
+                Some((done, total)) if total > 0 => {
+                    format!("Downloading {} of {} MB", megabytes(done), megabytes(total))
+                }
                 Some(_) => "Downloading…".to_owned(),
                 None if installed => format!("Downloaded, {size} MB"),
                 None => format!("{size} MB to download"),

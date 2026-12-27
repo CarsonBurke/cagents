@@ -412,7 +412,7 @@ pub(super) fn toned_icon<'a, Message: 'a>(
     toned_icon_sized(icon_name, tone, ROW_ICON_SIZE)
 }
 
-pub(crate) fn toned_icon_sized<'a, Message: 'a>(
+pub fn toned_icon_sized<'a, Message: 'a>(
     icon_name: Icon,
     tone: BadgeTone,
     size: u16,
@@ -1343,7 +1343,7 @@ pub fn workspace_rows<'a>(
 }
 
 /// A search query in the form row matchers compare it in.
-pub(crate) fn fold_query(query: &str) -> Box<str> {
+pub fn fold_query(query: &str) -> Box<str> {
     fold(query.trim())
 }
 

@@ -27,7 +27,6 @@ bench = false
 
 [dependencies]
 cagents = { path = "../..", default-features = false, features = ["ui"] }
-cagents-dictate = { path = "../cagents-dictate" }
 yaml-rust.workspace = true
 regex.workspace = true
 unicode-casefold.workspace = true
@@ -108,7 +107,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 
 [dev-dependencies]
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
-cagents-window-store = { path = "../cagents-window-store", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
 tokio = { workspace = true, features = ["test-util"] }

@@ -4991,7 +4991,7 @@ pub(super) struct ChannelContextCommand(
 pub(super) const MARK_READ_LABEL: &str = "Mark as read";
 
 /// What a row's menu calls settling what its stopped chats left unfinished.
-pub(crate) const MARK_DONE_LABEL: &str = "Mark as done";
+pub const MARK_DONE_LABEL: &str = "Mark as done";
 
 /// What a channel's menu calls putting back the tabs of its chats that go on
 /// without one.

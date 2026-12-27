@@ -79,7 +79,7 @@ mod state;
 mod worktree_panel;
 #[cfg(test)]
 use context_menus::{file_row_key, new_entry_commands};
-pub(crate) use project_list::MARK_DONE_LABEL;
+pub use project_list::MARK_DONE_LABEL;
 #[cfg(test)]
 use project_list::{
     CardContextCommand, ChannelContextCommand, ChannelMenuCommand, ContextCommand,
@@ -979,7 +979,7 @@ pub enum GitHubOffer {
 
 impl GitHubOffer {
     /// The reason for a refusal, naming the `device` it is to be fixed on.
-    pub(crate) fn refusal(self, device: Option<&str>) -> Option<String> {
+    pub fn refusal(self, device: Option<&str>) -> Option<String> {
         match (self, device) {
             (Self::Refused(reason), Some(device)) => Some(format!("On {device}: {reason}")),
             (Self::Refused(reason), None) => Some(reason.to_owned()),
@@ -1931,7 +1931,7 @@ impl SidebarProject {
 
     /// Whether a query, folded by [`fold_query`], finds this row as the
     /// sidebar search does.
-    pub(crate) fn matches(&self, folded_query: &str) -> bool {
+    pub fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
 
@@ -2319,13 +2319,13 @@ impl SidebarWorktree {
 
     /// Whether a query, folded by [`fold_query`], finds this row as the
     /// sidebar search does.
-    pub(crate) fn matches(&self, folded_query: &str) -> bool {
+    pub fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
 
     /// How well a folded query finds this row, lower first; `None` when it
     /// does not.
-    pub(crate) fn search_rank(&self, query: &str) -> Option<usize> {
+    pub fn search_rank(&self, query: &str) -> Option<usize> {
         search_score(&self.chrome.folded_label, query)
             .into_iter()
             .chain(
@@ -2934,7 +2934,7 @@ impl SidebarPullRequest {
     // Keep the last remote facts for a later refresh or reopening, but do not
     // present them as outstanding work after the pull request has finished,
     // or as current once no recent read confirms them.
-    pub(crate) fn review_requested(&self) -> bool {
+    pub fn review_requested(&self) -> bool {
         let state = self.state.unwrap_or(WorktreePullRequestState::Open);
         self.needs_review
             && !self.is_terminal()
@@ -2942,7 +2942,7 @@ impl SidebarPullRequest {
             && self.review_holds.shows(state)
     }
 
-    pub(crate) fn active_checks(&self) -> Option<CheckStatus> {
+    pub fn active_checks(&self) -> Option<CheckStatus> {
         let state = self.state.unwrap_or(WorktreePullRequestState::Open);
         (!self.is_terminal() && !self.state_lapsed() && self.checks_holds.shows(state))
             .then_some(self.checks)

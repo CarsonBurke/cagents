@@ -1785,7 +1785,7 @@ fn composer_key_binding_for(
     ) {
         return Some(text_editor::Binding::Unfocus);
     }
-    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+    crate::text_selection::deletion_for(&press, selected, macos)
         .or_else(|| text_editor::Binding::from_key_press(press))
 }
 
@@ -1807,7 +1807,7 @@ fn draft_key_binding_for(
     ) {
         return Some(text_editor::Binding::Custom(Action::CloseDraft));
     }
-    crate::repository_widget::text_editor::deletion_for(&press, selected, macos)
+    crate::text_selection::deletion_for(&press, selected, macos)
         .or_else(|| text_editor::Binding::from_key_press(press))
 }
 

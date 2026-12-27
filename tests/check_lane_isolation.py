@@ -21,7 +21,9 @@ VARS = {
     "transcript": "--no-default-features --package cagents-ui-transcript",
     "settings": "--no-default-features --package settings",
     "accounts": "--no-default-features --package cagents-ui-accounts",
+    "automation": "--no-default-features --package automation",
     "composer": "--no-default-features --package composer",
+    "work": "--no-default-features --package work",
     "dictate": "--no-default-features --package dictate",
     "browser_import": "--no-default-features --package browser-import",
     "cef": "--no-default-features --package browser-host --features engine",
@@ -83,7 +85,13 @@ class LaneIsolationTests(unittest.TestCase):
         self.package("crates/accounts", "cagents-ui-accounts", dependencies={
             "cagents": '{ path = "../..", default-features = false }',
         })
+        self.package("crates/automation", "automation", dependencies={
+            "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
+        })
         self.package("crates/composer", "composer", dependencies={
+            "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
+        })
+        self.package("crates/work", "work", dependencies={
             "cagents": '{ path = "../..", default-features = false, features = ["ui"] }',
         })
         self.package("crates/transcript", "cagents-ui-transcript", dependencies={
@@ -97,7 +105,7 @@ class LaneIsolationTests(unittest.TestCase):
         (path / "src/lib.rs").write_text("")
         manifest = ""
         if workspace:
-            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/composer", "crates/transcript", "crates/browser-host", "crates/browser-import"]\n'
+            manifest += ('[workspace]\nmembers = [".", "crates/cagents-cli", "crates/cagents-host", "crates/cagents-ui", "crates/editor", "crates/dictate", "crates/settings", "crates/accounts", "crates/automation", "crates/composer", "crates/transcript", "crates/work", "crates/browser-host", "crates/browser-import"]\n'
                          'resolver = "3"\n\n')
         manifest += f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
         if features is not None:
@@ -228,7 +236,7 @@ class LaneIsolationTests(unittest.TestCase):
 
     def test_isolated_ui_packages_must_not_test_through_the_application(self):
         # A dev-dependency can pull the application into a narrow test lane.
-        for lane in ("settings", "transcript", "accounts", "composer"):
+        for lane in ("settings", "transcript", "accounts", "automation", "composer", "work"):
             with self.subTest(lane=lane):
                 manifest = self.root / f"crates/{lane}/Cargo.toml"
                 original = manifest.read_text()
@@ -284,8 +292,8 @@ class LaneIsolationTests(unittest.TestCase):
             "ui-accounts": ("cagents-ui-accounts", ()),
             **dict.fromkeys(("host", "chat-host", "terminal-host", "source-control", "conversation-history",
                              "storage-host"), ("cagents-host", ())),
-            "ui": ("cagents-ui", ()), "ui-composer": ("composer", ()), "ui-kit": ("settings", ()),
-            "ui-settings": ("settings", ()), "ui-transcript": ("cagents-ui-transcript", ()), **replaced,
+            "ui": ("cagents-ui", ()), "ui-automation": ("automation", ()), "ui-composer": ("composer", ()), "ui-kit": ("settings", ()),
+            "ui-settings": ("settings", ()), "ui-transcript": ("cagents-ui-transcript", ()), "ui-work": ("work", ()), **replaced,
         }
         lanes = {name: (package, None, ("--features", ",".join(features)) if features else ())
                  for name, (package, features) in commands.items()}
@@ -294,7 +302,7 @@ class LaneIsolationTests(unittest.TestCase):
         })
         workspace = self.root / "Cargo.toml"
         workspace.write_text(workspace.read_text().replace('members = [', 'members = ["crates/cagents-ui-kit", ', 1))
-        for user in ("cagents-ui", "editor", "settings", "composer", "transcript"):
+        for user in ("cagents-ui", "editor", "settings", "automation", "composer", "transcript", "work"):
             manifest = self.root / f"crates/{user}/Cargo.toml"
             manifest.write_text(manifest.read_text() + 'cagents-ui-kit = { path = "../cagents-ui-kit" }\n')
         (self.root / "scripts").mkdir()
