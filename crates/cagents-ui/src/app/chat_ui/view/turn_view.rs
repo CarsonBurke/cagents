@@ -2111,14 +2111,6 @@ impl Runtime {
                 };
                 list.push((row.key, queue_row(row, ends)));
             }
-            if self.snapshot.queued_messages.len() == chat::QueuedMessage::LIMIT {
-                list.push((
-                    queue_row_key("limit", &[]),
-                    widget::container(design::caption("Showing the first 128 queued messages"))
-                        .padding([step::GAP_XS, step::GAP_S])
-                        .into(),
-                ));
-            }
             // A row passing the list's foot fades out rather than being cut.
             // The rows keep the scrollbar's rail clear inside their own fill,
             // which spans the queue.

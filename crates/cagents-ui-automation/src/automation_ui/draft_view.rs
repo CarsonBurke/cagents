@@ -506,7 +506,7 @@ impl Draft {
         // is one, and those that answer requests only read.
         if !self.stewards() && !self.answers_prompts() {
             column = column.push(crate::design::caption(
-                "Runs work directly in the project or worktree chosen here, as it is when they start, including any uncommitted changes.",
+                "Runs work in this checkout itself, uncommitted changes included.",
             ));
         }
         column.into()
@@ -567,58 +567,54 @@ impl Draft {
     ) -> Element<'a, Action> {
         let offered = self.offered_providers(turned_off);
         let accounts = self.account_choices();
+        let account = match self.account {
+            DraftAccount::Auto => None,
+            DraftAccount::Listed(_) if self.may_leave_account() => Some(
+                "Runs may move to another account when this one is out of usage. Choose it again to keep them on it.",
+            ),
+            DraftAccount::Listed(_) => {
+                Some("Every run stays on this account, and waits while it is out or signed out.")
+            }
+            DraftAccount::Gone => Some("The account it was saved with is no longer listed."),
+        };
         widget::column::with_children(vec![
-            form_row("Agent", crate::ui_controls::field::select(
-                offered
-                    .iter()
-                    .map(|index| AUTOMATION_PROVIDERS[*index].label())
-                    .collect::<Vec<_>>(),
-                offered.iter().position(|index| *index == self.provider),
-                move |choice| Action::Provider(offered[choice]),
-            )
-            .name("Agent")),
-            form_row("Account", crate::ui_controls::field::select(
-                accounts
-                    .iter()
-                    .map(|account| match account {
-                        DraftAccount::Listed(index) => self.accounts[*index].label.clone(),
-                        DraftAccount::Auto | DraftAccount::Gone => AUTO.to_owned(),
-                    })
-                    .collect::<Vec<_>>(),
-                accounts.iter().position(|account| *account == self.account),
-                Action::Account,
-            )
-            .name("Account")),
-            crate::design::caption(match self.account {
-                DraftAccount::Auto => {
-                    "cagents picks each run's account by the usage each has left. Your default account, if you set one, comes first while it has usage. New chats always use an account set for the project; a chat that continues keeps its own."
-                }
-                DraftAccount::Listed(_) if self.may_leave_account() => {
-                    "Runs may move to another account when this one is out of usage. Choose it again to keep them on it."
-                }
-                DraftAccount::Listed(_) => {
-                    "Every run stays on this account, and waits while it is out or signed out."
-                }
-                DraftAccount::Gone => "The account it was saved with is no longer listed.",
-            })
-            .into(),
-            self.model_picker(models),
-            self.effort_picker(models),
+            form_row(
+                "Agent",
+                crate::ui_controls::field::select(
+                    offered
+                        .iter()
+                        .map(|index| AUTOMATION_PROVIDERS[*index].label())
+                        .collect::<Vec<_>>(),
+                    offered.iter().position(|index| *index == self.provider),
+                    move |choice| Action::Provider(offered[choice]),
+                )
+                .name("Agent"),
+            ),
+            form_row(
+                "Account",
+                crate::ui_controls::field::select(
+                    accounts
+                        .iter()
+                        .map(|account| match account {
+                            DraftAccount::Listed(index) => self.accounts[*index].label.clone(),
+                            DraftAccount::Auto | DraftAccount::Gone => AUTO.to_owned(),
+                        })
+                        .collect::<Vec<_>>(),
+                    accounts.iter().position(|account| *account == self.account),
+                    Action::Account,
+                )
+                .name("Account"),
+            ),
         ])
+        .push_maybe(account.map(crate::design::caption))
+        .push(self.model_picker(models))
+        .push_maybe(self.effort_picker(models))
         .spacing(space::S)
         .into()
     }
 
     fn name_field(&self) -> Element<'_, Action> {
-        let suggested = self.suggested_name();
-        let unnamed = self.name.trim().is_empty() && !suggested.is_empty();
-        let mut name =
-            widget::column::with_children(vec![input("Name", suggested, &self.name, Field::Name)])
-                .spacing(space::S);
-        if unnamed {
-            name = name.push(crate::design::caption("Leave empty to use this name."));
-        }
-        name.into()
+        input("Name", self.suggested_name(), &self.name, Field::Name)
     }
 
     /// How its runs are started, and a new automation's name.
@@ -627,14 +623,14 @@ impl Draft {
         if self.base.is_none() {
             runs = runs.push(self.name_field());
         }
-        let (same, otherwise) = match self.surface {
+        let (same, taken_over) = match self.surface {
             Surface::Chat => (
                 "Continue in the same chat",
-                "Otherwise each run starts a new chat. If you take over the chat, the next run starts a new one too.",
+                "If you take over the chat, the next run starts a new one.",
             ),
             Surface::Terminal => (
                 "Continue in the same terminal",
-                "Otherwise each run starts a new terminal. Runs don't continue in an agent you have taken over.",
+                "If you take over the terminal, the next run starts a new one.",
             ),
         };
         if !self.stewards() {
@@ -644,7 +640,7 @@ impl Draft {
                         .label(same)
                         .on_toggle(Action::Reuse),
                 )
-                .push(crate::design::caption(otherwise));
+                .push_maybe(self.reuse.then(|| crate::design::caption(taken_over)));
         }
         if self.reuses() {
             let times = self.reuse_times();
@@ -660,17 +656,16 @@ impl Draft {
             ));
         }
         if self.takes_precheck() {
-            runs = runs
-                .push(
-                    crate::ui_controls::field::checkbox(self.precheck)
-                        .label("Run a command first")
-                        .on_toggle(Action::Precheck),
-                )
-                .push(crate::design::caption(
-                    "If the command fails, the agent isn't started. It runs in the project or worktree.",
-                ));
+            runs = runs.push(
+                crate::ui_controls::field::checkbox(self.precheck)
+                    .label("Run a command first")
+                    .on_toggle(Action::Precheck),
+            );
             if self.precheck {
                 runs = runs
+                    .push(crate::design::caption(
+                        "If the command fails, the agent isn't started. It runs in the project or worktree.",
+                    ))
                     .push(
                         crate::ui_controls::field::editor("Command to run first", &self.shell)
                             .on_action(Action::Shell)
@@ -746,7 +741,7 @@ impl Draft {
             })
     }
 
-    pub(super) fn effort_picker<'a>(&'a self, models: &'a Models) -> Element<'a, Action> {
+    pub(super) fn effort_picker<'a>(&'a self, models: &'a Models) -> Option<Element<'a, Action>> {
         self.launch
             .effort_picker(self.models(models), Action::Effort)
     }
