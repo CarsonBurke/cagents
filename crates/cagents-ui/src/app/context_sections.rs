@@ -439,8 +439,6 @@ struct Pane<'a> {
     /// Whether the controls take a line of their own beneath the title, as
     /// they do where the workspace section heads a card too narrow for both.
     wraps: bool,
-    /// The dense control slots `controls` take, a switch one for each view.
-    slots: usize,
     body: Option<Element<'a, Message>>,
 }
 
@@ -467,14 +465,9 @@ pub(super) fn section_chevron_id(card: CardId, section: Section) -> widget::Id {
 /// button's inset included.
 const HEADER_TITLE_ROOM: f32 = 76.0;
 
-/// The control slots the card's menu, its toggle and the fold's chevron take
-/// from the workspace section's own controls where that section heads it.
-const HEAD_SLOTS: usize = 3;
-
-/// The room the card's own header keeps for what it names, the checkout or
-/// the device, its chevron included, from the actions on it: enough for a
-/// branch to be read.
-const HEAD_TITLE_ROOM: f32 = 120.0;
+/// The control slots the card's toggle and the fold's chevron take from the
+/// workspace section's own controls where that section heads it.
+const HEAD_SLOTS: usize = 2;
 
 /// The width of a header's row of controls in an inspector `width` wide.
 fn header_row(width: f32) -> f32 {
@@ -486,22 +479,6 @@ fn header_row(width: f32) -> f32 {
 fn header_slots(width: f32) -> usize {
     let slots = (header_row(width) - HEADER_TITLE_ROOM) / (design::DENSE_ROW_HEIGHT + space::XXS);
     slots.max(1.0) as usize
-}
-
-/// How many of the actions on the pane's folder, its menu included, fit in
-/// the card's header in an inspector `width` wide beside `slots` of a
-/// section's own controls, a switch taking one for each view it offers,
-/// while the title keeps its room, its chevron and the toggle theirs. The
-/// actions are as large as the toggle; a section's controls are dense.
-fn head_room(width: f32, slots: usize) -> usize {
-    use super::pane_inspector::{CARD_GAP, CARD_PADDING};
-    let dense = design::DENSE_ROW_HEIGHT + space::XXS;
-    let action = design::PRIMARY_CONTROL_SIZE + space::XXS;
-    // The card's leading gap and the header's padding; the toggle ends the
-    // row at the padding's edge.
-    let row = width - CARD_GAP - 2.0 * CARD_PADDING;
-    let free = row - HEAD_TITLE_ROOM - space::XS - design::PRIMARY_CONTROL_SIZE;
-    ((free - slots as f32 * dense) / action).max(1.0) as usize
 }
 
 /// The card's first line: what it is about, then its controls together at the
@@ -1247,8 +1224,8 @@ impl Cagents {
 
     /// The Environment section's header where it heads the card: the device
     /// the pane works on, or, on this computer, the folder it is in, whose
-    /// disclosure lists the project, folder and branch beneath, then the
-    /// actions on the pane's folder, and `toggle`. It has no grip: the
+    /// disclosure lists the project, folder and branch beneath, then
+    /// `toggle`, over the actions on the pane's folder. It has no grip: the
     /// section always heads the inspector.
     fn environment_header<'a>(
         &'a self,
@@ -1281,18 +1258,19 @@ impl Cagents {
             open,
             Action::Toggle(Section::Environment),
         );
-        let room = head_room(self.pane_inspector_width(card), 0);
-        let mut cluster = self.inspector_bar(card, None, room);
-        cluster.extend(toggle);
-        head_row(disclosure, cluster)
+        widget::column::with_children(vec![
+            head_row(disclosure, toggle.into_iter().collect()),
+            self.inspector_bar(card, None),
+        ])
+        .width(Length::Fill)
+        .into()
     }
 
     /// The workspace section's header where it heads the card: the branch,
-    /// which folds the section, the section's controls, then the actions on
-    /// the pane's folder and `toggle`. The section's controls take a second
-    /// line where the first has no room for them beside the branch, the view
-    /// switch leading it; the actions the first has no room for go into the
-    /// menu.
+    /// which folds the section, the section's controls and `toggle`, over
+    /// the actions on the pane's folder. The section's controls take a line
+    /// of their own beneath, over what they arrange, where the first has no
+    /// room for them beside the branch, the view switch leading it.
     fn workspace_head<'a>(
         &'a self,
         card: CardId,
@@ -1334,20 +1312,19 @@ impl Cagents {
         );
         let details = self.context_sections.is_open(Section::Environment);
         let mut controls = pane.controls;
-        let width = self.pane_inspector_width(card);
+        let bar = self.inspector_bar(card, Some(details));
         if !pane.wraps {
-            let room = head_room(width, pane.slots);
-            controls.extend(self.inspector_bar(card, Some(details), room));
             controls.extend(toggle);
-            return head_row(disclosure, controls);
+            return widget::column::with_children(vec![head_row(disclosure, controls), bar])
+                .width(Length::Fill)
+                .into();
         }
-        let mut cluster = self.inspector_bar(card, Some(details), head_room(width, 0));
-        cluster.extend(toggle);
         // The switch at the leading edge, what acts on the view it shows at
         // the trailing one.
         controls.insert(1, iced::widget::Space::new().width(Length::Fill).into());
         widget::column::with_children(vec![
-            head_row(disclosure, cluster),
+            head_row(disclosure, toggle.into_iter().collect()),
+            bar,
             widget::container(
                 widget::row::with_children(controls)
                     .spacing(space::XXS)
@@ -1613,7 +1590,6 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
-            slots: 0,
             body: open.then(|| self.environment_section(card, elsewhere.is_some())),
         }
     }
@@ -1706,7 +1682,6 @@ impl Cagents {
             controls: Vec::new(),
             revealed: Some(self.work_header_controls(card)),
             wraps: false,
-            slots: 0,
             body: open.then(|| self.work_list(card, false)),
         }
     }
@@ -1820,7 +1795,6 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
-            slots: 0,
             body: open.then(|| runtime.agents_view(&|agent| self.closed_agent_reopens(agent))),
         })
     }
@@ -1846,7 +1820,6 @@ impl Cagents {
             controls: runtime.schedule_stop_all(now).into_iter().collect(),
             revealed: None,
             wraps: false,
-            slots: 0,
             body: open.then(|| runtime.scheduled_view(now)),
         })
     }
@@ -1869,7 +1842,6 @@ impl Cagents {
             controls: Vec::new(),
             revealed: None,
             wraps: false,
-            slots: 0,
             body: open.then(|| self.work_list(card, true)),
         }
     }
@@ -2008,8 +1980,6 @@ impl Cagents {
         }
         let panel = (shows_panel && view != WorkspaceView::Search)
             .then(|| self.workspace_panel_for(card, view, source));
-        // The spinner, while a read or a change runs, if it leads the controls.
-        let mut spinner = 0;
         if let Some(panel) = panel {
             if let Some((branch, about)) = panel.title {
                 spoken = Some(format!("{title}, {branch}"));
@@ -2030,7 +2000,6 @@ impl Cagents {
                     busy,
                 ));
             }
-            spinner = leading.len();
             let map_action = move |action| Message::InspectorSidebar(card, action);
             // The card's menu copies the branch of the pane's own checkout.
             let mut copy_branch = panel
@@ -2097,14 +2066,6 @@ impl Cagents {
                     .into(),
             );
         }
-        // The spinner comes and goes with every read, so it never moves an
-        // action into the menu and back: it takes the title's room.
-        let taken = controls.len() - spinner
-            + match (choice, whole_switch) {
-                (false, _) => 0,
-                (true, true) => views.len(),
-                (true, false) => 1,
-            };
         let switch = switch(whole_switch);
         if wraps {
             controls.splice(0..0, switch);
@@ -2149,7 +2110,6 @@ impl Cagents {
             controls,
             revealed: None,
             wraps,
-            slots: taken,
             body,
         }
     }
@@ -2334,7 +2294,6 @@ impl Cagents {
                     .collect(),
                 revealed: None,
                 wraps: false,
-                slots: 0,
                 body: open
                     .then(|| inspector::problems_view(card, lsp).map(Message::ContextInspector)),
             });
@@ -2353,7 +2312,6 @@ impl Cagents {
                 controls: vec![dismiss()],
                 revealed: None,
                 wraps: false,
-                slots: 0,
                 body: open.then(|| {
                     inspector::locations_view(card, *kind, locations).map(Message::ContextInspector)
                 }),
@@ -2842,7 +2800,7 @@ pub(super) mod tests {
     }
 
     /// With only this computer in play its name says nothing, so one header
-    /// names the branch and ends with the menu and the toggle.
+    /// names the branch, over the actions and their menu.
     #[test]
     fn one_header_names_the_branch_on_this_computer() {
         let mut app = crate::app::tests::context_inspector_test_app(true);

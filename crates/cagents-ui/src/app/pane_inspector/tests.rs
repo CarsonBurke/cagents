@@ -2058,12 +2058,13 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
     );
 }
 
-/// A narrow inspector's header takes a second line rather than losing any of
-/// its section's controls, or the branch's room to them. The actions on the
-/// pane's folder it has no room for move into its menu.
+/// The actions on the pane's folder have a line of their own beneath the
+/// title at every width, from its leading edge, with their menu under the
+/// toggle. A narrow inspector's section controls take one more line rather
+/// than losing any of them, or the branch's room to them.
 #[test]
 fn a_narrow_inspectors_header_keeps_every_control() {
-    use super::super::inspector_toolbar::{Kind, ORDER, action_id};
+    use super::super::inspector_toolbar::{Kind, ORDER, action_id, menu_id};
     let mut app = super::super::tests::context_inspector_test_app(true);
     let card = app.workspace.focused().unwrap();
     let mut drawn = |width: f32| {
@@ -2082,7 +2083,7 @@ fn a_narrow_inspectors_header_keeps_every_control() {
             .filter(|(_, bounds)| bounds.width > crate::splitter::WIDTH && bounds.x >= panel.x)
             .collect();
         // The header's first line keeps its title room to the left of its
-        // controls, the actions on the folder among them.
+        // controls.
         let header =
             context_sections::section_header_id(card, context_sections::Section::Workspace);
         let first_line = controls
@@ -2102,6 +2103,31 @@ fn a_narrow_inspectors_header_keeps_every_control() {
         let (actions, controls): (Vec<_>, Vec<_>) = controls
             .into_iter()
             .partition(|(id, _)| id.as_ref().is_some_and(|id| actions.contains(id)));
+        let bounds_of = |id: widget::Id| {
+            controls
+                .iter()
+                .find(|(control, _)| control.as_ref() == Some(&id))
+                .map(|(_, bounds)| *bounds)
+                .expect("the header draws it")
+        };
+        let toggle = bounds_of(app.pane_inspector_toggle_id(card));
+        let menu = bounds_of(menu_id(card));
+        assert!(
+            menu.y >= toggle.y + toggle.height && (menu.center_x() - toggle.center_x()).abs() < 1.0,
+            "{width}: the menu {menu:?} is under the toggle {toggle:?}"
+        );
+        let mut edge = panel.x + CARD_GAP + CARD_PADDING;
+        for (_, action) in &actions {
+            assert!(
+                (action.center_y() - menu.center_y()).abs() < 1.0,
+                "{width}: {action:?} is on the menu's line {menu:?}"
+            );
+            assert!(
+                (action.x - edge).abs() <= 1.0,
+                "{width}: {action:?} follows from the leading edge, at {edge}"
+            );
+            edge = action.x + action.width + space::XXS;
+        }
         let controls: Vec<iced::Rectangle> =
             controls.into_iter().map(|(_, bounds)| bounds).collect();
         for bounds in &controls {
@@ -2117,25 +2143,16 @@ fn a_narrow_inspectors_header_keeps_every_control() {
         (controls.len(), actions.len(), lines.len(), panel.width)
     };
     let (wide, all, one, _) = drawn(1600.0);
-    let (_, between, _, _) = drawn(1200.0);
-    assert!(between <= all);
-    let (narrow, fewer, two, room) = drawn(920.0);
+    // A terminal's inspector lists its changes itself, so it has every
+    // action but View changes.
+    assert_eq!(all, ORDER.len() - 1);
+    let (narrow, still, more, room) = drawn(800.0);
     assert!(
-        room < 320.0,
-        "narrow enough to need the second line: {room}"
+        room < 250.0,
+        "narrow enough for the section's controls to need their own line: {room}"
     );
-    assert_eq!(narrow, wide);
-    assert_eq!(two, one + 1);
-    // Beside a branch and the three views' switch, at the default width.
-    assert!(
-        all >= 2,
-        "a terminal's bar has room for some of its folder's actions"
-    );
-    // The switch's own line leaves the first the room it had beside it.
-    assert!(
-        (1..=all).contains(&fewer),
-        "the menu holds the rest: {fewer} of {all}"
-    );
+    assert_eq!((narrow, still), (wide, all));
+    assert_eq!(more, one + 1);
 }
 
 #[test]
