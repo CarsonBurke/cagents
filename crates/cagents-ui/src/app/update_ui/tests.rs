@@ -892,6 +892,58 @@ fn choosing_nightlies_looks_again_at_once() {
     assert_eq!(about.stands, "Checking for updates…");
 }
 
+/// The service looks too, but says nothing of a look that found nothing.
+#[test]
+fn choosing_nightlies_with_automatic_checks_off_says_what_was_found() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.settings.check_for_updates = false;
+    app.settings.early_updates = true;
+    app.settings_persistence.base = std::sync::Arc::new(app.settings.clone());
+    app.update_ui.service_gets_versions = true;
+    let running =
+        |checking: bool| serde_json::json!({"here": {"running": "0.2.21", "checking": checking}});
+    stands(&mut app, running(false));
+    drop(app.update_update_ui(Action::NightliesChosen));
+    assert!(app.face_check_in_flight());
+    assert_eq!(app.update_ui.checking, crate::update::discovers_releases());
+    app.update_ui.checking = true;
+    app.update_ui.checked_nightlies = true;
+    let about = |app: &Cagents| app.summarize_updates(false).face.unwrap();
+    assert_eq!(about(&app).stands, "Checking for updates…");
+    stands(&mut app, running(true));
+    drop(app.update_update_ui(Action::ServiceCheckAsked(Ok(()))));
+    let current = UpdateState::Current {
+        version: "0.2.21".into(),
+    };
+    drop(app.update_update_ui(Action::Checked(Ok(current))));
+    assert_eq!(about(&app).stands, "Checking for updates…");
+    stands(&mut app, running(false));
+    assert_eq!(about(&app).stands, "cagents is up to date");
+    assert_eq!(about(&app).check, Some("Check for updates"));
+}
+
+#[test]
+fn about_says_that_a_version_is_a_nightly() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut release = fixture_release("0.2.22");
+    release.nightly = true;
+    app.update_ui.result = Some(UpdateState::Available {
+        release: Box::new(release),
+    });
+    assert_eq!(
+        app.summarize_updates(false).status,
+        "Nightly 0.2.22 is available"
+    );
+    let offer = serde_json::json!({
+        "here": {"running": "0.2.21"},
+        "offer": {"version": "0.2.22", "nightly": true},
+    });
+    stands(&mut app, offer);
+    let about = app.summarize_updates(false).face.unwrap();
+    assert_eq!(about.stands, "Nightly 0.2.22 is ready");
+    assert_eq!(about.offer.as_deref(), Some("0.2.22"));
+}
+
 /// What a check found that began before the choice is not what it asks for.
 #[test]
 fn a_check_from_before_nightlies_were_chosen_says_nothing() {

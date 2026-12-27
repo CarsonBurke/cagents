@@ -401,6 +401,7 @@ impl Feed {
             archive: asset(&archive_name, ARCHIVE_LIMIT)?,
             checksums: asset(checksums, SMALL_ASSET_LIMIT)?,
             installer: asset(installer, SMALL_ASSET_LIMIT)?,
+            nightly: false,
             version,
         })
     }
@@ -1156,6 +1157,20 @@ mod tests {
         assert_eq!(feed.latest(newer("0.2.5"), &cancellation).unwrap(), None);
     }
 
+    /// The job of an update compares what it reads of the release with what is
+    /// written down here.
+    #[test]
+    fn what_a_job_is_told_does_not_say_that_the_release_is_a_nightly() {
+        let release = parse(&metadata("0.2.22")).unwrap();
+        let nightly = Release {
+            nightly: true,
+            ..release.clone()
+        };
+        let told = serde_json::to_string(&nightly).unwrap();
+        assert_eq!(told, serde_json::to_string(&release).unwrap());
+        assert_eq!(serde_json::from_str::<Release>(&told).unwrap(), release);
+    }
+
     /// A nightly is found only by those who want them, and only while it is
     /// newer than what they have and than what everybody is offered.
     #[test]
@@ -1190,7 +1205,10 @@ mod tests {
                 &cancellation,
             )
             .unwrap()
-            .map(|release| release.version)
+            .map(|release| {
+                assert_eq!(release.nightly, release.version == "0.2.22");
+                release.version
+            })
         };
         assert_eq!(found(true, "0.2.20").as_deref(), Some("0.2.21"));
         let name = |named: &str| {

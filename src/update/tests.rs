@@ -1646,6 +1646,7 @@ fn release(version: &str) -> Release {
         archive: asset(format!("cagents-{version}-x86_64-unknown-linux-gnu.tar.gz")),
         checksums: asset("SHA256SUMS".into()),
         installer: asset("install.sh".into()),
+        nightly: false,
     }
 }
 

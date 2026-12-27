@@ -4177,7 +4177,7 @@ mod tests {
                 },
                 offer: Some(Offer {
                     version: "0.2.21".into(),
-                    notes: None,
+                    ..Offer::default()
                 }),
                 computers: vec![Computer {
                     name: "laptop".into(),
