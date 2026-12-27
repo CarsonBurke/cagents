@@ -4227,6 +4227,43 @@ fn what_a_chat_was_found_by_does_not_read_as_an_answer_to_its_first_message() {
     assert_eq!(asides(&app), ["21 more messages"]);
 }
 
+/// The task a session starts an agent with is that session's, so the preview
+/// says who sent it, above whatever the person wrote later.
+#[test]
+fn an_agents_task_is_shown_as_the_message_of_the_session_that_sent_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = searching(directory.path(), &["Port the config parser"]);
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.task = Some(scan::Task {
+        from: "coordinator".into(),
+        text: "Port the config parser".into(),
+    });
+    summary.last_reply = Some("All of it is ported".into());
+    summary.replies = 3;
+    let shown = |app: &Cagents| {
+        let row = app.resume_ui.selected_row().unwrap();
+        crate::app::chat_ui::tests::texts(
+            app.resume_conversation(row),
+            iced::Size::new(500.0, 800.0),
+        )
+    };
+    let task = "Message from coordinator · Port the config parser";
+    let drawn = shown(&app);
+    assert_eq!(drawn[..2], [task, "2 more messages"], "{drawn:?}");
+    assert!(!drawn.iter().any(|text| text == "Port the config parser"));
+
+    let summary = Arc::make_mut(app.resume_ui.rows[0].summary.as_mut().unwrap());
+    summary.first_prompt = Some("Rename the login fields too".into());
+    summary.last_prompt = summary.first_prompt.clone();
+    summary.prompts = 1;
+    let drawn = shown(&app);
+    assert_eq!(
+        drawn[..3],
+        [task, "2 more messages", "Rename the login fields too"],
+        "{drawn:?}"
+    );
+}
+
 /// A chat opens at the words that were said in it. Its title and place are
 /// not in its messages, so their words would find nothing there.
 #[test]
