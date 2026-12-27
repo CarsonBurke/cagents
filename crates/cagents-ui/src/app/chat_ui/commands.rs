@@ -24,7 +24,9 @@
 //! and now never can, is the reader's again; one that did is let go of. Where
 //! nobody can say, the row says so until the conversation shows the message
 //! or the reader sends a copy, knowing it could arrive twice, or lets it go.
-//! Nothing here sends one again by itself.
+//!
+//! Only what is caught between two runs of the service goes again by itself,
+//! and only where that can't carry it out twice: see [`again`].
 //!
 //! One the provider took can wait there for as long as a step runs, with
 //! nothing in the conversation to show for it. Should the computer go down
@@ -41,6 +43,8 @@ use super::*;
 use crate::model::{DaemonRun, MessageSending, UnconfirmedMessage};
 use std::collections::VecDeque;
 use unsent_answers::AskedField;
+
+mod again;
 
 /// How long a model or permission mode the provider took reads as chosen
 /// while the conversation still reports the one before it. A provider
@@ -113,9 +117,9 @@ pub(super) struct PendingCommand {
     /// this message until the conversation does. Or the draft's first
     /// message, which `Queued` shows.
     carried: Option<Outgoing>,
-    /// The command as it went, kept where it carries a message, so that one
-    /// whose outcome is unknown can be sent again as it was.
-    message: Option<Command>,
+    /// The command as it went, so that it can be sent again as it was.
+    went: Option<Command>,
+    attempts: again::Attempts,
     /// Any other command, kept so that the same request given again while
     /// this one is still on its way is not sent twice.
     repeat: Option<Command>,
@@ -129,7 +133,8 @@ pub(super) struct PendingCommand {
     /// The publication on screen as the reader pressed Stop, where the turn
     /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
     pub(super) saw: Option<u64>,
-    /// The turns the provider had started when this went.
+    /// The turns the provider had started when this was given, and then when
+    /// it went.
     turns: u64,
 }
 
@@ -188,7 +193,8 @@ impl PendingCommand {
             queued: None,
             outgoing: None,
             carried: None,
-            message: None,
+            went: None,
+            attempts: again::Attempts::default(),
             repeat: (!matches!(
                 command,
                 Command::Prompt { .. } | Command::Slash { .. } | Command::Compact
@@ -256,7 +262,8 @@ impl PendingCommand {
     /// Takes the message this command carried, with the command that sent
     /// it, unless the conversation already shows it.
     pub(super) fn take_message(&mut self) -> Option<(Outgoing, Command)> {
-        let command = self.message.take()?;
+        self.message()?;
+        let command = self.went.take()?;
         let outgoing = self.take_unsent().or_else(|| self.carried.take())?;
         Some((outgoing, command))
     }
@@ -420,6 +427,10 @@ pub(super) struct Outgoing {
     /// Whether the conversation shows it already, though the provider has
     /// yet to answer for it.
     arrived: bool,
+    /// Whether the conversation, back after its connection was lost, shows a
+    /// message that reads the same and is as a rule this one, so that a row
+    /// here would show it twice.
+    echoed: bool,
     /// Its place among what the reader wrote, which orders it with the held
     /// follow-ups when both come back to the composer.
     pub(super) written: u64,
@@ -489,6 +500,7 @@ impl Outgoing {
             generation: 0,
             busy_seen: false,
             arrived: false,
+            echoed: false,
             written: 0,
             stopped: false,
             delivery: chat::DeliveryKey::new_v4(),
@@ -555,6 +567,7 @@ impl Outgoing {
             generation: 0,
             busy_seen: false,
             arrived: false,
+            echoed: false,
             written: 0,
             stopped: false,
             delivery: saved.sending.key,
@@ -950,6 +963,9 @@ pub(super) struct Commands {
     accepted_changed: bool,
     /// See [`Self::permission_error`].
     permission_error: Option<String>,
+    /// Set while everything here waits for the provider of the chat, attached
+    /// again, to take commands.
+    back: Option<again::Back>,
 }
 
 /// A turn yet to be shown here: one that a held provider command may start, as
@@ -1035,6 +1051,7 @@ impl Commands {
     pub(super) fn first_prompt_awaits_receipt(&self) -> bool {
         self.in_flight.as_ref().is_some_and(|pending| {
             pending.queued == Some(QueuedStep::Prompt)
+                && !pending.is_not_taken()
                 && pending
                     .message()
                     .is_some_and(|message| message.service.is_some())
@@ -1054,9 +1071,13 @@ impl Commands {
 
     /// Keeps the message in flight as not confirmed, now that the connection
     /// it went over is gone, which leaves nobody to answer for it. Returns
-    /// its command. `None` where none went, or the conversation shows it.
+    /// its command. `None` where none went, or was taken, or the conversation
+    /// shows it.
     pub(super) fn doubt_in_flight(&mut self) -> Option<PendingCommand> {
-        let pending = self.in_flight.as_mut()?;
+        let pending = self
+            .in_flight
+            .as_mut()
+            .filter(|pending| !pending.is_not_taken())?;
         pending
             .message()
             .filter(|message| message.service.is_some())?;
@@ -1219,8 +1240,9 @@ impl Commands {
         command: Command,
         snapshot: &Snapshot,
     ) {
-        pending.at_once =
-            command == Command::Interrupt && snapshot.busy && self.turn_coming(snapshot);
+        pending.held = command == Command::Interrupt && self.turn_coming(snapshot);
+        pending.at_once = pending.held && snapshot.busy;
+        pending.turns = snapshot.turn_generation;
         self.waiting.push_back((pending, command));
     }
 
@@ -1242,6 +1264,12 @@ impl Commands {
         [&mut self.in_flight, &mut self.ahead]
             .into_iter()
             .find_map(|sent| sent.take_if(|pending| pending.id == id))
+            .or_else(|| {
+                // The conversation answered for one in line to go again.
+                let mut waiting = self.waiting.iter();
+                let at = waiting.position(|(pending, _)| pending.id == id)?;
+                Some(self.waiting.remove(at)?.0)
+            })
     }
 
     /// The window could not anchor the dispatch `id` to the live transcript.
@@ -1463,15 +1491,21 @@ impl Commands {
     /// of it has yet to start that turn. A message for a turn that is over
     /// by the time it goes, or never came, goes as a message of its own, and
     /// a request that waited to stop it is dropped: there is nothing to stop.
-    /// `items` says whether `snapshot` carries its transcript.
+    /// `items` says whether `snapshot` carries its transcript. Nothing goes
+    /// ahead of what was put off.
     pub(super) fn next(&mut self, snapshot: &Snapshot, items: bool) -> Option<Dispatch> {
+        if self.awaits_chat() || self.has_put_off() {
+            return None;
+        }
         if let Some(index) = self.overtaking(snapshot) {
-            let (pending, command) = self.waiting.remove(index)?;
+            let (mut pending, command) = self.waiting.remove(index)?;
             let withdrawn = match command {
                 Command::Interrupt => self.withdraw_overtaken(index),
                 _ => WithdrawnPrompts::default(),
             };
             let (id, saw) = (pending.id, pending.saw);
+            pending.turns = snapshot.turn_generation;
+            pending.went = Some(command.clone());
             self.ahead = Some(pending);
             return Some(Dispatch {
                 id,
@@ -1529,9 +1563,7 @@ impl Commands {
             pending.turns = snapshot.turn_generation;
             let (id, saw) = (pending.id, pending.saw);
             let delivery = pending.delivery();
-            if delivery.is_some() {
-                pending.message = Some(command.clone());
-            }
+            pending.went = Some(command.clone());
             self.in_flight = Some(pending);
             return Some(Dispatch {
                 id,
@@ -1696,13 +1728,14 @@ impl Commands {
     /// be lost. The conversation lets go of it once it shows it.
     pub(super) fn abandon(&mut self) -> Vec<Outgoing> {
         self.settling.clear();
+        self.back = None;
         let pending = self
             .in_flight
             .take()
             .into_iter()
             .chain(self.ahead.take())
             .map(|mut pending| {
-                let command = pending.message.take();
+                let command = pending.went.take();
                 (pending, command)
             })
             .chain(
@@ -1743,7 +1776,7 @@ impl Commands {
             }
             None => pending.carried.take(),
         };
-        if let Some(outgoing) = message {
+        if let Some(outgoing) = message.filter(|outgoing| !outgoing.echoed) {
             self.accepted_changed = true;
             self.settling.push(settling(Effect::Outgoing(outgoing)));
         }
@@ -1814,9 +1847,12 @@ impl Commands {
         self.accepted_changed |=
             self.accepted().count() != accepted || self.unconfirmed.len() != unconfirmed;
         settled.changed = self.settling.len() != before || self.unconfirmed.len() != unconfirmed;
+        // One put off is looked for once its chat is back: until then its row
+        // stays, and another connection can number the messages anew.
         if let Some(outgoing) = self
             .in_flight
             .as_mut()
+            .filter(|pending| !pending.is_put_off())
             .and_then(|pending| pending.outgoing.as_mut())
             && !outgoing.arrived
             && outgoing.shown_in(snapshot, items)
@@ -2160,7 +2196,7 @@ impl Commands {
                     .iter_mut()
                     .chain(self.waiting.iter_mut().map(|(pending, _)| pending))
                     .filter_map(|pending| pending.outgoing.as_mut())
-                    .filter(|outgoing| !outgoing.arrived),
+                    .filter(|outgoing| !outgoing.arrived && !outgoing.echoed),
             )
     }
 
@@ -2177,7 +2213,7 @@ impl Commands {
     pub(super) fn unsent(&self) -> impl Iterator<Item = &Outgoing> {
         self.iter()
             .filter_map(|pending| pending.outgoing.as_ref())
-            .filter(|outgoing| !outgoing.arrived)
+            .filter(|outgoing| !outgoing.arrived && !outgoing.echoed)
     }
 
     /// The restored draft's leading message whose delivery is uncertain.
@@ -2354,8 +2390,8 @@ impl Runtime {
         true
     }
 
-    /// Drops commands still waiting locally when the live connection goes
-    /// away, returning unsent messages to the composer or back to unconfirmed
+    /// Drops commands still waiting locally once their connection is given up,
+    /// returning unsent messages to the composer or back to unconfirmed
     /// so a settling turn that will never report on the dead connection cannot
     /// block reconnect or automatic reattach.
     ///
@@ -2827,7 +2863,7 @@ mod tests {
                     drop(app.update(Message::ChatUi(Action::CommandFinished(
                         target,
                         id,
-                        Err(error),
+                        Err(error.into()),
                     ))));
 
                     if has_newer_draft {
@@ -3564,7 +3600,7 @@ mod tests {
         let copy = again.delivery().expect("the copy goes under a key");
         assert_ne!(copy, key);
         assert!(matches!(
-            &again.message,
+            &again.went,
             Some(Command::Prompt { text, .. }) if text == "First thought"
         ));
         settle(
@@ -4651,7 +4687,7 @@ mod tests {
 
     fn in_flight_prompt(app: &Cagents, card: CardId) -> (&str, PromptMode) {
         let pending = chat_runtime(app, card).commands.in_flight();
-        match pending.and_then(|pending| pending.message.as_ref()) {
+        match pending.and_then(|pending| pending.went.as_ref()) {
             Some(Command::Prompt { text, mode, .. }) => (text, *mode),
             other => panic!("expected a message on its way, not {other:?}"),
         }
@@ -5164,12 +5200,12 @@ mod tests {
             let sent = runtime.commands.in_flight().expect("sent to the provider");
             assert!(
                 matches!(
-                    &sent.message,
+                    &sent.went,
                     Some(Command::Prompt { text, mode: PromptMode::Queue, .. })
                         if text == "Then run the tests"
                 ),
                 "{provider:?}: {:?}",
-                sent.message
+                sent.went
             );
         }
     }
@@ -5755,7 +5791,7 @@ mod tests {
 
     /// The prompt on its way to the provider, if one is.
     fn going(runtime: &Runtime) -> Option<&str> {
-        match &runtime.commands.in_flight()?.message {
+        match &runtime.commands.in_flight()?.went {
             Some(Command::Prompt { text, .. }) => Some(text),
             _ => None,
         }
@@ -6613,9 +6649,10 @@ mod tests {
         assert_eq!(runtime.commands.outgoing().count(), 0);
     }
 
-    /// Disconnecting while an accepted message is settling and a follow-up
-    /// command waits for its turn must release the waiting command instead of
-    /// leaving Reconnect disabled and automatic reattach spinning.
+    /// A connection lost while an accepted message is settling and a follow-up
+    /// command waits for its turn keeps the command only while the chat
+    /// reconnects quietly. It never leaves Reconnect disabled or automatic
+    /// reattach spinning.
     #[test]
     fn disconnecting_while_a_turn_is_settling_does_not_deadlock_reconnect() {
         // Case 1: prompt 1 already moved to `settling`, prompt 2 waits behind
@@ -6646,12 +6683,15 @@ mod tests {
         ))));
         let runtime = chat_runtime(&app, card);
         assert!(runtime.disconnected);
-        assert!(runtime.commands.is_idle());
-        assert_eq!(runtime.commands.waiting(), 0);
-        assert_eq!(runtime.commands.accepted().count(), 1);
-        assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
+        assert_eq!(runtime.commands.waiting(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "");
+        assert!(app.chat_ui.reattach.waits(card));
         // The pane says nothing of the loss for its first moments.
         app.chat_loss_shows_for_test(card);
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.commands.is_idle());
+        assert_eq!(runtime.commands.accepted().count(), 1);
+        assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
         assert_eq!(
             chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
@@ -6676,16 +6716,13 @@ mod tests {
             target,
             Wake::Disconnected("fixture: daemon went away".into()),
         ))));
-        assert_eq!(chat_runtime(&app, card).commands.waiting(), 0);
-        assert_eq!(
-            chat_runtime(&app, card).composer.text().trim_end(),
-            "Second prompt"
-        );
         settle(&mut app, card, Ok(()));
+        assert_eq!(chat_runtime(&app, card).commands.waiting(), 1);
+        app.chat_loss_shows_for_test(card);
         let runtime = chat_runtime(&app, card);
         assert!(runtime.commands.is_idle());
         assert_eq!(runtime.commands.accepted().count(), 1);
-        app.chat_loss_shows_for_test(card);
+        assert_eq!(runtime.composer.text().trim_end(), "Second prompt");
         assert_eq!(
             chat_runtime(&app, card).stopped(false, false).primary,
             Some(("Reconnect now", stopped::Press::Reconnect, true))
