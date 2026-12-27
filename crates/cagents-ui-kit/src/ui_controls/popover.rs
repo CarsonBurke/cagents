@@ -2263,11 +2263,12 @@ pub fn popover_item_unavailable<'a, Message: Clone + 'a>(
     reason: impl Into<Cow<'a, str>>,
 ) -> widget::button::Button<'a, Message> {
     let (title, reason) = (title.into(), reason.into());
+    let padding = item_padding(&reason);
     widget::button::custom(item_body(icon.into(), title.clone(), reason.clone()))
         .name(title)
         .description(reason)
         .class(crate::sidebar::sidebar_button_style(false))
-        .padding(item_padding(&reason))
+        .padding(padding)
         .width(Length::Fill)
         .focus_stop(true)
 }
@@ -2300,7 +2301,7 @@ fn item_body<'a, Message: 'a>(
         // An empty description leaves no blank line under the title.
         widget::column::with_children(
             [
-                Some(design::body(title).into()),
+                Some(super::row_label(title)),
                 (!description.is_empty()).then(|| design::caption(description).into()),
             ]
             .into_iter()

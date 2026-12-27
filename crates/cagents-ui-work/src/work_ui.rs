@@ -813,8 +813,12 @@ impl State {
                 Some(Effect::Copy(text))
             }
             Action::Pin(card, column) => {
-                self.item(&card)?;
+                let item = self.item(&card)?;
+                let already = item.pinned && column == Some(item.column);
                 self.close_card_menu(&card);
+                if already {
+                    return None;
+                }
                 let effect = if let Some(pin) = self
                     .pins
                     .get_mut(&card)
@@ -2240,12 +2244,9 @@ impl State {
                 items.push(design::horizontal_rule());
             }
             items.push(
-                widget::container(
-                    design::caption("Pin to")
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
-                )
-                .padding([space::XS, design::list::INSET])
-                .into(),
+                widget::container(design::caption("Pin to"))
+                    .padding([space::XS, design::list::INSET])
+                    .into(),
             );
             for column in Column::ALL {
                 let current = item.pinned && item.column == column;
@@ -2258,8 +2259,7 @@ impl State {
                         current,
                         Action::Pin(card.clone(), Some(column)),
                     )
-                    .name(format!("Pin to {}", column.label()))
-                    .on_press_maybe((!current).then(|| Action::Pin(card.clone(), Some(column)))),
+                    .name(format!("Pin to {}", column.label())),
                 ));
             }
             if item.pinned {
