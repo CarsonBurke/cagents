@@ -429,7 +429,7 @@ fn callback_bind_race_answer_retains_row_until_dismissed() {
 }
 
 use super::*;
-use crate::account::WindowKind;
+use crate::account::{UsageSource, WindowKind};
 use crate::app::tests::context_inspector_test_app;
 
 #[test]
@@ -7459,11 +7459,11 @@ fn account_popover_header_reserves_actions_before_long_plan_metadata() {
     }
 }
 
-/// The popover's figures keep themselves current, so its footer says
-/// only how old they are and whether a check runs. A failed check is
-/// the one place it offers to ask again, and not while one runs.
+/// The popover's figures keep themselves current, so its footer says how
+/// old they are only once they are not. A failed check is the one place it
+/// offers to ask again, and not while one runs.
 #[test]
-fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_failure() {
+fn the_account_popover_says_how_old_figures_are_once_they_are_not_current() {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
     let mut renderer = crate::app::tests::headless_renderer();
@@ -7547,7 +7547,7 @@ fn the_account_popover_says_how_old_figures_are_and_offers_try_again_only_on_fai
 
     let (labels, retry) = render(&app);
     assert!(
-        labels.iter().any(|label| label == "Updated 3 min ago"),
+        !labels.iter().any(|label| label.starts_with("Updated ")),
         "{labels:?}"
     );
     assert!(

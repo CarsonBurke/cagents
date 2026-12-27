@@ -9,7 +9,7 @@
 use std::{fs::File, io, os::fd::BorrowedFd};
 
 use super::{CommandStop, CommandStopReporter, Killer};
-use crate::daemon::{PinnedProcess, holder_registry::Process};
+use cagents::daemon::{PinnedProcess, holder_registry::Process};
 
 /// A provider's OOM selection unit, which this system never gives: no value
 /// exists, so each method is unreachable.

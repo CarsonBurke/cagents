@@ -5,11 +5,13 @@
 //! members of their groups and sessions. It cannot recover a child that
 //! changed session and was orphaned before any observation. A watched root
 //! that never forked is the one case that can prove exact absence.
-use super::{
-    holder_registry::Process,
-    hosted_work::{HostedWork, Row, note_left},
+use crate::hosted_work::{HostedWork, Row, note_left};
+use cagents::{
+    daemon::{current_uid, holder_registry::Process},
+    descriptor::set_close_on_exec,
+    pinned_process::{self, PinnedProcess},
+    process::{self, table},
 };
-use crate::{pinned_process::PinnedProcess, process::table};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -140,7 +142,7 @@ impl Tracker {
         }
         // SAFETY: kqueue returned a new owned descriptor.
         let queue = unsafe { OwnedFd::from_raw_fd(raw) };
-        crate::descriptor::set_close_on_exec(queue.as_fd())?;
+        set_close_on_exec(queue.as_fd())?;
         let tracker = Self {
             queue,
             root,
@@ -298,7 +300,7 @@ impl Tracker {
                 })
                 .map_or_else(
                     || {
-                        !crate::pinned_process::exited_since(process.pid as u32, process.start)
+                        !pinned_process::exited_since(process.pid as u32, process.start)
                             .unwrap_or(false)
                     },
                     |record| record.bsd.pbsi_status != libc::SZOMB,
@@ -347,7 +349,7 @@ impl Tracker {
     ) -> Vec<TrackedMember> {
         let _ = self.events();
         let (records, _) = self.capture_records(true, true);
-        let owner = super::current_uid();
+        let owner = current_uid();
         let self_pid = std::process::id() as i32;
         let mut survivors = Vec::new();
         fn push_survivor(
@@ -440,7 +442,7 @@ impl Tracker {
                 Ok(current) => current == *previous,
                 Err(error) => error.kind() != io::ErrorKind::NotFound,
             });
-        let owner = super::current_uid();
+        let owner = current_uid();
         let self_pid = std::process::id() as i32;
         let pids = match table::list_all() {
             Ok(pids) => pids,
@@ -542,7 +544,7 @@ impl Tracker {
                 {
                     continue;
                 }
-                let Ok(arguments) = crate::process::inspect::arguments(pid as u32) else {
+                let Ok(arguments) = process::inspect::arguments(pid as u32) else {
                     continue;
                 };
                 let matches_marker = self.custody_marker.as_deref().is_some_and(|marker| {

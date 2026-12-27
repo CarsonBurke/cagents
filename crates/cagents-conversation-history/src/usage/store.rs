@@ -6,10 +6,15 @@
 //! hour, which is as fine as the days of any time zone need.
 //!
 //! The place in each transcript is saved in the same transaction as what was
-//! read up to it, so a restart reads no byte twice and leaves none out.
+//! read up to it, so a restart counts nothing twice and leaves nothing out.
+//! What was read since the last save is held in memory (see [`batch`]) and
+//! read again after a restart.
+mod batch;
+
 use super::read::{Place, Used};
 use crate::agent::Provider;
 use crate::chat::pricing::{Context, Response, Speed};
+use batch::Batch;
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -22,6 +27,9 @@ use std::path::{Path, PathBuf};
 const SCHEMA: i32 = 1;
 /// How long a row covers, in milliseconds.
 pub const SLOT_MS: i64 = 15 * 60_000;
+/// How much of the log is kept on disk between saves. That of a large one can
+/// be as long as the file.
+const LOG_BYTES: u32 = 4 << 20;
 
 /// What one conversation used within a slot, alike in everything a report
 /// tells apart.
@@ -102,7 +110,12 @@ pub struct Live {
     pub at_ms: i64,
 }
 
-pub struct Store(Connection);
+/// The file, and what was read since it was last saved to. Only one process
+/// may count into a file at a time.
+pub struct Store {
+    db: Connection,
+    batch: Batch,
+}
 
 impl Store {
     /// Opens the file at `path`, creating it for this user alone.
@@ -113,8 +126,11 @@ impl Store {
             .map_err(failed)?;
         // A power cut can only lose the last steps together with the places
         // they reached, so they are read again.
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
-            .map_err(failed)?;
+        db.execute_batch(&format!(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+             PRAGMA journal_size_limit={LOG_BYTES};"
+        ))
+        .map_err(failed)?;
         let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
@@ -127,7 +143,14 @@ impl Store {
             _ => return Err(failed("a newer version of cagents wrote it")),
         }
         tx.commit().map_err(failed)?;
-        Ok(Self(db))
+        Ok(Self::of(db))
+    }
+
+    fn of(db: Connection) -> Self {
+        Self {
+            db,
+            batch: Batch::default(),
+        }
     }
 
     /// Opens the file for reading only, or `None` before anything was kept.
@@ -147,15 +170,15 @@ impl Store {
             .map_err(failed)?
         {
             0 => Ok(None),
-            SCHEMA => Ok(Some(Self(db))),
+            SCHEMA => Ok(Some(Self::of(db))),
             _ => Err(failed("a newer version of cagents wrote it")),
         }
     }
 
-    /// The place reached in every transcript read so far.
+    /// The place saved for every transcript.
     pub fn places(&self) -> Result<HashMap<PathBuf, Place>, String> {
         let mut statement = self
-            .0
+            .db
             .prepare("SELECT path, place FROM transcripts")
             .map_err(failed)?;
         let rows = statement
@@ -172,7 +195,8 @@ impl Store {
     /// Forgets the places in transcripts that are gone. What they said stays
     /// counted.
     pub fn forget<'a>(&mut self, gone: impl IntoIterator<Item = &'a Path>) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        self.flush()?;
+        let tx = self.db.transaction().map_err(failed)?;
         for path in gone {
             tx.prepare_cached("DELETE FROM transcripts WHERE path = ?1")
                 .and_then(|mut statement| statement.execute([bytes(path)]))
@@ -181,8 +205,8 @@ impl Store {
         tx.commit().map_err(failed)
     }
 
-    /// Adds what a step of reading the transcript at `path` found, and where
-    /// it stopped.
+    /// Takes what a step of reading the transcript at `path` found, and where
+    /// it stopped. It is held until the next save.
     pub fn advance(
         &mut self,
         provider: Provider,
@@ -191,83 +215,43 @@ impl Store {
         used: &[Used],
         place: &Place,
     ) -> Result<(), String> {
+        // One transaction for all it looks up. It writes nothing.
+        let tx = self.db.transaction().map_err(failed)?;
+        self.batch
+            .add(&tx, provider, account, path, used, place)
+            .map_err(failed)
+    }
+
+    /// How many responses wait to be saved.
+    pub fn waiting(&self) -> usize {
+        self.batch.len()
+    }
+
+    /// Saves everything read so far, with `progress`.
+    pub fn save(&mut self, progress: Progress) -> Result<(), String> {
+        self.write(Some(progress))
+    }
+
+    /// Saves everything read so far, for what goes by the counts.
+    fn flush(&mut self) -> Result<(), String> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        self.write(None)
+    }
+
+    fn write(&mut self, progress: Option<Progress>) -> Result<(), String> {
         let tx = self
-            .0
+            .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        let mut names = Names::default();
-        let account = names.account(&tx, account).map_err(failed)?;
-        // The conversation this is a helper of, once it used anything.
-        let mut helps = tx
-            .prepare_cached("SELECT helps FROM transcripts WHERE path = ?1")
-            .and_then(|mut statement| {
-                statement
-                    .query_row([bytes(path)], |row| row.get::<_, Option<i64>>(0))
-                    .optional()
-            })
-            .map_err(failed)?
-            .flatten();
-        let known = helps.is_some();
-        for used in used {
-            let conversation = names
-                .conversation(&tx, provider, &used.conversation)
-                .map_err(failed)?;
-            // A copy says that they were found as well.
-            found(&tx, conversation).map_err(failed)?;
-            let Some(new) = unseen(&tx, used).map_err(failed)? else {
-                continue;
-            };
-            if used.helper {
-                helps = Some(conversation);
-            }
-            let reported = used.reported.is_some()
-                || within_reported(&tx, conversation, used.at_ms).map_err(failed)?;
-            add(
-                &tx,
-                &Row {
-                    slot_ms: slot(used.at_ms),
-                    conversation,
-                    account,
-                    directory: names.directory(&tx, &used.directory).map_err(failed)?,
-                    model: names.model(&tx, &used.model).map_err(failed)?,
-                    speed: used.speed,
-                    context: used.context,
-                    helper: used.helper,
-                    reported,
-                    responses: u64::from(new.first),
-                    tokens: new.tokens,
-                    cost: if new.first {
-                        used.reported.unwrap_or(0)
-                    } else {
-                        0
-                    },
-                },
-            )
-            .map_err(failed)?;
-            if place.hosted() {
-                host(&tx, conversation).map_err(failed)?;
-            }
+        self.batch.write(&tx).map_err(failed)?;
+        if let Some(progress) = progress {
+            set_progress(&tx, progress).map_err(failed)?;
         }
-        if let Some(conversation) = helps
-            && !known
-        {
-            tx.execute(
-                "UPDATE conversations SET helpers = helpers + 1 WHERE id = ?1",
-                [conversation],
-            )
-            .map_err(failed)?;
-        }
-        tx.prepare_cached(
-            "INSERT INTO transcripts(path, place, helps) VALUES(?1, ?2, ?3)
-             ON CONFLICT(path) DO UPDATE SET place = excluded.place, helps = excluded.helps",
-        )
-        .and_then(|mut statement| {
-            let place = postcard::to_stdvec(place)
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
-            statement.execute(params![bytes(path), place, helps])
-        })
-        .map_err(failed)?;
-        tx.commit().map_err(failed)
+        tx.commit().map_err(failed)?;
+        self.batch = Batch::default();
+        Ok(())
     }
 
     /// Marks conversations cagents ran.
@@ -275,7 +259,8 @@ impl Store {
         &mut self,
         sessions: impl IntoIterator<Item = (Provider, &'a str)>,
     ) -> Result<(), String> {
-        let tx = self.0.transaction().map_err(failed)?;
+        self.flush()?;
+        let tx = self.db.transaction().map_err(failed)?;
         for (provider, session) in sessions {
             tx.prepare_cached(
                 "UPDATE conversations SET hosted = 1
@@ -295,15 +280,12 @@ impl Store {
     /// are added from here.
     pub fn settle(&mut self, turn: &Turn<'_>) -> Result<(), String> {
         let tx = self
-            .0
+            .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
-        let mut names = Names::default();
-        let conversation = names
-            .conversation(&tx, turn.provider, turn.session)
-            .map_err(failed)?;
+        let conversation = conversation(&tx, turn.provider, turn.session).map_err(failed)?;
         host(&tx, conversation).map_err(failed)?;
-        let account = names.account(&tx, turn.account).map_err(failed)?;
+        let account = account(&tx, turn.account).map_err(failed)?;
         let before = tx
             .query_row(
                 "SELECT cost, input, output, at_ms FROM live WHERE conversation = ?1",
@@ -354,8 +336,8 @@ impl Store {
                         slot_ms: slot(now.at_ms),
                         conversation,
                         account,
-                        directory: names.directory(&tx, turn.directory).map_err(failed)?,
-                        model: names.model(&tx, turn.model).map_err(failed)?,
+                        directory: directory(&tx, turn.directory).map_err(failed)?,
+                        model: model(&tx, turn.model).map_err(failed)?,
                         speed: Speed::Standard,
                         context: Context::Short,
                         helper: false,
@@ -388,7 +370,7 @@ impl Store {
     /// Until when each live conversation whose cost is reported has settled
     /// its turns, by its session.
     pub fn settled(&self) -> Result<HashMap<String, i64>, String> {
-        self.0
+        self.db
             .prepare(
                 "SELECT session, at_ms FROM live JOIN conversations ON id = conversation
                  WHERE cost IS NOT NULL",
@@ -402,26 +384,15 @@ impl Store {
     }
 
     pub fn progress(&self) -> Result<Progress, String> {
-        progress(&self.0).map_err(failed)
-    }
-
-    pub fn set_progress(&mut self, progress: Progress) -> Result<(), String> {
-        self.0
-            .execute(
-                "INSERT INTO progress(id, since_ms, left, at_ms) VALUES(0, ?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET since_ms = excluded.since_ms,
-                     left = excluded.left, at_ms = excluded.at_ms",
-                params![progress.since_ms, signed(progress.left), progress.at_ms],
-            )
-            .map(drop)
-            .map_err(failed)
+        progress(&self.db).map_err(failed)
     }
 
     /// Everything recorded from `from_ms` until `until_ms`.
     pub fn read(&mut self, from_ms: i64, until_ms: i64) -> Result<Recorded, String> {
-        // One transaction, so that a step committed meanwhile is in all of it
+        self.flush()?;
+        // One transaction, so that what is saved meanwhile is in all of it
         // or none.
-        let tx = self.0.transaction().map_err(failed)?;
+        let tx = self.db.transaction().map_err(failed)?;
         recorded(&tx, from_ms, until_ms).map_err(failed)
     }
 }
@@ -479,7 +450,7 @@ pub fn try_writing(path: &Path) -> Result<(), String> {
     }
     let progress = store.progress()?;
     for left in [progress.left + 1, progress.left] {
-        store.set_progress(Progress { left, ..progress })?;
+        store.save(Progress { left, ..progress })?;
     }
     store.forget(names.map(|(_, name)| Path::new(name)))
 }
@@ -566,58 +537,6 @@ fn create(tx: &Transaction<'_>) -> rusqlite::Result<()> {
          ) STRICT;",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA)
-}
-
-/// What a response adds to what was counted.
-struct New {
-    /// Whether it is counted for the first time.
-    first: bool,
-    tokens: Response,
-}
-
-/// Records `used` as counted, and answers what it adds: all of it the first
-/// time, what its output grew by when a later record corrects it, and `None`
-/// for a copy.
-fn unseen(tx: &Transaction<'_>, used: &Used) -> rusqlite::Result<Option<New>> {
-    // SQLite's integers are signed; the bits are what matters.
-    let id = used.id.cast_signed();
-    let output = used.tokens.output;
-    let before = tx
-        .prepare_cached("SELECT output FROM responses WHERE id = ?1")?
-        .query_row([id], |row| row.get(0))
-        .optional()?
-        .map(unsigned);
-    let new = match before {
-        None => New {
-            first: true,
-            tokens: used.tokens,
-        },
-        Some(before) if output > before => New {
-            first: false,
-            tokens: Response {
-                output: output - before,
-                ..Response::default()
-            },
-        },
-        Some(_) => return Ok(None),
-    };
-    tx.prepare_cached(
-        "INSERT INTO responses(id, output) VALUES(?1, ?2)
-         ON CONFLICT(id) DO UPDATE SET output = excluded.output",
-    )?
-    .execute(params![id, signed(output)])?;
-    Ok(Some(new))
-}
-
-/// Whether a turn whose cost was reported covers `at_ms`.
-fn within_reported(tx: &Transaction<'_>, conversation: i64, at_ms: i64) -> rusqlite::Result<bool> {
-    tx.prepare_cached(
-        "SELECT from_ms < ?2 FROM reported WHERE conversation = ?1 AND until_ms >= ?2
-         ORDER BY until_ms LIMIT 1",
-    )?
-    .query_row([conversation, at_ms], |row| row.get(0))
-    .optional()
-    .map(|covered| covered.unwrap_or(false))
 }
 
 fn host(tx: &Transaction<'_>, conversation: i64) -> rusqlite::Result<()> {
@@ -760,6 +679,16 @@ fn recorded(tx: &Transaction<'_>, from_ms: i64, until_ms: i64) -> rusqlite::Resu
     })
 }
 
+fn set_progress(tx: &Transaction<'_>, progress: Progress) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO progress(id, since_ms, left, at_ms) VALUES(0, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET since_ms = excluded.since_ms,
+             left = excluded.left, at_ms = excluded.at_ms",
+        params![progress.since_ms, signed(progress.left), progress.at_ms],
+    )
+    .map(drop)
+}
+
 fn progress(db: &Connection) -> rusqlite::Result<Progress> {
     db.query_row("SELECT since_ms, left, at_ms FROM progress", [], |row| {
         Ok(Progress {
@@ -782,71 +711,37 @@ fn named<T>(
         .collect()
 }
 
-/// The numbers of names already looked up in this transaction.
-#[derive(Default)]
-struct Names {
-    conversations: HashMap<String, i64>,
-    directories: HashMap<PathBuf, i64>,
-    models: HashMap<String, i64>,
+fn conversation(tx: &Transaction<'_>, provider: Provider, session: &str) -> rusqlite::Result<i64> {
+    tx.prepare_cached(
+        "INSERT INTO conversations(provider, session) VALUES(?1, ?2)
+         ON CONFLICT(provider, session) DO UPDATE SET session = excluded.session
+         RETURNING id",
+    )?
+    .query_row(params![provider.executable(), session], |row| row.get(0))
 }
 
-impl Names {
-    fn conversation(
-        &mut self,
-        tx: &Transaction<'_>,
-        provider: Provider,
-        session: &str,
-    ) -> rusqlite::Result<i64> {
-        if let Some(id) = self.conversations.get(session) {
-            return Ok(*id);
-        }
-        let id = tx
-            .prepare_cached(
-                "INSERT INTO conversations(provider, session) VALUES(?1, ?2)
-                 ON CONFLICT(provider, session) DO UPDATE SET session = excluded.session
-                 RETURNING id",
-            )?
-            .query_row(params![provider.executable(), session], |row| row.get(0))?;
-        self.conversations.insert(session.to_owned(), id);
-        Ok(id)
-    }
+fn account(tx: &Transaction<'_>, key: &str) -> rusqlite::Result<i64> {
+    tx.prepare_cached(
+        "INSERT INTO accounts(key) VALUES(?1)
+         ON CONFLICT(key) DO UPDATE SET key = excluded.key RETURNING id",
+    )?
+    .query_row([key], |row| row.get(0))
+}
 
-    fn account(&self, tx: &Transaction<'_>, key: &str) -> rusqlite::Result<i64> {
-        tx.query_row(
-            "INSERT INTO accounts(key) VALUES(?1)
-             ON CONFLICT(key) DO UPDATE SET key = excluded.key RETURNING id",
-            [key],
-            |row| row.get(0),
-        )
-    }
+fn directory(tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<i64> {
+    tx.prepare_cached(
+        "INSERT INTO directories(path) VALUES(?1)
+         ON CONFLICT(path) DO UPDATE SET path = excluded.path RETURNING id",
+    )?
+    .query_row([bytes(path)], |row| row.get(0))
+}
 
-    fn directory(&mut self, tx: &Transaction<'_>, path: &Path) -> rusqlite::Result<i64> {
-        if let Some(id) = self.directories.get(path) {
-            return Ok(*id);
-        }
-        let id = tx.query_row(
-            "INSERT INTO directories(path) VALUES(?1)
-             ON CONFLICT(path) DO UPDATE SET path = excluded.path RETURNING id",
-            [bytes(path)],
-            |row| row.get(0),
-        )?;
-        self.directories.insert(path.to_owned(), id);
-        Ok(id)
-    }
-
-    fn model(&mut self, tx: &Transaction<'_>, name: &str) -> rusqlite::Result<i64> {
-        if let Some(id) = self.models.get(name) {
-            return Ok(*id);
-        }
-        let id = tx.query_row(
-            "INSERT INTO models(name) VALUES(?1)
-             ON CONFLICT(name) DO UPDATE SET name = excluded.name RETURNING id",
-            [name],
-            |row| row.get(0),
-        )?;
-        self.models.insert(name.to_owned(), id);
-        Ok(id)
-    }
+fn model(tx: &Transaction<'_>, name: &str) -> rusqlite::Result<i64> {
+    tx.prepare_cached(
+        "INSERT INTO models(name) VALUES(?1)
+         ON CONFLICT(name) DO UPDATE SET name = excluded.name RETURNING id",
+    )?
+    .query_row([name], |row| row.get(0))
 }
 
 fn slot(at_ms: i64) -> i64 {

@@ -189,6 +189,70 @@ fn github_is_asked_about_a_pull_request_listed_a_while_ago() {
     assert_eq!(github.asked(), ["me/repo#7"]);
 }
 
+/// It is what the project's board says, so nobody has to read that for it,
+/// unless GitHub was asked about the pull request since.
+#[test]
+fn an_open_pull_request_says_whether_it_merges() {
+    let daemon = Daemon::new();
+    let list_as = |more| {
+        let listed = pull_request(7, "me", "fix/login", more);
+        list(&daemon.work, &daemon.repository(), vec![listed]);
+    };
+    let merges = |github: &Arc<GitHub>, subject: &str| {
+        let shown = show(&daemon, github, subject).unwrap();
+        shown.pull_request.unwrap().merges
+    };
+    listed(&daemon, 0);
+    let github = GitHub::with(Vec::new());
+    for (more, expected) in [
+        (
+            json!({"state": "OPEN", "mergeable": "MERGEABLE"}),
+            Some(Merges::Cleanly),
+        ),
+        (
+            json!({"state": "OPEN", "mergeable": "CONFLICTING"}),
+            Some(Merges::WithConflicts),
+        ),
+        (
+            json!({"state": "OPEN", "mergeable": "UNKNOWN"}),
+            Some(Merges::Unknown),
+        ),
+        (
+            json!({"state": "MERGED", "mergeable": "MERGEABLE", "mergedAt": stamp(10)}),
+            None,
+        ),
+    ] {
+        list_as(more);
+        assert_eq!(merges(&github, "#7"), expected);
+        assert_eq!(merges(&github, "fix/login"), expected);
+    }
+    assert!(github.asked().is_empty());
+
+    // The listing is a while old, and GitHub knows better, or not yet.
+    for (now, expected) in [
+        ("CONFLICTING", Merges::WithConflicts),
+        ("UNKNOWN", Merges::Cleanly),
+    ] {
+        let daemon = Daemon::new();
+        listed(&daemon, 2 * LISTED_FOR_MS);
+        list(
+            &daemon.work,
+            &daemon.repository(),
+            vec![pull_request(
+                7,
+                "me",
+                "fix/login",
+                json!({"state": "OPEN", "mergeable": "MERGEABLE"}),
+            )],
+        );
+        let current = json!({"state": "OPEN", "mergeable": now});
+        let github = GitHub::with(vec![printed(7, "me", "fix/login", current)]);
+        let shown = show(&daemon, &github, "#7").unwrap();
+        assert_eq!(shown.pull_request.unwrap().merges, Some(expected), "{now}");
+        assert_eq!(github.asked(), ["me/repo#7"]);
+    }
+}
+
 #[test]
 fn a_holder_is_known_without_github() {
     let mut daemon = Daemon::new();

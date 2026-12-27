@@ -1568,8 +1568,9 @@ fn observe_records(
 
 /// What this boot's records name.
 #[cfg(feature = "host")]
+#[doc(hidden)]
 #[derive(Debug, Default)]
-pub(super) struct Registered {
+pub struct Registered {
     pub holders: Vec<Process>,
     /// Those whose holder has died. Its session can run on.
     pub orphaned: Vec<Record>,
@@ -1580,7 +1581,8 @@ pub(super) struct Registered {
 
 /// What the records under `runtime` name, of every kind and version.
 #[cfg(feature = "host")]
-pub(super) fn holders(runtime: &Path) -> io::Result<Registered> {
+#[doc(hidden)]
+pub fn holders(runtime: &Path) -> io::Result<Registered> {
     let boot = crate::daemon::read_boot_id()?;
     let mut registered = Registered::default();
     for kind in [Kind::Terminal, Kind::Native] {

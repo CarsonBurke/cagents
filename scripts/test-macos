@@ -218,7 +218,6 @@ case $STEP in
         suite stage cagents-stage ''
         suite git-watch cagents-git-watch cagents/host
         suite tools cagents host account::probe::
-        suite loopback cagents ui device::loopback::
         suite folders cagents-host '' --include-ignored host::automations::target::
         ;;
     daemon)
@@ -229,6 +228,7 @@ case $STEP in
             export CAGENTS_TEST_RETAINED_ACTOR_HELPER=$PWD/target/debug/cagentsd
         fi
         suite recovery cagents host daemon:: upgrade::
+        suite daemon-process cagents-daemon-process ''
         suite chat-host cagents-chat-host ''
         suite terminal-host cagents-terminal-host ''
         suite host cagents-host ''
@@ -249,6 +249,7 @@ case $STEP in
             [ -z "$SHARE" ] || unshare_folder /private/tmp/cagents-share "$SHARE"
         fi
         suite ui-kit cagents-ui-kit ''
+        suite loopback cagents-ui '' device::loopback::
         ;;
     app)
         [ -z "$ONLY_SUITE" ] && [ -z "$EXTRA_FILTER" ] ||

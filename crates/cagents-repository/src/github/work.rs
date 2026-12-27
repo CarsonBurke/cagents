@@ -1,7 +1,7 @@
 //! Pull requests as the Work board, a conversation's list and a window show
 //! them, whoever read them.
 
-use super::{PullRequest, PullRequestCheck};
+use super::PullRequest;
 use crate::work::{
     self, Check, CheckOutcome, CheckState, Checks, DiffStat, PullRequestState, Read, Review, Size,
 };
@@ -61,8 +61,8 @@ impl PullRequest {
     /// How many of the checks listed for it are in each state.
     fn listed_counts(&self) -> Checks {
         let mut checks = Checks::default();
-        for check in self.check_summaries() {
-            *match counted_state(&check) {
+        for state in self.check_states() {
+            *match state.unwrap_or(UNKNOWN_CHECK) {
                 CheckState::Passed => &mut checks.passed,
                 CheckState::Failed => &mut checks.failed,
                 CheckState::Pending => &mut checks.pending,
@@ -88,7 +88,11 @@ impl PullRequest {
     /// Whether the checks listed for it show why GitHub's verdict isn't that
     /// they passed. Without a verdict there is nothing to show.
     pub fn lists_its_verdict(&self) -> bool {
-        let listed = self.listed_counts();
+        self.verdict_shows_in(&self.listed_counts())
+    }
+
+    /// As [`Self::lists_its_verdict`], of the checks `listed` for it.
+    fn verdict_shows_in(&self, listed: &Checks) -> bool {
         match self.check_verdict() {
             Some("FAILURE" | "ERROR") => listed.failed > 0 || listed.cancelled > 0,
             Some("PENDING" | "EXPECTED") => listed.failed > 0 || listed.pending > 0,
@@ -112,7 +116,7 @@ impl PullRequest {
             Some("SUCCESS") => {}
             Some("FAILURE" | "ERROR") if unlisted => checks.failed = checks.failed.max(1),
             _ if unlisted => checks.pending = checks.pending.max(1),
-            _ if self.lists_its_verdict() => {}
+            _ if self.verdict_shows_in(&checks) => {}
             // GitHub's FAILURE stays over a replaced check, and hides whether
             // a required one has yet to report.
             Some("FAILURE") if self.lists_replaced_checks() => {
@@ -188,7 +192,7 @@ impl PullRequest {
             .check_summaries()
             .into_iter()
             .map(|check| Check {
-                state: counted_state(&check),
+                state: check.work_state().unwrap_or(UNKNOWN_CHECK),
                 name: check.name,
                 workflow: check.workflow,
                 url: check.link.to_string(),
@@ -204,11 +208,9 @@ impl PullRequest {
     }
 }
 
-/// The state `check` counts in. One GitHub gives a state this doesn't know has
+/// What a check counts as that GitHub gives a state this doesn't know: it has
 /// not passed as far as anyone here can tell, so it is still to.
-fn counted_state(check: &PullRequestCheck) -> CheckState {
-    check.work_state().unwrap_or(CheckState::Pending)
-}
+const UNKNOWN_CHECK: CheckState = CheckState::Pending;
 
 /// Whether GitHub's merge state rules out a required check that has yet to
 /// report. Only a pull request that can merge does: `BLOCKED` can be for that

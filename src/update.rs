@@ -124,25 +124,9 @@ mod terminal_review;
 mod windows;
 mod worker;
 use file_io::*;
-use terminal_review::*;
-pub use windows::reopen as reopen_update_windows;
-pub(crate) use windows::slots_to_reopen;
-#[cfg(feature = "ui")]
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
-pub use windows::{
-    PROBE_ARGUMENT as UI_FIRST_FRAME_PROBE, PROBE_RECEIPT as UI_FIRST_FRAME_RECEIPT,
-};
-pub use worker::run_worker;
-#[allow(unused_imports)]
-use worker::*;
-pub(crate) use worker::{
-    companion_identity, companion_protocol, inspect_source_panes, owned_cli_protocol,
-};
-#[cfg(feature = "ui")]
-pub mod startup;
-#[cfg(feature = "ui")]
-#[doc(hidden)]
-pub use startup::validate_probe_environment;
+pub use file_io::{acquire_lock, write_job};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -161,6 +145,23 @@ use std::{
     },
     thread,
     time::{Duration, Instant},
+};
+use terminal_review::*;
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub use windows::PRIVATE_PATHS;
+pub use windows::reopen as reopen_update_windows;
+pub(crate) use windows::slots_to_reopen;
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub use windows::{
+    PROBE_ARGUMENT as UI_FIRST_FRAME_PROBE, PROBE_RECEIPT as UI_FIRST_FRAME_RECEIPT,
+};
+pub use worker::run_worker;
+#[allow(unused_imports)]
+use worker::*;
+pub(crate) use worker::{
+    companion_identity, companion_protocol, inspect_source_panes, owned_cli_protocol,
 };
 
 use semver::Version;
@@ -527,6 +528,13 @@ pub(crate) fn locate(executable: &Path) -> Result<InstallLayout, UpdateError> {
         version_root: tree.root().to_owned(),
         version: tree.version().to_owned(),
     })
+}
+
+/// The updater state directory for the installation that holds `executable`.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn state_dir_for_executable(executable: &Path) -> Option<PathBuf> {
+    Some(locate(executable).ok()?.prefix.join(".update"))
 }
 
 /// The stable launch bundle can resolve only the currently selected build.

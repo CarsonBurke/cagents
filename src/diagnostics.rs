@@ -23,7 +23,8 @@ mod daemon_trace;
 #[cfg(feature = "host")]
 pub use daemon_trace::install as install_daemon_tracing;
 #[cfg(feature = "host")]
-pub(crate) use daemon_trace::record_left_running;
+#[doc(hidden)]
+pub use daemon_trace::record_left_running;
 mod chat_send;
 pub use chat_send::ChatSendRefusal;
 #[cfg(feature = "ui")]

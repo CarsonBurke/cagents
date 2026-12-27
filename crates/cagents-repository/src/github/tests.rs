@@ -1021,14 +1021,29 @@ fn a_cancelled_check_counts_until_a_later_run_replaces_it() {
             "url": "https://github.com/owner/repo/pull/7", "statusCheckRollup": rollup,
         }]);
         let listed: Vec<PullRequest> = serde_json::from_value(output).unwrap();
-        listed[0]
-            .check_summaries()
+        let summaries = listed[0].check_summaries();
+        // What a board counts is those same checks.
+        assert_eq!(
+            listed[0].check_states(),
+            summaries
+                .iter()
+                .map(PullRequestCheck::work_state)
+                .collect::<Vec<_>>()
+        );
+        summaries
             .into_iter()
             .map(|check| check.state.0)
             .collect::<Vec<_>>()
     };
     let (early, late) = ("2026-12-01T10:00:00Z", "2026-12-01T10:05:00Z");
     let cancelled = ("CI", "test", "CANCELLED", early);
+    let uncancelled = [
+        "SUCCESS", "FAILURE", "SKIPPED", "QUEUED", "NEUTRAL", "LATER",
+    ];
+    assert_eq!(
+        read(&uncancelled.map(|state| ("CI", "test", state, early))),
+        uncancelled
+    );
     assert_eq!(
         read(&[cancelled, ("CI", "test", "SUCCESS", late)]),
         ["SUCCESS"]

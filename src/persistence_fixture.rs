@@ -29,9 +29,6 @@ mod project_owners;
 mod pull_request_memory;
 #[path = "../crates/cagents-window-store/src/persistence/refusal.rs"]
 mod refusal;
-#[cfg(feature = "ui")]
-#[path = "../crates/cagents-window-store/src/persistence/review_cache.rs"]
-mod review_cache;
 #[path = "../crates/cagents-window-store/src/persistence/schema.rs"]
 mod schema;
 #[cfg(feature = "ui")]

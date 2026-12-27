@@ -4231,6 +4231,8 @@ mod tests {
                     draft: true,
                     checks: Some(CheckOutcome::Passing),
                     review: Some(Review::Required),
+                    // As recorded: daemons up to 0.2.22 don't say.
+                    merges: None,
                 }),
                 others: vec![Contributor {
                     relation: Relation::Reviewed,

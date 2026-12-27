@@ -532,6 +532,8 @@ impl Store {
         Ok(())
     }
     pub(crate) fn publish_files(&mut self, state: &mut Snapshot) -> Result<(), String> {
+        // A held edit changes the index once it is written.
+        self.flush_pending()?;
         if state.file_changes.revision != self.file_revision
             || state.file_changes.coverage.has_unloaded_history != self.file_history_incomplete
             || state.file_changes.coverage.has_incomplete_delegated_history != self.child_files_seen
@@ -908,6 +910,29 @@ mod tests {
         let mut state = Snapshot::default();
         store.publish_files(&mut state).unwrap();
         state.file_changes.as_ref().clone()
+    }
+    #[test]
+    fn a_running_edit_left_without_files_leaves_the_next_published_list() {
+        let mut store = Store::new().unwrap();
+        let mut state = Snapshot::default();
+        let mut edit = item(
+            "edit",
+            "a.rs",
+            "@@ -0,0 +1 @@\n+new\n",
+            ToolStatus::Running,
+            ChangeKind::Updated,
+        );
+        store.apply(Event::Item(edit.clone())).unwrap();
+        store.publish_files(&mut state).unwrap();
+        assert_eq!(state.file_changes.files.len(), 1);
+        // Codex can take back a patch it proposed, by updating it to none.
+        let ItemContent::Changes { changes, .. } = &mut edit.content else {
+            unreachable!()
+        };
+        changes.clear();
+        store.apply(Event::Item(edit)).unwrap();
+        store.publish_files(&mut state).unwrap();
+        assert!(state.file_changes.files.is_empty());
     }
     fn retained_summary(reader: &super::super::CacheReader) -> FileChangesSummary {
         let reply = reader
