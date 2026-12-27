@@ -8293,7 +8293,7 @@ fn find_request(client: &ClientHandle) -> crate::chat::find::Request {
 /// one command, or as one that predates them all.
 fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: bool) {
     use ipc::capabilities::Hello;
-    use ipc::named::{ChatFind, ChatStop, ChatTaskStop, ResolveExistingChat};
+    use ipc::named::{ChatFind, ChatResumesAfterStop, ChatStop, ChatTaskStop, ResolveExistingChat};
 
     server
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -8306,12 +8306,14 @@ fn finding_handshake(server: &mut UnixStream, codec: &mut FrameCodec, finds: boo
     assert!(offered.contains(ChatFind::CAPABILITY));
     assert!(offered.contains(ChatStop::CAPABILITY));
     assert!(offered.contains(ChatTaskStop::CAPABILITY));
+    assert!(offered.contains(ChatResumesAfterStop::CAPABILITY));
     let mut answered = Capabilities::only(ResolveExistingChat::CAPABILITY);
     if finds {
         answered = answered
             .with(ChatFind::CAPABILITY)
             .with(ChatStop::CAPABILITY)
-            .with(ChatTaskStop::CAPABILITY);
+            .with(ChatTaskStop::CAPABILITY)
+            .with(ChatResumesAfterStop::CAPABILITY);
     }
     ipc::write_frame(
         server,
@@ -8702,6 +8704,43 @@ fn stopping_one_command_says_how_it_went() {
     // The daemon hung up with the request in flight, or before it.
     assert_ne!(client.stop_task("server".into()), TaskStop::Taken);
     assert!(client.inner.pending.lock().unwrap().is_empty());
+}
+
+#[test]
+fn only_a_daemon_that_can_tell_is_asked_whether_a_stopped_chat_resumes() {
+    use ipc::named::{ChatResumesAfterStop, ChatResumesAfterStopReply, Frame, NamedEnvelope};
+
+    let (older, peer) = attached_for_find(false, |_, _| {});
+    assert!(!older.tells_resumes_after_stop());
+    assert_eq!(older.resumes_after_stop(), None);
+    peer.join().unwrap();
+
+    let (client, peer) = attached_for_find(true, move |server, codec| {
+        for resumes in [true, false] {
+            let Some(Frame::Named(frame)) = codec
+                .read_decoding(server, Frame::<ClientEnvelope>::decode)
+                .unwrap()
+            else {
+                panic!("a named request expected");
+            };
+            assert_eq!(frame.capability(), Some(ChatResumesAfterStop::CAPABILITY));
+            let reply = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                frame.request_id,
+                handoff_proof(),
+                ChatResumesAfterStop::CAPABILITY,
+                ChatResumesAfterStopReply { resumes },
+            )
+            .unwrap();
+            ipc::write_frame(server, &reply.wire()).unwrap();
+        }
+    });
+    // Asked again after each stop: a chat that stops twice can differ.
+    assert_eq!(client.resumes_after_stop(), Some(true));
+    assert_eq!(client.resumes_after_stop(), Some(false));
+    peer.join().unwrap();
+    // The daemon hung up, so nothing says.
+    assert_eq!(client.resumes_after_stop(), None);
 }
 
 #[test]
@@ -10589,7 +10628,8 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         .with(ChatFind::CAPABILITY)
         .with(ChatStop::CAPABILITY)
         .with(ChatTaskStop::CAPABILITY)
-        .with(Capability::ChatClaudeSettings);
+        .with(Capability::ChatClaudeSettings)
+        .with(Capability::ChatResumesAfterStop);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);

@@ -4555,6 +4555,17 @@ fn last_turn_user_item(snapshot: &chat::Snapshot) -> Option<String> {
         .map(|item| item.id.clone())
 }
 
+/// What the daemon says of a provider that stopped by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum AfterStop {
+    /// Nothing yet, or its provider runs.
+    #[default]
+    Unasked,
+    Asked,
+    /// Whether it can start again in this chat.
+    Known(bool),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum IdleResumeAction {
     /// Submit the composer draft (prompt, slash command, or `/btw` side question).
@@ -4729,6 +4740,11 @@ pub(super) struct Runtime {
     /// The turn whose end sends what is held here even if it is stopped: the
     /// reader stopped it here, or wrote what is held after it was stopped.
     pub(super) followups_go: Option<u64>,
+    /// Whether this conversation's provider stopped by itself and was started
+    /// again, and hasn't finished a turn since.
+    pub(super) restarted_after_stop: bool,
+    /// Whether it can start again here, now that it stopped by itself.
+    pub(super) after_stop: AfterStop,
     /// The turn on screen as the last Stop said what it was for, and whether
     /// that Stop came late: see [`Self::name_seen_turn`].
     pub(super) stop_named: Option<(u64, bool)>,

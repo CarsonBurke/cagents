@@ -2400,6 +2400,8 @@ impl Runtime {
             followups_stopped: false,
             woken_for_followups: false,
             followups_go: None,
+            restarted_after_stop: false,
+            after_stop: Default::default(),
             stop_named: None,
             routed_chat: None,
             restored_wait: None,

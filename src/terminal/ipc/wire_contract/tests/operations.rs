@@ -59,6 +59,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         ChatSent,
         ChatSettle,
         ChatStop,
+        ChatResumesAfterStop,
         ChatTaskStop,
         ChatUnfinished,
         ChatWaitingWork,
