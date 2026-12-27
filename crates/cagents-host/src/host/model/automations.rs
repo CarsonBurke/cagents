@@ -3064,7 +3064,20 @@ pub(super) fn run_said(db: &Connection, firing: &Firing) -> Result<Option<String
         })
         .map_err(|error| error.to_string())?
         .flatten();
+    // One that answers prompts replies in JSON for the daemon; what it gives as
+    // its reasons is what it said.
+    let answers = matches!(
+        firing.trigger,
+        crate::automations::Trigger::PermissionPrompts { .. }
+    );
     Ok(text
+        .and_then(|text| {
+            if answers {
+                crate::automations::prompts::reasons(&text).map(|said| said.replace("\n\n", " "))
+            } else {
+                Some(text)
+            }
+        })
         .map(|text| crate::notifications::presentation::result_line(&text))
         .filter(|said| !said.is_empty()))
 }

@@ -111,6 +111,8 @@ pub(super) struct AutomationsKey {
 pub(super) struct RunsKey {
     history: u64,
     named: bool,
+    /// Runs that decided prompts are left to the list of their decisions.
+    decisions_listed: bool,
     minute: Minute,
 }
 
@@ -260,19 +262,31 @@ impl State {
         }
     }
 
+    /// Whether the open automation's runs show as the decisions they made.
+    pub(super) fn lists_decisions(&self) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| selected.definition.when.answers_prompts())
+    }
+
     /// The loaded runs, each named by its automation where runs of several
     /// are listed.
     pub(super) fn run_rows(&self, calendar: &Calendar) -> Rc<Vec<RunRow>> {
         // Under one automation, its name would repeat on every row.
         let named = self.is_all_history();
+        let decisions_listed = self.lists_decisions();
         let key = RunsKey {
             history: self.history.version,
             named,
+            decisions_listed,
             minute: minute(calendar),
         };
         self.runs_derived.get(key, || {
             self.history
                 .iter()
+                .filter(|firing| {
+                    !decisions_listed || firing.state != crate::automations::FiringState::Succeeded
+                })
                 .map(|firing| RunRow {
                     id: firing.id,
                     label: run_label(firing, named, calendar),

@@ -72,6 +72,21 @@ fn reads_the_last_decision_object_in_a_reply_with_prose_and_fences() {
     assert!(parse_verdicts("{\"prompts\": \"P1\"}").is_err());
 }
 
+/// A person reads why, not the object the daemon reads.
+#[test]
+fn a_reply_reads_as_its_reasons() {
+    let reply = r#"Looked. {"prompts": [
+        {"ref": "P1", "decision": "answer", "action": "allow", "reason": " It runs tests. "},
+        {"ref": "P2", "decision": "defer"},
+        {"ref": "P3", "decision": "defer", "reason": "Its scope is unclear."}
+    ]}"#;
+    assert_eq!(
+        reasons(reply).as_deref(),
+        Some("It runs tests.\n\nIts scope is unclear.")
+    );
+    assert_eq!(reasons("I couldn't decide."), None);
+}
+
 #[test]
 fn a_malformed_decision_leaves_only_its_own_prompt() {
     let verdicts = parse_verdicts(
