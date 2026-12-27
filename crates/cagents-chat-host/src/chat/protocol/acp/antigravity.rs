@@ -205,11 +205,19 @@ pub(super) type SettingsDocument = serde_json::Map<String, serde_json::Value>;
 
 /// The policy actually prepared for this actor, before the provider answers.
 /// A private settings snapshot keeps the original tool rules and sandbox as
-/// well as the mode. None means the bypass launch used live account settings.
+/// well as the mode.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StartupPermissionPolicy {
     pub(super) mode: String,
+    /// The settings the conversation asks under, or last asked under before
+    /// its permissions were bypassed. They never approve everything.
     pub(super) pinned: Option<Arc<SettingsDocument>>,
+    /// The account's settings as a process with permissions bypassed was
+    /// started with them. None where it reads the account's own, as every one
+    /// did in earlier versions. Kept apart from `pinned`, since these may
+    /// approve everything, which no conversation that asks may start with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) bypass: Option<Arc<SettingsDocument>>,
 }
 
 impl StartupPermissionPolicy {
@@ -217,12 +225,26 @@ impl StartupPermissionPolicy {
         &self.mode
     }
 
+    /// Whether a process started with this policy runs under settings of its
+    /// own, and so can be started again under the same ones.
     pub fn preserves_tool_rules(&self) -> bool {
-        self.pinned.is_some()
+        if self.mode == chat::ANTIGRAVITY_BYPASS {
+            self.bypass.is_some()
+        } else {
+            self.pinned.is_some()
+        }
+    }
+
+    /// Whether a prompt given under this policy may be sent again in its mode,
+    /// which [`Self::in_mode`] can have changed. Someone who bypassed the
+    /// permissions of a conversation that asked did so for that prompt too.
+    pub fn allows_prompt_again(&self) -> bool {
+        self.preserves_tool_rules() || self.pinned.is_some()
     }
 
     /// This policy with `mode` in place of its own. It keeps the tool rules it
-    /// had; one that asked for nothing has none, and takes the account's.
+    /// had in that mode, and takes the account's where it was never in it, as
+    /// a running conversation does.
     pub fn in_mode(self, mode: String) -> Self {
         Self { mode, ..self }
     }
@@ -237,8 +259,8 @@ pub struct ResumeSettings {
     pub reasoning: Option<String>,
 }
 
-/// The permission policy of a conversation that asks, decided before its
-/// process exists and written out for that process alone by [`Self::place`].
+/// The permission policy of a conversation, decided before its process exists
+/// and written out for that process alone by [`Self::place`].
 pub(super) struct PermissionSettings {
     pub delegation_restrictions: Vec<Restriction>,
     pub(super) document: Arc<SettingsDocument>,
@@ -308,10 +330,10 @@ fn remove_abandoned(parent: &Path) {
     }
 }
 
-/// What restricts a conversation started with the bypass switch, which keeps
-/// the account's own settings rather than a pinned copy: its sandbox and
-/// permission rules still apply, so neither a child nor its own terminals
-/// may escape them. Settings that can't be read count as restricting it.
+/// What the account's settings as they are now restrict in a conversation
+/// started with the bypass switch: their sandbox and permission rules still
+/// apply, so neither a child nor its own terminals may escape them. Settings
+/// that can't be read count as restricting it.
 pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<Restriction> {
     match chat::antigravity_account_settings(&launch.recipe) {
         Ok(settings) => {
@@ -319,6 +341,42 @@ pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<
         }
         Err(_) => vec![Restriction::UnreadableSettings],
     }
+}
+
+/// The settings of a conversation started with the bypass switch: the
+/// `previous` ones, or the account's as they are now, unchanged. Its process
+/// reads a copy, so that it can be started again under the same sandbox and
+/// permission rules. None where the account's can't be read: the process then
+/// makes of them what it can, as it did before it had a copy.
+pub(super) fn bypass_settings(
+    launch: &Launch,
+    arguments: &[String],
+    previous: Option<Arc<SettingsDocument>>,
+) -> Option<PermissionSettings> {
+    let root = settings_root(launch)?;
+    let document = match previous {
+        Some(previous) => previous,
+        None => Arc::new(
+            read_settings(&root.join(SETTINGS_FILE))
+                .ok()?
+                .unwrap_or_default(),
+        ),
+    };
+    Some(PermissionSettings {
+        delegation_restrictions: crate::agent::antigravity::restrictions(
+            arguments, &document, false,
+        ),
+        document,
+        root,
+        directory: None,
+    })
+}
+
+/// The directory `launch`'s process has its account's settings in.
+fn settings_root(launch: &Launch) -> Option<PathBuf> {
+    Provider::Antigravity
+        .session_root(&launch.recipe)
+        .filter(|path| path.is_absolute())
 }
 
 /// ACP's Default mode can still follow a looser `toolPermission` from the
@@ -330,14 +388,11 @@ pub(super) fn permission_settings(
     arguments: &[String],
     previous: Option<&SettingsDocument>,
 ) -> Result<PermissionSettings, String> {
-    let root = Provider::Antigravity
-        .session_root(&launch.recipe)
-        .filter(|path| path.is_absolute())
-        .ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
+    let root = settings_root(launch).ok_or(permission::NO_ACCOUNT_DIRECTORY)?;
     let settings = match previous {
         Some(previous) => previous.clone(),
         None => {
-            let mut settings = read_settings(&root.join("settings.json"))
+            let mut settings = read_settings(&root.join(SETTINGS_FILE))
                 .map_err(permission::account_settings_unread)?
                 .unwrap_or_default();
             let carries_strict = terminal_settings_options(&launch.recipe.arguments)

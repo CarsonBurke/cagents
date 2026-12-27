@@ -563,19 +563,11 @@ impl Adapter for Acp {
         &self,
         _process: &ProcessSpec,
     ) -> Vec<crate::agent_execution::permission::Restriction> {
-        self.permission_settings
-            .as_ref()
-            .map(|settings| settings.delegation_restrictions.clone())
-            .filter(|restrictions| !restrictions.is_empty())
-            .unwrap_or_else(|| self.bypass_restrictions.clone())
+        self.restrictions().to_vec()
     }
 
     fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
-        if let Some(settings) = &mut self.permission_settings {
-            let placed = settings.place()?;
-            arguments.extend(placed.iter().cloned());
-            self.permission_arguments = placed;
-        }
+        arguments.extend(self.place_permission_settings()?);
         Ok(())
     }
 

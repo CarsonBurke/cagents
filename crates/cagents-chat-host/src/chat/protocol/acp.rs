@@ -278,6 +278,8 @@ pub(crate) fn create_prepared(
     match launch.provider {
         Provider::Antigravity => {
             let policy = policy
+                // The account's settings bind one that bypasses permissions
+                // where it has no copy of them.
                 .filter(|policy| startup.bypass || policy.preserves_tool_rules())
                 .ok_or(permission::RULES_MISSING)?;
             let records = antigravity_records::Records::for_launch(&launch.recipe);
@@ -335,7 +337,12 @@ fn create_antigravity(
     }
     let (spec, mut adapter) = prepare_startup(&antigravity::PROFILE, launch, startup, records)?;
     if adapter.bypass {
-        adapter.bypass_restrictions = antigravity::bypass_restrictions(launch, &spec.arguments);
+        adapter.asking_settings = previous.and_then(|policy| policy.pinned.clone());
+        adapter.pin_bypass_settings(
+            launch,
+            &spec.arguments,
+            previous.and_then(|policy| policy.bypass.clone()),
+        );
     } else {
         adapter.permission_settings = Some(antigravity::permission_settings(
             launch,
@@ -347,13 +354,7 @@ fn create_antigravity(
             .as_ref()
             .map(|settings| settings.document.clone());
     }
-    adapter.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
-        mode,
-        pinned: adapter
-            .permission_settings
-            .as_ref()
-            .map(|settings| settings.document.clone()),
-    });
+    adapter.antigravity_startup_policy = Some(adapter.permission_policy(mode));
     Ok((spec, Box::new(adapter)))
 }
 
@@ -791,8 +792,8 @@ struct Acp {
     /// Whether that receipt says the reader chose the mode.
     last_saved_chosen: bool,
     permission_settings: Option<antigravity::PermissionSettings>,
-    /// What still restricts a conversation started with the bypass switch,
-    /// whose account settings stay unpinned.
+    /// What still restricts a conversation started with the bypass switch
+    /// that has no `permission_settings`, since its account's can't be read.
     bypass_restrictions: Vec<crate::agent_execution::permission::Restriction>,
     antigravity_startup_policy: Option<antigravity::StartupPermissionPolicy>,
     /// Set once ready, then advanced only by an acknowledged mode request.
@@ -809,7 +810,7 @@ struct Acp {
     /// What this process was prepared to start with, for [`Prepared`].
     startup: Option<Startup>,
     /// What this process's command line carries for its permission policy:
-    /// the bypass switch, or the private settings directory pinning Ask,
+    /// the bypass switch if it has it, then the private settings directory,
     /// once that is placed.
     permission_arguments: Vec<String>,
     /// The mode, by its meaning, the reader chose last, so a saved receipt
@@ -1276,27 +1277,20 @@ impl Acp {
         )?;
         fresh.asking_settings = self.asking_settings.clone();
         if bypass {
-            fresh.bypass_restrictions =
-                antigravity::bypass_restrictions(&launch, &fresh_spec.arguments);
+            fresh.pin_bypass_settings(&launch, &fresh_spec.arguments, None);
         } else {
-            let mut settings = antigravity::permission_settings(
+            let settings = antigravity::permission_settings(
                 &launch,
                 &fresh_spec.arguments,
                 self.asking_settings.as_deref(),
             )?;
-            // Placed before the running process ends, which goes on should
-            // this fail.
-            fresh.permission_arguments = settings.place()?;
             fresh.asking_settings = Some(settings.document.clone());
             fresh.permission_settings = Some(settings);
         }
-        fresh.antigravity_startup_policy = Some(antigravity::StartupPermissionPolicy {
-            mode: target.to_owned(),
-            pinned: fresh
-                .permission_settings
-                .as_ref()
-                .map(|settings| settings.document.clone()),
-        });
+        // Placed before the running process ends, which goes on should this
+        // fail.
+        fresh.place_permission_settings()?;
+        fresh.antigravity_startup_policy = Some(fresh.permission_policy(target.to_owned()));
         fresh.resumed_in_place = true;
         fresh.may_approve_files = self.may_approve_files;
         fresh.chosen_mode = Some(target.to_owned());
@@ -1343,6 +1337,56 @@ impl Acp {
         })
     }
 
+    /// Gives a conversation started with the bypass switch a copy of its
+    /// account's settings, or the `previous` one it had. Without either, the
+    /// account's own bind it.
+    fn pin_bypass_settings(
+        &mut self,
+        launch: &Launch,
+        arguments: &[String],
+        previous: Option<std::sync::Arc<antigravity::SettingsDocument>>,
+    ) {
+        self.permission_settings = antigravity::bypass_settings(launch, arguments, previous);
+        self.bypass_restrictions = if self.permission_settings.is_some() {
+            Vec::new()
+        } else {
+            antigravity::bypass_restrictions(launch, arguments)
+        };
+    }
+
+    /// Writes the settings this conversation's process is to read, and gives
+    /// the options that name them.
+    fn place_permission_settings(&mut self) -> Result<Vec<String>, String> {
+        let Some(settings) = &mut self.permission_settings else {
+            return Ok(Vec::new());
+        };
+        let placed = settings.place()?;
+        self.permission_arguments.extend(placed.iter().cloned());
+        Ok(placed)
+    }
+
+    /// What a process in `mode` can be started with again.
+    fn permission_policy(&self, mode: String) -> antigravity::StartupPermissionPolicy {
+        antigravity::StartupPermissionPolicy {
+            mode,
+            pinned: self.asking_settings.clone(),
+            bypass: self
+                .permission_settings
+                .as_ref()
+                .filter(|_| self.bypass)
+                .map(|settings| settings.document.clone()),
+        }
+    }
+
+    /// What restricts this conversation beyond its mode.
+    fn restrictions(&self) -> &[crate::agent_execution::permission::Restriction] {
+        self.permission_settings
+            .as_ref()
+            .map_or(&self.bypass_restrictions, |settings| {
+                &settings.delegation_restrictions
+            })
+    }
+
     /// Whether the conversation approves work on files by itself: it was
     /// started with the bypass switch, is still in the mode that goes with it,
     /// and nothing else restricts it. Antigravity 1.6.4 may still ask, about a
@@ -1354,8 +1398,9 @@ impl Acp {
             && self.may_approve_files
             && !self.mode_pending()
             && self.config.current_mode() == Some(crate::agent::antigravity::BYPASS_SESSION_MODE)
-            && self.bypass_restrictions.is_empty()
-            // The account's settings bind the process as they are now.
+            && self.restrictions().is_empty()
+            // Rules the account was given since count here too, though the
+            // process goes by those it was started with.
             && self.antigravity_launch.as_ref().is_some_and(|launch| {
                 antigravity::bypass_restrictions(launch, &launch.recipe.arguments).is_empty()
             })
