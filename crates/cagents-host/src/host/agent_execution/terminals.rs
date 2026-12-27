@@ -264,8 +264,7 @@ fn access(request: &ClientRequest) -> Access<'_> {
         | R::ChatReadRetiredQueueAttestation { .. }
         | R::ChatCommitExitedQueue { .. }
         | R::ChatRecoverAccount { .. } => Access::Person(G::WindowSessions),
-        R::DeviceTrust { request: crate::device_trust::Request::Links } => Access::SharedUnlogged,
-        R::DeviceTrust { .. } => Access::Shared,
+        R::DeviceTrust { .. } => Access::SharedUnlogged,
         // Retired: the automations that answer prompts are managed as
         // automations.
         R::RetiredPermissionReviewer => Access::Person(G::Modes),

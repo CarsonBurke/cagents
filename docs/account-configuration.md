@@ -859,7 +859,7 @@ under `~/.local/share/cagents/accounts/`. The account list in
 replaced configuration directory can lose the list while every home is intact.
 
 To restore a managed home, use its provider and the UUID from its directory
-name. Run the command from a system terminal.
+name. An agent needs Full approvals to run the command.
 
 ```sh
 cagents account restore claude ACCOUNT-UUID
@@ -939,7 +939,8 @@ account of the same provider. The account then appears under **Archived**, where
 interrupted. From a terminal:
 
 Use `account removal-plan` to count saved transcripts on the selected device.
-Then use one of the `account archive` commands from your own system terminal.
+Then use one of the `account archive` commands. An agent needs Full approvals
+to run them.
 Replace the example IDs with names or IDs from `account list`; `--move-to` is
 looked up among the archived account's provider. Use the same
 `--device` on each command when the accounts are on another device.

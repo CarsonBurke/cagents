@@ -734,10 +734,9 @@ where
         _ => None,
     };
     let liftable_user_only_message: Option<&'static str> = match &cli.command {
-        TopCommand::CoordinateInstall { .. }
-        | TopCommand::SelectInstall { .. }
-        | TopCommand::SettleEditorInstall { .. }
-        | TopCommand::RestartWindows { .. } => Some("install cagents or restart its windows"),
+        TopCommand::SelectInstall { .. } | TopCommand::RestartWindows { .. } => {
+            Some("install cagents or restart its windows")
+        }
         TopCommand::Provider {
             command: ProviderCommand::Storage { clean: true, .. },
         } => Some("clean up provider storage"),
@@ -753,6 +752,21 @@ where
         }
         _ => None,
     };
+    // Steps of the installer, which an agent has no use for: it runs
+    // `cagents update`.
+    let installer_step = matches!(
+        &cli.command,
+        TopCommand::CoordinateInstall { .. } | TopCommand::SettleEditorInstall { .. }
+    );
+    let reopens_windows = matches!(
+        &cli.command,
+        TopCommand::RestartWindows { .. }
+            | TopCommand::CoordinateInstall {
+                stage_only: false,
+                publish_only: false,
+                ..
+            }
+    );
     let legacy_caller = matches!(
         &cli.command,
         TopCommand::Mobile { .. }
@@ -770,15 +784,20 @@ where
         .any(|name| std::env::var_os(name).is_some());
     let refusal_message = if hosted && let Some(message) = daemon_lifecycle_refusal {
         Some(format!("{message}. {OUTSIDE_ONLY}"))
-    } else if let Some(what) = liftable_user_only_message {
+    } else if reopens_windows && window_would_end_with_session() {
         // The windows would end with the session, whoever asks.
-        if matches!(&cli.command, TopCommand::RestartWindows { .. })
-            && window_would_end_with_session()
-        {
-            Some(format!(
-                "Restarting windows requires your own terminal. {OUTSIDE_ONLY}"
-            ))
-        } else if legacy_caller || (hosted && !caller_acts_for_person()) {
+        Some(format!(
+            "Restarting windows requires your own terminal. {OUTSIDE_ONLY}"
+        ))
+    } else if installer_step && hosted && !caller_is_person_in_shell() {
+        Some(format!(
+            "Installing cagents requires your own terminal. {OUTSIDE_ONLY}"
+        ))
+    } else if let Some(what) = liftable_user_only_message {
+        if legacy_caller {
+            // Its token names no session whose approvals could allow it.
+            Some(format!("Only the person can {what}. {OUTSIDE_ONLY}"))
+        } else if hosted && !caller_acts_for_person() {
             Some(needs_full_approvals(what))
         } else {
             None

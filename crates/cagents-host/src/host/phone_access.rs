@@ -18,9 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    agent_execution::terminals::{
-        Act, Guardrail, Outcome, admit_person_only, admit_person_or_full,
-    },
+    agent_execution::terminals::{Act, Guardrail, admit_person_only, admit_person_or_full},
     private_store::{self, LoadError},
     state::{ClientId, SharedHost},
 };
@@ -390,11 +388,7 @@ pub(super) fn process(
         }
     });
     if let Some(act) = act {
-        act.end(if answer.is_ok() {
-            Outcome::Done
-        } else {
-            Outcome::Refused
-        });
+        act.end_with(&answer);
     }
     answer
 }

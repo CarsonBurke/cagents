@@ -52,6 +52,9 @@ run notify mobile notify status
 run phones mobile phones
 run account account default claude automatic
 run stop daemon stop
+run install coordinate-install --prefix "$OUT/none" --installer "$OUT/none.sh"
+run stage coordinate-install --stage-only --prefix "$OUT/none" --installer "$OUT/none.sh"
+run settle settle-editor-install "$OUT/none"
 exec cat
 "#;
 
@@ -130,10 +133,16 @@ fn an_agent_with_full_approvals_does_what_the_person_may() {
                 assert!(done, "{name}: {reply}");
             }
         }
-        // Either would end itself with the service that runs it.
-        let (done, reply) = result("stop");
-        assert!(!done, "{reply}");
-        assert_eq!(reply["error"]["kind"], "permission_denied", "{reply}");
+        // Either would end itself with the service that runs it, or have the
+        // person's windows end with it. The installer's own steps are its.
+        for name in ["stop", "install", "stage", "settle"] {
+            let (done, reply) = result(name);
+            assert!(!done, "{name}: {reply}");
+            assert_eq!(
+                reply["error"]["kind"], "permission_denied",
+                "{name}: {reply}"
+            );
+        }
     }
 }
 
