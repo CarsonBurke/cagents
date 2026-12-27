@@ -1157,6 +1157,28 @@ What to know before comparing:
 - The host is shared, and one with less free memory swaps more or makes an app
   collect garbage sooner. Take the CPU column as indicative only.
 
+## Memory a process has freed
+
+glibc raises its limits with the largest block a process has freed: blocks of
+up to 32 MiB then come from malloc's arenas, and each arena keeps up to 64 MiB
+of free memory at its end. One long transcript read on each of a few threads is
+enough to get there. `cagents::heap` therefore fixes both limits at 1 MiB for
+the daemon and for the `--cagents-native-actor` processes of Claude,
+Antigravity, Muse and Oh My Pi chats, and the daemon shares eight arenas
+between its threads. A chat's process also returns the free pages between its
+live allocations 2 s after it has read its history, and 2 s after its provider
+is paused. Codex's `--cagents-native-holder` processes and terminals' holders
+start before `main` and keep glibc's limits.
+
+The cost is faulting in fresh pages for each block of 1 MiB or more. On an idle
+Ryzen workstation, allocating, filling and freeing 3 MiB takes about 0.44 ms
+instead of 0.02, and growing a string to 4 MiB by doubling 0.6 ms instead of
+0.03. On fw16 under load both are several times that.
+
+To try other limits, set `MALLOC_MMAP_THRESHOLD_`, `MALLOC_TRIM_THRESHOLD_`,
+`MALLOC_ARENA_MAX` or `GLIBC_TUNABLES` in the daemon's environment; each one
+set there replaces the built-in value. #11590 compares several.
+
 ## Idle retained actors
 
 Each Claude, Antigravity, Muse or Oh My Pi chat keeps a `cagents-native
