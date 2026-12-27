@@ -18043,6 +18043,7 @@ pub(super) fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<
 fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    use iced_accessibility::accesskit::Role;
     let card = CardId::new();
     let mut plain = RepositoryRuntime::shown_diff_fixture(card);
     plain.source_surface = SourceSurface::Diff;
@@ -18054,18 +18055,19 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     );
     let note = "1 whitespace change hidden";
     let renderer = headless_renderer();
-    let widths = |runtime: &RepositoryRuntime| {
-        let one_line = super::view::diff_header_one_line(runtime, true, true);
-        let wide = (one_line + 120.0).max(1400.0);
-        [320.0_f32, 400.0, one_line - 1.0, one_line, wide].map(|width| (width, width >= one_line))
-    };
-    let cases = [&plain, &noted]
-        .into_iter()
-        .flat_map(|runtime| widths(runtime).map(|(width, one_line)| (runtime, width, one_line)));
-    for (runtime, width, one_line) in cases {
+    let mut cases = Vec::new();
+    for runtime in [&plain, &noted] {
+        for position in ["1024/2048", "Not on this branch \u{b7} 3 left"] {
+            let one_line = super::view::diff_header_one_line(runtime, Some(position), true);
+            for width in [320.0_f32, 400.0, 520.0, one_line - 1.0, one_line, 1400.0] {
+                cases.push((runtime, position, width, width >= one_line));
+            }
+        }
+    }
+    for (runtime, position, width, one_line) in cases {
         let review = DiffReview {
             stepper: Some(FileStepper {
-                position: "1024 of 2048 conflicts".into(),
+                position: position.into(),
                 description: "File 2 of 5 unstaged".into(),
                 previous: Some(RepositoryAction::RetryDiff { card }),
                 next: Some(RepositoryAction::RetryDiff { card }),
@@ -18120,15 +18122,26 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
                     && bounds.y1 <= f64::from(node.bounds().height),
                 "{name} at {bounds:?} leaves a header {width} wide"
             );
+            // Its label is a node of its own, of the same name.
+            if name == "Stage file" && control.node().role() == Role::Button {
+                let shown = bounds.x1 - bounds.x0;
+                assert!(
+                    shown >= f64::from(crate::design::DENSE_ROW_HEIGHT),
+                    "{shown}"
+                );
+                // It says what it does as soon as its own line has the room.
+                if width >= 520.0 {
+                    assert!(shown > 80.0, "{position} at {width}: {shown}");
+                }
+            }
             names.push(name.to_owned());
         }
         for expected in [
             "Previous changed file",
             "Next changed file",
             "Stage file",
-            "Unstaged changes",
-            "Last commit changes",
-            "Side-by-side diff",
+            "Compare",
+            "Side by side",
             "Wrap long lines",
             "Ignore whitespace",
             "Next change",
@@ -18143,11 +18156,81 @@ fn the_diff_header_keeps_every_control_inside_a_narrow_pane() {
     }
 }
 
-/// At default and wide widths the diff header labels every comparison control
-/// directly in the toolbar, reports toggle state on Wrap and Ignore whitespace,
-/// and surfaces a single-line labelled header for pull-request reviews (#1129).
+/// What is said of a comparison comes and goes without moving the controls
+/// around it, on one line or two.
 #[test]
-fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() {
+fn the_diff_header_keeps_its_controls_in_place_as_its_notes_change() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let card = CardId::new();
+    let renderer = headless_renderer();
+    let mut loading = RepositoryRuntime::shown_diff_fixture(card);
+    loading.source_surface = SourceSurface::Diff;
+    loading.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::Loading {
+            request: 1,
+            cancellation: CancellationToken::new(),
+        },
+    );
+    let mut noted = RepositoryRuntime::shown_diff_fixture(card);
+    noted.source_surface = SourceSurface::Diff;
+    noted.set_diff_ignore_whitespace(true);
+    noted.set_diff_state(
+        DiffBasis::IndexToWorktree,
+        DiffState::ready(staged_text_diff(unspaced_diff("a\nb\n", "  a\nc\n"))),
+    );
+    for width in [440.0, 1400.0] {
+        let placed = [&loading, &noted].map(|runtime| {
+            let mut header = diff_header(
+                card,
+                runtime,
+                DiffReview {
+                    stepper: None,
+                    action: None,
+                    files: [false; 2],
+                },
+                &crate::shortcut_hints::EditorChords::default(),
+                std::convert::identity,
+            );
+            let mut tree = Tree::new(header.as_widget());
+            let node = header.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, Size::new(width, 400.0)),
+            );
+            let nodes = header.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            [
+                "Compare",
+                "Previous change",
+                "Next change",
+                "Side by side",
+                "Ignore whitespace",
+            ]
+            .map(|name| {
+                let bounds = nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .find(|node| node.node().label() == Some(name))
+                    .and_then(|node| node.node().bounds())
+                    .unwrap_or_else(|| panic!("no {name}"));
+                (name, bounds.x0, bounds.x1)
+            })
+        });
+        assert_eq!(placed[0], placed[1], "{width}");
+    }
+}
+
+/// The diff header is one line of icons at normal widths, with words only for
+/// what the file is compared against. Its toggles report their state, and a
+/// pull request's diff, which has one comparison, offers no other.
+#[test]
+fn the_diff_header_is_one_line_of_icons_and_offers_a_pull_request_no_comparison() {
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Operation, widget::Tree};
     use cosmic::iced::{Rectangle, Size};
     use iced_accessibility::accesskit::{Role, Toggled};
@@ -18190,22 +18273,9 @@ fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() 
         .as_widget_mut()
         .operate(&mut tree, Layout::new(&node), &renderer, &mut visitor);
     let texts = visitor.0;
-    for expected in [
-        "Unstaged",
-        "Staged",
-        "Branch",
-        "Commit",
-        "Unified",
-        "Split",
-        "Wrap",
-        "Ignore whitespace",
-        "Prev",
-        "Next",
-    ] {
-        assert!(
-            texts.iter().any(|text| text == expected),
-            "expected visible label {expected:?} in diff header: {texts:?}"
-        );
+    assert!(node.bounds().height <= crate::design::HEADER_CONTENT_HEIGHT);
+    for icon in ["Staged", "Unified", "Split", "Wrap", "Prev", "Next"] {
+        assert!(!texts.iter().any(|text| text == icon), "{texts:?}");
     }
     let nodes =
         header
@@ -18221,9 +18291,19 @@ fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() 
     };
     assert_eq!(toggled("Ignore whitespace"), Some(Toggled::True));
     assert_eq!(toggled("Wrap long lines"), Some(Toggled::False));
+    assert_eq!(toggled("Side by side"), Some(Toggled::False));
+    let compared = |nodes: &iced_accessibility::A11yTree| {
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().label() == Some("Compare"))
+            .and_then(|node| node.node().value().map(str::to_owned))
+    };
+    assert_eq!(compared(&nodes).as_deref(), Some("Unstaged"));
 
-    // Pull-request review diffs omit the local basis tabs and fit on one line
-    // at desktop widths while keeping Next change enabled across files.
+    // Pull-request review diffs omit the comparison and fit on one line at
+    // desktop widths while keeping Next change enabled across files.
     let mut pr_runtime = RepositoryRuntime::shown_diff_fixture(card);
     pr_runtime.source_surface = SourceSurface::Diff;
     pr_runtime.diff_basis = DiffBasis::PullRequest {
@@ -18239,9 +18319,9 @@ fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() 
         ))),
     );
     assert!(pr_runtime.reviews_pull_request());
-    let one_line = super::view::diff_header_one_line(&pr_runtime, false, false);
+    let one_line = super::view::diff_header_one_line(&pr_runtime, None, false);
     assert!(
-        one_line <= 720.0,
+        one_line <= 480.0,
         "PR diff header should fit on one line at desktop width, got {one_line}"
     );
     let mut pr_header = diff_header(
@@ -18274,25 +18354,15 @@ fn diff_header_shows_labelled_controls_at_normal_widths_and_for_pull_requests() 
         &mut pr_visitor,
     );
     let pr_texts = pr_visitor.0;
-    assert!(!pr_texts.iter().any(|text| text == "Unstaged"));
-    for expected in [
-        "Unified",
-        "Split",
-        "Wrap",
-        "Ignore whitespace",
-        "Prev",
-        "Next",
-    ] {
-        assert!(
-            pr_texts.iter().any(|text| text == expected),
-            "expected visible PR diff label {expected:?}: {pr_texts:?}"
-        );
+    for icon in ["Unified", "Split", "Wrap", "Prev", "Next"] {
+        assert!(!pr_texts.iter().any(|text| text == icon), "{pr_texts:?}");
     }
     let pr_nodes = pr_header.as_widget().a11y_nodes(
         Layout::new(&pr_node),
         &pr_tree,
         mouse::Cursor::Unavailable,
     );
+    assert_eq!(compared(&pr_nodes), None);
     let pr_disabled = |label: &str| {
         pr_nodes
             .root()
@@ -20172,9 +20242,8 @@ fn idle_diff_header_has_no_refreshing_diff_tooltip() {
             &runtime,
             &crate::shortcut_hints::EditorChords::default(),
             [false; 2],
-            true,
         )
-        .remove(0);
+        .spinner;
         let renderer = headless_renderer();
         let mut tree = Tree::new(&slot);
         let viewport = Rectangle::with_size(Size::new(32.0, 32.0));
