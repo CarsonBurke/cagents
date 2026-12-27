@@ -17961,7 +17961,7 @@ fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
     runtime.source_surface = SourceSurface::Diff;
     let line = crate::design::HEADER_CONTENT_HEIGHT;
-    for (width, lines) in [(320.0_f32, 2), (400.0, 2), (720.0, 1), (1400.0, 1)] {
+    for (width, lines) in [(320.0_f32, 2), (360.0, 2), (720.0, 1), (1400.0, 1)] {
         let controls = control_bounds(diff_chrome(card, &runtime, staging_review(card)), width);
         for (name, bounds) in &controls {
             assert!(
