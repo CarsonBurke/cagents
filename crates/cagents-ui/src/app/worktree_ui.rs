@@ -427,6 +427,17 @@ impl KnownWorktreeRoots {
         self.aliases(form).iter().any(|alias| alias == root)
     }
 
+    /// Whether two paths lead to one directory, as far as their canonical
+    /// forms are known: nothing is resolved here, on the UI thread.
+    pub(super) fn is_same_directory(&self, one: &Path, other: &Path) -> bool {
+        let remote = crate::device::is_remote();
+        let form = |path: &Path| {
+            let known = self.cached_canonical(path, remote).flatten();
+            known.unwrap_or_else(|| path.to_owned())
+        };
+        one == other || form(one) == form(other)
+    }
+
     pub(super) fn aliases(&self, canonical: &Path) -> &[PathBuf] {
         self.canonical
             .roots

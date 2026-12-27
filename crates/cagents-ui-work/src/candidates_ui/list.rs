@@ -864,8 +864,9 @@ impl<'a> View<'a> {
     /// being deleted or couldn't be, the person's comment to its agent until
     /// it has arrived, an agent there that waits for the
     /// person or can't go on, what stands in the way of landing it, what they
-    /// left unsent, commits left behind, and otherwise what it is about. Work
-    /// that shares its title with other work says which it is first.
+    /// left unsent, commits left behind, what became of an earlier pull
+    /// request, and otherwise what it is about. Work that shares its title with
+    /// other work says which it is first.
     fn words(
         &self,
         entry: &Entry<'a>,
@@ -975,6 +976,8 @@ impl<'a> View<'a> {
             .and_then(rows::finished_because)
         {
             (because.into(), design::muted_text)
+        } else if let Some(earlier) = (entry.item).and_then(rows::earlier_pull_request) {
+            (earlier.into(), design::muted_text)
         } else {
             let filed = row
                 .filed
@@ -1110,8 +1113,8 @@ impl<'a> View<'a> {
         tooltip(mark, self.work.sessions_tip(item))
     }
 
-    /// What a screen reader announces for a row: what pressing it opens, and
-    /// what the row draws.
+    /// What a screen reader announces for a row: what the work is called and
+    /// how it stands, then the rest of what the row says.
     fn name(
         &self,
         entry: &Entry<'a>,
@@ -1121,12 +1124,9 @@ impl<'a> View<'a> {
     ) -> String {
         let state = self.state;
         let row = entry.row;
-        let mut name = vec![format!("Open {}", row.title)];
+        let mut name = vec![row.title.clone()];
         if state.unread.contains(&row.card) {
             name.push("unread".to_owned());
-        }
-        if state.several_projects {
-            name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         match &entry.pull_request {
             Some(known) => name.push(format!(
@@ -1135,6 +1135,9 @@ impl<'a> View<'a> {
                 known.pull_request.number
             )),
             None => name.push("local".to_owned()),
+        }
+        if state.several_projects {
+            name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         // What keeps the agent from going on is among the words.
         if row.worked_on

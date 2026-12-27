@@ -401,6 +401,9 @@ pub(super) struct PullRequestPane {
     /// The file last chosen was opened from its row with the keyboard; see
     /// [`super::Cagents::return_to_file_row`].
     pub(super) opened_file: Option<OpenedFile>,
+    /// A branch without a pull request that was opened from the candidates.
+    /// The pane shows what it changes until a pull request is asked for.
+    pub(super) branch: Option<Box<crate::candidates_ui::BranchPage>>,
 }
 
 /// A file opened from its row in a pull request pane's file list.
@@ -411,6 +414,12 @@ pub(super) struct OpenedFile {
 }
 
 impl PullRequestPane {
+    /// Whether its lists or a review are on it, rather than beneath a branch,
+    /// where they need no reads. They catch up once the branch is gone.
+    pub(super) fn shows_review(&self) -> bool {
+        self.branch.is_none()
+    }
+
     /// Forgets that a pull request came from the candidates once the pane
     /// shows neither it nor why it didn't open.
     pub(super) fn keep_origin(&mut self) {
