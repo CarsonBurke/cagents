@@ -1246,10 +1246,9 @@ fn restoring_an_abort_snapshot_handles_file_to_directory_replacement() {
     );
 }
 
-/// Only the untracked files that aborting overwrites are saved: reading every
-/// one could take longer than an abort may.
-#[test]
-fn aborting_saves_only_the_untracked_files_it_overwrites() {
+/// A checkout stopped in a rebase onto a branch that deleted `gone.txt`, with
+/// an untracked file of the user's in its place.
+fn rebase_with_a_file_where_abort_puts_one() -> tempfile::TempDir {
     let directory = tempfile::tempdir().unwrap();
     let work = directory.path();
     git(work, &["init", "--quiet", "-b", "main"]);
@@ -1268,8 +1267,19 @@ fn aborting_saves_only_the_untracked_files_it_overwrites() {
     let begin = svc.git_read(work, ["rebase", "--merge", "side"]);
     assert!(!svc.run(&begin, &CancellationToken::new()).unwrap().success);
     fs::write(work.join("gone.txt"), "mine\n").unwrap();
+    directory
+}
+
+/// Git overwrites ignored files without asking. Only those in its way are
+/// saved: reading every untracked file could take longer than an abort may.
+#[test]
+fn aborting_saves_only_the_ignored_files_it_overwrites() {
+    let directory = rebase_with_a_file_where_abort_puts_one();
+    let work = directory.path();
+    fs::write(work.join(".git/info/exclude"), "*.txt\n").unwrap();
     fs::write(work.join("other.txt"), "other\n").unwrap();
 
+    let svc = service();
     let history = HistoryMutations::new(&svc);
     let cancel = CancellationToken::new();
     let aborted = history
@@ -1297,6 +1307,26 @@ fn aborting_saves_only_the_untracked_files_it_overwrites() {
     );
     assert_eq!(read("gone.txt"), "mine\n");
     assert_eq!(git_output(work, &["show", ":gone.txt"]), b"tracked\n");
+}
+
+/// Git itself refuses to abort over an untracked file it doesn't ignore.
+#[test]
+fn an_abort_git_refuses_changes_nothing_and_keeps_no_snapshot() {
+    let directory = rebase_with_a_file_where_abort_puts_one();
+    let work = directory.path();
+    let svc = service();
+    let aborted = HistoryMutations::new(&svc)
+        .abort_operation_with_snapshot(work, OperationKind::Rebase, &CancellationToken::new())
+        .unwrap();
+    assert!(
+        matches!(aborted.outcome, MutationOutcome::NotApplied { .. }),
+        "{:?}",
+        aborted.outcome
+    );
+    assert_eq!(aborted.snapshot, None);
+    assert!(git_output(work, &["for-each-ref", "refs/cagents/"]).is_empty());
+    assert_eq!(fs::read_to_string(work.join("gone.txt")).unwrap(), "mine\n");
+    assert!(work.join(".git/rebase-merge").is_dir());
 }
 
 /// An abort that takes nothing of the user's away leaves no snapshot behind.

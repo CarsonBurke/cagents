@@ -58,7 +58,8 @@ const SNAPSHOT_CONFIG: [&str; 12] = [
 const ABORT_BASE_TRAILER: &str = "Cagents-Abort-Base";
 
 /// The untracked files that putting back `put_back` overwrites: those at its
-/// paths, and those standing where it needs a folder. Git leaves all others.
+/// paths, and those standing where it needs a folder. Git does so only to
+/// ignored files, and refuses to abort over any other.
 fn overwritten_untracked(
     worktree: &Path,
     put_back: &[Written],
