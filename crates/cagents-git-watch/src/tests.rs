@@ -211,6 +211,156 @@ fn status_read_dates_the_result_and_rejects_an_index_modified_during_the_read() 
     assert!(read.metadata_changed(directory.path()));
 }
 
+/// A checkout of `main` whose configuration is replaced as Git does it, by
+/// renaming its lock into place.
+struct Configured {
+    root: tempfile::TempDir,
+}
+
+const CONFIGURED: &str = "[core]\n\tfileMode = true\n[branch \"main\"]\n\tremote = origin\n";
+
+impl Configured {
+    fn new(config: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".git")).unwrap();
+        let checkout = Self { root };
+        checkout.write("HEAD", "ref: refs/heads/main\n");
+        checkout.write("index", "index");
+        checkout.write("config", config);
+        checkout
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        let path = self.root.path().join(".git").join(name);
+        let lock = path.with_extension("lock");
+        std::fs::write(&lock, text).unwrap();
+        std::fs::rename(&lock, &path).unwrap();
+    }
+
+    fn read(&self, during: impl FnOnce()) -> StatusRead {
+        let ((), read) = StatusRead::read(self.root.path(), || {
+            during();
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        read
+    }
+
+    fn needs_rescan(&self, read: &StatusRead) -> bool {
+        StatusRead::needs_rescan(Some(read), self.root.path())
+    }
+
+    /// Whether this filesystem can keep a status read at all.
+    fn keeps_reads(&self) -> bool {
+        Filesystem::of(self.root.path()).unwrap().reports_rewrites()
+    }
+}
+
+/// `CONFIGURED` once another branch has been given an upstream.
+fn with_another_branch(config: &str) -> String {
+    format!("{config}[branch \"other\"]\n\tremote = origin\n")
+}
+
+#[test]
+fn a_rescan_rereads_a_checkout_only_for_settings_that_bear_on_it() {
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| {});
+    let other = with_another_branch(CONFIGURED);
+    checkout.write("config", &other);
+    assert_eq!(checkout.needs_rescan(&read), !checkout.keeps_reads());
+    for (what, config) in [
+        ("own", other.replacen("origin", "fork", 1)),
+        (
+            "own removed",
+            with_another_branch("[core]\n\tfileMode = true\n"),
+        ),
+        ("shared", other.replace("true", "false")),
+    ] {
+        checkout.write("config", &config);
+        assert!(checkout.needs_rescan(&read), "{what}");
+    }
+    // Back to what the status was read under.
+    checkout.write("config", CONFIGURED);
+    assert_eq!(checkout.needs_rescan(&read), !checkout.keeps_reads());
+
+    // The settings do not excuse the index or the worktree's own file.
+    checkout.write("config", &other);
+    checkout.write("config.worktree", "[core]\n\tfileMode = false\n");
+    assert!(checkout.needs_rescan(&read));
+    let read = checkout.read(|| {});
+    checkout.write("config", CONFIGURED);
+    assert_eq!(checkout.needs_rescan(&read), !checkout.keeps_reads());
+    checkout.write("index", "staged");
+    assert!(checkout.needs_rescan(&read));
+}
+
+#[test]
+fn a_rescan_rereads_a_checkout_whose_settings_it_cannot_tell() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Another file may hold settings that nothing here compares.
+    for include in [
+        "[include]\n\tpath = extra\n",
+        "[includeIf \"onbranch:main\"]\n\tpath = extra\n",
+    ] {
+        let config = format!("{include}{CONFIGURED}");
+        let checkout = Configured::new(&config);
+        let read = checkout.read(|| {});
+        checkout.write("config", &with_another_branch(&config));
+        assert!(checkout.needs_rescan(&read), "{include}");
+
+        let checkout = Configured::new(CONFIGURED);
+        checkout.write("config.worktree", include);
+        let read = checkout.read(|| {});
+        checkout.write("config", &with_another_branch(CONFIGURED));
+        assert!(checkout.needs_rescan(&read), "{include}");
+    }
+
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| {});
+    let other = with_another_branch(CONFIGURED);
+    // Only another branch's settings differ, but the file is not whole.
+    checkout.write("config", other.trim_end());
+    assert!(checkout.needs_rescan(&read), "half-written");
+
+    checkout.write("config", &other);
+    let config = checkout.root.path().join(".git/config");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it all the same.
+    if std::fs::read(&config).is_err() {
+        assert!(checkout.needs_rescan(&read), "unreadable");
+    }
+    std::fs::remove_file(&config).unwrap();
+    assert!(checkout.needs_rescan(&read), "missing");
+
+    // The new branch has the same settings, none, as the old one had.
+    let checkout = Configured::new("[core]\n\tfileMode = true\n");
+    let read = checkout.read(|| {});
+    checkout.write("HEAD", "ref: refs/heads/topic\n");
+    checkout.write(
+        "config",
+        &with_another_branch("[core]\n\tfileMode = true\n"),
+    );
+    assert!(checkout.needs_rescan(&read), "another branch checked out");
+}
+
+#[test]
+fn a_rescan_rereads_a_checkout_whose_settings_changed_during_its_read() {
+    let shared = CONFIGURED.replace("true", "false");
+    let checkout = Configured::new(CONFIGURED);
+    let read = checkout.read(|| checkout.write("config", &shared));
+    assert!(checkout.needs_rescan(&read));
+    // Git may have read the settings that have gone again.
+    checkout.write("config", CONFIGURED);
+    assert!(checkout.needs_rescan(&read));
+
+    let read = checkout.read(|| {
+        checkout.write("config", &shared);
+        checkout.write("config", CONFIGURED);
+    });
+    assert!(checkout.needs_rescan(&read));
+}
+
 #[test]
 fn path_sets_hold_sorted_unique_relative_paths() {
     let census = census(&["src/b.rs", "README.md", "src/a/mod.rs", "src/b.rs"]);
