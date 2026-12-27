@@ -1603,7 +1603,7 @@ pub(super) fn answer_waiting(
     confirmed: bool,
 ) -> Result<Option<Status>, super::service::Error> {
     let registry = agent_execution::registry(host)?;
-    {
+    let (answerers, opt_outs) = {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         // One that is gone may still have run by hand, which its broker says.
         let Ok(automation) = registry.automation(id) else {
@@ -1622,11 +1622,16 @@ pub(super) fn answer_waiting(
         if !automation.enabled {
             return Err("Enable this automation first, so that it can answer prompts".into());
         }
-    }
+        (registry.prompt_answerers()?, registry.prompt_opt_outs()?)
+    };
     if agent_execution::mailbox::defers_for_update(host) {
         return Err(super::service::Error::UpdateInProgress);
     }
     let answering = handle(host).ok_or("Automations are still starting; try again in a moment")?;
+    let (pending, _) = scan(host, &registry, &answerers, &opt_outs)?;
+    if !pending.iter().any(|(owner, _, _)| *owner == id) {
+        return Err(shared::NOTHING_WAITS.into());
+    }
     answering.asked().insert(id);
     answering.wake();
     Ok(Some(status(host, &registry)?))
@@ -4285,6 +4290,10 @@ mod tests {
             .remove(0);
         answer_due(&host, &registry, &answering, &answerer, "allow");
         assert_eq!(answers.lock().unwrap().as_slice(), ["allow"]);
+        assert_eq!(
+            run_now(true).unwrap_err().to_string(),
+            shared::NOTHING_WAITS
+        );
 
         host.services().set_prompt_answering(None);
         handle.close().unwrap();

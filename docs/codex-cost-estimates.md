@@ -8,7 +8,7 @@ Codex reports token counts rather than a monetary cost. The native chat footer d
 
 The estimator records cumulative token increments using the model and service tier confirmed for each turn. Cached reads and cache writes are portions of input, not additional tokens; reasoning output is already included in output. Repeated and late cumulative notifications cannot charge an earlier request twice. Long-context pricing uses the request's input count, not the conversation's cumulative input.
 
-When a resumed thread, missed notification, unknown rate, or revised cache classification prevents complete accounting, the footer marks the estimate as partial. It does not apply the current model's rate to unseen historical requests. A cache-only correction retains the approximate amount and marks it partial instead of silently claiming complete accounting. Tool fees and regional premiums are excluded.
+When a resumed thread, missed notification, unknown rate, or revised cache classification prevents complete accounting, the estimate is partial, and the footer's tooltip says so. It does not apply the current model's rate to unseen historical requests. A cache-only correction retains the approximate amount and counts it as partial instead of silently claiming complete accounting. Tool fees and regional premiums are excluded.
 
 ## The usage report
 
