@@ -1856,10 +1856,12 @@ impl State {
                     move |choice| Action::VariantModel(index, choice),
                     move |value| Action::VariantModelId(index, value),
                 ),
+            ])
+            .push_maybe(
                 variant
                     .launch
                     .effort_picker(models, move |effort| Action::VariantEffort(index, effort)),
-            ])
+            )
             .spacing(space::S);
             let permissions = draft.permission_choices(variant);
             // An agent without permissions to choose has only its default.
