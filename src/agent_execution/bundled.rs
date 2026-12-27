@@ -92,6 +92,8 @@ const BUNDLED: &[&str] = &[
     "b801b079256801e74e932af6b2a21921ca24f66bacf98f1758e3e1ec6ec050a0",
     // #11496: the task from the session that started an agent is its own.
     "d7f7e7cee2a23b06e082a0b18bf317bcce899bb033047d5ccb797654e227119f",
+    // A task for a working agent and a message for its turn are told apart.
+    "ff73cefa05d9dae53fac6e43b04a38977f70152f4b92e4d01e38fcda860ef848",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its

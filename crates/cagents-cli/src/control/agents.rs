@@ -3566,7 +3566,7 @@ fn acceptance(
     {
         steps.push((
             format!("{program} send {} MESSAGE", handles.name(accepted.agent.id)),
-            "messages it, usually read during its turn",
+            "reaches it during this turn, for anything new; the prompt above still runs, so don't repeat it",
         ));
     }
     if interrupts && !accepted.run.state.is_terminal() {
