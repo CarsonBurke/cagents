@@ -7622,7 +7622,10 @@ fn an_antigravity_edit_its_diff_shows_is_whole() {
     ] {
         let input = json!({"Path": "/work/a.rs", "Target": find, "Replacement": put});
         let (description, _) = asked(&input, &input, &json!([diff(&old, &new)]));
-        assert!(description.contains("Target:"), "{case}: {description:.400}");
+        assert!(
+            description.contains("Target:"),
+            "{case}: {description:.400}"
+        );
     }
     // The second copy is dropped only while it is one.
     let (description, _) = asked(&input(edits), &json!({"Path": "/etc/hosts"}), &content);
