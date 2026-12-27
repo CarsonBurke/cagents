@@ -1752,8 +1752,7 @@ publish_draft() {
 print_canary_steps() {
     local digest from
     digest=$(published_metadata) || exit 1
-    from=$(latest_release) || exit 1
-    from=${from#v}
+    from=$(canary_source) || exit 1
     cat <<EOF
 $TAG is a nightly on GitHub. Only those who name its version get it.
 If main still declares $VERSION, this has a fresh Linux and a fresh Mac machine
@@ -1854,7 +1853,7 @@ offer_release() {
 # of the two it leads no trust generation to this one. Cut off, it goes on from
 # there when run again.
 make_nightly() {
-    local releases state previous='' id answer
+    local releases state previous='' latest id answer
     [[ $(printf '%s\n' 0.2.20 "$VERSION" | sort -V | head -n1) == 0.2.20 ]] \
         || fail "$TAG has no file lists, which offer requires, so it could never be offered again; the first release with them is v0.2.20"
     trap remove_scratch EXIT
@@ -1877,6 +1876,10 @@ make_nightly() {
         newest)
             read -r previous id < <(jq -r 'map(select(.nightly | not))[-2] // empty | "\(.tag) \(.id)"' <<< "$releases") || :
             [[ -n $previous ]] || fail "there is no release before $TAG to offer instead"
+            # An older one is the latest where newer ones lead to one taken back.
+            latest=$(latest_release) || exit 1
+            [[ $latest == "$TAG" || $latest == "$previous" ]] \
+                || fail "the latest release is $latest, not $TAG, so nobody is offered $TAG; see docs/releasing.md#taking-a-release-back"
             if [[ $YES == false ]]; then
                 printf 'Everybody is offered %s again instead of %s. Computers that have %s keep it.\n' "$previous" "$TAG" "$TAG"
                 read -r -p "Type $VERSION to make it a nightly: " answer || :

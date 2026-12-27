@@ -330,7 +330,7 @@ check_canaries() {
                 and all(.canaries[]; keys == ["from_this", "from_version", "platform", "to_this"]
                     and .from_version == $from and .to_this == "passed" and (.from_this | IN("passed", "not run"))))
     ' "$CANARIES" >/dev/null 2>&1 \
-        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated from $from, which everybody is offered now, to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
+        || fail "$CANARIES does not say that $TARGET and aarch64-apple-darwin both updated from $from, the newest release everybody was offered, to $VERSION with metadata $REHEARSED, or says that the way on from it failed, so it is not offered to everybody; see docs/releasing.md#canaries"
 }
 if [[ $ON_GITHUB == offer ]]; then
     "$FILE_LISTS" || fail "$TAG has no file lists, which installed builds update from; the first release with them is v0.2.20"

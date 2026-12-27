@@ -197,6 +197,14 @@ class MergePartsTests(unittest.TestCase):
         mac = next(c for c in merged["canaries"] if c["platform"] == "aarch64-apple-darwin")
         self.assertEqual(mac, {"platform": "aarch64-apple-darwin", "from_version": "", "to_this": "not run", "from_this": "not run"})
 
+    def test_the_version_updated_from_is_that_of_the_runners_that_decide(self):
+        parts = [
+            self._part("aarch64-apple-darwin", "failed", runner="macos-15"),
+            self._part("aarch64-apple-darwin", "passed", runner="macos-26") | {"from_version": "0.2.18"},
+        ]
+        merged, _ = canary.merge_parts("0.2.20", parts)
+        self.assertEqual((merged["canaries"][1]["to_this"], merged["canaries"][1]["from_version"]), ("failed", "0.2.19"))
+
     def test_runners_that_updated_from_different_versions_name_none(self):
         parts = [
             self._part("aarch64-apple-darwin", "passed", runner="macos-15"),

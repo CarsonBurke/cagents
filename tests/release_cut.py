@@ -101,7 +101,9 @@ case "$1 $2" in
     "pr create") echo "https://github.com/fixture/repository/pull/77" ;;
     "pr list") cat "$FIXTURE/open-pr" 2>/dev/null ;;
     "release view")
-        if [[ " $* " == *" tagName "* ]]; then cat "$FIXTURE/published" 2>/dev/null || echo v0.2.3
+        if [[ " $* " == *" tagName "* && -e $FIXTURE/releases.json ]]; then
+            jq -r '.[] | select(.latest).tag_name' "$FIXTURE/releases.json"
+        elif [[ " $* " == *" tagName "* ]]; then cat "$FIXTURE/published" 2>/dev/null || echo v0.2.3
         elif [[ -e $FIXTURE/view-fails ]]; then echo "HTTP 502: Bad Gateway" >&2; exit 1
         elif [[ ! -e $FIXTURE/release-state ]]; then echo "release not found" >&2; exit 1
         else
@@ -185,7 +187,11 @@ case "$1 $2" in
         # A release tag as GitHub reads it, from the stand-in origin; or the
         # releases themselves, which PATCH changes as GitHub does.
         case $4 in
-            --paginate) cat "$FIXTURE/releases.json"; exit ;;
+            --paginate)
+                cat "$FIXTURE/releases.json" 2>/dev/null \
+                    || jq -n --arg tag "$(cat "$FIXTURE/published" 2>/dev/null || echo v0.2.3)" \
+                        '[{id: 1, tag_name: $tag, draft: false, prerelease: false}]'
+                exit ;;
             --method)
                 [[ $5 == PATCH && $6 == repos/CarsonBurke/cagents/releases/* && ! -e $FIXTURE/patch-${6##*/}-fails ]] || exit 1
                 python3 - "$FIXTURE/releases.json" "${6##*/}" "${@:7}" <<'PATCH'
@@ -1547,6 +1553,16 @@ exec /usr/bin/git "$@"
         self.assertIn("there is nothing to give up", refused.stderr)
         self.assertNotIn("Type 0.2.4", refused.stdout)
 
+    def test_canaries_update_from_the_newest_offered_release_even_if_an_older_one_is_the_latest(self):
+        _, digest = self.shippable()
+        self.github_releases(("0.2.1", "offered"), ("0.2.2", "taken back"), ("0.2.3", "offered"), latest="0.2.1")
+        # A failure from another version says nothing about this one.
+        self.canaries(digest, 501, linux="failed", source="0.2.1")
+        self.canaries(digest, 502)
+        result = self.release("ship", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("machine updated from 0.2.3 to v0.2.4", result.stdout)
+
     def test_a_version_main_gave_up_is_not_offered(self):
         self.prereleased()
         script = self.repo / "scripts/release-metadata"
@@ -1555,12 +1571,12 @@ exec /usr/bin/git "$@"
         self.git("push", "-q", "origin", "main")
         self.assertIn("main gave v0.2.4 up", self.release("offer", "0.2.4", "--yes").stderr)
 
-    def github_releases(self, *releases):
+    def github_releases(self, *releases, latest):
         """The releases on GitHub: each a version and whether it is a nightly, offered or taken back."""
         marker = "\n<!-- offered to everybody -->\n"
         (self.root / "releases.json").write_text(json.dumps([
             {"id": number, "tag_name": f"v{version}", "name": f"cagents and ceditor v{version}", "draft": False,
-             "prerelease": kind != "offered", "latest": False, "body": "Notes" + (marker if kind != "nightly" else "")}
+             "prerelease": kind != "offered", "latest": version == latest, "body": "Notes" + (marker if kind != "nightly" else "")}
             for number, (version, kind) in enumerate(releases, 1)]))
 
     def github_release(self, version):
@@ -1569,7 +1585,11 @@ exec /usr/bin/git "$@"
 
     def test_the_newest_offered_release_becomes_a_nightly_again(self):
         self.git("push", "-q", "origin", "main")
-        self.github_releases(("0.2.31", "nightly"), ("0.2.30", "offered"), ("0.2.28", "taken back"), ("0.2.29", "offered"))
+        self.github_releases(("0.2.31", "nightly"), ("0.2.30", "offered"), ("0.2.28", "taken back"), ("0.2.29", "offered"),
+                             ("0.2.26", "offered"), latest="0.2.26")
+        self.assertIn("the latest release is v0.2.26, not v0.2.30", self.release("nightly", "0.2.30", "--yes").stderr)
+        self.github_releases(("0.2.31", "nightly"), ("0.2.30", "offered"), ("0.2.28", "taken back"), ("0.2.29", "offered"),
+                             latest="0.2.30")
         self.assertIn("nothing changed", self.release("nightly", "0.2.30", stdin="0.2.29\n").stderr)
         for version, reason in {"0.2.29": "only the newest", "0.2.28": "was taken back", "0.2.27": "is not published",
                                 "0.2.19": "it could never be offered again"}.items():

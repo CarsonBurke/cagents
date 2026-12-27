@@ -248,7 +248,7 @@ ship_draft() {
 # What FILE says the canaries of the metadata DIGEST showed: passed, failed, or
 # unfinished, which says nothing about the release. So does a file about another
 # build of the version, or about none, as from before it was published, and one
-# about updates from another version than CANARY_FROM, which everybody has now.
+# about updates from another version than CANARY_FROM.
 canary_outcome() {
     [[ -f $1 ]] || { echo unfinished; return 0; }
     jq -rs --arg version "$VERSION" --arg digest "$2" --arg from "$CANARY_FROM" '
@@ -256,7 +256,7 @@ canary_outcome() {
         else (try [.[0].canaries[] | {platform, from_version, to_this, from_this}] catch []) as $canaries
             | if any($canaries[]; .from_version == $from and (.to_this == "failed" or .from_this == "failed")) then "failed"
             elif ([$canaries[].platform] | sort) == ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
-                and all($canaries[]; .from_version == $from and .to_this == "passed" and .from_this != "failed") then "passed"
+                and all($canaries[]; .from_version == $from and .to_this == "passed" and (.from_this | IN("passed", "not run"))) then "passed"
             else "unfinished" end
         end' "$1" 2>/dev/null || echo unfinished
 }
@@ -274,6 +274,17 @@ fetch_canaries() {
             || fail "cannot read what the canaries of $TAG showed (${error##*$'\n'}): $RUN_URL. Run $AGAIN again to go on"
         sleep "$SHIP_POLL_SECONDS"
     done
+}
+
+# The version the canaries update from, as scripts/release-canary and
+# scripts/publish-release choose it: the newest before this one that everybody
+# was offered. After one was taken back, GitHub's latest can be an older one.
+canary_source() {
+    gh api --hostname github.com --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" | jq -rse --arg version "$VERSION" '
+        def key: split(".") | map(tonumber);
+        [.[][] | select(.draft == false and .prerelease != true and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+            | .tag_name | ltrimstr("v") | select(key < ($version | key))]
+        | max_by(key) // empty' || fail "cannot tell from GitHub which release the canaries of $TAG update from"
 }
 
 canary_workflow_on_main() {
@@ -433,8 +444,7 @@ ship_canaries() {
     local digest outcome row after='' started=false
     local -a run=("$CANARY_WORKFLOW" main workflow_dispatch "Canary $VERSION")
     digest=$(published_metadata) || exit 1
-    CANARY_FROM=$(latest_release) || exit 1
-    CANARY_FROM=${CANARY_FROM#v}
+    CANARY_FROM=$(canary_source) || exit 1
     if [[ -n $CANARIES ]]; then
         [[ -f $CANARIES ]] || fail "there is no $CANARIES"
         outcome=$(canary_outcome "$CANARIES" "$digest")

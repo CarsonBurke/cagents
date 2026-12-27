@@ -468,8 +468,15 @@ class PublisherSignatures(unittest.TestCase):
         return self.on_github(version, "--offer", digest, "--canaries", str(path))
 
     def canaries(self, version: str, digest: str) -> dict:
+        # The newest before it that everybody was offered, which isn't the latest after one was taken back.
+        releases = (json.loads(path.read_text()) | {"version": path.parent.name[1:]}
+                    for path in (self.directory / "github/releases").glob("v*/release.json"))
+        number = lambda version: tuple(map(int, version.split(".")))
+        source = max((release["version"] for release in releases
+                      if not release["draft"] and not release.get("prerelease") and number(release["version"]) < number(version)),
+                     key=number)
         return {"version": version, "metadata_sha256": digest,
-                "canaries": [{"platform": platform, "from_version": self.latest()[1:], "to_this": "passed", "from_this": "passed"}
+                "canaries": [{"platform": platform, "from_version": source, "to_this": "passed", "from_this": "passed"}
                              for platform in (TARGET, "aarch64-apple-darwin")]}
 
     def state(self, version: str) -> str:
@@ -996,7 +1003,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertOffered("0.2.21", self.trial("0.2.21", 3, "next"))
         waiting = self.trial("0.2.22", 3, "old")
         self.assertEqual(self.leads_to("0.2.22"), {1: "0.2.4", 2: "0.2.20", 3: "0.2.22"})
-        self.take_back("0.2.20", latest="0.2.21")
+        self.take_back("0.2.20", latest="0.2.4")
         # One made before that still names it.
         self.assertRefused(self.offer("0.2.22", waiting),
                            "v0.2.22 leads builds of trust generation 2 to 0.2.20, not to 0.2.22 as the releases on "
@@ -1018,7 +1025,7 @@ class PublisherSignatures(unittest.TestCase):
         self.assertOffered("0.2.20", digest)
         self.assertEqual((self.state("0.2.21"), self.latest()), ("prerelease", "v0.2.20"))
         # Its canaries updated from what everybody was offered before that.
-        self.assertRefused(self.offer("0.2.21", newer, from_stable), "both updated from 0.2.20, which everybody is offered now")
+        self.assertRefused(self.offer("0.2.21", newer, from_stable), "both updated from 0.2.20, the newest release everybody was offered")
         self.assertOffered("0.2.21", newer)
 
     def test_a_release_that_was_taken_back_is_not_offered_again(self):
