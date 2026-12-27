@@ -25,16 +25,15 @@ pub(super) struct StageAfterSave {
     next: Option<(ActiveWorktreeKey, ReviewScope, ReviewFile)>,
 }
 
-/// How a diff's header names the list it steps through: briefly, as in
-/// "2 of 5 unstaged", and in full, for its tooltip.
-fn review_scope_words(scope: &ReviewScope) -> (&'static str, &'static str) {
+/// What the list a diff's header steps through holds, for its tooltip.
+fn review_scope_words(scope: &ReviewScope) -> &'static str {
     match scope {
-        ReviewScope::Changes(ChangeArea::Staged) => ("staged", "staged changes"),
-        ReviewScope::Changes(ChangeArea::Unstaged) => ("unstaged", "unstaged changes"),
-        ReviewScope::Changes(ChangeArea::Untracked) => ("untracked", "untracked files"),
-        ReviewScope::Changes(ChangeArea::Conflict) => ("conflicted", "conflicted files"),
-        ReviewScope::Branch => ("on branch", "files the branch changes"),
-        ReviewScope::Commit(_) => ("in commit", "files the commit changes"),
+        ReviewScope::Changes(ChangeArea::Staged) => "staged changes",
+        ReviewScope::Changes(ChangeArea::Unstaged) => "unstaged changes",
+        ReviewScope::Changes(ChangeArea::Untracked) => "untracked files",
+        ReviewScope::Changes(ChangeArea::Conflict) => "conflicted files",
+        ReviewScope::Branch => "files the branch changes",
+        ReviewScope::Commit(_) => "files the commit changes",
     }
 }
 
@@ -1295,15 +1294,15 @@ impl Cagents {
             if count == 0 && previous.is_none() && next.is_none() {
                 return None;
             }
-            let (short, long) = review_scope_words(scope);
+            let list = review_scope_words(scope);
             let (label, mut description) = match position.at {
                 Ok(index) => (
-                    format!("{} of {count} {short}", index + 1),
-                    format!("File {} of {count} {long}", index + 1),
+                    format!("{}/{count}", index + 1),
+                    format!("File {} of {count} {list}", index + 1),
                 ),
                 Err(_) => (
-                    format!("{count} {short}"),
-                    format!("This file is no longer among the {count} {long}"),
+                    format!("{count} left"),
+                    format!("This file is no longer among the {count} {list}"),
                 ),
             };
             let blocked = runtime.blocks_navigation();
