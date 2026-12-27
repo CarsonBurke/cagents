@@ -415,6 +415,14 @@ elif arguments[0] in ("test", "t"):
             {"args": ["test", "--no-run", "--features=host"], "helper": str(self.product)},
             {"args": ["test", "--features=host"], "helper": str(self.product)}])
 
+    def test_a_caller_whose_tests_start_no_daemon_builds_none(self):
+        result, events = self.invoke(["test", "--features=host"], gate=True,
+                                     extra={"CAGENTS_TEST_HELPER": "0", "FIXTURE_NO_HELPER": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(compiled(events), [
+            {"args": ["test", "--no-run", "--features=host"], "helper": None},
+            {"args": ["test", "--features=host"], "helper": None}])
+
     def test_failed_or_missing_helper_stops_before_test_execution(self):
         for mode, status, diagnostic in (("failure", 101, "fixture helper build failed"),
                                         ("missing-artifact", 1, "exactly one executable for cagentsd"),

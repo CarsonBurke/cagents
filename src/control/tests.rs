@@ -429,9 +429,8 @@ fn update_source_confirm_preserves_every_shutdown_outcome() {
     }
 }
 
-mod handshake_deadline_tests {
-    include!("handshake_deadline_tests.rs");
-}
+#[path = "handshake_deadline_tests.rs"]
+mod handshake_deadline_tests;
 
 fn saturated_control_listener(path: &Path) -> (std::os::unix::net::UnixListener, Vec<UnixStream>) {
     let listener = crate::descriptor::bind(path).unwrap();

@@ -145,8 +145,9 @@ pub struct PullRequest {
     pub checks: Option<CheckOutcome>,
     #[serde(default)]
     pub review: Option<Review>,
-    /// Whether it merges, of an open one in a project. Daemons up to 0.2.22
-    /// leave this out: there the project's board says.
+    /// Whether it merges, of an open one. It is left out where GitHub hasn't
+    /// said and no project's board has it, and by daemons up to 0.2.22, where
+    /// the board of its project says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merges: Option<Merges>,
 }
