@@ -175,6 +175,14 @@ impl State {
             || self.withdrawn.iter().any(|it| it.version == version)
     }
 
+    /// Whether `version` is newer than what everybody is offered, as far as the
+    /// last look knows.
+    pub fn is_nightly(&self, version: &str) -> bool {
+        let latest = self.checked.as_ref();
+        let latest = latest.and_then(|checked| checked.version.as_deref());
+        latest.is_some_and(|latest| later(version, latest))
+    }
+
     /// Somebody asks for a version, even if it did not work here before.
     /// Returns false, and changes nothing, for a press that was counted
     /// already: whatever came of it stands.
@@ -446,6 +454,21 @@ mod tests {
         assert!(!still_wants("0.2.21"));
         assert!(!still_wants("0.2.22"));
         assert!(still_wants("0.2.23"));
+    }
+
+    /// From what 0.2.21 wrote down too.
+    #[test]
+    fn a_version_newer_than_the_one_for_everybody_is_a_nightly() {
+        let read = |text: &str| State::read(text.as_bytes());
+        let state = read(
+            r#"{"candidate":"0.2.23","checked":{"at":5,"version":"0.2.22","error":"offline"}}"#,
+        );
+        assert!(state.is_nightly("0.2.23"));
+        assert!(!state.is_nightly("0.2.22") && !state.is_nightly("0.2.21"));
+        // Nobody knows yet what everybody is offered.
+        for text in [r#"{"candidate":"0.2.23"}"#, r#"{"checked":{"at":5}}"#, "{"] {
+            assert!(!read(text).is_nightly("0.2.23"), "{text}");
+        }
     }
 
     #[test]

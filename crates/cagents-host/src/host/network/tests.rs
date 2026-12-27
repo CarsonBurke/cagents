@@ -401,6 +401,7 @@ fn seen() -> Seen {
         coming: None,
         on_trial: false,
         offer: None,
+        nightly: false,
         preparing: None,
         checked: true,
         back: None,
@@ -444,8 +445,15 @@ fn the_button_goes_from_the_offer_to_the_version_that_runs() {
     };
     let shown = show(offers(), News::default());
     assert_eq!(shown.button().unwrap().label(), "Update to 0.2.21");
+    assert_eq!(shown.stands(), "0.2.21 is ready");
     assert!(shown.offer.unwrap().notes.unwrap().ends_with("0.2.21"));
     assert_eq!(shown.here.back, some("0.2.19"));
+    let nightly = Seen {
+        nightly: true,
+        ..offers()
+    };
+    let shown = show(nightly, News::default());
+    assert_eq!(shown.stands(), "Nightly 0.2.21 is ready");
 
     // From the press on, before and while the other version starts.
     let pressed = Seen {
@@ -852,7 +860,8 @@ fn skipped_tracks_newest_permanent_failure_until_newer_offer_or_install() {
         Some("0.2.22")
     );
     assert_eq!(shown.here.skipped, None);
-    assert_eq!(shown.stands(), "0.2.22 is ready");
+    // Everybody is still offered 0.2.21.
+    assert_eq!(shown.stands(), "Nightly 0.2.22 is ready");
 
     // Installing/running a newer version also clears skipped.
     let mut world = world.goes_on_as(2);

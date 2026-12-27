@@ -346,6 +346,10 @@ pub struct Release {
     archive: Asset,
     checksums: Asset,
     installer: Asset,
+    /// Whether it was found as a nightly. For the window that found it alone:
+    /// the job reads the release again and compares it with the one chosen.
+    #[serde(skip)]
+    pub nightly: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -904,7 +908,10 @@ fn newest(
         return Ok(latest);
     }
     match (feed.release(&nightly, cancellation), latest) {
-        (Ok(release), _) => Ok(Some(release)),
+        (Ok(release), _) => Ok(Some(Release {
+            nightly: true,
+            ..release
+        })),
         (Err(error), Some(latest)) if !matches!(error, UpdateError::Cancelled) => {
             tracing::warn!(%error, nightly, "the newest nightly is unusable");
             Ok(Some(latest))
