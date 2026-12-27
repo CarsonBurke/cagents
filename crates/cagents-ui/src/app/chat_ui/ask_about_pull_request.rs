@@ -353,6 +353,14 @@ impl Cagents {
     }
 }
 
+/// Asks whose work the pull request `target` is.
+pub(in crate::app) fn whose_work(target: &ReviewTarget) -> Asked {
+    Asked {
+        scope: crate::work::Scope::All,
+        subject: pull_request(target),
+    }
+}
+
 fn pull_request(target: &ReviewTarget) -> Subject {
     Subject::PullRequest {
         repository: Some(target.repository.clone()),
@@ -413,6 +421,11 @@ fn show_work(context: &Context, asked: Asked) -> Result<Shown, String> {
         .work_show(context.authority(), asked, LOOKUP)
         .map_err(|error| error.to_string())?
         .unwrap_or_default())
+}
+
+/// [`contributors`] to the work `asked` about.
+pub(in crate::app) fn makers(context: &Context, asked: Asked) -> Result<Vec<TerminalId>, String> {
+    show_work(context, asked).map(|shown| contributors(shown.holder, shown.others))
 }
 
 /// The sessions that made the changes asked about and still remember them,

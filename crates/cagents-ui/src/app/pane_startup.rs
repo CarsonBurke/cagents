@@ -1455,6 +1455,8 @@ impl Cagents {
             read: None,
             attended: false,
             from_candidates: None,
+            focus_answer: false,
+            goes_on: None,
             asking_about: Vec::new(),
             opened_file: None,
         }
@@ -1772,37 +1774,22 @@ impl Cagents {
         number: u64,
         changes: bool,
     ) -> Task<Message> {
-        self.open_pull_request_review(None, project, number, changes, true)
+        self.open_pull_request_review(project, number, changes, true)
     }
 
     /// [`Self::review_pull_request`], staying in the current channel or strip
     /// rather than revealing an open review pane in another channel.
     pub(super) fn review_pull_request_in_current_strip(
         &mut self,
-        list: Option<CardId>,
         project: ProjectId,
         number: u64,
         changes: bool,
     ) -> Task<Message> {
-        self.open_pull_request_review(list, project, number, changes, false)
-    }
-
-    /// [`Self::review_pull_request`], with the keyboard staying in `list`, the
-    /// pane it was opened from, where both panes are in view. When `list` is
-    /// given, the review stays in the current channel beside it.
-    pub(super) fn review_pull_request_from(
-        &mut self,
-        list: Option<CardId>,
-        project: ProjectId,
-        number: u64,
-        changes: bool,
-    ) -> Task<Message> {
-        self.open_pull_request_review(list, project, number, changes, list.is_none())
+        self.open_pull_request_review(project, number, changes, false)
     }
 
     fn open_pull_request_review(
         &mut self,
-        list: Option<CardId>,
         project: ProjectId,
         number: u64,
         changes: bool,
@@ -1840,10 +1827,7 @@ impl Cagents {
             } else {
                 self.add_pull_requests_card(repository)
             };
-        let focus = cosmic::task::message(match list {
-            Some(list) => Message::ShowBeside { card, list },
-            None => Message::FocusCard(card),
-        });
+        let focus = cosmic::task::message(Message::FocusCard(card));
         let source = self.ensure_pull_request_source(card);
         let action = target.map_or(
             pull_request_review::Action::OpenNumber(number),

@@ -17,12 +17,14 @@ use cosmic::{
 
 use super::{
     Action, CHAT_KEY, Cursor, FILTER_ID, Halt, LIST_ID, PROJECT_CONTROL_ID, State, author,
-    candidates, files, old_id, row_id,
+    candidates, files, old_id,
+    outbox::{self, Standing},
+    row_id,
     rows::{self, Group, Line, Row},
 };
 use crate::{
     agent::Provider,
-    candidates::{Candidate, steward::Mode},
+    candidates::{Candidate, CommentOutcome, steward::Mode},
     design::{self, space},
     interaction::{RichTip, context_menu_lazy, focused_unclaimed_key, is_space, tooltip},
     model::TerminalId,
@@ -137,6 +139,7 @@ impl<'a> View<'a> {
             header.push(self.kinds());
         }
         header.extend(self.notice());
+        header.extend(self.comment_without_row());
         header.extend(
             self.work
                 .unread(state.filter.project.as_deref())
@@ -366,6 +369,40 @@ impl<'a> View<'a> {
             crate::live_read::Retry::of(&state.list, self.gated(Action::Refresh)),
             self.daemon_health,
         ))
+    }
+
+    /// Keeps the text of a comment that didn't surely arrive within reach
+    /// once its pull request has left the list.
+    fn comment_without_row(&self) -> Option<Element<'a, Action>> {
+        let comment = self.state.comment_without_row()?;
+        let place = outbox::name(&comment.pull_request);
+        let said = match &comment.outcome {
+            CommentOutcome::NotSent(why) => format!("Your comment on {place} wasn’t sent: {why}"),
+            _ => format!("Your comment on {place} may not have arrived."),
+        };
+        let words = widget::column::with_capacity(2)
+            .push(
+                design::caption(said)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            )
+            .push(ui_controls::fade_text(comment.text.as_str()))
+            .width(Length::Fill);
+        Some(
+            widget::row::with_capacity(3)
+                .push(words)
+                .push(
+                    ui_controls::button::quiet("Copy")
+                        .on_press_maybe(self.gated(Action::CopyComment(comment.id))),
+                )
+                .push(
+                    ui_controls::button::quiet("Discard")
+                        .on_press_maybe(self.gated(Action::DiscardComment(comment.id))),
+                )
+                .spacing(space::S)
+                .align_y(Alignment::Center)
+                .into(),
+        )
     }
 
     fn body(&self) -> Element<'a, Action> {
@@ -780,11 +817,11 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The latest thing that matters about a row's work: an agent there that
-    /// waits for the person or can't go on, what stands in the way of landing
-    /// it, what they left unsent, commits left behind, and otherwise what it is
-    /// about. Work that shares its title with other work says which it is
-    /// first.
+    /// The latest thing that matters about a row's work: the person's comment
+    /// to its agent until it has arrived, an agent there that waits for the
+    /// person or can't go on, what stands in the way of landing it, what they
+    /// left unsent, commits left behind, and otherwise what it is about. Work
+    /// that shares its title with other work says which it is first.
     fn words(
         &self,
         entry: &Entry<'a>,
@@ -811,10 +848,34 @@ impl<'a> View<'a> {
             .filed
             .and_then(|candidate| state.unsent.get(&candidate.id));
         let trouble = entry.trouble().into_iter().next();
+        let blocked = trouble.is_some();
+        let comment = entry
+            .item
+            .filter(|_| row.pull_request)
+            .and_then(|item| state.outbox.standing(&item.pull_request.as_ref()?.url));
         // The person can clear what blocks the work though its agent stopped.
-        let also = trouble
+        let mut also: Also<'a> = trouble
             .clone()
-            .filter(|_| waiting.is_none() && halt.is_some());
+            .filter(|_| waiting.is_none() && halt.is_some())
+            .map(|trouble| (trouble.into(), design::destructive_text as TextClass));
+        let mut arrived = false;
+        // Until their comment has arrived, what the person wrote may be lost.
+        let pending: Option<(Cow<'a, str>, TextClass)> = match comment {
+            Some(Standing::NotSent(why)) => Some((
+                format!("Your comment wasn’t sent: {why}").into(),
+                design::destructive_text,
+            )),
+            Some(Standing::Unsure) => Some((
+                "Your comment may not have arrived".into(),
+                design::warning_text,
+            )),
+            Some(Standing::Sending) => Some(("Sending your comment…".into(), design::muted_text)),
+            Some(Standing::Arrived) => {
+                arrived = true;
+                None
+            }
+            None => None,
+        };
         let (text, class): (Cow<'a, str>, TextClass) = if let Some(waiting) = waiting {
             (waiting.look().label.into(), design::warning_text)
         } else if let Some(halt) = halt {
@@ -835,6 +896,8 @@ impl<'a> View<'a> {
                 "You have feedback you haven’t sent"
             };
             (words.into(), design::accent_text)
+        } else if arrived {
+            ("Your comment was sent".into(), design::muted_text)
         } else if entry.unpushed() {
             // Its status mark says so beside any of the others.
             (UNPUSHED.into(), design::warning_text)
@@ -846,6 +909,16 @@ impl<'a> View<'a> {
                 rows::summary(entry.item, filed).unwrap_or_default().into(),
                 design::muted_text,
             )
+        };
+        // An agent that waits or stopped, or what blocks the work, still says
+        // so beside the comment.
+        let stands = waiting.is_some() || halt.is_some() || blocked;
+        let (text, class) = match pending {
+            Some(pending) => {
+                also = stands.then_some((text, class));
+                pending
+            }
+            None => (text, class),
         };
         (!lead.is_empty() || !text.is_empty()).then(|| Words {
             lead: lead.join(" · "),
@@ -994,11 +1067,13 @@ impl<'a> View<'a> {
         if let Some(words) = words {
             name.extend((!words.lead.is_empty()).then(|| words.lead.clone()));
             name.extend((!words.text.is_empty()).then(|| words.text.to_string()));
-            name.extend(words.also.clone());
+            name.extend(words.also.as_ref().map(|(also, _)| also.to_string()));
         }
         // What its status mark says, but for what the line about it does.
         name.extend(entry.said().into_iter().filter(|said| {
-            words.is_none_or(|words| words.text != *said && words.also.as_ref() != Some(said))
+            words.is_none_or(|words| {
+                words.text != *said && words.also.as_ref().is_none_or(|(also, _)| also != said)
+            })
         }));
         if let Some((queue, stewarded)) = state.steward.as_deref().zip(state.stewarded(&row.card)) {
             name.push(format!(
@@ -1426,9 +1501,12 @@ struct Words<'a> {
     lead: String,
     text: Cow<'a, str>,
     class: TextClass,
-    /// What keeps the work from landing, beside an agent that can't go on.
-    also: Option<String>,
+    /// What keeps the work from landing, beside an agent that can't go on, or
+    /// either of them beside a comment that hasn't arrived.
+    also: Also<'a>,
 }
+
+type Also<'a> = Option<(Cow<'a, str>, TextClass)>;
 
 /// How a run of text is drawn, read from the drawing theme.
 type TextClass = fn(&Theme) -> iced::widget::text::Style;
@@ -1454,14 +1532,13 @@ impl<'a> Words<'a> {
                 FadeText::caption(line).tint(said, class)
             }
         };
-        let Some(also) = self.also else {
+        let Some((also, class)) = self.also else {
             return sized(line).width(Length::Fill).into();
         };
         let dot = "· ";
         let also = format!("{dot}{also}");
         let said = dot.len()..also.len();
-        let also = FadeText::caption(also)
-            .tint(said, cosmic::theme::Text::Custom(design::destructive_text));
+        let also = FadeText::caption(also).tint(said, cosmic::theme::Text::Custom(class));
         widget::container(trailing_keeping(
             sized(line),
             sized(also),
@@ -1560,7 +1637,7 @@ mod tests {
                 lead: "fix/labels".into(),
                 text: "Out of usage until tomorrow 17:00".into(),
                 class: design::muted_text,
-                also: Some("Has merge conflicts".into()),
+                also: Some(("Has merge conflicts".into(), design::destructive_text)),
             }
             .line();
             let mut tree = Tree::new(line.as_widget());

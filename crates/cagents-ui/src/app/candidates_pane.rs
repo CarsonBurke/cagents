@@ -421,7 +421,7 @@ impl Cagents {
         super::live_panes::deadline(super::live_panes::LivePane::Candidates, due)
     }
 
-    fn candidates_effect(&mut self, effect: Effect) -> Task<Message> {
+    pub(super) fn candidates_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
             Effect::Focus(control) | Effect::Reveal(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
@@ -448,6 +448,7 @@ impl Cagents {
                 )
             }
             Effect::Page(effect) => self.candidate_page_effect(effect),
+            Effect::Copy(text) => iced::clipboard::write(text).map(cosmic::Action::App),
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
@@ -520,13 +521,10 @@ impl Cagents {
         if let Some(Destination::PullRequest { number, .. }) = destination
             && let Some(project) = self.reviewed_here(&card.project, number)
         {
-            // Opened with a key, a pull request leaves the keyboard on its
-            // row, so the next one is an arrow away.
-            let list = self
-                .workspace
-                .focused()
-                .filter(|list| self.candidates_row_for_keys(*list).is_some());
-            return self.review_candidate(list, project, card, number, list.is_some());
+            // Opened with a key, it stays in the channel of the list.
+            let by_key = (self.workspace.focused())
+                .is_some_and(|list| self.candidates_row_for_keys(list).is_some());
+            return self.review_candidate(project, card, number, by_key);
         }
         match destination {
             Some(destination) => {
@@ -545,20 +543,19 @@ impl Cagents {
             .filter(|project| self.reviews_pull_request(*project, number))
     }
 
-    /// Reviews a row's pull request, with the keyboard staying in `list` if
-    /// given, and has steps from it go through the candidates.
+    /// Reviews a row's pull request, with the keyboard in the box that answers
+    /// it, and has steps from it go through the candidates.
     fn review_candidate(
         &mut self,
-        list: Option<CardId>,
         project: ProjectId,
         card: CardRef,
         number: u64,
         stay_in_channel: bool,
     ) -> Task<Message> {
         let opened = if stay_in_channel {
-            self.review_pull_request_in_current_strip(list, project, number, false)
+            self.review_pull_request_in_current_strip(project, number, false)
         } else {
-            self.review_pull_request_from(list, project, number, false)
+            self.review_pull_request(project, number, false)
         };
         // It stays on another whose comment is being sent.
         if let Some(pane) = self.pull_requests_card_for(&card.project, number)
@@ -566,6 +563,8 @@ impl Cagents {
             && pane.review.is_on(number)
         {
             pane.from_candidates = Some(number);
+            // The pane's focus finds a box that is there already.
+            pane.focus_answer = pane.review.triage_id().is_none();
             self.candidates_ui.go_on_from(card);
         }
         opened
@@ -601,7 +600,7 @@ impl Cagents {
                 format!("Pull request #{number} can’t be opened yet. {why}")
             }
             Some((project, card, number)) => {
-                return Some(self.review_candidate(None, project, card, number, true));
+                return Some(self.review_candidate(project, card, number, true));
             }
             None if forward && self.candidates_ui.folds_pull_requests() => {
                 "That’s the last pull request in Candidates, but for the older ones folded away."
@@ -875,7 +874,7 @@ impl Cagents {
                     })
                 });
             return match card {
-                Some(card) => self.review_candidate(None, project_id, card, number, false),
+                Some(card) => self.review_candidate(project_id, card, number, false),
                 None => self.review_pull_request(project_id, number, false),
             };
         }
