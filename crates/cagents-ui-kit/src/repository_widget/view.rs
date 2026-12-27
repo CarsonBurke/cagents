@@ -3252,7 +3252,7 @@ pub(super) fn editable_document_view<'a>(
         // One selection across the whole rendered document, its margins
         // included, so a drag can start beside the text and go on past the
         // edge. The keyboard pages through it, as there is no caret to move.
-        crate::interaction::track_scroll_y_changes_with_user_scroll(
+        crate::interaction::track_scroll_y_changes_with_drag_scroll(
             crate::ui_controls::keyboard_scroll::keyboard_scroll(
                 crate::text_selection::scope(preview),
                 preview_focus_id(card),
