@@ -1,0 +1,28 @@
+[package]
+name = "cagents-pull-request-signals"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.93"
+license = "MIT"
+publish = false
+
+[lints]
+workspace = true
+
+# Pull-request references extracted from conversation transcripts: shell
+# commands and their output, tool calls, and prose. Feature-free so the daemon,
+# UI kit, and transcript crates share one implementation without unifying
+# host or UI features.
+[lib]
+bench = false
+
+[dependencies]
+cagents = { path = "../..", default-features = false }
+cagents-repository = { path = "../cagents-repository" }
+pulldown-cmark.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[dev-dependencies]
+# The shared library's test fixtures, which these tests also use.
+cagents = { path = "../..", default-features = false, features = ["test-support"] }

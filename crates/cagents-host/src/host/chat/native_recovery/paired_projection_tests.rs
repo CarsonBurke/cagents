@@ -2307,7 +2307,15 @@ fn isolated(name: &str) -> bool {
             provider();
             return true;
         }
-        Ok("fixture") => return false,
+        Ok("fixture") => {
+            // A failure shows what the daemon logged on its way there.
+            let _ = tracing_subscriber::fmt()
+                .with_test_writer()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .try_init();
+            return false;
+        }
         _ => {}
     }
     use crate::{

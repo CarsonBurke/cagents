@@ -251,7 +251,7 @@ JOBS = (
         Suite("fixture home guard", "tests/fixture_home_guard.py",
               sources=(*FIXTURE_HOME_HELPERS, "tests/fixtures/fixture-ssh.sh", "scripts/rehearse_update_fault.py",
                        "scripts/run-redraw-latency", "scripts/measure-work-polling", "scripts/fixture-workspace",
-                       "scripts/git_ancestry.py", "scripts/native-evidence-seed.py"),
+                       "scripts/git_ancestry.py", "scripts/native-evidence-seed.py", "scripts/device-traffic"),
               reads=("tests/fixtures/**", "scripts/fixture_workspace/*.py"),
               syntax=(("sh", "tests/fixtures/lib/fixture-home.sh"),
                       ("bash", "scripts/measure-work-polling"),

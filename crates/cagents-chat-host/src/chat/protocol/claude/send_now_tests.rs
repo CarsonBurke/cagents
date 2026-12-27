@@ -318,7 +318,7 @@ fn a_request_outlasts_a_compaction() {
 #[test]
 fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
     let mut adapter = working();
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     answer(
@@ -347,7 +347,7 @@ fn a_turn_cut_short_to_deliver_is_not_a_failure_or_a_stop() {
                 ..
             }
     )));
-    assert!(adapter.execution.is_some());
+    assert!(adapter.execution.is_active());
     assert!(!adapter.ended_interrupted);
     assert!(ended.events.iter().all(
         |event| !matches!(event, Event::Status { detail, .. } if detail == chat::TURN_INTERRUPTED)
@@ -530,7 +530,7 @@ fn a_reply_that_made_way_without_a_result_is_not_the_persons_stop() {
         assert_eq!(noted, [("stop-record".to_owned(), true)]);
         assert!(!adapter.ended_interrupted);
         assert!(adapter.activity.is_busy() && adapter.hand_over.is_some());
-        assert_eq!(adapter.execution, Some(run), "the run is not over");
+        assert_eq!(adapter.execution.run_id(), Some(run), "the run is not over");
         assert!(states(&ended).is_empty(), "the messages still go now");
         assert_eq!(adapter.queued.len(), 1);
 
@@ -567,7 +567,7 @@ fn finished(step: &Step) -> bool {
 #[test]
 fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
     let mut adapter = working();
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     answer(
@@ -598,7 +598,10 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
     assert!(!finished(&started));
     assert_eq!(states(&started), [None]);
     assert!(adapter.hand_over.is_none());
-    assert!(adapter.execution.is_some(), "the new turn carries the run");
+    assert!(
+        adapter.execution.is_active(),
+        "the new turn carries the run"
+    );
 }
 
 /// Should what it made way for be taken back before it starts, the turn
@@ -606,7 +609,7 @@ fn the_conversation_stays_at_work_until_what_it_made_way_for_starts() {
 #[test]
 fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
     let mut adapter = working();
-    adapter.execution = Some(crate::model::RunId::new());
+    adapter.execution.start(crate::model::RunId::new(), ());
     let first = queue(&mut adapter, "first", PromptMode::Steer, true);
     let asked = adapter.command(Command::SendQueuedNow).unwrap();
     answer(
@@ -631,7 +634,7 @@ fn a_turn_whose_queue_is_taken_back_before_it_starts_settles_then() {
         }
     )));
     assert!(!adapter.activity.is_busy());
-    assert!(adapter.execution.is_none());
+    assert!(adapter.execution.is_empty());
 }
 
 /// A courier message Claude Code holds starts the next turn even when the

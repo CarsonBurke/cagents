@@ -1159,6 +1159,98 @@ fn a_pending_row_keeps_its_place_and_when_it_was_seen() {
     assert!(streamed.started_at.is_some() && streamed.started_at <= seen);
 }
 
+/// Fragments are written together, but a row says when its first and its
+/// latest arrived: how long the agent thought is the time between them.
+#[test]
+fn prose_written_together_says_when_it_began() {
+    for thinking in [true, false] {
+        let mut store = Store::new().unwrap();
+        // Applies one fragment, giving the time it arrived within.
+        let arrive = |store: &mut Store, delta: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let before = observed_at().unwrap();
+            store
+                .apply(Event::TextDelta {
+                    id: "prose".into(),
+                    role: Role::Assistant,
+                    thinking,
+                    delta: delta.into(),
+                })
+                .unwrap();
+            before..=observed_at().unwrap()
+        };
+        let read = |store: &mut Store| {
+            let item = store.window().unwrap().items.last().unwrap().clone();
+            (item.started_at.unwrap(), item.at.unwrap())
+        };
+
+        let first = arrive(&mut store, "one ");
+        arrive(&mut store, "two ");
+        let third = arrive(&mut store, "three ");
+        let (began, at) = read(&mut store);
+        assert!(first.contains(&began), "{began} not in {first:?}");
+        assert!(third.contains(&at), "{at} not in {third:?}");
+
+        // It goes on after its row was written.
+        arrive(&mut store, "four ");
+        let last = arrive(&mut store, "five");
+        let (still_began, at) = read(&mut store);
+        assert_eq!(still_began, began);
+        assert!(last.contains(&at), "{at} not in {last:?}");
+
+        // The whole item that ends it, with more of it still held.
+        arrive(&mut store, ".");
+        store
+            .apply(Event::Item(Item {
+                id: "prose".into(),
+                role: Role::Assistant,
+                content: ItemContent::Text {
+                    text: "one two three four five.".into(),
+                    thinking,
+                    phase: Phase::Final,
+                },
+                started_at: None,
+                at: None,
+            }))
+            .unwrap();
+        let (still_began, _) = read(&mut store);
+        assert_eq!(still_began, began);
+    }
+}
+
+/// The whole item can arrive before anything has read, and so written, the
+/// fragments ahead of it.
+#[test]
+fn a_whole_item_keeps_when_its_unwritten_prose_began() {
+    let mut store = Store::new().unwrap();
+    let fragment = |delta: &str| Event::TextDelta {
+        id: "prose".into(),
+        role: Role::Assistant,
+        thinking: true,
+        delta: delta.into(),
+    };
+    store.apply(fragment("one ")).unwrap();
+    let first = observed_at().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    store.apply(fragment("two")).unwrap();
+    store
+        .apply(Event::Item(Item {
+            id: "prose".into(),
+            role: Role::Assistant,
+            content: ItemContent::Text {
+                text: "one two".into(),
+                thinking: true,
+                phase: Phase::Final,
+            },
+            started_at: None,
+            at: None,
+        }))
+        .unwrap();
+    let item = store.window().unwrap().items.pop().unwrap();
+    assert!(item.started_at.unwrap() <= first, "{item:?}");
+    assert!(item.at.unwrap() > first, "{item:?}");
+}
+
 #[test]
 fn restarted_tool_input_replaces_its_prefix_and_flushes_before_stopping() {
     let mut store = Store::new().unwrap();

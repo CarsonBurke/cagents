@@ -65,6 +65,8 @@ LANES = {
     "os-ui": _lane("cagents-os", ("--features", "ui")),
     "repository": _lane("cagents-repository"),
     "repository-host": _lane("cagents-repository", ("--features", "host")),
+    "project-trust": _lane("cagents-project-trust"),
+    "pull-request-signals": _lane("cagents-pull-request-signals"),
     "install": _lane("cagents-install", ("--features", "host")),
     "stage": _lane("cagents-stage"),
     "terminal-client": _lane("cagents-terminal-client"),
@@ -89,6 +91,7 @@ LANES = {
         "cagents-ui-kit",
         ("--features", "default,test-support,tokio/signal"),
     ),
+    "ui-review": _lane("cagents-ui-review"),
     "ui-settings": _lane("cagents-ui-settings"),
     "ui-transcript": _lane("cagents-ui-transcript", ("--features", "default,test-support")),
     "ui-terminal": _lane("cagents-ui-terminal"),
@@ -101,12 +104,13 @@ LANES = {
 # The lane tasks check the same before review, so an iteration need not. mise.toml's [vars] define
 # the lanes. The transcript's leaves are checked alone, as main's `transcript`
 # lane is, so an edit to them is not followed by a check of the application.
-CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "install": "host", "stage": "host", "host": "host", "daemon-process": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
+CHECKED_AS = {"cli": "cli", "shared-cli": "cli", "os": "cli", "os-host": "host", "os-ui": "ui", "repository": "cli", "repository-host": "host", "project-trust": "cli", "pull-request-signals": "host", "install": "host", "stage": "host", "host": "host", "daemon-process": "host", "chat-host": "host", "terminal-host": "host", "source-control": "host", "source-control-ui": "ui", "conversation-history": "host", "shared-host": "host", "shared-ui": "ui", "ui": "ui", "ui-kit": "ui",
               "terminal-client": "cli", "terminal-client-ui": "ui", "ui-terminal": "ui",
               "storage-host": "host", "storage-ui": "ui",
               "ui-accounts": "accounts",
               "ui-automation": "automation",
               "ui-composer": "composer",
+              "ui-review": "review",
               "ui-settings": "settings",
               "ui-transcript": "transcript",
               "ui-work": "work",

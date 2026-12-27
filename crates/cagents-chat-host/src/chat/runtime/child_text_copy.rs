@@ -148,6 +148,7 @@ pub(super) fn finish(state: &mut Snapshot, update: Update) {
     }
     // Every word a child streams comes here, and a long conversation lists
     // hundreds of children, so each is looked up rather than searched for.
+    // No two subagents of a chat share an ID.
     let listed: HashMap<&str, &Subagent> = state
         .subagents
         .iter()

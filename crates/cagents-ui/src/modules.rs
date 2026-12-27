@@ -7,6 +7,7 @@ const _: Option<&str> = option_env!("CAGENTS_CHECKOUT_ROOT");
 use cagents::*;
 use cagents_fixture_workspace as fixture_workspace;
 use cagents_git_watch as git_watch;
+pub use cagents_project_trust as project_trust;
 use cagents_window_store as persistence;
 use cagents_window_store::damaged_database;
 pub use cagents_window_store::session;
@@ -37,6 +38,7 @@ pub mod window_keeper;
 pub mod window_scope;
 
 pub use cagents_ui_automation::{automation_ui, command_ui, launch_form};
+pub use cagents_ui_review::{github_markdown, pull_request_review};
 pub use cagents_ui_work::{candidates_ui, work_ui, worktrees_ui};
 
 // The widgets and views live in cagents-ui-kit, so that editing the
@@ -49,11 +51,11 @@ pub use cagents_ui_kit::{
     document_render, editor, editor_search, external_editor, file_drop, file_icon, file_manager,
     file_search, file_watch, input_trace, inspector, interaction, lifecycle, line_target,
     live_read, lsp, operation_recovery, pdf_viewer, project_search, project_search_ui,
-    prompt_answering_ui, pull_request_observations, pull_request_review, question, reorder,
-    repository_widget, section_reorder, separator, settings_widgets, shortcut_hints, sidebar,
-    splitter, startup_window, steward_ui, tab_history, tab_strip, text_selection, theme,
-    ui_controls, ui_memory, ui_trace, update, usage_limit, window_system, workspace,
-    workspace_widget, worktree_creation,
+    prompt_answering_ui, pull_request_observations, question, reorder, repository_widget,
+    section_reorder, separator, settings_widgets, shortcut_hints, sidebar, splitter,
+    startup_window, steward_ui, tab_history, tab_strip, text_selection, theme, ui_controls,
+    ui_memory, ui_trace, update, usage_limit, window_system, workspace, workspace_widget,
+    worktree_creation,
 };
 pub(crate) use cagents_ui_kit::{
     desktop_cursor_blink, editor_assistance, editor_history, fingerprint, revision,

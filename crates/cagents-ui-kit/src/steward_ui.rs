@@ -301,7 +301,7 @@ pub fn popover_choices<'a, Message: Clone + 'static>(
 
 /// The choices as rows of a popover that may hold others, in one keyboard
 /// list with them.
-pub(crate) fn popover_rows<'a, Message: Clone + 'static>(
+pub fn popover_rows<'a, Message: Clone + 'static>(
     choices: Vec<Choice>,
     message: impl Fn(Command) -> Message,
 ) -> Vec<Element<'a, Message>> {
