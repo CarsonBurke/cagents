@@ -12,8 +12,8 @@
     ],
     "fixed": [
       "An Antigravity chat set to Always proceed no longer asks before it reads or changes the project's .env files, or what is in .git and .vscode.",
+      "An agent with Full approvals links and updates your devices, changes accounts and sets up phones itself, rather than telling you to open a terminal.",
       "A chat keeps what was said in its last half minute when the power goes.",
-      "A chat says who stopped a turn when it wasn't you.",
       "Updates reach a linked computer under any name you saved it by."
     ],
     "install": [
