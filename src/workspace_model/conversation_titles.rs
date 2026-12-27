@@ -11,8 +11,9 @@
 //! 4. the title its provider wrote about the conversation. What a provider
 //!    calls every new conversation, or picks at random, is not one: see
 //!    [`crate::agent::muse::Opening`] and the ACP adapter's placeholders;
-//! 5. a short form of the first thing asked in it ([`request_title`]), which
-//!    aims at the thirty-odd characters a sidebar row shows;
+//! 5. a short form of the first thing asked in it ([`request_title`]): what
+//!    was asked without its reasons, links or afterthoughts. Where it shows,
+//!    what doesn't fit fades rather than ending in an ellipsis;
 //! 6. [`NEW_CHAT`].
 //!
 //! A given name stays until whoever gave it changes or clears it. The
@@ -92,9 +93,9 @@ pub fn channel_title(text: &str) -> Option<String> {
     if title.chars().count() <= 80 {
         return Some(title);
     }
-    // One more than fits before the ellipsis: a space there ends a word that
-    // fits whole.
-    let mut shortened: String = title.chars().take(80).collect();
+    // One more than fits: a space there ends a word that fits whole. What is
+    // cut says nothing of it; where it is shown, the title fades instead.
+    let mut shortened: String = title.chars().take(81).collect();
     let end = shortened
         .rfind(' ')
         .filter(|end| *end > shortened.len() / 2);
@@ -102,22 +103,44 @@ pub fn channel_title(text: &str) -> Option<String> {
         Some(end) => shortened.truncate(end),
         None => drop(shortened.pop()),
     }
-    Some(format!("{}…", shortened.trim_end()))
+    Some(shortened.trim_end().to_owned())
 }
 
 /// The longest a request's line names its conversation whole.
 const SHORT_WHOLE: usize = 45;
-/// How much of a longer one names it.
-const SHORT: usize = 36;
+/// How far into a longer one its reasons or afterthoughts end the request:
+/// further on, such words are more often part of it ("takes so long").
+const REASONS_WITHIN: usize = 36;
+/// The most of a longer one that names it. Where it shows, a title fades
+/// what it has no room for, so this only bounds what a reason or an
+/// afterthought didn't end sooner.
+const SHORT: usize = 80;
 /// Fewer characters than this seldom say what was asked.
 const SHORT_LEAST: usize = 16;
 
 /// The short form of a request that names the conversation it opens: the line
 /// [`channel_title_from_prompt`] picks, else, for a request too short to read
 /// as a task, such as "Refactor", its first line with words. A long line is
-/// cut to its first [`SHORT`] characters or so.
+/// cut to its first [`SHORT`] characters or so, with nothing to say so.
 pub fn request_title(prompt: &str) -> Option<String> {
     request_title_with_images(prompt, false)
+}
+
+/// `title` without the ellipsis an earlier version ended a short form with
+/// where it cut it. A title fades where it overflows now, so a saved one
+/// reads as if it had been cut at its last word.
+pub fn without_cut_mark(title: &str) -> &str {
+    title.strip_suffix('…').map_or(title, str::trim_end)
+}
+
+/// Drops [`without_cut_mark`]'s ellipsis from a channel's `title` that was
+/// cut from a prompt, the only titles cagents cut, as it reads a channel
+/// saved or sent by an earlier version.
+pub fn drop_cut_mark(title: &mut String, source: crate::model::ChannelTitleSource) {
+    if source == crate::model::ChannelTitleSource::Prompt {
+        let kept = without_cut_mark(title).len();
+        title.truncate(kept);
+    }
 }
 
 /// [`request_title`] for a prompt with independently known image attachments.
@@ -158,35 +181,37 @@ fn cut_short(title: &str) -> String {
     if title.chars().count() <= SHORT_WHOLE {
         return title.to_owned();
     }
-    // The words that fit, each with where it starts.
-    let end = title
-        .char_indices()
-        .nth(SHORT)
-        .map_or(title.len(), |(end, _)| end);
-    let mut kept = &title[..end];
-    if !title[end..].starts_with(' ') {
-        match kept.rfind(' ') {
-            Some(space) if kept[..space].chars().count() >= SHORT_LEAST => kept = &kept[..space],
-            // One long word, or a script that puts no spaces between them.
-            _ => return format!("{}…", kept.trim_end()),
+    // Where the request itself ends, if it ends early: a sentence, or the
+    // reasons or afterthoughts that follow it.
+    if let Some(kept) = words_within(title, REASONS_WITHIN) {
+        let mut start = 0;
+        let next = title[kept.len()..].split_whitespace().next();
+        for word in kept.split(' ').chain(next) {
+            let before = title[..start].trim_end();
+            if before.chars().count() >= SHORT_LEAST
+                && (before.ends_with(['.', '!', '?', ';'])
+                    || word == "–"
+                    || word == "—"
+                    || AFTERTHOUGHTS.contains(&word))
+            {
+                return before
+                    .trim_end_matches(['.', '!', ';', ',', ':'])
+                    .to_owned();
+            }
+            start += word.len() + 1;
         }
     }
-    let mut start = 0;
-    let next = title[kept.len()..].split_whitespace().next();
-    for word in kept.split(' ').chain(next) {
-        let before = title[..start].trim_end();
-        if before.chars().count() >= SHORT_LEAST
-            && (before.ends_with(['.', '!', '?', ';'])
-                || word == "–"
-                || word == "—"
-                || AFTERTHOUGHTS.contains(&word))
-        {
-            // What was asked is whole, so nothing says it was cut.
-            return before
-                .trim_end_matches(['.', '!', ';', ',', ':'])
-                .to_owned();
-        }
-        start += word.len() + 1;
+    let Some(mut kept) = words_within(title, SHORT) else {
+        // One long word, or a script that puts no spaces between them.
+        let end = title
+            .char_indices()
+            .nth(SHORT)
+            .map_or(title.len(), |(end, _)| end);
+        return title[..end].trim_end().to_owned();
+    };
+    if kept.len() == title.len() {
+        // Whole, it reads as written.
+        return title.to_owned();
     }
     while let Some((before, last)) = kept.rsplit_once(' ')
         && before.chars().count() >= SHORT_LEAST
@@ -194,7 +219,24 @@ fn cut_short(title: &str) -> String {
     {
         kept = before;
     }
-    format!("{}…", kept.trim_end_matches([',', ';', ':', '.', '-', ' ']))
+    kept.trim_end_matches([',', ';', ':', '.', '-', ' '])
+        .to_owned()
+}
+
+/// The whole words of `title` in its first `chars` characters, or `None` when
+/// fewer than [`SHORT_LEAST`] characters of them end at a space.
+fn words_within(title: &str, chars: usize) -> Option<&str> {
+    let end = title
+        .char_indices()
+        .nth(chars)
+        .map_or(title.len(), |(end, _)| end);
+    let kept = &title[..end];
+    if end == title.len() || title[end..].starts_with(' ') {
+        return Some(kept);
+    }
+    kept.rfind(' ')
+        .filter(|space| kept[..*space].chars().count() >= SHORT_LEAST)
+        .map(|space| &kept[..space])
 }
 
 /// What opens the reasons and conditions of a request already made.
@@ -1077,12 +1119,16 @@ mod tests {
     }
 
     #[test]
-    fn a_long_request_is_cut_at_a_word() {
+    fn a_long_request_is_cut_at_a_word_with_nothing_to_say_so() {
         let title = request_title(
             "Work out why the first paint of a long conversation takes so long and then make it quicker",
         )
         .unwrap();
-        assert_eq!(title, "Work out why the first paint…");
+        // Where it shows, what has no room fades: no ellipsis says it was cut.
+        assert_eq!(
+            title,
+            "Work out why the first paint of a long conversation takes so long and then make"
+        );
     }
 
     #[test]
@@ -1095,7 +1141,7 @@ mod tests {
             ),
             (
                 "We need to fix the token refresh race, which signs people out twice a day",
-                "Fix the token refresh race…",
+                "Fix the token refresh race, which signs people out twice a day",
             ),
             // A request whose reasons follow it is whole without them.
             (
@@ -1113,19 +1159,25 @@ mod tests {
             // An opening too short to say anything is not the request.
             (
                 "In the list, but only there, the titles of long chats are cut off",
-                "In the list, but only there…",
+                "In the list, but only there, the titles of long chats are cut off",
             ),
             (
                 "Review abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
-                "Review abcdefghijklmnopqrstuvwxyzabc…",
+                "Review abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz",
+            ),
+            // Whole, a request keeps its last word whatever it is.
+            (
+                "Find out what the default number of retries for uploads is",
+                "Find out what the default number of retries for uploads is",
             ),
         ] {
             let short = request_title(prompt).unwrap();
             assert_eq!(short, title, "{prompt:?}");
             assert_eq!(request_title(&short).as_deref(), Some(title), "{prompt:?}");
         }
-        let unspaced = request_title(&"修复登录刷新竞态问题".repeat(6)).unwrap();
-        assert_eq!(unspaced.chars().count(), SHORT + 1);
+        let unspaced = request_title(&"修复登录刷新竞态问题".repeat(10)).unwrap();
+        assert_eq!(unspaced.chars().count(), SHORT);
+        assert!(!unspaced.ends_with('…'));
         // A name someone or a provider gave is not a request.
         let given = "Work out why the first paint of a long conversation takes so long";
         assert_eq!(channel_title(given).as_deref(), Some(given));
@@ -1516,7 +1568,7 @@ Review irrelevant expanded context";
     fn unicode_titles_are_bounded_and_complete() {
         let title = channel_title(&"修复会话标题与恢复列表 ".repeat(30)).unwrap();
         assert!(title.chars().count() <= 80);
-        assert!(title.ends_with('…'));
+        assert!(title.ends_with("列表"));
         assert!(channel_title_from_prompt("\"\"").is_none());
     }
 }

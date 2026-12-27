@@ -60,14 +60,11 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 /// ([`request_title`]), as its conversation is, with no task after it; "an
 /// agent" names only an agent with neither.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
+    /// At most `limit` characters of `text`; where it shows, a name too long
+    /// for its room fades rather than ending in an ellipsis.
     fn preview(text: &str, limit: usize) -> Option<String> {
         let text = crate::names::normalize_card_name(text)?;
-        let mut chars = text.chars();
-        let mut preview: String = chars.by_ref().take(limit).collect();
-        if chars.next().is_some() {
-            preview.push('…');
-        }
-        Some(preview)
+        Some(text.chars().take(limit).collect())
     }
 
     // Already normalized and bounded.
@@ -1529,7 +1526,9 @@ mod tests {
             "check-expiry · Check expiry alerts"
         );
         let label = agent_label(&"界".repeat(100), Some(&"界".repeat(300)));
-        assert_eq!(label.chars().count(), 60 + 1 + 3 + 36 + 1);
+        // Bounded, with no ellipsis: where it shows, what has no room fades.
+        assert_eq!(label.chars().count(), 60 + 3 + 80);
+        assert!(!label.contains('…'));
         assert!(!label.chars().any(char::is_control));
     }
 

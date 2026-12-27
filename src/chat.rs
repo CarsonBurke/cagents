@@ -5299,7 +5299,7 @@ impl OpeningTitle {
         match self {
             Self::Conversation => crate::workspace_model::UNNAMED_CONVERSATION,
             Self::Image => "Image conversation",
-            Self::Prompt(title) => title,
+            Self::Prompt(title) => crate::workspace_model::without_cut_mark(title),
         }
     }
 

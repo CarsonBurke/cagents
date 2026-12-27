@@ -48,7 +48,6 @@ use row_interaction::{RowInteraction, RowKeys, RowSelect};
 
 mod attention;
 mod digest;
-mod long_titles;
 pub use crate::agent::standing::{Evidence, Failure, Standing};
 pub use attention::{
     Concern as UpdateConcern, State as AttentionState, Summary as AttentionSummary,
@@ -185,8 +184,6 @@ const CHILD_ROW_TEXT_SIZE: f32 = design::TEXT_BODY;
 /// preset's, which the rows' heights were chosen around, so a label lands on
 /// whole pixels whether or not a search highlights it.
 const ROW_TEXT_LINE: f32 = 21.0;
-/// The line box of each line of a channel title that takes two.
-const TITLE_LINE: f32 = design::LINE_BODY;
 // Controls and status indicators retain the shared workspace chrome sizes.
 
 /// Horizontal step between one row slot and the next, and the unit the rest of
@@ -201,9 +198,7 @@ const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// word and mark, widens it towards the title.
 /// A row with no indicator keeps no room for one: its title runs to the
 /// row's end, and an indicator that arrives ends the title's visible text
-/// earlier without moving anything else in the row. A title over two lines
-/// always keeps clear of it, so its words stay where they are; see
-/// [`long_titles`].
+/// earlier without moving anything else in the row.
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
 /// The project header's hover-revealed commands: disclose, new channel, new
@@ -1027,13 +1022,10 @@ pub fn can_be_settled(fact: &crate::chat::unfinished::Fact) -> bool {
 pub struct Unfinished {
     /// Whether the person can mark any of it as done.
     pub settles: bool,
-    /// What the row says beside its title of what is no failure. A failure
-    /// has a mark and a word of its own, from the row's
-    /// [`AttentionSummary`].
+    /// What the row says beside its title of what neither a failure nor a
+    /// limit is. Those have marks of their own, from the row's
+    /// [`AttentionSummary`], and the tooltip says the rest.
     pub words: Option<Arc<str>>,
-    /// The words of a chat that has no usage left, which the row says beside
-    /// that mark whatever else its chats left.
-    limit: Option<Arc<str>>,
     /// What its tooltip and accessible name say.
     pub described: Arc<str>,
     /// The failures and limits `described` tells of, which a count beside it
@@ -1084,32 +1076,24 @@ impl Unfinished {
         if more != 0 {
             described.push_str(&format!("; and {more} more"));
         }
-        let said = |limit: bool| {
-            facts
-                .iter()
-                .filter(|(failure, _)| failure.is_none())
-                .find(|(_, fact)| !limit || fact.kind == OUT_OF_USAGE)
-                .map(|(_, fact)| fact.words.as_str().into())
-        };
         Some(Self {
-            words: said(false),
-            limit: said(true),
+            words: facts
+                .iter()
+                .find(|(failure, fact)| failure.is_none() && fact.kind != OUT_OF_USAGE)
+                .map(|(_, fact)| fact.words.as_str().into()),
             described: described.into(),
             settles: facts.iter().any(|(_, fact)| can_be_settled(fact)),
             counted,
         })
     }
 
-    /// The words a row with `attention` shows. Whatever asks for the user or
-    /// is going on there is what the row shows instead.
+    /// The words a row with `attention` shows: none while anything asks for
+    /// the user or goes on there, since its mark is what the row shows.
     fn shown(this: Option<&Self>, attention: AttentionSummary) -> Option<&str> {
         this.and_then(|left| match attention.state() {
             None | Some(AttentionState::Unread | AttentionState::Background) => {
                 left.words.as_deref()
             }
-            // The mark speaks for the limit, so no other stop's words may
-            // stand beside it.
-            Some(AttentionState::Limited) => left.limit.as_deref(),
             _ => None,
         })
     }
@@ -3775,9 +3759,6 @@ struct NavigationListState {
     channel_selected: bool,
     worktree_sort: crate::settings::WorktreeSort,
     hide_worktree_changes_icons: bool,
-    /// How many lines a channel's title may take; see
-    /// [`NavigationListState::channel_titles_wrap`].
-    long_titles: crate::settings::SidebarTitles,
     worktree_attention: BTreeMap<(ProjectId, WorktreeId), AttentionSummary>,
     raw_project_attention: BTreeMap<ProjectId, AttentionSummary>,
     /// The requests of each project that wait for the user's approval with no
@@ -3812,13 +3793,6 @@ struct NavigationListState {
 }
 
 impl NavigationListState {
-    /// Whether a channel's long title takes a second line in the list as it
-    /// is drawn. The Attention list keeps to one.
-    fn channel_titles_wrap(&self) -> bool {
-        self.filter == SidebarFilter::All
-            && self.long_titles == crate::settings::SidebarTitles::TwoLines
-    }
-
     /// How checkouts show by default: Hidden while they are withheld.
     fn default_worktree_display(&self) -> crate::settings::SidebarWorktrees {
         if self.checkouts_withheld {

@@ -1,5 +1,3 @@
-mod tall_rows;
-
 fn sidebar_props(model: &SidebarModel, state: &SidebarState) -> SidebarProjectsProps {
     SidebarProjectsProps::capture(model, state, false, false)
 }
@@ -3388,7 +3386,6 @@ fn rail_cells_keep_one_size_and_their_badges_inside_it() {
             Some(1),
             "",
             false,
-            None,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -3435,7 +3432,6 @@ fn channel_hover_delete_targets_its_row_and_the_rail_cell_opens_it() {
             Some(1),
             "",
             false,
-            None,
         );
         let mut tree = Tree::new(&element);
         let width = if compact { rail::CELL_WIDTH } else { 240.0 };
@@ -3670,7 +3666,6 @@ fn channel_row_layout(channel: &SidebarChannel, width: f32, hovered: bool) -> Ch
         Some(1),
         "",
         false,
-        None,
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
@@ -3885,10 +3880,12 @@ fn left_words(words: &str, detail: Option<&str>) -> Option<Unfinished> {
     Unfinished::of([&left_fact(words, detail)])
 }
 
-/// An agent out of usage goes on by itself or waits for the person, so its
-/// row says until when, counts it once and offers nothing to settle.
+/// An agent out of usage goes on by itself or waits for the person. Its
+/// row's mark says so and its tooltip says until when: the words never stand
+/// beside the mark to take the title's room. It is counted once and offers
+/// nothing to settle.
 #[test]
-fn a_row_says_until_when_its_agent_is_out_of_usage() {
+fn a_row_marks_an_agent_out_of_usage_and_its_tooltip_says_until_when() {
     let limit = crate::agent_execution::directory::UsageLimit {
         summary: "Claude weekly limit reached".into(),
         reset: None,
@@ -3904,24 +3901,32 @@ fn a_row_says_until_when_its_agent_is_out_of_usage() {
     let left = Unfinished::of([&fact]).unwrap();
     let attention = AttentionSummary::card(Some(crate::agent::ActivityState::Working), false, None)
         .limited(true);
-    assert_eq!(
-        Unfinished::shown(Some(&left), attention),
-        Some(fact.words.as_str())
+    assert_eq!(attention.state(), Some(AttentionState::Limited));
+    assert_eq!(Unfinished::shown(Some(&left), attention), None);
+    assert!(
+        left.described
+            .to_lowercase()
+            .contains(&fact.words.to_lowercase()),
+        "{:?}",
+        left.described
     );
     assert_eq!(Unfinished::news(Some(&left), attention), "");
     assert!(!left.settles);
-    // Another stop's words never stand beside the mark, whichever is first.
+    // Nor do another stop's words, whichever is first.
     let both = [left_fact("cut off", None), fact.clone()];
     let both = Unfinished::of(&both).unwrap();
     assert!(both.settles);
+    assert_eq!(Unfinished::shown(Some(&both), attention), None);
+    // With no mark to say it, a stop is said in words beside the title, but
+    // never that it is out of usage, which has a mark of its own.
     assert_eq!(
-        Unfinished::shown(Some(&both), attention),
-        Some(fact.words.as_str())
+        Unfinished::shown(
+            left_words("start refused", None).as_ref(),
+            AttentionSummary::default()
+        ),
+        Some("start refused")
     );
-    assert_eq!(
-        Unfinished::shown(left_words("cut off", None).as_ref(), attention),
-        None
-    );
+    assert_eq!(left.words, None);
 }
 
 /// A failure that both the members and the line on what stopped them tell is
@@ -4076,7 +4081,6 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
             Some(1),
             "",
             false,
-            None,
         );
         (channel.id, chosen_in_menu(element, MARK_DONE_LABEL))
     };
@@ -4226,7 +4230,6 @@ fn a_channels_tooltip_and_name_list_every_member() {
             Some(1),
             "",
             false,
-            None,
         ),
     );
     assert!(names.iter().any(|name| name.contains(members)), "{names:?}");
@@ -4415,7 +4418,6 @@ fn row_quick_delete_centers_its_glyph_in_the_whole_hit_area() {
             Some(1),
             "",
             false,
-            None,
         ),
         Size::new(width, WORKTREE_ROW_HEIGHT),
         hover,
@@ -5246,7 +5248,6 @@ fn project_filters_restore_native_scroll_without_viewport_messages() {
                 .into(),
             filter,
             row_interaction::StickyViewport::default(),
-            Default::default(),
         )
     };
     let mut element = make(SidebarFilter::All, 1_000.0);
@@ -5584,7 +5585,6 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
-                &Default::default(),
             ),
             width,
         )
@@ -5974,7 +5974,6 @@ fn idle_rows_keep_full_strength_names() {
             None,
             "",
             false,
-            None,
         )
     };
     // How much ink the name lays down: its pixels' departure from the
@@ -6162,7 +6161,6 @@ fn row_indicators_end_the_label_without_moving_it() {
             Some(1),
             "",
             false,
-            None,
         );
         let mut tree = Tree::new(&element);
         let node = element.as_widget_mut().layout(
@@ -12462,7 +12460,6 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
-        &Default::default(),
     )
 }
 
@@ -14327,7 +14324,6 @@ fn a_rows_description_repeats_nothing_its_name_says() {
         None,
         "",
         true,
-        None,
     );
     assert_eq!(of(row, "Open channel "), [""]);
 
@@ -15321,7 +15317,6 @@ fn rows_out_of_view_of_the_project_scroll_let_frame_broadcasts_pass() {
         logs.rows(100),
         SidebarFilter::All,
         row_interaction::StickyViewport::default(),
-        Default::default(),
     );
     let renderer = headless_renderer();
     let mut tree = Tree::new(&list);
