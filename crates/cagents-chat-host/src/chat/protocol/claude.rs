@@ -177,11 +177,13 @@ pub(super) fn create_history_for_start(
     create_inner(launch, None, true, Reading::Whole)
 }
 
-pub(super) fn create_history_ending(
+/// A reader of only the pages of a saved conversation, from about its last
+/// `ending` bytes or from all of it.
+pub(super) fn create_history_pages(
     launch: &Launch,
-    bytes: u64,
+    ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
-    create_inner(launch, None, true, Reading::Ending(bytes))
+    create_inner(launch, None, true, Reading::Pages(ending))
 }
 
 pub(super) fn transcript_length(launch: &Launch) -> u64 {
@@ -192,8 +194,8 @@ pub(super) fn transcript_length(launch: &Launch) -> u64 {
         .unwrap_or_default()
 }
 
-/// [`create_history_ending`], whose reader reads the rest of the conversation
-/// once it is asked for a page before that end.
+/// A reader of about the last `bytes` of a saved conversation, which reads the
+/// rest once it is asked for a page before that end.
 pub(super) fn create_history_page(
     launch: &Launch,
     bytes: u64,
@@ -205,9 +207,10 @@ pub(super) fn create_history_page(
 #[derive(Clone, Copy)]
 enum Reading {
     Whole,
-    /// About this many of its last bytes.
-    Ending(u64),
-    /// The same, and the rest once it is asked for.
+    /// Only for its pages: about this many of its last bytes, or all of it.
+    /// Its saved title is not looked for, as that reads the whole transcript.
+    Pages(Option<u64>),
+    /// About this many of its last bytes, and the rest once it is asked for.
     EndingFirst(u64),
     /// None of it, once it is known to be there, when a provider resumes it.
     None,
@@ -534,7 +537,8 @@ fn create_inner(
                 }
                 // A reader with no provider is all that will show it.
                 Reading::Whole | Reading::None => None,
-                Reading::Ending(bytes) | Reading::EndingFirst(bytes) => Some(bytes),
+                Reading::Pages(ending) => ending,
+                Reading::EndingFirst(bytes) => Some(bytes),
             };
             let mut history = History::open(&config, &cwd, id, saved_root, ending)?;
             if let (Reading::EndingFirst(_), Some(ending)) = (reading, &mut history.ending) {
@@ -623,7 +627,10 @@ fn create_inner(
             history_missing,
             saved_root,
             saved_source,
-            titles: super::claude_titles::ClaudeTitles::new(launch),
+            titles: match reading {
+                Reading::Pages(_) => None,
+                _ => super::claude_titles::ClaudeTitles::new(launch),
+            },
             selected: launch_option("--model"),
             reasoning: launch_option("--effort"),
             plans: config.as_deref().map(plan::directory),
